@@ -73,6 +73,40 @@ const HALT_DRAIN_SLOT_BUDGET: u32 = 100_000;
 
 const SELECTED_NATIVE_APPLY_RETRY_DELAY_MS: u64 = 1;
 
+// Keep the large retirement receipts in this one frame instead of repeating
+// their temporary storage at every finish_slot expansion. The seats carry
+// them past the resident lease; retirement still happens after restoration.
+#[inline(never)]
+fn collect_slot_retirements(
+    interp: &mut ProcessImpl,
+    pid: &DreamPid,
+    on_load: &std::cell::RefCell<
+        Option<(DreamPid, dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement)>,
+    >,
+    ets_clear: &std::cell::RefCell<Option<(DreamPid, dreamvm_interp::ResidentEtsClearRetirementOwner)>>,
+    ets_candidate: &std::cell::RefCell<Option<(DreamPid, OwnedTerm)>>,
+    code_mutation: &std::cell::RefCell<
+        Option<(DreamPid, dreamvm_interp::ResidentCodeMutationRetirement)>,
+    >,
+) {
+    if let Some(retirement) = interp.take_on_load_trace_retirement() {
+        assert!(on_load.borrow().is_none());
+        on_load.replace(Some((pid.clone(), retirement)));
+    }
+    if let Some(retirement) = interp.take_ets_clear_retirement() {
+        assert!(ets_clear.borrow().is_none());
+        ets_clear.replace(Some((pid.clone(), retirement)));
+    }
+    if let Some(retirement) = interp.take_ets_candidate_retirement() {
+        assert!(ets_candidate.borrow().is_none());
+        ets_candidate.replace(Some((pid.clone(), retirement)));
+    }
+    if let Some(retirement) = interp.take_resident_code_mutation_retirement() {
+        assert!(code_mutation.borrow().is_none());
+        code_mutation.replace(Some((pid.clone(), retirement)));
+    }
+}
+
 #[cfg(feature = "test-observability")]
 pub(crate) mod direct_yield_observation {
     use dreamvm_term::Pid;
@@ -6594,28 +6628,14 @@ impl Scheduler {
                             selected_name_trace_callback
                                 .replace(Some(active_kernel.process().pid.clone()));
                         }
-                        if let Some(retirement) = task.interp.take_on_load_trace_retirement() {
-                            assert!(selected_on_load_trace_retirement.borrow().is_none());
-                            selected_on_load_trace_retirement
-                                .replace(Some((active_kernel.process().pid.clone(), retirement)));
-                        }
-                        if let Some(retirement) = task.interp.take_ets_clear_retirement() {
-                            assert!(selected_ets_clear_retirement.borrow().is_none());
-                            selected_ets_clear_retirement
-                                .replace(Some((active_kernel.process().pid.clone(), retirement)));
-                        }
-                        if let Some(retirement) = task.interp.take_ets_candidate_retirement() {
-                            assert!(selected_ets_candidate_retirement.borrow().is_none());
-                            selected_ets_candidate_retirement
-                                .replace(Some((active_kernel.process().pid.clone(), retirement)));
-                        }
-                        if let Some(retirement) =
-                            task.interp.take_resident_code_mutation_retirement()
-                        {
-                            assert!(selected_nif_init_retirement.borrow().is_none());
-                            selected_nif_init_retirement
-                                .replace(Some((active_kernel.process().pid.clone(), retirement)));
-                        }
+                        collect_slot_retirements(
+                            &mut task.interp,
+                            &active_kernel.process().pid,
+                            &selected_on_load_trace_retirement,
+                            &selected_ets_clear_retirement,
+                            &selected_ets_candidate_retirement,
+                            &selected_nif_init_retirement,
+                        );
                         if schedule_trace_armed {
                             selected_schedule_out_retained.set(slot.retain_schedule_out(
                                 &active_kernel,
