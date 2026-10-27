@@ -720,19 +720,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .map_err(Failure::Request)?;
             }
 
-            let refresh_step = interp
-                .with_selected_send_detach_mut(request, |detach| {
-                    term_context.refresh_exact_resident_send_source_detach_after_collection(
-                        term_lease, detach,
-                    )
-                })
-                .map_err(Failure::Request)?;
-            refresh_step.result.map_err(Failure::Source)?;
+            let budget = interp.resident_detach_work_allowance();
             let step = interp
                 .with_selected_send_detach_mut(request, |detach| {
-                    term_context.advance_exact_resident_send_source_detach(term_lease, detach)
+                    term_context.advance_exact_resident_send_source_detach_with_budget(term_lease, detach, budget)
                 })
                 .map_err(Failure::Request)?;
+            interp.charge_resident_detach_work(step.work_performed);
             let progress = step.result.map_err(Failure::Source)?;
             let outcome = match progress {
                 Progress::Pending => RunningResidentSendDetachOutcome::Retry,
@@ -745,6 +739,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         term_lease,
                         &mut detach,
                     );
+                    interp.charge_resident_detach_work(finish.work_performed);
                     let sources = match finish.result {
                         Ok(sources) => sources,
                         Err(error) => {

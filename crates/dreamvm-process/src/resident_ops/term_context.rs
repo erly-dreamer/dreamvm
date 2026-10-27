@@ -1368,6 +1368,15 @@ impl<'scope> ProcessTermContext<'scope> {
             .advance_owned_term_cohort_detach(lease, session)
     }
 
+    pub(super) fn advance_owned_term_cohort_detach_with_budget(
+        &self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        budget: usize,
+    ) -> dreamvm_gc::ProcessOwnedTermCohortDetachStep {
+        self.borrow_mut().advance_owned_term_cohort_detach_with_budget(lease, session, budget)
+    }
+
     pub(super) fn refresh_owned_term_cohort_detach_after_collection(
         &self,
         lease: &SchedulerTermLease,

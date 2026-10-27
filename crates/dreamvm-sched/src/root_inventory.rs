@@ -3417,25 +3417,11 @@ impl<'roots> RustHostRootInventory<'roots> {
                     ),
                 ));
             }
-            let refresh = process
-                .with_resident_send_source_detach_mut(request, |detach| {
-                    term_context.refresh_exact_resident_send_source_detach_after_collection(
-                        term_lease, detach,
-                    )
-                })
-                .map_err(|_| {
-                    Failure::Detach(
-                        dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
-                            dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
-                        ),
-                    )
-                })?;
-            work_performed = refresh.work_performed;
-            let refresh_work = refresh.result?;
-
             let step = process
                 .with_resident_send_source_detach_mut(request, |detach| {
-                    term_context.advance_exact_resident_send_source_detach(term_lease, detach)
+                    term_context.advance_exact_resident_send_source_detach_with_budget(
+                        term_lease, detach, crate::process_kernel::REQUEST_SERVICE_WORK,
+                    )
                 })
                 .map_err(|_| {
                     Failure::Detach(
@@ -3444,9 +3430,7 @@ impl<'roots> RustHostRootInventory<'roots> {
                         ),
                     )
                 })?;
-            let step_work = refresh_work
-                .checked_add(step.work_performed)
-                .expect("RustHost send detach work fits usize");
+            let step_work = step.work_performed;
             work_performed = step_work;
             match step.result? {
                 Progress::Pending => Ok(RustHostResidentSendDetachOutcome::Retry),

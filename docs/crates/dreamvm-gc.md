@@ -1179,7 +1179,9 @@ owned outputs, compound count and lower detach progress. Its inert transfer
 carrier exposes no root visitor or publication operation. Preparation and
 restoration join the exact seated heap through ProcessTermScope; refusal
 retains the complete source transaction. Whole resident transfer and complete
-inventory provenance remain scheduler responsibilities.
+inventory provenance remain scheduler responsibilities. A budgeted turn advances
+the same elementary transaction under one loan, reports physical work even on
+refusal, and bounds zero-work transitions by its call allowance.
 
 ProcessTermScope forwards borrowed original-pin transfer and restore
 qualification to its canonical RegionSet owner. These empty local custody

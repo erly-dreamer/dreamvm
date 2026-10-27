@@ -1989,13 +1989,24 @@ impl ProcessTermContext<'_> {
         lease: &SchedulerTermLease,
         session: &mut ResidentSendSourceDetachSession,
     ) -> ResidentSendSourceDetachStep {
+        self.advance_exact_resident_send_source_detach_with_budget(lease, session, 1)
+    }
+
+    /// Advance a bounded send detach turn under the same source loan.
+    #[doc(hidden)]
+    pub fn advance_exact_resident_send_source_detach_with_budget(
+        &self,
+        lease: &SchedulerTermLease,
+        session: &mut ResidentSendSourceDetachSession,
+        budget: usize,
+    ) -> ResidentSendSourceDetachStep {
         let Some(detach) = &mut session.detach else {
             return ResidentSendSourceDetachStep {
                 work_performed: 0,
                 result: Ok(ResidentSendSourceDetachProgress::Ready),
             };
         };
-        let step = self.advance_owned_term_cohort_detach(lease, detach);
+        let step = self.advance_owned_term_cohort_detach_with_budget(lease, detach, budget);
         ResidentSendSourceDetachStep {
             work_performed: step.work_performed,
             result: step

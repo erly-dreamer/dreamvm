@@ -11,7 +11,7 @@ use dreamvm_process::{
 
 // Bound protocol/duplicate cleanup work in one owner drive. This is physical
 // service work, independent of a process's BEAM reduction allowance.
-const REQUEST_SERVICE_WORK: usize = 64;
+pub(crate) const REQUEST_SERVICE_WORK: usize = 64;
 
 #[cfg(feature = "beam")]
 fn request_wake_deadline_ms(clock_ns: i64, remaining: std::time::Duration) -> u64 {

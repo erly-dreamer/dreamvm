@@ -1186,7 +1186,12 @@ impl ProcessTermScope<'_> {
             work_performed = work_performed.saturating_add(step.work_performed);
             match step.result {
                 Ok(ProcessOwnedTermCohortDetachProgress::Pending) if work_performed < budget => {}
-                result => return ProcessOwnedTermCohortDetachStep { work_performed, result },
+                result => {
+                    return ProcessOwnedTermCohortDetachStep {
+                        work_performed,
+                        result,
+                    };
+                }
             }
         }
         ProcessOwnedTermCohortDetachStep {

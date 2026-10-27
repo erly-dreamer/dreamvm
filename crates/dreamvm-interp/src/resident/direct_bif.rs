@@ -845,7 +845,9 @@ impl ProcessImpl {
     #[doc(hidden)]
     pub fn charge_resident_detach_work(&mut self, work: usize) {
         super::lexical::charge_lexical_semantic_work(
-            &mut self.fcalls, &mut self.virtual_reduction_adjustment, work,
+            &mut self.fcalls,
+            &mut self.virtual_reduction_adjustment,
+            work,
         );
     }
 
