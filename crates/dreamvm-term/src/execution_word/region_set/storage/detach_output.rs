@@ -214,18 +214,6 @@ impl RegionSetDetachOutputPreparation {
         }
     }
 
-    pub(super) fn source_changed(&mut self) {
-        match self.phase {
-            OutputPhase::Literals => {
-                if let Some(copy) = &mut self.literal_copy {
-                    copy.source_changed();
-                }
-            }
-            OutputPhase::Geometry(_) | OutputPhase::Complete => {}
-            _ => {}
-        }
-    }
-
     pub(super) fn advance(
         &mut self,
         source: RegionSetDetachSource<'_, '_>,

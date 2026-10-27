@@ -151,14 +151,12 @@ enum PreparationPhase {
         node: usize,
         origin: usize,
     },
-    DetectOrigin(usize),
     Reserve,
     Initialize(usize),
     InitializeOriginalOrigin {
         node: usize,
         origin: usize,
     },
-    Origins(usize),
     Children {
         node: usize,
         field: usize,
@@ -229,14 +227,6 @@ pub(super) struct PersistentLiteralCopyPreparation {
 }
 
 impl PersistentLiteralCopyPreparation {
-    pub(super) fn source_changed(&mut self) {
-        self.phase = match self.phase {
-            PreparationPhase::DetectOrigin(_) => PreparationPhase::DetectOrigin(0),
-            PreparationPhase::Origins(_) => PreparationPhase::Origins(0),
-            phase => phase,
-        };
-    }
-
     pub(super) fn new(traversal: &RegionSetDetachTraversal, root_count: usize) -> Self {
         let allocator = traversal.nodes.allocator().clone();
         Self {
@@ -295,7 +285,7 @@ impl PersistentLiteralCopyPreparation {
                         },
                     };
                 } else {
-                    self.phase = PreparationPhase::DetectOrigin(0);
+                    return Ok(PersistentLiteralCopyProgress::Ready(None));
                 }
             }
             PreparationPhase::DetectOriginalOrigin { node, origin } => {
@@ -307,20 +297,6 @@ impl PersistentLiteralCopyPreparation {
                         origin: origin + 1,
                     },
                 };
-            }
-            PreparationPhase::DetectOrigin(index) => {
-                let RegionSetDetachSource::Resident(resident) = source else {
-                    return Ok(PersistentLiteralCopyProgress::Ready(None));
-                };
-                if let Some(origin) = resident.literal_origins.get(index) {
-                    self.phase = if reachable_origin(resident, traversal, origin).is_some() {
-                        PreparationPhase::Reserve
-                    } else {
-                        PreparationPhase::DetectOrigin(index + 1)
-                    };
-                } else {
-                    return Ok(PersistentLiteralCopyProgress::Ready(None));
-                }
             }
             PreparationPhase::Reserve => {
                 let len = traversal.nodes.len();
@@ -365,7 +341,11 @@ impl PersistentLiteralCopyPreparation {
                         };
                     }
                 } else {
-                    self.phase = PreparationPhase::Origins(0);
+                    self.phase = PreparationPhase::Children {
+                        node: 0,
+                        field: 0,
+                        start: 0,
+                    };
                 }
             }
             PreparationPhase::InitializeOriginalOrigin { node, origin } => {
@@ -379,22 +359,6 @@ impl PersistentLiteralCopyPreparation {
                     self.phase = PreparationPhase::InitializeOriginalOrigin {
                         node,
                         origin: origin + 1,
-                    };
-                }
-            }
-            PreparationPhase::Origins(index) => {
-                if let RegionSetDetachSource::Resident(resident) = source
-                    && let Some(origin) = resident.literal_origins.get(index)
-                {
-                    if let Some(node) = reachable_origin(resident, traversal, origin) {
-                        self.literals[node] = true;
-                    }
-                    self.phase = PreparationPhase::Origins(index + 1);
-                } else {
-                    self.phase = PreparationPhase::Children {
-                        node: 0,
-                        field: 0,
-                        start: 0,
                     };
                 }
             }
@@ -851,15 +815,4 @@ fn literal_step(
         return Ok(Some(fun.carrier == FunCarrier::GlobalExport));
     }
     Ok(Some(false))
-}
-
-fn reachable_origin(
-    source: &LiveB5Source<'_>,
-    traversal: &RegionSetDetachTraversal,
-    origin: &ResidentLiteralOrigin,
-) -> Option<usize> {
-    let coordinate = detach_literal_origin_coordinate(source, origin)?;
-    let ordinal = *traversal.index.get(&coordinate)?;
-    (traversal.nodes[ordinal].selection.resident_word().ok() == Some(origin.word))
-        .then_some(ordinal)
 }

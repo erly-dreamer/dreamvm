@@ -41,7 +41,6 @@ fn start_output_refresh(
         take_output_carrier_entries(output, 0),
         take_output_carrier_entries(output, 1),
     ];
-    output.source_changed();
     Ok(RegionSetDetachOutputRefresh {
         observed,
         phase: RegionSetDetachOutputRefreshPhase::CaptureCarriers,
@@ -65,7 +64,6 @@ fn restart_output_refresh_after_collection(
         return;
     }
     refresh.observed = observed;
-    output.source_changed();
     if refresh.phase != RegionSetDetachOutputRefreshPhase::CaptureCarriers {
         refresh.phase = RegionSetDetachOutputRefreshPhase::Nodes;
         refresh.batch = 0;
