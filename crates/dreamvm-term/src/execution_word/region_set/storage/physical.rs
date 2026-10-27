@@ -21,12 +21,10 @@ pub(super) enum ColdRecord {
     Pid(ResidentPidDescriptor),
     Fun(ControlBox<ResidentFunDescriptor, OriginAllocator>),
     FlatMap(ResidentFlatMapDescriptor),
-    MapOrigin(ResidentMapOriginDescriptor),
     LiteralArea(ResidentLiteralArea),
     BinaryLease(ResidentBinaryLeaseDescriptor),
     MatchContext(ResidentMatchContextDescriptor),
     NativeRecord(ResidentNativeRecordDescriptor),
-    Hamt(HamtDescriptor),
 }
 
 impl ColdRecord {
@@ -50,7 +48,6 @@ impl ColdRecord {
                     .map_err(|_| B5BuildRejection::AllocationFailure)?,
             ),
             ResidentDescriptorInput::FlatMap(record) => Self::FlatMap(record),
-            ResidentDescriptorInput::MapOrigin(record) => Self::MapOrigin(record),
             ResidentDescriptorInput::BinaryLease(record) => Self::BinaryLease(record),
             ResidentDescriptorInput::MatchContext(record) => Self::MatchContext(record),
             ResidentDescriptorInput::NativeRecord(record) => Self::NativeRecord(record),
@@ -70,12 +67,10 @@ impl ColdRecord {
             Self::Pid(_) => DescriptorRecordKind::ResidentPid,
             Self::Fun(_) => DescriptorRecordKind::ResidentFun,
             Self::FlatMap(_) => DescriptorRecordKind::ResidentFlatMap,
-            Self::MapOrigin(_) => DescriptorRecordKind::ResidentMapOrigin,
             Self::LiteralArea(_) => DescriptorRecordKind::ResidentLiteralArea,
             Self::BinaryLease(_) => DescriptorRecordKind::ResidentBinaryLease,
             Self::MatchContext(_) => DescriptorRecordKind::ResidentMatchContext,
             Self::NativeRecord(_) => DescriptorRecordKind::ResidentNativeRecord,
-            Self::Hamt(_) => DescriptorRecordKind::HamtMap,
         }
     }
 
@@ -122,11 +117,10 @@ impl ColdRecord {
             Self::BinaryLease(_)
             | Self::MagicRef(_)
             | Self::Resource(_)
-            | Self::MapOrigin(_)
             | Self::LiteralArea(_)
             | Self::MatchContext(_)
             | Self::NativeRecord(_)
-            | Self::Hamt(_) => 0,
+            => 0,
         })
     }
 
@@ -193,13 +187,6 @@ impl ColdRecord {
         }
     }
 
-    pub(super) fn map_origin(&self) -> &ResidentMapOriginDescriptor {
-        match self {
-            Self::MapOrigin(record) => record,
-            _ => panic!("a qualified record retains its MapOrigin kind"),
-        }
-    }
-
     pub(super) fn literal_area(&self) -> &ResidentLiteralArea {
         match self {
             Self::LiteralArea(record) => record,
@@ -228,17 +215,6 @@ impl ColdRecord {
         }
     }
 
-    pub(super) fn hamt(&self) -> &HamtDescriptor {
-        match self {
-            Self::Hamt(record) => record,
-            _ => panic!("a qualified record retains its HAMT kind"),
-        }
-    }
-
-    pub(super) const fn is_vacant(&self) -> bool {
-        matches!(self, Self::Vacant)
-    }
-
     pub(super) fn fun_mut(&mut self) -> &mut ResidentFunDescriptor {
         match self {
             Self::Fun(record) => record,
@@ -250,13 +226,6 @@ impl ColdRecord {
         match self {
             Self::FlatMap(record) => record,
             _ => panic!("a qualified record retains its FlatMap kind"),
-        }
-    }
-
-    pub(super) fn map_origin_mut(&mut self) -> &mut ResidentMapOriginDescriptor {
-        match self {
-            Self::MapOrigin(record) => record,
-            _ => panic!("a qualified record retains its MapOrigin kind"),
         }
     }
 
