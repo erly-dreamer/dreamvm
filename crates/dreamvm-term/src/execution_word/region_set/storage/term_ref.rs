@@ -1502,6 +1502,42 @@ impl core::ops::Deref for RegionSetPinnedRootScratch {
 }
 
 impl<'owner> RegionSetTermRef<'owner> {
+    /// Lend the original key tuple of a checked Flat map.
+    ///
+    /// # Errors
+    /// Returns a projection rejection for malformed or stale map storage.
+    #[doc(hidden)]
+    pub fn with_flat_map_keys<R>(
+        &self,
+        read: impl for<'child> FnOnce(RegionSetTermRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let shape = self
+            .owner
+            .map_update_direct_flat_shape(self.word)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        Ok(shape.map(|shape| {
+            read(RegionSetTermRef {
+                owner: self.owner,
+                source: self.source,
+                word: shape.keys_tuple,
+                _thread_bound: PhantomData,
+            })
+        }))
+    }
+
+    /// Copy a checked Flat map's original key tuple into a retained slot.
+    ///
+    /// # Errors
+    /// Returns a projection rejection without modifying the output slot.
+    #[doc(hidden)]
+    pub fn project_flat_map_keys_into(
+        &self,
+        output: &mut ExecutionWord,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        self.with_flat_map_keys(|keys| *output = keys.word)
+            .map(|keys| keys.is_some())
+    }
+
     /// Copy the inert word while an internal source-qualified visitor is
     /// running. This grants no projection authority; storage consumers must
     /// keep the word within the same synchronous owner transaction.

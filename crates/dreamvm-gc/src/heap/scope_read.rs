@@ -517,6 +517,20 @@ impl ProcessTermScope<'_> {
             .project_owner_tuple_element_into(tuple, index, output_slot)
     }
 
+    /// Copy a Flat map's original key tuple into a pre-reserved root slot.
+    ///
+    /// # Errors
+    /// Returns a projection rejection without modifying the output slot.
+    #[doc(hidden)]
+    pub fn project_flat_map_keys_into(
+        &mut self,
+        map: ExecutionWord,
+        output_slot: &mut ExecutionWord,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        self.with_term_ref(map, |term| term.project_flat_map_keys_into(output_slot))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+    }
+
     /// Copy one resident fun's complete captured environment into pre-sized
     /// caller-owned roots.
     ///
