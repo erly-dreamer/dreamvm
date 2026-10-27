@@ -359,6 +359,10 @@ pub(super) struct RegionSetCore {
     pub(super) cold: ControlVec<ColdSlot, OriginAllocator>,
     pub(super) cold_occupied: usize,
     pub(super) young_cold_slots: ControlVec<u32, OriginAllocator>,
+    /// Changes when a noncollection removal reorders surviving Young entries.
+    /// Independent bounded scans retain this revision, without invalidating
+    /// Fragment spans qualified by the physical layout generation.
+    pub(super) young_cold_order_revision: u64,
     pub(super) free_cold_slots: ControlVec<u32, OriginAllocator>,
     // Exact requested extents of payload boxes currently held by cold records.
     // Publication and withdrawal maintain this scalar for frequent observations.
@@ -408,6 +412,7 @@ impl RegionSetCore {
                 cold,
                 cold_occupied: 0,
                 young_cold_slots,
+                young_cold_order_revision: 0,
                 free_cold_slots,
                 boxed_record_bytes: 0,
                 heap_word_stock: RegionSetHeapWordObservation::default(),

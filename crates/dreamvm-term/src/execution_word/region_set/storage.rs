@@ -14553,6 +14553,7 @@ fn begin_stopped_replacement(
     #[cfg(test)]
     update_test_lifecycle(|snapshot| snapshot.allocation_attempts += 1);
     let mut draft = B5Draft::new(plan, marker, source.core.young.words.allocator().clone())?;
+    draft.core_mut().young_cold_order_revision = source.core.young_cold_order_revision;
     draft.core_mut().layout_generation = if collection.is_some() {
         source
             .core

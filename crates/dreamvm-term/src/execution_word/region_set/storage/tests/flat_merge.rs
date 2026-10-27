@@ -986,6 +986,181 @@ fn flat_merge_gc_preserves_completed_subset_prefix() {
 }
 
 #[test]
+fn flat_merge_independent_workspaces_resume_after_young_index_reorder() {
+    let domain = Domain::new();
+    let activate = |key| {
+        domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&EtfTerm::Map(vec![(
+                    EtfTerm::SmallInteger(key),
+                    EtfTerm::SmallInteger(10),
+                )]))],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap()
+    };
+    let cohorts = [activate(1), activate(2)];
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let mut roots = Vec::new();
+    append_canonical_direct_map(&mut owner, &domain, &mut roots, &[(1, 11)]);
+    append_canonical_direct_map(&mut owner, &domain, &mut roots, &[(2, 22)]);
+    for _ in 0..2 {
+        owner
+            .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+            .unwrap();
+    }
+    for cohort in &cohorts {
+        cohort
+            .resident_literal_area()
+            .unwrap()
+            .enable_admission()
+            .unwrap();
+        let installed = owner
+            .install_prepared_same_vm_module_literal_batch(
+                &domain.lease,
+                roots.clone().into_boxed_slice(),
+                prepare_module_literal_batch(cohort, &[0], &domain.lease),
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        if let Some(rewritten) = installed.rewritten_existing_roots {
+            roots = rewritten.into_vec();
+        }
+        roots.push(installed.exported_roots[0]);
+    }
+    let first_maps = [roots[2], roots[0]];
+    let second_maps = [roots[3], roots[1]];
+    let first_capability = cohorts[0].lexical_semantic_capability();
+    let second_capability = cohorts[1].lexical_semantic_capability();
+    let mut first = PreparedMapUpdateCandidateSemanticWorkspace::new();
+    let mut second = PreparedMapUpdateCandidateSemanticWorkspace::new();
+    let mut first_bank = Vec::new();
+    let mut second_bank = Vec::new();
+    prove_prefix(
+        &mut owner,
+        &domain,
+        &first_capability,
+        first_maps,
+        &mut first,
+        &mut first_bank,
+        1,
+    );
+    prove_prefix(
+        &mut owner,
+        &domain,
+        &second_capability,
+        second_maps,
+        &mut second,
+        &mut second_bank,
+        1,
+    );
+    let original_order = owner.core.as_ref().unwrap().young_cold_slots.to_vec();
+    assert_eq!(original_order.len(), 2);
+    assert!(matches!(
+        owner
+            .advance_flat_map_merge_reuse(
+                &domain.lease,
+                GENERATION,
+                &mut second,
+                second_maps,
+                &mut second_bank,
+                &second_capability,
+                1,
+            )
+            .unwrap(),
+        RegionSetFlatMapMergeReuseStep::Pending(_)
+    ));
+    assert_eq!(second.flat_merge.as_ref().unwrap().young_index_cursor, 1);
+    assert_eq!(second.flat_merge.as_ref().unwrap().next_key, 1);
+    assert!(second.semantic.is_clear());
+    let layout_generation = owner.core.as_ref().unwrap().layout_generation;
+    let order_revision = owner.core.as_ref().unwrap().young_cold_order_revision;
+    owner.core.as_deref_mut().unwrap().young_cold_order_revision = u64::MAX;
+    let before = owner_projection_state(&owner);
+    assert!(matches!(
+        owner.advance_flat_map_merge_reuse(
+            &domain.lease,
+            GENERATION,
+            &mut first,
+            first_maps,
+            &mut first_bank,
+            &first_capability,
+            1,
+        ),
+        Err(PreparedMapUpdateCandidateSemanticRootBankFailure::Plan(
+            PreparedMapUpdateSemanticPlanRejection::Candidate
+        ))
+    ));
+    assert_eq!(owner_projection_state(&owner), before);
+    assert_eq!(
+        owner.core.as_ref().unwrap().young_cold_slots.as_slice(),
+        original_order.as_slice()
+    );
+    assert_eq!(
+        owner.core.as_ref().unwrap().young_cold_order_revision,
+        u64::MAX
+    );
+    owner.core.as_deref_mut().unwrap().young_cold_order_revision = order_revision;
+    prove_prefix(
+        &mut owner,
+        &domain,
+        &first_capability,
+        first_maps,
+        &mut first,
+        &mut first_bank,
+        1,
+    );
+    assert!(finish(
+        &mut owner,
+        &domain,
+        &first_capability,
+        first_maps,
+        &mut first,
+        &mut first_bank,
+        1,
+    ));
+    let core = owner.core.as_ref().unwrap();
+    assert_eq!(&core.young_cold_slots[..], &original_order[1..]);
+    assert_eq!(core.layout_generation, layout_generation);
+    assert_eq!(core.young_cold_order_revision, order_revision + 1);
+    assert_eq!(second.flat_merge.as_ref().unwrap().next_key, 1);
+    // Both proofs are already complete. This single work unit must find the
+    // moved binding and commit; restarting the comparison cannot finish here.
+    assert!(matches!(
+        owner
+            .advance_flat_map_merge_reuse(
+                &domain.lease,
+                GENERATION,
+                &mut second,
+                second_maps,
+                &mut second_bank,
+                &second_capability,
+                1,
+            )
+            .unwrap(),
+        RegionSetFlatMapMergeReuseStep::Reused
+    ));
+    for (maps, bank) in [(first_maps, first_bank), (second_maps, second_bank)] {
+        assert_eq!(
+            owner
+                .map_update_direct_flat_shape(maps[1])
+                .unwrap()
+                .unwrap()
+                .keys_tuple,
+            bank[0],
+        );
+    }
+    // Removing the final entry changes no survivor's position.
+    assert_eq!(
+        owner.core.as_ref().unwrap().young_cold_order_revision,
+        order_revision + 1
+    );
+    owner.close();
+}
+
+#[test]
 fn flat_merge_young_scan_keeps_progress_through_ingress_and_resets_at_gc() {
     let domain = Domain::new();
     let literal = |key| {

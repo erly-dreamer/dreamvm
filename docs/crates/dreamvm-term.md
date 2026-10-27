@@ -316,7 +316,12 @@ binding is co-aged with the target before its keys field changes. Young-index
 search is resumable. Ordinary replacement preserves the existing Young-index
 order and appends imports after it, so the cursor keeps its position. The
 existing collection layout generation resets only that cursor when GC changes
-the index. Publication changes neither binding identity nor ordinary allocation
+the index. A private Young-order revision likewise resets the cursor if another
+merge's removal moves an unexamined binding behind it. Revision overflow refuses
+before mutation; the commit leaves the layout generation that qualifies retained
+Fragment spans unchanged. Ordinary replacement preserves this revision with the
+existing index.
+Publication changes neither binding identity nor ordinary allocation
 stock. Abandoned owned keys remain occupied until collection.
 The read projection used by `erts_internal:map_to_tuple_keys/1` returns this
 actual tuple through the same checked Direct and Area shape authority.

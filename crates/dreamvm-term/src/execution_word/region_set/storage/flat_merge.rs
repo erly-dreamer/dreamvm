@@ -36,6 +36,7 @@ pub(super) struct FlatMergeProgress {
     key_selected: bool,
     pub(super) young_index_cursor: usize,
     young_index_generation: u64,
+    young_index_revision: u64,
 }
 
 /// A stopped publication's exclusive loan of one active Flat merge workspace.
@@ -199,14 +200,21 @@ impl FlatMergeProgress {
         }
         self.sources = sources;
         self.publication = observed.clone();
-        // GC may compact or reorder the actual Young membership vector.
-        // Completed exact key comparisons remain valid under these roots.
-        let generation = owner.core.as_ref().map_or(0, |core| core.layout_generation);
-        if self.young_index_generation != generation {
-            self.young_index_cursor = 0;
-            self.young_index_generation = generation;
-        }
+        let core = owner.core.as_deref().ok_or(Rejection::SourceChanged)?;
+        self.refresh_young_index(core);
         Ok(())
+    }
+
+    fn refresh_young_index(&mut self, core: &RegionSetCore) {
+        // Collection changes coordinates; another merge may reorder Young
+        // membership without moving objects. Neither invalidates key proof.
+        if self.young_index_generation != core.layout_generation
+            || self.young_index_revision != core.young_cold_order_revision
+        {
+            self.young_index_cursor = 0;
+            self.young_index_generation = core.layout_generation;
+            self.young_index_revision = core.young_cold_order_revision;
+        }
     }
 }
 
@@ -325,6 +333,10 @@ impl RegionSetOwner {
                         .core
                         .as_ref()
                         .map_or(0, |core| core.layout_generation),
+                    young_index_revision: self
+                        .core
+                        .as_ref()
+                        .map_or(0, |core| core.young_cold_order_revision),
                 };
                 #[cfg(test)]
                 if REFUSE_STATE_ADMISSION.with(|refuse| refuse.replace(false)) {
@@ -450,6 +462,7 @@ impl RegionSetOwner {
         }
         let source =
             LiveB5Source::open_region_set_detach(self).map_err(|_| Rejection::SourceChanged)?;
+        merge.refresh_young_index(source.core);
         let DecodedExecutionWord::External(keys) = merge.sources[2]
             .decode()
             .map_err(|_| Rejection::SourceChanged)?
@@ -507,11 +520,27 @@ impl RegionSetOwner {
                 return Ok(false);
             }
         }
+        let next_order_revision = if young_position
+            .is_some_and(|position| position + 1 < source.core.young_cold_slots.len())
+        {
+            Some(
+                source
+                    .core
+                    .young_cold_order_revision
+                    .checked_add(1)
+                    .ok_or(Rejection::Candidate)?,
+            )
+        } else {
+            None
+        };
         // Everything below is infallible. Keep this binding's original slot,
         // generation, source and placement; abandoned owned keys stay occupied.
         let core = self.core.as_deref_mut().ok_or(Rejection::SourceChanged)?;
         if let Some(position) = young_position {
             core.young_cold_slots.swap_remove(position);
+            if let Some(revision) = next_order_revision {
+                core.young_cold_order_revision = revision;
+            }
             core.cold[index].age = HeapObjectAge::Old;
         } else if target_age == HeapObjectAge::Survivor && binding.age == HeapObjectAge::Fresh {
             core.cold[index].age = HeapObjectAge::Survivor;
