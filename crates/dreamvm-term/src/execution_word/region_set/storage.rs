@@ -21375,7 +21375,9 @@ impl B5ReachabilityTotals {
     fn marked_geometry(self) -> Result<B5MarkedCollectionGeometry, B5RelocationRejection> {
         Ok(B5MarkedCollectionGeometry {
             marked_heap_words: self.marked_heap_words,
-            ordinary_heap_words: self.marked_heap_words,
+            ordinary_heap_words: self
+                .marked_heap_words
+                .checked_difference(self.native_record_heap_words)?,
             destination_young_words: self.destination_young_words,
         })
     }
