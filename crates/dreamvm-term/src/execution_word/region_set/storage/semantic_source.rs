@@ -2604,8 +2604,8 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                     .pair(&self.source.source, root, count)
                     .map_err(map_direct_hamt_semantic_rejection)?;
                 let word = pair[match side {
-                    PreparedMapUpdateHybridEntrySide::Key => 0,
-                    PreparedMapUpdateHybridEntrySide::Value => 1,
+                    PreparedMapUpdateMapEntrySide::Key => 0,
+                    PreparedMapUpdateMapEntrySide::Value => 1,
                 }];
                 match self.source.word_value(word)? {
                     SemanticValue::Scalar(scalar) => Ok(SemanticValue::Scalar(scalar)),

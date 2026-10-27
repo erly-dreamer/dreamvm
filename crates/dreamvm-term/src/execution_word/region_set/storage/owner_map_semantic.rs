@@ -1891,14 +1891,6 @@ impl RegionSetOwner {
                         right: PreparedLexicalSemanticValueLocus::Root,
                         relation: PreparedLexicalSemanticRelation::ExactEquality,
                     }) if *object == membership.map && *index == membership.next_candidate)
-                && workspace
-                    .semantic
-                    .pending_hybrid_base_child(PreparedMapUpdateResidentSemanticTaskSide::PairLeft)
-                    .is_none()
-                && workspace
-                    .semantic
-                    .pending_hybrid_base_child(PreparedMapUpdateResidentSemanticTaskSide::PairRight)
-                    .is_none()
             {
                 let map_word = roots.word(map_role).ok_or_else(|| {
                     workspace.clear();
@@ -2051,14 +2043,6 @@ impl RegionSetOwner {
                         right: PreparedLexicalSemanticValueLocus::Root,
                         relation: PreparedLexicalSemanticRelation::ExactEquality,
                     }) if *object == membership.map && *index == membership.next_candidate)
-                && workspace
-                    .semantic
-                    .pending_hybrid_base_child(PreparedMapUpdateResidentSemanticTaskSide::PairLeft)
-                    .is_none()
-                && workspace
-                    .semantic
-                    .pending_hybrid_base_child(PreparedMapUpdateResidentSemanticTaskSide::PairRight)
-                    .is_none()
             {
                 let map_word = roots.word(map_role).ok_or_else(|| {
                     workspace.clear();
@@ -2286,14 +2270,6 @@ impl RegionSetOwner {
                     PreparedLexicalSemanticOperandRef::Resident(left),
                     PreparedLexicalSemanticOperandRef::Resident(right),
                 ) = (left, right)
-                && workspace
-                    .semantic
-                    .pending_hybrid_base_child(PreparedMapUpdateResidentSemanticTaskSide::PairLeft)
-                    .is_none()
-                && workspace
-                    .semantic
-                    .pending_hybrid_base_child(PreparedMapUpdateResidentSemanticTaskSide::PairRight)
-                    .is_none()
             {
                 let attempt = (|| {
                     let operation = workspace
@@ -3593,7 +3569,7 @@ impl RegionSetOwner {
                 let value = matches!(
                     &need.locus,
                     PreparedMapUpdateResidentSemanticRootLocus::FlatSnapshotEntry {
-                        side: PreparedMapUpdateHybridEntrySide::Value,
+                        side: PreparedMapUpdateMapEntrySide::Value,
                         ..
                     }
                 );
@@ -3660,8 +3636,8 @@ impl RegionSetOwner {
                     .pair(live, root, observed_count)
                     .map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
                 match side {
-                    PreparedMapUpdateHybridEntrySide::Key => pair[0],
-                    PreparedMapUpdateHybridEntrySide::Value => pair[1],
+                    PreparedMapUpdateMapEntrySide::Key => pair[0],
+                    PreparedMapUpdateMapEntrySide::Value => pair[1],
                 }
             }
         };

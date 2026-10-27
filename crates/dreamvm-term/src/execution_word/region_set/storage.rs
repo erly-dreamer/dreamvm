@@ -4817,7 +4817,7 @@ enum PreparedMapUpdateSemanticTaskTarget {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum PreparedMapUpdateHybridEntrySide {
+enum PreparedMapUpdateMapEntrySide {
     Key,
     Value,
 }
@@ -4956,14 +4956,14 @@ enum PreparedMapUpdateResidentSemanticRootLocus {
         pair_count: usize,
         order: PreparedResidentMapSnapshotOrder,
         checkpoint: DirectHamtLeafCheckpoint,
-        side: PreparedMapUpdateHybridEntrySide,
+        side: PreparedMapUpdateMapEntrySide,
     },
     FlatSnapshotEntry {
         parent_role: usize,
         pair: usize,
         pair_count: usize,
         order: PreparedResidentMapSnapshotOrder,
-        side: PreparedMapUpdateHybridEntrySide,
+        side: PreparedMapUpdateMapEntrySide,
     },
     FlatEntry {
         parent_role: usize,
@@ -5267,7 +5267,7 @@ enum PreparedLexicalSemanticValueLocus {
         parent_role: usize,
         pair_count: usize,
         checkpoint: DirectHamtLeafCheckpoint,
-        side: PreparedMapUpdateHybridEntrySide,
+        side: PreparedMapUpdateMapEntrySide,
     },
     Child {
         object: PreparedLexicalSemanticObjectLocus,

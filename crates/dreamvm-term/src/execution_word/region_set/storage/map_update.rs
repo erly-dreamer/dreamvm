@@ -475,10 +475,10 @@ impl PreparedResidentScalarSnapshotBatch {
 }
 
 impl PreparedMapUpdateFlatSnapshotEntry {
-    fn role_mut(&mut self, side: PreparedMapUpdateHybridEntrySide) -> &mut Option<usize> {
+    fn role_mut(&mut self, side: PreparedMapUpdateMapEntrySide) -> &mut Option<usize> {
         match side {
-            PreparedMapUpdateHybridEntrySide::Key => &mut self.key_role,
-            PreparedMapUpdateHybridEntrySide::Value => &mut self.value_role,
+            PreparedMapUpdateMapEntrySide::Key => &mut self.key_role,
+            PreparedMapUpdateMapEntrySide::Value => &mut self.value_role,
         }
     }
 
@@ -1413,7 +1413,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                 pair_count,
                                 order,
                                 checkpoint,
-                                side: PreparedMapUpdateHybridEntrySide::Key,
+                                side: PreparedMapUpdateMapEntrySide::Key,
                             } if *parent_role == snapshot.parent_role
                                 && *pair_count == snapshot.pair_count
                                 && *order == snapshot.order
@@ -1752,16 +1752,16 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
         let needed_side = match role {
             RegionSetPersistentMapSnapshotRole::Association if entry.key_role.is_none() => {
-                Some(PreparedMapUpdateHybridEntrySide::Key)
+                Some(PreparedMapUpdateMapEntrySide::Key)
             }
             RegionSetPersistentMapSnapshotRole::Association if entry.value_role.is_none() => {
-                Some(PreparedMapUpdateHybridEntrySide::Value)
+                Some(PreparedMapUpdateMapEntrySide::Value)
             }
             RegionSetPersistentMapSnapshotRole::Key if entry.key_role.is_none() => {
-                Some(PreparedMapUpdateHybridEntrySide::Key)
+                Some(PreparedMapUpdateMapEntrySide::Key)
             }
             RegionSetPersistentMapSnapshotRole::Value if entry.value_role.is_none() => {
-                Some(PreparedMapUpdateHybridEntrySide::Value)
+                Some(PreparedMapUpdateMapEntrySide::Value)
             }
             _ => None,
         };
@@ -1825,9 +1825,9 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         }
         let entry = selected.entry;
         let side = if entry.key_role.is_none() {
-            Some(PreparedMapUpdateHybridEntrySide::Key)
+            Some(PreparedMapUpdateMapEntrySide::Key)
         } else if entry.value_role.is_none() {
-            Some(PreparedMapUpdateHybridEntrySide::Value)
+            Some(PreparedMapUpdateMapEntrySide::Value)
         } else {
             None
         };
@@ -2081,20 +2081,20 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                             RegionSetPersistentMapSnapshotRole::Association
                                 if entry.key_role.is_none() =>
                             {
-                                Some(PreparedMapUpdateHybridEntrySide::Key)
+                                Some(PreparedMapUpdateMapEntrySide::Key)
                             }
                             RegionSetPersistentMapSnapshotRole::Association
                                 if entry.value_role.is_none() =>
                             {
-                                Some(PreparedMapUpdateHybridEntrySide::Value)
+                                Some(PreparedMapUpdateMapEntrySide::Value)
                             }
                             RegionSetPersistentMapSnapshotRole::Key if entry.key_role.is_none() => {
-                                Some(PreparedMapUpdateHybridEntrySide::Key)
+                                Some(PreparedMapUpdateMapEntrySide::Key)
                             }
                             RegionSetPersistentMapSnapshotRole::Value
                                 if entry.value_role.is_none() =>
                             {
-                                Some(PreparedMapUpdateHybridEntrySide::Value)
+                                Some(PreparedMapUpdateMapEntrySide::Value)
                             }
                             _ => None,
                         };
@@ -2165,7 +2165,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                     pair_count,
                                     order,
                                     checkpoint: entry.checkpoint,
-                                    side: PreparedMapUpdateHybridEntrySide::Key,
+                                    side: PreparedMapUpdateMapEntrySide::Key,
                                 },
                             };
                             match self.pending_resident_root.as_ref() {
@@ -2225,7 +2225,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                 pair_count,
                                 order,
                                 checkpoint,
-                                side: PreparedMapUpdateHybridEntrySide::Key,
+                                side: PreparedMapUpdateMapEntrySide::Key,
                             },
                         };
                         match self.pending_resident_root.as_ref() {
@@ -2575,10 +2575,10 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                         RegionSetPersistentMapSnapshotRole::Association
                             if entry.value_role.is_none() =>
                         {
-                            Some(PreparedMapUpdateHybridEntrySide::Value)
+                            Some(PreparedMapUpdateMapEntrySide::Value)
                         }
                         RegionSetPersistentMapSnapshotRole::Value if entry.value_role.is_none() => {
-                            Some(PreparedMapUpdateHybridEntrySide::Value)
+                            Some(PreparedMapUpdateMapEntrySide::Value)
                         }
                         _ => None,
                     };
@@ -2744,9 +2744,9 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     };
                     let pair = field % pair_count;
                     let side = if field < pair_count {
-                        PreparedMapUpdateHybridEntrySide::Key
+                        PreparedMapUpdateMapEntrySide::Key
                     } else {
-                        PreparedMapUpdateHybridEntrySide::Value
+                        PreparedMapUpdateMapEntrySide::Value
                     };
                     if field >= pair_count.saturating_mul(2) {
                         return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
@@ -2894,8 +2894,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                         .pair(&source.source, root, pair_count)
                         .map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
                     words[match side {
-                        PreparedMapUpdateHybridEntrySide::Key => 0,
-                        PreparedMapUpdateHybridEntrySide::Value => 1,
+                        PreparedMapUpdateMapEntrySide::Key => 0,
+                        PreparedMapUpdateMapEntrySide::Value => 1,
                     }]
                 } else {
                     let LiveSemanticObject::Resident(resident) = parent;
@@ -2912,9 +2912,9 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 let SemanticValue::Object(object) = child else {
                     if let Some((pair_count, checkpoint)) = map_checkpoint {
                         let side = if field < pair_count {
-                            PreparedMapUpdateHybridEntrySide::Key
+                            PreparedMapUpdateMapEntrySide::Key
                         } else {
-                            PreparedMapUpdateHybridEntrySide::Value
+                            PreparedMapUpdateMapEntrySide::Value
                         };
                         if !self
                             .semantic_for_target_mut(target)
@@ -3327,8 +3327,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 .direct_snapshot_entry_mut(*parent_role, *order, *pair, *pair_count, *checkpoint)
                 .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
             let role = match side {
-                PreparedMapUpdateHybridEntrySide::Key => &mut entry.key_role,
-                PreparedMapUpdateHybridEntrySide::Value => &mut entry.value_role,
+                PreparedMapUpdateMapEntrySide::Key => &mut entry.key_role,
+                PreparedMapUpdateMapEntrySide::Value => &mut entry.value_role,
             };
             if role.is_some() {
                 return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
@@ -3680,8 +3680,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 return false;
             };
             let role = match side {
-                PreparedMapUpdateHybridEntrySide::Key => &mut entry.key_role,
-                PreparedMapUpdateHybridEntrySide::Value => &mut entry.value_role,
+                PreparedMapUpdateMapEntrySide::Key => &mut entry.key_role,
+                PreparedMapUpdateMapEntrySide::Value => &mut entry.value_role,
             };
             if *role != Some(from) {
                 return false;
