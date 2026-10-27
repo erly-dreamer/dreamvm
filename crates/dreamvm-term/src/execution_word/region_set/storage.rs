@@ -4418,12 +4418,9 @@ pub enum RegionSetMapUpdatePointCommit {
 
 /// Opaque retained authority for one current map-update collision candidate.
 ///
-/// Only logical route metadata and sparse owner bindings persist. The exact
-/// Store and resident-origin overlay routes are reborrowed for each bounded
-/// call and never enter this workspace. The scheduler may retain this value in
-/// the map-update holder across a collection after the rewritten source,
-/// immutable plan and Store, and logical routes requalify exactly. It clears
-/// on a changed logical route or candidate and before terminal retirement.
+/// The scheduler may retain logical progress across collection. Each use
+/// requalifies the original source role and publication before projecting a
+/// route or field. The workspace clears before terminal retirement.
 #[doc(hidden)]
 #[must_use = "a resumable session must resume, transfer, or retire"]
 pub struct PreparedMapUpdateCandidateSemanticWorkspaceIn<C: PinCustody> {
@@ -4457,7 +4454,7 @@ pub struct PreparedMapUpdateCandidateSemanticWorkspaceIn<C: PinCustody> {
 pub type PreparedMapUpdateCandidateSemanticWorkspace =
     PreparedMapUpdateCandidateSemanticWorkspaceIn<Seated>;
 
-/// Inert custody of the unchanged candidate routes, bindings and semantic work.
+/// Inert custody of the unchanged candidate routes and semantic work.
 /// All resident role ordinals and weak publication receipts remain exact.
 #[doc(hidden)]
 pub type PreparedMapUpdateCandidateSemanticWorkspaceTransfer =
@@ -4593,9 +4590,8 @@ pub enum PreparedResidentMapIterationSelection {
 
 /// Source-free terminal run selected from a retained resident map root.
 ///
-/// This retains only source-free selected ordinals and optional weak Store
-/// version receipts. The caller retains the original map root; each selected
-/// entry requalifies that root before projection or import.
+/// This retains only source-free selected ordinals. The caller retains the
+/// original map root; each selected entry requalifies it before projection.
 #[doc(hidden)]
 pub struct PreparedResidentMapIterationRun {
     source: PreparedResidentMapIterationSource,
@@ -7662,7 +7658,7 @@ impl<'owner> LiveB5Source<'owner> {
     }
 
     /// Use the same typed cold boundary for implicit Old roots and exact
-    /// attached Fragment allocations. Binary leases, map origins, and literal
+    /// attached Fragment allocations. Binary leases and literal
     /// areas must never be manufactured as public External roots.
     fn cold_collection_root(
         &self,
@@ -15137,20 +15133,12 @@ thread_local! {
 
 /// One operation-scoped semantic source over a single live resident root.
 ///
-/// The source retains no execution word beyond the lexical owner borrow. It
-/// projects typed resident values on demand. Detached HAMTs follow their
-/// already-prepared immutable semantic forest. Hybrid HAMTs currently expose
-/// only their checked map header; their composite field producer joins later
-/// in the selected yielding workspace. Source construction neither discovers
-/// maps nor clones Store edges.
+/// The source retains no execution word beyond the lexical owner borrow and
+/// projects typed resident and literal values on demand.
 struct LiveRegionSemanticSource<'owner> {
     owner: &'owner RegionSetOwner,
     source: LiveRegionSemanticStorage<'owner>,
     root: ExecutionWord,
-    // OTP's generic internal-hash reader asks for map fields by ordinal.
-    // Materialize only those direct HAMTs once per immutable source loan;
-    // stream-oriented consumers use DirectHamtPairCursor instead.
-
     // This VM's wire identity, read the first time an identity-bearing value
     // needs it. Class, shape and element reads never do (the identity is a
     // dynamic observation, not part of the heap).
