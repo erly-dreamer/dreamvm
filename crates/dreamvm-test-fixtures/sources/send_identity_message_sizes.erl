@@ -6,7 +6,7 @@
 %% total_heap_size after taking the first copy, and a second copy sent after
 %% that report must compare equal to the first.
 -module(send_identity_message_sizes).
--export([run/0, receiver/1, send_copy_boundary/0, send_copy_shapes/0, send_copy_destinations/0, send_copy_traced_self/0, send_copy_self_gates/0, send_copy_self_gates_unconstrained/0]).
+-export([run/0, receiver/1, send_copy_boundary/0, send_copy_shapes/0, send_copy_destinations/0, send_copy_traced_self/0, send_copy_self_gates/0, send_copy_self_gates_unconstrained/0, send_copy_global_fun_two_hops/0]).
 
 run() ->
     P = self(),
@@ -124,6 +124,9 @@ copy_boundary_receiver() ->
 
 
 send_copy_destinations() ->
+    %% Keep collection work outside the matched sender brackets.
+    process_flag(min_heap_size, 65536),
+    erlang:garbage_collect(),
     Payload = list_to_tuple(lists:duplicate(64, 42)),
     Parent = self(),
     Owner = spawn(fun() ->
@@ -149,11 +152,43 @@ send_copy_destinations() ->
     _ = erlang:seq_trace(send, true),
     SeqSelf = send_copy_delta(self(), Payload),
     _ = erlang:seq_trace(sequential_trace_token, []),
+    erase_copy_messages(),
     process_flag(message_queue_data, off_heap),
+    %% A later received signal passes the mode conversion before measuring.
+    self() ! send_copy_barrier,
+    receive send_copy_barrier -> ok end,
     SelfOff = send_copy_delta(self(), Payload),
     process_flag(message_queue_data, on_heap),
     erase_copy_messages(),
     [Active, Priority, Inactive, DeadAlias, DeadPid, SelfOn, SeqSelf, SelfOff].
+
+%% A forwarded list of external funs retains their global identity. Its
+%% seventeen cons cells occupy 34 copied words on both hops.
+send_copy_global_fun_two_hops() ->
+    process_flag(min_heap_size, 65536),
+    erlang:garbage_collect(),
+    Parent = self(),
+    Fun = erlang:make_fun(erlang, abs, 1),
+    Payload = lists:duplicate(17, Fun),
+    Receiver = spawn_opt(fun() ->
+        Parent ! fun_copy_ready,
+        receive 42 -> Parent ! fun_copy_scalar_ready end,
+        receive List ->
+            Scalar = send_copy_measure(Parent, 42),
+            receive fun_copy_forward_ready -> ok end,
+            Compound = send_copy_measure(Parent, List),
+            Parent ! {forwarded, Compound - Scalar}
+        end
+    end, [{message_queue_data, on_heap}, {min_heap_size, 65536}]),
+    receive fun_copy_ready -> ok end,
+    Scalar = send_copy_measure(Receiver, 42),
+    receive fun_copy_scalar_ready -> ok end,
+    Compound = send_copy_measure(Receiver, Payload),
+    First = Compound - Scalar,
+    receive 42 -> Receiver ! fun_copy_forward_ready end,
+    Returned = receive List when is_list(List) -> List end,
+    Second = receive {forwarded, Delta} -> Delta end,
+    [First, Second, lists:all(fun(F) -> F(-9) =:= 9 end, Returned)].
 
 send_copy_delta(Target, Payload) ->
     Scalar = send_copy_measure(Target, 42),

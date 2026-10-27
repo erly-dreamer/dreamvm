@@ -168,6 +168,11 @@ fn send_copy_reductions_follow_live_alias_and_self_placement() {
 }
 
 #[test]
+fn send_copy_retains_global_fun_identity_across_two_hops() {
+    assert_send_copy_oracle("send_copy_global_fun_two_hops", "[0,0,true]");
+}
+
+#[test]
 fn ordinary_trace_keeps_on_heap_self_send_shared() {
     assert_send_copy_oracle("send_copy_traced_self", "[0,true]");
 }
