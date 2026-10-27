@@ -17,10 +17,10 @@ struct DirectFlatMapUpdateView {
     values: Vec<ExecutionWord>,
 }
 
-struct DirectFlatMapUpdateShape {
-    source_word: ExecutionWord,
-    pair_count: usize,
-    keys_tuple: ExecutionWord,
+pub(super) struct DirectFlatMapUpdateShape {
+    pub(super) source_word: ExecutionWord,
+    pub(super) pair_count: usize,
+    pub(super) keys_tuple: ExecutionWord,
 }
 
 impl RegionSetOwner {
@@ -154,16 +154,7 @@ impl RegionSetOwner {
         }
     }
 
-    pub(super) fn flat_map_key_tuple(
-        &self,
-        source_word: ExecutionWord,
-    ) -> Result<Option<ExecutionWord>, PreparedMapUpdateSemanticPlanRejection> {
-        Ok(self
-            .map_update_direct_flat_shape(source_word)?
-            .map(|shape| shape.keys_tuple))
-    }
-
-    fn map_update_direct_flat_shape(
+    pub(super) fn map_update_direct_flat_shape(
         &self,
         source_word: ExecutionWord,
     ) -> Result<Option<DirectFlatMapUpdateShape>, PreparedMapUpdateSemanticPlanRejection> {
