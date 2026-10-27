@@ -1411,6 +1411,12 @@ fn active_writable_large_subwindow_reads_without_pin_and_match_admission_pins() 
     assert!(!writable);
     assert!(!writer_current);
     assert_eq!(pinned_charge, 66);
+    let core = owner.live_header().unwrap();
+    assert_eq!(core.physical_binary_stock.young_words, 66 / BEAM_WORD_BYTES);
+    assert_eq!(
+        core.cold[0].record.binary_lease().policy_credited_words,
+        256 / BEAM_WORD_BYTES
+    );
     assert_eq!(pinned_bytes, bytes);
     assert_eq!(
         owner

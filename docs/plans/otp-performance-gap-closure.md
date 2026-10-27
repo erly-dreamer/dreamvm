@@ -184,12 +184,13 @@ admission through the existing receiver before claiming metadata fairness.
   binary part construction and inline short scans at the actual remaining
   reduction budget. Equality and order BIFs use synchronous paths; ETF uses its
   selected movement fence and accounting owner.
-- Complete S5c lifecycle and removal of the remaining weak `literal_origins`
-  authority across immutable producers, carriers and release. Eligible
-  persistent bindings already copy inherited literals once into a binding-owned
-  Area and preserve that source on lookup. Supported maps participate; a Fun
-  or NativeRecord makes the binding copy-only. Module-literal Areas are a
-  separate producer and do not close this binding-specific acceptance.
+- Complete S5c lifecycle qualification across immutable producers, carriers
+  and release. Resident weak origin rows have no admitted producer and are
+  removed; checked Areas and detached source provenance remain. Eligible
+  persistent bindings copy inherited literals once into a binding-owned Area
+  and preserve that source on lookup. Supported maps participate; a Fun or
+  NativeRecord makes the binding copy-only. Module-literal Areas are a separate
+  producer and do not close this binding-specific acceptance.
 - Complete selected send's semantic copy debit through its original
   sender/receiver transaction.
 - Complete exact map/cold occupancy, shared-root debit and OTP heap geometry,

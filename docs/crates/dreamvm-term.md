@@ -18,8 +18,8 @@ recovery and descriptor mutation remain private. Higher layers read through
 `RegionSetTermRef` and purpose-specific owner operations.
 
 RegionSet uses safe initialized young and old word/start buffers and typed
-cold records. One optional allocator-aware core retains publication geometry,
-weak literal origins and cold storage. Cold records retain stale-reference
+cold records. One optional allocator-aware core retains publication geometry
+and cold storage. Cold records retain stale-reference
 generation separately from Fresh, Survivor or Old allocation age; their kind
 comes from the typed variant. The cold directory keeps stable ordinals across
 Minor collection; its `cold_len` is the directory extent, while occupied count,
@@ -477,12 +477,10 @@ the expanded recipe privately, checks the original message roots against the
 complete inventory, and stages the grown Fragment candidate before replacing
 the owner. A failed stage leaves both the entry and owner unchanged.
 
-Literal origins qualify the exact activation, VM, original Fragment locus and
-surviving resident coordinate. Original subobjects reuse those origins while
-unrelated objects cannot claim them. Imported literal HAMT semantic roots keep
-their original forest and map lineage. Duplicate origin roots reject before
-publication. Weak provenance is not an owner or proof that a resident reference
-still exists.
+Literal Areas qualify the exact activation, VM and original Fragment locus.
+A checked Area binding preserves public subobject identity while its admission
+and owner remain live. Detached values retain source-qualified provenance for
+cross-owner import. An owning copy does not claim the original Area identity.
 
 An import borrows a literal area only after acquiring its move-only admission
 while the exact source is live. Closing new admissions does not revoke a claim
