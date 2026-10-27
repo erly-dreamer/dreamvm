@@ -190,9 +190,6 @@ impl RegionSetTermRef<'_> {
             DescriptorRecordKind::ResidentFlatMap => {
                 self.flat_map_query_bounded(&socket, qualified, key, &mut work)
             }
-            DescriptorRecordKind::HamtMap => {
-                self.hamt_map_query_bounded(&socket, qualified, key, &mut work)
-            }
             _ => Ok(RegionSetInlineMapQuery::Undecided),
         }
     }
@@ -347,83 +344,4 @@ impl RegionSetTermRef<'_> {
         Ok(RegionSetInlineMapQuery::Absent)
     }
 
-    fn hamt_map_query_bounded<Key>(
-        &self,
-        socket: &SocketMessageSource<'_>,
-        qualified: DescriptorReference,
-        key: &Key,
-        work: &mut InlineWork,
-    ) -> Result<RegionSetInlineMapQuery, PersistentMapRejection>
-    where
-        Key: ExactMapKeySemanticSource,
-    {
-        let descriptor = self
-            .owner
-            .project_hamt_descriptor_in_source(qualified, Some(&socket.live.source))
-            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-        let Some(hash) = semantic_hash_bounded(key, key.root_value()?, work)? else {
-            return Ok(RegionSetInlineMapQuery::Undecided);
-        };
-        let hash = MapKeyHash64::from_raw(hash);
-        let overlay = descriptor
-            .origins
-            .map
-            .borrowed_candidates(hash)
-            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-        for index in 0..overlay.len() {
-            let candidate = overlay
-                .get(index)
-                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-            let stored =
-                socket.origin_value(descriptor, *candidate.key(), ResidentMapOriginRole::Key)?;
-            match semantic_values_equal_bounded(
-                socket,
-                stored,
-                key,
-                key.root_value()?,
-                SemanticEquality::Exact,
-                work,
-            )? {
-                None => return Ok(RegionSetInlineMapQuery::Undecided),
-                Some(false) => {}
-                Some(true) => {
-                    let value = socket
-                        .live
-                        .source
-                        .qualify_resident_map_origin(
-                            descriptor,
-                            *candidate.value(),
-                            ResidentMapOriginRole::Value,
-                            RelocationWordLocation::Root(0),
-                        )
-                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                    let word = value
-                        .descriptor
-                        .child(value.offset)
-                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                    return self.owner_value_word(socket, word);
-                }
-            }
-        }
-        let base = descriptor.store.borrowed_candidates(hash)?;
-        for index in 0..base.len() {
-            let candidate = base
-                .get(index)
-                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-            let stored = socket.persistent_value(candidate.key())?;
-            match semantic_values_equal_bounded(
-                socket,
-                stored,
-                key,
-                key.root_value()?,
-                SemanticEquality::Exact,
-                work,
-            )? {
-                None => return Ok(RegionSetInlineMapQuery::Undecided),
-                Some(false) => {}
-                Some(true) => return Ok(RegionSetInlineMapQuery::Present(None)),
-            }
-        }
-        Ok(RegionSetInlineMapQuery::Absent)
-    }
 }
