@@ -5166,7 +5166,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
             }
-        } else if let Err(incident) = self.commit_prepared_selected_send_traces(ordinary, seq_trace)
+        } else if let Err(incident) =
+            self.commit_prepared_selected_send_traces(ordinary, seq_trace.take())
         {
             if self_shared {
                 task.interp.retain_resident_code_mutation_retirement(
