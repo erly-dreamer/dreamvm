@@ -611,6 +611,10 @@ fn selected_send_observation_keeps_original_roles_after_inline_projection() {
     });
     assert_eq!(output.len(), 5);
     let mut copy = session.take_selected_send_copy_observation().unwrap();
+    assert_eq!(copy.role_purpose(0), Some(Ignore));
+    assert_eq!(copy.role_purpose(1), Some(PayloadLitopt));
+    assert_eq!(copy.role_purpose(3), Some(Ordinary));
+    assert_eq!(copy.role_purpose(5), None);
     assert_eq!(
         (0..5).map(|role| copy.role_words(role)).collect::<Vec<_>>(),
         vec![Some(0), Some(7), Some(0), Some(7), Some(0)]

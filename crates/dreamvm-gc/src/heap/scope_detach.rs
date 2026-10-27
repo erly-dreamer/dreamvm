@@ -198,6 +198,12 @@ impl core::fmt::Debug for ProcessSelectedSendCopyObservation {
 }
 
 impl ProcessSelectedSendCopyObservation {
+    /// Frozen copy purpose of one original source role.
+    #[must_use]
+    pub fn role_purpose(&self, role: usize) -> Option<dreamvm_term::SelectedSendCopyRole> {
+        self.purposes.get(role).copied()
+    }
+
     /// Occurrence-expanded fee words for one original input role.
     #[must_use]
     pub fn role_words(&self, role: usize) -> Option<usize> {
