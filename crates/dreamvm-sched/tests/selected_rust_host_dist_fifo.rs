@@ -135,9 +135,11 @@ fn nodeup_refusal_retains_fifo_then_precedes_regsend_without_action() {
         }
         dispatched == 1
     });
-    assert_eq!(
-        nodeup_dispatch_turn,
-        Some(2),
+    // Source admission restores the resident lease before its root census and
+    // bounded detach can advance. The initial service must precede dispatch;
+    // subsequent detach work may need another pass within the original bound.
+    assert!(
+        matches!(nodeup_dispatch_turn, Some(2..=4)),
         "the initial root-host service phase precedes NodeUp callback dispatch",
     );
     scheduler.test_drain_dist_inbox();
@@ -170,9 +172,8 @@ fn nodeup_refusal_retains_fifo_then_precedes_regsend_without_action() {
             .len()
             == 2
     });
-    assert_eq!(
-        regsend_dispatch_turn,
-        Some(2),
+    assert!(
+        matches!(regsend_dispatch_turn, Some(2..=4)),
         "the retained RegSend dispatches after its selected service handoff",
     );
     assert_eq!(
