@@ -85,7 +85,9 @@ Current collection uses the safe RegionSet storage core. Minor
 collection retains old objects and promotes only prior young survivors. The
 direct survivor-prefix ordinal and separate cold allocation age survive
 stopped growth; fresh imports and construction remain young. Full collection
-and hibernation reset retained data to young survivors. Minor retains the
+and hibernation reset ordinary retained data to young survivors, while retained
+attached Fragment allocations remain Fresh and typed Area support follows its
+normal age rules. Minor retains the
 existing Old backing and cold slots while preparing Young survivors and
 promotions. Exact generic root attribution may trace Old graphs separately;
 those query marks do not drive Minor forwarding or retirement.
