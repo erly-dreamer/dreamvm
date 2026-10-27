@@ -4583,7 +4583,12 @@ fn protocol_handles_and_telemetry_are_fixed_without_a_live_registry() {
     // rather than constrained to the previous container representation.
     assert_eq!(std::mem::size_of::<FragmentMagicOwner>(), 64);
     assert_eq!(std::mem::align_of::<FragmentMagicOwner>(), 8);
-    assert_eq!(std::mem::size_of::<FragmentRegistration>(), 16);
+    // The registration retains five scalar charges so final retirement can
+    // debit the original domain without consulting a live registry.
+    assert_eq!(
+        std::mem::size_of::<FragmentRegistration>(),
+        std::mem::size_of::<FragmentVmDomain>() + 5 * std::mem::size_of::<u64>()
+    );
     assert_eq!(
         std::mem::size_of::<FragmentDomainCounters>(),
         (20 + 7) * std::mem::size_of::<AtomicU64>(),

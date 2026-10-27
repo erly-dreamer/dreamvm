@@ -152,10 +152,16 @@ The joined candidate uses safe heap-owned Flat/HAMT nodes, canonical
 node-format Fragment transport and shared immutable literal Areas. Direct,
 Area and Store/Hybrid source roles use the rooted per-role schedule for bounded
 semantic map operations. Direct and Area ETF traversal binds cursors to public
-roots and publication receipts. Map updates, collection, detach/import, unread
-release and ordered queue conversion now reach the selected node and literal
-owners. Focused map, source, SDK and literal-release consumers exercise these
-paths; integrated workspace nextest and release qualification remain open.
+roots and publication receipts. A cold Store descriptor accepted by detach
+discovery still plans an opaque Store manifest that the selected node writer
+cannot publish. Ordinary alias-preserving Fragment import captures joined
+Stores into Direct graphs; its fast path rejects cold descriptors, and the
+message fallback materializes them. Point updates and relocation retain paths
+for existing cold descriptors. Complete the birth and consumer reachability
+audit before deleting those paths or treating the constructed-source failure as
+unreachable. Preserve immutable legacy Fragment map projections, original
+source identity, aliases and bounded work. Integrated workspace nextest and
+release qualification remain open.
 
 Direct detach uses one budgeted session through discovery, copying, validation
 and publication preparation. Native consumers retain its physical work receipt;
@@ -188,10 +194,12 @@ admission through the existing receiver before claiming metadata fairness.
   separate producer and do not close this binding-specific acceptance.
 - Complete selected send's semantic copy debit through its original
   sender/receiver transaction.
-- Delete cold process HAMT and MapOrigin producer families that no admitted
-  production birth can reach. Keep the detached/table `PersistentMapStore`
-  and immutable literal Areas, and move useful semantic coverage to Direct or
-  Area roots.
+- Complete the cold process HAMT and MapOrigin birth audit across ordinary and
+  message imports, point updates and relocation. Close the dangling detach
+  plan and writer boundary for any admitted source, then delete unreachable
+  cold producer and manifest paths. Keep the detached/table
+  `PersistentMapStore`, immutable literal Areas, and original Fragment locus
+  and binding semantics.
 - Complete exact map/cold occupancy, shared-root debit and OTP heap geometry,
   including shared-map and persistent-value stocks.
 - Preserve Flat merge identity for a left-key subset and co-age equal-key

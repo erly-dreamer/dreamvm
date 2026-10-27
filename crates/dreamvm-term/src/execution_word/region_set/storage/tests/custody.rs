@@ -217,12 +217,13 @@ fn detach_session_custody_refuses_foreign_owner_and_resumes_across_threads() {
 }
 
 #[test]
-fn detach_session_custody_storage_must_match_the_converted_source() {
+fn detach_session_custody_receipt_matches_the_converted_owner() {
     let domain = Domain::new();
     let (owner, root) = direct_detach_fixture(&domain);
     let midway = start_midway_detach_session(&owner, &domain.lease, root);
-    let fresh = owner
-        .start_fragment_root_batch_detach(&domain.lease, vec![root])
+    let (other_owner, other_root) = direct_detach_fixture(&domain);
+    let fresh = other_owner
+        .start_fragment_root_batch_detach(&domain.lease, vec![other_root])
         .unwrap();
     assert!(fresh.traversal.as_ref().unwrap().nodes.is_empty());
     let storage_for_midway = midway
@@ -233,13 +234,27 @@ fn detach_session_custody_storage_must_match_the_converted_source() {
     }));
     assert!(
         panicked.is_err(),
-        "populated storage cannot convert an empty session"
+        "storage for one owner cannot convert another owner's session"
     );
+    let same_owner = owner
+        .start_fragment_root_batch_detach(&domain.lease, vec![root])
+        .unwrap();
+    let storage_for_midway = midway
+        .prepare_owner_transfer_storage(&owner, &domain.lease)
+        .unwrap();
+    let transfer = same_owner.into_prepared_owner_transfer(storage_for_midway);
+    let inverse = transfer
+        .prepare_owner_restore_storage(&owner, &domain.lease)
+        .unwrap();
+    let restored = transfer.into_prepared_owner_restore(inverse);
+    assert_eq!(restored.roots, vec![root]);
+    restored.into_cancellation().retire().unwrap();
     midway
         .into_cancellation()
         .retire()
         .expect("midway detach cancellation retires after owner access ends");
     owner.close();
+    other_owner.close();
 }
 
 #[test]

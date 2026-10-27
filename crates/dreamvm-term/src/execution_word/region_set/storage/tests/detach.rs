@@ -505,7 +505,7 @@ fn production_b5_root_batch_detaches_without_source_authority() {
             .retained_temporary_requested_bytes,
         0
     );
-    assert!(detached.report.traversal_work_peak_len >= 2);
+    assert_eq!(detached.report.traversal_work_peak_len, 1);
     assert!(
         detached.report.planner_vec_payload_requested_bytes_peak
             >= detached.report.structural.segment_capacity_requested_bytes as usize
@@ -2886,15 +2886,30 @@ fn literal_area_detach_skips_process_origin_scratch() {
             &[root],
             traversal,
             RegionSetFragmentDetachFaultSelector::default(),
-        )
-        .unwrap();
+        );
         assert!(source.literal_origins.is_empty());
-        assert!(prepared.literal_origins.is_empty());
+        if runtime_nodes == 0 && selected.is_none() {
+            assert!(matches!(
+                prepared,
+                Err(RegionSetFragmentDetachRejection::UnsupportedFamily(
+                    TermFamily::Immediate
+                ))
+            ));
+            assert_eq!(owner_projection_state(&owner), before);
+            continue;
+        }
+        let prepared = prepared.unwrap();
+        let origins = usize::from(selected.is_some() && !copy_literals);
+        assert_eq!(prepared.literal_origins.len(), origins);
+        assert_eq!(
+            prepared.accounting.literal_origin_metadata_requested_bytes,
+            origins * size_of::<DetachedModuleLiteralOrigin>()
+        );
         assert_eq!(
             prepared
                 .accounting
                 .literal_origin_metadata_requested_allocations,
-            0
+            origins
         );
         assert_eq!(owner_projection_state(&owner), before);
     }

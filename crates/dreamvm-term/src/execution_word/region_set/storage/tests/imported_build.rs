@@ -7641,6 +7641,7 @@ fn persistent_write_detach_rebinds_value_and_copies_key_binary_origin() {
     let mut session = owner
         .start_persistent_term_root_batch_detach(&domain.lease, vec![original[0], original[0]])
         .unwrap();
+    finish_fragment_detach_session_for_test(&owner, &domain.lease, &mut session);
     let copied = owner
         .finish_fragment_root_batch_detach(&domain.lease, &mut session)
         .result

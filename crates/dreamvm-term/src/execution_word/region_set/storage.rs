@@ -21421,9 +21421,13 @@ impl RegionSetFragmentDetachPublication {
     }
 }
 
-/// Empty detach conversion buffers. This grants no root or heap authority.
+/// Allocation-free conversion receipt for the original owner publication.
+/// This grants no root or heap authority and contains no session buffers.
 #[doc(hidden)]
-pub struct RegionSetFragmentDetachSessionStorage<D: PinCustody>(PhantomData<D>);
+pub struct RegionSetFragmentDetachSessionStorage<D: PinCustody> {
+    identity: RegionRootScanIdentity,
+    _custody: PhantomData<D>,
+}
 
 #[doc(hidden)]
 pub type RegionSetFragmentDetachSessionOwnerTransferStorage =

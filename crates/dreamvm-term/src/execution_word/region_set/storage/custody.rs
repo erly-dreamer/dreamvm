@@ -781,7 +781,9 @@ impl<C: PinCustody> RegionSetFragmentDetachSessionIn<C> {
         Ok(())
     }
 
-    /// Validate, then admit empty storage for the destination side `D`.
+    /// Validate, then admit a receipt for the destination side `D`.
+    /// Sessions of the same publication can exchange receipts because
+    /// conversion moves their state without allocating or reshaping buffers.
     pub(super) fn custody_storage<D: PinCustody>(
         &self,
         owner: &RegionSetOwner,
@@ -789,14 +791,20 @@ impl<C: PinCustody> RegionSetFragmentDetachSessionIn<C> {
     ) -> Result<RegionSetFragmentDetachSessionStorage<D>, RegionSetSemanticWorkspaceTransferRejection>
     {
         validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
-        Ok(RegionSetFragmentDetachSessionStorage(PhantomData))
+        Ok(RegionSetFragmentDetachSessionStorage {
+            identity: self.identity.clone(),
+            _custody: PhantomData,
+        })
     }
 
     pub(super) fn into_custody(
         self,
         storage: RegionSetFragmentDetachSessionStorage<C::Other>,
     ) -> RegionSetFragmentDetachSessionIn<C::Other> {
-        let RegionSetFragmentDetachSessionStorage(_) = storage;
+        assert!(
+            self.identity.same_publication(&storage.identity),
+            "detach custody storage belongs to its original owner publication"
+        );
         let Self {
             identity,
             roots,
@@ -863,7 +871,7 @@ impl RegionSetFragmentDetachSession {
         self.custody_storage(owner, lease)
     }
 
-    /// Admit empty inverse buffers while the complete source remains intact.
+    /// Admit an inverse receipt while the complete source remains intact.
     ///
     /// # Errors
     /// Returns allocation, lease, publication or pin refusal without consumption.
@@ -879,10 +887,10 @@ impl RegionSetFragmentDetachSession {
         self.custody_storage(owner, lease)
     }
 
-    /// Convert the unchanged source with its preadmitted buffers.
+    /// Convert the unchanged source with its preadmitted receipt.
     ///
     /// # Panics
-    /// Panics if source shape differs from the prepared buffers.
+    /// Panics if the receipt names a different owner publication.
     #[doc(hidden)]
     pub fn into_prepared_owner_transfer(
         self,
@@ -922,10 +930,10 @@ impl RegionSetFragmentDetachSessionTransfer {
         self.validate_custody(owner, lease)
     }
 
-    /// Convert the unchanged source with its preadmitted buffers.
+    /// Convert the unchanged source with its preadmitted receipt.
     ///
     /// # Panics
-    /// Panics if source shape differs from the prepared buffers.
+    /// Panics if the receipt names a different owner publication.
     #[doc(hidden)]
     pub fn into_prepared_owner_restore(
         self,

@@ -5989,16 +5989,39 @@ fn persistent_binding_forest_routes_raw_maps_without_replacing_original_heads() 
         assert!(forest.roots[1].same_storage(&original));
         let store = forest
             .borrowed_fragment_map_store(&original, locus)
-            .unwrap()
             .unwrap();
-        assert_eq!(store.len(), 40);
-        assert!(matches!(
-            forest.root_value_at(1).unwrap(),
-            SemanticValue::Object(PreparedSemanticObject::Map(SemanticMapLocation::Store(_)))
-        ));
+        if shape == FragmentObjectShape::FlatMap {
+            assert_eq!(store.unwrap().len(), 40);
+            assert!(matches!(
+                forest.root_value_at(1).unwrap(),
+                SemanticValue::Object(PreparedSemanticObject::Map(SemanticMapLocation::Store(_)))
+            ));
+            assert_eq!(forest.fragment_map_store_overrides.len(), 1);
+            assert_eq!(forest.nested_stores.len(), 1);
+        } else {
+            assert!(store.is_none());
+            assert!(matches!(
+                forest.root_value_at(1).unwrap(),
+                SemanticValue::Object(PreparedSemanticObject::Map(
+                    SemanticMapLocation::Fragment { .. }
+                ))
+            ));
+            for (index, &(key, value)) in pairs.iter().enumerate() {
+                let (actual_key, actual_value) = forest
+                    .plan
+                    .borrowed_fragment_map_pair(&original, locus, index)
+                    .unwrap();
+                assert!(
+                    matches!(actual_key.decode().unwrap(), DecodedFragmentStorageWord::Small(actual) if actual == key)
+                );
+                assert!(
+                    matches!(actual_value.decode().unwrap(), DecodedFragmentStorageWord::Small(actual) if actual == value)
+                );
+            }
+            assert!(forest.fragment_map_store_overrides.is_empty());
+            assert!(forest.nested_stores.is_empty());
+        }
         assert!(persistent_literal_area_words(&forest).unwrap().is_some());
-        assert_eq!(forest.fragment_map_store_overrides.len(), 1);
-        assert_eq!(forest.nested_stores.len(), 1);
         drop(original);
         assert!(probe.upgrade().is_some());
         drop(forest);
@@ -6273,31 +6296,27 @@ fn persistent_binding_raw_store_children_keep_the_original_fragment_loci() {
     let (root, probe) = domains.nested_structural_map_chain(FragmentObjectShape::HamtMap, 3);
     let original = root.clone();
     let forest = PersistentSemanticForest::from_persistent_binding_roots(small(1), root).unwrap();
-    assert_eq!(forest.fragment_map_store_overrides.len(), 3);
-    for ((owner, locus), store) in forest.fragment_map_store_overrides.iter() {
-        let backing = forest.fragment_edges[owner.0].semantic_backing().unwrap();
-        let fields = backing.structural_map_projection(*locus).unwrap();
-        let (_, original_value) = fields.pair(0).unwrap();
-        let entry = forest.nested_stores[*store]
-            .store()
-            .map
-            .iter()
-            .next()
+    assert!(forest.fragment_map_store_overrides.is_empty());
+    let backing = forest.fragment_edges[0].semantic_backing().unwrap();
+    let mut locus = original.resolve_fragment().unwrap().unwrap();
+    for index in 0..3 {
+        let (_, original_value) = backing
+            .structural_map_projection(locus)
+            .unwrap()
+            .pair(0)
             .unwrap();
+        let (_, selected_value) = forest
+            .plan
+            .borrowed_fragment_map_pair(&original, locus, 0)
+            .unwrap();
+        assert_eq!(selected_value, original_value);
         match original_value.decode().unwrap() {
             DecodedFragmentStorageWord::Local(reference) => {
-                let expected = backing.resolve_reference(reference).unwrap();
-                assert_eq!(entry.value().resolve_fragment().unwrap().unwrap(), expected);
-                assert!(entry.value().shares_fragment_backing_with(&original));
+                assert!(index < 2);
+                locus = backing.resolve_reference(reference).unwrap();
             }
             DecodedFragmentStorageWord::Small(value) => {
-                assert_eq!(
-                    entry
-                        .value()
-                        .as_inline()
-                        .and_then(PortableImmediate::as_small),
-                    Some(value)
-                )
+                assert_eq!((index, value), (2, 91));
             }
             _ => panic!("the original chain contains only a map or its terminal scalar"),
         }

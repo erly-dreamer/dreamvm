@@ -7621,6 +7621,23 @@ fn persistent_detach_keeps_small_flat_geometry_and_order() {
     }
 }
 
+fn finish_detach_discovery_for_test(
+    owner: &RegionSetOwner,
+    lease: &SchedulerTermLease,
+    session: &mut RegionSetFragmentDetachSession,
+) {
+    for _ in 0..16_384 {
+        if region_set_detach_traversal_complete(session.traversal.as_ref().unwrap()) {
+            return;
+        }
+        owner
+            .advance_fragment_root_batch_detach(lease, session)
+            .result
+            .unwrap();
+    }
+    panic!("detach discovery did not remain bounded");
+}
+
 fn check_flat_map_head_detach(
     pair_count: usize,
     child_first: bool,
@@ -7869,6 +7886,7 @@ fn check_flat_map_head_detach(
         let mut ordinary_session = sender
             .start_fragment_root_batch_detach(&domain.lease, cohort.clone())
             .unwrap();
+        finish_detach_discovery_for_test(&sender, &domain.lease, &mut ordinary_session);
         assert!(
             ordinary_session
                 .traversal
@@ -7889,6 +7907,7 @@ fn check_flat_map_head_detach(
         .start_persistent_term_root_batch_detach(&domain.lease, cohort)
         .unwrap();
     if check_private_roots {
+        finish_detach_discovery_for_test(&sender, &domain.lease, &mut session);
         assert!(
             session
                 .traversal
@@ -7905,6 +7924,7 @@ fn check_flat_map_head_detach(
         assert_eq!(persistent_declared, persistent_observed);
     }
     if literal_descendant {
+        finish_detach_discovery_for_test(&sender, &domain.lease, &mut session);
         let source_raw = session.roots[raw_ordinal];
         let node = session
             .traversal
@@ -9030,12 +9050,12 @@ fn direct_and_nested_literal_hamt_snapshots_survive_collection() {
         .enable_admission()
         .unwrap();
 
-    let direct_pair_count = 34;
+    let direct_pair_count = 33;
     let fragments = HamtFragmentDomain::new(&domain.vm);
     let bytes: Arc<[u8]> = Arc::from(vec![0_u8; 1]);
     let (mut direct_owner, mut direct_root) =
         point_validation_direct(&domain, &fragments, "small", &bytes, 1);
-    let direct_exact_pairs = (0..33)
+    let direct_exact_pairs = (0..32)
         .map(|key| (key as i64, key as i64))
         .chain([(1_000, 7)])
         .map(|(key, value)| {

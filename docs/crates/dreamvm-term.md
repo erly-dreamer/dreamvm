@@ -469,11 +469,16 @@ component. Combined mailbox, collector-adapter and runtime qualification remains
 required before
 this selected area release is accepted as complete.
 The legacy Fragment Hamt/MapOrigin graft test manually ages a record; it does
-not establish an admitted production Old-to-Young edge. The current producer
-audit finds no cold process HAMT birth. Remove those unreachable families and
-audit real direct-field, NativeRecord, Fun and MatchContext grafts before
-removing conservative Old traversal. A barrier needs an actual admitted writer,
-not just a private signature. Resident retired-literal relocation retains its
+not establish an admitted production Old-to-Young edge. Detach discovery for a
+constructed cold Store descriptor still plans an opaque map manifest that the
+selected output writer cannot publish. Ordinary alias-preserving imports capture
+joined Stores into Direct graphs; point updates and relocation can retain or
+replace an existing cold descriptor. Finish the birth and consumer reachability
+audit and close detach for every admitted source before deleting the cold
+families. Preserve bounded work, root refresh, aliases and refusal. Audit actual
+direct-field, NativeRecord, Fun and MatchContext grafts
+before removing conservative Old traversal. A barrier needs an actual admitted
+writer, not just a private signature. Resident retired-literal relocation retains its
 Major-then-Old purpose; unread Message copies keep separate Fragment placement
 and their successful prefix on refusal.
 Resource and MagicRef original-area census counts each shell once, independent
