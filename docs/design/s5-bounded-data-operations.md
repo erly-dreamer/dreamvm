@@ -246,20 +246,19 @@ the binary search family at its loop factor (`erl_bif_binary.c:1470-1535`).
   (`collection.rs:1135-1149`). The cost is replacement and O(old) work, and the
   observable divergence comes from the policy arithmetic (1.3), not from a
   missing promotion.
-- **An old section is not stable old storage.** B5's old offset depends on
-  young capacity, and its base can move on growth. Part D replaces this
-  coupling because OTP can admit Minor while independently growing young.
-- **Resident flat maps are not limited to 32 pairs.** The 66-entry maps of the
-  [inline map query record](../perf/runs/inline-map-query-2026-10-18.md) are
-  `ResidentFlatMap` descriptors, so a flat map and a HAMT map of the same size
-  and contents can meet in one relation. OTP never sees that pair. Part A
-  handles it explicitly.
+- **Minor preserves the existing Old backing.** It retains the Old direct
+  buffer and cold storage while preparing Young survivors and promotions.
+  Minor still traces Old objects and cold records conservatively; removing
+  that traversal remains part of the Young-only collection cut.
+- **Legacy immutable flat maps can exceed 32 pairs.** A retained Fragment can
+  preserve a wide flat map even though current resident builders select direct
+  Flat or HAMT nodes. Relations must handle both sources.
 
 ## 2. Invariants
 
 | # | Invariant | Evidence | Holds today? | Needs |
 | --- | --- | --- | --- | --- |
-| R1 | Everything a relation reads is immutable while it reads: process direct and cold objects, activated literal Fragments, persistent map stores, binary windows. | Process storage moves or mutates only through `&mut RegionSetOwner` (S2 J1). Literal state is immutable after activation (`ActivatedModuleLiteralState`, `crates/dreamvm-term/src/execution_word/term_domain/module_literal.rs:192-200`). HAMT stores and semantic forests are `Arc`-shared and persistent (`HamtDescriptor`, `storage.rs:982-1000`). A writable binary's published window stays fixed while later epochs append past it (`ResidentBinaryLeaseDescriptor`, `storage.rs:694-706`). | Yes | S2 segment for the borrow |
+| R1 | Everything a relation reads is immutable while it reads: process direct and cold objects, activated literal Fragments, persistent map stores, binary windows. | Process storage moves or mutates only through `&mut RegionSetOwner` (S2 J1). Literal state is immutable after activation (`ActivatedModuleLiteralState`, `crates/dreamvm-term/src/execution_word/term_domain/module_literal.rs:192-200`). Resident maps use Direct Flat or HAMT nodes; literal Areas and detached Store semantic forests retain immutable owners. A writable binary's published window stays fixed while later epochs append past it (`ResidentBinaryLeaseDescriptor`, `storage.rs:694-706`). | Yes | S2 segment for the borrow |
 | R2 | A relation allocates nothing in the heap and runs inside one segment borrow. | The kernel is a function of `&RegionSetSegment` and `&mut RelationStack`; the borrow checker ends it before any `owner_mut` (S2 4.1). | By construction | Existing S2 segment |
 | R3 | Map field order is canonical per representation. Production flat maps are canonical at build; HAMT iteration order is a function of the key set. | `FlatMapPhysicalOrder::RetainedLifecycleOrder` is test-only (`storage.rs:869-877`). The HAMT preserves OTP iteration and collision order (ADR 0049, "Every valid BEAM graph remains admissible"). | Yes | Property test 8.3 |
 | R4 | Terms are acyclic. | Construction writes only words that already exist (S2 J6). `update_record` copies (`crates/dreamvm-interp/src/dispatch/records.rs:755-761`); no in-place tuple update exists. | Yes | Debug assertion, property test |
@@ -291,11 +290,10 @@ Scalar equivalence uses the existing precise integer/float comparison.
 The cut does not require the proposed native stack, scheduler scratch, or
 fence work. Runtime map queries retain their existing consumers.
 
-HAMT and Hybrid equality borrows physical entries and probes overlay then
-base using stored hashes. Different Hybrid partitions can compare equal.
-Mixed arrays and HAMTs hash each array key once through the existing semantic
-hash law. Canonical Fragment schedules remain qualified by each actual
-borrowed root and enclosing publication plan; raw Fragment field order is
+HAMT equality borrows the selected Direct or literal-Area entries and probes
+with the canonical semantic hash. Mixed flat and HAMT sources hash each flat
+key once through the same semantic law. Canonical Fragment schedules remain
+qualified by each actual borrowed root and enclosing publication plan; raw Fragment field order is
 never inferred. Collision comparisons and retry use explicit frames.
 
 The order consumer cut covers the four ordering operators, `min`, `max`,
@@ -304,9 +302,9 @@ and applied calls. It reuses the borrowed equality sources with a separate
 private iterative loop. Exact key order and arithmetic value order travel
 with pending pairs. All keys compare before any values, and a compound map
 key remains exact throughout its graph. Canonical indexed pairs use their
-existing semantic field schedules. Unordered Store and Hybrid maps gather
-borrowed coordinates once and merge-sort with comparisons on that same
-stack, including nested map keys. Wide resident Flat maps borrow physical
+existing semantic field schedules. Unordered immutable Store and Fragment maps
+gather borrowed coordinates once and merge-sort with comparisons on that same
+stack, including nested map keys. Wide Flat maps borrow physical
 child words under the same source loan and normalize only the atom run once;
 other key families retain their canonical order. This avoids repeated
 canonical-field projection and keeps local scratch fallible. It adds no
@@ -378,7 +376,7 @@ Pid | Port | Ref | MagicRef              identity descriptors (local internal id
                                          wire identity fetched lazily, S2 J7)
 Fun { header, env }                      fun descriptor, children as words
 FlatMap { pairs }                        canonical key/value children
-Hamt { store }                           immutable store plus resident origin overlay
+Hamt { root }                            Direct or literal-Area map and typed links
 NativeRecord { header, fields }
 ```
 
@@ -694,26 +692,13 @@ enum EncodeFrame {
 ```
 
 This is a state-shape sketch, not a selected enum size or a new cursor
-registry. A HAMT cursor must own inert traversal progress and rejoin its
-original immutable store on resume; it cannot retain a borrowed iterator.
-The current HAMT provider can also own detached base entries whose children
-have no process execution word. Those values retain the original resident
-map word and the provider's physical entry checkpoints. A Fragment child
-keeps its resolved physical coordinate under that same entry and publication
-plan; ordinary tuple and list depth does not extend the Store route. Only
-entering a nested Store adds another checkpoint. No Fragment word is cast to
-an execution word, and these coordinates retain neither a backing owner nor
-a borrowed source. Each slice reconstructs its reader from the fenced map.
-Ordinary maps emit original flat key arrays forward and physical HAMT routes
-in reverse. A resident hybrid merges its disjoint Store and overlay heads by
-original route hashes, using exact key comparison only for a hash collision.
-Physical Store checkpoints remain distinct from ordinary flat-lineage
-snapshots and rejoin through the same explicit physical view. An activated
-Fragment map borrows its already published Store from the original semantic
-forest. If that HAMT has retired and only the immutable Fragment pair array
-remains, the array is the current provider, including its already published
-flat loader order where present. Canonical semantic schedules do not become
-physical traversal order, and the encoder retains no retired HAMT graph.
+registry. A HAMT cursor owns inert traversal progress and rejoins its original
+Direct or literal-Area map on resume; it cannot retain a borrowed iterator.
+Each slice reconstructs its reader from the fenced map. Ordinary maps emit
+original flat key arrays forward and physical HAMT routes in reverse. Immutable
+Fragment and detached Store consumers retain their own source-qualified
+coordinates and owners. No Fragment word is cast to an execution word.
+Canonical semantic schedules do not become physical traversal order.
 Ordinary encoding and size-only traversal stream the original cursor one
 pair at a time, keeping only the active key/value and nested frames. A paid
 pending bitmap entry survives a real trap without provider replay; its key
@@ -741,8 +726,8 @@ cases retain exact reduction assertions; randomized cases require equivalent
 bytes and source-correct selected work and trap rules.
 
 Internal map work counts newly entered actual bitmap containers, excluding
-the logical head already charged by its term visit. Provider heads, resident
-origin-overlay bookkeeping, collisions, checkpoint rejoin lookups add no OTP debit. DREAM's routing hash explicitly
+the logical head already charged by its term visit. Provider heads, collisions
+and checkpoint rejoin lookups add no OTP debit. DREAM's routing hash explicitly
 has no cross-VM OTP bit contract, so a fixed same-input HAMT-node reduction
 total is not established. This is a qualified current-physical-work rule,
 not a fabricated OTP topology or a global exact-reduction claim. Stable
@@ -761,8 +746,9 @@ real work trap exhausts its original invocation allowance, exactly once.
 
 The writer is unchanged: `dreamvm_etf::SelectedEtfEncodeStream` writes off
 heap, so encoding never grows the heap. Large bignum limbs are copied into the
-stream directly from the descriptor. HAMT iteration holds an immutable store
-cursor. `MapDrain` and `MapEmit` with their map snapshots, `ListScan` and its
+stream directly from the descriptor. HAMT iteration rejoins the retained
+Direct or literal-Area map through its source-free cursor. `MapDrain` and
+`MapEmit` with their map snapshots, `ListScan` and its
 `Vec<YieldingRootId>`, and the per-value `etf_term_class` owner re-entry are
 deleted for this consumer. List sizing and byte eligibility retain a source
 word, tail cursor and count, then emit from the unmoved list; they need no
@@ -956,9 +942,10 @@ Root-filtered unread observation still performs the exact
 combined-minus-ordinary reachability query. Current census coverage is limited to direct objects, normalized
 BigInts, two-word Floats, ordinary Ref/PID/Port identities, Fun, FlatMap and
 owned BinaryLease shells. Borrowed literal leases and literal-reachable
-descendants contribute zero. MagicRef, Resource, MatchContext, MapOrigin,
-NativeRecord and HAMT records remain uncharged here; this is not complete OTP
-heap accounting. The preserved census is its test and replacement-publication
+descendants contribute zero. MagicRef, Resource, MatchContext and NativeRecord
+cold records remain uncharged here. Direct HAMT allocations contribute to the
+selected current census, but their complete sharing-aware semantic accounting
+remains open. This is not complete OTP heap accounting. The preserved census is its test and replacement-publication
 oracle. These stocks do not remove conservative Old tracing or make the
 replacement Minor collector young-only.
 
@@ -968,12 +955,9 @@ unreachable Old garbage and therefore removes Old relocation from the commit,
 not the O(old) traversal or Old semantic and binary-lease charges. Full and
 Hibernate retain their replacement collection paths.
 
-The old unread MapOrigin regression manually ages a legacy cold record. It
-proves that the private graft writer can change that constructed record, not
-that current admitted producers create an Old-to-Young edge. The current
-production audit finds no cold process HAMT birth; remove the unreachable
-families and audit actual direct-field, NativeRecord, Fun and MatchContext
-Message/Fragment writers before choosing a barrier.
+Audit actual direct-field, NativeRecord, Fun and MatchContext
+Message/Fragment writers before choosing a barrier. Preserve the committed
+prefix on refusal and qualify literal release and retained carrier ages.
 
 The candidate now passes per-entry committed placement and selected carrier
 receipts to collection. Requested on-heap incorporation and effective admission
@@ -1005,9 +989,9 @@ The selected current core has:
 
 The existing weak `literal_origins` move unchanged into the core while their
 current producers and readers remain active. Physical Old-preserving Minor
-retains those origins, semantic graphs, HAMT Store/overlay ownership and
+retains those origins, resident Direct map nodes, literal-Area bindings and
 logical work receipts while keeping stable cold ordinals and separately
-enumerating Young slots. Full and Hibernate retain replacement collection.
+enumerating Young slots. Detached and table Stores retain their separate owners. Full and Hibernate retain replacement collection.
 There are no promotion chunks or new per-node custody records.
 
 Young replacement never resizes the existing old buffers. Cold words name a
@@ -1232,7 +1216,6 @@ Every place DREAM could write a reference into an existing object:
 | Destructive tuple update the compiler emits on fresh tuples | Not emitted by DREAM's lowering; OTP's JIT restricts its in-place form to tuples above the high-water mark | `erl_gc.c:578-582` |
 | Flat-map merge reuses map2 and adopts map1's literal keys tuple | No young keys edge is allowed: admit and age the complete literal source cohort with the existing target before changing its keys word, preserving map2's identity | OTP 29.0.5 `erl_map.c::flatmap_merge` mutates `mp2->keys` when map1 has literal keys and map2 wins; abandoned process keys remain occupied until their next collecting generation |
 | HAMT point update | Must not: a new map version shares original off-path nodes and owns the changed path | Selected Direct/Area writers preserve typed private links; property 8.4 qualifies age and shared interiors |
-| Legacy Fragment Hamt/MapOrigin graft | A manually aged test record permits the write; no admitted cold-HAMT birth is identified | Delete unreachable cold-map families; this fixture alone does not require a runtime barrier |
 | Admitted unread direct-field, NativeRecord, Fun and MatchContext grafts | Requires a producer/age audit before Old traversal is removed | Follow actual Message/Fragment publication, conversion and release in `storage/unread_literals.rs`; preserve the copy purpose and committed prefix on refusal |
 | Process dictionary, mailbox, exception, apply, trace, yielding slab, deferred builders, native frame records | Roots, not heap objects | G4 |
 | Literal areas | Immutable (L1) | |
@@ -1241,9 +1224,8 @@ Any later mutation point must either keep its target young or be listed here
 with a remembered-set entry in the same change; property 8.4 runs every
 mutation-point operation followed by a forced minor and a fresh-copy check.
 Physical Old preservation retains the conservative trace today. Young-only
-Minor needs an audit of actual admitted writers; a synthetic legacy edge does
-not select a remembered set. Close a demonstrated edge at its producer or use
-a narrowly qualified field rule.
+Minor needs an audit of actual admitted writers. Close a demonstrated edge at
+its producer or use a narrowly qualified field rule.
 
 #### 3.4.6 The OTP geometry model
 
@@ -1267,8 +1249,9 @@ struct OtpHeapGeometry {
 The inputs must cover every actually occupied OTP-charged allocation, with
 its original sharing, generation and Heap/Fragment placement. The current ordinary observation reads committed selected-family stock in
 O(1), with a separate census for root-filtered and replacement observations.
-Resident direct map allocations have semantic extents; cold Hamt/Store backing
-and other uncovered cold families still need complete sharing-aware accounting.
+Resident Direct map allocations have semantic extents; shared map allocations
+and uncovered cold families still need complete sharing-aware accounting.
+Detached and table Store ownership remains separate.
 Do not restore a whole-heap walk in the ordinary stock consumer.
 
 | Geometry input | Current size/ownership evidence and required coverage |
@@ -1336,15 +1319,13 @@ Typed allocation coordinates distinguish public values from private HAMT
 heads, bitmap containers, collision tuples and leaf links. Collection skips
 raw controls and preserves kinds during forwarding. Ordinary cohort transfer
 uses one source-allocation memo across roots; Message copy keeps its
-occurrence-expanded purpose. These selected format consumers are implemented
-in the candidate. Complete their semantic accounting and lifecycle checks,
-then delete the unreachable process HamtDescriptor/MapOrigin family.
+occurrence-expanded purpose. These selected format consumers are implemented. Complete their semantic
+accounting and lifecycle checks.
 
 Young-only Minor must stop at bounded Old coordinates before payload projection,
 retain committed Old stock and inspect only roots, Young allocations and any
 actually required field patches. A Fresh root may share independently matured
-interiors. Retaining whole previous versions, an Old-root-only descriptor test,
-a second accounting trie or a new per-node Arc-age authority does not close
+interiors. Retaining whole previous versions, a second accounting trie or a new per-node Arc-age authority does not close
 that boundary. The [term scope](../crates/dreamvm-term.md) describes the selected
 physical owner; the [performance plan](../plans/otp-performance-gap-closure.md)
 owns the remaining semantic and collector cut.
@@ -1946,8 +1927,8 @@ preparation and contain destructor panic; roots, ages, source custody and
 publication stay unchanged. Release acknowledges only after actual source/heap
 completion. No new Old Arc-owner chain is part of the selected implementation.
 Reject interior, vacant and wrong-kind old roots without mutation. Reject mismatched
-expected generations on binary-window and overlay coordinates that actually
-carry them; ordinary external root words carry no generation. Include
+expected generations on binary-window and qualified literal-Area coordinates
+that carry them; ordinary external root words carry no generation. Include
 off-heap unread growth, shared roots, both queue-mode transitions and receive
 after repeated collections. A missed old-to-young edge shows as
 a dangling or changed root after a minor. The oracle is test scaffolding and
@@ -2020,10 +2001,8 @@ Remaining outcomes are:
   require zero Old object-word and cold-child visits, bounded shallow checks,
   property and fault coverage, Miri, and pinned-OTP differentials.
 
-The old MapOrigin regression manually aged a legacy record and does not prove
-a production Old-to-Young edge. Remove unreachable cold-map paths and audit
-actual direct-field, NativeRecord, Fun and MatchContext graft producers before
-choosing a narrow barrier. Do not infer young-only completion from preserved
+Audit actual direct-field, NativeRecord, Fun and MatchContext graft producers
+before choosing a narrow barrier. Do not infer young-only completion from preserved
 Old buffers, current root-range queries or partial committed stocks.
 
 ## 10. Expected gain

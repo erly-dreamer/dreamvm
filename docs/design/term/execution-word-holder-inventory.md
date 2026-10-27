@@ -173,15 +173,15 @@ descriptors use `ImmutableChildren::Fragment` or
 co-located in the descriptor's exact recorded owner; a descriptor cannot pair
 the range with another owner or recover it globally. No descriptor payload may
 contain `Term`, `OffHeapTerm`, `Any`, or a direct process pointer. HAMT maps use
-a detached-only `PersistentMapStore` whose keys and values retain portable
-immediates, independently retireable sealed Fragment roots including flat
-maps, or opaque direct same-VM nested Store roots. Its semantic
+Direct Flat or HAMT process nodes and shared immutable literal Areas. Detached
+and table `PersistentMapStore` keys and values retain portable immediates,
+independently retireable sealed Fragment roots, or exact same-VM nested Store
+roots. Its semantic
 adapter admits joined legacy Resource identity through a pointer-only borrow,
 joined local MagicRef identity through a copied numeric-only view, and ordinary
 External identity through a lifetime-bound metadata view. A
-bit-only joined binary view and neutral complete-manifest lease census expose
-neither the binary owner nor generation policy; the B5 HAMT descriptor supplies
-that policy. The Store adds
+bit-only joined binary view exposes neither the binary owner nor generation
+policy. Resident binary leases retain their own generation policy. The Store adds
 no additional `ResourceRef` edge or direct per-Magic payload edge; the Store
 retains each only through its existing Fragment backing and manifest. External
 MagicRef provenance rejects during complete semantic validation before
@@ -194,11 +194,9 @@ ownerless representation lineage: Flat versions retain physical ordinals,
 while HAMT versions derive current semantic order. Private whole-Store
 comparison and mixed direct or Fragment map-key semantics use one iterative
 operation-scoped engine. It prepares each transient schedule once, accounts
-and clears transient Store and Fragment edges, retains only selected-key
-ownerless schedules across the bulk latch, and retains no transient schedule,
-Store, or VM edge after returning. One shared transitive census
-deduplicates Store, physical HAMT allocation, and Fragment identities while
-counting independent manifest leases separately. Final nested retirement
+and clears transient Store and Fragment edges after returning. Store graph
+observations qualify nested owners and independent manifest leases without
+supplying resident map custody. Final nested retirement
 consumes the HAMT graph through one safe worklist and does not recurse through
 Store owners. A persistent key and independently replaceable value cannot
 share one backing or manifest-retirement unit. Multi-root storage is limited
@@ -259,7 +257,7 @@ execution holder or an `OffHeapTerm` wrapper.
 | `ProcessImpl` dictionary, exception, pending apply, yielding BIF, caught stacktrace, and pending exception | These fields retain `Term`, `Exception`, or continuations whose own fields contain terms. The interpreter's `gc_root_authorities` split enumerates them. | `ExecutionWord` fields named by `RootInventory`; yielding words live in the interpreter-owned generational slab and continuations retain only `YieldingRootId` values. Other owner-only state remains behind typed authorities. | V1a converts the complete arbitrary-term state and proves every lifecycle variant. |
 | `ProcessImpl::resident_persistent_term` | The selected interpreter retains one generation-stamped operation, destination, exact call owner, and bounded source, snapshot, measurement, or result state across scheduler slots. | One `ResidentPersistentTermDetach` root category covers the live words in an operation-derived `[key]` or `[key, value]` cohort detach. Every nonterminal stage retains the same request. Point mutation consumes a prevalidated target and has an infallible post-table publication tail. | This boundary has no per-argument detach lane or raw source word. Success, `badarg`, fatal containment, and process teardown each consume the holder once; hibernate requires it to be empty. |
 | `ProcessImpl::selected_trace_pattern_compile` | The selected interpreter retains one generation-stamped trace-pattern plan and its bounded source-detach or compiler state across scheduler slots. | One `ResidentTracePatternDetach` root category covers the live X1-derived source cohort until the owned compiler consumes it. Collection refreshes the session, and the registry remains unchanged until compilation and generation revalidation succeed. | This boundary has no raw X1 source installer or synchronous scheduler detach. Publication, rejection, fatal containment, and teardown consume the holder once; hibernate requires it to be empty. |
-| `ProcessImpl::resident_lexical_semantic` | The selected interpreter retains ordinary pair or hash operands and admitted Hybrid descendants while their bounded semantic operation spans slots. | One `ResidentLexicalSemantic` root category owns those words beside a source-free semantic workspace. Running collection rewrites the roots and refreshes publication-relative bindings without replaying the schedule. | Every value, branch, exception, service failure, cancellation, and process terminal clears the holder once; hibernate requires it to be empty. |
+| `ProcessImpl::resident_lexical_semantic` | The selected interpreter retains ordinary pair or hash operands and admitted Direct or literal-Area descendants while their bounded semantic operation spans slots. | One `ResidentLexicalSemantic` root category owns those words beside a source-free semantic workspace. Running collection rewrites the roots and refreshes publication-relative bindings without replaying the schedule. | Every value, branch, exception, service failure, cancellation, and process terminal clears the holder once; hibernate requires it to be empty. |
 | `ResidentStatelessBifCohort::once_terminal` | The selected counters callbacks and costs must not replay when destination inventory refuses settlement. A completed `new/2`, `get/2`, or `info/1` may own an unpublished MagicRef-bearing result plan, while every decided error owns its exception shape. | One purpose-bounded terminal retains a portable `PreparedTermBuildPlan` or value-free `ExceptionSpec` in the existing resident stateless holder. Both variants contribute a typed zero to the execution-root inventory; no `RegionSetPinnedTerm` survives collection. The holder also records whether literals are already installed. | Success consumes the terminal after one destination publication. Retry restores it at the same IP without callback, cost, literal, snapshot, or allocation reconstruction. Abort, fatal exit, and teardown retire it once. Mutator success never parks: the callback installs exact prepared `ok` before the atomic update, then the scheduler publishes that word without a fallible build. |
 | `dreamvm_error::Exception` and default-only `OffHeapException` | `Exception` owns reason, arguments, trace, and error-info terms. The default profile's `OffHeapException` duplicates the shape with `OffHeapTerm` for dirty transfer; the selected profile does not expose it. | Process exceptions use `ExecutionWord`; `OwnedException` uses `OwnedTerm` for every selected escaped term field. | V1a converts resident exceptions and the remaining default dirty or trap transfer together, then deletes `OffHeapException`. |
 | `dreamvm_error` yielding BIF continuations | Continuation implementations retain `Term` fields and vectors and expose mutable roots. | Process-owned, non-`Send` continuations retain scalar or host-owned state and opaque `YieldingRootId` values. The interpreter-owned slab owns every word and contributes only occupied slots to `RootInventory`; async completion uses a separate resume recipe. | V1a migrates every retained term into the slab, proves identifier generation and occupied-slot scans, and removes the selected continuation word visitor. It does not fragment or reject yielding continuations. |
@@ -316,8 +314,8 @@ opaque capture and cannot carry that borrow across threads.
 | --- | --- | --- | --- |
 | `ConsCell { head, tail }` | Per-cell box, slab owner, process arena, or detached atomic cell depending on allocation mode | Two adjacent `ExecutionWord` fields in a process block, or two adjacent `FragmentStorageWord` fields in a Fragment segment | V1a covers all list operations and removes legacy cons admission; V3 deletes slab and address-bit ownership. |
 | `Boxed::Tuple` | Stable boxed owner containing a term vector | One object header plus flat `ExecutionWord` fields in process storage, or `FragmentStorageWord` fields in a Fragment segment | V1a covers all tuple operations and deletes the tuple owner descriptor and ledger seams. |
-| `SortedMap(Vec<(Term, Term)>)` | Stable boxed map plus recursively owned keys and values | `DeferredFlatMapDescriptor` with count and order metadata plus `ResidentChildren` in `key0, value0, ...` order or exact `ImmutableChildren::{Fragment, Literal}` ranges; structurally sealed Fragment flat maps already copy to one canonical-at-build resident descriptor of any checked size | V1a deletes owning child payloads and proves exact scan order; the later family migration deletes the descriptor after public comparison, hash, ETF, mutation, retained-lifecycle input, and forced-GC proof. |
-| `HamtMapStorage`, canonical key schedules, and current iteration snapshots | Shared `Arc` persistent storage with `Term` keys, values, and cached term vectors | Detached-only `HamtDescriptor` owning `Arc<PersistentMapStore>` plus an owner-local binary-lease generation; entries use inline portable immediates, independently retireable sealed Fragment roots including flat-map and topology-neutral raw-HAMT pair carriers, or direct same-VM nested Store roots; manifest-backed opaque Hamt markers recover the exact Store semantic source at any admitted Fragment depth; ordinary External identities retain one exact manifest owner through those Fragment roots; both Fragment map shapes normalize to canonical resident map children; each Store version retains Flat physical ordinals or derives HAMT current semantic order; default iteration uses a bounded cursor; caller-owned ordered materialization retains roots or positions; one iterative engine supplies representation-neutral map hash and equality plus representation-owned order; rooted resident Hybrid pair and hash operations reuse that engine across bounded work and collection; and one transitive neutral census feeds B5 tracing | V1a deletes all shared `Term` storage and current iteration snapshots, proves independent old-value retirement under retained keys, and closes the production `HamtMapStorage` source-node adapter, public map semantics, attached reads, production holders, and cross-VM recanonicalization without whole-map rebuild. |
+| `SortedMap(Vec<(Term, Term)>)` | Stable boxed map plus recursively owned keys and values | Direct Flat map nodes and their keys tuple in process storage, or a shared immutable literal Area; legacy immutable Fragments retain their original map locus. | Direct and Area consumers preserve key order, exact comparison, updates, ETF and collection qualification. |
+| `HamtMapStorage`, canonical key schedules, and current iteration snapshots | Shared `Arc` persistent storage with `Term` keys, values, and cached term vectors | Direct HAMT process nodes with typed private links, shared immutable literal Areas, and node-format Fragment transport. Detached and table `PersistentMapStore` owners retain their own immutable keys, values and nested Fragment or Store roots. | Resident consumers use the selected nodes and bounded source-qualified continuations. Complete sharing-aware accounting, release and Young-only collection remain open. |
 | `FunClosure::env` | Stable boxed fun with `Vec<Term>` environment | Private structural Fragment Fun metadata plus ordered fields, and a value-only `ResidentFunDescriptor` with `ResidentChildren` in environment order. Neither carrier owns callable, loaded code module, or native authority. | The private Fragment, Store, and B5 boundary is complete for local and external dormant values. V1a still converts production holders and public construction, projection, ETF, and cross-VM rebuilding before deleting the stable owner. Invocation acquires its separate CodeServer lease only at the admitted call route. |
 | `NativeRecord::fields` | Stable boxed record with term fields | `DeferredNativeRecordDescriptor` with metadata and field names plus `ResidentChildren` in definition order or exact `ImmutableChildren::{Fragment, Literal}` ranges | V1a deletes owning child payloads and proves exact scan order; the later family migration deletes the descriptor after comparison, hash, ETF, atom-order, reload, and forced-GC proofs pass. |
 | Big integer and float | Stable owning box | Header plus inline scalar or digit words | Arithmetic, comparison, formatting, ETF, allocation, and forced-GC evidence delete their descriptors. |
@@ -331,13 +329,12 @@ Headers and non-term scalar payload words use their exact object-storage form.
 No Fragment segment stores `ExecutionWord`, and no process block interprets a
 `FragmentStorageWord` as running storage.
 
-Every deferred row uses a typed owner descriptor. No owning legacy payload is
-stored after an object header in a process block or Fragment segment. The
-descriptor itself also stores no `Term`, `OffHeapTerm`, `Any`, or raw process
-pointer. Its term-bearing children are exactly `ResidentChildren` word slots or
-a sealed `ImmutableChildren::{Fragment, Literal}` range co-located in the
-descriptor's exact recorded owner. The HAMT row is the detached-only
-persistent-root exception and exposes no mutable process slots.
+Cold families use typed owner descriptors. No owning legacy payload is stored
+after an object header in a process block or Fragment segment. A cold
+descriptor stores no `Term`, `OffHeapTerm`, `Any`, or raw process pointer; its
+term-bearing children are qualified resident word slots or an immutable range
+in its recorded owner. Resident maps use Direct nodes or literal Areas; the
+detached Store retains persistent roots without exposing mutable process slots.
 
 ## Detached and durable holders
 
