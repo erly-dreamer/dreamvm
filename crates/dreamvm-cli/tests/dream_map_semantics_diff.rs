@@ -254,6 +254,21 @@ main() ->
     io:format("merge_el     -> ~p~n", [erts_debug:same(maps:merge(#{}, L), L)]),
     io:format("merge_le     -> ~p~n", [erts_debug:same(maps:merge(L, #{}), L)]),
     io:format("merge_ll     -> ~p~n", [erts_debug:same(maps:merge(L, L), L)]),
+    %% Distinct nonempty Flat maps reuse the right operand when all left keys
+    %% are present, even when their values and key representations differ.
+    SubsetLeft = maps:from_list([{id(1), left}]),
+    SubsetRight = maps:from_list([{id(1), right}, {id(2), extra}]),
+    EqualLeft = maps:from_list([{id({key, [1, 2]}), left}]),
+    EqualRight = maps:from_list([{id({key, [1, 2]}), right}]),
+    MissingLeft = maps:from_list([{id(3), left}]),
+    io:format("merge_subset -> ~p~n",
+              [{erts_debug:same(maps:merge(SubsetLeft, SubsetRight), SubsetRight),
+                maps:get(1, maps:merge(SubsetLeft, SubsetRight))}]),
+    io:format("merge_equal  -> ~p~n",
+              [{erts_debug:same(maps:merge(EqualLeft, EqualRight), EqualRight),
+                maps:get({key, [1, 2]}, maps:merge(EqualLeft, EqualRight))}]),
+    io:format("merge_missing-> ~p~n",
+              [erts_debug:same(maps:merge(MissingLeft, SubsetRight), SubsetRight)]),
     %% Merging DISTINCT maps must still produce a new map with both keys.
     %% Canonicalised: a flatmap's own key order is an internal artifact of the
     %% atom table, so the RENDERED map is not a comparable value. See the
