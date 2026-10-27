@@ -16780,8 +16780,22 @@ mod migration_tests {
             "the committed semantic check retires the anchor before later GC"
         );
         process.push_pending_system_code_check(public_request(42));
-        let conversion = process.prepare_message_queue_data_conversion().unwrap();
-        process.commit_message_queue_data_conversion(conversion);
+        let _admitted = process.inbox.try_prepare_message_queue_data_conversion_marker().unwrap();
+        process.push_signal(Signal::MessageQueueDataConversion(
+            PendingMessageQueueDataConversion {
+                frontier: None,
+                acceptance_frontier: [None; 3],
+                cursors: [None; 3],
+                lane_positions: [0; 3],
+                adjustment_slice_messages: 0,
+                adjustment_slice_raw_units: 0,
+                adjustment_slice_raw_limit: None,
+                adjustment_slice_open: false,
+                adjustment_active_candidate: None,
+            },
+        ));
+        process.try_reserve_selected_internal_system_task().unwrap();
+        assert!(process.commit_next_selected_internal_system_task(false));
         process.set_message_queue_data_requested(true);
 
         let before_release = process

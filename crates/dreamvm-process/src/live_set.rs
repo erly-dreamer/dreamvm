@@ -380,6 +380,14 @@ struct ArrivalCell {
 pub(crate) struct MailboxModeCell(Arc<ArrivalCell>);
 
 impl MailboxModeCell {
+    /// Serialize a mode publication with lazy ingress installation.
+    pub(crate) fn with_publication<R>(
+        &self,
+        publish: impl FnOnce(Option<&Arc<ArrivalIngress>>, &AtomicU8) -> R,
+    ) -> R {
+        let _state = self.0.state.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        publish(self.0.ingress(), &self.0.mailbox_mode)
+    }
     pub(crate) fn requested_off_heap(&self) -> bool {
         matches!(self.0.mailbox_mode.load(Ordering::Acquire), 1 | 3)
     }

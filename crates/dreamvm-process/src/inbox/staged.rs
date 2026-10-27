@@ -255,6 +255,10 @@ impl SelectedQueuedExitSystemTask {
 }
 
 impl StagedEntry {
+    pub(super) fn is_message_queue_conversion(&self) -> bool {
+        matches!(self, Self::Signal(signal)
+            if matches!(&signal.0, StagedSignalKind::MessageQueueDataConversion(_)))
+    }
     /// Stage one term-free relationship signal as an entry, as a producer
     /// would, so a caller can exercise how retirement answers it.
     #[doc(hidden)]

@@ -2105,7 +2105,12 @@ impl PreparedResidentSignalCommit<'_> {
     }
 
     /// Publish the signal before consuming its wake claim into the notice.
-    pub(crate) fn commit(mut self) -> Option<ArrivalWakeClaim> {
+    pub(crate) fn commit(self) -> Option<ArrivalWakeClaim> {
+        self.commit_with(|| {})
+    }
+
+    /// Commit a prepared source and its scalar admission under the same guard.
+    pub(crate) fn commit_with(mut self, publish: impl FnOnce()) -> Option<ArrivalWakeClaim> {
         let batch = self.batch.take()?;
         let Some(staged) = self.staged.as_mut() else {
             drop(batch);
@@ -2130,6 +2135,7 @@ impl PreparedResidentSignalCommit<'_> {
                         .checked_add(1)
                         .expect("staged system-task work count overflowed");
                 }
+                publish();
             })
     }
 }
@@ -2258,6 +2264,8 @@ pub enum ResidentRootlessStagedFrontPreparation<'drain> {
     Prepared(GuardedResidentRootlessStagedPublication<'drain>),
     /// A rooted source remains armed at the exact FIFO front.
     Rooted(GuardedResidentStagedFront<'drain>),
+    /// Temporary destination storage refusal retains the exact source.
+    Retry(GuardedResidentStagedFront<'drain>),
     /// A permanent reservation or validation failure retains the exact front.
     Fatal(GuardedResidentStagedFront<'drain>),
 }

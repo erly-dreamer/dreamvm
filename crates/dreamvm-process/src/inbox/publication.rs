@@ -4360,6 +4360,18 @@ impl Inbox {
                 })
             }
             StagedEntry::Signal(signal) => {
+                if matches!(&signal.0, StagedSignalKind::MessageQueueDataConversion(_))
+                    && self.recv_markers.is_none()
+                {
+                    match RecvMarkerTableBox::try_new() {
+                        Ok(markers) => self.recv_markers = Some(markers),
+                        Err(()) => {
+                            return Err(ResidentStagedPublicationPreparationFailure::Retry(
+                                StagedEntry::Signal(signal),
+                            ));
+                        }
+                    }
+                }
                 let (prepared, identity) = match signal.into_resident_signal() {
                     ResidentStagedSignal::Recipe(recipe) => {
                         match self.prepare_resident_signal_publication(placeholder, recipe) {
@@ -4786,6 +4798,15 @@ impl Inbox {
     ) -> ResidentRootlessStagedFrontPreparation<'drain> {
         if !front.is_rootless_identity() {
             return ResidentRootlessStagedFrontPreparation::Rooted(front);
+        }
+
+        if front.entry.as_ref().is_some_and(StagedEntry::is_message_queue_conversion)
+            && self.recv_markers.is_none()
+        {
+            match RecvMarkerTableBox::try_new() {
+                Ok(markers) => self.recv_markers = Some(markers),
+                Err(()) => return ResidentRootlessStagedFrontPreparation::Retry(front),
+            }
         }
 
         let credit = match self.reserve_signal_credit() {

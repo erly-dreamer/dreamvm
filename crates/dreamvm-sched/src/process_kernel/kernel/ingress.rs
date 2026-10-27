@@ -1437,6 +1437,11 @@ impl ProcessKernel {
                                     }
                                 }
                             }
+                            dreamvm_process::ResidentRootlessStagedFrontPreparation::Retry(front) => {
+                                let owner = front.restore_and_take_owner_claim();
+                                resident.process_mut().restore_arrival_owner_claim(owner);
+                                break ResidentStagedDrainTransaction::Parked;
+                            }
                             dreamvm_process::ResidentRootlessStagedFrontPreparation::Fatal(
                                 front,
                             ) => {
