@@ -1504,7 +1504,7 @@ impl Dispatcher<'_, '_, '_> {
             return None;
         }
         ctx.term_context?;
-        let server = ctx.code_server.as_deref()?;
+        let server = ctx.code_server.map(Arc::as_ref)?;
         // Check the original atomic tie before consulting any cached route.
         let observed = self.process.code_load_epoch().load();
         let callable = {
@@ -4632,7 +4632,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         callback: impl FnOnce(&mut dreamvm_code_server::CodeServer, &dreamvm_bif_erlang::BifTable) -> R,
     ) -> Option<R> {
         let context = self.proc_ctx.as_deref_mut()?;
-        let code_server = context.code_server.as_ref()?;
+        let code_server = context.code_server?;
         let mut server = code_server
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

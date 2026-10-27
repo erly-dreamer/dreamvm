@@ -162,7 +162,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     ) -> Option<PurgeStart> {
         let module_name = module.atom().clone();
         let ctx = self.proc_ctx.as_deref_mut()?;
-        let server_arc = ctx.code_server.clone()?;
+        let server_arc = ctx.code_server.cloned()?;
         if self.process.callable_purge_token.is_some() {
             return Some(PurgeStart::Busy);
         }
@@ -359,7 +359,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let server_arc = self
             .proc_ctx
             .as_deref()
-            .and_then(|ctx| ctx.code_server.clone());
+            .and_then(|ctx| ctx.code_server.cloned());
         if let Some(server) = server_arc.as_ref() {
             let admission = server
                 .lock()

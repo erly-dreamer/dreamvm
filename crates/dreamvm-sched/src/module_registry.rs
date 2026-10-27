@@ -50,7 +50,6 @@ impl ModuleEntrySet {
             .is_some_and(|bucket| bucket.contains(entry))
     }
 
-
     fn scanned_len(&self, module: Option<&Atom>) -> usize {
         match module {
             Some(m) => {
@@ -233,6 +232,18 @@ pub(crate) struct DispatchModuleObservation {
 /// One coherently acquired dispatch table.
 pub(crate) struct CurrentDispatchSnapshot {
     pub(crate) dispatch: Arc<DispatchTable>,
+}
+
+/// Borrow one immutable publication for exactly one dispatcher entry.
+/// Reacquire after settlement so code-service publications become visible.
+pub(crate) struct BorrowedDispatchSnapshot {
+    current: arc_swap::Guard<Arc<ModulePublicationSnapshot>>,
+}
+
+impl BorrowedDispatchSnapshot {
+    pub(crate) fn dispatch(&self) -> &Arc<DispatchTable> {
+        &self.current.dispatch
+    }
 }
 
 /// A dispatch publication named an activated owner from another VM.
@@ -543,6 +554,12 @@ impl ModuleRegistry {
         let current = self.owner.load();
         CurrentDispatchSnapshot {
             dispatch: Arc::clone(&current.dispatch),
+        }
+    }
+
+    pub(crate) fn borrow_current_dispatch_snapshot(&self) -> BorrowedDispatchSnapshot {
+        BorrowedDispatchSnapshot {
+            current: self.owner.current.load(),
         }
     }
 

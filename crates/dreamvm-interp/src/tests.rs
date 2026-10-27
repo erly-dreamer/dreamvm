@@ -729,11 +729,18 @@ fn wrapper_dispatch_table_remains_authoritative_without_a_code_server() {
     let mut process =
         admission.with_initial_term_scope(|scope| Process::new_in_term_scope(pid, scope));
     admission.publish(&mut process_table);
-    let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+    let bif_services = crate::resident::lexical::TestBifServices::new();
+    let mut ctx = ProcessBifCtx::for_test(
+        &mut process_table,
+        &process_bif_table,
+        &atom_table,
+        &bif_services,
+    );
     let module_table = ModuleDispatchTable::default()
         .try_insert_modules(&[(target_name, target)])
         .expect("test dispatch bucket allocation");
-    ctx.module_table = Some(Arc::new(module_table));
+    let module_table = Arc::new(module_table);
+    ctx.module_table = Some(&module_table);
     ctx.code_server = None;
 
     let dispatcher = test_dispatcher(&mut process, &driver, &bif_table, Some(&mut ctx));
@@ -3086,7 +3093,8 @@ fn real_apply_last_retires_physical_y_roots_before_park() {
             .atom(atoms.intern("tail_park").unwrap().index())
             .unwrap();
         let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
-        let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+        let bif_services = crate::resident::lexical::TestBifServices::new();
+        let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms, &bif_services);
         ctx.term_context = Some(&terms);
         ctx.vm_registries = Some(&vm);
         let entry = module
@@ -3217,7 +3225,8 @@ fn retained_send_survives_unrelated_module_breakpoint_publication() {
     let vm = dreamvm_bif_erlang::VmRegistries::new().expect("qualified test VM clock");
     heap.with_term_scope(|mut scope| {
         let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
-        let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+        let bif_services = crate::resident::lexical::TestBifServices::new();
+        let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms, &bif_services);
         ctx.term_context = Some(&terms);
         ctx.vm_registries = Some(&vm);
         let request = match dispatch_loop(&mut process, &module, &bifs, Some(&mut ctx), false) {
@@ -3444,17 +3453,19 @@ fn dynamic_apply_ready_targets_restore_their_prepublished_x0_result() {
     let atoms = Arc::new(make_atom_table());
     let process_bifs = ProcessBifTable::new();
     let mut process_table = ProcessTable::new(Arc::clone(&atoms));
-    let mut context = ProcessBifCtx::for_test(&mut process_table, &process_bifs, &atoms);
+    let bif_services = crate::resident::lexical::TestBifServices::new();
+    let mut context =
+        ProcessBifCtx::for_test(&mut process_table, &process_bifs, &atoms, &bif_services);
     let registry = Arc::new(ResidentEtsRegistry::new(
         dreamvm_term::VmIdentityDomain::new(),
     ));
-    context.resident_ets_registry = Some(Arc::clone(&registry));
+    context.resident_ets_registry = Some(&registry);
     let mut ets = make_process();
     let mut dispatcher = test_dispatcher(&mut ets, &module, &bif_table, Some(&mut context));
     let owner = dispatcher.cur_module.owner().dispatch_borrow();
     dispatcher
         .process
-        .begin_ets_settlement(owner, ResidentEtsOperation::All, 0, registry)
+        .begin_ets_settlement(owner, ResidentEtsOperation::All, 0, Arc::clone(&registry))
         .expect("selected ETS point holder");
     dispatcher
         .process
@@ -3830,7 +3841,8 @@ fn selected_bif0_process_hint_validates_slot_before_destination_or_effects() {
         let mut process = make_process();
         let original = (process.ip, process.fcalls, process.x_regs.clone());
         let mut table = ProcessTable::new(Arc::clone(&atoms));
-        let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+        let bif_services = crate::resident::lexical::TestBifServices::new();
+        let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms, &bif_services);
         let mut target = dreamvm_ir::ExtFunc::new(erlang, self_name, 0);
         if mode == 1 {
             target.set_process_bif(u32::try_from(self_slot).unwrap());
@@ -4489,7 +4501,8 @@ fn selected_process_alias_consumes_ready_terminal_once() {
         process.y_top = 1;
         process.stack_words = 2;
         let mut table = ProcessTable::new(Arc::clone(&atoms));
-        let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+        let bif_services = crate::resident::lexical::TestBifServices::new();
+        let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms, &bif_services);
         let request = {
             let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context));
             let result = dispatcher
@@ -4669,8 +4682,13 @@ fn selected_pdict_external_and_dynamic_replay_charge_each_opcode_once() {
     let mut dispatch_dynamic = |process: &mut Process| loop {
         let result = dynamic_heap.with_term_scope(|mut scope| {
             let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
-            let mut ctx =
-                ProcessBifCtx::for_test(&mut dynamic_table, &dynamic_providers, &dynamic_atoms);
+            let bif_services = crate::resident::lexical::TestBifServices::new();
+            let mut ctx = ProcessBifCtx::for_test(
+                &mut dynamic_table,
+                &dynamic_providers,
+                &dynamic_atoms,
+                &bif_services,
+            );
             ctx.term_context = Some(&terms);
             ctx.vm_registries = Some(&dynamic_vm);
             dispatch_loop(process, &dynamic, &bifs, Some(&mut ctx), false)
@@ -6643,10 +6661,12 @@ fn link_exit_for_unlinking_link_is_dropped() {
         .local_pid_key(&caller_erl_pid)
         .expect("the published receiver belongs to this exact process table");
     let current = dreamvm_process::CurrentResident::new(&caller_erl_pid, &caller_key);
+    let bif_services = crate::resident::lexical::TestBifServices::new();
     let mut ctx = ProcessBifCtx::for_test_with_current(
         &mut process_table,
         &process_bif_table,
         &atom_table,
+        &bif_services,
         Some(current),
     );
 
@@ -6757,7 +6777,9 @@ fn accepted_wait_releases_x_and_retains_the_original_timeout() {
 
         let first = heap.with_term_scope(|mut scope| {
             let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
-            let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+            let bif_services = crate::resident::lexical::TestBifServices::new();
+            let mut context =
+                ProcessBifCtx::for_test(&mut table, &providers, &atoms, &bif_services);
             context.term_context = Some(&terms);
             dispatch_loop(&mut process, &module, &bifs, Some(&mut context), false)
         });
@@ -6788,7 +6810,9 @@ fn accepted_wait_releases_x_and_retains_the_original_timeout() {
         process.ip = 0;
         let repeated = heap.with_term_scope(|mut scope| {
             let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
-            let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+            let bif_services = crate::resident::lexical::TestBifServices::new();
+            let mut context =
+                ProcessBifCtx::for_test(&mut table, &providers, &atoms, &bif_services);
             context.term_context = Some(&terms);
             dispatch_loop(&mut process, &module, &bifs, Some(&mut context), false)
         });
@@ -6801,7 +6825,9 @@ fn accepted_wait_releases_x_and_retains_the_original_timeout() {
 
         heap.with_term_scope(|mut scope| {
             let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
-            let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+            let bif_services = crate::resident::lexical::TestBifServices::new();
+            let mut context =
+                ProcessBifCtx::for_test(&mut table, &providers, &atoms, &bif_services);
             context.term_context = Some(&terms);
             assert!(context.resident_ops.reset_receive_save(&pid));
             assert!(context.resident_ops.receive_timeout_started(&pid));
@@ -8196,7 +8222,8 @@ fn real_arithmetic_inline_build_fits_and_retains_exact_capacity_miss() {
             prior = process.x_regs[3];
             let before = process.x_regs[3];
             let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
-            let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+            let bif_services = crate::resident::lexical::TestBifServices::new();
+            let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms, &bif_services);
             ctx.term_context = Some(&terms);
             let result = run(&mut process, &module, &bifs, Some(&mut ctx));
             assert_eq!(process.x_regs[3], before);
@@ -8333,9 +8360,11 @@ fn real_recursive_external_entry_charges_each_invocation_once() {
     ));
     let mut table = ProcessTable::new(Arc::clone(&atoms));
     let providers = ProcessBifTable::new();
-    let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+    let bif_services = crate::resident::lexical::TestBifServices::new();
+    let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms, &bif_services);
     context.vm_registries = Some(&vm);
-    context.module_table = process.module_table.clone();
+    let module_table = process.module_table.clone();
+    context.module_table = module_table.as_ref();
     for _ in 0..3 {
         process.fcalls = 1;
         let result = test_dispatcher(&mut process, &module, &bifs, Some(&mut context)).run_slot();
@@ -8482,7 +8511,9 @@ fn check_real_call_ext_original_argument_completion(prepaid: bool, initial_budge
         heap.with_term_scope(|mut scope| {
             let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
             let expected = right;
-            let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+            let bif_services = crate::resident::lexical::TestBifServices::new();
+            let mut context =
+                ProcessBifCtx::for_test(&mut table, &providers, &atoms, &bif_services);
             context.term_context = Some(&terms);
             context.vm_registries = Some(&vm);
             let mut ip = process.ip;
@@ -8677,10 +8708,11 @@ fn real_embedded_file_call_retains_its_original_prebody_cohort() {
     let path = Arc::new(RwLock::new(path));
     heap.with_term_scope(|mut scope| {
         let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
-        let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+        let bif_services = crate::resident::lexical::TestBifServices::new();
+        let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms, &bif_services);
         context.term_context = Some(&terms);
         context.vm_registries = Some(&vm);
-        context.code_path = Some(path);
+        context.code_path = Some(&path);
         let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
             .with_preemptible(true);
         assert!(matches!(
@@ -8853,7 +8885,9 @@ fn real_call_ext_promoted_build_rewrites_operands_before_replay() {
     let (request, invocation, inline_invocations, direct_completions) =
         heap.with_term_scope(|mut scope| {
             let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
-            let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+            let bif_services = crate::resident::lexical::TestBifServices::new();
+            let mut context =
+                ProcessBifCtx::for_test(&mut table, &providers, &atoms, &bif_services);
             context.term_context = Some(&terms);
             context.vm_registries = Some(&vm);
             let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
@@ -8964,7 +8998,8 @@ fn real_call_ext_promoted_build_rewrites_operands_before_replay() {
             .finish_resident_stateless_bif_return_build(target, built)
             .expect("the collected result installs into the original holder");
         let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
-        let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+        let bif_services = crate::resident::lexical::TestBifServices::new();
+        let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms, &bif_services);
         context.term_context = Some(&terms);
         context.vm_registries = Some(&vm);
         let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
@@ -9104,7 +9139,8 @@ fn real_bitwise_and_arithmetic_context_invocations_preserve_original_outcomes() 
         });
         let mut request = heap.with_term_scope(|mut scope| {
             let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
-            let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+            let bif_services = crate::resident::lexical::TestBifServices::new();
+            let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms, &bif_services);
             ctx.term_context = Some(&terms);
             let mut workspace = PreparedLexicalSemanticWorkspace::new();
             workspace
@@ -9207,7 +9243,9 @@ fn real_bitwise_and_arithmetic_context_invocations_preserve_original_outcomes() 
                 replay.x_regs[0] = scope.small(left).unwrap();
                 replay.x_regs[1] = scope.small(right).unwrap();
                 let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
-                let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+                let bif_services = crate::resident::lexical::TestBifServices::new();
+                let mut ctx =
+                    ProcessBifCtx::for_test(&mut table, &providers, &atoms, &bif_services);
                 ctx.term_context = Some(&terms);
                 let result = run(&mut replay, &module, &bifs, Some(&mut ctx));
                 let word = result.expect("original arithmetic build fits inline");
@@ -10431,7 +10469,8 @@ fn module_is_sticky_recovers_from_poisoned_code_server_mutex() {
     let atoms = Arc::new(make_atom_table());
     let mut table = ProcessTable::new(Arc::clone(&atoms));
     let providers = ProcessBifTable::new();
-    let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+    let bif_services = crate::resident::lexical::TestBifServices::new();
+    let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms, &bif_services);
 
     let code_server = Arc::new(Mutex::new(dreamvm_code_server::CodeServer::new(
         dreamvm_term::VmIdentityDomain::new(),
@@ -10444,7 +10483,7 @@ fn module_is_sticky_recovers_from_poisoned_code_server_mutex() {
     }));
     assert!(code_server.is_poisoned());
 
-    context.code_server = Some(code_server);
+    context.code_server = Some(&code_server);
     let mod_atom = erly_symbols::Atom::known("lists");
     assert!(!module_is_sticky(&context, &mod_atom));
 }
@@ -11589,7 +11628,8 @@ fn binary_match_start_holder_retries_moving_install_without_early_pin() {
 
     let request = heap.with_term_scope(|mut scope| {
         let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
-        let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+        let bif_services = crate::resident::lexical::TestBifServices::new();
+        let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms, &bif_services);
         context.term_context = Some(&terms);
         let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
             .with_preemptible(false);
@@ -11746,7 +11786,9 @@ fn binary_match_start_holder_retries_moving_install_without_early_pin() {
         assert_eq!((process.ip, process.fcalls), (before_ip, before_fcalls));
         heap.with_term_scope(|mut scope| {
             let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
-            let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+            let bif_services = crate::resident::lexical::TestBifServices::new();
+            let mut context =
+                ProcessBifCtx::for_test(&mut table, &providers, &atoms, &bif_services);
             context.term_context = Some(&terms);
             let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
                 .with_preemptible(false);

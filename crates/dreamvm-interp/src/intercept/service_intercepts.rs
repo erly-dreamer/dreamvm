@@ -305,7 +305,7 @@ pub(crate) fn resolve_hibernate3(
             args,
         };
     }
-    let Some(module_table) = ctx.module_table.as_ref() else {
+    let Some(module_table) = ctx.module_table else {
         return HibernateSetup::Undef;
     };
     let Some(target_module) = module_table.get(&module_index) else {
@@ -1331,7 +1331,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     );
                 }
                 let context = self.proc_ctx.as_deref()?;
-                let gate = Arc::clone(&context.init_started_gate);
+                let gate = Arc::clone(context.init_started_gate);
                 // Preserve any already admitted notification across allocation
                 // and build retries before consulting the current composition.
                 let retained = self
@@ -1415,7 +1415,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 let relaxed = self
                     .proc_ctx
                     .as_deref()
-                    .and_then(|ctx| ctx.init_args.as_deref())
+                    .and_then(|ctx| ctx.init_args.map(Arc::as_ref))
                     .and_then(|args| args.get("code_path_choice"))
                     .is_some_and(|occurrences| {
                         occurrences.len() == 1 && occurrences[0].as_slice() == ["relaxed"]
@@ -1465,7 +1465,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 ("get_configfd", 1) | ("set_configfd", 2)
             ) {
                 let ctx = self.proc_ctx.as_deref()?;
-                let Some(init) = ctx.init_args.as_ref().map(Arc::clone) else {
+                let Some(init) = ctx.init_args.cloned() else {
                     return Some(Err(ResidentStatelessBifFailure::ForeignOperand.into()));
                 };
                 let domain = ctx.services.identity_domain().clone();
@@ -1509,7 +1509,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 let identity = self
                     .proc_ctx
                     .as_deref()
-                    .and_then(|ctx| ctx.init_args.as_deref())
+                    .and_then(|ctx| ctx.init_args.map(Arc::as_ref))
                     .and_then(|args| args.script_id.as_ref())
                     .map(Arc::clone);
                 let answer = ResidentCompatibilityBuildAnswer::ScriptId(identity);
@@ -1540,7 +1540,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 let Some(script_name) = self
                     .proc_ctx
                     .as_deref()
-                    .and_then(|ctx| ctx.init_args.as_deref())
+                    .and_then(|ctx| ctx.init_args.map(Arc::as_ref))
                     .and_then(InitArgs::script_name)
                 else {
                     return Some(Err(ResidentStatelessBifFailure::Dispatch.into()));
@@ -1572,7 +1572,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 // The private relay reply keeps the original binary-string
                 // protocol; the public bare fallback returns final charlists.
                 let arguments: Arc<[String]> =
-                    self.proc_ctx.as_deref()?.init_args.as_deref().map_or_else(
+                    self.proc_ctx.as_deref()?.init_args.map(Arc::as_ref).map_or_else(
                         || Arc::from([]),
                         |args| Arc::from(args.plain_arguments.clone()),
                     );
@@ -1622,7 +1622,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         .and_then(derive_otp_root_from_code_path);
                     let explicit_root = ctx
                         .init_args
-                        .as_deref()
+                        .map(Arc::as_ref)
                         .and_then(InitArgs::installation_root)
                         .or_else(|| {
                             ctx.init_args
@@ -1634,7 +1634,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                 .filter(|s| !s.is_empty())
                         })
                         .or(root.as_deref());
-                    init_get_arguments_entries(explicit_root, ctx.init_args.as_deref())
+                    init_get_arguments_entries(explicit_root, ctx.init_args.map(Arc::as_ref))
                 };
                 trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
                 return Some(
@@ -1691,7 +1691,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     resolve_init_get_argument_answer(
                         flag.as_str(),
                         root.as_deref(),
-                        ctx.init_args.as_deref(),
+                        ctx.init_args.map(Arc::as_ref),
                     )
                 })
             };
@@ -1736,7 +1736,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let init_args = self
             .proc_ctx
             .as_ref()
-            .and_then(|ctx| ctx.init_args.as_deref());
+            .and_then(|ctx| ctx.init_args.map(Arc::as_ref));
         let result = dispatch_net_kernel(func_name, arity, init_args)?;
         trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
 
@@ -2102,7 +2102,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 } else {
                     None
                 };
-                let code_path = Arc::clone(self.proc_ctx.as_ref()?.code_path.as_ref()?);
+                let code_path = Arc::clone(self.proc_ctx.as_ref()?.code_path?);
                 let mut replacement = code_path
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2308,7 +2308,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
 
     fn refresh_os_mon_config(&self, running: bool) {
         let env = self.proc_ctx.as_ref().and_then(|ctx| {
-            let registry = ctx.resident_ets_registry.as_ref()?;
+            let registry = ctx.resident_ets_registry?;
             let caller = &self.process.pid;
             let get =
                 |key: &'static str| selected_application_env_value(registry, caller, "os_mon", key);
@@ -2458,7 +2458,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let ac_tab_absent = self
             .proc_ctx
             .as_ref()
-            .and_then(|ctx| ctx.resident_ets_registry.as_ref())
+            .and_then(|ctx| ctx.resident_ets_registry)
             .is_none_or(|ets| {
                 matches!(
                     ets.resolve_name(&erly_symbols::Atom::known("ac_tab")),
@@ -2701,16 +2701,16 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             decode_selected_term_string(terms, self.process.x_regs[0]).ok()?
         };
         let ctx = self.proc_ctx.as_deref()?;
-        let path_arc = ctx.code_path.clone();
+        let path_arc = ctx.code_path;
         let root = {
             let path_guard = path_arc
                 .as_deref()
                 .map(|rw| rw.read().unwrap_or_else(std::sync::PoisonError::into_inner));
-            resolve_dream_root(path_guard.as_deref(), ctx.init_args.as_deref())
+            resolve_dream_root(path_guard.as_deref(), ctx.init_args.map(Arc::as_ref))
         };
         let (service, caller) = self.proc_ctx.as_ref().and_then(|ctx| {
             let caller = ctx.resident_ops.current_pid()?.clone();
-            Some((ctx.code_service.as_ref()?.clone(), caller))
+            Some((Arc::clone(ctx.code_service?), caller))
         })?;
         self.process.pending_release_install_check = true;
         let future = service.submit(

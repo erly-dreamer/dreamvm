@@ -101,7 +101,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             return Some(Err(failure.into()));
                         }
                         let mut permission = None;
-                        let code_server = self.proc_ctx.as_deref()?.code_server.clone();
+                        let code_server = self.proc_ctx.as_deref()?.code_server;
                         let lifecycle = match code_server.as_ref() {
                             Some(server) => {
                                 let mut server = server
@@ -273,7 +273,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let ctx = self.proc_ctx.as_deref()?;
             let ok = ctx.atom_table.existing("ok")?;
             let result = ctx.term_context?.atom_word(&ok).ok()?;
-            if ctx.persistent_term_table.as_ref()?.erase_all().is_err() {
+            if ctx.persistent_term_table?.erase_all().is_err() {
                 return Some(Err(self
                     .process
                     .request_system_limit_materialization()
@@ -582,7 +582,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 let marked = self
                     .proc_ctx
                     .as_ref()
-                    .and_then(|ctx| ctx.code_server.as_deref())
+                    .and_then(|ctx| ctx.code_server.map(Arc::as_ref))
                     .is_some_and(|server| {
                         server
                             .lock()
@@ -667,7 +667,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let lease = self
                 .proc_ctx
                 .as_ref()
-                .and_then(|ctx| ctx.code_server.as_deref())
+                .and_then(|ctx| ctx.code_server.map(Arc::as_ref))
                 .and_then(|server| {
                     let server = server
                         .lock()
@@ -751,7 +751,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             if keep {
                 let submission = self.proc_ctx.as_ref().and_then(|ctx| {
                     let caller = ctx.resident_ops.current_pid()?.clone();
-                    Some((ctx.code_service.as_ref()?.clone(), caller))
+                    Some((Arc::clone(ctx.code_service?), caller))
                 });
                 let Some((service, caller)) = submission else {
                     return Some(Err(self
@@ -771,7 +771,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let marked = self
                 .proc_ctx
                 .as_ref()
-                .and_then(|ctx| ctx.code_server.as_deref())
+                .and_then(|ctx| ctx.code_server.map(Arc::as_ref))
                 .is_some_and(|server| {
                     server
                         .lock()
@@ -829,9 +829,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let submission = self.proc_ctx.as_ref().and_then(|ctx| {
                 let caller = ctx.resident_ops.current_pid()?.clone();
                 Some((
-                    ctx.code_service.as_ref()?.clone(),
+                    Arc::clone(ctx.code_service?),
                     caller,
-                    Arc::clone(&ctx.prepared_code),
+                    Arc::clone(ctx.prepared_code),
                 ))
             });
             let Some((service, caller, prepared_code)) = submission else {

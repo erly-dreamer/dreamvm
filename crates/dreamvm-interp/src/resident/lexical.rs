@@ -55,25 +55,43 @@ pub struct SchedulerInfo {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+pub(crate) struct TestBifServices {
+    prepared_code: Arc<dreamvm_bif_erlang::prepared_code::PreparedCodeRegistry>,
+    code_load_epoch: Arc<CodeLoadEpoch>,
+    init_started_gate: Arc<InitStartedGate>,
+}
+
+#[cfg(test)]
+impl TestBifServices {
+    pub(crate) fn new() -> Self {
+        Self {
+            prepared_code: Arc::new(dreamvm_bif_erlang::prepared_code::PreparedCodeRegistry::new()),
+            code_load_epoch: Arc::new(CodeLoadEpoch::new()),
+            init_started_gate: Arc::new(InitStartedGate::new()),
+        }
+    }
+}
+
+#[cfg(test)]
 impl<'a, 'heap> ProcessBifCtx<'a, 'heap> {
     /// Build a minimal `ProcessBifCtx` for unit tests.
     ///
-    /// All optional/vector fields are set to `None` / `Vec::new()`. Tests that
-    /// need a non-default field (e.g. `init_args`, `halt_request`) override it
-    /// with a direct field assignment after
-    /// construction.
-    pub fn for_test(
+    /// Shared handles borrow the test's owned fixture. Optional capabilities
+    /// start absent; tests can lend additional owners for their exact scope.
+    pub(crate) fn for_test(
         table: &'a mut ProcessTable,
         process_bif_table: &'a ProcessBifTable,
         atom_table: &'a AtomTable,
+        handles: &'a TestBifServices,
     ) -> Self {
-        Self::for_test_with_current(table, process_bif_table, atom_table, None)
+        Self::for_test_with_current(table, process_bif_table, atom_table, handles, None)
     }
 
     pub(crate) fn for_test_with_current(
         table: &'a mut ProcessTable,
         process_bif_table: &'a ProcessBifTable,
         atom_table: &'a AtomTable,
+        handles: &'a TestBifServices,
         current: Option<dreamvm_process::CurrentResident<'a>>,
     ) -> Self {
         let services = table.process_services();
@@ -91,9 +109,9 @@ impl<'a, 'heap> ProcessBifCtx<'a, 'heap> {
             process_bif_table,
             native_entry_lookup: None,
             atom_table,
-            prepared_code: Arc::new(dreamvm_bif_erlang::prepared_code::PreparedCodeRegistry::new()),
+            prepared_code: &handles.prepared_code,
             native_local_entry_probe: None,
-            code_load_epoch: Arc::new(CodeLoadEpoch::new()),
+            code_load_epoch: &handles.code_load_epoch,
 
             resident_ets_registry: None,
             port_table: None,
@@ -101,14 +119,11 @@ impl<'a, 'heap> ProcessBifCtx<'a, 'heap> {
             code_server: None,
             code_path: None,
             code_service: None,
-            code_service_observation: None,
-            deleted_modules: Vec::new(),
             init_args: None,
-            init_started_gate: Arc::new(InitStartedGate::new()),
+            init_started_gate: &handles.init_started_gate,
             halt_request: None,
             halt_caller: false,
             persistent_term_table: None,
-            native_imports: None,
             scheduler_info: None,
         }
     }

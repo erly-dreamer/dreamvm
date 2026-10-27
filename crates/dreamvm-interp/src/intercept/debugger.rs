@@ -79,8 +79,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
             let resolution = resolve_dynamic_mfa_target(
                 self.cur_module.owner(),
-                context.module_table.as_ref(),
-                context.code_server.as_deref(),
+                context.module_table,
+                context.code_server.map(Arc::as_ref),
                 &helper_module,
                 &helper_function,
                 4,
@@ -215,13 +215,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         name: &erly_symbols::Atom,
     ) -> Option<Arc<ActivatedExecutionModule>> {
         let ctx = self.proc_ctx.as_ref()?;
-        if let Some(table) = ctx.module_table.as_ref()
+        if let Some(table) = ctx.module_table
             && let Ok(index) = ctx.atom_table.intern(name.as_str())
             && let Some(module) = table.get(&index)
         {
             return Some(Arc::clone(module));
         }
-        ctx.code_server.as_deref().and_then(|server| {
+        ctx.code_server.map(Arc::as_ref).and_then(|server| {
             server
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -616,7 +616,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // Resolve `error_handler:breakpoint/3`. `error_handler` is never itself
         // interpreted, so the forwarded call runs natively -- no reroute loop.
         let ctx = self.proc_ctx.as_ref()?;
-        let mt = ctx.module_table.as_ref()?;
+        let mt = ctx.module_table?;
         let eh_idx = error_handler_atom_index();
         let bp_idx = breakpoint_func_atom_index();
         let handler_mod = mt.get(eh_idx).cloned()?;

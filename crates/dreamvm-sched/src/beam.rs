@@ -1344,7 +1344,7 @@ impl SlotContextCache {
         }
     }
 
-    fn init_args(&mut self, env: &Environment) -> Arc<dreamvm_interp::InitArgs> {
+    fn refresh_init_args(&mut self, env: &Environment) {
         let generation = env
             .init_args_generation
             .load(std::sync::atomic::Ordering::Acquire);
@@ -1357,7 +1357,16 @@ impl SlotContextCache {
             );
             self.init_args_generation = generation;
         }
-        Arc::clone(&self.init_args)
+    }
+
+    #[cfg(feature = "beam")]
+    fn dispatch_parts(
+        &mut self,
+    ) -> (
+        &Arc<dreamvm_interp::InitArgs>,
+        &mut Option<crate::process_kernel::PreparedResidentTerminalCleanupOwner>,
+    ) {
+        (&self.init_args, &mut self.cleanup_spare)
     }
 }
 
@@ -1431,10 +1440,6 @@ pub struct Scheduler {
     /// drains even when local reductions stay continuously runnable. This is a
     /// scheduler-local cadence counter, not resident movement authority.
     logical_slot_clock: u64,
-
-    /// Per-scheduler scratch backing `ProcessBifCtx.deleted_modules`.
-    /// Carries module atoms queued by `code:delete/1`.
-    deleted_modules_scratch: Vec<AtomIndex>,
 
     /// Whether this scheduler thread currently counts as *active* for
     /// `system_profile(_, [scheduler])` -- i.e. it has emitted an unmatched
@@ -2592,9 +2597,6 @@ impl Scheduler {
             // one-based ids when it builds siblings.
             id: SchedulerId::FIRST,
             logical_slot_clock: 0,
-            // Empty until the first slot fills + drains them; thereafter each
-            // retains its capacity across slots (clear-don't-realloc).
-            deleted_modules_scratch: Vec::new(),
             sched_profile_active: false,
 
             pending_profile_events,
@@ -2827,11 +2829,6 @@ impl Scheduler {
             process_capacity_notified_epoch,
             id,
             logical_slot_clock: 0,
-            // Each sibling owns its own scratch (never shared with the primary
-            // or other siblings): a pid pushed into a slot's ProcessBifCtx is
-            // homed on this scheduler, so draining it back here is correct and
-            // never crosses a sibling's table.
-            deleted_modules_scratch: Vec::new(),
             sched_profile_active: false,
 
             pending_profile_events,
@@ -4379,14 +4376,9 @@ impl Scheduler {
     /// Drop `module` from the cross-module dispatch table (mirror of
     /// [`Self::register_module`]).
     ///
-    /// Drained at slot end from `ProcessBifCtx::deleted_modules`, which a
-    /// `code:delete/1` that removed a module's current code generation populated.
-    /// Removing it here makes the next cross-module call to it miss and
-    /// re-trigger the auto-load hook, so the fresh (e.g. consolidated) `.beam`
-    /// loads into both the code server and this table -- matching OTP, where a
-    /// deleted module's current code is gone and the next call re-loads it. See
-    /// `ModuleRegistry::remove` for the in-flight-snapshot / live-frame safety
-    /// argument.
+    /// Code-service deletion publishes directly through the registry. Explicit
+    /// scheduler callers use this method to remove the same current view while
+    /// already acquired snapshots and live frames retain their exact owners.
     pub fn unregister_module(&mut self, module: &AtomIndex) {
         self.env.modules.remove(module);
     }
@@ -11520,6 +11512,36 @@ mod tests {
             waiter.kernel.state().process_capacity_epoch(),
             settled_epoch,
             "reaping the same failed host again cannot release or wake twice"
+        );
+    }
+
+    #[test]
+    fn borrowed_dispatch_entry_retains_its_view_and_reacquires_after_publication() {
+        let atoms = AtomTable::default();
+        let (first, _) = trivial_module(&atoms, "borrowed_entry_reload", 1);
+        let (second, _) = trivial_module(&atoms, "borrowed_entry_reload", 2);
+        let mut scheduler = make_scheduler_with_atom_table(atoms);
+        let name = scheduler
+            .atom_table()
+            .intern("borrowed_entry_reload")
+            .unwrap();
+        let first = scheduler.activate_portable_module(Arc::new(first)).unwrap();
+        let entry = scheduler.env.modules.borrow_current_dispatch_snapshot();
+        let original_epoch = scheduler.env.code_load_epoch.load();
+        assert!(Arc::ptr_eq(entry.dispatch().get(&name).unwrap(), &first));
+
+        let second = scheduler.activate_portable_module(Arc::new(second)).unwrap();
+        assert!(scheduler.env.code_load_epoch.load() > original_epoch);
+        assert!(Arc::ptr_eq(entry.dispatch().get(&name).unwrap(), &first));
+        let resumed = scheduler.env.modules.borrow_current_dispatch_snapshot();
+        assert!(Arc::ptr_eq(resumed.dispatch().get(&name).unwrap(), &second));
+        assert!(!Arc::ptr_eq(entry.dispatch(), resumed.dispatch()));
+
+        scheduler.unregister_module(&name);
+        assert!(Arc::ptr_eq(resumed.dispatch().get(&name).unwrap(), &second));
+        assert!(
+            !scheduler.env.modules.borrow_current_dispatch_snapshot()
+                .dispatch().contains_key(&name)
         );
     }
 

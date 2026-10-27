@@ -21,6 +21,14 @@ full scheduler, code-path, trap, or distribution runtime.
 
 `Dispatcher` drives a `ProcessImpl` under scheduler-supplied
 `ProcessBifCtx`, resident operations and a call-scoped process term lender.
+Read-mostly service handles borrow their existing VM owners for one dispatcher
+entry. Only an escaping trap, code request or retained operation clones its
+required handle. The module snapshot is immutable for that entry, then is
+reacquired after scheduler settlement, including re-entry within one logical
+turn. Process-owned module and epoch caches retain their existing owners and
+clone only when their pointers change. Code deletion publishes through the
+code service before the caller resumes; it does not rewrite the entry snapshot.
+
 The dispatcher returns control for:
 
 - normal return or an uncaught exception;

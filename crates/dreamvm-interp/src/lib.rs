@@ -400,10 +400,6 @@ mod selected_rustler_call;
 use selected_rustler_call::ResidentRustlerCallHolder;
 
 pub use selected_rustler_call::{ResidentRustlerCallCompletion, ResidentRustlerCallInvocation};
-// Not gated on `test-observability`. `ProcessBifCtx` names this module in a
-// field that scheduler crates fill in with a struct literal, and a struct's
-// field set may not depend on a feature its constructors cannot observe. See
-// the `code_service_observation` field for the full reasoning.
 #[doc(hidden)]
 pub mod code_service_observation;
 pub mod cpu_topology;
@@ -999,7 +995,9 @@ pub trait NativeEntryLookup: Send + Sync {
 /// Scheduler-owned context threaded into process-aware BIF dispatch.
 ///
 /// Carries resident-process authority and the calling process's narrower slot
-/// services. Passed into `dispatch_loop` as `Option<&mut ProcessBifCtx>` so
+/// services. Shared handles borrow their existing VM owners; only retained
+/// requests clone ownership beyond the dispatcher entry. Passed into
+/// `dispatch_loop` as `Option<&mut ProcessBifCtx>` so
 /// callers that do not need process BIFs (for example unit tests and
 /// `call_function`) can pass `None` and pay no overhead.
 pub struct ProcessBifCtx<'a, 'heap> {
@@ -1061,13 +1059,13 @@ pub struct ProcessBifCtx<'a, 'heap> {
     /// VM-owned prepared loader state. Kept as an explicit handle because
     /// `finish_loading/1` may execute after the prepare call's scheduler context
     /// has unwound or on a sibling scheduler.
-    pub prepared_code: Arc<dreamvm_bif_erlang::prepared_code::PreparedCodeRegistry>,
+    pub prepared_code: &'a Arc<dreamvm_bif_erlang::prepared_code::PreparedCodeRegistry>,
     /// Nomination by the actual selected native execution consumer.
     #[doc(hidden)]
     pub native_local_entry_probe: Option<&'a dyn NativeLocalCallEntryProbe>,
 
     /// Code-generation epoch owned by this VM and shared by all scheduler slots.
-    pub code_load_epoch: Arc<CodeLoadEpoch>,
+    pub code_load_epoch: &'a Arc<CodeLoadEpoch>,
 
     /// Selected per-VM ETS owner used by resident table transactions.
     ///
@@ -1075,7 +1073,7 @@ pub struct ProcessBifCtx<'a, 'heap> {
     /// It retains exact table publications while scheduler-owned detach and
     /// import transactions settle one operation.
     #[doc(hidden)]
-    pub resident_ets_registry: Option<Arc<ResidentEtsRegistry>>,
+    pub resident_ets_registry: Option<&'a Arc<ResidentEtsRegistry>>,
     /// The per-scheduler port table, required for port BIF dispatch.
     ///
     /// When `Some`, the dispatch loop intercepts `erlang:open_port/2`,
@@ -1102,14 +1100,14 @@ pub struct ProcessBifCtx<'a, 'heap> {
     /// When `None`, cross-module user-code calls take the `process`-stashed
     /// module table instead; with neither, the call raises `error:undef`.
     ///
-    /// The `Arc` is cloned by the scheduler when constructing `ProcessBifCtx`
-    /// so all processes on the same scheduler share the same module table
-    /// (same as the atom table sharing pattern).
+    /// Borrowed from one immutable registry publication for this dispatcher
+    /// entry. Settlement releases the guard; the next entry reacquires it.
+    /// The process retains an owned cache only when the table pointer changes.
     ///
     /// OTP: the BEAM emulator has `code_ix` (current/old generation) plus
     /// a per-module export table. DREAM's immutable `ModuleDispatchTable` is
     /// the single-generation equivalent, with module-keyed shared buckets.
-    pub module_table: Option<Arc<ModuleDispatchTable>>,
+    pub module_table: Option<&'a Arc<ModuleDispatchTable>>,
     /// The node's runtime code server + search path (D1b).
     ///
     /// When `Some`, the dispatch loop intercepts `code:*` external calls
@@ -1131,11 +1129,9 @@ pub struct ProcessBifCtx<'a, 'heap> {
     /// BIF that mutates the code server acquires the mutex per-operation (not
     /// per-slot).
     ///
-    /// Chunk 8: holds an owned `Arc<Mutex<CodeServer>>` clone rather than an
-    /// `&'a Mutex` borrow -- a cheap `Arc::clone` at ctx-build with no `'a` tie
-    /// to the shared `Environment`. `&Arc<Mutex<_>>` derefs to `&Mutex<_>` so
-    /// `.lock()` resolves transparently.
-    pub code_server: Option<Arc<Mutex<dreamvm_code_server::CodeServer>>>,
+    /// Borrowed from the VM owner. A retained purge request clones the handle
+    /// only when it escapes this dispatcher entry.
+    pub code_server: Option<&'a Arc<Mutex<dreamvm_code_server::CodeServer>>>,
     /// The ordered `ebin` search dirs for the `code:*` BIFs (paired with
     /// `code_server`). `Some` together with `code_server` or both `None`.
     ///
@@ -1143,35 +1139,14 @@ pub struct ProcessBifCtx<'a, 'heap> {
     /// read-only accesses (which/where_is_file/get_path) take a read guard;
     /// mutations (add_path*/set_path) take the write guard per-operation.
     ///
-    /// Chunk 8: holds an owned `Arc<RwLock<CodePath>>` clone rather than an
-    /// `&'a RwLock` borrow -- a cheap `Arc::clone` at ctx-build with no `'a` tie
-    /// to the shared `Environment`. `&Arc<RwLock<_>>` derefs to `&RwLock<_>` so
-    /// `.read()` / `.write()` resolve transparently.
-    pub code_path: Option<Arc<RwLock<dreamvm_code_server::CodePath>>>,
+    /// Borrowed from the VM owner. A retained path replacement clones the
+    /// handle at admission; ordinary path queries hold only short guards.
+    pub code_path: Option<&'a Arc<RwLock<dreamvm_code_server::CodePath>>>,
     /// Scheduler-owned execution service for code-path I/O, BEAM decoding,
     /// lowering, and generation publication. Scheduled slots install it;
-    /// constructed interpreter contexts may leave it absent and use the
-    /// synchronous compatibility path.
+    /// constructed interpreter contexts may leave it absent.
     #[doc(hidden)]
-    pub code_service: Option<CodeServiceHandle>,
-    /// VM-local aggregate observer for trapped and compatibility code paths.
-    ///
-    /// `None` in ordinary builds, and every recording site that reads it is
-    /// still compiled out without `test-observability`. The *field* is
-    /// deliberately ungated: `ProcessBifCtx` is filled in by a struct literal
-    /// in `dreamvm-sched`, and Cargo gives that crate no way to `cfg` on this
-    /// crate's features. Gating the declaration made the struct's shape depend
-    /// on `dreamvm-interp/test-observability` while the only constructor was
-    /// gated on `dreamvm-sched/test-observability`; any dependent that turned
-    /// on the first without the second (the AOT link probe does exactly that,
-    /// via `dreamvm-jit-cranelift/test-observability`) failed to build
-    /// `dreamvm-sched` with a missing-field error. Keep it unconditional.
-    ///
-    /// It remains separate from `code_service` so constructed contexts can
-    /// exercise and classify the synchronous compatibility path without
-    /// installing a scheduler service.
-    #[doc(hidden)]
-    pub code_service_observation: Option<Arc<code_service_observation::CodeServiceObservation>>,
+    pub code_service: Option<&'a CodeServiceHandle>,
     /// The parsed command-line flags and plain arguments read back by
     /// `init:get_argument/1`, `init:get_arguments/0`, and
     /// `init:get_plain_arguments/0`.
@@ -1184,33 +1159,16 @@ pub struct ProcessBifCtx<'a, 'heap> {
     /// With `Some(args)` the dispatcher additionally honours every flag the
     /// operator passed on the command line, including an explicit `-mode`.
     ///
-    /// `docs/design/scheduler/multi-scheduler-runtime.md` ("Synchronization choices"):
-    /// holds `Arc<InitArgs>` rather than `&'a InitArgs`. The slot-build
-    /// site clones the Arc from `Environment::init_args` under a brief
-    /// read lock, then drops the lock. This is the field that required the
-    /// slot-long `RwLockReadGuard<InitArgs>` before Chunk 7 -- that guard
-    /// is now gone. Callers that need `Option<&InitArgs>` use
-    /// `ctx.init_args.as_deref()`.
-    pub init_args: Option<Arc<InitArgs>>,
+    /// The scheduler refreshes its owned cache before lending this handle.
+    /// The environment read lock is released before dispatch; a retained
+    /// notification or configuration request clones only its escaping owner.
+    pub init_args: Option<&'a Arc<InitArgs>>,
     /// Interactive boot-completion gate for this exact VM.
     ///
-    /// The scheduler clones the VM-owned handle into every slot. The `init`
+    /// The scheduler borrows the VM-owned handle into every entry. The `init`
     /// intercept therefore never consults process-wide or thread-local state,
     /// and sibling schedulers observe the same explicit ordering transition.
-    pub init_started_gate: Arc<InitStartedGate>,
-    /// Modules whose *current* code generation was removed this slot by
-    /// `code:delete/1` (the `curr` -> `old` promotion that empties `curr`).
-    /// Drained by the scheduler at slot end into `Scheduler::unregister_module`
-    /// so the authoritative dispatch table drops them too.
-    ///
-    /// `code:delete` despliches the module from this slot's snapshot eagerly and
-    /// this list propagates the same removal to the scheduler's table at the
-    /// slot boundary.
-    ///
-    /// Only `code:delete` populates this: it is the sole operation that empties
-    /// `curr`. `code:purge`/`soft_purge` free only the OLD generation; the
-    /// current code stays dispatchable, so they never desplice (OTP semantics).
-    pub deleted_modules: Vec<AtomIndex>,
+    pub init_started_gate: &'a Arc<InitStartedGate>,
     /// Pending halt request from `init:stop/{0,1}` or `init:reboot/0`.
     ///
     /// When the intercepted `init:stop(N)` / `init:stop()` / `init:reboot()`
@@ -1241,10 +1199,7 @@ pub struct ProcessBifCtx<'a, 'heap> {
     /// `ok` and runs on, per OTP `init.erl`); only `erlang:halt` stops the caller.
     pub halt_caller: bool,
     /// Per-VM persistent-term store (Chain S Phase 1).
-    pub persistent_term_table: Option<Arc<PersistentTermTable>>,
-    /// Native-import diagnostics for this VM. Code loads update this state and
-    /// `dreamvm:native_info` reads the same handle.
-    pub native_imports: Option<Arc<dreamvm_nif::imports::NativeImportState>>,
+    pub persistent_term_table: Option<&'a PersistentTermTable>,
     /// Per-VM scheduler configuration (Chain S Phase 1).
     pub scheduler_info: Option<SchedulerInfo>,
 }
@@ -8676,7 +8631,7 @@ fn module_is_sticky(ctx: &ProcessBifCtx<'_, '_>, m: &erly_symbols::Atom) -> bool
         return false;
     }
     // module_loaded/1 union: dispatch module_table OR code-server current.
-    let in_module_table = ctx.module_table.as_ref().is_some_and(|mt| {
+    let in_module_table = ctx.module_table.is_some_and(|mt| {
         ctx.atom_table
             .intern(m.as_str())
             .is_ok_and(|idx| mt.contains_key(&idx))
@@ -8967,7 +8922,7 @@ fn exact_loaded_resource_call_route(
     )?;
     let identity_domain = ctx.services.identity_domain().clone();
     let resources = {
-        let code_server = ctx.code_server.as_ref()?;
+        let code_server = ctx.code_server?;
         let code_server = code_server
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -8995,7 +8950,7 @@ fn current_loaded_resource_call_route(
     let module_atom = ctx.atom_table.by_name(interception.module)?;
     let identity_domain = ctx.services.identity_domain().clone();
     let resources = {
-        let code_server = ctx.code_server.as_ref()?;
+        let code_server = ctx.code_server?;
         let code_server = code_server
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -9483,7 +9438,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .bif_table
             .get_or_insert_with(|| Arc::new(bif_table.clone()));
         if let Some(ctx) = proc_ctx.as_ref()
-            && let Some(mt) = ctx.module_table.as_ref()
+            && let Some(mt) = ctx.module_table
         {
             // Only bump the refcount when the process's cached pointer differs
             // from the scheduler's current snapshot. On steady-state slots the
@@ -9501,9 +9456,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             if !process
                 .code_load_epoch
                 .as_ref()
-                .is_some_and(|epoch| Arc::ptr_eq(epoch, &ctx.code_load_epoch))
+                .is_some_and(|epoch| Arc::ptr_eq(epoch, ctx.code_load_epoch))
             {
-                process.code_load_epoch = Some(Arc::clone(&ctx.code_load_epoch));
+                process.code_load_epoch = Some(Arc::clone(ctx.code_load_epoch));
             }
         } else if process.code_load_epoch.is_none() {
             process.code_load_epoch = Some(Arc::new(CodeLoadEpoch::new()));
@@ -11403,7 +11358,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let target = self
             .proc_ctx
             .as_ref()
-            .and_then(|ctx| ctx.module_table.as_ref())
+            .and_then(|ctx| ctx.module_table)
             .or(self.process.module_table.as_ref())
             .and_then(|table| table.get(&module))
             .cloned();
@@ -11546,7 +11501,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let original = self
             .proc_ctx
             .as_ref()
-            .and_then(|context| context.module_table.as_ref())
+            .and_then(|context| context.module_table)
             .or(self.process.module_table.as_ref())?
             .get(&AtomIndex::pack(Atom::known("gen_server"), 0, 0))?
             .clone();
@@ -15637,10 +15592,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
         if module_name == "code" && func_name == "atomic_load" && arity == 1 {
             let ctx = self.proc_ctx.as_deref()?;
-            let service = ctx.code_service.clone()?;
+            let service = ctx.code_service.cloned()?;
             let caller = ctx.resident_ops.current_pid()?.clone();
             let code_index = ctx.atom_table.intern("code").ok()?;
-            let code = ctx.module_table.as_ref()?.get(&code_index).cloned();
+            let code = ctx.module_table?.get(&code_index).cloned();
             let Some(code) = code else {
                 let function = ctx.atom_table.intern("atomic_load").ok()?;
                 return Some(self.signal_autoload(
@@ -15760,7 +15715,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             }
             let ctx = self.proc_ctx.as_deref()?;
             let terms = ctx.term_context?;
-            let path = ctx.code_path.as_ref()?;
+            let path = ctx.code_path?;
             let owner = self.cur_module.owner().dispatch_borrow();
             let resident_site = if is_tail {
                 ResidentStatelessBifSite::CallExtOnly
@@ -15814,8 +15769,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             // OTP code.erl serves these path queries from code_server. The
             // selected code path is the same owner used by path mutations.
             let ctx = self.proc_ctx.as_deref()?;
-            let _server = ctx.code_server.as_ref()?;
-            let code_path = ctx.code_path.as_ref()?.clone();
+            let _server = ctx.code_server?;
+            let code_path = ctx.code_path?;
             let resident_site = if is_tail {
                 ResidentStatelessBifSite::CallExtOnly
             } else {
@@ -15837,7 +15792,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let answer = match func_name {
                 "root_dir" | "lib_dir" => {
                     let path = code_path.read().ok()?;
-                    let root = resolve_dream_root(Some(&path), ctx.init_args.as_deref());
+                    let root = resolve_dream_root(Some(&path), ctx.init_args.map(Arc::as_ref));
                     let directory = if func_name == "lib_dir" {
                         std::path::PathBuf::from(root)
                             .join("lib")
@@ -16471,7 +16426,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let submission = self.proc_ctx.as_ref().and_then(|ctx| {
                 let caller = ctx.resident_ops.current_pid()?.clone();
 
-                Some((ctx.code_service.as_ref()?.clone(), caller))
+                Some((Arc::clone(ctx.code_service?), caller))
             });
             if let Some((service, caller)) = submission {
                 trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
@@ -16889,9 +16844,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             self.cur_module.owner(),
             context
                 .module_table
-                .as_ref()
                 .or(self.process.module_table.as_ref()),
-            context.code_server.as_deref(),
+            context.code_server.map(Arc::as_ref),
             &module,
             &function,
             1,
@@ -16972,10 +16926,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let function_name = function.atom().as_str();
         let (code_server, module_table) = match self.proc_ctx.as_ref() {
             Some(context) => (
-                context.code_server.as_deref(),
+                context.code_server.map(Arc::as_ref),
                 context
                     .module_table
-                    .as_ref()
                     .or(self.process.module_table.as_ref()),
             ),
             None => (None, self.process.module_table.as_ref()),
@@ -18492,7 +18445,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
 
         let ctx = self.proc_ctx.as_ref()?;
-        let modules = ctx.module_table.as_ref()?;
+        let modules = ctx.module_table?;
         let module = ctx
             .atom_table
             .intern(module_name)
@@ -18507,7 +18460,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // Loaded bytecode is callable even before its native library loads.
         // Callback admission checks binding separately; a present wrapper must
         // retain its own fallback instead of being autoloaded repeatedly.
-        let module_present = if let Some(server) = ctx.code_server.as_ref() {
+        let module_present = if let Some(server) = ctx.code_server {
             let server = server
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -18622,7 +18575,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let target = self
                 .proc_ctx
                 .as_ref()
-                .and_then(|ctx| ctx.module_table.as_ref())
+                .and_then(|ctx| ctx.module_table)
                 .or(self.process.module_table.as_ref())
                 .and_then(|modules| modules.get(&module));
             let ready = target.is_some_and(|target| {
@@ -18921,7 +18874,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .and_then(|index| table.selected_index(index))
                 == Some(call.bif())
             {
-                let source = ctx.code_path.as_ref().map(|handle| {
+                let source = ctx.code_path.map(|handle| {
                     handle
                         .read()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -18943,8 +18896,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             } else {
                 None
             };
-            let code_server = ctx.code_server.as_deref();
-            let module_table = ctx.module_table.as_deref();
+            let code_server = ctx.code_server.map(Arc::as_ref);
+            let module_table = ctx.module_table.map(Arc::as_ref);
             let atom_table = ctx.atom_table;
             let lookup_loaded_module =
                 |name: &erly_symbols::Atom| -> Option<Arc<ActivatedExecutionModule>> {
@@ -18983,7 +18936,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let code_visibility = |query| {
                 dispatch::runtime_code_loading::selected_code_visibility(code_server, query)
             };
-            let ets_registry = ctx.resident_ets_registry.as_deref();
+            let ets_registry = ctx.resident_ets_registry.map(Arc::as_ref);
             let ets_vm = ctx.resident_ops.identity_domain().clone();
             let ets_system_info = |query| {
                 use dreamvm_process::process_bif::SelectedEtsSystemInfoQuery as Query;
@@ -20192,7 +20145,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let func_name: &str = target_function.atom().as_str();
         let dest_arity: u32 = dest.arity;
         let (code_server, module_table) = match self.proc_ctx.as_ref() {
-            Some(ctx) => (ctx.code_server.as_deref(), ctx.module_table.as_ref()),
+            Some(ctx) => (ctx.code_server.map(Arc::as_ref), ctx.module_table),
             None => (None, self.process.module_table.as_ref()),
         };
         let target_resolution = resolve_direct_mfa_target(
@@ -20511,7 +20464,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let func_name: &str = target_function.atom().as_str();
         let dest_arity: u32 = dest.arity;
         let (code_server, module_table) = match self.proc_ctx.as_ref() {
-            Some(ctx) => (ctx.code_server.as_deref(), ctx.module_table.as_ref()),
+            Some(ctx) => (ctx.code_server.map(Arc::as_ref), ctx.module_table),
             None => (None, self.process.module_table.as_ref()),
         };
         let target_resolution = resolve_direct_mfa_target(
@@ -21176,7 +21129,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             return Some(Arc::clone(m));
         }
         if let Some(ctx) = self.proc_ctx.as_ref()
-            && let Some(mt) = ctx.module_table.as_ref()
+            && let Some(mt) = ctx.module_table
             && let Some(m) = mt.get(name)
         {
             return Some(Arc::clone(m));
@@ -22539,7 +22492,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let target_owner = self
                 .proc_ctx
                 .as_ref()
-                .and_then(|context| context.code_server.as_deref())
+                .and_then(|context| context.code_server.map(Arc::as_ref))
                 .and_then(|server| acquire_external_fun_generation(&metadata.module, Some(server)));
             let module_present = target_owner.is_some();
             let entry = target_owner.as_ref().and_then(|owner| {
@@ -22666,7 +22619,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let code_server = self
             .proc_ctx
             .as_ref()
-            .and_then(|context| context.code_server.as_deref());
+            .and_then(|context| context.code_server.map(Arc::as_ref));
         let target_owner = match acquire_selected_local_fun_generation(&metadata, code_server) {
             LocalFunGeneration::Callable(owner) => owner,
             LocalFunGeneration::Pending(retry) => {
@@ -22957,10 +22910,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             MfaDispatchOutcome::FallThrough => {
                 let (code_server, module_table) = match self.proc_ctx.as_ref() {
                     Some(context) => (
-                        context.code_server.as_deref(),
+                        context.code_server.map(Arc::as_ref),
                         context
                             .module_table
-                            .as_ref()
                             .or(self.process.module_table.as_ref()),
                     ),
                     None => (None, self.process.module_table.as_ref()),
@@ -23109,10 +23061,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 // autoload retry and terminal unwind retain the original state.
                 let (code_server, module_table) = match self.proc_ctx.as_ref() {
                     Some(context) => (
-                        context.code_server.as_deref(),
+                        context.code_server.map(Arc::as_ref),
                         context
                             .module_table
-                            .as_ref()
                             .or(self.process.module_table.as_ref()),
                     ),
                     None => (None, self.process.module_table.as_ref()),

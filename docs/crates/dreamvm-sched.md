@@ -475,6 +475,13 @@ uses the existing bank/root loan and escape transaction; unsupported admission
 retains canonical dispatch. Details live in the
 [native execution contract](../design/native/native-execution-contract.md).
 
+Each dispatcher entry borrows VM services from Environment and one ArcSwap
+publication guard. Settlement releases that guard before re-entry acquires the
+latest code view. Init-argument cache refresh takes only a brief environment
+read lock before lending its cached owner beside the disjoint cleanup spare.
+Retained code, purge, ETS and init operations clone their exact required owners
+at admission; ordinary context construction clones no shared service handles.
+
 Dispatcher-backed term-control entries use the Task's lexical workspace
 attachment before borrowing the original process-BIF context.
 Workspace admission remains fallible; refusal keeps ordinary bytecode in charge.

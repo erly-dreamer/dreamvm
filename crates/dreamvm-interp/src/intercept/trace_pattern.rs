@@ -1163,10 +1163,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .unwrap_or(false);
         let activated = ctx
             .module_table
-            .as_ref()
             .and_then(|modules| modules.get(&module_index).cloned())
             .or_else(|| {
-                ctx.code_server.as_deref().and_then(|server| {
+                ctx.code_server.map(Arc::as_ref).and_then(|server| {
                     server
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1237,10 +1236,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         };
         let activated = ctx
             .module_table
-            .as_ref()
             .and_then(|modules| modules.get(&module_index).cloned())
             .or_else(|| {
-                ctx.code_server.as_deref().and_then(|server| {
+                ctx.code_server.map(Arc::as_ref).and_then(|server| {
                     server
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1308,10 +1306,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         };
         let activated = ctx
             .module_table
-            .as_ref()
             .and_then(|modules| modules.get(&module_index).cloned())
             .or_else(|| {
-                ctx.code_server.as_deref().and_then(|server| {
+                ctx.code_server.map(Arc::as_ref).and_then(|server| {
                     server
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)

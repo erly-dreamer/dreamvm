@@ -60,7 +60,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let Some(registry) = self
             .proc_ctx
             .as_deref()
-            .and_then(|context| context.resident_ets_registry.as_ref())
+            .and_then(|context| context.resident_ets_registry)
         else {
             return Some(Err(InterpError::EtsSettlementFailed(
                 ResidentEtsFailure::StaleRequest,
@@ -196,7 +196,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         )));
                     };
                     let (Some(terms), Some(registry)) =
-                        (context.term_context, context.resident_ets_registry.as_ref())
+                        (context.term_context, context.resident_ets_registry)
                     else {
                         return Some(Err(InterpError::EtsSettlementFailed(
                             ResidentEtsFailure::StaleRequest,

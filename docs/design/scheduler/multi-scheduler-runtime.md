@@ -182,7 +182,7 @@ pattern:
 | --- | --- | --- |
 | Atoms | `Arc<AtomTable>` | The atom table provides its own sharded synchronization. |
 | BIF dispatch | `Arc<BifDispatch>` | Built once and read without locking. |
-| Modules and exports | `RwLock<ModuleRegistry>` plus generation | Slots clone an immutable dispatch snapshot; publication briefly swaps the authoritative snapshot. |
+| Modules and exports | Composite `ArcSwap` publication | Each dispatcher entry borrows one immutable publication guard; writers prepare and atomically publish a successor. |
 | Code server | `Arc<Mutex<CodeServer>>` | Serializes load, reload, delete, purge, and generation changes. |
 | Code path | `Arc<RwLock<CodePath>>` | Frequent resolution snapshots, infrequent path changes. |
 | ETS directory | `Arc<RwLock<EtsRegistry>>` | Directory changes take the write lock; table data has its own per-table synchronization. |
@@ -214,10 +214,13 @@ or acquisition of the locks above.
 
 ### Code snapshots and publication
 
-Interpreter and JIT slots use an immutable module-dispatch snapshot. A module
-generation lets a scheduler reuse its cached snapshot until publication
-changes it. This keeps the execution path free of a module-directory lock while
-still giving each slot a coherent code view.
+Interpreter and JIT dispatcher entries borrow one immutable module-dispatch
+publication guard. Scheduler settlement releases it, and re-entry acquires the
+current publication even within the same logical turn. Process-owned module
+and epoch caches retain ownership only when their pointers change. Retained
+requests clone the service handles they need beyond that entry; constructing
+the process-BIF context borrows the existing Environment owners. Init-argument
+cache refresh releases its short read lock before dispatch.
 
 The scheduler-triggered module-miss path prepares bytes, parses the BEAM file,
 and lowers code away from the scheduler thread. The scheduler then applies the

@@ -1861,7 +1861,6 @@ struct BeamSlotDriver<'slot> {
     id: crate::SchedulerId,
     logical_slot_clock: &'slot mut u64,
 
-    deleted_modules_scratch: &'slot mut Vec<AtomIndex>,
     sched_profile_active: &'slot mut bool,
 
     pending_profile_events: &'slot mut crate::PendingSelectedSystemProfiles,
@@ -4151,10 +4150,6 @@ impl BeamSlotDriver<'_> {
     fn request_global_halt(&self, code: i32, kind: crate::environment::HaltKind) -> bool {
         self.env.request_global_halt(code, kind)
     }
-
-    fn unregister_module(&mut self, module: &AtomIndex) {
-        self.env.modules.remove(module);
-    }
 }
 
 /// Declare the safe collector's current running-process roots.
@@ -4574,7 +4569,6 @@ impl Scheduler {
             id,
             logical_slot_clock,
 
-            deleted_modules_scratch,
             sched_profile_active,
 
             pending_profile_events,
@@ -4607,7 +4601,6 @@ impl Scheduler {
                 id: *id,
                 logical_slot_clock,
 
-                deleted_modules_scratch,
                 sched_profile_active,
 
                 pending_profile_events,
@@ -7523,9 +7516,7 @@ impl Scheduler {
                         .is_some_and(|pending| pending.selected_native_fiber_wait);
 
                 let mut saved_gc_state = None;
-                let (result, wakeups, signal_wakeups, deleted_modules, slot_elapsed) = if let Some(
-                    pending,
-                ) =
+                let (result, wakeups, signal_wakeups, slot_elapsed) = if let Some(pending) =
                     gc_retry_seat.as_mut().expect("an admitted GC seat")[0]
                         .as_mut()
                         .and_then(PendingGc::post_dispatch_mut)
@@ -7540,11 +7531,10 @@ impl Scheduler {
                         result,
                         slot.take_default_message_wakes(),
                         slot.take_default_signal_wakes(),
-                        std::mem::take(slot.deleted_modules_scratch),
                         None,
                     )
                 } else {
-                    let (result, wakeups, signal_wakeups, deleted_modules, slot_elapsed) = loop {
+                    let (result, wakeups, signal_wakeups, slot_elapsed) = loop {
                         // A source-bearing native escape must first enter its
                         // ordinary holder or retirement path. ContinueBytecode
                         // owns no source and can reach the budget gate now.
@@ -7602,7 +7592,6 @@ impl Scheduler {
                                 Err(InterpError::Hibernate { continuation }),
                                 slot.take_default_message_wakes(),
                                 slot.take_default_signal_wakes(),
-                                std::mem::take(slot.deleted_modules_scratch),
                                 None,
                             );
                         }
@@ -7630,7 +7619,6 @@ impl Scheduler {
                                 }),
                                 slot.take_default_message_wakes(),
                                 slot.take_default_signal_wakes(),
-                                std::mem::take(slot.deleted_modules_scratch),
                                 resume_start.map(|start| start.elapsed()),
                             );
                         }
@@ -7644,7 +7632,6 @@ impl Scheduler {
                                 }),
                                 slot.take_default_message_wakes(),
                                 slot.take_default_signal_wakes(),
-                                std::mem::take(slot.deleted_modules_scratch),
                                 resume_start.map(|start| start.elapsed()),
                             );
                         }
@@ -7655,7 +7642,6 @@ impl Scheduler {
                                 )),
                                 slot.take_default_message_wakes(),
                                 slot.take_default_signal_wakes(),
-                                std::mem::take(slot.deleted_modules_scratch),
                                 resume_start.map(|start| start.elapsed()),
                             );
                         }
@@ -7731,7 +7717,6 @@ impl Scheduler {
                                         }),
                                         slot.take_default_message_wakes(),
                                         slot.take_default_signal_wakes(),
-                                        std::mem::take(slot.deleted_modules_scratch),
                                         resume_start.map(|_| operand_materialization_elapsed),
                                     );
                                 }
@@ -7756,7 +7741,6 @@ impl Scheduler {
                                         }),
                                         slot.take_default_message_wakes(),
                                         slot.take_default_signal_wakes(),
-                                        std::mem::take(slot.deleted_modules_scratch),
                                         resume_start.map(|_| operand_materialization_elapsed),
                                     );
                                 }
@@ -7773,7 +7757,6 @@ impl Scheduler {
                                         }),
                                         slot.take_default_message_wakes(),
                                         slot.take_default_signal_wakes(),
-                                        std::mem::take(slot.deleted_modules_scratch),
                                         resume_start.map(|_| operand_materialization_elapsed),
                                     );
                                 }
@@ -7787,7 +7770,6 @@ impl Scheduler {
                                     break (
                                         Err(InterpError::Yielded { resume_ip: task.interp.ip }),
                                         slot.take_default_message_wakes(), slot.take_default_signal_wakes(),
-                                        std::mem::take(slot.deleted_modules_scratch),
                                         resume_start.map(|_| operand_materialization_elapsed),
                                     );
                                 }
@@ -7819,7 +7801,6 @@ impl Scheduler {
                                         }),
                                         slot.take_default_message_wakes(),
                                         slot.take_default_signal_wakes(),
-                                        std::mem::take(slot.deleted_modules_scratch),
                                         resume_start.map(|_| operand_materialization_elapsed),
                                     );
                                 }
@@ -7838,7 +7819,6 @@ impl Scheduler {
                                         }),
                                         slot.take_default_message_wakes(),
                                         slot.take_default_signal_wakes(),
-                                        std::mem::take(slot.deleted_modules_scratch),
                                         resume_start.map(|_| operand_materialization_elapsed),
                                     );
                                 }
@@ -7945,7 +7925,6 @@ impl Scheduler {
                                         }),
                                         slot.take_default_message_wakes(),
                                         slot.take_default_signal_wakes(),
-                                        std::mem::take(slot.deleted_modules_scratch),
                                         resume_start.map(|_| operand_materialization_elapsed),
                                     );
                                 }
@@ -7984,7 +7963,6 @@ impl Scheduler {
                                     break (
                                         Err(InterpError::Yielded { resume_ip: task.interp.ip }),
                                         slot.take_default_message_wakes(), slot.take_default_signal_wakes(),
-                                        std::mem::take(slot.deleted_modules_scratch),
                                         resume_start.map(|_| operand_materialization_elapsed),
                                     );
                                 }
@@ -7993,7 +7971,6 @@ impl Scheduler {
                                     break (
                                         Err(InterpError::StatelessBifDispatchFailed(failure)),
                                         slot.take_default_message_wakes(), slot.take_default_signal_wakes(),
-                                        std::mem::take(slot.deleted_modules_scratch),
                                         resume_start.map(|_| operand_materialization_elapsed),
                                     );
                                 }
@@ -8068,7 +8045,6 @@ impl Scheduler {
                                         }),
                                         slot.take_default_message_wakes(),
                                         slot.take_default_signal_wakes(),
-                                        std::mem::take(slot.deleted_modules_scratch),
                                         resume_start.map(|_| operand_materialization_elapsed),
                                     );
                                 }
@@ -8102,7 +8078,6 @@ impl Scheduler {
                                         Err(error),
                                         slot.take_default_message_wakes(),
                                         slot.take_default_signal_wakes(),
-                                        std::mem::take(slot.deleted_modules_scratch),
                                         resume_start.map(|_| operand_materialization_elapsed),
                                     );
                                 }
@@ -8210,7 +8185,6 @@ impl Scheduler {
                                         }),
                                         slot.take_default_message_wakes(),
                                         slot.take_default_signal_wakes(),
-                                        std::mem::take(slot.deleted_modules_scratch),
                                         elapsed,
                                     );
                                 }
@@ -8224,7 +8198,6 @@ impl Scheduler {
                                         }),
                                         slot.take_default_message_wakes(),
                                         slot.take_default_signal_wakes(),
-                                        std::mem::take(slot.deleted_modules_scratch),
                                         resume_start.map(|start| start.elapsed()),
                                     );
                                 }
@@ -8327,7 +8300,6 @@ impl Scheduler {
                                     }),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
                                     Some(operand_materialization_elapsed),
                                 );
                             }
@@ -8364,7 +8336,6 @@ impl Scheduler {
                                 }),
                                 slot.take_default_message_wakes(),
                                 slot.take_default_signal_wakes(),
-                                std::mem::take(slot.deleted_modules_scratch),
                                 Some(operand_materialization_elapsed),
                             );
                         }
@@ -8401,14 +8372,12 @@ impl Scheduler {
                             iteration_result,
                             iteration_wakeups,
                             iteration_signal_wakeups,
-                            iteration_deleted_modules,
                             iteration_elapsed,
                         ) = if let Some(error) = native_pending {
                             (
                                 Err(error),
                                 slot.take_default_message_wakes(),
                                 slot.take_default_signal_wakes(),
-                                std::mem::take(slot.deleted_modules_scratch),
                                 None,
                             )
                         } else {
@@ -8431,15 +8400,14 @@ impl Scheduler {
                                 active_kernel.process_mut().status = ProcessStatus::Runnable;
                                 finish_slot!(RunResult::Yielded(erl_pid));
                             }
-                            // Snapshot the read-mostly slot context handles. The cache refreshes
-                            // only when a generation changed; unchanged compute slots avoid the
-                            // module/init-args read locks entirely.
-                            let init_args_arc = slot.slot_context_cache.init_args(slot.env);
-                            let module_table = slot
-                                .env
-                                .modules
-                                .acquire_current_dispatch_snapshot()
-                                .dispatch;
+                            // Refresh init arguments before splitting the cache loans.
+                            // One immutable module guard belongs to this dispatcher
+                            // entry and is released before owning settlement.
+                            slot.slot_context_cache.refresh_init_args(slot.env);
+                            let (init_args, cleanup_spare) =
+                                slot.slot_context_cache.dispatch_parts();
+                            let module_snapshot =
+                                slot.env.modules.borrow_current_dispatch_snapshot();
                             // Snapshot the runtime scheduler count for this slot's
                             // `system_info` replies (Relaxed: set once at boot, never races a
                             // reader). Bound before `proc_ctx` so the `&mut slot.io`/`&mut
@@ -8476,7 +8444,7 @@ impl Scheduler {
                                             hosts,
                                             fibers,
                                             send_vm,
-                                            slot.slot_context_cache.cleanup_spare(),
+                                            cleanup_spare,
                                             &mut fitting_send_containment,
                                             pending,
                                         );
@@ -8525,39 +8493,19 @@ impl Scheduler {
                                                     executor as &dyn dreamvm_interp::NativeLocalCallEntryProbe
                                                 }),
                                             atom_table: &slot.env.atom_table,
-                                            prepared_code: Arc::clone(
-                                                &slot.env.vm_registries.prepared_code,
-                                            ),
-                                            code_load_epoch: Arc::clone(&slot.env.code_load_epoch),
-                                            resident_ets_registry: Some(Arc::clone(
-                                                &slot.env.resident_ets_registry,
-                                            )),
-                                            module_table: Some(module_table),
-                                            code_server: Some(Arc::clone(&slot.env.code_server)),
-                                            code_path: Some(Arc::clone(&slot.env.code_path)),
-                                            code_service: Some(Arc::clone(slot.code_service)),
-                                            #[cfg(feature = "test-observability")]
-                                            code_service_observation: Some(Arc::clone(
-                                                &slot.env.code_service_observation,
-                                            )),
-                                            #[cfg(not(feature = "test-observability"))]
-                                            code_service_observation: None,
-                                            deleted_modules: std::mem::take(
-                                                slot.deleted_modules_scratch,
-                                            ),
-                                            init_args: Some(init_args_arc),
-                                            init_started_gate: Arc::clone(
-                                                &slot.env.init_started_gate,
-                                            ),
+                                            prepared_code: &slot.env.vm_registries.prepared_code,
+                                            code_load_epoch: &slot.env.code_load_epoch,
+                                            resident_ets_registry: Some(&slot.env.resident_ets_registry),
+                                            module_table: Some(module_snapshot.dispatch()),
+                                            code_server: Some(&slot.env.code_server),
+                                            code_path: Some(&slot.env.code_path),
+                                            code_service: Some(slot.code_service),
+                                            init_args: Some(init_args),
+                                            init_started_gate: &slot.env.init_started_gate,
                                             port_table: Some(port_table),
                                             halt_request: Some(pending_halt),
                                             halt_caller: false,
-                                            persistent_term_table: Some(Arc::clone(
-                                                &slot.env.persistent_term_table,
-                                            )),
-                                            native_imports: Some(Arc::clone(
-                                                &slot.env.native_imports,
-                                            )),
+                                            persistent_term_table: Some(&slot.env.persistent_term_table),
                                             running_slot: Some(running_slot),
                                             scheduler_info: Some(SchedulerInfo {
                                                 scheduler_count,
@@ -8691,15 +8639,12 @@ impl Scheduler {
                                                 native_started.elapsed(),
                                                 result.1,
                                             ));
-                                            let deleted_modules =
-                                                std::mem::take(&mut proc_ctx.deleted_modules);
-                                            return (
+                                                            return (
                                                 Err(InterpError::Yielded {
                                                     resume_ip: interp.ip,
                                                 }),
                                                 Vec::new(),
                                                 Vec::new(),
-                                                deleted_modules,
                                                 None,
                                             );
                                         }
@@ -8822,13 +8767,11 @@ impl Scheduler {
                                         let slot_elapsed = slot_start.map(|start| start.elapsed());
                                         let wakeups = Vec::new();
                                         let signal_wakeups = Vec::new();
-                                        let deleted_modules =
-                                            std::mem::take(&mut proc_ctx.deleted_modules);
+
                                         (
                                             outcome,
                                             wakeups,
                                             signal_wakeups,
-                                            deleted_modules,
                                             slot_elapsed,
                                         )
                                     },
@@ -8913,7 +8856,6 @@ impl Scheduler {
                                     }),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    iteration_deleted_modules,
                                     Some(operand_materialization_elapsed),
                                 );
                             }
@@ -8929,7 +8871,6 @@ impl Scheduler {
                                     }),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    iteration_deleted_modules,
                                     Some(operand_materialization_elapsed),
                                 );
                             }
@@ -8992,7 +8933,6 @@ impl Scheduler {
                                 let request = selected_simple_materialization_request(error);
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -9014,7 +8954,6 @@ impl Scheduler {
                                             }),
                                             slot.take_default_message_wakes(),
                                             slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
                                             iteration_elapsed
                                                 .map(|_| operand_materialization_elapsed),
                                         );
@@ -9024,7 +8963,6 @@ impl Scheduler {
                                             Err(error),
                                             slot.take_default_message_wakes(),
                                             slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
                                             iteration_elapsed
                                                 .map(|_| operand_materialization_elapsed),
                                         );
@@ -9039,7 +8977,6 @@ impl Scheduler {
                             }) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -9076,7 +9013,6 @@ impl Scheduler {
                             }) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -9166,7 +9102,6 @@ impl Scheduler {
                             }) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -9194,7 +9129,6 @@ impl Scheduler {
                                     task.materialize_native_frames(&mut heap_scope);
                                     slot.restore_default_message_wakes(iteration_wakeups);
                                     slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                    *slot.deleted_modules_scratch = iteration_deleted_modules;
                                     if let Some(elapsed) = iteration_elapsed {
                                         operand_materialization_elapsed += elapsed;
                                     }
@@ -9202,7 +9136,6 @@ impl Scheduler {
                                 }
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -9223,7 +9156,6 @@ impl Scheduler {
                                                 )),
                                                 slot.take_default_message_wakes(),
                                                 slot.take_default_signal_wakes(),
-                                                std::mem::take(slot.deleted_modules_scratch),
                                                 iteration_elapsed
                                                     .map(|_| operand_materialization_elapsed),
                                             );
@@ -9246,7 +9178,6 @@ impl Scheduler {
                                                 )),
                                                 slot.take_default_message_wakes(),
                                                 slot.take_default_signal_wakes(),
-                                                std::mem::take(slot.deleted_modules_scratch),
                                                 iteration_elapsed
                                                     .map(|_| operand_materialization_elapsed),
                                             );
@@ -9274,7 +9205,6 @@ impl Scheduler {
                             Err(InterpError::LexicalSemanticFailure(_)) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -9294,7 +9224,6 @@ impl Scheduler {
                             }) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -9315,7 +9244,6 @@ impl Scheduler {
                             Ok(return_value) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -9330,7 +9258,6 @@ impl Scheduler {
                                             Ok(return_value),
                                             slot.take_default_message_wakes(),
                                             slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
                                             iteration_elapsed
                                                 .map(|_| operand_materialization_elapsed),
                                         );
@@ -9342,7 +9269,6 @@ impl Scheduler {
                                             }),
                                             slot.take_default_message_wakes(),
                                             slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
                                             iteration_elapsed
                                                 .map(|_| operand_materialization_elapsed),
                                         );
@@ -9359,7 +9285,6 @@ impl Scheduler {
                             Err(InterpError::GetMapElementsSettlementRequested { request }) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -9378,7 +9303,6 @@ impl Scheduler {
                                     }),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
                             }
@@ -9389,7 +9313,6 @@ impl Scheduler {
                                     Err(InterpError::GetMapElementsSettlementFailed(failure)),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
                             }
@@ -9398,7 +9321,6 @@ impl Scheduler {
                             Err(InterpError::MapUpdateSettlementRequested { request }) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -9452,7 +9374,6 @@ impl Scheduler {
                                     Err(InterpError::MapUpdateSettlementFailed(failure)),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
                             }
@@ -9463,7 +9384,6 @@ impl Scheduler {
                             }) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -9485,7 +9405,6 @@ impl Scheduler {
                                     }),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
                             }
@@ -9501,7 +9420,6 @@ impl Scheduler {
                                     }),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
                             }
@@ -9510,7 +9428,6 @@ impl Scheduler {
                                     Err(failure),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
                             }
@@ -9519,7 +9436,6 @@ impl Scheduler {
                             Err(InterpError::WritableInitializationRequested { request }) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -9539,7 +9455,6 @@ impl Scheduler {
                                     }),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
                             }
@@ -9548,7 +9463,6 @@ impl Scheduler {
                                     Err(failure),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
                             }
@@ -9557,7 +9471,6 @@ impl Scheduler {
                             Err(InterpError::ResidentNifInitSettlementRequested { request }) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -9590,7 +9503,6 @@ impl Scheduler {
                                             }),
                                             slot.take_default_message_wakes(),
                                             slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
                                             iteration_elapsed
                                                 .map(|_| operand_materialization_elapsed),
                                         );
@@ -9614,7 +9526,6 @@ impl Scheduler {
                                             }),
                                             slot.take_default_message_wakes(),
                                             slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
                                             iteration_elapsed
                                                 .map(|_| operand_materialization_elapsed),
                                         );
@@ -9624,7 +9535,6 @@ impl Scheduler {
                                             Err(error),
                                             slot.take_default_message_wakes(),
                                             slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
                                             iteration_elapsed
                                                 .map(|_| operand_materialization_elapsed),
                                         );
@@ -9637,7 +9547,6 @@ impl Scheduler {
                             Err(InterpError::SelectedTracePatternSourceRequested { request }) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -9660,7 +9569,6 @@ impl Scheduler {
                                             }),
                                             slot.take_default_message_wakes(),
                                             slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
                                             iteration_elapsed
                                                 .map(|_| operand_materialization_elapsed),
                                         );
@@ -9672,7 +9580,6 @@ impl Scheduler {
                                             )),
                                             slot.take_default_message_wakes(),
                                             slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
                                             iteration_elapsed
                                                 .map(|_| operand_materialization_elapsed),
                                         );
@@ -9682,7 +9589,6 @@ impl Scheduler {
                             Err(InterpError::SelectedCallTraceEmissionRequested { request }) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -9702,7 +9608,6 @@ impl Scheduler {
                                             }),
                                             slot.take_default_message_wakes(),
                                             slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
                                             iteration_elapsed
                                                 .map(|_| operand_materialization_elapsed),
                                         );
@@ -9714,7 +9619,6 @@ impl Scheduler {
                                             )),
                                             slot.take_default_message_wakes(),
                                             slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
                                             iteration_elapsed
                                                 .map(|_| operand_materialization_elapsed),
                                         );
@@ -9724,7 +9628,6 @@ impl Scheduler {
                             Err(InterpError::SelectedSendRequested { request }) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -9776,7 +9679,6 @@ impl Scheduler {
                                     }),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
                             }
@@ -9818,7 +9720,6 @@ impl Scheduler {
                                     }),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
                             }
@@ -9829,7 +9730,6 @@ impl Scheduler {
                                     Err(InterpError::SelectedSendFailed(failure)),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
                             }
@@ -9838,7 +9738,6 @@ impl Scheduler {
                             Err(InterpError::RuntimeDebuggerSendRequested { request }) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -9912,7 +9811,6 @@ impl Scheduler {
                                     }),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
                             }
@@ -9921,7 +9819,6 @@ impl Scheduler {
                                     Err(InterpError::SelectedSendFailed(failure)),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
                             }
@@ -9930,7 +9827,6 @@ impl Scheduler {
                             Err(InterpError::ResidentReceiveRemovalRequested { request }) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -9970,7 +9866,6 @@ impl Scheduler {
                                             }),
                                             slot.take_default_message_wakes(),
                                             slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
                                             iteration_elapsed
                                                 .map(|_| operand_materialization_elapsed),
                                         );
@@ -9990,7 +9885,6 @@ impl Scheduler {
                             Err(InterpError::ResidentReceiveFailed(_)) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 task.interp.abort_resident_receive_candidate();
                                 let _ = active_kernel.complete_receive_removal_service();
                                 active_kernel.install_running_resident_transaction_failure(
@@ -10004,7 +9898,6 @@ impl Scheduler {
                             }) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -10039,7 +9932,6 @@ impl Scheduler {
                             ) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -10068,7 +9960,6 @@ impl Scheduler {
                                                     Err(error),
                                                     slot.take_default_message_wakes(),
                                                     slot.take_default_signal_wakes(),
-                                                    std::mem::take(slot.deleted_modules_scratch),
                                                     iteration_elapsed
                                                         .map(|_| operand_materialization_elapsed),
                                                 );
@@ -10088,7 +9979,6 @@ impl Scheduler {
                                                     Err(error),
                                                     slot.take_default_message_wakes(),
                                                     slot.take_default_signal_wakes(),
-                                                    std::mem::take(slot.deleted_modules_scratch),
                                                     iteration_elapsed
                                                         .map(|_| operand_materialization_elapsed),
                                                 );
@@ -10108,7 +9998,6 @@ impl Scheduler {
                                                     Err(error),
                                                     slot.take_default_message_wakes(),
                                                     slot.take_default_signal_wakes(),
-                                                    std::mem::take(slot.deleted_modules_scratch),
                                                     iteration_elapsed
                                                         .map(|_| operand_materialization_elapsed),
                                                 );
@@ -10144,7 +10033,6 @@ impl Scheduler {
                                             }),
                                             slot.take_default_message_wakes(),
                                             slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
                                             iteration_elapsed
                                                 .map(|_| operand_materialization_elapsed),
                                         );
@@ -10154,7 +10042,6 @@ impl Scheduler {
                                             Err(InterpError::StatelessBifDispatchFailed(failure)),
                                             slot.take_default_message_wakes(),
                                             slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
                                             iteration_elapsed
                                                 .map(|_| operand_materialization_elapsed),
                                         );
@@ -10167,7 +10054,6 @@ impl Scheduler {
                                 );
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -10200,7 +10086,6 @@ impl Scheduler {
                                         }),
                                         slot.take_default_message_wakes(),
                                         slot.take_default_signal_wakes(),
-                                        std::mem::take(slot.deleted_modules_scratch),
                                         iteration_elapsed.map(|_| operand_materialization_elapsed),
                                     );
                                 }
@@ -10347,7 +10232,6 @@ impl Scheduler {
                                     }),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
                             }
@@ -10362,7 +10246,6 @@ impl Scheduler {
                                     Err(InterpError::Yielded { resume_ip }),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
                             }
@@ -10373,7 +10256,6 @@ impl Scheduler {
                                     Err(InterpError::Yielded { resume_ip }),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
                             }
@@ -10389,7 +10271,6 @@ impl Scheduler {
                             Err(InterpError::ResidentPortSettlementRequested { request }) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -10463,7 +10344,6 @@ impl Scheduler {
                                     Err(InterpError::Yielded { resume_ip: task.interp.ip }),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
                             }
@@ -10483,7 +10363,6 @@ impl Scheduler {
                                     Err(InterpError::Yielded { resume_ip }),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
                             }
@@ -10537,7 +10416,6 @@ impl Scheduler {
                             Err(InterpError::ProcessBifPrepublicationFailed { failure: _ }) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -10550,7 +10428,6 @@ impl Scheduler {
                             Err(InterpError::ResidentPortPrepublicationFailed { failure: _ }) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -10563,7 +10440,6 @@ impl Scheduler {
                             Err(InterpError::ResidentIntrospectServiceBoundary) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -10672,7 +10548,6 @@ impl Scheduler {
                             Err(InterpError::ResidentIntrospectAdmissionFailed) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -10688,7 +10563,6 @@ impl Scheduler {
                             Err(InterpError::ResidentInternalSystemTaskAdmissionFailed) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -10704,7 +10578,6 @@ impl Scheduler {
                             Err(InterpError::ResidentInternalSystemTaskServiceBoundary) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -10720,7 +10593,6 @@ impl Scheduler {
                             Err(InterpError::ResidentSignalServiceBoundary) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -10738,7 +10610,6 @@ impl Scheduler {
                             Err(InterpError::ResidentExceptionUnwindRequested { request }) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -10766,7 +10637,6 @@ impl Scheduler {
                                         }),
                                         slot.take_default_message_wakes(),
                                         slot.take_default_signal_wakes(),
-                                        std::mem::take(slot.deleted_modules_scratch),
                                         iteration_elapsed
                                             .map(|_| operand_materialization_elapsed),
                                     );
@@ -10790,7 +10660,6 @@ impl Scheduler {
                                         }),
                                         slot.take_default_message_wakes(),
                                         slot.take_default_signal_wakes(),
-                                        std::mem::take(slot.deleted_modules_scratch),
                                         iteration_elapsed
                                             .map(|_| operand_materialization_elapsed),
                                     );
@@ -10799,7 +10668,6 @@ impl Scheduler {
                                     Err(InterpError::ResidentExceptionUncaughtReady { terminal }),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
                             }
@@ -10816,7 +10684,6 @@ impl Scheduler {
                                 task.materialize_native_frames(&mut heap_scope);
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -10825,7 +10692,6 @@ impl Scheduler {
                             Err(InterpError::ResidentYieldingBifReady) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
@@ -10840,7 +10706,6 @@ impl Scheduler {
                                     other,
                                     iteration_wakeups,
                                     iteration_signal_wakeups,
-                                    iteration_deleted_modules,
                                     iteration_elapsed
                                         .map(|elapsed| operand_materialization_elapsed + elapsed),
                                 );
@@ -10848,13 +10713,7 @@ impl Scheduler {
                         };
                     };
 
-                    (
-                        result.map(|_| ()),
-                        wakeups,
-                        signal_wakeups,
-                        deleted_modules,
-                        slot_elapsed,
-                    )
+                    (result.map(|_| ()), wakeups, signal_wakeups, slot_elapsed)
                 };
 
                 if matches!(
@@ -10895,7 +10754,6 @@ impl Scheduler {
                     assert!(matches!(&post_effect, PostBeamSlotEffect::None));
                     slot.restore_default_message_wakes(wakeups);
                     slot.restore_default_signal_wakes(signal_wakeups);
-                    *slot.deleted_modules_scratch = deleted_modules;
                     if let Some(seat) = gc_retry_seat.take() {
                         slot.pending_profile_events.restore_gc_retry_seat(seat);
                     }
@@ -10938,7 +10796,6 @@ impl Scheduler {
                     task.interp.ip = *resume_ip;
                     slot.restore_default_message_wakes(wakeups);
                     slot.restore_default_signal_wakes(signal_wakeups);
-                    *slot.deleted_modules_scratch = deleted_modules;
                     let retirement = task
                         .interp
                         .take_resident_code_mutation_retirement()
@@ -10976,7 +10833,6 @@ impl Scheduler {
                         .record_schedule_boundary(x_extent, y_extent);
                 }
                 if !resuming_gc {
-                    let mut deleted_modules = deleted_modules;
                     let _post_slot_trace_flags = task.interp.trace_flags;
                     let post_slot_ip = task.interp.ip;
 
@@ -10987,15 +10843,6 @@ impl Scheduler {
                             .unwrap_or(task.module.as_ref());
                         selected_system_monitor_mfa_at_ip(module, post_slot_ip)
                     });
-                    // Module loads publish their exact activated owner through the
-                    // composite registry immediately. The interpreter removes a
-                    // same-slot reload from this deletion list, so every remaining
-                    // entry is an exact current-generation removal.
-                    for name in deleted_modules.drain(..) {
-                        slot.unregister_module(&name);
-                    }
-                    *slot.deleted_modules_scratch = deleted_modules;
-
                     msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Other);
 
                     // Fold the original interpreter's visible slot receipt once.
