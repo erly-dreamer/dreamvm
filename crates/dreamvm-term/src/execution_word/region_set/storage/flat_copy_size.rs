@@ -199,35 +199,6 @@ fn container_words(
             }
             actual_direct_hamt_words(&source.live.source, root, pair_count)
         }
-        SocketMessageObject::Live(LiveSemanticObject::Resident(
-            LiveResidentSemanticObject::Descriptor(reference),
-        )) if reference.kind == DescriptorRecordKind::HamtMap => {
-            let descriptor = source
-                .live
-                .owner
-                .project_hamt_descriptor(reference)
-                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-            let mut origin_routes = Vec::new();
-            for entry in descriptor.origins.entries() {
-                origin_routes
-                    .try_reserve(1)
-                    .map_err(|_| PersistentMapRejection::Storage {
-                        stage: "copied map routes",
-                    })?;
-                let value =
-                    source.origin_value(descriptor, *entry.key(), ResidentMapOriginRole::Key)?;
-                let (digest, _) = exact_semantic_value_hash_using_budget(
-                    &FixedMapKeyState,
-                    source,
-                    value,
-                    &budget,
-                )?;
-                origin_routes.push(MapKeyHash64::from_raw(digest));
-            }
-            descriptor
-                .store
-                .flat_copy_hamt_words(origin_routes.into_iter())
-        }
         SocketMessageObject::Persistent(SocketPersistentObject::Fragment { root, resolved })
             if resolved.shape() == FragmentObjectShape::HamtMap =>
         {
@@ -284,15 +255,6 @@ enum MapFields<'source> {
         cursor: DirectHamtPairCursor,
         values_started: bool,
     },
-    Hybrid {
-        descriptor: &'source HamtDescriptor,
-        pair_count: usize,
-        base_count: usize,
-        checkpoint: PersistentMapSnapshotCheckpoint,
-        origins:
-            crate::otp_hamt::OtpHamtIter<'source, ResidentMapOriginToken, ResidentMapOriginToken>,
-        values_started: bool,
-    },
     Persistent {
         store: &'source PersistentMapStore,
         pair_count: usize,
@@ -313,9 +275,8 @@ fn next_map_field<'source>(
     fields: &mut MapFields<'source>,
     index: usize,
 ) -> Result<SemanticValue<'source, SocketMessageObject<'source>>, PersistentMapRejection> {
-    let (pair, is_value) = match fields {
+    let is_value = match fields {
         MapFields::Resident { pair_count, .. }
-        | MapFields::Hybrid { pair_count, .. }
         | MapFields::Persistent { pair_count, .. }
         | MapFields::Fragment { pair_count, .. } => {
             let field_count = (*pair_count)
@@ -324,11 +285,7 @@ fn next_map_field<'source>(
             if index >= field_count {
                 return Err(PersistentMapRejection::InvalidFragmentProjection);
             }
-            if index < *pair_count {
-                (index, false)
-            } else {
-                (index - *pair_count, true)
-            }
+            index >= *pair_count
         }
     };
     match fields {
@@ -347,64 +304,6 @@ fn next_map_field<'source>(
                 .map_err(map_direct_hamt_semantic_rejection)?
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
             source.word_value(if is_value { value } else { key })
-        }
-        MapFields::Hybrid {
-            descriptor,
-            base_count,
-            checkpoint,
-            origins,
-            values_started,
-            ..
-        } => {
-            if is_value && !*values_started {
-                *checkpoint = PersistentMapSnapshotCheckpoint::Initial;
-                *origins = descriptor.origins.map.iter();
-                *values_started = true;
-            }
-            if pair < *base_count {
-                let PersistentMapSnapshotBorrowedSelection::Selected {
-                    key,
-                    value,
-                    next_checkpoint,
-                    ..
-                } = descriptor.store.representation_snapshot_borrowed_entry(
-                    *checkpoint,
-                    PersistentMapSnapshotDirection::Forward,
-                )?
-                else {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                };
-                *checkpoint = next_checkpoint;
-                source.persistent_value(if is_value { value } else { key })
-            } else {
-                if pair == *base_count
-                    && !matches!(
-                        descriptor.store.representation_snapshot_borrowed_entry(
-                            *checkpoint,
-                            PersistentMapSnapshotDirection::Forward,
-                        )?,
-                        PersistentMapSnapshotBorrowedSelection::End { .. }
-                    )
-                {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                }
-                let entry = origins
-                    .next()
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                source.origin_value(
-                    descriptor,
-                    if is_value {
-                        *entry.value()
-                    } else {
-                        *entry.key()
-                    },
-                    if is_value {
-                        ResidentMapOriginRole::Value
-                    } else {
-                        ResidentMapOriginRole::Key
-                    },
-                )
-            }
         }
         MapFields::Persistent {
             store,
@@ -473,21 +372,6 @@ fn map_fields_are_exhausted(
                 .next_pair(&source.live.source, *root)
                 .map_err(map_direct_hamt_semantic_rejection)?
                 .is_none()),
-        MapFields::Hybrid {
-            descriptor,
-            checkpoint,
-            origins,
-            values_started,
-            ..
-        } => Ok(*values_started
-            && matches!(
-                descriptor.store.representation_snapshot_borrowed_entry(
-                    *checkpoint,
-                    PersistentMapSnapshotDirection::Forward,
-                )?,
-                PersistentMapSnapshotBorrowedSelection::End { .. }
-            )
-            && origins.next().is_none()),
         MapFields::Persistent {
             store,
             checkpoint,
@@ -542,35 +426,6 @@ pub(super) fn count(source: &SocketMessageSource<'_>) -> Result<u64, PersistentM
                     let fields = header.value_count();
                     let words = container_words(source, object, header)?;
                     let mut map_fields_for_object = match object {
-                        SocketMessageObject::Live(LiveSemanticObject::Resident(
-                            LiveResidentSemanticObject::Descriptor(reference),
-                        )) if reference.kind == DescriptorRecordKind::HamtMap => {
-                            let descriptor = source
-                                .live
-                                .owner
-                                .project_hamt_descriptor(reference)
-                                .map_err(|_| {
-                                PersistentMapRejection::InvalidFragmentProjection
-                            })?;
-                            let SemanticObjectHeader::Map {
-                                pair_count: observed,
-                                ..
-                            } = header
-                            else {
-                                return Err(PersistentMapRejection::InvalidFragmentProjection);
-                            };
-                            if descriptor.logical_len()? != observed {
-                                return Err(PersistentMapRejection::InvalidFragmentProjection);
-                            }
-                            Some(MapFields::Hybrid {
-                                descriptor,
-                                pair_count: observed,
-                                base_count: descriptor.store.len(),
-                                checkpoint: PersistentMapSnapshotCheckpoint::Initial,
-                                origins: descriptor.origins.map.iter(),
-                                values_started: false,
-                            })
-                        }
                         SocketMessageObject::Live(object) => source
                             .live
                             .direct_hamt_root(object)?
