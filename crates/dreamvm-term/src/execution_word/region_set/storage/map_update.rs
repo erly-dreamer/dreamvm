@@ -393,7 +393,6 @@ pub(super) fn semantic_progress_receipt(
         Progress::Pending { work_charged }
         | Progress::NeedPairCapacity { work_charged, .. }
         | Progress::NeedHashCapacity { work_charged, .. }
-        | Progress::NeedBindingCapacity { work_charged, .. }
         | Progress::NeedResidentSemanticRoot { work_charged, .. }
         | Progress::NeedResidentSemanticRootPair { work_charged, .. }
         | Progress::NeedResidentIdentityCapacity { work_charged }
@@ -811,10 +810,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             pending_direct_hamt_snapshot: None,
             map_schedules: Vec::new(),
             map_schedule_indices: HashMap::new(),
-            pending_binding_task_target: None,
-            pending_root_binding: None,
-            pending_binding_need: None,
-            bindings: PersistentSemanticPlanBindingSession::new(),
             semantic: PreparedLexicalSemanticWorkspace::new(),
         }
     }
@@ -856,10 +851,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         self.pending_direct_hamt_snapshot = None;
         self.map_schedules.clear();
         self.map_schedule_indices.clear();
-        self.pending_binding_task_target = None;
-        self.pending_root_binding = None;
-        self.pending_binding_need = None;
-        self.bindings.clear();
         self.semantic.finish_instruction_barrier();
     }
 
@@ -882,10 +873,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             && self.pending_direct_hamt_snapshot.is_none()
             && self.map_schedules.is_empty()
             && self.map_schedule_indices.is_empty()
-            && self.pending_binding_task_target.is_none()
-            && self.pending_root_binding.is_none()
-            && self.pending_binding_need.is_none()
-            && self.bindings.is_empty()
             && self.semantic.is_clear()
     }
 
@@ -902,10 +889,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         self.pending_direct_hamt_snapshot = None;
         self.map_schedules.clear();
         self.map_schedule_indices.clear();
-        self.pending_binding_task_target = None;
-        self.pending_root_binding = None;
-        self.pending_binding_need = None;
-        self.bindings.clear();
         self.semantic.clear();
     }
 
@@ -915,7 +898,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
     ) -> Option<&PreparedLexicalSemanticWorkspace> {
         match target {
             PreparedMapUpdateSemanticTaskTarget::Main => Some(&self.semantic),
-            PreparedMapUpdateSemanticTaskTarget::Snapshot => None,
             PreparedMapUpdateSemanticTaskTarget::DirectHamtOrder(parent_role) => self
                 .direct_schedule(parent_role)
                 .map(|schedule| &schedule.order_semantic),
@@ -929,34 +911,10 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
     ) -> Option<&mut PreparedLexicalSemanticWorkspace> {
         match target {
             PreparedMapUpdateSemanticTaskTarget::Main => Some(&mut self.semantic),
-            PreparedMapUpdateSemanticTaskTarget::Snapshot => None,
             PreparedMapUpdateSemanticTaskTarget::DirectHamtOrder(parent_role) => self
                 .direct_schedule_mut(parent_role)
                 .map(|schedule| &mut schedule.order_semantic),
 
-        }
-    }
-
-    /// Reserve only the exact owner family named by the unchanged need.
-    ///
-    /// # Errors
-    ///
-    /// Returns a rejection if the pending binding family or need is invalid,
-    /// or its exact owner storage cannot be reserved.
-    pub fn try_reserve_pending_binding_capacity(
-        &mut self,
-    ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
-        let session = &mut self.bindings;
-        match (self.pending_root_binding, self.pending_binding_need) {
-            (Some(family), None) => session
-                .try_reserve_family(family)
-                .map_err(map_map_update_plan_rejection),
-            (None, Some(need)) => session
-                .try_reserve_for_need(need)
-                .map_err(map_map_update_plan_rejection),
-            (None, None) | (Some(_), Some(_)) => {
-                Err(PreparedMapUpdateSemanticPlanRejection::Candidate)
-            }
         }
     }
 
@@ -2361,12 +2319,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                 work_charged,
                             });
                         }
-                        PreparedRootedSemanticChildPreflight::NeedBindingCapacity(family) => {
-                            return Ok(PreparedResidentMapSnapshotProgress::NeedBindingCapacity {
-                                work_charged,
-                                family,
-                            });
-                        }
                         PreparedRootedSemanticChildPreflight::NeedResidentRoot(need) => {
                             return Ok(
                                 PreparedResidentMapSnapshotProgress::NeedResidentSemanticRoot {
@@ -2793,16 +2745,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                         required_tasks,
                                         required_seen,
                                     },
-                                );
-                            }
-                            PreparedResidentMapSnapshotProgress::NeedBindingCapacity {
-                                family,
-                                ..
-                            } => {
-                                return Ok(
-                                    PreparedRootedSemanticChildPreflight::NeedBindingCapacity(
-                                        family,
-                                    ),
                                 );
                             }
                             PreparedResidentMapSnapshotProgress::NeedResidentSemanticRoot {
@@ -3356,14 +3298,10 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 || self.routed_lookup.is_some()
                 || self.candidate.is_some()
                 || !self.semantic.is_clear()
-                || !self.bindings.is_empty()
                 || self.pending_resident_root_after_pair.is_some()
                 || self.pending_resident_role_after_pair.is_some()
                 || self.pending_resident_identity_capacity
                 || self.pending_direct_hamt_snapshot.is_some()
-                    || self.pending_binding_task_target.is_some()
-                || self.pending_root_binding.is_some()
-                || self.pending_binding_need.is_some()
                 || self.map_schedules.len() != 1
                 || self.map_schedule_indices.len() != 1
                 || self.direct_schedule(parent_role).is_none_or(|schedule| {
@@ -3399,8 +3337,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 .filter(|_| snapshot.representation_position == Some(position))
         })
         .is_some_and(|selected| {
-            entry.checkpoint.is_none()
-                && child_role == Some(semantic_root_count)
+            child_role == Some(semantic_root_count)
                 && selected.key_role == entry.key_role
                 && selected.value_role == entry.value_role
         })

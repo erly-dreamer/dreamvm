@@ -224,12 +224,6 @@ fn snapshot_collection_authority_uses_occupied_root_ordinals_across_holes() {
                         super::YieldingMapSnapshotReservation::Pair,
                     )
                     .unwrap(),
-                Progress::NeedBindingCapacity { .. } => nested_process
-                    .reserve_resident_yielding_map_snapshot(
-                        snapshot,
-                        super::YieldingMapSnapshotReservation::Binding,
-                    )
-                    .unwrap(),
                 Progress::NeedResidentIdentityCapacity { .. } => nested_process
                     .reserve_resident_yielding_map_snapshot(
                         snapshot,
@@ -378,10 +372,6 @@ fn snapshot_collection_authority_uses_occupied_root_ordinals_across_holes() {
                 Progress::NeedPairCapacity { .. } => {
                     slot.semantics.try_reserve_pending_pair_capacity().unwrap()
                 }
-                Progress::NeedBindingCapacity { .. } => slot
-                    .semantics
-                    .try_reserve_pending_binding_capacity()
-                    .unwrap(),
                 Progress::NeedResidentIdentityCapacity { .. } => slot
                     .semantics
                     .try_reserve_pending_resident_identity_capacity()

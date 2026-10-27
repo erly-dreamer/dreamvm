@@ -253,8 +253,8 @@ use super::super::persistent_map_store::{
     PersistentMapSnapshotCheckpoint, PersistentMapSnapshotDirection,
     PersistentMapSnapshotRole, PersistentMapSnapshotSelection, PersistentMapStore,
     PersistentMapUpdateQueryRoute, PersistentNestedStoreEdge, PersistentSemanticForest,
-    PersistentSemanticPlan, PersistentSemanticPlanBindingSession, PreparedSemanticObject,
-    PreparedSemanticOperation, ReachableSemanticBindingFamily, ReachableSemanticBindingNeed,
+    PersistentSemanticPlan, PreparedSemanticObject,
+    PreparedSemanticOperation,
     ResidentMapHashChild, ResidentMapHashChildKind, ResidentMapHashNode, SemanticBinary,
     SemanticBinarySource, SemanticCanonicalIdentity, SemanticEquality, SemanticLocalIdentity,
     SemanticObjectHeader, SemanticResourceIdentity, SemanticScalar, SemanticValue,
@@ -4443,10 +4443,6 @@ pub struct PreparedMapUpdateCandidateSemanticWorkspaceIn<C: PinCustody> {
     pending_direct_hamt_snapshot: Option<PreparedMapUpdateDirectHamtSnapshotRequest>,
     map_schedules: Vec<PreparedMapUpdateResidentMapScheduleIn<C>>,
     map_schedule_indices: HashMap<usize, usize>,
-    pending_binding_task_target: Option<PreparedMapUpdateSemanticTaskTarget>,
-    pending_root_binding: Option<ReachableSemanticBindingFamily>,
-    pending_binding_need: Option<ReachableSemanticBindingNeed>,
-    bindings: PersistentSemanticPlanBindingSession,
     semantic: PreparedLexicalSemanticWorkspaceIn<C>,
 }
 
@@ -4471,14 +4467,6 @@ enum PreparedMapUpdateSemanticReceiptSource {
     ActivatedOrdinal(usize),
 }
 
-/// The exact sparse owner family whose source-free capacity must grow.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum PreparedMapUpdateSemanticBindingCapacity {
-    Fragment,
-    NestedStore,
-}
-
 /// Progress from one exact candidate-key comparison.
 #[derive(Clone, Debug)]
 #[doc(hidden)]
@@ -4495,10 +4483,6 @@ pub enum PreparedMapUpdateCandidateSemanticProgress {
         work_charged: usize,
         required_tasks: usize,
         required_seen: usize,
-    },
-    NeedBindingCapacity {
-        work_charged: usize,
-        family: PreparedMapUpdateSemanticBindingCapacity,
     },
     NeedResidentSemanticRoot {
         work_charged: usize,
@@ -4655,10 +4639,6 @@ pub enum PreparedResidentMapSnapshotProgress {
         required_tasks: usize,
         required_seen: usize,
     },
-    NeedBindingCapacity {
-        work_charged: usize,
-        family: PreparedMapUpdateSemanticBindingCapacity,
-    },
     NeedResidentSemanticRoot {
         work_charged: usize,
         need: PreparedMapUpdateResidentSemanticRootNeed,
@@ -4707,7 +4687,6 @@ enum PreparedMapUpdateResidentSemanticTaskSide {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreparedMapUpdateSemanticTaskTarget {
     Main,
-    Snapshot,
     DirectHamtOrder(usize),
 }
 
@@ -4897,7 +4876,6 @@ enum PreparedRootedSemanticChildPreflight {
         required_seen: usize,
     },
     NeedMapScheduleCapacity,
-    NeedBindingCapacity(PreparedMapUpdateSemanticBindingCapacity),
     NeedResidentRoot(PreparedMapUpdateResidentSemanticRootNeed),
     NeedResidentRootPair([PreparedMapUpdateResidentSemanticRootNeed; 2]),
 }

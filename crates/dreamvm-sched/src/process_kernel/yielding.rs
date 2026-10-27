@@ -1084,18 +1084,6 @@ pub(crate) fn drive_running_yielding_semantic_pair(
                     Err(failure) => return Err(failure),
                 }
             }
-            Progress::NeedBindingCapacity { work_charged, .. } => {
-                match task.interp.reserve_resident_yielding_semantic_pair(
-                    dreamvm_interp::YieldingSemanticPairReservation::Binding,
-                ) {
-                    Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
-                        return pending(
-                            cumulative_reductions.saturating_add(step_receipt(work_charged)),
-                        );
-                    }
-                    Err(failure) => return Err(failure),
-                }
-            }
             Progress::NeedResidentIdentityCapacity { work_charged } => {
                 match task.interp.reserve_resident_yielding_semantic_pair(
                     dreamvm_interp::YieldingSemanticPairReservation::ResidentIdentity,
@@ -2867,17 +2855,6 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                         Err(failure) => return Err(failure),
                     }
                 }
-                Progress::NeedBindingCapacity { work_charged, .. } => {
-                    match self.task.interp.reserve_resident_yielding_map_snapshot(
-                        snapshot,
-                        dreamvm_interp::YieldingMapSnapshotReservation::Binding,
-                    ) {
-                        Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
-                            return pending(work_charged);
-                        }
-                        Err(failure) => return Err(failure),
-                    }
-                }
                 Progress::NeedResidentIdentityCapacity { work_charged } => {
                     match self.task.interp.reserve_resident_yielding_map_snapshot(
                         snapshot,
@@ -3131,9 +3108,6 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             }
             Progress::NeedHashCapacity { .. } => {
                 return reserve(dreamvm_interp::YieldingSemanticPairReservation::Hash);
-            }
-            Progress::NeedBindingCapacity { .. } => {
-                return reserve(dreamvm_interp::YieldingSemanticPairReservation::Binding);
             }
             Progress::NeedResidentIdentityCapacity { .. } => {
                 return reserve(dreamvm_interp::YieldingSemanticPairReservation::ResidentIdentity);

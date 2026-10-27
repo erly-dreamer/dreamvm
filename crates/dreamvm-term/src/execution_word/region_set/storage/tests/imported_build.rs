@@ -9499,9 +9499,6 @@ fn imported_store_map_reuses_its_original_binary_shell(
                 Progress::NeedHashCapacity { .. } => {
                     workspace.try_reserve_pending_hash_capacity().unwrap()
                 }
-                Progress::NeedBindingCapacity { .. } => {
-                    workspace.try_reserve_pending_binding_capacity().unwrap()
-                }
                 Progress::NeedResidentIdentityCapacity { .. } => workspace
                     .try_reserve_pending_resident_identity_capacity()
                     .unwrap(),

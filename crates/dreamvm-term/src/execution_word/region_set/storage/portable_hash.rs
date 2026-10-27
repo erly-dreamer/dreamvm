@@ -34,7 +34,6 @@ pub enum RegionSetPortableHashCapacityNeed {
     /// One exact semantic pair-work request.
     MapPair { frame: usize },
     /// One exact semantic binding request.
-    MapBinding { frame: usize },
     /// One exact resident-identity request.
     MapResidentIdentity { frame: usize },
     /// One exact Hybrid schedule request.
@@ -400,13 +399,6 @@ impl RegionSetPortableHashSession {
                 .ok_or(RegionSetPortableHashRejection::Terminal)?
                 .workspace
                 .try_reserve_pending_pair_capacity()
-                .map_err(portable_hash_plan_rejection),
-            RegionSetPortableHashCapacityNeed::MapBinding { frame } => self
-                .maps
-                .get_mut(frame)
-                .ok_or(RegionSetPortableHashRejection::Terminal)?
-                .workspace
-                .try_reserve_pending_binding_capacity()
                 .map_err(portable_hash_plan_rejection),
             RegionSetPortableHashCapacityNeed::MapResidentIdentity { frame } => self
                 .maps
@@ -2021,22 +2013,6 @@ impl RegionSetOwner {
                             return Ok(RegionSetPortableHashProgress::NeedCapacity {
                                 work_charged: work_charged + charged,
                                 need: RegionSetPortableHashCapacityNeed::MapPair {
-                                    frame: frame_index,
-                                },
-                            });
-                        }
-                        PreparedResidentMapSnapshotProgress::NeedBindingCapacity {
-                            work_charged: charged,
-                            ..
-                        } => {
-                            session
-                                .work
-                                .push(RegionSetPortableHashWork::ResidentMapCollect {
-                                    frame: frame_index,
-                                });
-                            return Ok(RegionSetPortableHashProgress::NeedCapacity {
-                                work_charged: work_charged + charged,
-                                need: RegionSetPortableHashCapacityNeed::MapBinding {
                                     frame: frame_index,
                                 },
                             });

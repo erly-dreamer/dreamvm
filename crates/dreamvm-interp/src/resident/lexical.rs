@@ -936,10 +936,6 @@ pub(crate) fn shared_selected_semantic_pair(
                         work_charged,
                         ..
                     })
-                    | Ok(PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
-                        work_charged,
-                        ..
-                    })
                     | Ok(
                         PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                             work_charged,
@@ -1110,36 +1106,6 @@ pub(crate) fn shared_selected_semantic_pair(
                         .resident_lexical_semantic
                         .semantics
                         .try_reserve_pending_pair_capacity(),
-                    ip,
-                ) {
-                    Ok(allocation_retry) => allocation_retry,
-                    Err(error) => {
-                        process.finish_resident_lexical_semantic();
-                        if matches!(error, InterpError::LexicalSemanticFailure(_)) {
-                            context.workspace.finish_instruction_barrier();
-                        }
-                        return Err(error);
-                    }
-                };
-                Err(InterpError::LexicalSemanticService {
-                    resume_ip: ip,
-                    allocation_retry,
-                })
-            }
-            Ok(PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
-                work_charged,
-                ..
-            }) => {
-                charge_lexical_semantic_work(
-                    fcalls,
-                    &mut process.virtual_reduction_adjustment,
-                    work_charged,
-                );
-                let allocation_retry = match classify_resident_lexical_capacity_reservation(
-                    process
-                        .resident_lexical_semantic
-                        .semantics
-                        .try_reserve_pending_binding_capacity(),
                     ip,
                 ) {
                     Ok(allocation_retry) => allocation_retry,
@@ -1711,36 +1677,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             .resident_lexical_semantic
                             .semantics
                             .try_reserve_pending_hash_capacity(),
-                        ip,
-                    ) {
-                        Ok(allocation_retry) => allocation_retry,
-                        Err(error) => {
-                            process.finish_resident_lexical_semantic();
-                            if matches!(error, InterpError::LexicalSemanticFailure(_)) {
-                                context.workspace.finish_instruction_barrier();
-                            }
-                            return Err(error);
-                        }
-                    };
-                    Err(InterpError::LexicalSemanticService {
-                        resume_ip: ip,
-                        allocation_retry,
-                    })
-                }
-                Ok(PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
-                    work_charged,
-                    ..
-                }) => {
-                    charge_lexical_semantic_work(
-                        fcalls,
-                        &mut process.virtual_reduction_adjustment,
-                        work_charged,
-                    );
-                    let allocation_retry = match classify_resident_lexical_capacity_reservation(
-                        process
-                            .resident_lexical_semantic
-                            .semantics
-                            .try_reserve_pending_binding_capacity(),
                         ip,
                     ) {
                         Ok(allocation_retry) => allocation_retry,

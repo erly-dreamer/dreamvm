@@ -1600,7 +1600,6 @@ fn map_update_resident_semantic_root_survives_compaction_without_replay() {
                 need,
             } => break need,
             PreparedMapUpdateCandidateSemanticProgress::Pending { .. }
-            | PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity { .. }
             | PreparedMapUpdateCandidateSemanticProgress::Ready { .. }
             | PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity { .. }
             | PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot { .. }
@@ -1735,9 +1734,6 @@ fn map_update_resident_semantic_root_survives_compaction_without_replay() {
             } => {
                 charged += work_charged;
                 workspace.try_reserve_pending_pair_capacity().unwrap();
-            }
-            PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity { .. } => {
-                workspace.try_reserve_pending_binding_capacity().unwrap();
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot { .. } => {
                 panic!("an inventoried rewritten root must satisfy the retained need")

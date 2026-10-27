@@ -207,7 +207,6 @@ pub enum YieldingSemanticPairRootAdmissionOutcome {
 #[doc(hidden)]
 pub enum YieldingMapSnapshotReservation {
     Pair,
-    Binding,
     ResidentIdentity,
     Schedule,
 }
@@ -217,7 +216,6 @@ pub enum YieldingMapSnapshotReservation {
 #[doc(hidden)]
 pub enum YieldingSemanticPairReservation {
     Pair,
-    Binding,
     ResidentIdentity,
     Schedule,
     /// Bounded exact-hash traversal capacity.
@@ -3860,9 +3858,6 @@ impl ProcessImpl {
             YieldingSemanticPairReservation::Pair => {
                 pair.semantics.try_reserve_pending_pair_capacity()
             }
-            YieldingSemanticPairReservation::Binding => {
-                pair.semantics.try_reserve_pending_binding_capacity()
-            }
             YieldingSemanticPairReservation::ResidentIdentity => pair
                 .semantics
                 .try_reserve_pending_resident_identity_capacity(),
@@ -4481,9 +4476,6 @@ impl ProcessImpl {
         let reserved = match reservation {
             YieldingMapSnapshotReservation::Pair => {
                 slot.semantics.try_reserve_pending_pair_capacity()
-            }
-            YieldingMapSnapshotReservation::Binding => {
-                slot.semantics.try_reserve_pending_binding_capacity()
             }
             YieldingMapSnapshotReservation::ResidentIdentity => slot
                 .semantics

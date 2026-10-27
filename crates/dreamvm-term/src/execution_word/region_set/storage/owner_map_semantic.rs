@@ -271,14 +271,6 @@ impl RegionSetOwner {
                         },
                     );
                 }
-                Ok(PreparedRootedSemanticChildPreflight::NeedBindingCapacity(family)) => {
-                    return Ok(
-                        PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
-                            work_charged,
-                            family,
-                        },
-                    );
-                }
                 Ok(PreparedRootedSemanticChildPreflight::NeedResidentRoot(need)) => {
                     return Ok(
                         PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
@@ -2380,14 +2372,6 @@ impl RegionSetOwner {
                     return Ok(
                         PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
                             work_charged,
-                        },
-                    );
-                }
-                Ok(PreparedRootedSemanticChildPreflight::NeedBindingCapacity(family)) => {
-                    return Ok(
-                        PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
-                            work_charged,
-                            family,
                         },
                     );
                 }

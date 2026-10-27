@@ -2960,11 +2960,6 @@ fn yielding_semantic_pair_root_bank_downgrades_on_capacity() {
                             super::YieldingSemanticPairReservation::Hash,
                         )
                         .unwrap(),
-                    Progress::NeedBindingCapacity { .. } => process
-                        .reserve_resident_yielding_semantic_pair(
-                            super::YieldingSemanticPairReservation::Binding,
-                        )
-                        .unwrap(),
                     Progress::NeedResidentIdentityCapacity { .. } => process
                         .reserve_resident_yielding_semantic_pair(
                             super::YieldingSemanticPairReservation::ResidentIdentity,

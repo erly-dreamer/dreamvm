@@ -6789,10 +6789,6 @@ fn try_finish_map_update_semantic_pair_for_test(
             | PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
                 work_charged, ..
             }
-            | PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
-                work_charged,
-                ..
-            }
             | PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                 work_charged,
             }
@@ -6846,10 +6842,6 @@ fn try_finish_map_update_semantic_pair_for_test(
                 work_charged: _,
                 ..
             } => workspace.try_reserve_pending_pair_capacity().unwrap(),
-            PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
-                work_charged: _,
-                ..
-            } => workspace.try_reserve_pending_binding_capacity().unwrap(),
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                 work_charged: _,
             } => workspace
@@ -7032,15 +7024,6 @@ fn finish_resident_snapshot_entry_for_test(
             PreparedResidentMapSnapshotProgress::NeedPairCapacity {
                 work_charged: 0, ..
             } => workspace.try_reserve_pending_pair_capacity().unwrap(),
-            PreparedResidentMapSnapshotProgress::NeedBindingCapacity { work_charged, .. }
-                if workspace.direct_snapshots_for_test().next().is_some() =>
-            {
-                assert!(work_charged <= 64);
-                workspace.try_reserve_pending_binding_capacity().unwrap()
-            }
-            PreparedResidentMapSnapshotProgress::NeedBindingCapacity {
-                work_charged: 0, ..
-            } => workspace.try_reserve_pending_binding_capacity().unwrap(),
             PreparedResidentMapSnapshotProgress::NeedResidentIdentityCapacity { work_charged }
                 if workspace.direct_snapshots_for_test().next().is_some() =>
             {
@@ -7489,13 +7472,6 @@ fn run_yielding_semantic_pair_rebinds_distinct_children_after_collection(residen
             } => {
                 assert!(work_charged <= work_budget);
                 workspace.try_reserve_pending_pair_capacity().unwrap();
-            }
-            PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
-                work_charged,
-                ..
-            } => {
-                assert!(work_charged <= work_budget);
-                workspace.try_reserve_pending_binding_capacity().unwrap();
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                 work_charged,

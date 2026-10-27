@@ -203,9 +203,6 @@ impl YieldingResumeDestination for MessageTracePrimitiveDestination<'_, '_> {
         let reserve = match step.progress {
             Progress::Pending { .. } => return pending(),
             Progress::NeedPairCapacity { .. } => pair.semantics.try_reserve_pending_pair_capacity(),
-            Progress::NeedBindingCapacity { .. } => {
-                pair.semantics.try_reserve_pending_binding_capacity()
-            }
             Progress::NeedResidentIdentityCapacity { .. } => pair
                 .semantics
                 .try_reserve_pending_resident_identity_capacity(),

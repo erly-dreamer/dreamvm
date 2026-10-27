@@ -584,10 +584,6 @@ impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
             pending_direct_hamt_snapshot,
             map_schedules,
             map_schedule_indices,
-            pending_binding_task_target,
-            pending_root_binding,
-            pending_binding_need,
-            bindings,
             semantic,
         } = self;
         let semantic = semantic.into_custody(semantic_storage);
@@ -612,10 +608,6 @@ impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
             pending_direct_hamt_snapshot,
             map_schedules,
             map_schedule_indices,
-            pending_binding_task_target,
-            pending_root_binding,
-            pending_binding_need,
-            bindings,
             semantic,
         }
     }

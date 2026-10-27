@@ -1966,33 +1966,6 @@ impl ProcessImpl {
                     Err(_) => Err(GetMapElementsSettlementFailure::StaleRequest),
                 }
             }
-            PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
-                work_charged,
-                ..
-            } => {
-                charge_lexical_semantic_work(
-                    &mut self.fcalls,
-                    &mut self.virtual_reduction_adjustment,
-                    work_charged,
-                );
-                let reservation = self
-                    .resident_get_map_elements
-                    .as_mut()
-                    .ok_or(GetMapElementsSettlementFailure::StaleRequest)?
-                    .candidate_semantics
-                    .try_reserve_pending_binding_capacity();
-                match reservation {
-                    Ok(()) => Ok(GetMapElementsSettlementAction::Service {
-                        allocation_retry: false,
-                    }),
-                    Err(PreparedMapUpdateSemanticPlanRejection::Allocation) => {
-                        Ok(GetMapElementsSettlementAction::Service {
-                            allocation_retry: true,
-                        })
-                    }
-                    Err(_) => Err(GetMapElementsSettlementFailure::StaleRequest),
-                }
-            }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair { .. } => {
                 Err(GetMapElementsSettlementFailure::StaleRequest)
             }
@@ -3615,33 +3588,6 @@ impl ProcessImpl {
                         Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
                     }
                 }
-                PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
-                    work_charged,
-                    ..
-                } => {
-                    charge_lexical_semantic_work(
-                        &mut self.fcalls,
-                        &mut self.virtual_reduction_adjustment,
-                        work_charged,
-                    );
-                    let reserved = self
-                        .resident_map_update
-                        .as_mut()
-                        .ok_or(MapUpdateSettlementFailure::StaleRequest)?
-                        .candidate_semantics
-                        .try_reserve_pending_binding_capacity();
-                    match reserved {
-                        Ok(()) => Ok(MapUpdateSettlementAction::Service {
-                            allocation_retry: false,
-                        }),
-                        Err(PreparedMapUpdateSemanticPlanRejection::Allocation) => {
-                            Ok(MapUpdateSettlementAction::Service {
-                                allocation_retry: true,
-                            })
-                        }
-                        Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
-                    }
-                }
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair {
                     ..
                 } => Err(MapUpdateSettlementFailure::InvalidInstruction),
@@ -3922,33 +3868,6 @@ impl ProcessImpl {
                         Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
                     }
                 }
-                PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
-                    work_charged,
-                    ..
-                } => {
-                    charge_lexical_semantic_work(
-                        &mut self.fcalls,
-                        &mut self.virtual_reduction_adjustment,
-                        work_charged,
-                    );
-                    let reserved = self
-                        .resident_map_update
-                        .as_mut()
-                        .ok_or(MapUpdateSettlementFailure::StaleRequest)?
-                        .candidate_semantics
-                        .try_reserve_pending_binding_capacity();
-                    match reserved {
-                        Ok(()) => Ok(MapUpdateSettlementAction::Service {
-                            allocation_retry: false,
-                        }),
-                        Err(PreparedMapUpdateSemanticPlanRejection::Allocation) => {
-                            Ok(MapUpdateSettlementAction::Service {
-                                allocation_retry: true,
-                            })
-                        }
-                        Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
-                    }
-                }
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair {
                     ..
                 } => Err(MapUpdateSettlementFailure::InvalidInstruction),
@@ -4196,33 +4115,6 @@ impl ProcessImpl {
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                         .candidate_semantics
                         .try_reserve_pending_pair_capacity();
-                    match reserved {
-                        Ok(()) => Ok(MapUpdateSettlementAction::Service {
-                            allocation_retry: false,
-                        }),
-                        Err(PreparedMapUpdateSemanticPlanRejection::Allocation) => {
-                            Ok(MapUpdateSettlementAction::Service {
-                                allocation_retry: true,
-                            })
-                        }
-                        Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
-                    }
-                }
-                PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
-                    work_charged,
-                    ..
-                } => {
-                    charge_lexical_semantic_work(
-                        &mut self.fcalls,
-                        &mut self.virtual_reduction_adjustment,
-                        work_charged,
-                    );
-                    let reserved = self
-                        .resident_map_update
-                        .as_mut()
-                        .ok_or(MapUpdateSettlementFailure::StaleRequest)?
-                        .candidate_semantics
-                        .try_reserve_pending_binding_capacity();
                     match reserved {
                         Ok(()) => Ok(MapUpdateSettlementAction::Service {
                             allocation_retry: false,
@@ -4557,33 +4449,6 @@ impl ProcessImpl {
                     Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
                 }
             }
-            PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
-                work_charged,
-                ..
-            } => {
-                charge_lexical_semantic_work(
-                    &mut self.fcalls,
-                    &mut self.virtual_reduction_adjustment,
-                    work_charged,
-                );
-                let reserved = self
-                    .resident_map_update
-                    .as_mut()
-                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?
-                    .candidate_semantics
-                    .try_reserve_pending_binding_capacity();
-                match reserved {
-                    Ok(()) => Ok(MapUpdateSettlementAction::Service {
-                        allocation_retry: false,
-                    }),
-                    Err(PreparedMapUpdateSemanticPlanRejection::Allocation) => {
-                        Ok(MapUpdateSettlementAction::Service {
-                            allocation_retry: true,
-                        })
-                    }
-                    Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
-                }
-            }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair { .. } => {
                 Err(MapUpdateSettlementFailure::InvalidInstruction)
             }
@@ -4794,25 +4659,6 @@ impl ProcessImpl {
                         .as_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?,
                     PreparedMapUpdateCandidateSemanticWorkspace::try_reserve_pending_hash_capacity,
-                )?;
-                Ok(MapUpdateSemanticPairStep::Continue {
-                    allocation_retry: retry,
-                })
-            }
-            PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
-                work_charged,
-                ..
-            } => {
-                charge_lexical_semantic_work(
-                    &mut self.fcalls,
-                    &mut self.virtual_reduction_adjustment,
-                    work_charged,
-                );
-                let retry = reserve(
-                    self.resident_map_update
-                        .as_mut()
-                        .ok_or(MapUpdateSettlementFailure::StaleRequest)?,
-                    PreparedMapUpdateCandidateSemanticWorkspace::try_reserve_pending_binding_capacity,
                 )?;
                 Ok(MapUpdateSemanticPairStep::Continue {
                     allocation_retry: retry,
@@ -6089,33 +5935,6 @@ impl ProcessImpl {
                     Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
                 }
             }
-            PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
-                work_charged,
-                ..
-            } => {
-                charge_lexical_semantic_work(
-                    &mut self.fcalls,
-                    &mut self.virtual_reduction_adjustment,
-                    work_charged,
-                );
-                let reservation = self
-                    .resident_map_update
-                    .as_mut()
-                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?
-                    .candidate_semantics
-                    .try_reserve_pending_binding_capacity();
-                match reservation {
-                    Ok(()) => Ok(MapUpdateSettlementAction::Service {
-                        allocation_retry: false,
-                    }),
-                    Err(PreparedMapUpdateSemanticPlanRejection::Allocation) => {
-                        Ok(MapUpdateSettlementAction::Service {
-                            allocation_retry: true,
-                        })
-                    }
-                    Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
-                }
-            }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair { .. } => {
                 Err(MapUpdateSettlementFailure::InvalidInstruction)
             }
@@ -6469,33 +6288,6 @@ impl ProcessImpl {
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .candidate_semantics
                     .try_reserve_pending_pair_capacity();
-                match reserved {
-                    Ok(()) => Ok(MapUpdateSettlementAction::Service {
-                        allocation_retry: false,
-                    }),
-                    Err(PreparedMapUpdateSemanticPlanRejection::Allocation) => {
-                        Ok(MapUpdateSettlementAction::Service {
-                            allocation_retry: true,
-                        })
-                    }
-                    Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
-                }
-            }
-            PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
-                work_charged,
-                ..
-            } => {
-                charge_lexical_semantic_work(
-                    &mut self.fcalls,
-                    &mut self.virtual_reduction_adjustment,
-                    work_charged,
-                );
-                let reserved = self
-                    .resident_map_update
-                    .as_mut()
-                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?
-                    .candidate_semantics
-                    .try_reserve_pending_binding_capacity();
                 match reserved {
                     Ok(()) => Ok(MapUpdateSettlementAction::Service {
                         allocation_retry: false,
@@ -7192,33 +6984,6 @@ impl ProcessImpl {
                     Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
                 }
             }
-            PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
-                work_charged,
-                ..
-            } => {
-                charge_lexical_semantic_work(
-                    &mut self.fcalls,
-                    &mut self.virtual_reduction_adjustment,
-                    work_charged,
-                );
-                let reservation = self
-                    .resident_map_update
-                    .as_mut()
-                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?
-                    .candidate_semantics
-                    .try_reserve_pending_binding_capacity();
-                match reservation {
-                    Ok(()) => Ok(MapUpdateSettlementAction::Service {
-                        allocation_retry: false,
-                    }),
-                    Err(PreparedMapUpdateSemanticPlanRejection::Allocation) => {
-                        Ok(MapUpdateSettlementAction::Service {
-                            allocation_retry: true,
-                        })
-                    }
-                    Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
-                }
-            }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair { .. } => {
                 Err(MapUpdateSettlementFailure::InvalidInstruction)
             }
@@ -7490,33 +7255,6 @@ impl ProcessImpl {
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .candidate_semantics
                     .try_reserve_pending_pair_capacity();
-                match reserved {
-                    Ok(()) => Ok(MapUpdateSettlementAction::Service {
-                        allocation_retry: false,
-                    }),
-                    Err(PreparedMapUpdateSemanticPlanRejection::Allocation) => {
-                        Ok(MapUpdateSettlementAction::Service {
-                            allocation_retry: true,
-                        })
-                    }
-                    Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
-                }
-            }
-            PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
-                work_charged,
-                ..
-            } => {
-                charge_lexical_semantic_work(
-                    &mut self.fcalls,
-                    &mut self.virtual_reduction_adjustment,
-                    work_charged,
-                );
-                let reserved = self
-                    .resident_map_update
-                    .as_mut()
-                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?
-                    .candidate_semantics
-                    .try_reserve_pending_binding_capacity();
                 match reserved {
                     Ok(()) => Ok(MapUpdateSettlementAction::Service {
                         allocation_retry: false,

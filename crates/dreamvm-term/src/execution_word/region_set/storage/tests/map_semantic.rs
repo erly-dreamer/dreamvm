@@ -1250,10 +1250,6 @@ fn lexical_hybrid_snapshot_crosses_same_vm_term_domains_and_collection() {
                 PreparedResidentMapSnapshotProgress::NeedPairCapacity {
                     work_charged: 0, ..
                 } => workspace.try_reserve_pending_pair_capacity().unwrap(),
-                PreparedResidentMapSnapshotProgress::NeedBindingCapacity {
-                    work_charged: 0,
-                    ..
-                } => workspace.try_reserve_pending_binding_capacity().unwrap(),
                 PreparedResidentMapSnapshotProgress::NeedScheduleCapacity { work_charged: 0 } => {
                     workspace
                         .try_reserve_pending_map_schedule_capacity()
@@ -1497,9 +1493,6 @@ fn rooted_hash_for_detach_test(
             PreparedMapUpdateCandidateSemanticProgress::Pending { .. } => {}
             PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. } => {
                 workspace.try_reserve_pending_hash_capacity().unwrap();
-            }
-            PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity { .. } => {
-                workspace.try_reserve_pending_binding_capacity().unwrap();
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity { .. } => {
                 workspace
@@ -3049,9 +3042,6 @@ fn get_map_elements_selection_keeps_pins_private_and_installs_one_cohort() {
                 }
                 Progress::NeedHashCapacity { .. } => {
                     workspace.try_reserve_pending_hash_capacity().unwrap()
-                }
-                Progress::NeedBindingCapacity { .. } => {
-                    workspace.try_reserve_pending_binding_capacity().unwrap()
                 }
                 Progress::NeedResidentIdentityCapacity { .. } => workspace
                     .try_reserve_pending_resident_identity_capacity()
@@ -8208,9 +8198,6 @@ fn direct_and_area_map_alias_queries_keep_the_original_candidate_after_collectio
                     PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. } => {
                         workspace.try_reserve_pending_hash_capacity().unwrap()
                     }
-                    PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity { .. } => {
-                        workspace.try_reserve_pending_binding_capacity().unwrap()
-                    }
                     PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                         ..
                     } => workspace
@@ -8867,9 +8854,6 @@ fn finish_direct_routed_value_for_test(
             }
             Progress::NeedHashCapacity { .. } => {
                 workspace.try_reserve_pending_hash_capacity().unwrap()
-            }
-            Progress::NeedBindingCapacity { .. } => {
-                workspace.try_reserve_pending_binding_capacity().unwrap()
             }
             Progress::NeedResidentIdentityCapacity { .. } => workspace
                 .try_reserve_pending_resident_identity_capacity()
