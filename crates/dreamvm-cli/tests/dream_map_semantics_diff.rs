@@ -279,6 +279,16 @@ main() ->
     io:format("merge_badpair-> ~p~n",
               [try maps:merge(id(first_bad), id(second_bad)) of _ -> no_raise
                catch error:R0 -> R0 end]),
+    LiteralMap = id(#{int => 3, "hi" => "hello", <<"key">> => <<"value">>}),
+    LiteralKeys = erts_internal:map_to_tuple_keys(LiteralMap),
+    DynamicMap = maps:put(int, 4, maps:remove(int, LiteralMap)),
+    DynamicKeys = erts_internal:map_to_tuple_keys(DynamicMap),
+    MergedMap = maps:merge(LiteralMap, DynamicMap),
+    io:format("merge_graft  -> ~p~n",
+              [{erts_debug:same(LiteralKeys, DynamicKeys),
+                erts_debug:same(MergedMap, DynamicMap),
+                erts_debug:same(erts_internal:map_to_tuple_keys(DynamicMap), LiteralKeys),
+                maps:get(int, DynamicMap)}]),
     %% Merging DISTINCT maps must still produce a new map with both keys.
     %% Canonicalised: a flatmap's own key order is an internal artifact of the
     %% atom table, so the RENDERED map is not a comparable value. See the
