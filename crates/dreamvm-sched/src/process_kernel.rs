@@ -2319,6 +2319,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         alias: &DreamRef,
         priority: bool,
         message: dreamvm_term::ExecutionWord,
+        copy_debit: &mut Option<u32>,
     ) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
         let sender = self.process().pid.clone();
         commit_owner_local_alias_copy(
@@ -2330,6 +2331,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             priority,
             message,
             &sender,
+            copy_debit,
         )
     }
 

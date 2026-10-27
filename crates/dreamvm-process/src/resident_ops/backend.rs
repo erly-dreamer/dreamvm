@@ -330,6 +330,8 @@ pub enum FittingOwnerLocalEffect<'call> {
         target: FittingOwnerLocalSendTarget<'call>,
         message: ExecutionWord,
         priority: bool,
+        /// Written only after the copy or shared self-send commits.
+        copy_debit: &'call mut Option<u32>,
     },
     /// Prepare a relationship, install its original result, then commit once.
     Relationship {

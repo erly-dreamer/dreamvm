@@ -4369,6 +4369,7 @@ pub(crate) struct SelectedSendHolderOwnerFlight {
         Option<dreamvm_process::ResidentSendSourceDetachSession>,
     >,
     badarg_prepared: bool,
+    copy_settled: bool,
     policy: SelectedSendPolicy,
 }
 
@@ -4431,9 +4432,10 @@ impl crate::resident_owner_transfer::Custody for SelectedSendHolder {
             routes,
             detach,
             badarg_prepared,
+            copy_settled,
             policy,
         } = self;
-        SelectedSendHolderOwnerFlight { generation, resume_ip, site, target, routes, detach: <Option<dreamvm_process::ResidentSendSourceDetachSession> as crate::resident_owner_transfer::Custody>::withdraw(detach, detach_storage), badarg_prepared, policy }
+        SelectedSendHolderOwnerFlight { generation, resume_ip, site, target, routes, detach: <Option<dreamvm_process::ResidentSendSourceDetachSession> as crate::resident_owner_transfer::Custody>::withdraw(detach, detach_storage), badarg_prepared, copy_settled, policy }
     }
 
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
@@ -4446,9 +4448,10 @@ impl crate::resident_owner_transfer::Custody for SelectedSendHolder {
             routes,
             detach,
             badarg_prepared,
+            copy_settled,
             policy,
         } = source;
-        SelectedSendHolder { generation, resume_ip, site, target, routes, detach: <Option<dreamvm_process::ResidentSendSourceDetachSession> as crate::resident_owner_transfer::Custody>::restore(detach, detach_storage), badarg_prepared, policy }
+        SelectedSendHolder { generation, resume_ip, site, target, routes, detach: <Option<dreamvm_process::ResidentSendSourceDetachSession> as crate::resident_owner_transfer::Custody>::restore(detach, detach_storage), badarg_prepared, copy_settled, policy }
     }
 }
 

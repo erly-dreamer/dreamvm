@@ -867,6 +867,7 @@ fn owner_local_direct_inbox_keeps_empty_frontier_and_older_arrival_order() {
                         .prepare_running_process_bif_postpublication_containment()
                         .unwrap();
                     let message = source.nil();
+                    let mut copy_debit = None;
                     assert!(
                         resident
                             .try_running_same_owner_send_copy(
@@ -875,6 +876,7 @@ fn owner_local_direct_inbox_keeps_empty_frontier_and_older_arrival_order() {
                                 route,
                                 priority,
                                 message,
+                                &mut copy_debit,
                             )
                             .is_err(),
                         "the original owner accepts this copied arrival exactly once"
@@ -1255,6 +1257,7 @@ fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
                         .unwrap();
                     let is_alias = matches!(case, Case::AliasMatching | Case::AliasUnrelated);
                     let unrelated_monitor = matches!(case, Case::Unrelated | Case::AliasUnrelated);
+                    let mut copy_debit = None;
                     let accepted = if is_alias {
                         // Exercise the owning LocalAlias fallback directly,
                         // bypassing Dispatcher classification altogether.
@@ -1265,6 +1268,7 @@ fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
                             &alias,
                             false,
                             message,
+                            &mut copy_debit,
                         )
                     } else {
                         resident.try_running_same_owner_send_copy(
@@ -1273,6 +1277,7 @@ fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
                             route,
                             false,
                             message,
+                            &mut copy_debit,
                         )
                     }
                     .is_err();

@@ -73,14 +73,15 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         target: FittingOwnerLocalSendTarget<'_>,
         message: ExecutionWord,
         priority: bool,
-    ) -> FittingOwnerLocalEffectResult {
+    ) -> (FittingOwnerLocalEffectResult, Option<u32>) {
         let Some(current) = self.current else {
-            return FittingOwnerLocalEffectResult::Miss;
+            return (FittingOwnerLocalEffectResult::Miss, None);
         };
         let Some(source) = self.current_heap else {
-            return FittingOwnerLocalEffectResult::Miss;
+            return (FittingOwnerLocalEffectResult::Miss, None);
         };
-        source.with_current_scope(|scope| {
+        let mut copy_debit = None;
+        let result = source.with_current_scope(|scope| {
             self.backend.try_fitting_owner_local_effect(
                 scope,
                 current.pid,
@@ -88,9 +89,11 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
                     target,
                     message,
                     priority,
+                    copy_debit: &mut copy_debit,
                 },
             )
-        })
+        });
+        (result, copy_debit)
     }
 
     /// Lend a selected relationship and its original synchronous result installer.

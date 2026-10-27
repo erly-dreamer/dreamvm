@@ -138,6 +138,35 @@ impl dreamvm_nif::Encode for SelectedMailboxAwaitEnvelope {
 }
 
 #[cfg(feature = "beam")]
+pub(super) fn selected_local_copy_debit(words: usize) -> u32 {
+    if words <= 64 {
+        0
+    } else {
+        (words / 64).min(4000) as u32
+    }
+}
+
+#[cfg(feature = "beam")]
+pub(super) fn selected_message_copy_debit(
+    words: usize,
+    alias: Option<&DreamRef>,
+    priority: bool,
+    off_heap: bool,
+    fragment: bool,
+) -> u32 {
+    let alternate = alias.is_some() || priority;
+    let overhead = if alternate {
+        let alias_words = alias.map_or(0, |reference| 1 + reference.beam_heap_words() as usize);
+        3usize
+            .saturating_add(alias_words)
+            .saturating_add(usize::from(fragment && !off_heap) * 2)
+    } else {
+        0
+    };
+    selected_local_copy_debit(words.saturating_add(overhead))
+}
+
+#[cfg(feature = "beam")]
 pub(crate) fn prepare_selected_send_destination_in(
     state: &mut ProcessState,
     sender: &DreamPid,
@@ -423,6 +452,7 @@ pub(crate) fn try_dispatcher_owner_local_send(
     destination: dreamvm_process::FittingOwnerLocalSendTarget<'_>,
     message: dreamvm_term::ExecutionWord,
     priority: bool,
+    copy_debit: &mut Option<u32>,
     hosts: &mut HostAttachmentStore,
     fibers: &mut NativeFiberRegistry,
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
@@ -470,12 +500,11 @@ pub(crate) fn try_dispatcher_owner_local_send(
         }
     };
     if target == sender {
-        // Priority sends use the alternate signal envelope even for self.
         if priority {
             return Outcome::Miss;
         }
         return if alias.is_none() {
-            try_dispatcher_self_send(context, source, target, message, priority, vm)
+            try_dispatcher_self_send(context, source, target, message, priority, vm, copy_debit)
         } else {
             Outcome::Miss
         };
@@ -518,6 +547,7 @@ pub(crate) fn try_dispatcher_owner_local_send(
             priority,
             message,
             sender,
+            copy_debit,
         )
     } else {
         let (target, action) = owner_local.expect("a PID send retains its prepared Action");
@@ -532,6 +562,7 @@ pub(crate) fn try_dispatcher_owner_local_send(
             vm,
             target,
             action,
+            copy_debit,
         )
     };
     match outcome {
@@ -599,6 +630,7 @@ pub(crate) fn try_dispatcher_owner_local_effect(
             target,
             message,
             priority,
+            copy_debit,
         } => try_dispatcher_owner_local_send(
             context,
             source,
@@ -606,6 +638,7 @@ pub(crate) fn try_dispatcher_owner_local_effect(
             target,
             message,
             priority,
+            copy_debit,
             hosts,
             fibers,
             vm,
@@ -959,6 +992,7 @@ pub(crate) fn commit_owner_local_alias_copy(
     priority: bool,
     message: dreamvm_term::ExecutionWord,
     sender: &DreamPid,
+    copy_debit: &mut Option<u32>,
 ) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
     let mut published = false;
     let mut published_action = None;
@@ -1013,6 +1047,11 @@ pub(crate) fn commit_owner_local_alias_copy(
                                     incoming,
                                     |copy| {
                                         let copy = copy?;
+                                        let words = copy.message_copy_words(0)?;
+                                        let fragment = copy.requires_fragment_slot();
+                                        let overhead = 4usize.saturating_add(alias.beam_heap_words() as usize)
+                                            .saturating_add(usize::from(fragment && !off_heap) * 2);
+                                        let debit = selected_local_copy_debit(words.saturating_add(overhead));
                                         let fragment_words = copy.fragment_words();
                                         let built = copy
                                             .commit_with_fragment_slot(|| {
@@ -1023,6 +1062,7 @@ pub(crate) fn commit_owner_local_alias_copy(
                                                     })
                                             })
                                             .ok()?;
+                                        *copy_debit = Some(debit);
                                         published = true;
                                         published_action = Some(action);
                                         if prepared.publish(built).is_err() {
@@ -1072,6 +1112,7 @@ fn try_dispatcher_self_send(
     message: dreamvm_term::ExecutionWord,
     priority: bool,
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
+    copy_debit: &mut Option<u32>,
 ) -> dreamvm_process::FittingOwnerLocalEffectResult {
     use dreamvm_process::FittingOwnerLocalEffectResult as Outcome;
     let ResidentAccess::Current(resident) = &mut context.residents else {
@@ -1142,6 +1183,7 @@ fn try_dispatcher_self_send(
             process.with_empty_owner_local_arrival_frontier(|process| {
                 prepared.install_existing_owner_word(message);
                 let (_, marker_units) = process.inbox.publish_owner_local_direct_message(prepared);
+                *copy_debit = Some(0);
                 process.add_signal_count_units(marker_units);
                 Some(())
             })
@@ -1175,6 +1217,7 @@ pub(crate) fn commit_owner_local_send_copy(
     vm_registries: Option<&dreamvm_bif_erlang::VmRegistries>,
     target_pid: DreamPid,
     action: PreparedPendingResident,
+    copy_debit: &mut Option<u32>,
 ) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
     let atoms = context.state.atom_table();
     let receive_vm = vm_registries;
@@ -1214,6 +1257,7 @@ pub(crate) fn commit_owner_local_send_copy(
                         receive_vm,
                         pending_monitor.as_ref(),
                         &mut published,
+                        copy_debit,
                     ) {
                         OwnerLocalDirectMessageAttempt::Ineligible => None,
                         OwnerLocalDirectMessageAttempt::CopyDeclined => Some(false),
@@ -1268,6 +1312,12 @@ pub(crate) fn commit_owner_local_send_copy(
                                     else {
                                         return false;
                                     };
+                                    let Some(words) = copy.message_copy_words(0) else {
+                                        return false;
+                                    };
+                                    let debit = selected_message_copy_debit(
+                                        words, None, priority, off_heap, copy.requires_fragment_slot(),
+                                    );
                                     let fragment_words = copy.fragment_words();
                                     let Ok(built) = copy.commit_with_fragment_slot(|| {
                                         slot.try_reserve_fragment_slot(fragment_words)
@@ -1277,6 +1327,7 @@ pub(crate) fn commit_owner_local_send_copy(
                                     }) else {
                                         return false;
                                     };
+                                    *copy_debit = Some(debit);
                                     if slot.install(built).is_err() {
                                         unreachable!(
                                             "one prequalified copy fills its original receiver row"
@@ -1373,6 +1424,7 @@ pub(crate) fn try_commit_owner_local_direct_message(
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
     pending_monitor: Option<&(DreamRef, DreamPid, Option<AtomIndex>)>,
     published: &mut bool,
+    copy_debit: &mut Option<u32>,
 ) -> OwnerLocalDirectMessageAttempt {
     if target.is_encode_fenced()
         || !front_publication_ready
@@ -1437,6 +1489,13 @@ pub(crate) fn try_commit_owner_local_direct_message(
     let completes_without_trace = receive_trace.is_none();
     match target.with_prepared_resident_message_copy(source, lease, &[message], incoming, |copy| {
         let copy = copy?;
+        let debit = selected_message_copy_debit(
+            copy.message_copy_words(0)?,
+            None,
+            priority,
+            process.effective_message_queue_data_off_heap(),
+            copy.requires_fragment_slot(),
+        );
         let Ok(built) = copy.commit_with_fragment_slot(|| {
             process
                 .try_reserve_next_inbox_fragment_slot()
@@ -1447,6 +1506,7 @@ pub(crate) fn try_commit_owner_local_direct_message(
         // The copied root is committed and the send is now accepted. If
         // an invariant fails in the sealed publication tail, contain it
         // without retrying the sender's accepted effect.
+        *copy_debit = Some(debit);
         *published = true;
         if prepared.install(built).is_err() {
             unreachable!("one prequalified graph copy fills its direct Inbox root");

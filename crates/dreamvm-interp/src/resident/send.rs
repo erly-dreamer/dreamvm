@@ -11,6 +11,7 @@ pub(crate) struct SelectedSendHolder {
     pub(crate) routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
     pub(crate) detach: Option<dreamvm_process::ResidentSendSourceDetachSession>,
     pub(crate) badarg_prepared: bool,
+    pub(crate) copy_settled: bool,
     pub(crate) policy: SelectedSendPolicy,
 }
 
@@ -464,6 +465,21 @@ impl ProcessImpl {
         detach: dreamvm_process::ResidentSendSourceDetachSession,
     ) -> Result<(), SelectedSendFailure> {
         self.install_selected_send_detach(request, detach)
+    }
+
+    /// Settle one accepted local copy before its virtual SEND debit.
+    #[doc(hidden)]
+    pub fn settle_selected_send_copy(&mut self, request: &SelectedSendRequest, debit: u32) {
+        self.validate_selected_send_request(request)
+            .expect("a copy receipt retains its selected send");
+        let holder = self
+            .selected_send
+            .as_mut()
+            .and_then(SelectedSendState::ready_mut)
+            .expect("the selected send remains ready");
+        assert!(!holder.copy_settled, "a selected copy is settled once");
+        holder.copy_settled = true;
+        self.charge_reductions(debit);
     }
 
     /// Infallibly acknowledge a prevalidated send after every publication.

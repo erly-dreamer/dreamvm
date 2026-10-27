@@ -772,6 +772,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         route: dreamvm_process::PreparedResidentDeliveryRoute,
         priority: bool,
         message: dreamvm_term::ExecutionWord,
+        copy_debit: &mut Option<u32>,
     ) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
         if let Some((target_pid, action)) =
             route.prepare_owner_local_message_copy(&mut self.context)
@@ -788,6 +789,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 self.vm_registries,
                 target_pid,
                 action,
+                copy_debit,
             );
         }
         if route
@@ -808,16 +810,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let Some(stack_words) = stopped_stack_words else {
                             return false;
                         };
-                        let incoming = target.incoming_message_allocation(
-                            !peer.effective_message_queue_data_off_heap(),
-                            stack_words,
-                        );
+                        let off_heap = peer.effective_message_queue_data_off_heap();
+                        let incoming = target.incoming_message_allocation(!off_heap, stack_words);
                         let Some((locator, batch)) = peer.inbox.prepare_same_owner_arrival(
                             target.nil(),
                             priority,
                             from,
                             dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
-                                peer.effective_message_queue_data_off_heap(),
+                                off_heap,
                             ),
                         ) else {
                             return false;
@@ -835,6 +835,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         let Some(copy) = copy else {
                                             return false;
                                         };
+                                        let Some(words) = copy.message_copy_words(0) else {
+                                            return false;
+                                        };
+                                        let debit = crate::process_kernel::send::selected_message_copy_debit(
+                                            words, None, priority, off_heap,
+                                            copy.requires_fragment_slot(),
+                                        );
                                         let fragment_words = copy.fragment_words();
                                         arrival.commit_with(batch, || {
                                             let Ok(built) = copy.commit_with_fragment_slot(|| {
@@ -845,6 +852,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                             }) else {
                                                 return false;
                                             };
+                                            *copy_debit = Some(debit);
                                             if slot.install(built).is_err() {
                                                 unreachable!(
                                                     "one prequalified copy fills its original receiver row"
@@ -949,6 +957,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             }
                         }
                     };
+                    let mut copy_debit = None;
                     match self.prepare_running_process_bif_postpublication_containment() {
                         Ok(mut containment) => match self.try_running_same_owner_send_copy(
                             &mut containment,
@@ -956,6 +965,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             route,
                             priority,
                             message,
+                            &mut copy_debit,
                         ) {
                             Ok(route) => crate::task::PendingResidentSendDestination::LocalPid {
                                 route,
@@ -963,6 +973,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 roots,
                             },
                             Err(()) => {
+                                let Some(copy_debit) = copy_debit else {
+                                    return Err(self.finish_selected_beam_send_postpublication(
+                                        task,
+                                        heap_scope,
+                                        containment,
+                                    ));
+                                };
+                                task.interp.settle_selected_send_copy(&request, copy_debit);
                                 return Err(self.finish_selected_beam_send_after_publication(
                                     task,
                                     heap_scope,
@@ -1002,6 +1020,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             }
                         }
                     };
+                    let mut copy_debit = None;
                     match self.prepare_running_process_bif_postpublication_containment() {
                         Ok(mut containment) => match self.try_running_same_owner_alias_copy(
                             &mut containment,
@@ -1010,6 +1029,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             &alias,
                             priority,
                             message,
+                            &mut copy_debit,
                         ) {
                             Ok(route) => crate::task::PendingResidentSendDestination::LocalAlias {
                                 alias,
@@ -1018,6 +1038,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 roots,
                             },
                             Err(()) => {
+                                let Some(copy_debit) = copy_debit else {
+                                    return Err(self.finish_selected_beam_send_postpublication(
+                                        task,
+                                        heap_scope,
+                                        containment,
+                                    ));
+                                };
+                                task.interp.settle_selected_send_copy(&request, copy_debit);
                                 return Err(self.finish_selected_beam_send_after_publication(
                                     task,
                                     heap_scope,

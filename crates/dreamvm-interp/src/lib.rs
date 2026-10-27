@@ -21198,16 +21198,21 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     .prepare_selected_send_completion(&request, terms, ctx.atom_table)?;
             // Completion is `ok` for send/3, while X1 remains the payload.
             let message = self.process.selected_send_message_word(&request)?;
-            let outcome = ctx
+            let (outcome, copy_debit) = ctx
                 .resident_ops
                 .try_fitting_owner_local_send(target, message, priority);
-            (outcome, result)
+            (outcome, copy_debit, result)
         };
         match outcome {
-            (dreamvm_process::FittingOwnerLocalEffectResult::Miss, _) => {
+            (dreamvm_process::FittingOwnerLocalEffectResult::Miss, None, _) => {
                 Err(InterpError::SelectedSendRequested { request })
             }
-            (dreamvm_process::FittingOwnerLocalEffectResult::Published, result) => {
+            (
+                dreamvm_process::FittingOwnerLocalEffectResult::Published,
+                Some(copy_debit),
+                result,
+            ) => {
+                self.process.settle_selected_send_copy(&request, copy_debit);
                 if let Some(ctx) = self.proc_ctx.as_deref_mut() {
                     ctx.resident_ops.record_saved_call(
                         &self.process.pid,
@@ -21217,7 +21222,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 self.process.complete_selected_send(request, result);
                 Ok(DispatchStep::Continue)
             }
-            (dreamvm_process::FittingOwnerLocalEffectResult::PublishedStop, result) => {
+            (
+                dreamvm_process::FittingOwnerLocalEffectResult::PublishedStop,
+                Some(copy_debit),
+                result,
+            ) => {
+                self.process.settle_selected_send_copy(&request, copy_debit);
                 if let Some(ctx) = self.proc_ctx.as_deref_mut() {
                     ctx.resident_ops.record_saved_call(
                         &self.process.pid,
@@ -21229,6 +21239,14 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     resume_ip: self.process.ip,
                 })
             }
+            (dreamvm_process::FittingOwnerLocalEffectResult::PublishedStop, None, _) => {
+                // The terminal containment owns a prepublication incident;
+                // retain the original send for its cancellation.
+                Err(InterpError::Yielded {
+                    resume_ip: self.process.ip,
+                })
+            }
+            _ => unreachable!("a fitting send receipt matches its publication"),
         }
     }
 
@@ -21292,6 +21310,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             routes,
             detach: None,
             badarg_prepared: false,
+            copy_settled: false,
             policy,
         }));
         match site {
