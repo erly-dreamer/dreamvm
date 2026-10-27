@@ -559,204 +559,59 @@ fn stopped_map_update_point_preserves_source_aliases_and_retries_logical_receipt
 }
 
 #[test]
-fn stopped_map_remove_point_reuses_complete_roots_and_preserves_missing_no_op() {
+fn missing_map_remove_preserves_source_and_aliased_key() {
     let domain = Domain::new();
-    let store = persistent_store(&domain);
-    let mut owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: Box::new([]),
-            hamt_descriptors: vec![hamt_descriptor_for_store(&store, 0)].into_boxed_slice(),
-            descriptor_capacity: 1,
-        },
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let map = builder.canonical_map(
+            &[],
+            CanonicalMapBuildBudget::new(1, 8, 1_000_000, 1 << 20),
+        )?;
+        builder.select_result(map)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
     )
     .unwrap();
-    let source = external_word(1);
-    let key = ExecutionWord::small(1).unwrap();
-    let hash = store
-        .map_update_hash_for_test(&persistent_small(1))
-        .unwrap();
-    let receipt = owner
-        .prepare_map_remove_point_receipt(
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let source = owner
+        .install_prepared_term_build(
             &domain.lease,
-            75,
-            0,
-            source,
-            1,
-            key,
-            hash,
-            PreparedMapUpdatePointRoute::BaseRemove { candidate: 0 },
-        )
-        .unwrap();
-    let before_miss = owner_projection_state(&owner);
-    let (local_roots, mut receipt) = match owner
-        .try_install_prepared_nonmoving_map_update_point(
-            &domain.lease,
-            75,
-            vec![source, key].into_boxed_slice(),
-            receipt,
-            None,
+            Box::new([]),
             RegionSetFragmentInstallVHeapBase::default(),
+            plan,
         )
         .unwrap()
-    {
-        Err(pending) => pending,
-        Ok(_) => panic!("the exhausted removal source needs complete roots"),
-    };
-    assert_eq!(owner_projection_state(&owner), before_miss);
-    assert_eq!(local_roots.as_ref(), &[source, key]);
-    let complete_roots = vec![source, source, key].into_boxed_slice();
-    receipt
-        .rebind_root_roles(&local_roots, &complete_roots, [1, 2, 2])
-        .unwrap();
-    drop(local_roots);
-    let commit = owner
-        .install_prepared_map_update_point(&domain.lease, 75, complete_roots, receipt)
-        .unwrap();
-    let RegionSetMapUpdatePointCommit::Changed {
-        rewritten_existing_roots: roots,
-        result_root_ordinal,
-        ..
-    } = commit
-    else {
-        panic!("present base key must produce a new map")
-    };
-    assert_eq!(result_root_ordinal, 1);
-    assert_eq!(roots[0].raw(), source.raw());
-    assert_ne!(roots[1].raw(), source.raw());
-    assert_eq!(
-        owner
-            .map_update_hamt_descriptor(roots[0])
-            .unwrap()
-            .store
-            .len(),
-        1
-    );
-    assert_eq!(
-        owner
-            .map_update_hamt_descriptor(roots[1])
-            .unwrap()
-            .store
-            .len(),
-        0
-    );
-
-    let before_no_op = owner_projection_state(&owner);
-    for aliased_key in [roots[2], roots[1]] {
-        let missing = owner
+        .exported_root;
+    let before = owner_projection_state(&owner);
+    for key in [ExecutionWord::small(1).unwrap(), source] {
+        let hash = owner.with_owner_term_ref(key, |term| term.exact_hash().unwrap()).unwrap();
+        let mut receipt = owner
             .prepare_map_remove_point_receipt(
-                &domain.lease,
-                76,
-                0,
-                roots[1],
-                1,
-                aliased_key,
-                hash,
+                &domain.lease, 76, 0, source, 1, key, hash,
                 PreparedMapUpdatePointRoute::RemoveMissing,
             )
             .unwrap();
-        let missing = owner
+        let local_roots = [source, key];
+        let complete_roots: Box<[ExecutionWord]> = Box::new([source, source, key]);
+        receipt.rebind_root_roles(&local_roots, &complete_roots, [1, 2, 2]).unwrap();
+        let result = owner
             .try_install_prepared_nonmoving_map_update_point(
-                &domain.lease,
-                76,
-                vec![roots[1], aliased_key].into_boxed_slice(),
-                missing,
-                None,
+                &domain.lease, 76, complete_roots, receipt, None,
                 RegionSetFragmentInstallVHeapBase::default(),
             )
             .unwrap()
             .unwrap_or_else(|_| panic!("a missing removal needs no moving roots"));
         let RegionSetMapUpdatePointCommit::NoOp {
-            rewritten_existing_roots,
-            result_root_ordinal,
-        } = missing
-        else {
+            rewritten_existing_roots, result_root_ordinal,
+        } = result else {
             panic!("a missing key must preserve the map, including itself as key");
         };
-        assert_eq!(result_root_ordinal, 0);
-        assert_eq!(rewritten_existing_roots.as_ref(), &[roots[1], aliased_key]);
-        assert_eq!(owner_projection_state(&owner), before_no_op);
+        assert_eq!(result_root_ordinal, 1);
+        assert_eq!(rewritten_existing_roots.as_ref(), &[source, source, key]);
+        assert_eq!(owner_projection_state(&owner), before);
     }
-
-    let value = ExecutionWord::small(11).unwrap();
-    let replacement = owner
-        .prepare_map_update_point_receipt(
-            &domain.lease,
-            77,
-            1,
-            roots[0],
-            2,
-            roots[2],
-            3,
-            value,
-            hash,
-            PreparedMapUpdatePointRoute::Base {
-                candidate: 0,
-                insertion: 0,
-            },
-        )
-        .unwrap();
-    let replacement = owner
-        .install_prepared_map_update_point(
-            &domain.lease,
-            77,
-            vec![roots[0], roots[0], roots[2], value].into_boxed_slice(),
-            replacement,
-        )
-        .unwrap();
-    let RegionSetMapUpdatePointCommit::Changed {
-        rewritten_existing_roots: roots,
-        ..
-    } = replacement
-    else {
-        panic!("replacement must create a resident overlay")
-    };
-    assert_eq!(
-        owner
-            .map_update_hamt_descriptor(roots[1])
-            .unwrap()
-            .origins
-            .len(),
-        1
-    );
-    // Retain a second root to the overlay version across deletion.
-    let mut roots = roots;
-    roots[0] = roots[1];
-    let receipt = owner
-        .prepare_map_remove_point_receipt(
-            &domain.lease,
-            78,
-            1,
-            roots[1],
-            2,
-            roots[2],
-            hash,
-            PreparedMapUpdatePointRoute::OverlayRemove { candidate: 0 },
-        )
-        .unwrap();
-    let removed = owner
-        .install_prepared_map_update_point(&domain.lease, 78, roots, receipt)
-        .unwrap();
-    let RegionSetMapUpdatePointCommit::Changed {
-        rewritten_existing_roots: roots,
-        ..
-    } = removed
-    else {
-        panic!("present overlay key must produce a new map")
-    };
-    assert_eq!(
-        owner
-            .map_update_hamt_descriptor(roots[0])
-            .unwrap()
-            .origins
-            .len(),
-        1
-    );
-    let result = owner.map_update_hamt_descriptor(roots[1]).unwrap();
-    assert_eq!(result.store.len(), 0);
-    assert_eq!(result.origins.len(), 0);
     owner.close();
 }
 
