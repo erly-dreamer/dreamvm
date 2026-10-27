@@ -1179,10 +1179,13 @@ rollback stays owned by the scheduler until that installation succeeds.
 
 Bounded cohort-detach custody preserves the original role schema, partial
 owned outputs, compound count and lower detach progress. Admission fallibly
-allocates the cohort's common state once; seated, transferred and cancelled
-custody move that allocation unchanged. The lower typed detach remains separate,
-and an already cancelled lower detach needs no new allocation. Its inert transfer
-carrier exposes no root visitor or publication operation. Preparation and
+allocates the cohort's common state, including its publication, once. Seated,
+transferred and cancelled custody move that allocation unchanged. The lower
+TERM detach stays in its separately typed seated or transfer wrapper and uses
+its original qualification receipt. Cancellation retains both allocations for
+post-loan retirement. A standalone lower cancellation is wrapped without an
+allocation. The inert transfer carrier exposes no root visitor or publication
+operation. Preparation and
 restoration join the exact seated heap through ProcessTermScope; refusal
 retains the complete source transaction. Whole resident transfer and complete
 inventory provenance remain scheduler responsibilities. A budgeted turn advances

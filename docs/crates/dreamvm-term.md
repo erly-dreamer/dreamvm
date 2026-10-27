@@ -140,11 +140,13 @@ manifests until their final backing owner retires. Manifest acquisition and
 sealing are fallible before publication; rejection preserves source custody.
 Resident-origin detachment keeps source discovery, literal planning, output
 construction, structural validation, and manifest preparation in one resumable
-session. Starting the session fallibly admits its operation storage once;
-seated, transferred and cancelled custody retain that same allocation without
-allocating during withdrawal or retirement. Its work receipt counts physical
-preparation separately from BEAM reductions. Collection requalifies the source relation while preserving
-prepared output; the final carrier pin and publication remain atomic.
+session. Starting the session fallibly admits its allocator-origin operation
+core once. Seated and transferred wrappers retain that same core, with the
+original publication receipt qualifying custody conversion. Cancellation moves
+the core into a retirement-only wrapper without allocating. Its work receipt
+counts physical preparation separately from BEAM reductions. Collection
+requalifies the source relation while preserving prepared output; the final
+carrier pin and publication remain atomic.
 Each traversal and literal-copy batch retains its exact resident-root count
 through refresh and publication, while actual collection visits the roots.
 Synchronous term and GC adapters drain this same session, and their callers
