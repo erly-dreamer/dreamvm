@@ -14,12 +14,13 @@ The [Young-only collection control](runs/young-only-collection-2026-10-27.md)
 compares the published collector with its preceding ordinary release. For 256
 confirmed Minor requests with fixed 32-cell temporary batches, whole-child CPU
 falls 14.72%, 70.36% and 87.27% at 1,024, 32,768 and 262,144 retained Old
-list cells. The setup-control CPU ranges overlap. Candidate work still grows
-with the retained list; variable Young reservation, setup, allocation and
-counter observation prevent treating the result as isolated GC latency or
-Old-size independence. A separate profile identifies Young plan and buffer
-preparation as the next cost to investigate. This control does not establish
-recovery on the original benchmark basket.
+list cells. In a separate matched comparison, removing redundant vacant-tail
+validation reduces CPU by a further 12.24%, 14.18% and 36.54% against that
+collector. Setup CPU ranges overlap in both campaigns. Remaining work grows
+with the retained list; Young capacity, initialization and per-round overhead
+need further attribution. These are whole-child controls, not isolated GC
+latency or proof of Old-size independence. The latest historical CPU basket
+remains above its reference; recovery is not established.
 
 The preceding [cold detach storage comparison](runs/cold-detach-operation-core-2026-10-27.md)
 found lower whole-child CPU for ring, gen_server, external call and ETF against
@@ -35,28 +36,25 @@ the corrected source; final DREAM and erly preflights remain outstanding.
 
 ## Latest complete CPU screen
 
-The [October 27 refresh](runs/runtime-cost-refresh-2026-10-27.md) measures the
-published map/literal ownership, native progress, large-result export and map
-enumeration batch before the newer cold-storage cut. Its ordinary release is a
-different frozen product from the focused comparison above. All seventeen retained CPU
-commands cost more than the reconstructed pre-C1/C3 product. Each command has
-seven A/A pairs and seven alternating A/B pairs, complete pinned-OTP output
+The [October 27 refresh](runs/runtime-cost-refresh-2026-10-27.md) compares the
+published vacant-tail deletion product with the reconstructed pre-C1/C3 product.
+All seventeen retained CPU commands cost more than the historical product. Each
+uses seven A/A pairs and seven alternating A/B pairs, complete pinned-OTP output
 agreement and full counter coverage. Every historical/current CPU range is
 disjoint, with higher current cost.
 
 | Selected workload | CPU cost vs historical |
 | --- | ---: |
-| Ring, 1,000 x 750K | 6.65x |
-| gen_server, 300K | 6.17x |
-| Append, 200M with `[0]` | 1.70x |
-| External call, 100M | 2.84x |
-| ETF roundtrip, 500 | 9.23x |
-| Mutual recursion, 40 | 1.22x |
+| Ring, 1,000 x 750K | 4.117x |
+| gen_server, 300K | 5.347x |
+| Append, 200M with `[0]` | 1.691x |
+| External call, 100M | 2.447x |
+| ETF roundtrip, 500 | 7.829x |
+| Mutual recursion, 40 | 1.212x |
 
 Cost is current divided by historical; lower is better. No measured command
 reaches historical CPU parity. The dated report contains all seventeen rows,
-frozen product and input identities, method, ranges and the matched comparison
-with the previous published product.
+frozen product and input identities, and the method.
 
 The historical executable is a source/build-class reconstruction, not the
 original August executable. Whole-child CPU includes startup and shutdown;
@@ -64,15 +62,9 @@ user hardware counters include the common wrapper and child. Neither is the
 original startup-subtracted metric. Pinned OTP supplies the complete correctness
 answer here, not a timed performance leg. Command peak RSS is not density.
 
-The matched previous-product controls also regress: ring CPU increases 40.1%,
-gen_server 22.6%, ETF 19.0%, external call 15.9%, and long append 9.3%.
-Short append increases 89.6%. All six have higher instructions and disjoint CPU
-ranges; A/A drift stays within 0.34%. These regressions require attribution and
-removal, alongside recovery against the historical reference.
-
 ## Attributed work
 
-The published parent's ordinary-release gen_server profile identifies unconditional
+An earlier ordinary-release gen_server profile identified unconditional
 stack probing in owner-transfer service, before it tests for actual custody.
 Source and debug-layout inspection also find large repeated detach state in
 inactive operation holders and terminal cleanup. The reviewed and measured ownership cut

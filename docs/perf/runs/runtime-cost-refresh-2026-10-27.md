@@ -3,14 +3,13 @@
 All seventeen retained CPU commands remain above the reconstructed coherent
 pre-C1/C3 reference. Every historical/candidate CPU range is disjoint, with
 higher current cost. The published ownership and correctness work does not
-establish performance recovery. A matched previous-product comparison below
-separates its progress from the historical gap.
+establish performance recovery.
 
 ## Frozen products and inputs
 
 | Identity | Historical reconstruction | Published product |
 | --- | --- | --- |
-| DREAM | `1461a5bf5709fbff8ef985ed188cf004e5c6d568` | `2787f98f4a97e5ee8a2a4ae09c7cdc03821ffc30` |
+| DREAM | `1461a5bf5709fbff8ef985ed188cf004e5c6d568` | `d37f9d34ce2a730de6d01e4eb5d6dd9513ac2554` |
 | erly | `9fdd1a60d8cc555a267cdb044780d63b4ceef442` | `28b5acf58fdad2925a9443cb035a42e8a4ac2ecb` |
 | Rust | 1.94.0 | 1.95.0 |
 | Embedded OTP | 29.0.1 | 29.0.5 |
@@ -20,7 +19,7 @@ separates its progress from the historical gap.
 The historical executable SHA-256 is
 `7a75797b69d6d52795ce846179f2a960f2f173e6b7fe42ee7e9f2ad7dc0cd97f`;
 the current executable SHA-256 is
-`b0af824edfd0ed26909908c5f3a51b5db541c9ea6fef2bc2a12a604f4c8c4f3a`.
+`11edbac83065aeb0777306ae911ba048511ae0f3fde5757a3f58ff9bb021c8be`.
 The current build uses `cargo build --release --locked -p dreamvm-cli --bin
 dreamvm`, without profiling, test-observation, private experiment, RUSTFLAGS or
 profile overrides. Historical unsafe options describe only that reconstruction.
@@ -53,11 +52,10 @@ and inherited child. No startup estimate is subtracted. RSS is command peak,
 not parked-process PSS, live heap occupancy or density. Configured counter
 workers are workload inputs, not proof of scheduler placement or scaling.
 
-Counters have 100% coverage. Historical A/A CPU deltas span -1.30% to +1.69%.
-Weighted SMT sibling activity across A/B windows is 0.51% for historical legs
-and 0.34% for current legs. Short-command tick resolution limits individual
-utilization estimates. Values below are medians; recorded ranges are observed
-sample minima/maxima, not confidence intervals.
+Counters have 100% coverage. Historical A/A CPU median differences span
+-2.99% to +4.14%; short commands are more sensitive to fixed overhead and
+noise. Values below are medians; recorded ranges are observed sample minima
+and maxima, not confidence intervals.
 
 For replay, set `BASELINE` and `CANDIDATE` to the verified frozen executables,
 `FIXTURES` to the frozen fixture tree, and `WORKDIR` to session scratch outside
@@ -90,80 +88,31 @@ Cost is current divided by historical; lower is better.
 
 | Workload and arguments | Historical CPU (s) | Current CPU (s) | CPU cost | Instruction cost | Historical / current RSS (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `ring:run(1000,750000)` | 0.82354 | 5.47799 | 6.65x | 4.10x | 98.44 / 401.93 |
-| `ring:run(1000,100000)` | 0.12554 | 0.93961 | 7.48x | 5.78x | 98.38 / 401.65 |
-| `ping_pong_bench:run(300000)` | 2.91760 | 18.00482 | 6.17x | 3.99x | 173.43 / 177.46 |
-| `ping_pong_bench:run(10000)` | 0.12017 | 0.76538 | 6.37x | 5.51x | 99.04 / 156.57 |
-| `callext_bif_loop:run(5000000,[0])` | 0.02717 | 0.17276 | 6.36x | 6.00x | 97.90 / 153.15 |
-| `callext_bif_loop:run(200000000,[0])` | 0.53370 | 0.90737 | 1.70x | 1.62x | 98.17 / 151.64 |
-| `jit_callext_a:run(5000000,0)` | 0.03850 | 0.21548 | 5.60x | 4.56x | 97.26 / 153.52 |
-| `jit_callext_a:run(100000000,0)` | 0.44113 | 1.25105 | 2.84x | 1.87x | 96.88 / 152.81 |
-| `subsys_counters:run(4,500000)` | 0.11418 | 0.33319 | 2.92x | 3.00x | 98.51 / 155.09 |
-| `subsys_counters:run(4,3000000)` | 0.61257 | 1.19029 | 1.94x | 1.90x | 98.43 / 155.95 |
-| `subsys_binparse:run(1048576,20)` | 0.22241 | 1.21577 | 5.47x | 4.36x | 108.82 / 179.16 |
-| `subsys_binparse:run(1048576,200)` | 2.08077 | 10.61205 | 5.10x | 3.79x | 120.84 / 179.02 |
-| `fib:fib(35)` | 0.06058 | 0.20122 | 3.32x | 3.11x | 98.55 / 153.54 |
-| `fib:fib(37)` | 0.13733 | 0.27684 | 2.02x | 1.95x | 96.55 / 153.70 |
-| `rec_mutual:mf(40)` | 0.57207 | 0.69807 | 1.22x | 1.31x | 98.39 / 153.69 |
-| `jit_tailchain:run(100000000)` | 0.11359 | 0.21494 | 1.89x | 2.30x | 96.66 / 152.72 |
-| `subsys_etf:run(500)` | 0.71858 | 6.62949 | 9.23x | 9.89x | 101.62 / 172.62 |
+| `ring:run(1000,750000)` | 0.84182 | 3.46542 | 4.117x | 3.980x | 99.78 / 215.82 |
+| `ring:run(1000,100000)` | 0.12855 | 0.64702 | 5.033x | 5.639x | 99.60 / 214.52 |
+| `ping_pong_bench:run(300000)` | 2.96132 | 15.83358 | 5.347x | 3.947x | 174.19 / 185.62 |
+| `ping_pong_bench:run(10000)` | 0.11915 | 0.68331 | 5.735x | 5.475x | 100.39 / 160.73 |
+| `callext_bif_loop:run(5000000,[0])` | 0.02758 | 0.16929 | 6.138x | 5.996x | 99.23 / 157.68 |
+| `callext_bif_loop:run(200000000,[0])` | 0.53228 | 0.90004 | 1.691x | 1.618x | 99.02 / 158.52 |
+| `jit_callext_a:run(5000000,0)` | 0.03443 | 0.19900 | 5.780x | 4.555x | 98.29 / 157.04 |
+| `jit_callext_a:run(100000000,0)` | 0.44333 | 1.08463 | 2.447x | 1.861x | 98.28 / 158.60 |
+| `subsys_counters:run(4,500000)` | 0.11387 | 0.32241 | 2.831x | 2.992x | 99.88 / 159.96 |
+| `subsys_counters:run(4,3000000)` | 0.61133 | 1.15458 | 1.889x | 1.895x | 98.94 / 160.72 |
+| `subsys_binparse:run(1048576,20)` | 0.22220 | 1.18884 | 5.350x | 4.357x | 109.73 / 182.38 |
+| `subsys_binparse:run(1048576,200)` | 2.07275 | 10.51906 | 5.075x | 3.786x | 121.95 / 181.64 |
+| `fib:fib(35)` | 0.06096 | 0.19788 | 3.246x | 3.109x | 99.49 / 157.52 |
+| `fib:fib(37)` | 0.13270 | 0.27068 | 2.040x | 1.946x | 99.75 / 158.48 |
+| `rec_mutual:mf(40)` | 0.57055 | 0.69174 | 1.212x | 1.307x | 99.36 / 158.12 |
+| `jit_tailchain:run(100000000)` | 0.11345 | 0.21025 | 1.853x | 2.295x | 97.76 / 159.67 |
+| `subsys_etf:run(500)` | 0.71880 | 5.62718 | 7.829x | 8.754x | 104.64 / 179.09 |
 
-No CPU row reaches historical parity. Mutual recursion is nearest at 1.22x;
-ETF is furthest at 9.23x. This is the complete seventeen-command CPU screen,
+No CPU row reaches historical parity. Mutual recursion is nearest at 1.212x;
+ETF is furthest at 7.829x. This is the complete seventeen-command CPU screen,
 not qualification of every original workload or metric family.
-
-## Previous published product
-
-The control is the previously measured published child-body product, DREAM
-`f36b28382325c1d20e4ece65d68608051a5d8749`, executable SHA-256
-`4e08d1cfa4465f06cfd758161a2f90043d213a5cf6cb1fa7166b3dfb83f65ec3`.
-It shares the current product's erly, toolchains, embedded runtimes and ordinary
-release feature set. Both sides consume the same frozen inputs and complete
-current-OTP output checks, using the method above. This is a separate campaign,
-not pooled with the historical comparison.
-
-| Original command | Previous CPU (s) | Current CPU (s) | CPU change | Instruction change | A/A CPU change |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `ring:run(1000,750000)` | 3.898159 | 5.460483 | +40.08% | +9.89% | -0.00% |
-| `ping_pong_bench:run(300000)` | 14.816980 | 18.159788 | +22.56% | +9.65% | +0.21% |
-| `callext_bif_loop:run(5000000,[0])` | 0.092201 | 0.174856 | +89.65% | +162.43% | -0.33% |
-| `callext_bif_loop:run(200000000,[0])` | 0.824763 | 0.901551 | +9.31% | +8.27% | +0.01% |
-| `jit_callext_a:run(100000000,0)` | 1.083074 | 1.254863 | +15.86% | +8.45% | +0.01% |
-| `subsys_etf:run(500)` | 5.562318 | 6.617378 | +18.97% | +17.18% | -0.18% |
-
-Every current CPU sample exceeds every previous-product sample in each row.
-All seven paired CPU differences are positive in all six controls; instructions
-also increase. A/A CPU drift spans -0.33% to +0.21%. Weighted sibling activity
-is 0.23% versus 0.27%. These are repeatable product regressions under the stated
-controls, not a noise dismissal or a gain canceled by another row.
-
-The two append lengths rise by roughly 77 to 83 ms of whole-command CPU. That
-suggests a fixed surrounding cost worth attributing, but does not isolate boot
-or permit subtracting it. Ring peak RSS rises from 240.99 to 403.48 MiB in this
-matched campaign; gen_server falls from 186.50 to 177.31 MiB. Neither is a
-parked-process density result. Source inspection and profiles below motivate
-the next cut; they do not fully attribute these regressions.
-
-## Attribution and next work
-
-A separate ordinary-release gen_server profile matches the complete pinned-OTP
-answer and records no lost samples. At 199 Hz user-cycle sampling with a 16 KiB
-DWARF user call chain, the owner-transfer service accounts for 6.09% of sampled
-self cost. Its disassembly reserves and probes roughly 1.07 MiB of stack before
-checking whether custody exists. Most samples inside that symbol land in the
-probe loop and return. Vector memory-copy instructions also appear prominently.
-These observations identify work to remove, not a measured candidate gain.
-
-Source and debug-layout inspection trace repeated bulk to inline detach
-session/cancellation state, including inactive process holders, combined trace
-retirement and preadmitted terminal storage. Debug sizes do not establish
-ordinary-release ABI, live allocation, or process density. The next ownership
-cut must preserve fallible admission, exact typed transfer and rollback, and
-post-lease cancellation; merely allocating during failure cleanup is invalid.
 
 The [performance plan](../../plans/otp-performance-gap-closure.md) retains
 original startup-subtracted counters, wall workloads, socket/TLS, compression,
 timers, compiler, distribution, memory, interop and scaling qualification.
-Young-only collection, semantic copy debit and density remain unfinished.
-The current correctness gate and focused failure repairs do not establish
-final green preflights or full performance recovery.
+The full workspace sweep has not been repeated after the focused repairs, and
+final DREAM and erly preflights remain outstanding. These results do not
+establish full performance recovery.

@@ -43,11 +43,11 @@ tests are stopped. Whole-child CPU includes startup and shutdown. User hardware
 counters include the common wrapper and child; RSS is command peak, not PSS or
 density. Values are medians.
 
-Inputs are the same frozen 568-file BEAM set as the
-[published refresh](runtime-cost-refresh-2026-10-27.md), aggregate SHA-256
+Inputs are the same frozen 568-file BEAM set used by the later
+[CPU refresh](runtime-cost-refresh-2026-10-27.md), aggregate SHA-256
 `ce54fe19316da106e8a5a18f69112c6e7f64551cf83535adb24e2fbafecdfc0b`.
 Every invocation matches complete pinned-OTP 29.0.5 stdout and exits
-successfully. The published refresh supplies a portable full replay, including
+successfully. The CPU refresh supplies a portable replay, including
 the additional gen_server OTP-helper path. Change its products and table
 arguments for this comparison; raw output belongs outside the repositories.
 

@@ -30,7 +30,7 @@ in [`../experiments/`](../experiments/README.md).
 
 - [Cold detach operation storage, 2026-10-27](cold-detach-operation-core-2026-10-27.md)
 
-- [Published runtime CPU refresh, 2026-10-27](runtime-cost-refresh-2026-10-27.md)
+- [Latest historical runtime CPU comparison, 2026-10-27](runtime-cost-refresh-2026-10-27.md)
 
 - [Bound native child bodies and historical external calls, 2026-10-25](native-child-body-2026-10-25.md)
 

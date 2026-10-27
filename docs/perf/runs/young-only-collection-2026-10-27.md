@@ -3,9 +3,11 @@
 The published Young-only collection and accounting cut reduces whole-child CPU
 for a fixed number of requested Minor collections against its preceding
 product. At 1,024, 32,768 and 262,144 retained Old list cells, the 256-round
-control uses 14.72%, 70.36% and 87.27% less CPU respectively. Candidate work
-still grows with the retained list. This is a focused structural control, not an
-original benchmark recovery or isolated GC-latency result.
+control uses 14.72%, 70.36% and 87.27% less CPU respectively. A separate
+matched comparison then finds a further 12.24%, 14.18% and 36.54% reduction
+after removing redundant vacant-tail validation. Work still grows with the
+retained list. These focused controls do not establish original benchmark
+recovery or isolated GC latency.
 
 ## Products and control
 
@@ -31,7 +33,7 @@ exact `minor_gcs` increment. The final checksum verifies both lists. The
 zero-round case uses the same module and Old size for setup and checksum.
 Pinned OTP and both products match complete expected output for every row.
 
-## Paired results
+## Young-only paired results
 
 Each row uses symmetric warmups, seven A/A pairs and seven alternating A/B
 pairs on a quiet host, using the same verified work core and a separate
@@ -67,9 +69,43 @@ cells and 4,096 rounds attributes 75.95% of sampled cycles to
 `DirectCollectionPlan::prepare` and 14.11% to `DirectBuffer::prepare`; it had
 about 6,000 samples and no lost samples. This diagnostic is not the timed
 256-round comparison. Source inspection identifies repeated validation of the
-vacant Young tail and fresh Young-buffer initialization as next investigation
+vacant Young tail and fresh Young-buffer initialization as investigation
 points. The symbol-level profile does not allocate all plan samples to a
 specific inlined operation, and does not establish an Old-payload traversal.
+
+## Vacant-tail validation deletion
+
+A second campaign compares the Young-only product above as parent with the
+reviewed deletion of redundant collection-plan validation of the private vacant
+suffix. Live-range, object and start checks and the separate stopped-growth
+validation remain. The selected source is
+`d37f9d34ce2a730de6d01e4eb5d6dd9513ac2554`, and its ordinary CLI SHA-256 is
+`11edbac83065aeb0777306ae911ba048511ae0f3fde5757a3f58ff9bb021c8be`.
+It uses the same build class, toolchain, BEAM and exact-output oracle. The full
+TERM library, strict owning lint, formatting and independent reviews pass.
+
+This separate campaign uses the same quiet-host method, warmups, seven A/A and
+seven alternating A/B pairs, full-output checks and 100% counter coverage. A/A
+CPU median differences range from -1.69% to +0.44%. The table reports medians
+and A/B CPU ranges; RSS remains command peak.
+
+| Old cells | Rounds | Parent CPU ms (range) | Candidate CPU ms (range) | CPU change | Instructions change | Parent / candidate peak RSS MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 0 | 185.812 (176.366-189.408) | 187.998 (186.618-191.190) | +1.18% | -0.19% | 162.0 / 162.5 |
+| 1,024 | 256 | 230.345 (222.708-232.876) | 202.146 (196.200-206.419) | -12.24% | -23.64% | 161.9 / 163.8 |
+| 32,768 | 0 | 209.169 (198.473-213.005) | 208.281 (194.295-212.179) | -0.42% | -0.14% | 164.9 / 167.3 |
+| 32,768 | 256 | 268.884 (258.250-276.521) | 230.757 (222.957-234.930) | -14.18% | -29.32% | 164.9 / 167.4 |
+| 262,144 | 0 | 421.723 (414.828-425.833) | 416.358 (412.275-424.737) | -1.27% | -0.79% | 209.1 / 210.3 |
+| 262,144 | 256 | 774.341 (759.078-778.149) | 491.374 (486.296-505.133) | -36.54% | -51.46% | 209.3 / 210.9 |
+
+The 256-round CPU ranges are disjoint in the improving direction; setup ranges
+overlap. Candidate instruction differences between 256 and zero rounds are
+approximately 0.362, 0.470 and 2.111 billion. This approximate subtraction
+still includes the other per-round work and cannot isolate collection latency.
+Young capacity and fresh-buffer initialization remain a cost to investigate;
+the retained-list slope is not evidence of an Old graph traversal. The earlier
+Young-only comparison and this deletion comparison have different parents and
+are not combined into a single measured percentage.
 
 ## Replay
 
