@@ -1362,6 +1362,12 @@ fn prepend_monitor_signal(
 }
 
 impl PreparedResidentMessageBatch {
+    pub(crate) fn selected_send_message(&self) -> &ResidentStagedMessage {
+        let Some(StagedEntry::ResidentMessage(message)) = &self.entry else {
+            unreachable!("selected delivery retains its original message");
+        };
+        message
+    }
     pub(crate) fn selected_send_message_mut(&mut self) -> &mut ResidentStagedMessage {
         let Some(StagedEntry::ResidentMessage(message)) = &mut self.entry else {
             unreachable!("selected delivery retains its original message");
@@ -1827,6 +1833,15 @@ impl PreparedResidentSystemTaskReplyBatch {
 }
 
 impl PreparedResidentSignalBatch {
+    pub(crate) fn selected_send_recipe(&self) -> &ResidentSignalPublicationRecipe {
+        let Some(StagedEntry::Signal(signal)) = &self.entry else {
+            unreachable!("selected delivery retains its original signal");
+        };
+        let StagedSignalKind::Resident(recipe) = &signal.0 else {
+            unreachable!("selected delivery retains its alias recipe");
+        };
+        recipe
+    }
     pub(crate) fn selected_send_recipe_mut(&mut self) -> &mut ResidentSignalPublicationRecipe {
         let Some(StagedEntry::Signal(signal)) = &mut self.entry else {
             unreachable!("selected delivery retains its original signal");

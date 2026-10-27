@@ -3450,13 +3450,13 @@ impl<Local> PreparedResidentDeliveryCommit<Local> {
 impl PreparedResidentSignalDelivery {
     /// Whether this selected delivery still carries its captured token.
     #[doc(hidden)]
-    pub fn selected_send_has_token(&mut self) -> bool {
-        match &mut self.batch {
+    pub fn selected_send_has_token(&self) -> bool {
+        match &self.batch {
             PreparedResidentDeliveryBatch::Message(batch) => {
-                batch.selected_send_message_mut().selected_send_has_token()
+                batch.selected_send_message().selected_send_has_token()
             }
             PreparedResidentDeliveryBatch::Signal(batch) => {
-                batch.selected_send_recipe_mut().selected_send_has_token()
+                batch.selected_send_recipe().selected_send_has_token()
             }
             _ => unreachable!("selected send retains its original delivery"),
         }

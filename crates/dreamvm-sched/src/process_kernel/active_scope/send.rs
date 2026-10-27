@@ -4910,6 +4910,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 PendingResidentSendPayload::Ready(delivery, _),
             ) => {
                 delivery.destination_pid() == &self.process().pid
+                    && !delivery.selected_send_has_token()
                     && !task
                         .interp
                         .selected_owned_send_preparation_installed(request)
@@ -4938,6 +4939,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ) => {
                 deliveries.len() == 1
                     && deliveries[0].0.destination_pid() == &self.process().pid
+                    && !deliveries[0].0.selected_send_has_token()
                     && !task
                         .interp
                         .selected_owned_send_preparation_installed(request)
