@@ -8155,6 +8155,7 @@ mod tests {
                 execution_word_invocation::observation::begin(sources[0], parent_capacity);
             }
             let mut inspected = None;
+            let mut inspection_finished = false;
             let mut acted = !measured_run;
             let mut finished = false;
             let mut outcome = None;
@@ -8466,8 +8467,6 @@ mod tests {
                     RunResult::Exited(owner, reason, value) if owner == pid => {
                         assert!(matches!(reason, SchedulerExitReason::Normal));
                         outcome = Some(Ok(dreamvm_etf::owned_to_etf(value).unwrap()));
-                        finished = true;
-                        break;
                     }
                     RunResult::Exception(
                         owner,
@@ -8478,8 +8477,6 @@ mod tests {
                             dreamvm_etf::owned_to_etf(reason).unwrap(),
                             dreamvm_etf::owned_to_etf(trace).unwrap(),
                         )));
-                        finished = true;
-                        break;
                     }
                     RunResult::Exception(owner, error) if owner == pid => {
                         panic!("retained caller: {error:?}")
@@ -8488,17 +8485,23 @@ mod tests {
                         if inspected.as_ref() == Some(&owner) =>
                     {
                         assert!(matches!(reason, SchedulerExitReason::Normal));
+                        inspection_finished = true;
                         if measured_run {
                             result.observation = Some(dreamvm_etf::owned_to_etf(value).unwrap());
                             if native {
-                                assert_eq!(
-                                    scheduler
-                                        .test_retained_native_integer_banks(&pid)
-                                        .unwrap()
-                                        .0,
-                                    0,
-                                    "the real frame observer consumes the attached authority once"
-                                );
+                                if let Some(banks) =
+                                    scheduler.test_retained_native_integer_banks(&pid)
+                                {
+                                    assert_eq!(
+                                        banks.0, 0,
+                                        "the real frame observer consumes the attached authority once"
+                                    );
+                                } else {
+                                    assert!(
+                                        outcome.is_some(),
+                                        "only an exited caller can retire its frame authority"
+                                    );
+                                }
                             }
                         }
                     }
@@ -8506,6 +8509,12 @@ mod tests {
                         panic!("frame observer: {error:?}")
                     }
                     _ => {}
+                }
+                // The observer releases the caller before returning its own
+                // result. Either process may therefore exit first.
+                if outcome.is_some() && (inspected.is_none() || inspection_finished) {
+                    finished = true;
+                    break;
                 }
                 if action == RetainedCallerAction::Cancel
                     && measured_run
