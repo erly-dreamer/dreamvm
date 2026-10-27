@@ -3022,11 +3022,7 @@ impl ProcessKernel {
 
                     let kind = match mode {
                         dreamvm_process::GcRequest::Minor
-                            if !before.minor_escalates
-                                && !dreamvm_gc::minor_collection_exceeds_old_space(
-                                    heap_words,
-                                    before.max_heap_old_limit,
-                                ) =>
+                            if before.minor_gcs < before.max_minor_gcs =>
                         {
                             dreamvm_term::RegionSetCollectionKind::Minor
                         }

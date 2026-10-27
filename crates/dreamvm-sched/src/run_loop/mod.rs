@@ -1297,9 +1297,6 @@ pub(crate) struct RunningGcSnapshot {
     /// `mbuf_sz`). Once they exceed the free block the process is due a
     /// collection, as OTP decides when a BIF returns.
     received_fragment_words: usize,
-    /// Whether the existing heap policy selects a Full replacement. A
-    /// preliminary Minor admission and its trace edges remain separate.
-    minor_escalates: bool,
     gc_request: Option<dreamvm_process::GcRequest>,
     trace_flags: u32,
     max_heap_size: Option<usize>,
@@ -1508,7 +1505,6 @@ impl Default for RunningGcSnapshot {
             binary_vheap_full: false,
             cold_allocation_pressure: false,
             received_fragment_words: 0,
-            minor_escalates: false,
             gc_request: None,
             trace_flags: 0,
 
@@ -11454,7 +11450,6 @@ impl Scheduler {
 
                                 received_fragment_words: p.inbox.received_fragment_words(),
 
-                                minor_escalates: selected_heap_observation.minor_escalates,
                                 gc_request: p.flags.gc_request,
                                 // Masked by `sensitive` so the `gc_minor/major` trace
                                 // events are suppressed for a sensitive process, matching
@@ -11530,22 +11525,15 @@ impl Scheduler {
                     // are scanned only once collection is actually requested.
                     // Post-sweep survivor counts cannot decide old-block space.
                     let stopped_heap_words = will_gc.then(|| heap_scope.collection_heap_words());
-                    let minor_old_space_exhausted = stopped_heap_words.is_some_and(|words| {
-                        dreamvm_gc::minor_collection_exceeds_old_space(
-                            words,
-                            selected_heap_observation.max_heap_old_limit,
-                        )
-                    });
-                    // Select the replacement from the original heap policy.
-                    // A failed old-space Minor still has its own admission and
-                    // start/end edges before this Full replacement can run.
+                    // OTP starts Minor before testing Old free space. The
+                    // complete inventory selects any later Full fallback.
                     let explicit_major = matches!(
                         gc_snapshot.gc_request,
                         Some(dreamvm_process::GcRequest::Major)
                     );
                     let major_sweep = explicit_major
-                        || gc_snapshot.minor_escalates
-                        || minor_old_space_exhausted;
+                        || selected_heap_observation.minor_gcs
+                            >= selected_heap_observation.max_minor_gcs;
 
                     let trace_heap_before = stopped_heap_words
                         .map_or(selected_heap_observation, |words| {
@@ -15950,7 +15938,6 @@ mod suspended_signal_service_tests {
                         binary_vheap_full: before.bin_vheap > before.bin_vheap_size,
                         cold_allocation_pressure: before.cold_allocation_pressure,
                         received_fragment_words: process.inbox.received_fragment_words(),
-                        minor_escalates: before.minor_escalates,
                         gc_request: process.flags.gc_request,
                         trace_flags: process.flags.effective_trace_flags(),
                         max_heap_size: process.flags.max_heap_size,

@@ -206,6 +206,23 @@ impl SelectedCollectionLimits {
     }
 }
 
+fn minor_requires_full(
+    before: ProcessRegionCollectionBefore,
+    excluded: RegionSetCollectionExcludedReachability,
+) -> bool {
+    let mut words = before.words;
+    words.old_words = words
+        .old_words
+        .checked_sub(excluded.old_heap_words_before)
+        .expect("exclusive Old words are a subset of original occupancy");
+    words.young_survivor_words = words
+        .young_survivor_words
+        .checked_sub(excluded.young_survivor_words_before)
+        .expect("exclusive mature words are a subset of the original prefix");
+    before.observation.bin_old_vheap >= before.observation.bin_old_vheap_size
+        || minor_collection_exceeds_old_space(words, before.observation.max_heap_old_limit)
+}
+
 /// Original admission ordering when an unsuccessful Minor precedes Full.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -355,16 +372,9 @@ fn collection_max_heap_admission(
         }
     };
     if policy.include_shared_binaries {
-        let binary = before
-            .observation
-            .bin_vheap
+        total = total
+            .saturating_add(before.observation.bin_vheap)
             .saturating_add(before.observation.bin_old_vheap);
-        total = total.saturating_add(subtract(
-            binary,
-            excluded
-                .young_binary_words_before
-                .saturating_add(excluded.old_binary_words_before),
-        ));
     }
     ProcessRegionMaxHeapAdmission {
         total_words: total,
@@ -2362,7 +2372,7 @@ impl HeapParts<'_> {
                 let mut admission = None;
                 let mut original_excluded = None;
                 let mut selected_limits = None;
-                let preliminary = request.max_heap.check_minor_before_full;
+                let mut preliminary = request.max_heap.check_minor_before_full;
                 match self
                     .region_set
                     .compact_stopped_roots_with_flat_merge_refresh(
@@ -2373,6 +2383,11 @@ impl HeapParts<'_> {
                         &post_collection,
                         flat_merge,
                         |excluded| {
+                            if request.kind == RegionSetCollectionKind::Minor
+                                && minor_requires_full(before, excluded)
+                            {
+                                preliminary = true;
+                            }
                             let mut phase_before = before;
                             if preliminary {
                                 phase_before.request.kind = RegionSetCollectionKind::Minor;
@@ -2400,10 +2415,15 @@ impl HeapParts<'_> {
                         admission.expect("the original trace selects admission once"),
                     ),
                     Ok(Err(term)) => {
+                        let mut deferred_before = before;
+                        if preliminary {
+                            deferred_before.request.kind = RegionSetCollectionKind::Full;
+                            deferred_before.request.max_heap.check_minor_before_full = true;
+                        }
                         return Ok(ProcessRegionCollectionOutcome::Deferred(
                             ProcessRegionDeferredCollection {
                                 term,
-                                before,
+                                before: deferred_before,
                                 admission: admission
                                     .expect("the deferred trace selects admission once"),
                                 stage: if preliminary {
