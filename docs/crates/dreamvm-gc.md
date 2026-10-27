@@ -583,9 +583,7 @@ Eligible persistent bindings retain a complete source-qualified key/value
 literal area, including supported FlatMap and HAMT graphs. Point lookup keeps
 the same value source, and process imports may admit its area while the binding
 remains published. A Fun or NativeRecord anywhere in either root makes the
-whole binding copy-only. Separately, process-owned opaque map Store payloads
-retain an enclosing descriptor census; it does not identify the age or identity
-of binary shells shared across map versions. The
+whole binding copy-only. The
 [persistent-term scope](dreamvm-persistent-term.md) owns binding eligibility
 and lifetime.
 Minor collection retains old direct and cold objects through their original

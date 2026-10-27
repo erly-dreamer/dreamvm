@@ -192,9 +192,6 @@ admission through the existing receiver before claiming metadata fairness.
   separate producer and do not close this binding-specific acceptance.
 - Complete selected send's semantic copy debit through its original
   sender/receiver transaction.
-- Delete unreachable cold process HAMT and MapOrigin producer, detach
-  manifest and consumer paths. Keep the detached/table `PersistentMapStore`,
-  immutable literal Areas, and original Fragment locus and binding semantics.
 - Complete exact map/cold occupancy, shared-root debit and OTP heap geometry,
   including shared-map and persistent-value stocks.
 - Preserve Flat merge identity for a left-key subset and co-age equal-key

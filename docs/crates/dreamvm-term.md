@@ -483,14 +483,11 @@ GC-need charges those components in order and stops at the first matching
 component. Combined mailbox, collector-adapter and runtime qualification remains
 required before
 this selected area release is accepted as complete.
-The legacy Fragment Hamt/MapOrigin graft test manually ages a record; it does
-not establish an admitted production Old-to-Young edge. Ordinary alias-preserving
-imports capture joined Stores into Direct graphs, and message imports materialize
-them. Point updates and relocation require an existing cold descriptor; no
-admitted production path creates the first cold process HAMT. Delete its
-unreachable detach manifest and cold families while preserving bounded work,
-root refresh, aliases and refusal. Audit actual direct-field, NativeRecord, Fun
-and MatchContext grafts
+Ordinary alias-preserving imports capture joined Stores into Direct graphs,
+and message imports materialize them. Resident point updates and relocation
+operate on selected Direct and Area maps. Preserve bounded work, root refresh,
+aliases and refusal. Audit actual direct-field, NativeRecord, Fun and
+MatchContext grafts
 before removing conservative Old traversal. A barrier needs an actual admitted
 writer, not just a private signature. Resident retired-literal relocation retains its
 Major-then-Old purpose; unread Message copies keep separate Fragment placement
