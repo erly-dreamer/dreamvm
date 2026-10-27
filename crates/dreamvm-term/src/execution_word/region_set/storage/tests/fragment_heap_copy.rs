@@ -4746,6 +4746,23 @@ pub(super) fn fragment_heap_copy_preserves_native_record_metadata_values_and_ali
 
     let source = LiveB5Source::open(&success.owner).unwrap();
     assert_eq!(source.descriptor.cold_len, 2);
+    let mut sizes = (0..source.descriptor.cold_len)
+        .map(|index| {
+            source
+                .record_pointer(index)
+                .unwrap()
+                .2
+                .ordinary_heap_words()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    sizes.sort_unstable();
+    assert_eq!(
+        sizes,
+        [2, 5],
+        "record definition is included in the two-word header"
+    );
+    assert_heap_stock_matches_census(&success.owner);
     let growth = B5Growth {
         young_capacity: source.descriptor.young_capacity + 2,
         old_capacity: source.descriptor.old_capacity + 2,
@@ -4759,6 +4776,7 @@ pub(super) fn fragment_heap_copy_preserves_native_record_metadata_values_and_ali
         Ok(collected) => collected,
         Err(_) => panic!("the copied NativeRecord graph must collect"),
     };
+    assert_heap_stock_matches_census(&collected.owner);
     let record = descriptor(&collected.owner, collected.roots[0]);
     with_native_record_definition(&collected.owner, record, |definition| {
         assert_eq!(

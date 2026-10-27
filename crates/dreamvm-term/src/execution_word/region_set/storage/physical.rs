@@ -125,8 +125,7 @@ impl ColdRecord {
             Self::MagicRef(_) | Self::Resource(_) => ERTS_MAGIC_REF_WORDS,
             Self::MatchContext(_) => ERL_SUB_BITS_WORDS,
             Self::NativeRecord(record) => record
-                .children
-                .len()
+                .field_count()
                 .checked_add(RECORD_INST_HEADER_WORDS)
                 .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
             Self::BinaryLease(_) | Self::LiteralArea(_) => 0,

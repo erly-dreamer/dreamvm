@@ -21598,8 +21598,7 @@ fn reachable_cold_heap_words(
                     descriptor.validate()?;
                     Some(
                         descriptor
-                            .children
-                            .len()
+                            .field_count()
                             .checked_add(RECORD_INST_HEADER_WORDS)
                             .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
                     )
