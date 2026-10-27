@@ -215,9 +215,8 @@ fn resident_portable_hash_direct_hamt_survives_collection_and_reuses_snapshot_st
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let pairs = (0..40).map(|key| (key, key + 100)).collect::<Vec<_>>();
     let mut roots = Vec::new();
-    let index = super::map_semantic::append_canonical_direct_map(
-        &mut owner, &domain, &mut roots, &pairs,
-    );
+    let index =
+        super::map_semantic::append_canonical_direct_map(&mut owner, &domain, &mut roots, &pairs);
     let source = roots[index];
     let mut session = owner
         .start_portable_hash_session(&domain.lease, source, RegionSetPortableHashAlgorithm::Hash2)
@@ -332,7 +331,9 @@ fn resident_portable_hash_direct_hamt_survives_collection_and_reuses_snapshot_st
             "Direct progression must expose the {expected} capacity boundary"
         );
     }
-    let mut events = vec![PortableHashEvent::BeginMap { pair_count: pairs.len() }];
+    let mut events = vec![PortableHashEvent::BeginMap {
+        pair_count: pairs.len(),
+    }];
     for (key, value) in &pairs {
         events.push(PortableHashEvent::Integer(*key));
         events.push(PortableHashEvent::Integer(*value));
@@ -366,9 +367,15 @@ fn resident_portable_hash_nested_occurrences_keep_root_roles_across_collection_a
     )
     .unwrap();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-    let source = owner.install_prepared_term_build(
-        &domain.lease, Box::new([]), RegionSetFragmentInstallVHeapBase::default(), plan,
-    ).unwrap().exported_root;
+    let source = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
     let mut session = owner
         .start_portable_hash_session(&domain.lease, source, RegionSetPortableHashAlgorithm::Hash2)
         .unwrap();
@@ -474,22 +481,43 @@ fn resident_portable_hash_nested_occurrences_keep_root_roles_across_collection_a
 }
 
 #[test]
-fn resident_portable_hash_crosses_an_immutable_fragment_without_detaching_it() {
+fn resident_portable_hash_crosses_an_immutable_literal_area() {
     let domain = Domain::new();
-    let fragments = HamtFragmentDomain::new(&domain.vm);
-    let (store, backing_probe) = fragment_persistent_store(&domain, &fragments);
-    let owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: Box::new([]),
-            hamt_descriptors: vec![hamt_descriptor_for_store(&store, 0)].into_boxed_slice(),
-            descriptor_capacity: 1,
-        },
-    )
-    .unwrap();
-    let source = external_word(1);
+    let before = domain.lease.fragment_lifecycle_snapshot_for_test();
+    let literal = EtfTerm::Map(vec![(
+        EtfTerm::Tuple(vec![
+            EtfTerm::SmallInteger(1),
+            EtfTerm::SmallInteger(2),
+            EtfTerm::SmallInteger(3),
+        ]),
+        EtfTerm::SmallInteger(10),
+    )]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    cohort.enable_literal_area_admission_for_test();
+    let activated = domain.lease.fragment_lifecycle_snapshot_for_test();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let mut installed = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let source = installed.exported_roots[0];
+    assert!(matches!(
+        source.decode().unwrap(),
+        DecodedExecutionWord::External(_)
+    ));
+    drop(std::mem::take(&mut installed.literal_area_admissions));
+    drop(cohort);
     let mut session = owner
         .start_portable_hash_session(&domain.lease, source, RegionSetPortableHashAlgorithm::Hash2)
         .unwrap();
@@ -511,7 +539,7 @@ fn resident_portable_hash_crosses_an_immutable_fragment_without_detaching_it() {
                 session.try_reserve_capacity(need).unwrap();
             }
             RegionSetPortableHashProgress::NeedResidentSemanticRoot { .. } => {
-                panic!("a detached Store must not request a resident semantic root")
+                panic!("the immutable area must not request a resident semantic root")
             }
             RegionSetPortableHashProgress::Ready { hash, .. } => break hash,
         }
@@ -533,9 +561,18 @@ fn resident_portable_hash_crosses_an_immutable_fragment_without_detaching_it() {
             ],
         )
     );
-    assert!(backing_probe.upgrade().is_some());
+    assert_eq!(
+        domain
+            .lease
+            .fragment_lifecycle_snapshot_for_test()
+            .live_registrations,
+        before.live_registrations + 1
+    );
     assert_eq!(session.into_source(), source);
     owner.close();
+    let retired = domain.lease.fragment_lifecycle_snapshot_for_test();
+    assert_eq!(retired.live_registrations, before.live_registrations);
+    assert_eq!(retired.retirements, activated.retirements + 1);
 }
 
 #[test]
