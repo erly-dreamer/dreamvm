@@ -20909,10 +20909,10 @@ fn advance_region_set_detach_traversal(
         .next_word_offset
         .checked_add(fragment_span)
         .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
-    if field_count == 0 {
-        if let Some(subtotal) = traversal.nodes[ordinal].copy {
-            selected_send_copy::add_occurrence(traversal, source_path, subtotal)?;
-        }
+    if field_count == 0
+        && let Some(subtotal) = traversal.nodes[ordinal].copy
+    {
+        selected_send_copy::add_occurrence(traversal, source_path, subtotal)?;
     }
     if field_count > 0 {
         reserve_detach_vec(
