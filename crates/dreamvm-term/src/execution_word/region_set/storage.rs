@@ -21789,10 +21789,6 @@ fn reachable_cold_heap_words(
             if let Some(count) = count {
                 cold.marked_heap_words
                     .include_cold(slot.age, slot.placement, count)?;
-                if plan.kind == DescriptorRecordKind::ResidentNativeRecord {
-                    cold.native_record_heap_words
-                        .include_cold(slot.age, slot.placement, count)?;
-                }
             }
         }
     }
@@ -21803,8 +21799,6 @@ fn reachable_cold_heap_words(
 struct B5ReachableColdHeapWords {
     // Includes every marked cold family that the collector currently charges.
     marked_heap_words: RegionSetHeapWordObservation,
-    // A subset removed only when publishing the ordinary committed stock.
-    native_record_heap_words: RegionSetHeapWordObservation,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -21820,7 +21814,6 @@ struct B5ReachabilityTotals {
     binary_policy_charge: [usize; 2],
     young_binary_policy_survivors: usize,
     marked_heap_words: RegionSetHeapWordObservation,
-    native_record_heap_words: RegionSetHeapWordObservation,
 }
 
 impl B5ReachabilityTotals {
