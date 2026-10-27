@@ -288,3 +288,46 @@ taskset -c "$CONTROL_CPU" python3 scripts/perf-fixed-compare.py \
   run "$WORKDIR/etf_byte_list_control.beam" etf_byte_list_control:run/2 \
   65535 20 --pa "$WORKDIR"
 ```
+
+
+## Focused borrowed dispatcher context
+
+A subsequent focused product borrows dispatcher service handles through the
+existing owner instead of repeatedly cloning them. It is compared with the
+joined-list product above, using the same frozen inputs, pinned tools, default
+release build class and quiet-host method. This does not refresh the
+seventeen-row screen or the separate historical ETF comparison.
+
+The candidate is DREAM `f56b56c8c0d61648f952926b1a6b91f4eb645c74`, with
+ordinary CLI SHA-256
+`c15394db7c7c72f70b859cd118fae3ce01073a5575ee030ed682a2f15ab317e5`.
+Each row has symmetric warmups, seven A/A and seven alternating A/B pairs,
+complete pinned-OTP stdout and 100% counter coverage. CPU is whole-child
+wait4 user plus system time; instructions include the common wrapper. Ranges
+are observed minima/maxima.
+
+| Workload | Parent CPU ms (range) | Candidate CPU ms (range) | CPU change | Instruction change |
+| --- | ---: | ---: | ---: | ---: |
+| `ring:run(1000,750000)` | 3,471.793 (3,461.067-3,495.922) | 3,359.314 (3,344.572-3,414.079) | -3.240% | -0.670% |
+| `ping_pong_bench:run(300000)` | 15,704.337 (15,636.389-15,922.084) | 15,469.980 (15,352.685-15,698.447) | -1.492% | -0.415% |
+| `jit_callext_a:run(100000000,0)` | 1,087.104 (1,083.330-1,092.241) | 1,078.359 (1,073.865-1,119.419) | -0.804% | -0.097% |
+
+Ring CPU ranges are disjoint and all seven paired observations improve. The
+other CPU ranges overlap, so their median changes do not qualify a CPU gain.
+Instruction ranges are disjoint in the improving direction for all three.
+A/A CPU median differences are +0.220%, +0.213% and -0.154% respectively.
+Peak RSS ranges overlap; command peak RSS is not process density. No direct
+historical measurement was made for this candidate.
+
+Replay with the comparator and pinned oracle setup above. In addition to the
+existing gen_server command, select the following fixture, MFA and arguments
+for both the oracle and comparator:
+
+```text
+ring.beam          ring:run/2           1000 750000
+jit_callext_a.beam jit_callext_a:run/2  100000000 0
+```
+
+The integrated gate, affected runtime tests, native-only compile and strict
+lint passed for this cut. The full workspace sweep has not been repeated after
+the earlier repairs; final DREAM and erly preflights remain outstanding.

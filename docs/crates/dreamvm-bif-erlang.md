@@ -76,9 +76,6 @@ List scanning stops Small byte-eligibility projections after the first
 non-byte head. Every captured head still enters ordinary value encoding,
 including class/domain validation and Resource refusal. Root capture and
 release, per-cell logical work, yield bounds and wire events are unchanged.
-The complete original ETF roundtrip comparison supports reduced instruction
-work; CPU time and RSS overlap the control ranges. This simpler path carries
-no qualified speed or memory gain claim.
 
 Selected loader preparation allocates its copied BEAM image, parsed metadata,
 and prepared-code registry metadata in the current VM's Code accounting
