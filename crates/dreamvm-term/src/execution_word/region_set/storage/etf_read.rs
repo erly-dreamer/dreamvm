@@ -1,19 +1,10 @@
 //! Inert source coordinates for the fenced ETF consumer.
 //!
-//! A resident word anchors each immutable Store route. Fragment descendants
-//! retain their physical locus, so a deep tuple or list does not replay its
-//! ancestors. Only a transition into another Store extends the route.
+//! A resident word anchors each source coordinate under the original owner.
 
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::execution_word::persistent_map::PersistentRootProjection;
-use crate::execution_word::persistent_map_store::{
-    PersistentMapSnapshotBorrowedSelection, PersistentMapSnapshotCheckpoint,
-    PersistentMapSnapshotDirection, PersistentSemanticPlan, SocketPersistentObject,
-    socket_persistent_field_with_plan, socket_persistent_header, socket_persistent_native_field,
-    socket_persistent_root_value,
-};
 
 /// Inert progress anchored in the original fenced process heap.
 ///
@@ -21,7 +12,7 @@ use crate::execution_word::persistent_map_store::{
 /// fresh reader under that heap's qualified yielding-holder claim.
 #[doc(hidden)]
 pub struct RegionSetEtfEncodeValue {
-    place: EncodePlace,
+    word: ExecutionWord,
 }
 
 /// Canonical identity shells copied by the ETF reader, with the existing
@@ -52,138 +43,18 @@ pub enum RegionSetEtfEncodeOutputSource {
     Imported(crate::OwnedTerm),
 }
 
-enum EncodePlace {
-    Resident(ExecutionWord),
-    Persistent {
-        anchor: ExecutionWord,
-        route: Vec<StoreStep>,
-        object: Option<ResolvedFragmentRoot>,
-    },
-}
-
-#[derive(Clone, Copy)]
-struct StoreStep {
-    map: Option<ResolvedFragmentRoot>,
-    entry: PersistentMapSnapshotCheckpoint,
-    value: bool,
-    physical: bool,
-}
-
 impl RegionSetEtfEncodeValue {
     fn resident(word: ExecutionWord) -> Self {
-        Self {
-            place: EncodePlace::Resident(word),
-        }
+        Self { word }
     }
 
-    fn with_fragment(
-        &self,
-        object: ResolvedFragmentRoot,
-    ) -> Result<Self, RegionSetTermProjectionRejection> {
-        let mut value = self.try_clone()?;
-        let EncodePlace::Persistent { object: target, .. } = &mut value.place else {
-            return Err(invalid());
-        };
-        *target = Some(object);
-        Ok(value)
-    }
-
-    /// Copy only inert traversal coordinates, with fallible scratch growth.
+    /// Copy the inert source coordinate.
     ///
     /// # Errors
-    /// Returns an allocation refusal without changing the original cursor.
+    /// This operation does not allocate.
     pub fn try_clone(&self) -> Result<Self, RegionSetTermProjectionRejection> {
-        Ok(Self {
-            place: match &self.place {
-                EncodePlace::Resident(word) => EncodePlace::Resident(*word),
-                EncodePlace::Persistent {
-                    anchor,
-                    route,
-                    object,
-                } => {
-                    let mut copied = Vec::new();
-                    copied
-                        .try_reserve_exact(route.len())
-                        .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
-                    copied.extend_from_slice(route);
-                    EncodePlace::Persistent {
-                        anchor: *anchor,
-                        route: copied,
-                        object: *object,
-                    }
-                }
-            },
-        })
+        Ok(Self { word: self.word })
     }
-}
-
-fn capture_fragment_field(
-    parent: &RegionSetEtfEncodeValue,
-    root: &PersistentRoot,
-    field: FragmentStorageWord,
-) -> Result<RegionSetEtfEncodeValue, RegionSetTermProjectionRejection> {
-    let proof = crate::execution_word_proof();
-    match field.decode().map_err(|_| invalid())? {
-        DecodedFragmentStorageWord::Small(value) => proof
-            .small(value)
-            .map(RegionSetEtfEncodeValue::resident)
-            .map_err(|_| invalid()),
-        DecodedFragmentStorageWord::Atom(index) => {
-            crate::atom_registry::resolve(index).ok_or_else(invalid)?;
-            proof
-                .atom(index)
-                .map(RegionSetEtfEncodeValue::resident)
-                .map_err(|_| invalid())
-        }
-        DecodedFragmentStorageWord::EmptyTuple => {
-            Ok(RegionSetEtfEncodeValue::resident(proof.empty_tuple()))
-        }
-        DecodedFragmentStorageWord::Nil => Ok(RegionSetEtfEncodeValue::resident(proof.nil())),
-        DecodedFragmentStorageWord::Local(reference) => {
-            let PersistentRootProjection::Fragment { backing, .. } =
-                root.project().map_err(|_| invalid())?
-            else {
-                return Err(invalid());
-            };
-            parent.with_fragment(
-                backing
-                    .resolve_reference(reference)
-                    .map_err(|_| invalid())?,
-            )
-        }
-        DecodedFragmentStorageWord::Header(_) => Err(invalid()),
-    }
-}
-
-fn capture_store_entry(
-    parent: &RegionSetEtfEncodeValue,
-    map: Option<ResolvedFragmentRoot>,
-    entry: PersistentMapSnapshotCheckpoint,
-    value: bool,
-    physical: bool,
-) -> Result<RegionSetEtfEncodeValue, RegionSetTermProjectionRejection> {
-    let (anchor, original) = match &parent.place {
-        EncodePlace::Resident(anchor) => (*anchor, &[][..]),
-        EncodePlace::Persistent { anchor, route, .. } => (*anchor, route.as_slice()),
-    };
-    let mut route = Vec::new();
-    route
-        .try_reserve_exact(original.len().checked_add(1).ok_or_else(invalid)?)
-        .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
-    route.extend_from_slice(original);
-    route.push(StoreStep {
-        map,
-        entry,
-        value,
-        physical,
-    });
-    Ok(RegionSetEtfEncodeValue {
-        place: EncodePlace::Persistent {
-            anchor,
-            route,
-            object: None,
-        },
-    })
 }
 
 /// Allocation-free physical enumeration progress for one fenced map.
@@ -193,7 +64,6 @@ fn capture_store_entry(
 #[doc(hidden)]
 pub struct RegionSetEtfEncodeMapCursor {
     phase: MapPhase,
-    previous: Option<crate::otp_hamt::OtpHamtCursorCheckpoint>,
     entered_internal_bitmaps: usize,
     direct_hamt: Option<DirectHamtPairCursor>,
     bound_public_map: Option<(ExecutionWord, PublicationTargetReceipt)>,
@@ -201,7 +71,7 @@ pub struct RegionSetEtfEncodeMapCursor {
 
 #[derive(Clone, Copy)]
 enum MapPhase {
-    Store(PersistentMapSnapshotCheckpoint),
+    Initial,
     Indexed(usize),
     DirectHamt,
     Complete,
@@ -210,8 +80,7 @@ enum MapPhase {
 impl Default for RegionSetEtfEncodeMapCursor {
     fn default() -> Self {
         Self {
-            phase: MapPhase::Store(PersistentMapSnapshotCheckpoint::Initial),
-            previous: None,
+            phase: MapPhase::Initial,
             entered_internal_bitmaps: 0,
             direct_hamt: None,
             bound_public_map: None,
@@ -231,7 +100,7 @@ impl RegionSetEtfEncodeMapCursor {
             }
             None if matches!(
                 self.phase,
-                MapPhase::Store(PersistentMapSnapshotCheckpoint::Initial)
+                MapPhase::Initial
             ) =>
             {
                 self.bound_public_map = Some((word, marker.pin_receipt()));
@@ -249,100 +118,8 @@ impl RegionSetEtfEncodeMapCursor {
     }
 }
 
-fn store_next(
-    parent: &RegionSetEtfEncodeValue,
-    store: &PersistentMapStore,
-    map: Option<ResolvedFragmentRoot>,
-    cursor: &mut RegionSetEtfEncodeMapCursor,
-) -> Result<
-    Option<(RegionSetEtfEncodeValue, RegionSetEtfEncodeValue)>,
-    RegionSetTermProjectionRejection,
-> {
-    let MapPhase::Store(checkpoint) = cursor.phase else {
-        return Err(invalid());
-    };
-    match store
-        .representation_snapshot_borrowed_entry(
-            checkpoint,
-            if store.len() > 32 {
-                PersistentMapSnapshotDirection::Reverse
-            } else {
-                PersistentMapSnapshotDirection::Forward
-            },
-        )
-        .map_err(|_| invalid())?
-    {
-        PersistentMapSnapshotBorrowedSelection::End { .. } => Ok(None),
-        PersistentMapSnapshotBorrowedSelection::Selected {
-            checkpoint,
-            next_checkpoint,
-            ..
-        } => {
-            let pair = (
-                capture_store_entry(parent, map, checkpoint, false, false)?,
-                capture_store_entry(parent, map, checkpoint, true, false)?,
-            );
-            if let PersistentMapSnapshotCheckpoint::Hamt(current) = checkpoint {
-                cursor.entered_internal_bitmaps = current
-                    .new_internal_bitmap_containers(cursor.previous)
-                    .map_err(|_| invalid())?;
-                cursor.previous = Some(current);
-            }
-            cursor.phase = MapPhase::Store(next_checkpoint);
-            Ok(Some(pair))
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct PersistentRead<'a> {
-    pub(super) root: &'a PersistentRoot,
-    pub(super) plan: &'a PersistentSemanticPlan,
-    forest: Option<&'a crate::execution_word::persistent_map_store::PersistentSemanticForest>,
-    pub(super) object: Option<ResolvedFragmentRoot>,
-}
-
-impl<'a> ExactMapKeySemanticSource for PersistentRead<'a> {
-    type Object = SocketPersistentObject<'a>;
-
-    fn root_value(&self) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
-        match self.object {
-            Some(resolved) => {
-                crate::execution_word::persistent_map_store::socket_persistent_fragment_value(
-                    self.root, resolved,
-                )
-            }
-            None => socket_persistent_root_value(self.root),
-        }
-    }
-
-    fn object_header(
-        &self,
-        object: Self::Object,
-    ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
-        socket_persistent_header(object)
-    }
-
-    fn native_record_field_name(
-        &self,
-        object: Self::Object,
-        index: usize,
-    ) -> Result<&str, PersistentMapRejection> {
-        socket_persistent_native_field(object, index)
-    }
-
-    fn object_field_value(
-        &self,
-        object: Self::Object,
-        index: usize,
-    ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
-        socket_persistent_field_with_plan(object, index, Some(self.plan))
-    }
-}
-
 enum EncodeRead<'a> {
     Resident(RegionSetTermRef<'a>),
-    Persistent(PersistentRead<'a>),
 }
 
 impl EncodeRead<'_> {
@@ -355,15 +132,6 @@ impl EncodeRead<'_> {
                 let source = term
                     .semantic_source()
                     .map_err(term_ref::map_live_semantic_rejection)?;
-                let SemanticValue::Scalar(scalar) = source
-                    .root_value()
-                    .map_err(term_ref::map_live_semantic_rejection)?
-                else {
-                    return Err(invalid());
-                };
-                read(scalar)
-            }
-            Self::Persistent(source) => {
                 let SemanticValue::Scalar(scalar) = source
                     .root_value()
                     .map_err(term_ref::map_live_semantic_rejection)?
@@ -390,69 +158,12 @@ impl EncodeRead<'_> {
                 };
                 read(&exact_equality::ExactSource::Resident(&source))
             }
-            Self::Persistent(source) => {
-                read(&exact_equality::ExactSource::EncodePersistent(source))
-            }
         }
     }
 }
 
 fn invalid() -> RegionSetTermProjectionRejection {
     RegionSetTermProjectionRejection::OwnerStorageMalformed
-}
-
-fn select_root(
-    store: &PersistentMapStore,
-    step: StoreStep,
-) -> Result<&PersistentRoot, RegionSetTermProjectionRejection> {
-    let selected = if step.physical {
-        store.physical_hamt_snapshot_borrowed_entry(
-            step.entry,
-            PersistentMapSnapshotDirection::Reverse,
-        )
-    } else {
-        store.representation_snapshot_borrowed_entry(
-            step.entry,
-            PersistentMapSnapshotDirection::Forward,
-        )
-    };
-    match selected.map_err(|_| invalid())? {
-        PersistentMapSnapshotBorrowedSelection::Selected { key, value, .. } => {
-            Ok(if step.value { value } else { key })
-        }
-        PersistentMapSnapshotBorrowedSelection::End { .. } => Err(invalid()),
-    }
-}
-
-fn nested_store<'a>(
-    root: &'a PersistentRoot,
-    map: Option<ResolvedFragmentRoot>,
-    forest: Option<&'a crate::execution_word::persistent_map_store::PersistentSemanticForest>,
-) -> Result<&'a PersistentMapStore, RegionSetTermProjectionRejection> {
-    if let (Some(map), Some(forest)) = (map, forest)
-        && let Some(store) = forest
-            .borrowed_fragment_map_store(root, map)
-            .map_err(|_| invalid())?
-    {
-        return Ok(store);
-    }
-    match map {
-        Some(map) => root
-            .borrow_joined_persistent_map_for_lexical(map)
-            .map_err(|_| invalid())?
-            .ok_or_else(invalid),
-        None => match root.project().map_err(|_| invalid())? {
-            PersistentRootProjection::NestedMap => root
-                .nested_store_edge()
-                .map(|edge| edge.store())
-                .ok_or_else(invalid),
-            PersistentRootProjection::Fragment { resolved, .. } => root
-                .borrow_joined_persistent_map_for_lexical(resolved)
-                .map_err(|_| invalid())?
-                .ok_or_else(invalid),
-            PersistentRootProjection::Inline(_) => Err(invalid()),
-        },
-    }
 }
 
 impl RegionSetTermReadLoan<'_> {
@@ -498,39 +209,6 @@ impl RegionSetTermReadLoan<'_> {
                         env_len: metadata.environment_len(),
                     }))
             }
-            EncodeRead::Persistent(source) => {
-                let PersistentRootProjection::Fragment { backing, resolved } =
-                    source.root.project().map_err(|_| invalid())?
-                else {
-                    return Ok(None);
-                };
-                let resolved = source.object.unwrap_or(resolved);
-                if resolved.shape() != FragmentObjectShape::Fun {
-                    return Ok(None);
-                }
-                let fun = backing.fun_projection(resolved).map_err(|_| invalid())?;
-                let owner = source.root.fragment_root().ok_or_else(invalid)?;
-                let creator = fun
-                    .creator
-                    .map(|payload| match payload.materialize(owner.vm()) {
-                        crate::vm_identity::LocalIdentityMaterialization::Pid(pid) => Ok(pid),
-                        _ => Err(invalid()),
-                    })
-                    .transpose()?;
-                Ok(Some(crate::OwnedTermFunHeader {
-                    kind: fun.carrier.kind(),
-                    module: fun.module.atom().clone(),
-                    function: fun.function.atom().clone(),
-                    arity: fun.arity,
-                    fun_label: fun.fun_label,
-                    index: fun.index,
-                    old_index: fun.old_index,
-                    old_uniq: fun.old_uniq,
-                    new_uniq: fun.new_uniq,
-                    creator,
-                    env_len: fun.env.len(),
-                }))
-            }
         })
     }
 
@@ -561,33 +239,6 @@ impl RegionSetTermReadLoan<'_> {
                     })
                 })?
                 .transpose(),
-            EncodeRead::Persistent(source) => {
-                let PersistentRootProjection::Fragment { backing, resolved } =
-                    source.root.project().map_err(|_| invalid())?
-                else {
-                    return Ok(None);
-                };
-                let resolved = source.object.unwrap_or(resolved);
-                if resolved.shape() != FragmentObjectShape::NativeRecord {
-                    return Ok(None);
-                }
-                let record = backing
-                    .native_record_projection(resolved)
-                    .map_err(|_| invalid())?;
-                let mut fields = Vec::new();
-                fields
-                    .try_reserve_exact(record.field_count())
-                    .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
-                for index in 0..record.field_count() {
-                    fields.push(record.field_name(index).ok_or_else(invalid)?.atom().clone());
-                }
-                Ok(Some(crate::OwnedTermNativeRecordHeader {
-                    module: record.module.atom().clone(),
-                    name: record.name.atom().clone(),
-                    is_exported: record.is_exported,
-                    field_names: fields.into_boxed_slice(),
-                }))
-            }
         })
     }
 
@@ -618,48 +269,6 @@ impl RegionSetTermReadLoan<'_> {
                 }
                 Ok(term.with_pid(Clone::clone)?.map(Identity::Pid))
             }
-            EncodeRead::Persistent(source) => {
-                let PersistentRootProjection::Fragment { backing, resolved } =
-                    source.root.project().map_err(|_| invalid())?
-                else {
-                    return Ok(None);
-                };
-                let resolved = source.object.unwrap_or(resolved);
-                let owner = source.root.fragment_root().ok_or_else(invalid)?;
-                if resolved.shape() == FragmentObjectShape::MagicRef {
-                    let magic = owner
-                        .joined_magic_projection(resolved)
-                        .map_err(|_| invalid())?;
-                    return Ok(Some(Identity::MagicReference {
-                        reference: magic.identity.clone(),
-                        payload: magic.payload.clone(),
-                    }));
-                }
-                if !matches!(
-                    resolved.shape(),
-                    FragmentObjectShape::Ref | FragmentObjectShape::Port | FragmentObjectShape::Pid
-                ) {
-                    return Ok(None);
-                }
-                let identity = match owner
-                    .clone_external_identity_for_portable(resolved)
-                    .map_err(|_| invalid())?
-                {
-                    Some(B5ExternalIdentityHandoff::Ref(value)) => Identity::Reference(value),
-                    Some(B5ExternalIdentityHandoff::Port(value)) => Identity::Port(value),
-                    Some(B5ExternalIdentityHandoff::Pid(value)) => Identity::Pid(value),
-                    None => match backing
-                        .identity_projection(resolved)
-                        .map_err(|_| invalid())?
-                        .materialize(owner.vm())
-                    {
-                        LocalIdentityMaterialization::Ref(value) => Identity::Reference(value),
-                        LocalIdentityMaterialization::Port(value) => Identity::Port(value),
-                        LocalIdentityMaterialization::Pid(value) => Identity::Pid(value),
-                    },
-                };
-                Ok(Some(identity))
-            }
         })
     }
 
@@ -682,25 +291,6 @@ impl RegionSetTermReadLoan<'_> {
                         return Ok(None);
                     };
                     RetainedBinaryRange::from_source(RetainedBinaryRangeOrigin::Source, source)
-                }
-                EncodeRead::Persistent(source) => {
-                    let PersistentRootProjection::Fragment { resolved, .. } =
-                        source.root.project().map_err(|_| invalid())?
-                    else {
-                        return Ok(None);
-                    };
-                    let resolved = source.object.unwrap_or(resolved);
-                    if !matches!(
-                        resolved.shape(),
-                        FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
-                    ) {
-                        return Ok(None);
-                    }
-                    source
-                        .root
-                        .fragment_root()
-                        .ok_or_else(invalid)?
-                        .retained_binary_range(resolved)
                 }
             }
             .map_err(|error| match error {
@@ -739,38 +329,6 @@ impl RegionSetTermReadLoan<'_> {
                 }
                 Ok(RegionSetEtfEncodeOutputSource::Resident(term.word))
             }
-            EncodeRead::Persistent(source) => {
-                let LexicalTermClass::Binary { bit_len } =
-                    crate::execution_word::persistent_map_store::lexical_term_class(&source)
-                        .map_err(term_ref::map_live_semantic_rejection)?
-                else {
-                    return Err(invalid());
-                };
-                if !bit_len.is_multiple_of(8) {
-                    return Err(invalid());
-                }
-                let PersistentRootProjection::Fragment { resolved, .. } =
-                    source.root.project().map_err(|_| invalid())?
-                else {
-                    return Err(invalid());
-                };
-                let resolved = source.object.unwrap_or(resolved);
-                if !matches!(
-                    resolved.shape(),
-                    FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
-                ) {
-                    return Err(invalid());
-                }
-                let root = source
-                    .root
-                    .fragment_root()
-                    .ok_or_else(invalid)?
-                    .select_internal_root(resolved)
-                    .map_err(|_| invalid())?;
-                Ok(RegionSetEtfEncodeOutputSource::Imported(
-                    crate::OwnedTerm::from_persistent_map_pair_fragment(root),
-                ))
-            }
         })
     }
 
@@ -785,23 +343,6 @@ impl RegionSetTermReadLoan<'_> {
     ) -> Result<Option<bool>, RegionSetTermProjectionRejection> {
         self.with_encode_read(value, |read| match read {
             EncodeRead::Resident(term) => term.etf_iovec_scattered_payload(),
-            EncodeRead::Persistent(source) => {
-                let PersistentRootProjection::Fragment { resolved, .. } =
-                    source.root.project().map_err(|_| invalid())?
-                else {
-                    return Ok(None);
-                };
-                let resolved = source.object.unwrap_or(resolved);
-                let (bit_len, refc, aligned) = source
-                    .root
-                    .fragment_root()
-                    .ok_or_else(invalid)?
-                    .joined_binary_observation(resolved)
-                    .map_err(|_| invalid())?;
-                Ok(Some(
-                    bit_len > BINARY_INLINE_BITS_LIMIT && refc.is_some() && aligned,
-                ))
-            }
         })
     }
 
@@ -974,9 +515,7 @@ impl RegionSetTermReadLoan<'_> {
         word: ExecutionWord,
     ) -> Result<RegionSetEtfEncodeValue, RegionSetTermProjectionRejection> {
         self.with_term_ref(word, |_| ()).map_err(|_| invalid())?;
-        Ok(RegionSetEtfEncodeValue {
-            place: EncodePlace::Resident(word),
-        })
+        Ok(RegionSetEtfEncodeValue::resident(word))
     }
 
     fn with_encode_read<R>(
@@ -984,51 +523,9 @@ impl RegionSetTermReadLoan<'_> {
         value: &RegionSetEtfEncodeValue,
         read: impl FnOnce(EncodeRead<'_>) -> Result<R, RegionSetTermProjectionRejection>,
     ) -> Result<R, RegionSetTermProjectionRejection> {
-        match &value.place {
-            EncodePlace::Resident(word) => self
-                .with_term_ref(*word, |term| read(EncodeRead::Resident(term)))
-                .map_err(|_| invalid())?,
-            EncodePlace::Persistent {
-                anchor,
-                route,
-                object,
-            } => self
-                .with_term_ref(*anchor, |term| {
-                    let DecodedExecutionWord::External(reference) =
-                        anchor.decode().map_err(|_| invalid())?
-                    else {
-                        return Err(invalid());
-                    };
-                    let slot = NonZeroU32::new(reference.owner_slot()).ok_or_else(invalid)?;
-                    let qualified = term
-                        .owner
-                        .descriptor_reference_in_source(slot, term.source)
-                        .map_err(|_| invalid())?;
-                    if qualified.kind != DescriptorRecordKind::HamtMap {
-                        return Err(invalid());
-                    }
-                    let descriptor = term
-                        .owner
-                        .project_hamt_descriptor_in_source(qualified, term.source)
-                        .map_err(|_| invalid())?;
-                    let (first, rest) = route.split_first().ok_or_else(invalid)?;
-                    let mut root = select_root(&descriptor.store, *first)?;
-                    let forest = match &descriptor.semantic {
-                        HamtSemanticAuthority::Detached { forest, .. } => Some(forest.as_ref()),
-                        HamtSemanticAuthority::Hybrid { .. } => None,
-                    };
-                    for step in rest {
-                        root = select_root(nested_store(root, step.map, forest)?, *step)?;
-                    }
-                    read(EncodeRead::Persistent(PersistentRead {
-                        root,
-                        plan: descriptor.semantic_plan(),
-                        forest,
-                        object: *object,
-                    }))
-                })
-                .map_err(|_| invalid())?,
-        }
+        self.with_term_ref(value.word, |term| read(EncodeRead::Resident(term)))
+            .map_err(|_| invalid())?
+
     }
 
     /// Classify a retained source coordinate through this exact reader.
@@ -1042,10 +539,6 @@ impl RegionSetTermReadLoan<'_> {
     ) -> Result<LexicalTermClass, RegionSetTermProjectionRejection> {
         self.with_encode_read(value, |read| match read {
             EncodeRead::Resident(term) => term.class(),
-            EncodeRead::Persistent(source) => {
-                crate::execution_word::persistent_map_store::lexical_term_class(&source)
-                    .map_err(term_ref::map_live_semantic_rejection)
-            }
         })
     }
 
@@ -1084,34 +577,6 @@ impl RegionSetTermReadLoan<'_> {
                 }
                 .ok_or_else(invalid)?;
                 Ok(RegionSetEtfEncodeValue::resident(word))
-            }
-            EncodeRead::Persistent(source) => {
-                let SemanticValue::Object(SocketPersistentObject::Fragment { root, resolved }) =
-                    source
-                        .root_value()
-                        .map_err(term_ref::map_live_semantic_rejection)?
-                else {
-                    return Err(invalid());
-                };
-                let PersistentRootProjection::Fragment { backing, .. } =
-                    root.project().map_err(|_| invalid())?
-                else {
-                    return Err(invalid());
-                };
-                let field = if resolved.shape() == FragmentObjectShape::NativeRecord {
-                    backing
-                        .native_record_projection(resolved)
-                        .map_err(|_| invalid())?
-                        .value(index)
-                        .ok_or_else(invalid)?
-                } else {
-                    *backing
-                        .object_fields(resolved)
-                        .map_err(|_| invalid())?
-                        .get(index)
-                        .ok_or_else(invalid)?
-                };
-                capture_fragment_field(value, root, field)
             }
         })
     }
@@ -1152,7 +617,7 @@ impl RegionSetTermReadLoan<'_> {
                         match view.kind() {
                             DirectMapAllocationKind::FlatMap { pair_count } => {
                                 let index = match cursor.phase {
-                                    MapPhase::Store(PersistentMapSnapshotCheckpoint::Initial) => 0,
+                                    MapPhase::Initial => 0,
                                     MapPhase::Indexed(index) => index,
                                     MapPhase::Complete => return Ok(None),
                                     _ => return Err(invalid()),
@@ -1196,7 +661,7 @@ impl RegionSetTermReadLoan<'_> {
                                 }
                                 if matches!(
                                     cursor.phase,
-                                    MapPhase::Store(PersistentMapSnapshotCheckpoint::Initial)
+                                    MapPhase::Initial
                                 ) {
                                     cursor.direct_hamt =
                                         Some(DirectHamtPairCursor::new_reverse(map_size));
@@ -1276,7 +741,7 @@ impl RegionSetTermReadLoan<'_> {
                                 }
                                 if matches!(
                                     cursor.phase,
-                                    MapPhase::Store(PersistentMapSnapshotCheckpoint::Initial)
+                                    MapPhase::Initial
                                 ) {
                                     cursor.direct_hamt =
                                         Some(DirectHamtPairCursor::new_reverse(map_size));
@@ -1319,7 +784,7 @@ impl RegionSetTermReadLoan<'_> {
                             }
                             DirectMapAllocationKind::FlatMap { pair_count } => {
                                 let index = match cursor.phase {
-                                    MapPhase::Store(PersistentMapSnapshotCheckpoint::Initial) => 0,
+                                    MapPhase::Initial => 0,
                                     MapPhase::Indexed(index) => index,
                                     MapPhase::Complete => return Ok(None),
                                     _ => return Err(invalid()),
@@ -1403,7 +868,7 @@ impl RegionSetTermReadLoan<'_> {
                 match term.external_descriptor()?.ok_or_else(invalid)? {
                     ResidentDescriptorView::FlatMap(map) => {
                         let index = match cursor.phase {
-                            MapPhase::Store(PersistentMapSnapshotCheckpoint::Initial) => 0,
+                            MapPhase::Initial => 0,
                             MapPhase::Indexed(index) => index,
                             MapPhase::Complete => return Ok(None),
                             _ => return Err(invalid()),
@@ -1431,77 +896,6 @@ impl RegionSetTermReadLoan<'_> {
                         )))
                     }
                     _ => Err(invalid()),
-                }
-            }
-            EncodeRead::Persistent(source) => {
-                if cursor.bound_public_map.is_some() {
-                    return Err(invalid());
-                }
-                let SemanticValue::Object(object) = source
-                    .root_value()
-                    .map_err(term_ref::map_live_semantic_rejection)?
-                else {
-                    return Err(invalid());
-                };
-                match object {
-                    SocketPersistentObject::Map(store) => {
-                        if matches!(cursor.phase, MapPhase::Complete) {
-                            return Ok(None);
-                        }
-                        let pair = store_next(value, store, source.object, cursor)?;
-                        if pair.is_none() {
-                            cursor.phase = MapPhase::Complete;
-                        }
-                        Ok(pair)
-                    }
-                    SocketPersistentObject::Fragment { root, resolved } => {
-                        if let Some(forest) = source.forest
-                            && let Some(store) = forest
-                                .borrowed_fragment_map_store(root, resolved)
-                                .map_err(|_| invalid())?
-                        {
-                            let pair = store_next(value, store, Some(resolved), cursor)?;
-                            if pair.is_none() {
-                                cursor.phase = MapPhase::Complete;
-                            }
-                            return Ok(pair);
-                        }
-                        let index = match cursor.phase {
-                            MapPhase::Store(PersistentMapSnapshotCheckpoint::Initial) => 0,
-                            MapPhase::Indexed(index) => index,
-                            MapPhase::Complete => return Ok(None),
-                            _ => return Err(invalid()),
-                        };
-                        let PersistentRootProjection::Fragment { backing, .. } =
-                            root.project().map_err(|_| invalid())?
-                        else {
-                            return Err(invalid());
-                        };
-                        let map = backing
-                            .structural_map_projection(resolved)
-                            .map_err(|_| invalid())?;
-                        if index == map.pair_count() {
-                            cursor.phase = MapPhase::Complete;
-                            return Ok(None);
-                        }
-                        // An ownerless Fragment may retain only its original
-                        // pair array after a prepared HAMT retires. That array
-                        // is the physical provider; a canonical semantic
-                        // schedule must not manufacture a different walk.
-                        let physical = root
-                            .fragment_root()
-                            .and_then(|root| root.module_literal_map_lineage())
-                            .and_then(|lineage| lineage.flat_order(resolved))
-                            .map_or(Some(index), |order| order.get(index).copied())
-                            .ok_or_else(invalid)?;
-                        let (key, item) = map.pair(physical).ok_or_else(invalid)?;
-                        let pair = (
-                            capture_fragment_field(value, root, key)?,
-                            capture_fragment_field(value, root, item)?,
-                        );
-                        cursor.phase = MapPhase::Indexed(index + 1);
-                        Ok(Some(pair))
-                    }
                 }
             }
         })

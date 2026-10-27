@@ -58,7 +58,6 @@ enum ExactNode<'a> {
 pub(super) enum ExactSource<'a> {
     Resident(&'a SocketMessageSource<'a>),
     Activated(&'a ActivatedModuleLiteralTermRef<'a>),
-    EncodePersistent(&'a etf_read::PersistentRead<'a>),
 }
 
 #[derive(Clone, Copy)]
@@ -231,9 +230,6 @@ impl<'a> ExactSource<'a> {
         match (self, other) {
             (Self::Resident(a), Self::Resident(b)) => core::ptr::eq(a.live.owner, b.live.owner),
             (Self::Activated(a), Self::Activated(b)) => core::ptr::eq(*a, *b),
-            (Self::EncodePersistent(a), Self::EncodePersistent(b)) => {
-                core::ptr::eq(a.root, b.root) && a.object == b.object
-            }
             _ => false,
         }
     }
@@ -252,12 +248,6 @@ impl<'a> ExactMapKeySemanticSource for ExactSource<'a> {
                 SemanticValue::Scalar(value) => SemanticValue::Scalar(value),
                 SemanticValue::Object(object) => {
                     SemanticValue::Object(ExactObject::Activated(object))
-                }
-            },
-            Self::EncodePersistent(source) => match source.root_value()? {
-                SemanticValue::Scalar(value) => SemanticValue::Scalar(value),
-                SemanticValue::Object(object) => {
-                    SemanticValue::Object(ExactObject::Persistent(object, source.plan))
                 }
             },
         })
