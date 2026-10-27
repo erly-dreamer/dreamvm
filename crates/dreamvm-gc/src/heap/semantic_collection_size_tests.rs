@@ -29,6 +29,29 @@ fn build(
     result
 }
 
+fn build_with_ordinary_root(
+    heap: &mut ProcessHeap,
+    lease: &SchedulerTermLease,
+    plan: PreparedTermBuildPlan,
+    ordinary: &mut ExecutionWord,
+) -> ExecutionWord {
+    let mut result = heap.with_term_scope(|scope| scope.nil());
+    heap.with_term_scope(|mut scope| {
+        scope.prepare_term_build(
+            lease, plan,
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+            |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+            |admission| {
+                admission.admit(*ordinary).unwrap();
+                let mut roots = Rootset::with_capacity(1);
+                roots.push(ordinary);
+                Ok::<_, Infallible>(roots)
+            },
+        ).unwrap().build().unwrap().into_parts().0.publish_into(&mut result);
+    });
+    result
+}
+
 fn collect(
     heap: &mut ProcessHeap,
     lease: &SchedulerTermLease,
@@ -1040,6 +1063,15 @@ fn off_heap_binary_collection_excludes_semantic_words_through_generations() {
             dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
         let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
         let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+        // Keep a genuine ordinary mature root outside the excluded mailbox.
+        // It makes each requested Minor eligible under OTP's Old-space test.
+        let ordinary_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let item = builder.small(9)?;
+            let tuple = builder.tuple(&[item])?;
+            builder.select_result(tuple)
+        }).unwrap();
+        let mut ordinary = build(&mut heap, &lease, ordinary_plan);
+        collect(&mut heap, &lease, RegionSetCollectionKind::Full, Some(&mut ordinary));
         let plan = PreparedTermBuildPlan::build(0, |builder, _| {
             let binary =
                 builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(vec![7; bytes]))?;
@@ -1058,7 +1090,7 @@ fn off_heap_binary_collection_excludes_semantic_words_through_generations() {
                 builder.select_result(list)
             })
             .unwrap();
-            let _dead = build(&mut heap, &lease, fill);
+            let _dead = build_with_ordinary_root(&mut heap, &lease, fill, &mut ordinary);
             let mut sender = ProcessHeap::new_in_term_domain(&lease).unwrap();
             let payload = build(&mut sender, &lease, plan);
             let tag = AtomIndex::pack(erly_symbols::Atom::known("io_reply"), 0, 0);
@@ -1075,8 +1107,11 @@ fn off_heap_binary_collection_excludes_semantic_words_through_generations() {
             let mut result = heap.with_term_scope(|scope| scope.nil());
             heap.with_term_scope(|mut scope| {
                 scope
-                    .prepare_fragment_root_install(&lease, |_| {
-                        Ok::<_, Infallible>(Rootset::with_capacity(0))
+                    .prepare_fragment_root_install(&lease, |admission| {
+                        admission.admit(ordinary).unwrap();
+                        let mut roots = Rootset::with_capacity(1);
+                        roots.push(&mut ordinary);
+                        Ok::<_, Infallible>(roots)
                     })
                     .unwrap()
                     .install_prepared_mailbox_cohort(cohort, &mut result, None)
@@ -1084,7 +1119,7 @@ fn off_heap_binary_collection_excludes_semantic_words_through_generations() {
             });
             result
         } else {
-            build(&mut heap, &lease, plan)
+            build_with_ordinary_root(&mut heap, &lease, plan, &mut ordinary)
         };
         let mut messages = [binary, binary];
         // OTP erl_bits.h: HeapBits has two header words and its payload;
@@ -1110,7 +1145,8 @@ fn off_heap_binary_collection_excludes_semantic_words_through_generations() {
                     check_minor_before_full: false,
                 },
             };
-            let mut roots = Rootset::with_capacity(messages.len());
+            let mut roots = Rootset::with_capacity(messages.len() + 1);
+            roots.push(&mut ordinary);
             for message in &mut messages {
                 roots.push(message);
             }
@@ -1121,7 +1157,7 @@ fn off_heap_binary_collection_excludes_semantic_words_through_generations() {
                     ProcessRegionCollectionAdmission::Prepare(request),
                     &mut roots,
                     ProcessRegionPostCollection::none(),
-                    Some(RegionSetCollectionRootRange::new(0, 2)),
+                    Some(RegionSetCollectionRootRange::new(1, 2)),
                     None,
                 )
                 .unwrap();
@@ -1130,10 +1166,7 @@ fn off_heap_binary_collection_excludes_semantic_words_through_generations() {
                 panic!("unlimited collection completes");
             };
             let trace = commit.gc_trace_observation(heap.observation());
-            assert_eq!(
-                (trace.young_len, trace.old_len, trace.young_survivor_len),
-                (0, 0, 0)
-            );
+            assert_eq!(trace.young_len + trace.old_len, 2);
             assert_eq!((trace.bin_vheap, trace.bin_old_vheap), (0, 0));
             assert_eq!(
                 messages[0], messages[1],
@@ -1153,19 +1186,19 @@ fn off_heap_binary_collection_excludes_semantic_words_through_generations() {
             );
             assert_eq!(
                 commit.excluded.young_survivor_words_before,
-                commit.heap_before.young_survivor_words,
+                commit.heap_before.young_survivor_words - if step == 0 { 2 } else { 0 },
             );
             assert_eq!(
                 commit.excluded.old_heap_words_before,
-                commit.heap_before.old_words,
+                commit.heap_before.old_words - if step > 0 { 2 } else { 0 },
             );
             assert_eq!(
                 commit.excluded.young_heap_words_after,
-                commit.heap_after.young_words,
+                commit.heap_after.young_words - if kind == RegionSetCollectionKind::Full { 2 } else { 0 },
             );
             assert_eq!(
                 commit.excluded.old_heap_words_after,
-                commit.heap_after.old_words,
+                commit.heap_after.old_words - if kind == RegionSetCollectionKind::Minor { 2 } else { 0 },
             );
         }
     }
