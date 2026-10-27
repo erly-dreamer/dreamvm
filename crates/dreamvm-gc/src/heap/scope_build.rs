@@ -3693,6 +3693,13 @@ pub struct PreparedProcessSameOwnerMessageConversion {
 }
 
 impl PreparedProcessSameOwnerMessageConversion {
+    /// OTP copied words for one original message role, independent of placement.
+    /// `None` leaves unsupported signal shapes to their original fallback.
+    #[doc(hidden)]
+    pub fn message_copy_words(&self, role: usize) -> Option<usize> {
+        self.term.message_copy_words(role)
+    }
+
     #[doc(hidden)]
     pub fn fragment_words(&self) -> usize {
         self.term.fragment_words()
@@ -3705,6 +3712,13 @@ impl PreparedProcessSameOwnerMessageConversion {
 }
 
 impl ProcessGraphCopyCommitLoan<'_> {
+    /// OTP copied words for one original message role, independent of placement.
+    /// `None` leaves unsupported signal shapes to their original fallback.
+    #[doc(hidden)]
+    pub fn message_copy_words(&self, role: usize) -> Option<usize> {
+        self.term.message_copy_words(role)
+    }
+
     /// Whether the prepared result owns attached Fragment allocations.
     #[doc(hidden)]
     pub fn requires_fragment_slot(&self) -> bool {

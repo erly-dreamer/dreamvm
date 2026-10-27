@@ -10,6 +10,7 @@ pub struct RegionSetGraphCopyCommitLoan<'a> {
     lease: &'a SchedulerTermLease,
     prepared: PreparedResidentGraphCopy,
     binary_base: RegionSetFragmentInstallVHeapBase,
+    message_copy_words: Option<Box<[usize]>>,
 }
 
 /// One same-owner queue conversion, kept within the original owner loan.
@@ -36,9 +37,16 @@ pub struct PreparedRegionSetSameOwnerMessageConversion {
     source_root_count: usize,
     literal_roots: BuildBox<ExecutionWord>,
     plan: PreparedTermBuild,
+    message_copy_words: Option<Box<[usize]>>,
 }
 
 impl PreparedRegionSetSameOwnerMessageConversion {
+    /// Selected-send extent for an original role, independent of placement.
+    #[doc(hidden)]
+    pub fn message_copy_words(&self, role: usize) -> Option<usize> {
+        self.message_copy_words.as_ref()?.get(role).copied()
+    }
+
     #[doc(hidden)]
     pub fn fragment_words(&self) -> usize {
         if self.requires_fragment_slot() {
@@ -91,6 +99,22 @@ enum ResidentGraphCopyPurpose {
 }
 
 impl RegionSetGraphCopyCommitLoan<'_> {
+    /// OTP copied words for one original message role, capped at the maximum
+    /// send-fee extent. Role zero is the literal-optimized payload; later roles
+    /// use ordinary copy semantics. This is independent of heap placement.
+    /// `None` declines selected-send pricing for an unsupported signal family
+    /// or a loan prepared for ordinary graph copying.
+    #[doc(hidden)]
+    pub fn message_copy_words(&self, role: usize) -> Option<usize> {
+        match &self.prepared {
+            PreparedResidentGraphCopy::ScalarTuple { words, .. } if role == 0 => {
+                Some(words.len().min(256_000))
+            }
+            PreparedResidentGraphCopy::Unchanged { outputs } if role < outputs.len() => Some(0),
+            _ => self.message_copy_words.as_ref()?.get(role).copied(),
+        }
+    }
+
     /// Whether this prepared copy retains an exact attached Fragment span.
     #[doc(hidden)]
     pub fn requires_fragment_slot(&self) -> bool {
@@ -241,7 +265,10 @@ enum MessageExpansion {
     Unsupported,
     /// The expanded message does not fit the receiver's vacant tail.
     Overflow,
-    Ready(PreparedTermBuild),
+    Ready {
+        plan: PreparedTermBuild,
+        copy_words: Option<Box<[usize]>>,
+    },
 }
 
 pub(super) fn push_message_copy_child(
@@ -909,7 +936,34 @@ fn expand_message_graph(
     let mut cold_descriptors = 0usize;
     let mut young_binary_words = 0usize;
     let mut allocation_words = 0usize;
-    while let Some((word, slot, reuse_literal)) = work.pop() {
+    let mut copy_words = Vec::new();
+    copy_words
+        .try_reserve_exact(roots.len())
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    copy_words.resize(roots.len(), 0usize);
+    let mut signal_shapes = true;
+    let mut pending_roots = roots.len();
+    let mut role = 0;
+    while !work.is_empty() {
+        if work.len() == pending_roots {
+            pending_roots -= 1;
+            role = pending_roots;
+        }
+        let (word, slot, reuse_literal) = work.pop().expect("a pending message occurrence");
+        let global_fun = if role == 0 {
+            match word.decode().map_err(|_| invalid())? {
+                DecodedExecutionWord::External(reference) => {
+                    let index =
+                        usize::try_from(reference.owner_slot() - 1).map_err(|_| invalid())?;
+                    let (_, plan, record) = source.record_pointer(index).map_err(|_| invalid())?;
+                    plan.kind == DescriptorRecordKind::ResidentFun
+                        && record.fun().carrier == FunCarrier::GlobalExport
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
         let literal_area = match word.decode().map_err(|_| invalid())? {
             DecodedExecutionWord::External(reference) => source
                 .literal_area_binding(reference, RelocationWordLocation::Root(0))
@@ -1226,8 +1280,42 @@ fn expand_message_graph(
         if direct_words > direct_capacity || cold_descriptors > cold_capacity {
             return Ok(MessageExpansion::Overflow);
         }
+        let constructed_words = node.allocation_words()?;
+        // Each admitted constructor has the OTP copy shell it writes. Native
+        // records retain their separate definition edge in this same worklist;
+        // their header debit must not fold that definition into the instance.
+        let shell = match &node {
+            TermBuildNode::Cons { .. }
+            | TermBuildNode::Tuple { .. }
+            | TermBuildNode::Float { .. }
+            | TermBuildNode::Ref { .. }
+            | TermBuildNode::Pid { .. }
+            | TermBuildNode::Port { .. }
+            | TermBuildNode::BigInt { .. }
+            | TermBuildNode::MagicRef { .. }
+            | TermBuildNode::Resource { .. }
+            | TermBuildNode::Binary { .. }
+            | TermBuildNode::BinaryView { .. }
+            | TermBuildNode::FlatMap { .. }
+            | TermBuildNode::HamtMap { .. }
+            | TermBuildNode::NativeRecord { .. } => constructed_words,
+            TermBuildNode::Fun { .. } => {
+                if global_fun {
+                    0
+                } else {
+                    constructed_words
+                }
+            }
+            // Internal queue conversion continues to support contexts. They
+            // are not public signal values, and this plan cannot price a send.
+            _ => {
+                signal_shapes = false;
+                0
+            }
+        };
+        copy_words[role] = copy_words[role].saturating_add(shell).min(256_000);
         allocation_words = allocation_words
-            .checked_add(node.allocation_words()?)
+            .checked_add(constructed_words)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         if let TermBuildNode::HamtMap { route, .. } = &node {
             let base = starts.len();
@@ -1281,25 +1369,35 @@ fn expand_message_graph(
         .try_reserve_exact(roots.len())
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
     output_words.resize(roots.len(), ExecutionWord::non_value());
-    Ok(MessageExpansion::Ready(PreparedTermBuild {
-        cohort_outputs: Some(PreparedTermBuildCohortOutputScratch {
-            values: finish_exact_build_box(outputs, output_count)
-                .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
-            words: Some(output_words.into_boxed_slice()),
-        }),
-        values: finish_message_array(values)?,
-        nodes,
-        root,
-        node_placements: finish_message_array(placements)?,
-        direct_starts: finish_message_array(starts)?,
-        direct_words,
-        allocation_words,
-        cold_descriptors,
-        young_binary_words,
-        message_purpose: TermBuildMessagePurpose::Ordinary,
-        active_writable_alias: None,
-        _thread_bound: PhantomData,
-    }))
+    Ok(MessageExpansion::Ready {
+        plan: PreparedTermBuild {
+            cohort_outputs: Some(PreparedTermBuildCohortOutputScratch {
+                values: finish_exact_build_box(outputs, output_count)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+                words: Some(output_words.into_boxed_slice()),
+            }),
+            values: finish_message_array(values)?,
+            nodes,
+            root,
+            node_placements: finish_message_array(placements)?,
+            direct_starts: finish_message_array(starts)?,
+            direct_words,
+            allocation_words,
+            cold_descriptors,
+            young_binary_words,
+            message_purpose: TermBuildMessagePurpose::Ordinary,
+            active_writable_alias: None,
+            _thread_bound: PhantomData,
+        },
+        copy_words: if signal_shapes {
+            Some(
+                finish_exact_box(copy_words, roots.len())
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+            )
+        } else {
+            None
+        },
+    })
 }
 
 impl RegionSetOwner {
@@ -1528,6 +1626,7 @@ impl RegionSetOwner {
                         fragment_span,
                     },
                     binary_base,
+                    message_copy_words: None,
                 })));
             }
         }
@@ -1796,6 +1895,7 @@ impl RegionSetOwner {
             lease,
             prepared: PreparedResidentGraphCopy::Graph { plan, stage },
             binary_base,
+            message_copy_words: None,
         })))
     }
 
@@ -1829,6 +1929,7 @@ impl RegionSetOwner {
             Graph {
                 plan: PreparedTermBuild,
                 stage: PreparedTermBuildTailStage,
+                copy_words: Option<Box<[usize]>>,
             },
             Unchanged(Box<[ExecutionWord]>),
         }
@@ -1862,7 +1963,10 @@ impl RegionSetOwner {
                 true,
                 &mut existing_roots,
             )? {
-                MessageExpansion::Ready(mut plan) => {
+                MessageExpansion::Ready {
+                    mut plan,
+                    copy_words,
+                } => {
                     let fits = plan.direct_words
                         <= target.descriptor.young_capacity - target.descriptor.young_len
                         && plan.cold_descriptors
@@ -1916,7 +2020,11 @@ impl RegionSetOwner {
                             if stage.fragment_span.is_some() && words == 0 {
                                 return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
                             }
-                            PreparedConversion::Graph { plan, stage }
+                            PreparedConversion::Graph {
+                                plan,
+                                stage,
+                                copy_words,
+                            }
                         }
                         None if plan.nodes.is_empty() => PreparedConversion::Unchanged(
                             unchanged_message_outputs(&plan, &existing_roots)?,
@@ -1933,6 +2041,7 @@ impl RegionSetOwner {
                                     source_root_count: roots.len(),
                                     literal_roots: finish_message_array(existing_roots)?,
                                     plan,
+                                    message_copy_words: copy_words,
                                 },
                             )
                         }
@@ -1958,17 +2067,23 @@ impl RegionSetOwner {
                     lease,
                     prepared: PreparedResidentGraphCopy::Unchanged { outputs },
                     binary_base,
+                    message_copy_words: None,
                 }),
             )),
-            PreparedConversion::Graph { plan, stage } => Ok(callback(
-                RegionSetSameOwnerMessageConversionAttempt::Fit(RegionSetGraphCopyCommitLoan {
+            PreparedConversion::Graph {
+                plan,
+                stage,
+                copy_words,
+            } => Ok(callback(RegionSetSameOwnerMessageConversionAttempt::Fit(
+                RegionSetGraphCopyCommitLoan {
                     destination: self,
                     _source: None,
                     lease,
                     prepared: PreparedResidentGraphCopy::Graph { plan, stage },
                     binary_base,
-                }),
-            )),
+                    message_copy_words: copy_words,
+                },
+            ))),
         }
     }
 
@@ -2162,7 +2277,7 @@ impl RegionSetOwner {
             }
             Ok(words)
         };
-        let (mut plan, existing_roots, target_descriptor) = {
+        let (mut plan, copy_words, existing_roots, target_descriptor) = {
             let target = LiveB5Source::open_region_set_detach(self)
                 .map_err(map_term_build_relocation_rejection)?;
             let target_descriptor = target.descriptor;
@@ -2177,7 +2292,7 @@ impl RegionSetOwner {
                 .get()
                 .expect("the graph source is already open");
             let mut existing_roots = BuildVec::new_in(capture_allocator());
-            let plan = match expand_message_graph(
+            let (plan, copy_words) = match expand_message_graph(
                 source,
                 &reader,
                 roots,
@@ -2187,7 +2302,7 @@ impl RegionSetOwner {
                 false,
                 &mut existing_roots,
             )? {
-                MessageExpansion::Ready(plan) => plan,
+                MessageExpansion::Ready { plan, copy_words } => (plan, copy_words),
                 MessageExpansion::Overflow => {
                     flat_words()?;
                     return Ok(callback(None));
@@ -2196,7 +2311,7 @@ impl RegionSetOwner {
                     return Ok(callback(None));
                 }
             };
-            (plan, existing_roots, target_descriptor)
+            (plan, copy_words, existing_roots, target_descriptor)
         };
         let words = plan.allocation_words;
         let cold_len = target_descriptor
@@ -2256,6 +2371,7 @@ impl RegionSetOwner {
             lease,
             prepared: PreparedResidentGraphCopy::Graph { plan, stage },
             binary_base,
+            message_copy_words: copy_words,
         })))
     }
 
