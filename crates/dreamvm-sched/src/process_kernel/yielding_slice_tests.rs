@@ -735,7 +735,7 @@ fn check_printer_root_order(refuse_order_once: bool) {
                 fixture.unwrap(),
                 entry,
                 SpawnOpts {
-                    min_heap_size: Some(1_000_000),
+                    min_heap_size: Some(if ingress { 4096 } else { 1_000_000 }),
                     ..SpawnOpts::default()
                 },
             );
@@ -893,6 +893,12 @@ fn real_flat_map_merge_reuse_survives_live_collection() {
 }
 
 #[cfg(feature = "test-observability")]
+#[test]
+fn real_flat_map_merge_reuse_survives_moving_mailbox_ingress() {
+    check_map_root_operations(Some("flat_merge_ingress"), false);
+}
+
+#[cfg(feature = "test-observability")]
 fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_once: bool) {
     let iterator = iterator_entry.is_some();
     let binary_pair = iterator_entry == Some("iterator_binary_pair");
@@ -903,7 +909,8 @@ fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_
         Some("iterator_routed_hybrid" | "iterator_nested_hybrid")
     );
     let ordered_point = iterator_entry == Some("iterator_ordered_point");
-    let flat_merge = iterator_entry == Some("flat_merge_gc");
+    let ingress = iterator_entry == Some("flat_merge_ingress");
+    let flat_merge = matches!(iterator_entry, Some("flat_merge_gc" | "flat_merge_ingress"));
     use erly_etf::Term;
     std::thread::Builder::new()
         .stack_size(crate::BEAM_INTERP_STACK_SIZE)
@@ -987,6 +994,8 @@ fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_
             let mut gc_reply = false;
             let mut result = None;
             let mut terminal_failure = false;
+            let mut ingress_done = false;
+            let mut ingress_pending = None;
             while (result.is_none() && !terminal_failure)
                 || !gc_reply
                 || scheduler.kernel.has_beam_tasks()
@@ -1016,6 +1025,68 @@ fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_
                             && scheduler.kernel.test_has_resident_yielding_bif(&caller)
                         {
                             gc_before = Some(scheduler.vm_registries().gc_accounting.totals().0);
+                            if ingress {
+                                ingress_pending = Some(
+                                    PROBE.with(|probe| probe.borrow().root_flat_merge_pending),
+                                );
+                                let values = Term::List {
+                                    elements: (0..40_000).map(Term::Integer).collect(),
+                                    tail: Box::new(Term::Nil),
+                                };
+                                let mut payload = scheduler
+                                    .prepare_selected_direct_entry(
+                                        scheduler
+                                            .atom_table()
+                                            .intern("flat_merge_ingress")
+                                            .unwrap(),
+                                        &[values],
+                                    )
+                                    .unwrap()
+                                    .args;
+                                let reference = scheduler.kernel.state.mint_ref();
+                                let recipe =
+                                    dreamvm_resources::OwnedMessageBuildRecipe::SocketRegistry {
+                                        action: dreamvm_resources::SocketRegistryAction::Add,
+                                        socket: reference,
+                                    };
+                                let from = dreamvm_resources::SelectedMessageFrom::Atom(
+                                    erly_symbols::Atom::known("test_driver"),
+                                );
+                                let before = scheduler
+                                    .test_selected_process_heap_observation(&caller)
+                                    .unwrap();
+                                let native = dreamvm_resources::OwnedMessageEnvelope::from_recipe(
+                                    recipe,
+                                    dreamvm_resources::StagedToken::Preserve,
+                                    true,
+                                    from.clone(),
+                                );
+                                scheduler
+                                    .kernel
+                                    .publish_selected_message_envelope(&caller, native, true)
+                                    .unwrap()
+                                    .unwrap();
+                                let owned = dreamvm_resources::OwnedMessageEnvelope::new(
+                                    payload.pop().unwrap(),
+                                    dreamvm_resources::StagedToken::Preserve,
+                                    false,
+                                    from,
+                                );
+                                scheduler
+                                    .kernel
+                                    .publish_selected_message_envelope(&caller, owned, true)
+                                    .unwrap()
+                                    .unwrap();
+                                let after = scheduler
+                                    .test_selected_process_heap_observation(&caller)
+                                    .unwrap();
+                                assert!(
+                                    after.allocated_backing_bytes > before.allocated_backing_bytes,
+                                    "the owned arrival must replace the destination backing"
+                                );
+                                assert!(scheduler.kernel.test_has_resident_yielding_bif(&caller));
+                                ingress_done = true;
+                            }
                             PROBE.with(|probe| {
                                 let mut probe = probe.borrow_mut();
                                 if routed {
@@ -1096,6 +1167,13 @@ fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_
             }
             scheduler.test_surrender_slot_per_yielded_slice(false);
             assert!(gc_before.is_some());
+            assert_eq!(ingress_done, ingress);
+            if let Some(before) = ingress_pending {
+                assert!(
+                    PROBE.with(|probe| probe.borrow().root_flat_merge_pending) > before,
+                    "the original merge continues after both arrivals"
+                );
+            }
             if !refuse_order_once {
                 assert!(collected_while_live);
             }

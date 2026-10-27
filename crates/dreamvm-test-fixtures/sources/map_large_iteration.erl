@@ -9,7 +9,7 @@
          iterator_binary_pair/0, iterator_routed_hybrid/0,
          iterator_receipts/0, enumeration_receipts/0, ordinary_receipts/0,
          ordered_prefix_validation/0, iterator_ordered_point/0,
-         flat_merge_gc/0]).
+         flat_merge_gc/0, flat_merge_ingress/0]).
 
 run() ->
     %% Larger than DREAM's one-turn snapshot bound so the same fixture also
@@ -121,6 +121,20 @@ flat_merge_gc() ->
     true = erts_debug:same(Result, Right),
     right = maps:get(Key1, Result),
     extra = maps:get(other, Result),
+    true.
+
+%% Real arrivals are installed while the merge continuation is suspended.
+flat_merge_ingress() ->
+    true = flat_merge_gc(),
+    receive
+        {'$socket', add, {'$socket', Ref}} when is_reference(Ref) -> ok
+    end,
+    receive
+        Values when is_list(Values) ->
+            40000 = length(Values),
+            0 = hd(Values),
+            39999 = lists:last(Values)
+    end,
     true.
 
 ordered_point_key(I) ->
