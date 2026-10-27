@@ -973,7 +973,7 @@ impl<'build> TermBuilder<'build> {
             source,
             0,
             source.bit_len,
-            TermBuildBinarySource::MatchContextBacking,
+            TermBuildBinarySource::Refc,
         )?;
         let binary = self.validate_value(binary)?;
         self.nodes

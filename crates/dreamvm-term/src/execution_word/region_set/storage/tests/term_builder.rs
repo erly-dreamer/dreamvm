@@ -5044,8 +5044,8 @@ fn gap_register_row_99_call_memory_allocation_quantities() {
     .unwrap();
     assert_eq!(leased_writable_plan.allocation_words, 8);
 
-    // Match context on an inline binary (<= 64 bytes):
-    // MatchContext node = 5 words, MatchContextBacking binary = 0 words -> total 5 words
+    // An independently staged context owns its inline source as well as its
+    // five-word context. The original resident root is not part of this plan.
     let domain = Domain::new();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let inline_bytes = vec![0x42_u8; 16];
@@ -5083,8 +5083,8 @@ fn gap_register_row_99_call_memory_allocation_quantities() {
     })
     .unwrap();
     assert_eq!(
-        match_plan.allocation_words, 5,
-        "binary_match_context on an inline binary must charge exactly 5 words (ERL_SUB_BITS_WORDS) total"
+        match_plan.allocation_words, 9,
+        "the independent inline source and context are both allocated"
     );
 
     // 3. Fun: local fun with 2 env terms -> 2 + 2 = 4 words; external fun -> 0 words
