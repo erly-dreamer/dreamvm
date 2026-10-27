@@ -420,6 +420,14 @@ impl ProcessKernel {
                             )
                         }
                         Ok(RustHostResidentSendDetachOutcome::Ready { sources }) => {
+                            let mut preflight = preflight;
+                            if matches!(
+                                &preflight.destination,
+                                crate::task::PendingResidentSendDestination::LocalPid { .. }
+                                    | crate::task::PendingResidentSendDestination::LocalAlias { .. }
+                            ) {
+                                preflight.completion = crate::task::PendingResidentSendCompletion::RustHost(Some(request));
+                            }
                             RustHostSourceBuildPass::Ready(
                                 crate::task::PendingResidentSend::rust_host_prepared(
                                     preflight,
@@ -465,6 +473,11 @@ impl ProcessKernel {
                 term_lease,
                 start.0,
                 ordinary_trace_count,
+                matches!(
+                    &preflight.destination,
+                    crate::task::PendingResidentSendDestination::LocalPid { .. }
+                        | crate::task::PendingResidentSendDestination::LocalAlias { .. }
+                ),
             ) {
                 Ok(request) => {
                     detach_started = true;
@@ -1525,7 +1538,7 @@ impl ProcessKernel {
             _ => prepared.destination,
         };
         RustHostResidentSendPreflightOutcome::Ready(PendingResidentSendPreflight {
-            completion: PendingResidentSendCompletion::RustHost,
+            completion: PendingResidentSendCompletion::RustHost(None),
             destination,
             trace_target: prepared.trace_target,
             seq_trace_receiver: prepared.seq_trace_receiver,

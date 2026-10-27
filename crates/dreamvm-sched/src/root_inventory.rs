@@ -3367,6 +3367,7 @@ impl<'roots> RustHostRootInventory<'roots> {
         term_lease: &dreamvm_term::SchedulerTermLease,
         source: dreamvm_term::OwnedTerm,
         ordinary_trace_count: usize,
+        local_copy: bool,
     ) -> Result<
         dreamvm_process::ResidentSendSourceDetachRequest,
         RustHostOwnedSendPreparationFailure,
@@ -3395,8 +3396,13 @@ impl<'roots> RustHostRootInventory<'roots> {
                 });
             }
         };
-        let detach = term_context
-            .start_owned_resident_send_source_detach(
+        let start = if local_copy {
+            dreamvm_process::ProcessTermContext::start_selected_owned_resident_send_source_detach
+        } else {
+            dreamvm_process::ProcessTermContext::start_owned_resident_send_source_detach
+        };
+        let detach = start(
+                term_context,
                 process,
                 term_lease,
                 source,
@@ -3492,6 +3498,9 @@ impl<'roots> RustHostRootInventory<'roots> {
                             return Err(error);
                         }
                     };
+                    if detach.native_local_copy() {
+                        process.install_resident_send_source_detach(request, detach);
+                    }
                     Ok(RustHostResidentSendDetachOutcome::Ready { sources })
                 }
             }

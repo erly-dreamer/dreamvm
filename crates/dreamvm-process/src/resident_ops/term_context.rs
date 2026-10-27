@@ -1232,6 +1232,47 @@ impl<'scope> ProcessTermContext<'scope> {
             .start_selected_send_cohort_detach(lease, roots, roles)
     }
 
+    /// Start the immutable paid roles of a native selected send.
+    #[doc(hidden)]
+    pub fn start_selected_owned_send_preparation(
+        &self,
+        lease: &SchedulerTermLease,
+        roots: &mut Vec<OwnedTerm>,
+        roles: Vec<dreamvm_term::SelectedSendCopyRole>,
+    ) -> Result<
+        dreamvm_gc::ProcessSelectedOwnedSendPreparation,
+        dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+    > {
+        self.borrow_mut()
+            .start_selected_owned_send_preparation(lease, roots, roles)
+    }
+
+    /// Advance the existing native immutable paid-role preparation.
+    #[doc(hidden)]
+    pub fn advance_selected_owned_send_preparation_with_budget(
+        &self,
+        lease: &SchedulerTermLease,
+        preparation: &mut dreamvm_gc::ProcessSelectedOwnedSendPreparation,
+        budget: usize,
+    ) -> dreamvm_gc::ProcessOwnedTermCohortDetachStep {
+        self.borrow_mut()
+            .advance_selected_owned_send_preparation_with_budget(lease, preparation, budget)
+    }
+
+    /// Publish the prepared native paid roles and their exact observation.
+    #[doc(hidden)]
+    pub fn finish_selected_owned_send_preparation(
+        &self,
+        lease: &SchedulerTermLease,
+        preparation: &mut dreamvm_gc::ProcessSelectedOwnedSendPreparation,
+    ) -> dreamvm_gc::ProcessOwnedTermCohortDetachStep<(
+        Vec<OwnedTerm>,
+        dreamvm_gc::ProcessSelectedSendCopyObservation,
+    )> {
+        self.borrow_mut()
+            .finish_selected_owned_send_preparation(lease, preparation)
+    }
+
     pub(super) fn advance_owned_term_cohort_detach_with_budget(
         &self,
         lease: &SchedulerTermLease,

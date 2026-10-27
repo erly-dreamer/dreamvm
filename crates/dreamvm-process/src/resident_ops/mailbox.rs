@@ -542,6 +542,10 @@ pub struct ResidentSendSourceDetachSession {
     pub(super) payload: ResidentSendDetachPayload,
     pub(super) prepared_token: Option<crate::process::PreparedResidentSeqTraceSend>,
     pub(super) defer_token_commit: bool,
+    pub(super) native_local_copy: bool,
+    pub(super) native_acceptance: Option<crate::PreparedResidentSendCopyAcceptance>,
+    pub(super) native_token_accepted: bool,
+    pub(super) native_owned: Option<dreamvm_gc::ProcessSelectedOwnedSendPreparation>,
     pub(super) ordinary_trace_messages: Vec<OwnedTerm>,
     pub(super) ordinary_trace_count: usize,
     pub(super) authored_trace_target_count: usize,
@@ -558,6 +562,10 @@ pub struct ResidentSendSourceDetachSessionTransfer {
     pub(super) payload: ResidentSendDetachPayload,
     pub(super) prepared_token: Option<crate::process::PreparedResidentSeqTraceSend>,
     pub(super) defer_token_commit: bool,
+    pub(super) native_local_copy: bool,
+    pub(super) native_acceptance: Option<crate::PreparedResidentSendCopyAcceptance>,
+    pub(super) native_token_accepted: bool,
+    pub(super) native_owned: Option<dreamvm_gc::ProcessSelectedOwnedSendPreparationTransfer>,
     pub(super) ordinary_trace_messages: Vec<OwnedTerm>,
     pub(super) ordinary_trace_count: usize,
     pub(super) authored_trace_target_count: usize,
@@ -565,6 +573,59 @@ pub struct ResidentSendSourceDetachSessionTransfer {
 }
 
 impl ResidentSendSourceDetachSession {
+    /// Whether the original native source requires selected local copy work.
+    #[doc(hidden)]
+    pub fn native_local_copy(&self) -> bool {
+        self.native_local_copy
+    }
+
+    /// Observe the exact accepted target cell and token decision.
+    #[doc(hidden)]
+    pub fn native_send_acceptance(
+        &self,
+    ) -> Option<(&crate::PreparedResidentSendCopyAcceptance, bool)> {
+        self.native_acceptance
+            .as_ref()
+            .map(|receipt| (receipt, self.native_token_accepted))
+    }
+
+    /// Retain one exact live lookup and its captured token decision.
+    #[doc(hidden)]
+    pub fn install_native_send_acceptance(
+        &mut self,
+        receipt: crate::PreparedResidentSendCopyAcceptance,
+        token_accepted: bool,
+    ) {
+        assert!(self.native_acceptance.is_none());
+        self.native_acceptance = Some(receipt);
+        self.native_token_accepted = token_accepted;
+    }
+
+    /// Install the immutable child in this original Process-owned session.
+    #[doc(hidden)]
+    pub fn install_native_owned_preparation(
+        &mut self,
+        preparation: dreamvm_gc::ProcessSelectedOwnedSendPreparation,
+    ) {
+        assert!(self.native_owned.is_none());
+        self.native_owned = Some(preparation);
+    }
+
+    /// Lend the same immutable child for one bounded preparation step.
+    #[doc(hidden)]
+    pub fn native_owned_preparation_mut(
+        &mut self,
+    ) -> Option<&mut dreamvm_gc::ProcessSelectedOwnedSendPreparation> {
+        self.native_owned.as_mut()
+    }
+
+    /// Withdraw the immutable child for its existing postlease cancellation.
+    #[doc(hidden)]
+    pub fn take_native_owned_preparation(
+        &mut self,
+    ) -> Option<dreamvm_gc::ProcessSelectedOwnedSendPreparation> {
+        self.native_owned.take()
+    }
     /// Preserve every original role, output and progress stage.
     ///
     /// # Errors
@@ -715,7 +776,104 @@ pub(super) enum ResidentSendFinishedPayload {
     Port(Option<OwnedTerm>),
 }
 
+/// Nonpaid source roles held while a native send prepares its paid roots.
+#[doc(hidden)]
+pub struct ResidentNativeSendPaidSources {
+    metadata: Option<crate::ResidentSeqTraceMetadata>,
+    ordinary_trace_messages: Vec<OwnedTerm>,
+    seq_trace_event: Option<(OwnedTerm, crate::OwnedSeqTraceToken)>,
+    authored_trace_targets: Vec<OwnedTerm>,
+    copy_observation: Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>,
+}
+
+impl ResidentNativeSendPaidSources {
+    /// Whether the paid batch includes the original captured token label.
+    #[doc(hidden)]
+    pub fn has_label(&self) -> bool {
+        self.metadata.is_some()
+    }
+
+    /// Install the observation into the preadmitted source seat.
+    #[doc(hidden)]
+    pub fn set_observation(&mut self, observation: dreamvm_gc::ProcessSelectedSendCopyObservation) {
+        assert!(self.copy_observation.is_empty() && self.copy_observation.capacity() > 0);
+        self.copy_observation.push(observation);
+    }
+    /// Rejoin the actual prepared payload and label with their original roles.
+    #[doc(hidden)]
+    pub fn restore(self, mut roles: Vec<OwnedTerm>) -> ResidentSendSources {
+        let label = self.metadata.map(|metadata| {
+            crate::OwnedSeqTraceToken::new(
+                roles
+                    .pop()
+                    .expect("a native token retains its prepared label"),
+                metadata,
+            )
+        });
+        let message = roles
+            .pop()
+            .expect("a native send retains its prepared payload");
+        assert!(
+            roles.is_empty(),
+            "native paid roles retain their exact cardinality"
+        );
+        ResidentSendSources {
+            copy_observation: self.copy_observation,
+            payload: ResidentSendFinishedPayload::Process(ResidentOwnedSendPayload::new(
+                message, label,
+            )),
+            port_return_message: None,
+            ordinary_trace_messages: self.ordinary_trace_messages,
+            seq_trace_event: self.seq_trace_event,
+            authored_trace_targets: self.authored_trace_targets,
+        }
+    }
+}
+
 impl ResidentSendSources {
+    /// Withdraw the original payload and token label after reserving their seat.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the complete source"
+    )]
+    pub fn into_native_paid_roles(
+        self,
+    ) -> Result<(Vec<OwnedTerm>, ResidentNativeSendPaidSources), Self> {
+        let mut roles = Vec::new();
+        if roles.try_reserve_exact(2).is_err() {
+            return Err(self);
+        }
+        let Self {
+            copy_observation,
+            payload,
+            port_return_message,
+            ordinary_trace_messages,
+            seq_trace_event,
+            authored_trace_targets,
+        } = self;
+        let ResidentSendFinishedPayload::Process(payload) = payload else {
+            unreachable!("a native selected send retains its process payload");
+        };
+        assert!(port_return_message.is_none());
+        let (message, token) = payload.into_owned_parts();
+        roles.push(message);
+        let metadata = token.map(|token| {
+            let (label, metadata) = token.into_parts();
+            roles.push(label);
+            metadata
+        });
+        Ok((
+            roles,
+            ResidentNativeSendPaidSources {
+                metadata,
+                ordinary_trace_messages,
+                seq_trace_event,
+                authored_trace_targets,
+                copy_observation,
+            },
+        ))
+    }
     /// Take the original bounded copy observation with the payload owner.
     #[doc(hidden)]
     pub fn take_selected_send_copy_observation(
@@ -1904,6 +2062,10 @@ impl ProcessTermContext<'_> {
             payload: ResidentSendDetachPayload::Resident,
             prepared_token,
             defer_token_commit: observe_local_copy,
+            native_local_copy: false,
+            native_acceptance: None,
+            native_token_accepted: false,
+            native_owned: None,
             ordinary_trace_messages,
             ordinary_trace_count,
             authored_trace_target_count,
@@ -1995,6 +2157,10 @@ impl ProcessTermContext<'_> {
             },
             prepared_token,
             defer_token_commit: false,
+            native_local_copy: false,
+            native_acceptance: None,
+            native_token_accepted: false,
+            native_owned: None,
             ordinary_trace_messages,
             ordinary_trace_count,
             authored_trace_target_count: 0,
@@ -2018,7 +2184,50 @@ impl ProcessTermContext<'_> {
         ordinary_trace_count: usize,
         seq_trace_effect: ResidentSendSeqTraceEffect,
     ) -> Result<ResidentSendSourceDetachSession, ResidentOwnedSendSourcePreparationFailure> {
+        self.start_owned_resident_send_source_detach_for_copy(
+            process,
+            lease,
+            source,
+            ordinary_trace_count,
+            seq_trace_effect,
+            false,
+        )
+    }
+
+    /// Start a native local send with its original token retained through lookup.
+    #[doc(hidden)]
+    pub fn start_selected_owned_resident_send_source_detach(
+        &self,
+        process: &Process,
+        lease: &SchedulerTermLease,
+        source: OwnedTerm,
+        ordinary_trace_count: usize,
+        seq_trace_effect: ResidentSendSeqTraceEffect,
+    ) -> Result<ResidentSendSourceDetachSession, ResidentOwnedSendSourcePreparationFailure> {
+        self.start_owned_resident_send_source_detach_for_copy(
+            process,
+            lease,
+            source,
+            ordinary_trace_count,
+            seq_trace_effect,
+            true,
+        )
+    }
+
+    fn start_owned_resident_send_source_detach_for_copy(
+        &self,
+        process: &Process,
+        lease: &SchedulerTermLease,
+        source: OwnedTerm,
+        ordinary_trace_count: usize,
+        seq_trace_effect: ResidentSendSeqTraceEffect,
+        native_local_copy: bool,
+    ) -> Result<ResidentSendSourceDetachSession, ResidentOwnedSendSourcePreparationFailure> {
         let fail = |source, failure| ResidentOwnedSendSourcePreparationFailure { source, failure };
+        let mut copy_seat = Vec::new();
+        if native_local_copy && copy_seat.try_reserve_exact(1).is_err() {
+            return Err(fail(source, ResidentSendSourcePreparationFailure::Storage));
+        }
         let mut ordinary_trace_messages = Vec::new();
         if ordinary_trace_messages
             .try_reserve_exact(ordinary_trace_count)
@@ -2047,10 +2256,14 @@ impl ProcessTermContext<'_> {
         };
         Ok(ResidentSendSourceDetachSession {
             detach,
-            copy_seat: Vec::new(),
+            copy_seat,
             payload: ResidentSendDetachPayload::Owned(source),
             prepared_token,
-            defer_token_commit: false,
+            defer_token_commit: native_local_copy,
+            native_local_copy,
+            native_acceptance: None,
+            native_token_accepted: false,
+            native_owned: None,
             ordinary_trace_messages,
             ordinary_trace_count,
             authored_trace_target_count: 0,

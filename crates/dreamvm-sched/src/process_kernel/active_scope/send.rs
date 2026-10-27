@@ -2742,7 +2742,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if retirement_incident
                     || !matches!(
                         preflight.completion,
-                        PendingResidentSendCompletion::RustHost
+                        PendingResidentSendCompletion::RustHost(_)
                     )
                 {
                     let failure = if retirement_incident {
@@ -2927,7 +2927,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             unreachable!("one RustHost send normalizes to prepared publication")
         };
         let first_ordinary = ordinary.next_to_advance();
-        if !matches!(completion, PendingResidentSendCompletion::RustHost) {
+        if !matches!(completion, PendingResidentSendCompletion::RustHost(_)) {
             return RustHostResidentSendSettlement::FatalRetiring {
                 retirement_incident: false,
                 pending: PendingResidentSend::Prepared {
@@ -5758,7 +5758,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     crate::task::PendingResidentSendOutcome::MailboxAwaitStarted,
                 )
             }
-            crate::task::PendingResidentSendCompletion::RustHost => {
+            crate::task::PendingResidentSendCompletion::RustHost(_) => {
                 drop(postpublication_containment);
                 RunningResidentSendSettlement::Installed(
                     crate::task::PendingResidentSendOutcome::RustHostComplete,
@@ -5882,7 +5882,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 failure
             }
             crate::task::PendingResidentSendCompletion::NativeRequest { .. }
-            | crate::task::PendingResidentSendCompletion::RustHost
+            | crate::task::PendingResidentSendCompletion::RustHost(_)
             | crate::task::PendingResidentSendCompletion::InetControl(_) => failure,
             crate::task::PendingResidentSendCompletion::RustlerNif { .. } => {
                 completion.reject_rustler_nif();

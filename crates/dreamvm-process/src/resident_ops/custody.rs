@@ -6,12 +6,14 @@ use super::*;
 #[doc(hidden)]
 pub struct ResidentSendSourceDetachSessionOwnerTransferStorage(
     Option<dreamvm_gc::ProcessOwnedTermCohortDetachSessionOwnerTransferStorage>,
+    Option<dreamvm_term::RegionSetFragmentDetachSessionOwnerTransferStorage>,
 );
 
 /// Empty nested custody storage, with no roots or heap ownership.
 #[doc(hidden)]
 pub struct ResidentSendSourceDetachSessionOwnerRestoreStorage(
     Option<dreamvm_gc::ProcessOwnedTermCohortDetachSessionOwnerRestoreStorage>,
+    Option<dreamvm_term::RegionSetFragmentDetachSessionOwnerRestoreStorage>,
 );
 
 impl ResidentSendSourceDetachSession {
@@ -28,11 +30,19 @@ impl ResidentSendSourceDetachSession {
         ResidentSendSourceDetachSessionOwnerTransferStorage,
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        self.detach
+        let detach = self
+            .detach
             .as_ref()
             .map(|detach| detach.prepare_owner_transfer_storage(scope, lease))
-            .transpose()
-            .map(ResidentSendSourceDetachSessionOwnerTransferStorage)
+            .transpose()?;
+        let owned = self
+            .native_owned
+            .as_ref()
+            .map(|owned| owned.prepare_owner_transfer_storage(scope, lease))
+            .transpose()?;
+        Ok(ResidentSendSourceDetachSessionOwnerTransferStorage(
+            detach, owned,
+        ))
     }
 
     /// Convert the unchanged transaction using its admitted buffers.
@@ -50,6 +60,10 @@ impl ResidentSendSourceDetachSession {
             payload,
             prepared_token,
             defer_token_commit,
+            native_local_copy,
+            native_acceptance,
+            native_token_accepted,
+            native_owned,
             ordinary_trace_messages,
             ordinary_trace_count,
             authored_trace_target_count,
@@ -60,12 +74,21 @@ impl ResidentSendSourceDetachSession {
             (Some(detach), Some(storage)) => Some(detach.into_prepared_owner_transfer(storage)),
             _ => panic!("custody storage must match its unchanged source"),
         };
+        let native_owned = match (native_owned, storage.1) {
+            (None, None) => None,
+            (Some(owned), Some(storage)) => Some(owned.into_prepared_owner_transfer(storage)),
+            _ => panic!("custody storage must match its unchanged source"),
+        };
         ResidentSendSourceDetachSessionTransfer {
             detach,
             copy_seat,
             payload,
             prepared_token,
             defer_token_commit,
+            native_local_copy,
+            native_acceptance,
+            native_token_accepted,
+            native_owned,
             ordinary_trace_messages,
             ordinary_trace_count,
             authored_trace_target_count,
@@ -88,11 +111,19 @@ impl ResidentSendSourceDetachSessionTransfer {
         ResidentSendSourceDetachSessionOwnerRestoreStorage,
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        self.detach
+        let detach = self
+            .detach
             .as_ref()
             .map(|detach| detach.prepare_owner_restore_storage(scope, lease))
-            .transpose()
-            .map(ResidentSendSourceDetachSessionOwnerRestoreStorage)
+            .transpose()?;
+        let owned = self
+            .native_owned
+            .as_ref()
+            .map(|owned| owned.prepare_owner_restore_storage(scope, lease))
+            .transpose()?;
+        Ok(ResidentSendSourceDetachSessionOwnerRestoreStorage(
+            detach, owned,
+        ))
     }
 
     /// Convert the unchanged transaction using its admitted buffers.
@@ -110,6 +141,10 @@ impl ResidentSendSourceDetachSessionTransfer {
             payload,
             prepared_token,
             defer_token_commit,
+            native_local_copy,
+            native_acceptance,
+            native_token_accepted,
+            native_owned,
             ordinary_trace_messages,
             ordinary_trace_count,
             authored_trace_target_count,
@@ -120,12 +155,21 @@ impl ResidentSendSourceDetachSessionTransfer {
             (Some(detach), Some(storage)) => Some(detach.into_prepared_owner_restore(storage)),
             _ => panic!("custody storage must match its unchanged source"),
         };
+        let native_owned = match (native_owned, storage.1) {
+            (None, None) => None,
+            (Some(owned), Some(storage)) => Some(owned.into_prepared_owner_restore(storage)),
+            _ => panic!("inverse custody storage must match its unchanged source"),
+        };
         ResidentSendSourceDetachSession {
             detach,
             copy_seat,
             payload,
             prepared_token,
             defer_token_commit,
+            native_local_copy,
+            native_acceptance,
+            native_token_accepted,
+            native_owned,
             ordinary_trace_messages,
             ordinary_trace_count,
             authored_trace_target_count,
@@ -148,11 +192,19 @@ impl ResidentSendSourceDetachSession {
         ResidentSendSourceDetachSessionOwnerRestoreStorage,
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        self.detach
+        let detach = self
+            .detach
             .as_ref()
             .map(|detach| detach.prepare_owner_rollback_storage(scope, lease))
-            .transpose()
-            .map(ResidentSendSourceDetachSessionOwnerRestoreStorage)
+            .transpose()?;
+        let owned = self
+            .native_owned
+            .as_ref()
+            .map(|owned| owned.prepare_owner_rollback_storage(scope, lease))
+            .transpose()?;
+        Ok(ResidentSendSourceDetachSessionOwnerRestoreStorage(
+            detach, owned,
+        ))
     }
 }
 
@@ -169,6 +221,9 @@ impl ResidentSendSourceDetachSessionTransfer {
     ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
         if let Some(detach) = &self.detach {
             detach.validate_owner_restore(scope, lease)?;
+        }
+        if let Some(owned) = &self.native_owned {
+            owned.validate_owner_restore(scope, lease)?;
         }
         Ok(())
     }

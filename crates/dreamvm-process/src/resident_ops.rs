@@ -82,11 +82,12 @@ pub use mailbox::{
     ResidentMailboxAwaitReceiveTracePreparationFailure, ResidentNativeMailboxDetachRequest,
     ResidentNativeMailboxDetachSession, ResidentNativeMailboxTakeFailure,
     ResidentNativeMailboxTakeOutcome, ResidentNativeMessageKind, ResidentNativeOwnedMatch,
-    ResidentNativeSysMetadata, ResidentOwnedSendSourcePreparationFailure,
-    ResidentReceiveRemovalPreparationFailure, ResidentSendAuthoredTargetSource,
-    ResidentSendSeqTraceEffect, ResidentSendSourceDetachProgress, ResidentSendSourceDetachRequest,
-    ResidentSendSourceDetachSession, ResidentSendSourceDetachSessionTransfer,
-    ResidentSendSourceDetachStep, ResidentSendSourcePreparationFailure, ResidentSendSources,
+    ResidentNativeSendPaidSources, ResidentNativeSysMetadata,
+    ResidentOwnedSendSourcePreparationFailure, ResidentReceiveRemovalPreparationFailure,
+    ResidentSendAuthoredTargetSource, ResidentSendSeqTraceEffect, ResidentSendSourceDetachProgress,
+    ResidentSendSourceDetachRequest, ResidentSendSourceDetachSession,
+    ResidentSendSourceDetachSessionTransfer, ResidentSendSourceDetachStep,
+    ResidentSendSourcePreparationFailure, ResidentSendSources,
 };
 mod backend;
 use backend::ResidentSemanticBackend;

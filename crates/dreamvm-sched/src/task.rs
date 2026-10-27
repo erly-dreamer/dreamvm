@@ -1795,7 +1795,7 @@ pub(crate) enum PendingResidentSendCompletion {
     NativeRequest {
         reference: dreamvm_term::Ref,
     },
-    RustHost,
+    RustHost(Option<dreamvm_process::ResidentSendSourceDetachRequest>),
     RustlerNif {
         reply: PendingRustlerNifReply,
         admitted: bool,
@@ -6688,7 +6688,7 @@ pub(crate) enum PendingResidentSendCompletionFlight {
     NativeRequest {
         reference: dreamvm_term::Ref,
     },
-    RustHost,
+    RustHost(Option<dreamvm_process::ResidentSendSourceDetachRequest>),
     RustlerNif {
         reply: PendingRustlerNifReply,
         admitted: bool,
@@ -6734,9 +6734,12 @@ impl PendingResidentSendCompletion {
                     inverse,
                 )
             }
-            Self::RustHost => {
+            Self::RustHost(request) => {
                 let inverse = None;
-                (PendingResidentSendCompletionFlight::RustHost, inverse)
+                (
+                    PendingResidentSendCompletionFlight::RustHost(request),
+                    inverse,
+                )
             }
             Self::RustlerNif { reply, admitted } => {
                 let inverse = None;
@@ -6801,9 +6804,9 @@ impl PendingResidentSendCompletionFlight {
                 assert!(inverse.is_none());
                 PendingResidentSendCompletion::NativeRequest { reference }
             }
-            Self::RustHost => {
+            Self::RustHost(request) => {
                 assert!(inverse.is_none());
-                PendingResidentSendCompletion::RustHost
+                PendingResidentSendCompletion::RustHost(request)
             }
             Self::RustlerNif { reply, admitted } => {
                 assert!(inverse.is_none());
