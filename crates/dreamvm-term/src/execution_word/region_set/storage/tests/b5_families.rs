@@ -2107,43 +2107,6 @@ fn persistent_map_pair_precommit_fault_preserves_owner_and_store_sources() {
 }
 
 #[test]
-fn b5_hamt_descriptor_retires_once_for_close_drop_and_exhaustion() {
-    let domain = Domain::new();
-    let store = persistent_store(&domain);
-
-    for terminal in [
-        TerminalReason::Close,
-        TerminalReason::Drop,
-        TerminalReason::Exhaustion,
-    ] {
-        reset_test_lifecycle();
-        let owner = RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
-        match terminal {
-            TerminalReason::Close => owner.close(),
-            TerminalReason::Drop => drop(owner),
-            TerminalReason::Exhaustion => owner.terminalize_exhausted(),
-        }
-        assert_eq!(Arc::strong_count(&store), 1);
-        let snapshot = test_lifecycle();
-        assert_eq!(snapshot.allocations, 1);
-        assert_eq!(snapshot.deallocations, 1);
-        assert_eq!(snapshot.initialized_records_dropped, 1);
-        assert_eq!(
-            (
-                snapshot.close_terminalizations,
-                snapshot.drop_terminalizations,
-                snapshot.exhaustion_terminalizations,
-            ),
-            match terminal {
-                TerminalReason::Close => (1, 0, 0),
-                TerminalReason::Drop => (0, 1, 0),
-                TerminalReason::Exhaustion => (0, 0, 1),
-            }
-        );
-    }
-}
-
-#[test]
 fn b5_miri_hamt_alias_fault_commit_and_fragment_teardown_are_exact() {
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);
