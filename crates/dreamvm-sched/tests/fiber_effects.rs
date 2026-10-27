@@ -1022,6 +1022,16 @@ fn beam_send_prices_native_fiber_alias_and_resumes_original_call() {
     .expect("parse the real BEAM sender");
     let mut sender_bifs = BifTable::new();
     sender_bifs.extend_process_bif_resolver();
+    for dependency in ["erlang", "lists"] {
+        let bytes =
+            dreamvm_test_fixtures::otp_fixture_bytes(dependency).expect("pinned sender dependency");
+        let dependency = dreamvm_loader::parse_beam(bytes).expect("parse sender dependency");
+        sched
+            .activate_portable_module(Arc::new(
+                lower(&dependency, &sender_bifs).expect("lower sender dependency"),
+            ))
+            .expect("activate sender dependency");
+    }
     let module = lower(&repr, &sender_bifs).expect("lower the real sender");
     let module = sched
         .activate_portable_module(Arc::new(module))
@@ -1035,6 +1045,16 @@ fn beam_send_prices_native_fiber_alias_and_resumes_original_call() {
     let mut client_exit = None;
     for _ in 0..20_000 {
         match sched.run_one() {
+            RunResult::Exception(pid, error) if pid == sender || pid == client => {
+                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &error {
+                    panic!(
+                        "selected sender or Fiber {pid:?} raised: reason={:?}, stack={:?}",
+                        dreamvm_etf::owned_to_etf(exception.reason().clone()),
+                        dreamvm_etf::owned_to_etf(exception.stacktrace().clone())
+                    );
+                }
+                panic!("selected sender or Fiber {pid:?} raised: {error:?}");
+            }
             RunResult::Exited(pid, reason, value) if pid == sender => {
                 sender_result = Some((reason, value))
             }
