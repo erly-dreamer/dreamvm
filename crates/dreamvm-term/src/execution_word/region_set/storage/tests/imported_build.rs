@@ -10087,109 +10087,42 @@ fn generic_store_map_fields_share_original_external_roots_in_both_orders() {
 }
 
 #[test]
-fn etf_raw_hamt_walk_matches_original_reverse_provider_and_flat_base_union() {
-    fn small(root: &PersistentRoot) -> i64 {
-        let crate::execution_word::persistent_map::PersistentRootProjection::Inline(value) =
-            root.project().unwrap()
-        else {
-            panic!("scalar map fixture")
-        };
-        value.as_small().unwrap()
-    }
+fn etf_raw_direct_hamt_walk_matches_canonical_reverse_route() {
     let domain = Domain::new();
-    for hybrid in [false, true] {
-        let pairs = (0..if hybrid { 32 } else { 64 })
-            .map(|key| (persistent_small(key), persistent_small(key + 1000)))
-            .collect();
-        let store = Arc::new(if hybrid {
-            PersistentMapStore::from_flat_pairs_last_wins(domain.vm.clone(), pairs).unwrap()
-        } else {
-            PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), pairs).unwrap()
-        });
-        let (owner, root, expected) = if hybrid {
-            let overlay_key = 1000;
-            let hash = store
-                .map_update_hash_for_test(&persistent_small(overlay_key))
-                .unwrap();
-            let mut routes: Vec<_> = store
-                .borrowed_entries()
-                .map(|entry| {
-                    (
-                        crate::otp_hamt::nibble_reversed_route(entry.hash()),
-                        small(entry.key()),
-                    )
-                })
-                .collect();
-            routes.push((
-                crate::otp_hamt::selected_map_iteration_route_order(hash),
-                overlay_key,
-            ));
-            routes.sort_unstable_by(|left, right| right.cmp(left));
-            let owner = RegionSetOwner::build(
-                &domain.lease,
-                FreshB5Input {
-                    young: FreshDirectInput::empty(),
-                    old: FreshDirectInput::empty(),
-                    resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
-                        ResidentMapOriginDescriptor::new([
-                            ExecutionWord::small(overlay_key).unwrap(),
-                            ExecutionWord::small(99999).unwrap(),
-                        ]),
-                    ))]
-                    .into_boxed_slice(),
-                    hamt_descriptors: vec![hybrid_hamt_descriptor_for_store_origin_hash(
-                        Arc::clone(&store),
-                        1,
-                        1,
-                        hash,
-                    )]
-                    .into_boxed_slice(),
-                    descriptor_capacity: 2,
-                },
-            )
-            .unwrap();
-            (
-                owner,
-                external_word(2),
-                routes.into_iter().map(|(_, key)| key).collect::<Vec<_>>(),
-            )
-        } else {
-            let mut expected = store
-                .borrowed_entries()
-                .map(|entry| small(entry.key()))
-                .collect::<Vec<_>>();
-            expected.reverse();
-            (
-                RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap(),
-                external_word(1),
-                expected,
-            )
-        };
+    let hashes = persistent_store(&domain);
+    for width in [33_i64, 64] {
+        let pairs = (0..width).map(|key| (key, key + 1000)).collect::<Vec<_>>();
+        let mut expected = pairs.iter().map(|(key, _)| {
+            let hash = hashes.map_update_hash_for_test(&persistent_small(*key)).unwrap();
+            (crate::otp_hamt::selected_map_iteration_route_order(hash), *key)
+        }).collect::<Vec<_>>();
+        expected.sort_unstable_by(|left, right| right.cmp(left));
+        let expected = expected.into_iter().map(|(_, key)| key).collect::<Vec<_>>();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let mut roots = Vec::new();
+        let index = super::map_semantic::append_canonical_direct_map(
+            &mut owner, &domain, &mut roots, &pairs,
+        );
+        let root = roots[index];
         let mut cursor = RegionSetEtfEncodeMapCursor::default();
         let mut actual = Vec::new();
         loop {
-            // A new lexical read loan at every entry proves checkpoint rejoin,
-            // including a physical HAMT view over a retained flat-lineage Store.
             let next = owner.with_owner_term_read_loan(|reader| {
                 let source = reader.etf_encode_source(root).unwrap();
-                reader
-                    .etf_encode_map_next(&source, &mut cursor)
-                    .unwrap()
+                reader.etf_encode_map_next(&source, &mut cursor).unwrap()
                     .map(|(key, _)| reader.etf_encode_small(&key).unwrap().unwrap())
             });
-            let Some(key) = next else {
-                break;
-            };
+            let Some(key) = next else { break; };
             actual.push(key);
         }
         assert_eq!(actual, expected);
-        assert_ne!(actual, (0..actual.len() as i64).collect::<Vec<_>>());
+        assert_ne!(actual, (0..width).collect::<Vec<_>>());
         owner.close();
     }
 }
 
 #[test]
-fn etf_raw_ownerless_fragment_map_uses_canonical_route_order() {
+fn etf_raw_imported_fragment_map_uses_canonical_route_order() {
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);
     let pairs = (0..64)
@@ -10221,9 +10154,19 @@ fn etf_raw_ownerless_fragment_map_uses_canonical_route_order() {
         )
         .unwrap(),
     );
-    let owner = RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
+    let edge = PersistentNestedStoreEdge::from_shared(store);
+    let (outer_fragment, _) = seal_nested_store_owned_fragment(&domain.lease, &edge).unwrap();
+    let terms = outer_fragment.into_owned_roots().unwrap().into_terms().collect();
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        terms,
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+    ).unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let imported = owner.install_prepared_same_vm_owned_term_import_batch(
+        &domain.lease, Box::new([]), prepared, RegionSetFragmentInstallVHeapBase::default(),
+    ).unwrap();
     owner.with_owner_term_read_loan(|reader| {
-        let outer = reader.etf_encode_source(external_word(1)).unwrap();
+        let outer = reader.etf_encode_source(imported.exported_roots[0]).unwrap();
         let (_, nested) = reader
             .etf_encode_map_next(&outer, &mut RegionSetEtfEncodeMapCursor::default())
             .unwrap()
