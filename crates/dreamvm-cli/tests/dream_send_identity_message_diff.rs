@@ -112,7 +112,7 @@ fn dream_identity_messages_match_otp_size_and_placement() {
     }
 }
 
-fn assert_send_copy_reductions(function: &str, expected: &str) {
+fn assert_send_copy_oracle(function: &str, expected: &str) {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
@@ -154,22 +154,32 @@ fn assert_send_copy_reductions(function: &str, expected: &str) {
 
 #[test]
 fn send_copy_reductions_match_otp_at_word_boundary() {
-    assert_send_copy_reductions("send_copy_boundary", "[0,0,1]");
+    assert_send_copy_oracle("send_copy_boundary", "[0,0,1]");
 }
 
 #[test]
 fn send_copy_reductions_expand_sharing_and_exclude_literals() {
-    assert_send_copy_reductions("send_copy_shapes", "[2,0,1]");
+    assert_send_copy_oracle("send_copy_shapes", "[2,0,1]");
 }
 
 #[test]
 fn send_copy_reductions_follow_live_alias_and_self_placement() {
-    assert_send_copy_reductions("send_copy_destinations", "[1,1,1,0,0,0,1,1]");
+    assert_send_copy_oracle("send_copy_destinations", "[1,1,1,0,0,0,1,1]");
 }
 
 #[test]
 fn ordinary_trace_keeps_on_heap_self_send_shared() {
-    assert_send_copy_reductions("send_copy_traced_self", "[0,true]");
+    assert_send_copy_oracle("send_copy_traced_self", "[0,true]");
+}
+
+#[test]
+fn self_send_services_older_signal_and_receive_trace() {
+    assert_send_copy_oracle("send_copy_self_gates", "[0,true]");
+}
+
+#[test]
+fn self_send_gate_progress_preserves_identity_with_unconstrained_heap() {
+    assert_send_copy_oracle("send_copy_self_gates_unconstrained", "[true]");
 }
 
 /// Probe rows (shape order, `on_heap` before `off_heap`) whose placement still

@@ -1141,6 +1141,10 @@ pub(super) fn try_dispatcher_self_send(
         Err(()) => return Outcome::Miss,
     };
     let has_receive_trace = !routes.is_empty();
+    if has_receive_trace && resident.prepare_general_service(target).is_err() {
+        return Outcome::Miss;
+    }
+    let process = resident.process_mut();
     let placeholder = source.nil();
     let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
         process.effective_message_queue_data_off_heap(),

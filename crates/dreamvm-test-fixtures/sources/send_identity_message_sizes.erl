@@ -6,7 +6,7 @@
 %% total_heap_size after taking the first copy, and a second copy sent after
 %% that report must compare equal to the first.
 -module(send_identity_message_sizes).
--export([run/0, receiver/1, send_copy_boundary/0, send_copy_shapes/0, send_copy_destinations/0, send_copy_traced_self/0]).
+-export([run/0, receiver/1, send_copy_boundary/0, send_copy_shapes/0, send_copy_destinations/0, send_copy_traced_self/0, send_copy_self_gates/0, send_copy_self_gates_unconstrained/0]).
 
 run() ->
     P = self(),
@@ -184,6 +184,35 @@ send_copy_traced_self() ->
     1 = erlang:trace(self(), true, [send, {tracer, Tracer}]),
     Delta = send_copy_delta(self(), Payload),
     1 = erlang:trace(self(), false, [send]),
+    receive 42 -> ok end,
+    Same = receive Received when is_tuple(Received) -> erts_debug:same(Payload, Received) end,
+    Tracer ! stop,
+    [Delta, Same].
+
+
+send_copy_self_gates() ->
+    %% Isolate the sender debit from a collection inside either measurement.
+    process_flag(min_heap_size, 65536),
+    erlang:garbage_collect(),
+    send_copy_self_gates_probe().
+
+send_copy_self_gates_unconstrained() ->
+    [_, Same] = send_copy_self_gates_probe(),
+    [Same].
+
+send_copy_self_gates_probe() ->
+    Parent = self(),
+    Payload = list_to_tuple(lists:duplicate(64, 42)),
+    Tracer = spawn(fun copy_boundary_receiver/0),
+    process_flag(message_queue_data, on_heap),
+    1 = erlang:trace(self(), true, [send, 'receive', {tracer, Tracer}]),
+    _ = spawn(fun() -> Parent ! older_signal end),
+    erlang:yield(),
+    self() ! older_self,
+    Delta = send_copy_delta(self(), Payload),
+    1 = erlang:trace(self(), false, [send, 'receive']),
+    receive older_signal -> ok end,
+    receive older_self -> ok end,
     receive 42 -> ok end,
     Same = receive Received when is_tuple(Received) -> erts_debug:same(Payload, Received) end,
     Tracer ! stop,

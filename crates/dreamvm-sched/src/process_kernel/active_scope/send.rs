@@ -4744,6 +4744,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 published,
                 dreamvm_process::FittingOwnerLocalEffectResult::Miss
             ) {
+                // The original pending prefix or receive-trace holder must
+                // make progress before the same rooted send retries.
+                let _ = self.context.prepare_general_service(&sender);
                 drop(postpublication_containment);
                 return RunningResidentSendSettlement::Retry(
                     crate::task::PendingResidentSend::Prepared {
