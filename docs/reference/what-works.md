@@ -337,6 +337,11 @@ values compared with `erts_debug:same/2`.
 unchanged value. Keeping both map versions alive does not charge that binary
 again when it survives collection.
 
+For nonempty Flat maps, `maps:merge/2` reuses the right map when it already
+contains every left key. Equal keys can also retain the left map's literal
+key tuple, as on OTP. `erts_internal:map_to_tuple_keys/1` returns the original
+Flat map key tuple, so its identity remains observable.
+
 For complete `persistent_term` bindings built from supported nonempty tuples,
 lists, maps, scalar identities and binaries, repeated point lookups retain the
 original value. `get/0` builds fresh list and pair containers and copies keys

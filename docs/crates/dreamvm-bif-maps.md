@@ -8,7 +8,11 @@ Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 Its bounded `maps:merge/2` continuation validates its map operands in OTP
 argument order. Exact same-word operands and empty-map merges return the
 original operand through the lexical argument authority, matching OTP's sharing
-behavior. Remaining merges stream each through the existing association snapshot
+behavior. For nonempty Flat maps, the owner checks the left keys through the
+bounded semantic workspace. A subset reuses the right map; equal key sets may
+also replace its owned key tuple with the original literal tuple. The owner
+retains and co-ages that literal binding before the field changes. Other
+merges stream each through the existing association snapshot
 service in representation order. Each source contains unique exact keys, so
 merge needs no source-key sort before its canonical construction sort.
 It drains each published association into retained row roots before advancing

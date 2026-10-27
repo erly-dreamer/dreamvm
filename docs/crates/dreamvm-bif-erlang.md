@@ -3197,11 +3197,10 @@ Separate term-level MatchContext laws cover typed projection and cursor
 contracts; they do not prove that BIF/MatchContext composition. The ordinary
 OTP differential covers reachable Erlang values.
 
-Selected `erts_internal:map_to_tuple_keys/1` snapshots the keys of a flat
-map into one bounded resident list, then builds their ordered tuple in the
-caller destination. Following `erl_map.c::map_to_tuple_keys_1`, larger maps
-raise `badarg` and nonmaps raise `{badmap, Value}`. A real BEAM differential
-covers sorted mixed keys, the empty map, and both error cases.
+Selected `erts_internal:map_to_tuple_keys/1` returns the original key tuple
+of a checked Flat map. Following `erl_map.c::map_to_tuple_keys_1`, a HAMT
+raises `badarg` and a nonmap raises `{badmap, Value}`. A real BEAM differential
+covers mixed keys, tuple identity, the empty map, and both error cases.
 Selected `erts_internal:beamfile_module_md5/1` borrows one binary view into
 checked host storage and uses the loader's executable structural-query entry.
 It validates selected index tables, Code headers and optional structural/debug
