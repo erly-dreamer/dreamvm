@@ -169,6 +169,10 @@ preserving all-or-nothing source pins and exact refusal. Its actual work may
 exceed the remaining turn allowance; current list recovery does not close this
 writable-carrier obligation.
 
+Native metadata admission still gathers the complete process dictionary before
+starting cohort preparation. Replace that source scan with bounded rooted
+admission through the existing receiver before claiming metadata fairness.
+
 [S5](../design/s5-bounded-data-operations.md) and proposed
 [ADR 0063](../decisions/0063-bounded-data-operations.md) retain these outcomes:
 

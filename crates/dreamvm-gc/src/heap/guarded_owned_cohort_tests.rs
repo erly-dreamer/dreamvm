@@ -86,8 +86,20 @@ fn persistent_write_detach_keeps_inline_and_literal_roles_in_order() {
             let mut ready = false;
             for _ in 0..512 {
                 let step =
-                    scope.advance_owned_term_cohort_detach_with_budget(&lease, &mut session, 4);
-                assert!(step.work_performed <= 4);
+                    scope.advance_owned_term_cohort_detach_with_budget(&lease, &mut session, 1);
+                assert!(step.work_performed <= 1);
+                scope
+                    .with_term_ref(compound, |term| {
+                        assert_eq!(
+                            term.with_tuple_element(0, |field| field.as_small())
+                                .unwrap(),
+                            Some(Some(31))
+                        );
+                    })
+                    .unwrap();
+                scope
+                    .with_term_ref(inline, |term| assert_eq!(term.as_small(), Some(17)))
+                    .unwrap();
                 total_work += step.work_performed;
                 match step.result.unwrap() {
                     ProcessOwnedTermCohortDetachProgress::Pending => {}

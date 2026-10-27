@@ -1031,18 +1031,18 @@ impl ProcessTermScope<'_> {
                     return Ok(ProcessOwnedTermCohortDetachProgress::Pending);
                 }
 
-                work_performed = work_performed.saturating_add(1);
-                if session
-                    .root_iter
-                    .as_mut()
-                    .is_some_and(|roots| roots.next().is_some())
-                {
-                    return Err(ProcessOwnedTermCohortDetachFailure::RootCardinality {
-                        expected: session.compound_count,
-                        observed: session.compound_count.saturating_add(1),
-                    });
-                }
                 if session.cohort_preparation.is_none() {
+                    work_performed = work_performed.saturating_add(1);
+                    if session
+                        .root_iter
+                        .as_mut()
+                        .is_some_and(|roots| roots.next().is_some())
+                    {
+                        return Err(ProcessOwnedTermCohortDetachFailure::RootCardinality {
+                            expected: session.compound_count,
+                            observed: session.compound_count.saturating_add(1),
+                        });
+                    }
                     if session.outputs.len() != session.roles.len() {
                         return Err(ProcessOwnedTermCohortDetachFailure::RootCardinality {
                             expected: session.compound_count,
