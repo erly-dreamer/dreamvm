@@ -1046,9 +1046,9 @@ an allocation refusal; physical shortage cannot masquerade as OTP escalation.
 #### 3.4.2 The physical Minor commit
 
 The selected physical path preserves the source core, its Old direct buffer
-when allocated, and stable cold ordinals. It still traces all occupied Old
-direct objects and cold records as implicit roots. Preparation rewrites the
-complete root inventory, builds the Young survivors and promotion tails, and
+when allocated, and stable cold ordinals. The ordinary Minor trace stops at
+qualified Old coordinates without walking their payloads. Preparation rewrites
+the complete root inventory, builds the Young survivors and promotion tails, and
 stages Young cold fields, metadata, vacant generations and index capacity.
 When Old direct capacity is zero, the first direct Old buffer is
 prepared only if a Young direct object is actually promoted. Every fallible
@@ -1171,9 +1171,10 @@ queue-mode conversion and Full supply their exact extent changes at the same
 commit. Minor must not reconstruct old totals from descriptors or an origin
 graph. Old unreachable occupancy remains until Full, as in OTP; excluding a
 new unread copy does not subtract the abandoned original from the old top.
-Mailbox exclusion marks visit only the young graph after 3.4.1's conversion
-invariant, rather than tracing old ordinary and unread roots to compute a
-shared-graph delta.
+Mailbox exclusion uses the Young-bounded path when the original carrier and
+placement qualify for it. Other caller-supplied root selections use the exact
+generic attribution query, which can trace Old graphs to compute shared-graph
+differences without driving Minor forwarding or retirement.
 
 Physical accounting sums the boxed core, both word/start buffers, cold-vector
 capacity, young index and owned record-child storage, preserving each
@@ -1228,8 +1229,9 @@ struct OtpHeapGeometry {
 The inputs must cover every actually occupied OTP-charged allocation, with
 its original sharing, generation and Heap/Fragment placement. The current ordinary observation reads committed selected-family stock in
 O(1), with a separate census for root-filtered and replacement observations.
-Resident Direct map allocations have semantic extents; shared map allocations
-and uncovered cold families still need complete sharing-aware accounting.
+Resident Direct map allocations have semantic extents. The selected census
+includes the admitted MagicRef, Resource, MatchContext and NativeRecord shells;
+shared-map attribution and backing, policy and full OTP accounting remain open.
 Detached and table Store ownership remains separate.
 Do not restore a whole-heap walk in the ordinary stock consumer.
 
@@ -1345,9 +1347,9 @@ The literal-key merge mutation retains the target map identity (3.4.5).
 
 The selected safe representation is in the candidate. Acceptance still needs
 complete source identity, resource, fault, density, bounded-work and semantic
-geometry qualification. The remaining partial cold-family census cannot supply
-that geometry. The cut adds no identity namespace, address registry or second
-accounting graph.
+geometry qualification. Admitted cold shell charges alone do not establish
+sharing-aware map, backing or policy geometry. The cut adds no identity
+namespace, address registry or second accounting graph.
 
 Once that complete input authority exists, subtract exclusive off-heap unread
 occupancy through its actual root/placement contract; Part E supplies zero

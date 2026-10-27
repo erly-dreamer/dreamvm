@@ -85,12 +85,13 @@ Current collection uses the safe RegionSet storage core. Minor
 collection retains old objects and promotes only prior young survivors. The
 direct survivor-prefix ordinal and separate cold allocation age survive
 stopped growth; fresh imports and construction remain young. Full collection
-and hibernation reset retained data to young survivors. Minor still builds
-replacement storage, including old data. Retaining old physical storage is a
-separate mechanism choice; copying it is not required by the logical owner.
+and hibernation reset retained data to young survivors. Minor retains the
+existing Old backing and cold slots while preparing Young survivors and
+promotions. Exact generic root attribution may trace Old graphs separately;
+those query marks do not drive Minor forwarding or retirement.
 
 Full collection covers all relevant heap and cold edges before reclamation and
-reuse. Resources, binary leases, literal-origin aliases, and manifests retire
+reuse. Resources, binary leases, literal-area bindings, and manifests retire
 exactly once. Failed or panicking preparation never exposes partial storage or
 loses cleanup authority. No panic crosses an unaudited generated boundary.
 

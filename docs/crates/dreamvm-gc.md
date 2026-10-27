@@ -749,34 +749,18 @@ occupancy remain unfinished.
 
 ### Collection cost is a resilience property
 
-A collection is a plain Rust loop. It charges no reductions, contains no yield
-point, and holds its scheduler thread until it returns, so everything that
-depends on that thread advancing is delayed by exactly the collection's wall
-time: `receive after`, `erlang:send_after/3`, a supervisor's shutdown timeout,
-and a test framework's timetrap alike. Collection cost is therefore closer to a
-correctness property than to a performance one, and any term of it worse than
-linear in the live set is a resilience defect rather than a slow path. A process
-retaining tens of millions of cons cells once held a scheduler thread for
-minutes per collection, which no timer could interrupt.
+Collection executes synchronously while the resident is stopped, and its
+semantic OTP reduction charge is settled at completion. Its wall time still
+delays work that depends on the scheduler thread, including timers and sibling
+processes.
 
-The generational from-space test is where that bites hardest, because it runs
-once per cons word the scan touches and so multiplies the whole live set. It
-binary-searches the sorted slab ranges for that reason;
-`one_collection_does_not_walk_every_slab_per_cons_word` bounds it, and
-`reclaim_dead` avoids the same shape by walking cells slab-sequentially rather
-than by index.
-
-One remaining cost is linear and currently unbudgeted: a minor collection has no
-remembered set, so it finds old-to-young edges by tracing the whole reachable old
-generation in place rather than by consulting recorded edges. A minor collection
-therefore costs O(live set) where the pinned OTP's costs O(young). Measured, a
-fixed amount of fresh allocation grows from 62 ms to 1.3 s as a separately
-retained structure grows from ten thousand to a million cons cells, where OTP
-stays flat at 22 ms. The write barrier and remembered set that would close it are
-specified in
-[the term migration design](../design/term/term-heap-kernel-migration.md); until
-they land, a workload that retains a large live set and keeps allocating pays for
-the retained set on every collection.
+Ordinary Minor preparation and traversal are bounded by the actual roots and
+Young allocations, with shallow qualification of Old coordinates. Unreachable
+Old storage remains until Full or Hibernate. Exact caller-requested root
+attribution can require a separate Old graph trace; those query marks do not
+drive Minor forwarding or retirement. Full and Hibernate retain complete graph
+traversal. Combined runtime behavior, accounting and performance remain to be
+qualified against the pinned OTP and original workloads.
 
 ## Resource cleanup
 
