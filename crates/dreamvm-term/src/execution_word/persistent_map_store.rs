@@ -44,8 +44,7 @@ use crate::otp_hamt::{
     BulkKeySemantics, Entry as OtpHamtEntry, InsertPolicy, KeySemantics, MapKeyHash64,
     MapKeyHasher64, OtpHamtAllocationIdentity, OtpHamtConsumingVisitor, OtpHamtCursor,
     OtpHamtCursorCheckpoint, OtpHamtError, OtpHamtHashNode, OtpHamtHashNodeTag, OtpHamtMap,
-    OtpHamtPhysicalEvent, OtpHamtPreparedSelectedRemoval, OtpHamtQueryRoute, OtpHamtResumeError,
-    PreplannedRow, ValueIdentity,
+    OtpHamtPhysicalEvent, OtpHamtQueryRoute, OtpHamtResumeError, PreplannedRow, ValueIdentity,
 };
 use crate::vm_identity::ValidatedLocalIdentityPayload;
 use crate::{BinaryBuilder, BuildError, BuildFlags, ValueFail};
@@ -7958,22 +7957,11 @@ impl ReachableSemanticBindingNeed {
 /// node, or persistent root outside this term-private module boundary.
 pub(super) struct PersistentMapUpdateQueryRoute {
     route: OtpHamtQueryRoute<PersistentRoot, PersistentRoot>,
-    vm: VmIdentityDomain,
-    hamt_dynamic: bool,
-}
-
-pub(super) struct PersistentMapPreparedSelectedRemoval {
-    prepared: OtpHamtPreparedSelectedRemoval<PersistentRoot, PersistentRoot>,
-    vm: VmIdentityDomain,
 }
 
 impl PersistentMapUpdateQueryRoute {
     pub(super) fn candidate_count(&self) -> usize {
         self.route.candidate_count()
-    }
-
-    pub(super) fn route_depth(&self) -> usize {
-        self.route.report().route_depth
     }
 
     pub(super) fn candidate_key(
@@ -8000,47 +7988,6 @@ impl PersistentMapUpdateQueryRoute {
             .ok_or(PersistentMapRejection::InvalidHamtInvariant {
                 message: "map-update query candidate is absent",
             })
-    }
-
-    /// Retain the value of this exact collision route for map selection.
-    pub(super) fn candidate_value_import(
-        &self,
-        candidate: usize,
-    ) -> Result<PersistentMapPairRoot, PersistentMapRejection> {
-        Ok(self.candidate_value(candidate)?.clone_for_map_pair_import())
-    }
-
-    pub(super) fn try_prepare_selected_remove(
-        self,
-        candidate: usize,
-    ) -> Result<PersistentMapPreparedSelectedRemoval, PersistentMapRejection> {
-        if !self.hamt_dynamic {
-            return Err(PersistentMapRejection::InvalidHamtInvariant {
-                message: "map-update removal requires dynamic HAMT lineage",
-            });
-        }
-        let selected = self
-            .route
-            .select(candidate)
-            .map_err(map_infallible_otp_hamt_error)?;
-        let prepared = selected
-            .try_prepare_remove()
-            .map_err(|error| map_infallible_otp_hamt_error(error.into_parts().0))?;
-        Ok(PersistentMapPreparedSelectedRemoval {
-            prepared,
-            vm: self.vm,
-        })
-    }
-}
-
-impl PersistentMapPreparedSelectedRemoval {
-    pub(super) fn commit(self) -> PersistentMapStore {
-        let removal = self.prepared.commit();
-        PersistentMapStore {
-            vm: self.vm,
-            map: removal.map,
-            order_lineage: PersistentMapOrderLineage::HamtDynamic,
-        }
     }
 }
 
@@ -19411,11 +19358,7 @@ impl PersistentMapStore {
     ) -> Result<PersistentMapUpdateQueryRoute, PersistentMapRejection> {
         self.map
             .prepare_query_route(hash)
-            .map(|route| PersistentMapUpdateQueryRoute {
-                route,
-                vm: self.vm.clone(),
-                hamt_dynamic: matches!(self.order_lineage, PersistentMapOrderLineage::HamtDynamic),
-            })
+            .map(|route| PersistentMapUpdateQueryRoute { route })
             .map_err(map_infallible_otp_hamt_error)
     }
 
@@ -19925,7 +19868,8 @@ impl PersistentMapStore {
         Ok(rows)
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
 

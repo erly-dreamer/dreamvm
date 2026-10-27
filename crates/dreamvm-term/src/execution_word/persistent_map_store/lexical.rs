@@ -510,17 +510,6 @@ where
     }
 }
 
-pub(in crate::execution_word) fn lexical_bounded_persistent_root(
-    root: &PersistentRoot,
-    tuple_limit: usize,
-) -> Result<LexicalBoundedMapField, PersistentMapRejection> {
-    if matches!(root.project(), Ok(PersistentRootProjection::NestedMap)) {
-        return Ok(LexicalBoundedMapField::Other);
-    }
-    let source = PersistentRootSemanticSource::new(root)?;
-    lexical_bounded_map_field(&source, source.root_value()?, tuple_limit)
-}
-
 pub(in crate::execution_word) fn lexical_visit_projected_list<
     'source,
     Source: ExactMapKeySemanticSource,
@@ -561,15 +550,6 @@ pub(in crate::execution_word) fn lexical_visit_projected_list<
             .ok_or(PersistentMapRejection::CounterOverflow)?;
         value = source.object_field_value(object, 1)?;
     }
-}
-
-pub(in crate::execution_word) fn lexical_visit_persistent_list(
-    root: &PersistentRoot,
-    tuple_limit: usize,
-    visit: &mut impl FnMut(LexicalBoundedMapField) -> bool,
-) -> Result<super::super::region_set::RegionSetListVisit, PersistentMapRejection> {
-    let source = PersistentRootSemanticSource::new(root)?;
-    lexical_visit_projected_list(&source, source.root_value()?, tuple_limit, visit)
 }
 
 /// Flatten only the iodata grammar, keeping cycle detection on the active
@@ -639,16 +619,6 @@ pub(in crate::execution_word) fn lexical_project_iodata<
         }
     }
     Ok(Some(bytes))
-}
-
-pub(in crate::execution_word) fn lexical_project_persistent_iodata(
-    root: &PersistentRoot,
-) -> Result<Option<Vec<u8>>, PersistentMapRejection> {
-    if matches!(root.project(), Ok(PersistentRootProjection::NestedMap)) {
-        return Ok(None);
-    }
-    let source = PersistentRootSemanticSource::new(root)?;
-    lexical_project_iodata(&source, source.root_value()?)
 }
 
 /// Projection of one optional socket message field.
