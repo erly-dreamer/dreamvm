@@ -211,3 +211,86 @@ fn iolist_size_retains_its_walk_across_a_scheduler_slot_boundary() {
     }
     panic!("Size did not finish within the original scheduler drive bound");
 }
+
+#[test]
+fn completed_large_return_yields_to_a_co_scheduled_process() {
+    let (mut sched, tick_module) = build_scheduler();
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+        "convergence_mixed_target",
+    ))
+    .expect("parse identity fixture");
+    let portable = lower(&repr, &BifTable::new()).expect("lower identity fixture");
+    let identity_module = sched
+        .activate_portable_module(Arc::new(portable))
+        .expect("activate identity fixture");
+    let identity = sched.atom_table().intern("linked_identity").unwrap();
+    let tick = sched.atom_table().intern("tick").unwrap();
+    let list = long_list(&mut sched, CELLS);
+    let producer = sched.spawn_activated_module(
+        identity_module,
+        EntryPoint {
+            function: identity,
+            args: vec![list],
+        },
+        SpawnOpts::default(),
+    );
+    let worker = sched.spawn_activated_module(
+        tick_module,
+        EntryPoint {
+            function: tick,
+            args: vec![OwnedTerm::portable_small(16).unwrap()],
+        },
+        SpawnOpts::default(),
+    );
+    let mut detach_yields = 0;
+    let mut worker_exited = false;
+    let mut producer_exited = false;
+    for _ in 0..10_000 {
+        match sched.run_one() {
+            RunResult::Yielded(pid) if pid == producer => {
+                if sched.test_has_completed_return(&producer) {
+                    detach_yields += 1;
+                }
+            }
+            RunResult::Yielded(pid) if pid == worker => {}
+            RunResult::Waiting(pid) if pid == producer || pid == worker => {}
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == worker => {
+                assert_eq!(
+                    dreamvm_etf::owned_to_etf(value).unwrap(),
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("done"))
+                );
+                worker_exited = true;
+            }
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == producer => {
+                assert!(
+                    worker_exited,
+                    "the sibling must run before the return finishes"
+                );
+                let erly_etf::Term::List { elements, tail } =
+                    dreamvm_etf::owned_to_etf(value).unwrap()
+                else {
+                    panic!("the return remains a list");
+                };
+                assert!(matches!(*tail, erly_etf::Term::Nil));
+                assert_eq!(elements.len(), CELLS as usize);
+                for (index, value) in elements.into_iter().enumerate() {
+                    let expected = ((CELLS as usize - 1 - index) % 256) as i64;
+                    let observed = match value {
+                        erly_etf::Term::SmallInteger(n) => i64::from(n),
+                        erly_etf::Term::Integer(n) => i64::from(n),
+                        other => panic!("unexpected list element {other:?}"),
+                    };
+                    assert_eq!(observed, expected);
+                }
+                producer_exited = true;
+                break;
+            }
+            other => panic!("unexpected scheduled outcome: {other:?}"),
+        }
+    }
+    assert!(producer_exited, "large return must finish");
+    assert!(
+        detach_yields > 1,
+        "large return must yield during detachment"
+    );
+}
