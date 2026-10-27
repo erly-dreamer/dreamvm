@@ -173,6 +173,16 @@ fn send_copy_retains_global_fun_identity_across_two_hops() {
 }
 
 #[test]
+fn beam_alias_reply_copy_matches_otp() {
+    assert_send_copy_oracle("fiber_alias_copy_oracle", "[1,true]");
+}
+
+#[test]
+fn sequential_token_copy_charges_follow_destination_purpose() {
+    assert_send_copy_oracle("send_copy_seq_boundaries", "[0,0,1,1]");
+}
+
+#[test]
 fn ordinary_trace_keeps_on_heap_self_send_shared() {
     assert_send_copy_oracle("send_copy_traced_self", "[0,true]");
 }

@@ -6,7 +6,7 @@
 %% total_heap_size after taking the first copy, and a second copy sent after
 %% that report must compare equal to the first.
 -module(send_identity_message_sizes).
--export([run/0, receiver/1, send_copy_boundary/0, send_copy_shapes/0, send_copy_destinations/0, send_copy_traced_self/0, send_copy_self_gates/0, send_copy_self_gates_unconstrained/0, send_copy_global_fun_two_hops/0]).
+-export([run/0, receiver/1, send_copy_boundary/0, send_copy_shapes/0, send_copy_destinations/0, send_copy_traced_self/0, send_copy_self_gates/0, send_copy_self_gates_unconstrained/0, send_copy_global_fun_two_hops/0, fiber_alias_copy/1, fiber_alias_copy_oracle/0, send_copy_seq_boundaries/0]).
 
 run() ->
     P = self(),
@@ -191,6 +191,56 @@ send_copy_global_fun_two_hops() ->
     Returned = receive List when is_list(List) -> List end,
     Second = receive {forwarded, Delta} -> Delta end,
     [First, Second, lists:all(fun(F) -> F(-9) =:= 9 end, Returned)].
+
+%% A BEAM sender replies through a native caller's process alias. The scalar
+%% baseline uses an alias envelope of the same shape and reference size.
+fiber_alias_copy(Alias) ->
+    process_flag(min_heap_size, 65536),
+    erlang:garbage_collect(),
+    Baseline = alias(),
+    Scalar = send_copy_measure(Baseline, {[alias | Baseline], 42}),
+    Payload = lists:duplicate(64, 42),
+    Compound = send_copy_measure(Alias, {[alias | Alias], Payload}),
+    unalias(Baseline),
+    Compound - Scalar.
+
+fiber_alias_copy_oracle() ->
+    Parent = self(),
+    spawn(fun() ->
+        Alias = alias(),
+        Parent ! {fiber_alias, Alias},
+        receive {[alias | Alias], Payload} -> Parent ! {fiber_reply, Payload} end
+    end),
+    Alias = receive {fiber_alias, Ref} -> Ref end,
+    Debit = fiber_alias_copy(Alias),
+    Payload = receive {fiber_reply, Reply} -> Reply end,
+    [Debit, Payload =:= lists:duplicate(64, 42)].
+
+%% Ordinary PID sends price only the payload. Alias signals also copy the
+%% captured sequential token and its info-tuple slot.
+send_copy_seq_boundaries() ->
+    process_flag(min_heap_size, 65536),
+    erlang:garbage_collect(),
+    Parent = self(),
+    Owner = spawn(fun() ->
+        Alias = alias(),
+        Parent ! {seq_copy_ready, self(), Alias},
+        receive stop -> ok end
+    end),
+    Alias = receive {seq_copy_ready, Owner, A} -> A end,
+    PidPayload = list_to_tuple(lists:duplicate(60, 42)),
+    AliasPayload = list_to_tuple(lists:duplicate(50, 42)),
+    Label = lists:duplicate(16, 99),
+    erlang:seq_trace(label, seq_label),
+    erlang:seq_trace(send, true),
+    OrdinarySmall = send_copy_delta(Owner, PidPayload),
+    AliasSmall = send_copy_delta(Alias, AliasPayload),
+    erlang:seq_trace(label, Label),
+    OrdinaryLarge = send_copy_delta(Owner, PidPayload),
+    AliasLarge = send_copy_delta(Alias, AliasPayload),
+    erlang:seq_trace(sequential_trace_token, []),
+    Owner ! stop,
+    [OrdinarySmall, OrdinaryLarge, AliasSmall, AliasLarge].
 
 send_copy_delta(Target, Payload) ->
     Scalar = send_copy_measure(Target, 42),

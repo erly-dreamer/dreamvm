@@ -55,6 +55,16 @@ impl Request for Ping {
     type Reply = Pong;
 }
 
+#[derive(Encode, Decode, PartialEq, Debug)]
+#[term(tuple)]
+struct WidePing {
+    seq: u32,
+}
+
+impl Request for WidePing {
+    type Reply = Vec<u32>;
+}
+
 // --- harness (mirrors fiber_integration.rs) ---------------------------------
 
 /// A scheduler with `fairness_balanced:spin/1` loaded as the co-runner. The
@@ -963,6 +973,103 @@ fn fiber_call_wires_out_gen_call_and_resumes_with_typed_reply() {
     assert!(
         sched.test_contains_resident(&server),
         "the server outlives the call"
+    );
+}
+
+#[test]
+fn beam_send_prices_native_fiber_alias_and_resumes_original_call() {
+    let (mut sched, _) = build_fiber_sched();
+    let (server, server_messages) = spawn_call_server(&mut sched);
+    let server_for_client = local_pid(&sched, &server);
+    let resumed = Arc::new(AtomicBool::new(false));
+    let resumed_by_fiber = Arc::clone(&resumed);
+    let body = move |fib: &mut Fiber| -> TrapCompletion {
+        let reply = fib
+            .call(server_for_client, WidePing { seq: 7 }, Timeout::infinity())
+            .expect("the real monitored call receives its reply");
+        assert_eq!(reply, vec![42; 64]);
+        resumed_by_fiber.store(true, Ordering::SeqCst);
+        normal_completion()
+    };
+    let client = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("wide-alias-caller"), body).expect("stack alloc"),
+    );
+    let envelope = (0..20_000)
+        .find_map(|_| {
+            let _ = sched.run_one();
+            server_messages
+                .lock()
+                .expect("server mailbox poisoned")
+                .pop()
+        })
+        .expect("the original Fiber request reaches the server");
+    let from = match classify_owned::<WidePing>(envelope) {
+        Delivery::Call { msg, from } => {
+            assert_eq!(msg, WidePing { seq: 7 });
+            from
+        }
+        _ => panic!("the native call retains its real From alias"),
+    };
+    let (target, source) = reply_to_local_request(&sched, &client, &server, from, vec![42u32; 64]);
+    drop(source);
+    let dreamvm_messaging::runtime::ReplyTarget::Alias(alias) = target else {
+        panic!("the native request creates a process alias");
+    };
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+        "send_identity_message_sizes",
+    ))
+    .expect("parse the real BEAM sender");
+    let mut sender_bifs = BifTable::new();
+    sender_bifs.extend_process_bif_resolver();
+    let module = lower(&repr, &sender_bifs).expect("lower the real sender");
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate sender");
+    let function = sched.atom_table().intern("fiber_alias_copy").unwrap();
+    let entry = sched
+        .prepare_selected_direct_entry(function, &[erly_etf::Term::Reference(alias.to_erly())])
+        .expect("admit the actual native alias as the BEAM argument");
+    let sender = sched.spawn_activated_module(module, entry, SpawnOpts::default());
+    let mut sender_result = None;
+    let mut client_exit = None;
+    for _ in 0..20_000 {
+        match sched.run_one() {
+            RunResult::Exited(pid, reason, value) if pid == sender => {
+                sender_result = Some((reason, value))
+            }
+            RunResult::Exited(pid, reason, _) if pid == client => client_exit = Some(reason),
+            RunResult::Drained => std::thread::sleep(Duration::from_millis(1)),
+            _ => {}
+        }
+        if sender_result.is_some() && client_exit.is_some() {
+            break;
+        }
+    }
+    assert!(
+        sender_result.is_some() && client_exit.is_some(),
+        "sender exited={}, Fiber exited={}, resumed={}, sender live={}, Fiber live={}",
+        sender_result.is_some(),
+        client_exit.is_some(),
+        resumed.load(Ordering::SeqCst),
+        sched.test_contains_resident(&sender),
+        sched.test_contains_resident(&client)
+    );
+    let (reason, value) = sender_result.expect("the BEAM sender completes");
+    assert!(matches!(reason, SchedulerExitReason::Normal));
+    assert_eq!(
+        value.as_portable_small(),
+        Some(1),
+        "the selected alias copy matches pinned OTP"
+    );
+    assert!(matches!(client_exit, Some(SchedulerExitReason::Normal)));
+    assert!(
+        resumed.load(Ordering::SeqCst),
+        "the original Fiber resumes with the exact reply"
+    );
+    assert!(
+        sched.test_contains_resident(&server),
+        "the monitored server remains live"
     );
 }
 
