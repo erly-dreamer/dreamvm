@@ -629,6 +629,19 @@ mod selected_max_heap_limit_tests {
     use super::*;
 
     #[test]
+    fn minor_requires_an_old_block_or_nonempty_mature_prefix() {
+        let mut words = dreamvm_term::RegionSetHeapWordObservation::default();
+        assert!(minor_collection_exceeds_old_space(words, 0));
+        words.young_survivor_words = 20;
+        assert!(!minor_collection_exceeds_old_space(words, 0));
+        words.old_words = 200;
+        assert!(!minor_collection_exceeds_old_space(words, 220));
+        assert!(minor_collection_exceeds_old_space(words, 219));
+        words.young_survivor_words = 0;
+        assert!(!minor_collection_exceeds_old_space(words, 200));
+    }
+
+    #[test]
     fn full_growth_request_is_consumed_by_the_next_matching_replacement() {
         let mut limits = MaxHeapSizeLimits { young: 233, old: 0 };
         let capacity = ProcessRegionCollectionCapacity::new(2, 2, 0);
