@@ -925,6 +925,12 @@ fn expand_message_graph(
                 .is_ok(),
             _ => false,
         };
+        // A peer cannot reuse source coordinates, and copying here would
+        // discard the literal origin needed by unread release. The detached
+        // path retains that provenance and its admission transaction.
+        if !literal_reuse_payload && (literal_area || is_literal(word)) {
+            return Ok(MessageExpansion::Unsupported);
+        }
         if reuse_literal && (literal_area || is_literal(word)) {
             existing_roots
                 .try_reserve(1)

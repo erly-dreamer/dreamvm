@@ -1390,7 +1390,7 @@ fn lexical_peer_message_copy_copies_unpublished_module_literal() {
 }
 
 #[test]
-fn lexical_peer_message_copy_uses_canonical_binary_threshold_for_literal_area() {
+fn lexical_peer_message_copy_preserves_literal_area_through_fallback() {
     let domain = Domain::new();
     let inline_bytes = vec![0x31; 64];
     let large_bytes = vec![0x42; 1024];
@@ -1451,28 +1451,67 @@ fn lexical_peer_message_copy_uses_canonical_binary_threshold_for_literal_area() 
             },
         )
         .unwrap();
-        let mut commit = receiver
+        let receiver_before = owner_projection_state(&receiver);
+        receiver
             .with_prepared_resident_message_copy(
                 &sender,
                 &domain.lease,
                 &[root],
                 base,
                 allocation,
-                |loan| {
-                    loan.expect("the copied literal graph fits")
-                        .commit()
-                        .unwrap()
-                },
+                |loan| assert!(loan.is_none(), "a peer must retain literal provenance"),
             )
             .unwrap();
-        let outputs = commit.take_cohort_outputs().unwrap();
-        assert_eq!(outputs.len(), 1);
-        let copied = outputs[0];
-        assert_ne!(copied, root);
-        assert!(matches!(
-            copied.decode(),
-            Ok(DecodedExecutionWord::Direct(_))
-        ));
+        assert_eq!(owner_projection_state(&receiver), receiver_before);
+        assert_eq!(owner_projection_state(&sender), source_before);
+
+        let mut session = sender
+            .start_owned_root_group_fragment_detach(&domain.lease, vec![root])
+            .unwrap();
+        finish_fragment_detach_session_for_test(&sender, &domain.lease, &mut session);
+        let mut publication = sender
+            .prepare_fragment_root_batch_detach_publication(&domain.lease, session)
+            .unwrap();
+        let owned = publication.take_owned_roots().unwrap().collect::<Vec<_>>();
+        sender
+            .pin_fragment_root_batch_detach_publication(&domain.lease, &publication)
+            .result
+            .unwrap();
+        let mut retained = Some(owned);
+        assert!(
+            receiver
+                .try_install_same_vm_incoming_message_batch(
+                    &domain.lease,
+                    &mut retained,
+                    |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                    allocation,
+                    base,
+                )
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(owner_projection_state(&receiver), receiver_before);
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+            retained.take().unwrap(),
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        )
+        .unwrap()
+        .with_incoming_message_allocation(allocation);
+        let commit = receiver
+            .install_prepared_same_vm_owned_term_import_batch(
+                &domain.lease,
+                Box::new([]),
+                prepared,
+                base,
+            )
+            .unwrap();
+        let copied = commit.exported_roots[0];
+        assert_eq!(literal_area_binding_slot(&receiver, copied, &area), 1);
+        if allocation.is_none() {
+            area.close_admission();
+            assert_eq!(literal_area_binding_slot(&receiver, copied, &area), 1);
+        }
 
         for (index, (expected_bits, expected_bytes, expected_inline)) in expected.iter().enumerate()
         {
@@ -1502,11 +1541,91 @@ fn lexical_peer_message_copy_uses_canonical_binary_threshold_for_literal_area() 
             assert_eq!(observed.0, expected_bytes.to_vec());
             assert_eq!(observed.1, *expected_bits);
         }
-        assert_eq!(owner_projection_state(&receiver).descriptor.cold_len, 2);
+        assert_eq!(owner_projection_state(&receiver).descriptor.cold_len, 1);
         assert_eq!(owner_projection_state(&sender), source_before);
         receiver.close();
     }
     sender.close();
+}
+
+#[test]
+fn lexical_peer_message_copy_declines_nested_literal_without_mutation() {
+    let domain = Domain::new();
+    let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(7)]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    cohort
+        .resident_literal_area()
+        .unwrap()
+        .enable_admission()
+        .unwrap();
+    let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let base = RegionSetFragmentInstallVHeapBase::default();
+    let root = sender
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            base,
+        )
+        .unwrap()
+        .exported_roots[0];
+    let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+        let value = builder.existing(roots.get(0).unwrap())?;
+        let wrapper = builder.tuple(&[value])?;
+        builder.select_result(wrapper)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        0,
+        1,
+    )
+    .unwrap();
+    let wrapper = sender
+        .install_prepared_term_build(&domain.lease, Box::new([root]), base, plan)
+        .unwrap()
+        .exported_root;
+    let mut young = FreshDirectInput::empty();
+    young.capacity = 64;
+    let mut receiver = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young,
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 4,
+        },
+    )
+    .unwrap();
+    let before_sender = owner_projection_state(&sender);
+    let before_receiver = owner_projection_state(&receiver);
+    for roots in [
+        vec![wrapper],
+        vec![ExecutionWord::small(1).unwrap(), wrapper],
+    ] {
+        receiver
+            .with_prepared_resident_message_copy(
+                &sender,
+                &domain.lease,
+                &roots,
+                base,
+                None,
+                |loan| assert!(loan.is_none()),
+            )
+            .unwrap();
+    }
+    assert_eq!(owner_projection_state(&sender), before_sender);
+    assert_eq!(owner_projection_state(&receiver), before_receiver);
+    sender.close();
+    receiver.close();
 }
 
 #[test]

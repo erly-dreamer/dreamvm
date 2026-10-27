@@ -407,7 +407,9 @@ Qualified payload literal leaves retain their original backing. A label rooted
 in a retained literal area is copied through the area's checked object and
 map readers, including its structured children. Activated direct literals
 follow the same separate label copy purpose. A fitting copy stages
-the existing tail writer without a complete-root scan. A capacity miss retains
+the existing tail writer without a complete-root scan. Peer message copies
+that encounter a literal Area or retained origin use detached delivery to
+preserve source qualification across owners. A capacity miss retains
 the expanded recipe privately, checks the original message roots against the
 complete inventory, and stages the grown Fragment candidate before replacing
 the owner. A failed stage leaves both the entry and owner unchanged.
@@ -469,14 +471,13 @@ component. Combined mailbox, collector-adapter and runtime qualification remains
 required before
 this selected area release is accepted as complete.
 The legacy Fragment Hamt/MapOrigin graft test manually ages a record; it does
-not establish an admitted production Old-to-Young edge. Detach discovery for a
-constructed cold Store descriptor still plans an opaque map manifest that the
-selected output writer cannot publish. Ordinary alias-preserving imports capture
-joined Stores into Direct graphs; point updates and relocation can retain or
-replace an existing cold descriptor. Finish the birth and consumer reachability
-audit and close detach for every admitted source before deleting the cold
-families. Preserve bounded work, root refresh, aliases and refusal. Audit actual
-direct-field, NativeRecord, Fun and MatchContext grafts
+not establish an admitted production Old-to-Young edge. Ordinary alias-preserving
+imports capture joined Stores into Direct graphs, and message imports materialize
+them. Point updates and relocation require an existing cold descriptor; no
+admitted production path creates the first cold process HAMT. Delete its
+unreachable detach manifest and cold families while preserving bounded work,
+root refresh, aliases and refusal. Audit actual direct-field, NativeRecord, Fun
+and MatchContext grafts
 before removing conservative Old traversal. A barrier needs an actual admitted
 writer, not just a private signature. Resident retired-literal relocation retains its
 Major-then-Old purpose; unread Message copies keep separate Fragment placement
