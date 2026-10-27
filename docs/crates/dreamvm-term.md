@@ -214,11 +214,17 @@ establish absence. Unsupported keys, exhausted work and unreadable storage
 remain `Undecided`, leaving the instruction unchanged for its resumable path.
 An optimization cannot certify a miss from an incomplete scan.
 
-Map iteration preserves canonical route and collision topology. Physical Flat
-order is distinct from canonical term order and packed HAMT paths. Exact full-hash collisions retain all remaining
-routing levels before the collision tuple. Routing hashes qualified keys with
-the pinned OTP internal stream, including the continuous state through nested
-maps and the actual typed HAMT nodes of each source.
+Map iteration preserves canonical route and collision topology. Physical
+Flat order uses registry order for the top-level atom run and exact term
+order elsewhere, distinct from canonical term order and packed HAMT paths.
+Resolved root, staged and imported keys pass through the same paired-row
+finalization before either fitting or moving publication. A copied map
+requiring a changed physical order owns its replacement keys tuple;
+independently rooted source tuples retain their contents and aliases. Exact
+full-hash collisions retain all remaining routing levels before the
+collision tuple. Routing hashes qualified keys with the pinned OTP internal
+stream, including the continuous state through nested maps and the actual
+typed HAMT nodes of each source.
 Canonical map births use Flat nodes through the Flat limit and actual HAMT
 nodes above it. Copy and module-literal preparation use the same admitted
 route layout for hashing and output. An immutable Fragment whose older
@@ -286,21 +292,23 @@ physical loader order. Replacement preserves the original keys tuple,
 including a tuple retained in a literal area.
 
 Flat merge reuse belongs to one private operation in the existing rooted
-semantic workspace. It derives the original key tuples and each left key,
-proves exact membership with bounded descendant admission, and retains the
-right head when the left keys are a subset. Its original source receipts reject
-operand substitution. A scoped mutable workspace loan into actual collection
-checks the original sources and every admitted comparison role, then refreshes
-from that collector's rewritten buffer in its allocation-free commit. Minor,
-Full, Hibernate, deferred collection and retired Area copying preserve completed
-and in-flight comparisons this way. Signal-fold term construction carries the
-same loan through its original moving or tail-publication commit. Native
-mailbox builds with reference events, owned message imports and fused owned
-payload recipes carry it through their existing reservation and commit
-boundaries as well, so repeated arrivals cannot discard a yielded merge's
-work. Public raw-slice refresh discards Flat merge proof; its next bounded
-advance rebuilds the scratch bank and starts over. Generic comparison
-entrypoints cannot supply or replace its completed proof.
+semantic workspace. It derives the original key tuples, proves strict-subset
+membership with bounded descendant admission, and retains the right head
+when the left keys are a subset. Equal-size operands instead prove exact
+equality of the complete original key tuples through that same bounded
+workspace before any raw tuple substitution. Its original source receipts
+reject operand substitution. A scoped mutable workspace loan into actual
+collection checks the original sources and every admitted comparison role,
+then refreshes from that collector's rewritten buffer in its allocation-free
+commit. Minor, Full, Hibernate, deferred collection and retired Area copying
+preserve completed and in-flight comparisons this way. Signal-fold term
+construction carries the same loan through its original moving or tail-publication commit. Native mailbox builds with reference events, owned
+message imports and fused owned payload recipes carry it through their
+existing reservation and commit boundaries as well, so repeated arrivals
+cannot discard a yielded merge's work. Public raw-slice refresh discards
+Flat merge proof; its next bounded advance rebuilds the scratch bank and
+starts over. Generic comparison entrypoints cannot supply or replace its
+completed proof.
 Cached object locations check the existing canonical identity entry before
 field, loader, byte, header and hash reads. An admitted object child has an
 object-qualified value location, so changing its root to a scalar cannot
@@ -310,17 +318,18 @@ the exact edge before accepting either pending role. Logical seed aliases and
 scalar snapshot roles retain their own source contracts. Direct HAMT sorting derives its initial key
 locations from the immutable entry checkpoints, using the existing scalar
 checkpoint or admitted object role rather than trusting a changed bank slot.
-For equal key sets, a literal-left, nonliteral-right keys tuple permits the
-private final graft selected by OTP `erl_map.c::flatmap_merge`. The exact Area
-binding is co-aged with the target before its keys field changes. Young-index
-search is resumable. Ordinary replacement preserves the existing Young-index
-order and appends imports after it, so the cursor keeps its position. The
-existing collection layout generation resets only that cursor when GC changes
-the index. A private Young-order revision likewise resets the cursor if another
-merge's removal moves an unexamined binding behind it. Revision overflow refuses
-before mutation; the commit leaves the layout generation that qualifies retained
-Fragment spans unchanged. Ordinary replacement preserves this revision with the
-existing index.
+For exactly corresponding original key tuples, a literal-left, nonliteral-
+right keys tuple permits the private final graft selected by OTP
+`erl_map.c::flatmap_merge`. The exact Area binding is co-aged with the
+target before its keys field changes. Young-index search is resumable.
+Ordinary replacement preserves the existing Young-index order and appends
+imports after it, so the cursor keeps its position. The existing collection
+layout generation resets only that cursor when GC changes the index. A
+private Young-order revision likewise resets the cursor if another merge's
+removal moves an unexamined binding behind it. Revision overflow refuses
+before mutation; the commit leaves the layout generation that qualifies
+retained Fragment spans unchanged. Ordinary replacement preserves this
+revision with the existing index.
 Publication changes neither binding identity nor ordinary allocation
 stock. Abandoned owned keys remain occupied until collection.
 The read projection used by `erts_internal:map_to_tuple_keys/1` returns this

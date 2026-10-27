@@ -3103,6 +3103,67 @@ enum PreparedTermBuildValue {
     Node(usize),
 }
 
+/// Resolve only immediate atom keys before either Flat writer stages words.
+/// Reorder the actual recipe pairs so cold-slot remapping follows the same
+/// value associations after fitting publication chooses reusable slots.
+fn normalize_term_build_flat_atoms(
+    plan: &mut PreparedTermBuild,
+    roots: &[ExecutionWord],
+    imported: &[ExecutionWord],
+) -> Result<(), RegionSetTermBuildRejection> {
+    let atom = |value: usize| -> Result<Option<u64>, RegionSetTermBuildRejection> {
+        let word = match plan.values.get(value) {
+            Some(PreparedTermBuildValue::Inline(word)) => Some(*word),
+            Some(PreparedTermBuildValue::ExistingRoot(ordinal)) => Some(
+                *roots
+                    .get(*ordinal)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            ),
+            Some(PreparedTermBuildValue::ImportedRole(ordinal)) => Some(
+                *imported
+                    .get(*ordinal)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            ),
+            Some(PreparedTermBuildValue::Node(_)) => None,
+            None => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+        };
+        Ok(word
+            .filter(|word| matches!(word.decode(), Ok(DecodedExecutionWord::Atom(_))))
+            .map(ExecutionWord::raw))
+    };
+    for node in &mut plan.nodes {
+        let TermBuildNode::FlatMap { children, .. } = node else {
+            continue;
+        };
+        let (pairs, remainder) = children.as_chunks_mut::<2>();
+        if !remainder.is_empty() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let mut start = None;
+        let mut end = 0;
+        for (index, pair) in pairs.iter().enumerate() {
+            if atom(pair[0])?.is_some() {
+                if start.is_some() && end != index {
+                    return Err(RegionSetTermBuildRejection::FlatMapKeyOrder);
+                }
+                start.get_or_insert(index);
+                end = index + 1;
+            }
+        }
+        if let Some(start) = start {
+            // Atoms are immediate and stable across owner movement. OTP's
+            // erts_cmp_flatmap_keys uses their encoded registry order here;
+            // compound keys continue to use exact semantic term order.
+            pairs[start..end].sort_unstable_by_key(|pair| {
+                atom(pair[0])
+                    .expect("the complete atom run was qualified before sorting")
+                    .expect("the selected run contains only immediate atoms")
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Immutable pin and inert window facts for the prepared source. The pin
 /// prevents backing-identity reuse until qualification; it cannot name a
 /// resident locus or create a carrier slot.
@@ -12936,6 +12997,7 @@ impl RegionSetOwner {
         replacement_old_binary_words: usize,
     ) -> Result<PreparedRegionSetTermBuild, RegionSetTermBuildRejection> {
         let source = LiveB5Source::open(self).map_err(map_term_build_relocation_rejection)?;
+        normalize_term_build_flat_atoms(&mut plan, existing_roots, &[])?;
         let new_placement = match plan.message_purpose {
             TermBuildMessagePurpose::Ordinary => HeapObjectPlacement::Heap,
             TermBuildMessagePurpose::Incoming(None) => HeapObjectPlacement::Fragment,
@@ -17865,6 +17927,7 @@ fn initialize_term_build_nodes(
     faults: &RelocationFaultSelector,
     work: &mut B5RelocationWork,
 ) -> Result<ExecutionWord, RegionSetTermBuildRejection> {
+    normalize_term_build_flat_atoms(plan, existing_roots, imported_module_literals)?;
     // The sole fused caller validates every payload while preparing record
     // kinds before opening this draft. Remaining nodes keep their plan guards.
     for node_index in 0..plan.nodes.len() {

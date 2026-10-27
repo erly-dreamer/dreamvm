@@ -5327,3 +5327,143 @@ fn selected_large_map_build_yields_inside_hashes_and_route_placement() {
     assert!(matches!(plan.nodes[map], TermBuildNode::HamtMap { .. }));
     assert!(plan.direct_starts.iter().any(|start| start.is_private()));
 }
+
+#[test]
+fn flat_birth_normalizes_resolved_atom_run_with_paired_cold_values() {
+    let domain = Domain::new();
+    let z = Atom::from_utf8(b"zz_flat_birth_resolved").unwrap();
+    let a = Atom::from_utf8(b"aa_flat_birth_resolved").unwrap();
+    let z_index = atom_registry::intern_atom(&z).index();
+    let a_index = atom_registry::intern_atom(&a).index();
+    assert!(z_index < a_index);
+    for fitting in [false, true] {
+        for (imported, staged) in [(false, false), (true, false), (false, true)] {
+            let mut owner = if fitting {
+                RegionSetOwner::build(
+                    &domain.lease,
+                    FreshB5Input {
+                        young: direct_input_with_capacity(0, 128, DirectStartShape::Cons),
+                        old: FreshDirectInput::empty(),
+                        resident_descriptors: vec![Some(float(1.0)), Some(float(2.0))]
+                            .into_boxed_slice(),
+                        descriptor_capacity: 2,
+                    },
+                )
+                .unwrap()
+            } else {
+                RegionSetOwner::build_empty(&domain.lease).unwrap()
+            };
+            if fitting {
+                owner
+                    .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut [])
+                    .unwrap();
+                assert_eq!(owner.live_header().unwrap().free_cold_slots.len(), 2);
+            }
+            let before = owner.owner_identity().unwrap();
+            let roots = [
+                ExecutionWord::atom(a_index).unwrap(),
+                ExecutionWord::atom(z_index).unwrap(),
+            ];
+            let plan = PreparedTermBuildPlan::build(2, |builder, roots| {
+                let (a, z) = if staged {
+                    (builder.atom(a.clone())?, builder.atom(z.clone())?)
+                } else {
+                    (
+                        builder.existing(roots.get(0).unwrap())?,
+                        builder.existing(roots.get(1).unwrap())?,
+                    )
+                };
+                let number = builder.small(-1)?;
+                let empty = builder.tuple(&[])?;
+                let av = builder.float(11.5)?;
+                let zv = builder.float(22.5)?;
+                let other = builder.small(33)?;
+                let map = builder.canonical_map_from_destination_ordered_roots(&[
+                    (number, other),
+                    (a, av),
+                    (z, zv),
+                    (empty, other),
+                ])?;
+                builder.select_result(map)
+            })
+            .unwrap();
+            let map = if imported {
+                let plan = plan
+                    .prepare_same_vm_owned_term_term_build(
+                        vec![
+                            OwnedTerm::portable_atom(a.clone()),
+                            OwnedTerm::portable_atom(z.clone()),
+                        ],
+                        |atom| {
+                            Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+                        },
+                    )
+                    .unwrap();
+                owner
+                    .install_prepared_same_vm_owned_term_term_build(
+                        &domain.lease,
+                        Box::new([]),
+                        plan,
+                        RegionSetFragmentInstallVHeapBase::default(),
+                    )
+                    .unwrap()
+                    .exported_root
+            } else {
+                let plan = plan
+                    .prepare_same_vm_process_term_build(
+                        |atom| {
+                            Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+                        },
+                        TermBuildRootMap::from_complete_inventory_ordinals(2, Box::new([0, 1]))
+                            .unwrap(),
+                    )
+                    .unwrap();
+                owner
+                    .install_prepared_term_build(
+                        &domain.lease,
+                        Box::new(roots),
+                        RegionSetFragmentInstallVHeapBase::default(),
+                        plan,
+                    )
+                    .unwrap()
+                    .exported_root
+            };
+            assert_eq!(owner.owner_identity().unwrap() == before, fitting);
+            let keys = owner
+                .map_update_direct_flat_shape(map)
+                .unwrap()
+                .unwrap()
+                .keys_tuple;
+            for (index, expected) in [(1, roots[1]), (2, roots[0])] {
+                let mut key = ExecutionWord::nil();
+                assert!(
+                    owner
+                        .project_owner_tuple_element_into(keys, index, &mut key)
+                        .unwrap()
+                );
+                assert_eq!(key, expected);
+            }
+            let mut seen = 0;
+            owner
+                .with_owner_term_ref(map, |map| {
+                    map.visit_map_entries(|key, value| {
+                        if let Some(atom) = key.as_atom().unwrap() {
+                            let expected = if atom == a {
+                                11.5
+                            } else {
+                                assert_eq!(atom, z);
+                                22.5
+                            };
+                            assert_eq!(value.exact_f64().unwrap(), Some(expected));
+                            seen += 1;
+                        }
+                        true
+                    })
+                    .unwrap();
+                })
+                .unwrap();
+            assert_eq!(seen, 2);
+            owner.close();
+        }
+    }
+}

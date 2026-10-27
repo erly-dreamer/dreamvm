@@ -973,6 +973,7 @@ impl RegionSetOwner {
             None
         };
         let imported_roots = imported.map_or(&[][..], |imported| imported.roots);
+        normalize_term_build_flat_atoms(plan, roots, imported_roots)?;
         let young_end = descriptor
             .young_len
             .checked_add(plan.direct_words)

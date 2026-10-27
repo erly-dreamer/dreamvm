@@ -3167,7 +3167,6 @@ impl RegionSetOwner {
                         .module_literal_map_lineage()
                         .and_then(|lineage| lineage.flat_order(object.root))
                 });
-                let key_order = plan.flat_key_order(object.root);
                 for field_index in 0..fields.len() {
                     let selected = if let Some(order) = flat_order
                         && field_index != 0
@@ -3175,10 +3174,6 @@ impl RegionSetOwner {
                         order
                             .get(field_index - 1)
                             .and_then(|index| index.checked_add(1))
-                            .ok_or(FragmentHeapCopyRejection::InvalidReference)?
-                    } else if let Some(order) = key_order {
-                        *order
-                            .get(field_index)
                             .ok_or(FragmentHeapCopyRejection::InvalidReference)?
                     } else {
                         field_index

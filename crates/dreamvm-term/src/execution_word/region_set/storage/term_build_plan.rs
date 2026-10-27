@@ -2479,7 +2479,7 @@ impl PreparedTermBuildPlan {
             };
         }
         let Self {
-            values: staged_values,
+            values: _,
             cohort_outputs,
             mut nodes,
             root,
@@ -2492,25 +2492,6 @@ impl PreparedTermBuildPlan {
             young_binary_words,
             _thread_bound: _,
         } = self;
-        // Neutral atom maps stage lexical names. Publication uses the same
-        // resolved registry order as loaded and detached runtime flat maps.
-        // All fallible admission has finished, so refusal still returns the
-        // unchanged plan; sort pairs in their existing storage without a copy.
-        for node in &mut nodes {
-            if let TermBuildNode::FlatMap { children, .. } = node {
-                let (pairs, remainder) = children.as_chunks_mut::<2>();
-                debug_assert!(remainder.is_empty());
-                if pairs
-                    .iter()
-                    .all(|pair| matches!(staged_values[pair[0]], TermBuildValue::Atom(_)))
-                {
-                    pairs.sort_unstable_by_key(|pair| match values[pair[0]] {
-                        PreparedTermBuildValue::Inline(word) => word.raw(),
-                        _ => unreachable!("a staged atom resolves to one inline atom word"),
-                    });
-                }
-            }
-        }
         // All shape and storage admission precedes this in-place finalization.
         // Generated definitions keep ordinary tuple nodes; only their payload
         // order changes once the destination VM's atom indices are known.

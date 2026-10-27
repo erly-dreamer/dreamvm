@@ -5913,3 +5913,116 @@ fn draft_rollback_contains_real_descriptor_and_nested_fragment_panics() {
     DRAFT_RECORD_DROP_PANIC.with(|selected| assert!(selected.borrow().is_none()));
     failure.owner.close();
 }
+
+#[test]
+fn copied_flat_atom_order_preserves_independently_rooted_keys_tuple() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let z = atom_registry::intern_atom(&Atom::from_utf8(b"zz_copied_flat_alias").unwrap()).index();
+    let a = atom_registry::intern_atom(&Atom::from_utf8(b"aa_copied_flat_alias").unwrap()).index();
+    assert!(z < a);
+    for fitting in [false, true] {
+        let proof = execution_word_proof();
+        let segment = SegmentId::new(1).unwrap();
+        let keys_offset = WordOffset::new(0).unwrap();
+        let map_offset = WordOffset::new(3).unwrap();
+        let structural = proof.structural_fragment_segment(
+            segment,
+            WordCount::new(8).unwrap(),
+            vec![
+                proof.fragment_header(ObjectKind::Tuple, 2).unwrap(),
+                proof.fragment_atom(a).unwrap(),
+                proof.fragment_atom(z).unwrap(),
+                proof.fragment_header(ObjectKind::FlatMap, 4).unwrap(),
+                FragmentStorageWord::from_region_set_scalar(2),
+                proof.fragment_local(FragmentReferenceKind::Boxed, segment, keys_offset),
+                proof.fragment_small(11).unwrap(),
+                proof.fragment_small(22).unwrap(),
+            ],
+            vec![
+                proof.fragment_object_start(keys_offset, FragmentObjectShape::Tuple),
+                proof.fragment_object_start(map_offset, FragmentObjectShape::FlatMap),
+            ],
+        );
+        let roots = [map_offset, keys_offset, keys_offset]
+            .map(|offset| proof.fragment_root_location(FragmentRootShape::Boxed, segment, offset));
+        let (storage, _) = proof
+            .fragment_storage_seal_candidate(vec![structural], roots.to_vec())
+            .seal()
+            .unwrap()
+            .into_parts();
+        let fragment = fragments
+            .fragment_domain
+            .begin_local(
+                storage,
+                fragments.fragment_domain.empty_local_manifest().unwrap(),
+            )
+            .unwrap()
+            .seal()
+            .unwrap();
+        let owner = if fitting {
+            RegionSetOwner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young: direct_input_with_capacity(0, 128, DirectStartShape::Cons),
+                    old: FreshDirectInput::empty(),
+                    resident_descriptors: Box::new([]),
+                    descriptor_capacity: 0,
+                },
+            )
+            .unwrap()
+        } else {
+            RegionSetOwner::build_empty(&domain.lease).unwrap()
+        };
+        let identity = owner.owner_identity().unwrap();
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let success = owner
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .unwrap_or_else(|failure| panic!("copy failed: {:?}", failure.rejection));
+        let owner = success.owner;
+        assert_eq!(owner.owner_identity().unwrap() == identity, fitting);
+        let [map, tuple, alias] = success.exported_roots.as_ref() else {
+            panic!("original roots")
+        };
+        assert_eq!(tuple, alias);
+        let keys = owner
+            .map_update_direct_flat_shape(*map)
+            .unwrap()
+            .unwrap()
+            .keys_tuple;
+        assert_ne!(keys, *tuple);
+        for (root, expected) in [(keys, [z, a]), (*tuple, [a, z])] {
+            for (index, atom) in expected.into_iter().enumerate() {
+                let mut word = ExecutionWord::nil();
+                assert!(
+                    owner
+                        .project_owner_tuple_element_into(root, index, &mut word)
+                        .unwrap()
+                );
+                assert_eq!(word, ExecutionWord::atom(atom).unwrap());
+            }
+        }
+        let mut seen = 0;
+        owner
+            .with_owner_term_ref(*map, |map| {
+                map.visit_map_entries(|key, value| {
+                    let atom = key.as_atom().unwrap().unwrap();
+                    let expected = if atom.as_str() == "aa_copied_flat_alias" {
+                        11
+                    } else {
+                        assert_eq!(atom.as_str(), "zz_copied_flat_alias");
+                        22
+                    };
+                    assert_eq!(value.as_small(), Some(expected));
+                    seen += 1;
+                    true
+                })
+                .unwrap()
+            })
+            .unwrap();
+        assert_eq!(seen, 2);
+        owner.close();
+    }
+}

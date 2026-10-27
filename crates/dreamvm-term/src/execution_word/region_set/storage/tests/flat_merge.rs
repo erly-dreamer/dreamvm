@@ -1608,7 +1608,7 @@ fn flat_merge_retained_fragment_binding_ages_with_heap_alias_and_releases() {
                 [inventory[0], inventory[1]],
                 &mut live_merge,
                 &mut live_bank,
-                1,
+                2,
             );
             inventory.extend_from_slice(&live_bank);
             let bank_end = inventory.len();
@@ -1628,7 +1628,7 @@ fn flat_merge_retained_fragment_binding_ages_with_heap_alias_and_releases() {
             );
             assert!(failed.is_err());
             assert_eq!(owner_projection_state(&owner), before);
-            assert_eq!(live_merge.flat_merge.as_ref().unwrap().next_key, 1);
+            assert_eq!(live_merge.flat_merge.as_ref().unwrap().next_key, 2);
             literal_area_scan::visit_fragment_allocations(
                 &LiveB5Source::open(&owner).unwrap(),
                 &spans[0],
@@ -1651,7 +1651,7 @@ fn flat_merge_retained_fragment_binding_ages_with_heap_alias_and_releases() {
                 )
                 .unwrap();
             spans = copied.retained_fragment_spans;
-            assert_eq!(live_merge.flat_merge.as_ref().unwrap().next_key, 1);
+            assert_eq!(live_merge.flat_merge.as_ref().unwrap().next_key, 2);
             live_bank = inventory[3..].to_vec();
             assert!(finish(
                 &mut owner,
@@ -1717,7 +1717,12 @@ fn flat_merge_state_admission_refusal_and_custody_preserve_original_progress() {
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let mut roots = Vec::new();
     append_canonical_direct_map(&mut owner, &domain, &mut roots, &[(1, 1), (2, 2)]);
-    append_canonical_direct_map(&mut owner, &domain, &mut roots, &[(1, 11), (2, 22)]);
+    append_canonical_direct_map(
+        &mut owner,
+        &domain,
+        &mut roots,
+        &[(1, 11), (2, 22), (3, 33)],
+    );
     let maps = [roots[0], roots[1]];
     let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
     let mut bank = Vec::new();
@@ -2165,4 +2170,85 @@ fn flat_merge_compound_key_query_keeps_its_descendant_roots_through_gc() {
         }
     }
     panic!("compound Flat merge did not complete")
+}
+
+#[test]
+fn flat_merge_equal_key_set_with_different_physical_tuple_cannot_graft() {
+    let domain = Domain::new();
+    let literal = EtfTerm::Map(vec![
+        (EtfTerm::SmallInteger(1), EtfTerm::SmallInteger(10)),
+        (EtfTerm::SmallInteger(2), EtfTerm::SmallInteger(20)),
+    ]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    cohort
+        .resident_literal_area()
+        .unwrap()
+        .enable_admission()
+        .unwrap();
+    let capability = cohort.lexical_semantic_capability();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let mut roots = Vec::new();
+    append_canonical_direct_map(&mut owner, &domain, &mut roots, &[(1, 11), (2, 22)]);
+    let imported = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            roots.clone().into_boxed_slice(),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    if let Some(rewritten) = imported.rewritten_existing_roots {
+        roots = rewritten.into_vec();
+    }
+    let maps = [imported.exported_roots[0], roots[0]];
+    let keys = owner
+        .map_update_direct_flat_shape(maps[1])
+        .unwrap()
+        .unwrap()
+        .keys_tuple;
+    let source = LiveB5Source::open(&owner).unwrap();
+    let DecodedExecutionWord::Direct(reference) = keys.decode().unwrap() else {
+        unreachable!()
+    };
+    let (space, index, _) = source
+        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    // Reproduce an older producer's physical tuple mismatch without modifying
+    // the value fields. Equal key membership cannot authorize this raw graft.
+    owner
+        .core
+        .as_deref_mut()
+        .unwrap()
+        .direct_mut(space)
+        .words
+        .swap(index + 1, index + 2);
+    let before = owner_projection_state(&owner);
+    let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+    let mut bank = Vec::new();
+    assert!(!finish(
+        &mut owner,
+        &domain,
+        &capability,
+        maps,
+        &mut workspace,
+        &mut bank,
+        1
+    ));
+    assert_eq!(owner_projection_state(&owner), before);
+    assert_eq!(
+        owner
+            .map_update_direct_flat_shape(maps[1])
+            .unwrap()
+            .unwrap()
+            .keys_tuple,
+        keys
+    );
+    owner.close();
 }

@@ -25,6 +25,7 @@ run() ->
     Mb = #{2 => 200, 3 => 300, 4 => 400},
     [
         {iterator_contract, iterator_contract()},
+        {flat_merge_physical_order, flat_merge_physical_order()},
         %% Duplicate keys cross merge runs, including distinct numeric keys.
         {from_list_reverse_duplicates,
          begin
@@ -252,3 +253,40 @@ constructor_nested_hybrid() ->
         lists:all(fun(K) -> maps:get(K, Built) =:= last andalso
                            maps:get(K, Common) =:= common andalso
                            maps:get(K, Merged) =:= right end, Keys).
+
+%% OTP uses atom registry order for top-level Flat keys. A literal tuple and
+%% a runtime constructor must agree before a raw tuple graft can be valid.
+flat_merge_physical_order() ->
+    Flags = #{strategy => one_for_one, intensity => 1,
+              period => 5, auto_shutdown => never},
+    Intensity = erlang:system_info(schedulers_online) + 17,
+    Runtime = maps:from_list([{strategy, one_for_all}, {intensity, Intensity},
+                              {period, 13}, {auto_shutdown, any_significant}]),
+    true = flat_merge_physical_order(Flags, Runtime, Intensity),
+    Mixed = #{-1 => before_atoms, strategy => one_for_one, intensity => 1,
+              period => 5, auto_shutdown => never, {} => after_atoms},
+    MixedRuntime = maps:from_list([{{}, after_runtime}, {period, 13},
+                                   {strategy, one_for_all}, {-1, before_runtime},
+                                   {auto_shutdown, any_significant}, {intensity, Intensity}]),
+    flat_merge_physical_order(Mixed, MixedRuntime, Intensity).
+
+flat_merge_physical_order(Left, Right, Intensity) ->
+    LiteralKeys = erts_internal:map_to_tuple_keys(Left),
+    RuntimeKeys = erts_internal:map_to_tuple_keys(Right),
+    true = LiteralKeys =:= RuntimeKeys,
+    Expected = lists:sort(maps:to_list(Right)),
+    Result = maps:merge(Left, Right),
+    true = erts_debug:same(Result, Right),
+    true = erts_debug:same(LiteralKeys, erts_internal:map_to_tuple_keys(Result)),
+    true = Result =:= Right,
+    Expected = lists:sort(maps:to_list(Result)),
+    Expected = maps:to_list(maps:iterator(Result, ordered)),
+    one_for_all = maps:get(strategy, Result),
+    Intensity = maps:get(intensity, Result),
+    13 = maps:get(period, Result),
+    any_significant = maps:get(auto_shutdown, Result),
+    Updated = maps:put(strategy, rest_for_one, Result),
+    rest_for_one = maps:get(strategy, Updated),
+    one_for_all = maps:get(strategy, Result),
+    false = maps:is_key(period, maps:remove(period, Updated)),
+    true.

@@ -367,7 +367,8 @@ impl RegionSetOwner {
             return Ok(RegionSetFlatMapMergeReuseStep::Reused);
         }
         let mut work = 0;
-        if !merge.key_selected {
+        let equal_size = merge.counts[0] == merge.counts[1];
+        if !equal_size && !merge.key_selected {
             if bank.len() != 3 || !workspace.is_clear() {
                 return Err(Rejection::RoleMismatch.into());
             }
@@ -380,7 +381,7 @@ impl RegionSetOwner {
             }
             merge.key_selected = true;
             work = 1;
-        } else {
+        } else if !equal_size {
             let mut expected = ExecutionWord::nil();
             if !self
                 .project_owner_tuple_element_into(bank[0], merge.next_key, &mut expected)
@@ -394,7 +395,26 @@ impl RegionSetOwner {
             workspace.flat_merge = Some(merge);
             return Ok(pending(work));
         }
-        let key = bank[2];
+        // OTP's raw literal-tuple substitution requires equal key tuples,
+        // including their physical sequence. Equal key sets alone cannot
+        // authorize replacing the tuple over the original right values.
+        let (purpose, left, left_role, right, right_role) = if equal_size {
+            (
+                PreparedLexicalSemanticPurpose::ExactEquality,
+                bank[0],
+                2,
+                bank[1],
+                3,
+            )
+        } else {
+            (
+                PreparedLexicalSemanticPurpose::MapMembership,
+                maps[1],
+                1,
+                bank[2],
+                4,
+            )
+        };
         let result = self.with_yielding_semantic_pair_loan(|loan| {
             loan.advance_lexical_with_resident_root_bank(
                 lease,
@@ -403,12 +423,12 @@ impl RegionSetOwner {
                 maps,
                 bank,
                 capability,
-                PreparedLexicalSemanticPurpose::MapMembership,
-                PreparedLexicalSemanticOperandRef::Resident(maps[1]),
-                Some(1),
+                purpose,
+                PreparedLexicalSemanticOperandRef::Resident(left),
+                Some(left_role),
                 None,
-                PreparedLexicalSemanticOperandRef::Resident(key),
-                Some(4),
+                PreparedLexicalSemanticOperandRef::Resident(right),
+                Some(right_role),
                 None,
                 work_budget - work,
                 |_| true,
@@ -428,6 +448,16 @@ impl RegionSetOwner {
             Err(failure) => return Err(failure),
         };
         match step.progress {
+            Progress::Ready { equal, .. } if equal_size => {
+                workspace.clear();
+                if !equal {
+                    return Ok(RegionSetFlatMapMergeReuseStep::NotReusable);
+                }
+                bank.truncate(3);
+                merge.next_key = merge.counts[0];
+                workspace.flat_merge = Some(merge);
+                Ok(pending(step.work))
+            }
             Progress::ReadyMembership { selected: None, .. } => {
                 workspace.clear();
                 Ok(RegionSetFlatMapMergeReuseStep::NotReusable)
