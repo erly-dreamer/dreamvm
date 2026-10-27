@@ -313,7 +313,7 @@ use super::super::{
     OwnedTermVisitCursorRejection,
 };
 use crate::otp_hamt::{
-    Entry as OtpHamtEntry, MapKeyHash64, MapKeyHasher64, OtpHamtAllocationIdentity,
+    Entry as OtpHamtEntry, MapKeyHash64, MapKeyHasher64,
     OtpHamtConsumingVisitor, OtpHamtCursorCheckpoint, OtpHamtError, OtpHamtMap,
     OtpHamtPhysicalEvent, OtpHamtQueryRoute, OtpHamtTopologyRewriteMemo,
 };
@@ -6404,62 +6404,12 @@ struct PreparedB5Relocation {
     retirement: B5RetirementPlan,
 }
 
-// These keys name immutable Stores retained by the original, quiescent
-// collection owner. Relocation copies the same Store Arc into the candidate;
-// deferred resumption requires that original owner generation and roots.
-// The receipts retain no Store and expire with this preparation.
-#[derive(Default)]
-struct B5CollectionLeaseTotals {
-    successful: HashMap<usize, PersistentMapExternalLeaseObservation>,
-    #[cfg(all(test, feature = "collection-lease-observation"))]
-    reserve_allocation_calls: u64,
-    #[cfg(all(test, feature = "collection-lease-observation"))]
-    initial_capacity: usize,
-}
-
-impl B5CollectionLeaseTotals {
-    fn observe(
-        &mut self,
-        store: &PersistentMapStore,
-    ) -> Result<PersistentMapExternalLeaseObservation, B5RelocationRejection> {
-        let identity = std::ptr::from_ref(store).addr();
-        if let Some(observation) = self.successful.get(&identity) {
-            return Ok(*observation);
-        }
-        let observation = store
-            .external_lease_census()
-            .map_err(B5RelocationRejection::PersistentMap)?
-            .observation;
-        #[cfg(all(test, feature = "collection-lease-observation"))]
-        let allocations_before = dreamvm_alloc::thread_allocations();
-        #[cfg(all(test, feature = "collection-lease-observation"))]
-        let reserve =
-            dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Other, || {
-                self.successful.try_reserve(1)
-            });
-        #[cfg(not(all(test, feature = "collection-lease-observation")))]
-        let reserve = self.successful.try_reserve(1);
-        reserve.map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-        #[cfg(all(test, feature = "collection-lease-observation"))]
-        {
-            self.reserve_allocation_calls +=
-                dreamvm_alloc::thread_allocations() - allocations_before;
-            if self.initial_capacity == 0 {
-                self.initial_capacity = self.successful.capacity();
-            }
-        }
-        self.successful.insert(identity, observation);
-        Ok(observation)
-    }
-}
-
 struct PreparedB5CollectionTrace {
     generation: RegionOwnerGeneration,
     descriptor: CanonicalDescriptor,
     mode: B5CollectionMode,
     minor_roots: Vec<ExecutionWord>,
     reachability: B5Reachability,
-    lease_totals: B5CollectionLeaseTotals,
     excluded: RegionSetCollectionExcludedReachability,
     // Exact source projections retained as scalars after admission. Collection
     // sizing keeps every marked family charge; committed occupancy keeps the
@@ -21197,23 +21147,20 @@ fn map_persistent_binding_copy_rejection(
 type PreparedB5ReachabilityTrace = (
     B5Reachability,
     BuildVec<(ExecutionWord, RelocationWordLocation)>,
-    DetachSet<OtpHamtAllocationIdentity>,
     usize,
 );
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "the checked trace retains one collection-local lease receipt table across phases"
+    reason = "the trace carries its bounded queue and source-qualified roots"
 )]
 fn extend_b5_reachability(
     source: &LiveB5Source<'_>,
     reachability: &mut B5Reachability,
     pending: &mut BuildVec<(ExecutionWord, RelocationWordLocation)>,
     cursor: &mut usize,
-    origin_allocations: &mut DetachSet<OtpHamtAllocationIdentity>,
     traversal_bound: usize,
     roots: impl IntoIterator<Item = (ExecutionWord, RelocationWordLocation)>,
-    mut lease_totals: Option<&mut B5CollectionLeaseTotals>,
 ) -> Result<(), B5RelocationRejection> {
     let mut private_map_work = BuildVec::new_in(pending.allocator().clone());
     for (word, location) in roots {
@@ -21679,10 +21626,8 @@ fn extend_b5_private_map_roots(
     reachability: &mut B5Reachability,
     pending: &mut BuildVec<(ExecutionWord, RelocationWordLocation)>,
     cursor: &mut usize,
-    origin_allocations: &mut DetachSet<OtpHamtAllocationIdentity>,
     traversal_bound: usize,
     roots: impl IntoIterator<Item = (DirectSpace, usize)>,
-    lease_totals: Option<&mut B5CollectionLeaseTotals>,
 ) -> Result<(), B5RelocationRejection> {
     let mut private_map_work = BuildVec::new_in(pending.allocator().clone());
     for (space, start) in roots {
@@ -21722,10 +21667,8 @@ fn extend_b5_private_map_roots(
         reachability,
         pending,
         cursor,
-        origin_allocations,
         traversal_bound,
         core::iter::empty(),
-        lease_totals,
     )
 }
 

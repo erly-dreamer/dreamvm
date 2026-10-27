@@ -813,7 +813,6 @@ impl RegionSetOwner {
         };
         let mut existing_literals = None;
         let mut existing_totals = None;
-        let mut lease_totals = B5CollectionLeaseTotals::default();
         let (reachability, excluded, retained_fragment_starts, retained_fragment_cold) =
             match excluded_selection {
                 None => (
@@ -822,7 +821,6 @@ impl RegionSetOwner {
                         traced_roots,
                         mode,
                         &minor_private_map_roots,
-                        &mut lease_totals,
                     )?,
                     RegionSetCollectionExcludedReachability::default(),
                     Vec::new(),
@@ -842,7 +840,7 @@ impl RegionSetOwner {
                         }
                     }
                     let literal_marks = literal_reachability_marks(&source)?;
-                    let (mut reachability, mut pending, mut origins, traversal_bound) =
+                    let (mut reachability, mut pending, traversal_bound) =
                         new_b5_reachability_trace(
                             &source,
                             traced_roots
@@ -863,7 +861,6 @@ impl RegionSetOwner {
                         &mut reachability,
                         &mut pending,
                         &mut cursor,
-                        &mut origins,
                         traversal_bound,
                         roots
                             .iter()
@@ -871,7 +868,6 @@ impl RegionSetOwner {
                             .enumerate()
                             .filter(|(index, _)| !selection.contains(*index))
                             .map(|(index, word)| (word, RelocationWordLocation::Root(index))),
-                        Some(&mut lease_totals),
                     )?;
                     let ordinary = b5_reachability_totals(
                         &source,
@@ -888,7 +884,6 @@ impl RegionSetOwner {
                         &mut reachability,
                         &mut pending,
                         &mut cursor,
-                        &mut origins,
                         traversal_bound,
                         roots
                             .iter()
@@ -896,7 +891,6 @@ impl RegionSetOwner {
                             .enumerate()
                             .filter(|(index, _)| selection.contains(*index))
                             .map(|(index, word)| (word, RelocationWordLocation::Root(index))),
-                        Some(&mut lease_totals),
                     )?;
                     // The selected off-heap carrier owns its whole original
                     // hfrag, including unreachable garbage. Attribute those
@@ -905,7 +899,6 @@ impl RegionSetOwner {
                     let (retained_direct, retained_cold) = extend_retained_fragment_reachability(
                         &source,
                         &mut reachability,
-                        &mut lease_totals,
                         fragments,
                     )?;
                     let with_excluded = b5_reachability_totals(
@@ -925,33 +918,27 @@ impl RegionSetOwner {
                             &mut reachability,
                             &mut pending,
                             &mut cursor,
-                            &mut origins,
                             traversal_bound,
                             traced_roots[roots.len()..].iter().copied().enumerate().map(
                                 |(index, word)| {
                                     (word, RelocationWordLocation::Root(roots.len() + index))
                                 },
                             ),
-                            Some(&mut lease_totals),
                         )?;
                         extend_b5_private_map_roots(
                             &source,
                             &mut reachability,
                             &mut pending,
                             &mut cursor,
-                            &mut origins,
                             traversal_bound,
                             minor_private_map_roots.iter().copied(),
-                            Some(&mut lease_totals),
                         )?;
                         extend_implicit_old_cold_reachability(
                             &source,
                             &mut reachability,
                             &mut pending,
                             &mut cursor,
-                            &mut origins,
                             traversal_bound,
-                            Some(&mut lease_totals),
                         )?;
                     }
                     if matches!(mode, B5CollectionMode::Full | B5CollectionMode::Hibernate) {
@@ -972,7 +959,6 @@ impl RegionSetOwner {
             mode,
             minor_roots,
             reachability,
-            lease_totals,
             excluded,
             marked_geometry: existing_totals
                 .map(B5ReachabilityTotals::marked_geometry)
@@ -1243,12 +1229,10 @@ impl RegionSetOwner {
             &rewritten_all_roots,
             mode,
             &candidate_private_map_roots,
-            &mut trace.lease_totals,
         )?;
         let _ = extend_retained_fragment_reachability(
             &candidate_source,
             &mut candidate_reachability,
-            &mut trace.lease_totals,
             &retained_fragment_spans,
         )?;
         if !candidate_reachability.is_complete(&candidate_source)?
@@ -2030,7 +2014,6 @@ pub(super) fn trace_b5_reachability_charging_descriptor_suffix(
         first_charged_descriptor,
         B5CollectionMode::Preserve,
         None,
-        None,
     )
 }
 
@@ -2039,14 +2022,12 @@ fn trace_b5_collection_reachability(
     roots: &[ExecutionWord],
     mode: B5CollectionMode,
     private_map_roots: &[(DirectSpace, usize)],
-    lease_totals: &mut B5CollectionLeaseTotals,
 ) -> Result<B5Reachability, B5RelocationRejection> {
     trace_b5_reachability_inner(
         source,
         roots,
         0,
         mode,
-        Some(lease_totals),
         Some(private_map_roots),
     )
 }
@@ -2058,7 +2039,6 @@ fn trace_b5_collection_reachability(
 fn extend_retained_fragment_reachability(
     source: &LiveB5Source<'_>,
     reachability: &mut B5Reachability,
-    lease_totals: &mut B5CollectionLeaseTotals,
     fragments: &dyn RegionSetRetainedFragmentSource,
 ) -> Result<(Vec<u8>, Vec<u8>), B5RelocationRejection> {
     let count = fragments.retained_fragment_count();
@@ -2141,40 +2121,32 @@ fn extend_retained_fragment_reachability(
     pending
         .try_reserve_exact(traversal_bound)
         .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-    let mut origins =
-        DetachSet::<OtpHamtAllocationIdentity>::with_hasher_in(Default::default(), allocator);
     let mut cursor = 0;
     extend_b5_reachability(
         source,
         reachability,
         &mut pending,
         &mut cursor,
-        &mut origins,
         traversal_bound,
         public_roots,
-        Some(lease_totals),
     )?;
     extend_b5_private_map_roots(
         source,
         reachability,
         &mut pending,
         &mut cursor,
-        &mut origins,
         traversal_bound,
         private_roots,
-        Some(lease_totals),
     )?;
     extend_cold_collection_roots(
         source,
         reachability,
         &mut pending,
         &mut cursor,
-        &mut origins,
         traversal_bound,
         cold_roots,
         HeapObjectAge::Fresh,
         Some(HeapObjectPlacement::Fragment),
-        Some(lease_totals),
     )?;
     Ok((direct_marks, cold_marks))
 }
@@ -2193,7 +2165,6 @@ fn seed_trace_retained_fragments(
     let (direct, cold) = extend_retained_fragment_reachability(
         source,
         &mut trace.reachability,
-        &mut trace.lease_totals,
         fragments,
     )?;
     trace.retained_fragment_starts = direct;
@@ -2254,10 +2225,9 @@ fn trace_b5_reachability_inner(
     roots: &[ExecutionWord],
     first_charged_descriptor: usize,
     mode: B5CollectionMode,
-    mut lease_totals: Option<&mut B5CollectionLeaseTotals>,
     private_map_roots: Option<&[(DirectSpace, usize)]>,
 ) -> Result<B5Reachability, B5RelocationRejection> {
-    let (mut reachability, mut pending, mut origin_allocations, traversal_bound) =
+    let (mut reachability, mut pending, traversal_bound) =
         new_b5_reachability_trace(
             source,
             roots
@@ -2275,14 +2245,12 @@ fn trace_b5_reachability_inner(
         &mut reachability,
         &mut pending,
         &mut cursor,
-        &mut origin_allocations,
         traversal_bound,
         roots
             .iter()
             .copied()
             .enumerate()
             .map(|(index, word)| (word, RelocationWordLocation::Root(index))),
-        lease_totals.as_deref_mut(),
     )?;
     if let Some(private_map_roots) = private_map_roots {
         extend_b5_private_map_roots(
@@ -2290,10 +2258,8 @@ fn trace_b5_reachability_inner(
             &mut reachability,
             &mut pending,
             &mut cursor,
-            &mut origin_allocations,
             traversal_bound,
             private_map_roots.iter().copied(),
-            lease_totals.as_deref_mut(),
         )?;
     }
     if mode == B5CollectionMode::Minor {
@@ -2302,9 +2268,7 @@ fn trace_b5_reachability_inner(
             &mut reachability,
             &mut pending,
             &mut cursor,
-            &mut origin_allocations,
             traversal_bound,
-            lease_totals,
         )?;
     }
     Ok(reachability)
@@ -2315,21 +2279,17 @@ fn extend_implicit_old_cold_reachability(
     reachability: &mut B5Reachability,
     pending: &mut BuildVec<(ExecutionWord, RelocationWordLocation)>,
     cursor: &mut usize,
-    origins: &mut DetachSet<OtpHamtAllocationIdentity>,
     traversal_bound: usize,
-    lease_totals: Option<&mut B5CollectionLeaseTotals>,
 ) -> Result<(), B5RelocationRejection> {
     extend_cold_collection_roots(
         source,
         reachability,
         pending,
         cursor,
-        origins,
         traversal_bound,
         0..source.descriptor.cold_len,
         HeapObjectAge::Old,
         None,
-        lease_totals,
     )
 }
 
@@ -2342,12 +2302,10 @@ fn extend_cold_collection_roots(
     reachability: &mut B5Reachability,
     pending: &mut BuildVec<(ExecutionWord, RelocationWordLocation)>,
     cursor: &mut usize,
-    origins: &mut DetachSet<OtpHamtAllocationIdentity>,
     traversal_bound: usize,
     roots: impl IntoIterator<Item = usize>,
     age: HeapObjectAge,
     placement: Option<HeapObjectPlacement>,
-    mut lease_totals: Option<&mut B5CollectionLeaseTotals>,
 ) -> Result<(), B5RelocationRejection> {
     for index in roots {
         if reachability.descriptors[index] != 0 {
@@ -2362,10 +2320,8 @@ fn extend_cold_collection_roots(
                 reachability,
                 pending,
                 cursor,
-                origins,
                 traversal_bound,
                 [(word, RelocationWordLocation::Root(0))],
-                lease_totals.as_deref_mut(),
             )?,
             ImplicitOldColdRoot::BinaryLease(lease) => mark_reachable_binary_lease(
                 lease,
@@ -2403,7 +2359,6 @@ fn new_b5_reachability_trace(
     Ok((
         reachability,
         pending,
-        DetachSet::<OtpHamtAllocationIdentity>::with_hasher_in(Default::default(), allocator),
         traversal_bound,
     ))
 }
@@ -5588,11 +5543,9 @@ fn literal_reachability_marks(
     if source.literal_origins.is_empty() {
         return Ok(None);
     }
-    let (mut marks, mut pending, mut origins, bound) =
+    let (mut marks, mut pending, bound) =
         new_b5_reachability_trace(source, source.literal_origins.len())?;
-    // These marks identify literal membership only. Store lease charges are
-    // computed by the ordinary reachability trace at their accounting
-    // boundary, so literal marking skips that unrelated census.
+    // These marks identify literal membership only.
     marks.binary_charge_descriptor_start = source.descriptor.cold_len;
     let mut cursor = 0usize;
     extend_b5_reachability(
@@ -5600,14 +5553,12 @@ fn literal_reachability_marks(
         &mut marks,
         &mut pending,
         &mut cursor,
-        &mut origins,
         bound,
         source
             .literal_origins
             .iter()
             .enumerate()
             .map(|(index, origin)| (origin.word, RelocationWordLocation::Root(index))),
-        None,
     )?;
     Ok(Some(marks))
 }
@@ -5950,7 +5901,7 @@ pub(super) fn semantic_heap_word_stock_with_workspace(
     workspace: &mut B5HeapObservationWorkspace,
 ) -> Result<RegionSetHeapWordObservation, B5RelocationRejection> {
     let source = LiveB5Source::open_detach_in(owner, None)?;
-    let (marks, pending, origins, traversal_bound) = &mut workspace.trace;
+    let (marks, pending, traversal_bound) = &mut workspace.trace;
     if source.literal_origins.len() > workspace.root_bound
         || marks.young_object_starts.len() != source.descriptor.young_len
         || marks.old_object_starts.len() != source.descriptor.old_len
@@ -5965,21 +5916,18 @@ pub(super) fn semantic_heap_word_stock_with_workspace(
     marks.binary_vheap = B5BinaryVHeapScan::default();
     marks.young_binary_survivors = B5BinaryVHeapScan::default();
     pending.clear();
-    origins.clear();
     let mut cursor = 0usize;
     extend_b5_reachability(
         &source,
         marks,
         pending,
         &mut cursor,
-        origins,
         *traversal_bound,
         source
             .literal_origins
             .iter()
             .enumerate()
             .map(|(index, origin)| (origin.word, RelocationWordLocation::Root(index))),
-        None,
     )?;
 
     let mut words = RegionSetHeapWordObservation::default();
@@ -6120,7 +6068,7 @@ impl RegionSetOwner {
                     .any(|index| placement(index) == RegionSetHeapRootPlacement::OffHeap);
             if has_on_heap || has_off_heap {
                 let source = LiveB5Source::open(self)?;
-                let (mut marks, mut pending, mut origins, bound) =
+                let (mut marks, mut pending, bound) =
                     new_b5_reachability_trace(&source, roots.len())?;
                 let mut cursor = 0usize;
                 extend_b5_reachability(
@@ -6128,7 +6076,6 @@ impl RegionSetOwner {
                     &mut marks,
                     &mut pending,
                     &mut cursor,
-                    &mut origins,
                     bound,
                     roots
                         .iter()
@@ -6138,7 +6085,6 @@ impl RegionSetOwner {
                             placement(*index) == RegionSetHeapRootPlacement::Ordinary
                         })
                         .map(|(index, word)| (word, RelocationWordLocation::Root(index))),
-                    None,
                 )?;
                 if has_on_heap {
                     let (_, ordinary_binary) = semantic_heap_observation(
@@ -6152,7 +6098,6 @@ impl RegionSetOwner {
                         &mut marks,
                         &mut pending,
                         &mut cursor,
-                        &mut origins,
                         bound,
                         roots
                             .iter()
@@ -6162,7 +6107,6 @@ impl RegionSetOwner {
                                 (placement(index) == RegionSetHeapRootPlacement::OnHeapFragment)
                                     .then_some((word, RelocationWordLocation::Root(index)))
                             }),
-                        None,
                     )?;
                     let (_, on_heap_binary) = semantic_heap_observation(
                         self,
@@ -6184,7 +6128,6 @@ impl RegionSetOwner {
                         &mut marks,
                         &mut pending,
                         &mut cursor,
-                        &mut origins,
                         bound,
                         roots
                             .iter()
@@ -6194,13 +6137,10 @@ impl RegionSetOwner {
                                 (placement(index) == RegionSetHeapRootPlacement::OffHeap)
                                     .then_some((word, RelocationWordLocation::Root(index)))
                             }),
-                        None,
                     )?;
-                    let mut lease_totals = B5CollectionLeaseTotals::default();
                     let _ = extend_retained_fragment_reachability(
                         &source,
                         &mut marks,
-                        &mut lease_totals,
                         fragments,
                     )?;
                     let (combined, combined_binary) =
