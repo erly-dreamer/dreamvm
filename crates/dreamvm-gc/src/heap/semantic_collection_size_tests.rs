@@ -79,11 +79,23 @@ fn ordinary_reductions_charge_cold_survivors_and_only_new_promotions() {
     let full = charge(&mut heap, RegionSetCollectionKind::Full);
     assert_eq!(full.heap_after.young_words, 181);
     assert_eq!(full.reduction_cost, 18);
+    assert_eq!(full.reclaimed_words, 0);
     assert!(full.stats.total_kept() < full.heap_after.young_words);
     let promotion = charge(&mut heap, RegionSetCollectionKind::Minor);
     assert_eq!(promotion.reduction_cost, 18);
+    assert_eq!(promotion.reclaimed_words, 0);
+    build(
+        &mut heap,
+        &lease,
+        PreparedTermBuildPlan::build(0, |builder, _| {
+            let dead = builder.float(1.25)?;
+            builder.select_result(dead)
+        })
+        .unwrap(),
+    );
     let old_only = charge(&mut heap, RegionSetCollectionKind::Minor);
     assert_eq!(old_only.reduction_cost, 1);
+    assert_eq!(old_only.reclaimed_words, 2);
 }
 
 #[test]

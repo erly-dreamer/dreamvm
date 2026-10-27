@@ -243,6 +243,8 @@ pub struct RegionSetGcCommit {
     pub stats: GcStats,
     /// Semantic OTP reduction debit for an ordinary Minor or Full collection.
     pub reduction_cost: usize,
+    /// OTP semantic words reclaimed by this ordinary collection.
+    pub reclaimed_words: usize,
     /// An unreachable contained payload panicked while retiring after commit.
     pub retirement_incident: bool,
     /// Graph reachability attributable only to the caller-selected root range.

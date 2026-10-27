@@ -2395,6 +2395,22 @@ impl HeapParts<'_> {
                 old_before.saturating_sub(report.reachable_old_words),
             )
         };
+        let original_young = heap_before
+            .young_words
+            .checked_sub(report.excluded.young_heap_words_before)
+            .expect("exclusive young roots are a subset of original occupancy");
+        let reclaimed_words = match kind {
+            RegionSetCollectionKind::Minor => original_young.saturating_sub(moved),
+            RegionSetCollectionKind::Full => original_young
+                .saturating_add(
+                    heap_before
+                        .old_words
+                        .checked_sub(report.excluded.old_heap_words_before)
+                        .expect("exclusive old roots are a subset of original occupancy"),
+                )
+                .saturating_sub(marked_young),
+            RegionSetCollectionKind::Hibernate => 0,
+        };
         let result = RegionSetGcCommit {
             stats: GcStats {
                 young_kept: report.reachable_young_words,
@@ -2404,6 +2420,7 @@ impl HeapParts<'_> {
                 elapsed: started.elapsed(),
             },
             reduction_cost: crate::gc_cost(moved, resized),
+            reclaimed_words,
             retirement_incident: commit.retirement_incident,
             excluded: report.excluded,
             heap_before,

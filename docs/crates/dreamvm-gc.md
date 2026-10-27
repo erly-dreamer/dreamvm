@@ -797,8 +797,10 @@ two words and process-owned boxes by their shallow physical footprint.
 Nested boxes are accounted for at their own allocation sites.
 
 `gc_cost` implements OTP's floor, proportional formula, and `INT_MAX` ceiling.
-`GcAccounting` aggregates completed collections and reclaimed words for
-`erlang:statistics(garbage_collection)`.
+`GcAccounting` aggregates ordinary completed collections and semantic reclaimed
+words for `erlang:statistics(garbage_collection)`. Minor reclamation includes
+actual promotions in the surviving total. Hibernate does not update that OTP
+statistic.
 
 The same semantic heap geometry selects allocation pressure, incoming message
 fit, collection sizing, and max-heap admission. Physical reserve stays with

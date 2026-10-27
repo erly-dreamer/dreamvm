@@ -907,7 +907,11 @@ impl ProcessKernel {
                     process.flags.max_heap_size_kill,
                 ))
             });
-            Some(Ok((commit.stats, commit.retirement_incident, max_heap)))
+            Some(Ok((
+                commit.reclaimed_words,
+                commit.retirement_incident,
+                max_heap,
+            )))
         });
         lease
             .restore_origin()
@@ -915,9 +919,9 @@ impl ProcessKernel {
         let collected =
             collected.expect("an exact Taskless collection retains its execution authority");
         if let Some(collected) = collected {
-            let (stats, retirement_incident, max_heap) = collected
+            let (reclaimed_words, retirement_incident, max_heap) = collected
                 .expect("canonical Taskless collection preserves its complete root invariant");
-            accounting.record(&stats);
+            accounting.record(reclaimed_words);
             if retirement_incident {
                 tracing::error!(target: "dreamvm_sched::rust_host", "taskless collection committed after contained owner retirement panic");
             }

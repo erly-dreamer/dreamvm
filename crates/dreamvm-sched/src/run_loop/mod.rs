@@ -3877,7 +3877,7 @@ impl BeamSlotDriver<'_> {
 
         let capacity =
             crate::root_inventory::hibernate_collection_capacity(&task.interp, continuation);
-        let (stats, hibernate_reductions) = {
+        let hibernate_reductions = {
             let commit = active
                 .with_hibernate_root_inventory(task, continuation, plan, |term_lease, inventory| {
                     let mut retained_zero_roots = None;
@@ -3923,9 +3923,8 @@ impl BeamSlotDriver<'_> {
             }
             task.hibernated_continuation = Some(continuation);
             let reductions = commit.hibernate_reduction_cost(capacity);
-            (commit.stats, reductions)
+            reductions
         };
-        self.env.vm_registries.gc_accounting.record(&stats);
         if hibernate_reductions > 0 {
             let scaled = (hibernate_reductions as u64)
                 .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR as u64)
@@ -11842,7 +11841,7 @@ impl Scheduler {
                                     if commit.retirement_incident {
                                         panic!("running collection retired a contained destructor panic");
                                     }
-                                    slot.env.vm_registries.gc_accounting.record(&commit.stats);
+                                    slot.env.vm_registries.gc_accounting.record(commit.reclaimed_words);
                                     gc_reds_cell.set(commit.reduction_cost);
                                     did_gc_cell.set(true);
                                     break;

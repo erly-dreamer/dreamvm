@@ -1944,7 +1944,7 @@ impl ProcessKernel {
                             / dreamvm_interp::LatencyPolicy::COST_MULTIPLIER_DENOMINATOR as u64;
                         process.reductions = process.reductions.saturating_add(reductions);
                         if let Some(metrics) = &metrics { metrics.add_reductions(reductions); }
-                        accounting.record(&commit.stats);
+                        accounting.record(commit.reclaimed_words);
                         if let Some(trace) = &mut pending.trace {
                             let after = heap.gc_info_observation();
                             trace.finish_collection(crate::run_loop::selected_gc_trace_info(
@@ -3588,7 +3588,7 @@ impl ProcessKernel {
                                 reductions,
                                 retirement_incident: commit.retirement_incident,
                             });
-                            Some(commit.stats)
+                            Some(commit.reclaimed_words)
                         }
                     };
                     *resident.pending_gc = Some(seat);
@@ -3599,7 +3599,7 @@ impl ProcessKernel {
                 .restore_origin()
                 .expect("original GC phase restores membership");
             match progress {
-                Some(Some(stats)) => accounting.record(&stats),
+                Some(Some(reclaimed_words)) => accounting.record(reclaimed_words),
                 Some(None) => {}
                 None => return Ok(None),
             }
@@ -3801,7 +3801,6 @@ impl ProcessKernel {
     ) -> Result<Option<ParkedHibernateOutcome>, TasklessGcBlock> {
         use crate::run_loop::{PendingGc, PendingSystemTaskGcPurpose as Purpose};
 
-        let accounting = Arc::clone(&self.gc_accounting);
         let (state, residents, absence) = self.split_resident_gc_owner(pid)?;
         let Some(mut lease) = residents
             .lease_pid(pid)
@@ -3978,7 +3977,6 @@ impl ProcessKernel {
                     reductions,
                     retirement_incident: commit.retirement_incident,
                 };
-                let stats = commit.stats;
                 *resident.pending_gc = Some(seat);
                 let woken_by_message = !resident.process().inbox.message_is_empty()
                     || resident.process().has_staged_message_arrival();
@@ -3989,18 +3987,15 @@ impl ProcessKernel {
                         ProcessStatus::Waiting
                     };
                 }
-                Some((Some(stats), outcome))
+                Some((None::<()>, outcome))
             })
             .map_err(|_| TasklessGcBlock::NotBeam)?;
         lease
             .restore_origin()
             .expect("literal rehibernate restores original membership");
-        let Some((stats, outcome)) = attempted else {
+        let Some((_, outcome)) = attempted else {
             return Ok(None);
         };
-        if let Some(stats) = stats {
-            accounting.record(&stats);
-        }
         Ok(Some(outcome))
     }
 
