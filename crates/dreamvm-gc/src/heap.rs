@@ -257,6 +257,49 @@ pub struct RegionSetGcCommit {
 }
 
 impl RegionSetGcCommit {
+    /// Project the original collection's exact post-GC trace quantities.
+    ///
+    /// Attachments exclusive to mailbox roots remain outside the process heap
+    /// and binary policy in OTP's GC info. The collector already qualified
+    /// these facts before publication, so no postcommit root scan is needed.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn gc_trace_observation(&self, current: ProcessHeapObservation) -> ProcessHeapObservation {
+        let subtract = |total: usize, excluded: usize| {
+            total
+                .checked_sub(excluded)
+                .expect("excluded trace stock belongs to the committed owner")
+        };
+        let words = dreamvm_term::RegionSetHeapWordObservation {
+            young_words: subtract(
+                self.heap_after.young_words,
+                self.excluded.young_heap_words_after,
+            ),
+            young_fragment_words: subtract(
+                self.heap_after.young_fragment_words,
+                self.excluded.young_fragment_words_after,
+            ),
+            old_words: subtract(
+                self.heap_after.old_words,
+                self.excluded.old_heap_words_after,
+            ),
+            young_survivor_words: subtract(
+                self.heap_after.young_survivor_words,
+                self.excluded.young_survivor_words_after,
+            ),
+        };
+        let mut observation = current.with_heap_words(words);
+        observation.bin_vheap = subtract(
+            current.bin_vheap,
+            self.excluded.young_binary_policy_words_after,
+        );
+        observation.bin_old_vheap = subtract(
+            current.bin_old_vheap,
+            self.excluded.old_binary_policy_words_after,
+        );
+        observation
+    }
+
     /// Return OTP's semantic reduction cost for a hibernate collection.
     ///
     /// The committed heap census is semantic and can exclude roots selected

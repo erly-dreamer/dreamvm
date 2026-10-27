@@ -11599,6 +11599,7 @@ impl Scheduler {
                     // releases.
                     let gc_reds_cell = std::cell::Cell::new(0usize);
                     let gc_reclaimed_cell = std::cell::Cell::new(0usize);
+                    let gc_trace_after = std::cell::Cell::new(None);
                     // system_monitor hook state, populated inside the proc borrow and
                     // consumed after. `gc_elapsed` is nanosecond-precision so the
                     // long_gc threshold comparison works for sub-ms GCs.
@@ -11843,6 +11844,9 @@ impl Scheduler {
                                     slot.env.vm_registries.gc_accounting.record(commit.reclaimed_words);
                                     gc_reds_cell.set(commit.reduction_cost);
                                     gc_reclaimed_cell.set(commit.reclaimed_words);
+                                    if gc_snapshot.trace_flags & dreamvm_trace::flags::TRACE_GC != 0 {
+                                        gc_trace_after.set(Some(commit.gc_trace_observation(heap_scope.gc_info_observation())));
+                                    }
                                     did_gc_cell.set(true);
                                     break;
                                 }
@@ -11989,7 +11993,7 @@ impl Scheduler {
                     // decision, so the pair is always minor/minor or major/major.
 
                     if gc_did_run && let Some(mut event) = gc_trace {
-                        let after = heap_scope.gc_info_observation();
+                        let after = gc_trace_after.get().expect("completed GC retains its trace observation");
                         let reclaimed = gc_reclaimed_cell.get();
                         event.finish_collection(selected_gc_trace_info(
                             after,

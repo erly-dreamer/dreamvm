@@ -1973,7 +1973,7 @@ impl ProcessKernel {
                         if let Some(metrics) = &metrics { metrics.add_reductions(reductions); }
                         accounting.record(commit.reclaimed_words);
                         if let Some(trace) = &mut pending.trace {
-                            let after = heap.gc_info_observation();
+                            let after = commit.gc_trace_observation(heap.gc_info_observation());
                             trace.finish_collection(crate::run_loop::selected_gc_trace_info(
                                 after, 0, commit.reclaimed_words,
                             ));
@@ -2331,7 +2331,7 @@ impl ProcessKernel {
                         }
                         accounting.record(commit.reclaimed_words);
                         if let Some(trace) = &mut pending.trace {
-                            let after = heap.gc_info_observation();
+                            let after = commit.gc_trace_observation(heap.gc_info_observation());
                             trace.finish_collection(crate::run_loop::selected_gc_trace_info(
                                 after,
                                 0,
@@ -3969,7 +3969,7 @@ impl ProcessKernel {
                             let reductions =
                                 u32::try_from(commit.reduction_cost).unwrap_or(u32::MAX);
                             if let Some(trace) = &mut pending.trace {
-                                let after = heap.gc_info_observation();
+                                let after = commit.gc_trace_observation(heap.gc_info_observation());
                                 trace.finish_collection(crate::run_loop::selected_gc_trace_info(
                                     after,
                                     task.interp.stack_words,

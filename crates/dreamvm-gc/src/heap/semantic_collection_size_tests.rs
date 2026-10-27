@@ -1126,6 +1126,12 @@ fn off_heap_binary_collection_excludes_semantic_words_through_generations() {
             let ProcessRegionCollectionOutcome::Completed(commit) = outcome else {
                 panic!("unlimited collection completes");
             };
+            let trace = commit.gc_trace_observation(heap.observation());
+            assert_eq!(
+                (trace.young_len, trace.old_len, trace.young_survivor_len),
+                (0, 0, 0)
+            );
+            assert_eq!((trace.bin_vheap, trace.bin_old_vheap), (0, 0));
             assert_eq!(
                 messages[0], messages[1],
                 "binary aliases survive relocation"
