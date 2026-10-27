@@ -31,20 +31,26 @@ pub struct GcObservationSnapshot {
     pub major_full_sweep_passes: u64,
     /// Root slots presented across collection requests, before recursive trace.
     pub root_slots_presented: u64,
-    /// Young-generation BEAM words retained by completed passes.
+    /// Physical Young direct-storage words retained by completed passes.
     pub young_kept_words: u64,
-    /// Young-generation BEAM words reclaimed by completed passes.
+    /// Physical Young direct-storage words reclaimed by completed passes.
     pub young_dropped_words: u64,
-    /// Old-generation BEAM words retained by completed passes.
+    /// Physical Old direct-storage words retained by completed passes.
     pub old_kept_words: u64,
-    /// Old-generation BEAM words reclaimed by completed passes.
+    /// Physical Old direct-storage words reclaimed by completed passes.
     pub old_dropped_words: u64,
-    /// Young-generation survivor words promoted by completed minor passes.
+    /// Physical Young survivor words reported by completed minor passes.
     pub minor_promoted_words: u64,
-    /// Survivor words evacuated by completed major/full-sweep passes.
+    /// Physical direct-storage words evacuated by completed full sweeps.
     ///
     /// The RegionSet physically moves these words into fresh young space.
     pub major_evacuated_words: u64,
+    /// Committed semantic invoices for ordinary Minor and Full collections.
+    ///
+    /// Hibernate's caller computes its separate final-size invoice, so it
+    /// contributes nothing here. Survivor counters cannot reconstruct this
+    /// value because the invoice also qualifies exclusions and heap resizing.
+    pub ordinary_reductions: u64,
 }
 
 impl GcObservationSnapshot {
@@ -83,6 +89,9 @@ impl GcObservationSnapshot {
         self.major_evacuated_words = self
             .major_evacuated_words
             .saturating_add(other.major_evacuated_words);
+        self.ordinary_reductions = self
+            .ordinary_reductions
+            .saturating_add(other.ordinary_reductions);
     }
 }
 
@@ -102,6 +111,7 @@ thread_local! {
             old_dropped_words: 0,
             minor_promoted_words: 0,
             major_evacuated_words: 0,
+            ordinary_reductions: 0,
         }) };
 }
 
@@ -109,10 +119,16 @@ pub(crate) fn record_completed_collection(
     kind: RegionSetCollectionKind,
     root_slots: usize,
     stats: &GcStats,
+    reduction_cost: usize,
 ) {
     let count = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
     GC_OBSERVATION.with(|cell| {
         let mut counts = cell.get();
+        if kind != RegionSetCollectionKind::Hibernate {
+            counts.ordinary_reductions = counts
+                .ordinary_reductions
+                .saturating_add(count(reduction_cost));
+        }
         match kind {
             RegionSetCollectionKind::Minor => {
                 counts.minor_requests = counts.minor_requests.saturating_add(1);
@@ -182,6 +198,7 @@ mod tests {
             old_dropped_words: scale.saturating_mul(11),
             minor_promoted_words: scale.saturating_mul(12),
             major_evacuated_words: scale.saturating_mul(13),
+            ordinary_reductions: scale.saturating_mul(14),
         }
     }
 
@@ -205,6 +222,7 @@ mod tests {
             old_dropped_words: u64::MAX,
             minor_promoted_words: u64::MAX,
             major_evacuated_words: u64::MAX,
+            ordinary_reductions: u64::MAX,
         };
         saturated.merge_from(sample_snapshot(1));
         assert!(
@@ -222,6 +240,7 @@ mod tests {
                 saturated.old_dropped_words,
                 saturated.minor_promoted_words,
                 saturated.major_evacuated_words,
+                saturated.ordinary_reductions,
             ]
             .into_iter()
             .all(|count| count == u64::MAX)

@@ -127,10 +127,12 @@ fn wake(scheduler: &mut Scheduler, pid: &dreamvm_term::Pid) {
 fn hibernate3_parks_then_resumes_via_mfa_on_message() {
     let (mut scheduler, module) = build_scheduler();
     let pid = spawn(&mut scheduler, module, "start");
+    let ordinary_gc_before = scheduler.vm_registries().gc_accounting.totals();
     park(&mut scheduler, &pid);
-    assert!(
-        scheduler.vm_registries().gc_accounting.totals().0 >= 1,
-        "hibernate full sweep reaches VM accounting"
+    assert_eq!(
+        scheduler.vm_registries().gc_accounting.totals(),
+        ordinary_gc_before,
+        "hibernate leaves ordinary GC count and reclaimed words unchanged"
     );
     #[cfg(feature = "test-observability")]
     assert_eq!(

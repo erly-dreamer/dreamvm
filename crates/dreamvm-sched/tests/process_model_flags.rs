@@ -355,8 +355,8 @@ fn process_flag_heap_policies_reach_current_gc_consumers() {
     }
 }
 
-/// A real process_flag call raises the process-local floor before both an
-/// ordinary minor collection and a full sweep. The cfg-only scalar observer
+/// A real process_flag call raises the process-local floor before both a
+/// full sweep and an ordinary minor collection. The cfg-only scalar observer
 /// reads the parked resident between self-GC slots; it does not expose heap or
 /// mutation authority.
 #[cfg(feature = "test-observability")]
@@ -365,6 +365,7 @@ fn selected_process_flag_heap_policies_reach_minor_and_full_gc() {
     let (mut scheduler, pid) = setup_fixture_function("process_flag_heap_policy", "min_heap_floor");
     let mut gc_total = scheduler.vm_registries().gc_accounting.totals().0;
     let mut observed_collections = 0;
+    let mut minor_counts = Vec::new();
     let result = (0..100).find_map(|_| {
         let result = scheduler.run_one();
         let next_gc_total = scheduler.vm_registries().gc_accounting.totals().0;
@@ -380,6 +381,7 @@ fn selected_process_flag_heap_policies_reach_minor_and_full_gc() {
                 heap.heap_size >= floor,
                 "ordinary selected GC retains the process-local minimum: {heap:?}",
             );
+            minor_counts.push(heap.minor_gcs);
             observed_collections += next_gc_total - gc_total;
             gc_total = next_gc_total;
         }
@@ -398,6 +400,7 @@ fn selected_process_flag_heap_policies_reach_minor_and_full_gc() {
         }
     });
     assert_eq!(observed_collections, 2, "minor and full GC both complete");
+    assert_eq!(minor_counts, [0, 1], "full then genuine minor");
     assert_atom(
         &result.expect("min-heap fixture exits within its bounded drive"),
         "ok",

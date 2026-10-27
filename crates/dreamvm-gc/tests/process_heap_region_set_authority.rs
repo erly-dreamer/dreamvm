@@ -3,8 +3,8 @@
 use std::num::NonZeroU64;
 
 use dreamvm_gc::{
-    INITIAL_HEAP_SIZE, ProcessHeap, ProcessOwnedTermCohortDetachCancellation,
-    ProcessRegionPostCollection, ProcessTermScope, Rootset,
+    ProcessHeap, ProcessOwnedTermCohortDetachCancellation, ProcessRegionPostCollection,
+    ProcessTermScope, Rootset,
 };
 use dreamvm_term::external_manifest::ExternalManifestVmOwner;
 use dreamvm_term::{
@@ -279,7 +279,10 @@ fn process_heap_region_set_is_joined_to_its_scheduler_term_domain() {
         assert_eq!(heap.bin_vheap(), 0);
         assert_eq!(heap.bin_old_vheap(), 0);
         if kind == RegionSetCollectionKind::Hibernate {
-            assert_eq!(heap.young_limit(), INITIAL_HEAP_SIZE);
+            // The default capacity has no stack or guard, and an immediate
+            // root has no live heap words. OTP hibernate sizes the final heap
+            // exactly to those quantities, without the ordinary minimum.
+            assert_eq!(heap.young_limit(), 0);
             assert_eq!(heap.old_limit(), 0);
         }
     }

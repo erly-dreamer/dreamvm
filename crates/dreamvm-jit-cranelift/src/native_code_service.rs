@@ -7763,15 +7763,15 @@ mod tests {
             let mut passes = 0;
             let mut reductions = 0;
             for collection in &self.collection_ends {
-                // Aggregating kept words across passes would lose each pass's
-                // OTP floor. Every observed physical turn must identify one
-                // actual ordinary collection before applying production cost.
+                // Each observation identifies one committed ordinary invoice.
+                // Physical survivor totals cannot reconstruct semantic moved
+                // words, exact exclusions or the additional resize debit.
                 let completed = collection.minor_passes + collection.major_full_sweep_passes;
                 assert_eq!(completed, 1, "{collection:?}");
                 assert_eq!(collection.hibernate_requests, 0, "{collection:?}");
                 passes += completed;
-                let kept = collection.young_kept_words + collection.old_kept_words;
-                reductions += dreamvm_gc::gc_cost(usize::try_from(kept).unwrap(), 0) as u64;
+                assert!(collection.ordinary_reductions > 0, "{collection:?}");
+                reductions += collection.ordinary_reductions;
             }
             assert_eq!(passes, self.collections, "{self:?}");
             reductions
@@ -8457,7 +8457,59 @@ mod tests {
                         );
                     }
                     if action == RetainedCallerAction::MinorGc {
-                        assert!(scheduler.test_request_minor_gc(&pid, &pid, 97104));
+                        // This allocation-free prefix has no mature objects
+                        // yet. Establish the original argument's mature prefix
+                        // through a real Full before requesting actual Minor.
+                        // Both passes keep the same opaque native bank frozen.
+                        let resumes = execution_word_invocation::observation::snapshot().resumes;
+                        for major in [true, false] {
+                            let original = native.then(|| {
+                                scheduler
+                                    .test_retained_native_integer_banks(&pid)
+                                    .unwrap()
+                                    .3
+                                    .expect("the frozen caller retains its original root")
+                            });
+                            if major {
+                                assert!(scheduler.test_request_major_gc(&pid, &pid, 97105));
+                            } else {
+                                assert!(scheduler.test_request_minor_gc(&pid, &pid, 97104));
+                            }
+                            let mut completed = false;
+                            for _ in 0..1000 {
+                                scheduler.run_one();
+                                if native {
+                                    assert_eq!(
+                                        execution_word_invocation::observation::snapshot().resumes,
+                                        resumes,
+                                        "collection precedes native bank reentry"
+                                    );
+                                }
+                                let committed = dreamvm_gc::take_gc_observation();
+                                if committed.minor_passes + committed.major_full_sweep_passes == 0 {
+                                    continue;
+                                }
+                                assert_eq!(
+                                    (committed.minor_passes, committed.major_full_sweep_passes),
+                                    if major { (0, 1) } else { (1, 0) },
+                                    "the original argument matures before its actual Minor: {committed:?}"
+                                );
+                                result.collection_ends.push(committed);
+                                completed = true;
+                                break;
+                            }
+                            assert!(completed, "frozen caller collection completes");
+                            if let Some(original) = original {
+                                let (banks, parents, _, rewritten) =
+                                    scheduler.test_retained_native_integer_banks(&pid).unwrap();
+                                assert_eq!((banks, parents), (1, 0));
+                                assert_ne!(
+                                    Some(original),
+                                    rewritten,
+                                    "both Full and promoting Minor rewrite the original bank root"
+                                );
+                            }
+                        }
                     } else {
                         assert!(scheduler.test_request_major_gc(&pid, &pid, 97103));
                     }

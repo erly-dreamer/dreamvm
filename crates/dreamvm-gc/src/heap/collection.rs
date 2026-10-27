@@ -2428,7 +2428,12 @@ impl HeapParts<'_> {
             max_heap_words: admission.total_words,
         };
         #[cfg(feature = "test-observability")]
-        crate::observability::record_completed_collection(kind, roots.len(), &result.stats);
+        crate::observability::record_completed_collection(
+            kind,
+            roots.len(),
+            &result.stats,
+            result.reduction_cost,
+        );
         #[cfg(feature = "test-observability")]
         self.region_set.record_collection_allocation_phase(
             kind,

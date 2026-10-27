@@ -102,6 +102,8 @@ neither physical shrink nor scheduler throughput.
 The [recovery lessons](c1-c3-recovery-lessons.md),
 [performance plan](../plans/otp-performance-gap-closure.md) and
 [runtime operation design](../design/runtime-operation-costs.md) own the next
-work. Young-only collection, exact semantic copy debit, broad native execution,
-density, scaling and final green preflights remain unfinished. Focused
-correctness repairs and a passing publication gate do not close that acceptance.
+work. Young-only collection and semantic GC accounting are integrated; their
+current ordinary-release performance qualification remains open. Exact semantic
+copy debit, broad native execution, density, scaling and final green preflights
+remain unfinished. Focused correctness repairs and a passing publication gate
+do not close that acceptance.

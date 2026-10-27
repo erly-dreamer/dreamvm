@@ -25,21 +25,27 @@ run() ->
     ok = include_shared_false(),
     pass.
 
-%% Both the ordinary minor collector and a later full sweep retain the rounded
-%% 610-word floor installed by process_flag(min_heap_size, 400).
+%% Full and minor collections retain the rounded 610-word floor installed by
+%% process_flag(min_heap_size, 400). The reference makes the minor eligible.
 min_heap_floor() ->
+    Ref = make_ref(),
+    undefined = put(min_heap_retained_ref, Ref),
     _ = process_flag(min_heap_size, 400),
-    true = erts_internal:garbage_collect(minor),
     true = erts_internal:garbage_collect(major),
+    true = erts_internal:garbage_collect(minor),
+    Ref = erase(min_heap_retained_ref),
     ok.
 
 %% fullsweep_after=0 escalates the next requested minor collection to a full
 %% sweep. Raising the threshold admits the following request as a minor.
 fullsweep_escalation() ->
+    Ref = make_ref(),
+    undefined = put(fullsweep_retained_ref, Ref),
     _ = process_flag(fullsweep_after, 0),
     true = erts_internal:garbage_collect(minor),
     _ = process_flag(fullsweep_after, 10),
     true = erts_internal:garbage_collect(minor),
+    Ref = erase(fullsweep_retained_ref),
     ok.
 
 %% A 400000-byte refc binary is 50000 virtual words. A threshold of 100 rounds
