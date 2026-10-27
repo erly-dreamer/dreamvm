@@ -5,7 +5,7 @@ use super::*;
 /// Initial young-generation collection threshold.
 ///
 /// Matches BEAM's `H_DEFAULT_SIZE = 233`. The value is in BEAM words. Both
-/// collectors compare it with physical BEAM-word occupancy.
+/// collectors compare it with semantic BEAM-word occupancy.
 pub const INITIAL_HEAP_SIZE: usize = 233;
 
 #[inline]
@@ -171,9 +171,8 @@ pub fn next_bin_vheap_size_with_floor(requested: usize, floor: usize) -> usize {
 ///
 /// OTP stores these five words on `Process`. DREAM keeps them behind one
 /// private value so a heap transaction can publish usage, limits, and floor
-/// with one assignment. Physical RegionSet reports remain the two usage
-/// totals; they are inputs to this process-owned policy, not partial policy
-/// authorities.
+/// with one assignment. Collection receipts supply policy-eligible charges;
+/// physical lease totals remain separate diagnostics.
 ///
 /// OTP 29.0.5 source: `erts/emulator/beam/erl_process.h` (`Process` and
 /// `ErtsMessage` off-heap state), `erts/emulator/beam/erl_gc.h`
