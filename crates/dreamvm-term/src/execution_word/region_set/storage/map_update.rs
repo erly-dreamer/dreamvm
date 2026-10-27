@@ -2299,7 +2299,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                             Ok(match reader.word_value(word).map_err(map_map_update_plan_rejection)? {
                                 SemanticValue::Scalar(_) => PreparedLexicalSemanticValueLocus::DirectHamtScalar {
                                     parent_role, pair_count, checkpoint: entry.checkpoint,
-                                    side: PreparedMapUpdateHybridEntrySide::Key,
+                                    side: PreparedMapUpdateMapEntrySide::Key,
                                 },
                                 SemanticValue::Object(object) => PreparedLexicalSemanticValueLocus::RootedObject(
                                     self.resident_identities.get(&object).copied()

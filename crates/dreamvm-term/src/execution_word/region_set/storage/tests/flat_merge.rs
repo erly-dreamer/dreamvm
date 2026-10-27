@@ -29,8 +29,8 @@ fn reserve(
         P::NeedResidentIdentityCapacity { .. } => workspace
             .try_reserve_pending_resident_identity_capacity()
             .unwrap(),
-        P::NeedHybridScheduleCapacity { .. } => workspace
-            .try_reserve_pending_hybrid_schedule_capacity()
+        P::NeedMapScheduleCapacity { .. } => workspace
+            .try_reserve_pending_map_schedule_capacity()
             .unwrap(),
         P::RetireDuplicateResidentRoot {
             duplicate_role,

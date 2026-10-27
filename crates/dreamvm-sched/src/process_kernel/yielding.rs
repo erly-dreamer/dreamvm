@@ -3197,12 +3197,14 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                             }
                             _ => dreamvm_term::RegionSetPersistentMapPairRejection::InvalidSource,
                         };
-                        return Ok(Err(dreamvm_gc::ProcessRegionPersistentMapPairFailure::Install(
-                            dreamvm_term::RegionSetPersistentMapPairFailure {
-                                rejection,
-                                retirement_incident,
-                            },
-                        )));
+                        return Ok(Err(
+                            dreamvm_gc::ProcessRegionPersistentMapPairFailure::Install(
+                                dreamvm_term::RegionSetPersistentMapPairFailure {
+                                    rejection,
+                                    retirement_incident,
+                                },
+                            ),
+                        ));
                     }
                 };
                 self.resident.with_running_root_inventory(
@@ -3304,7 +3306,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             Progress::NeedResidentIdentityCapacity { .. } => {
                 dreamvm_interp::YieldingSemanticPairReservation::ResidentIdentity
             }
-            Progress::NeedHybridScheduleCapacity { .. } => {
+            Progress::NeedMapScheduleCapacity { .. } => {
                 dreamvm_interp::YieldingSemanticPairReservation::Schedule
             }
             Progress::RetireDuplicateResidentRoot {
