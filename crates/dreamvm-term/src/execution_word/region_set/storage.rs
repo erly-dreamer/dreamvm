@@ -10611,7 +10611,7 @@ impl RegionSetOwner {
         &mut self,
         lease: &SchedulerTermLease,
         roots: &mut [ExecutionWord],
-        mut deferred: RegionSetDeferredCollection,
+        deferred: RegionSetDeferredCollection,
         fragments: &dyn RegionSetRetainedFragmentSource,
         flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
         select_layout: impl FnOnce(RegionSetCollectionMarkedFacts) -> usize,
@@ -10619,6 +10619,44 @@ impl RegionSetOwner {
         RegionSetCollectionCommit,
         (RegionSetDeferredCollection, RegionSetCollectionRejection),
     > {
+        let kind = deferred.kind;
+        self.resume_deferred_collection_as(
+            lease,
+            roots,
+            deferred,
+            kind,
+            fragments,
+            flat_merge,
+            select_layout,
+        )
+    }
+
+    /// Resume a deferred Minor as Full after the GC owner selects its policy.
+    /// On refusal the retained trace and its matching effective kind return.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err, clippy::too_many_arguments)]
+    pub fn resume_deferred_collection_as(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &mut [ExecutionWord],
+        mut deferred: RegionSetDeferredCollection,
+        effective_kind: RegionSetCollectionKind,
+        fragments: &dyn RegionSetRetainedFragmentSource,
+        flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
+        select_layout: impl FnOnce(RegionSetCollectionMarkedFacts) -> usize,
+    ) -> Result<
+        RegionSetCollectionCommit,
+        (RegionSetDeferredCollection, RegionSetCollectionRejection),
+    > {
+        if deferred.kind != effective_kind
+            && !(deferred.kind == RegionSetCollectionKind::Minor
+                && effective_kind == RegionSetCollectionKind::Full)
+        {
+            return Err((
+                deferred,
+                RegionSetCollectionRejection::DeferredSourceChanged,
+            ));
+        }
         let identity = match self.root_scan_identity(lease) {
             Ok(identity) => identity,
             Err(error) => return Err((deferred, RegionSetCollectionRejection::TermDomain(error))),
@@ -10650,6 +10688,16 @@ impl RegionSetOwner {
                     RegionSetCollectionRejection::DeferredSourceChanged,
                 ));
             }
+            if let Err(error) = self.retarget_collection_trace(
+                &source,
+                roots,
+                trace,
+                effective_kind.into(),
+                fragments,
+            ) {
+                return Err((deferred, map_production_collection_rejection(error)));
+            }
+            deferred.kind = effective_kind;
             let facts = match self.marked_collection_facts_with_fragments(&source, trace, fragments)
             {
                 Ok(facts) => facts,
@@ -10670,6 +10718,7 @@ impl RegionSetOwner {
                 Err(error) => return Err((deferred, map_production_collection_rejection(error))),
             }
         } else {
+            deferred.kind = effective_kind;
             if self.is_empty() != Ok(true) {
                 return Err((
                     deferred,
