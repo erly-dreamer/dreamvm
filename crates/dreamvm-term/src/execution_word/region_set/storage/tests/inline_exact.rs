@@ -1021,6 +1021,63 @@ pub(super) mod properties {
 fn wide_flat_equality_prepares_each_atom_permutation_once() {
     let domain = Domain::new();
     let keys = (0..96)
+        .rev()
+        .map(|index| Atom::known(&format!("wide_flat_control_{index:03}")))
+        .map(|key| atom_registry::intern_atom(&key))
+        .collect::<Vec<_>>();
+    let children = keys
+        .iter()
+        .enumerate()
+        .flat_map(|(index, key)| {
+            [
+                ExecutionWord::atom(key.index()).unwrap(),
+                ExecutionWord::small(index as i64).unwrap(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let descriptor = || {
+        ResidentDescriptorInput::FlatMap(
+            ResidentFlatMapDescriptor::new(
+                keys.len(),
+                FlatMapPhysicalOrder::CanonicalAtBuild,
+                children.clone().into_boxed_slice(),
+            )
+            .unwrap(),
+        )
+    };
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![Some(descriptor()), Some(descriptor())].into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 2,
+        },
+    )
+    .unwrap();
+    owner
+        .with_owner_term_ref(external_word(1), |left| {
+            owner
+                .with_owner_term_ref(external_word(2), |right| {
+                    let before = super::super::exact_equality::wide_flat_preparations();
+                    assert!(left.equivalent_equal(&right).unwrap());
+                    assert_eq!(
+                        super::super::exact_equality::wide_flat_preparations() - before,
+                        2
+                    );
+                    assert!(left.exact_equal(&right).unwrap());
+                })
+                .unwrap();
+        })
+        .unwrap();
+    owner.close();
+}
+
+#[test]
+fn large_canonical_map_equality_uses_hamt_routes() {
+    let domain = Domain::new();
+    let keys = (0..96)
         .map(|index| Atom::known(&format!("wide_equal_key_{index:03}")))
         .collect::<Vec<_>>();
     // Canonical-at-build atom indices deliberately disagree with names.
@@ -1123,7 +1180,7 @@ fn wide_flat_equality_prepares_each_atom_permutation_once() {
                                 assert_eq!(left.equivalent_equal(&right).unwrap(), expected);
                                 assert_eq!(
                                     super::super::exact_equality::wide_flat_preparations() - before,
-                                    2
+                                    0
                                 );
                                 assert!(!left.exact_equal(&right).unwrap());
                             })
@@ -1147,36 +1204,32 @@ fn wide_flat_equality_prepares_each_atom_permutation_once() {
                         );
                         for (index, expected) in [(0, true), (2, false)] {
                             tuple
-                                .with_tuple_element(index, |flat| {
-                                    let source = flat.semantic_source().unwrap();
+                                .with_tuple_element(index, |map| {
+                                    let source = map.semantic_source().unwrap();
                                     let SemanticValue::Object(LiveSemanticObject::Resident(
                                         LiveResidentSemanticObject::Direct { space, start },
                                     )) = source.root_value().unwrap()
                                     else {
-                                        panic!("native Flat map is a direct allocation");
+                                        panic!("native map is a direct allocation");
                                     };
-                                    assert_eq!(
+                                    assert!(matches!(
                                         DirectMapAllocationView::at(&source.source, space, start)
-                                            .unwrap()
-                                            .unwrap()
-                                            .kind(),
-                                        DirectMapAllocationKind::FlatMap {
-                                            pair_count: keys.len()
-                                        }
-                                    );
+                                            .unwrap().unwrap().kind(),
+                                        DirectMapAllocationKind::HamtHead { map_size, .. } if map_size == keys.len()
+                                    ));
                                     let before =
                                         super::super::exact_equality::wide_flat_preparations();
                                     assert_eq!(
-                                        flat.equivalent_equal_activated(&store).unwrap(),
+                                        map.equivalent_equal_activated(&store).unwrap(),
                                         expected
                                     );
                                     assert_eq!(
                                         super::super::exact_equality::wide_flat_preparations()
                                             - before,
-                                        1
+                                        0
                                     );
                                     assert_eq!(
-                                        flat.exact_equal_activated(&store).unwrap(),
+                                        map.exact_equal_activated(&store).unwrap(),
                                         expected && ordinal == 0
                                     );
                                 })

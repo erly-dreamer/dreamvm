@@ -6687,83 +6687,112 @@ fn measure_point_binary_validation() {
     );
 }
 
+fn finish_head_memo_detach(
+    owner: &RegionSetOwner,
+    lease: &SchedulerTermLease,
+    session: &mut RegionSetFragmentDetachSession,
+    roots: usize,
+) {
+    for _ in 0..16_384 + roots * 64 {
+        let step = owner.advance_fragment_root_batch_detach(lease, session);
+        assert!(step.work_performed <= 1);
+        match step.result.unwrap() {
+            RegionSetFragmentDetachProgress::Pending => {}
+            RegionSetFragmentDetachProgress::Ready => return,
+        }
+    }
+    panic!("detach exceeded its root-scaled work bound");
+}
+
 fn run_fragment_head_memo_case(
     heads: usize,
     shared: bool,
     nested: bool,
     repetitions: usize,
     refuse_first: bool,
-) -> (u64, usize) {
+) -> u64 {
     assert!(heads > 0 && repetitions > 0);
     let domain = Domain::new();
-    let child = Arc::new(
-        PersistentMapStore::from_hamt_pairs_last_wins(
-            domain.vm.clone(),
-            vec![(persistent_small(7), persistent_small(70))],
-        )
-        .unwrap(),
-    );
-    let mut sender = if nested {
-        let hash = child
-            .map_update_hash_for_test(&PersistentRoot::from_nested_store_edge(
-                PersistentNestedStoreEdge::from_shared(Arc::clone(&child)),
-            ))
-            .unwrap();
-        let empty = Arc::new(PersistentMapStore::new_hamt_dynamic(domain.vm.clone()));
-        let mut hamts = (0..heads)
-            .map(|index| hamt_descriptor_for_store(&child, heads + index))
-            .collect::<Vec<_>>();
-        hamts.extend((0..heads).map(|index| {
-            hybrid_hamt_descriptor_for_store_origin_hash(
-                Arc::clone(&empty),
-                heads * 2 + index,
-                u32::try_from(index + 1).unwrap(),
-                hash,
+    let mut values = Vec::new();
+    for _ in 0..if shared { 1 } else { heads } {
+        let store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domain.vm.clone(),
+                vec![(persistent_small(7), persistent_small(70))],
             )
-        }));
-        RegionSetOwner::build(
+            .unwrap(),
+        );
+        let fragment = seal_nested_store_owned_fragment(
             &domain.lease,
-            FreshB5Input {
-                young: FreshDirectInput::empty(),
-                old: FreshDirectInput::empty(),
-                resident_descriptors: (0..heads)
-                    .map(|index| {
-                        Some(ResidentDescriptorInput::MapOrigin(
-                            ResidentMapOriginDescriptor::new(
-                                [external_word(u32::try_from(heads + index + 1).unwrap()); 2],
-                            ),
-                        ))
-                    })
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice(),
-                hamt_descriptors: hamts.into_boxed_slice(),
-                descriptor_capacity: heads * 3,
-            },
+            &PersistentNestedStoreEdge::from_shared(store),
         )
         .unwrap()
-    } else {
-        RegionSetOwner::build(&domain.lease, hamt_only_input(&child, heads, heads)).unwrap()
-    };
-    let roots = (0..heads)
-        .flat_map(|index| {
-            let index = if shared { 0 } else { index };
-            if nested {
-                [
-                    external_word(u32::try_from(heads * 2 + index + 1).unwrap()),
-                    external_word(u32::try_from(heads + index + 1).unwrap()),
-                ]
+        .0;
+        values.push(
+            fragment
+                .into_detached_root(0)
+                .unwrap()
+                .into_owned()
+                .unwrap(),
+        );
+    }
+    let imported = OwnedTerm::prepare_same_vm_process_import_batch(
+        values,
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+    )
+    .unwrap();
+    let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let children = sender
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            imported,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_roots;
+    let plan = PreparedTermBuildCohortPlan::build(children.len(), |builder, existing| {
+        let mut pairs = Vec::new();
+        for index in 0..children.len() {
+            let child = builder.existing(existing.get(index).unwrap())?;
+            let parent = if nested {
+                builder.singleton_map(child, child)?
             } else {
-                [external_word(u32::try_from(index + 1).unwrap()); 2]
-            }
-        })
-        .collect::<Vec<_>>();
+                child
+            };
+            pairs.push([parent, child]);
+        }
+        let mut roots = Vec::new();
+        for index in 0..heads {
+            roots.extend(pairs[if shared { 0 } else { index }]);
+        }
+        builder.select_cohort_results(&roots)
+    })
+    .unwrap()
+    .into_transaction_plan()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        0,
+        children.len(),
+    )
+    .unwrap();
+    let roots = sender
+        .install_prepared_term_build(
+            &domain.lease,
+            children,
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .cohort_outputs
+        .unwrap()
+        .into_vec();
     let mut digest = 0u64;
-    let before = test_lifecycle();
     for repetition in 0..repetitions {
         let mut session = sender
             .start_fragment_root_batch_detach(&domain.lease, roots.clone())
             .unwrap();
-        finish_fragment_detach_session_for_test(&sender, &domain.lease, &mut session);
+        finish_head_memo_detach(&sender, &domain.lease, &mut session, roots.len());
         let detached = sender
             .finish_fragment_root_batch_detach(&domain.lease, &mut session)
             .result
@@ -6788,7 +6817,7 @@ fn run_fragment_head_memo_case(
             let mut retry = sender
                 .start_fragment_root_batch_detach(&domain.lease, roots.clone())
                 .unwrap();
-            finish_fragment_detach_session_for_test(&sender, &domain.lease, &mut retry);
+            finish_head_memo_detach(&sender, &domain.lease, &mut retry, roots.len());
             sender
                 .finish_fragment_root_batch_detach(&domain.lease, &mut retry)
                 .result
@@ -6823,6 +6852,7 @@ fn run_fragment_head_memo_case(
                 );
             } else {
                 assert_eq!(child_word, installed.exported_roots[1]);
+                assert_eq!(pair[0], installed.exported_roots[0]);
             }
             assert_eq!(
                 resident_map_pairs(&receiver, child_word),
@@ -6836,10 +6866,8 @@ fn run_fragment_head_memo_case(
         receiver.close();
     }
     sender.close();
-    let comparisons =
-        test_lifecycle().fragment_nested_memo_comparisons - before.fragment_nested_memo_comparisons;
     assert_eq!(digest, 77 * heads as u64 * repetitions as u64);
-    (digest, comparisons)
+    digest
 }
 
 #[test]
@@ -6847,18 +6875,7 @@ fn fragment_head_memo_preserves_independent_and_repeated_heads() {
     for heads in [1, 32, 64, 65, 1024] {
         for shared in [false, true] {
             for nested in [false, true] {
-                let (_, comparisons) = run_fragment_head_memo_case(heads, shared, nested, 1, false);
-                #[cfg(feature = "test-observability")]
-                eprintln!(
-                    "head_memo_work heads={heads} shared={shared} nested={nested} comparisons={comparisons}"
-                );
-                #[cfg(feature = "test-observability")]
-                assert!(
-                    comparisons <= 64 * 64 + heads * 32,
-                    "memo comparisons have a bounded prefix and linear tail: {heads}/{comparisons}"
-                );
-                #[cfg(not(feature = "test-observability"))]
-                let _ = comparisons;
+                run_fragment_head_memo_case(heads, shared, nested, 1, false);
             }
         }
     }
@@ -6923,6 +6940,7 @@ fn run_fragment_head_memo_bindings(heads: usize, repetitions: usize) -> u64 {
         )
         .unwrap();
         let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let before = test_lifecycle().fragment_nested_memo_comparisons;
         let installed = receiver
             .install_prepared_same_vm_owned_term_import_batch(
                 &domain.lease,
@@ -6931,6 +6949,14 @@ fn run_fragment_head_memo_bindings(heads: usize, repetitions: usize) -> u64 {
                 RegionSetFragmentInstallVHeapBase::default(),
             )
             .unwrap();
+        let comparisons = test_lifecycle().fragment_nested_memo_comparisons - before;
+        #[cfg(feature = "test-observability")]
+        assert!(
+            comparisons <= 64 * 64 + (heads + 1) * 32,
+            "memo comparisons have a bounded prefix and linear tail: {heads}/{comparisons}"
+        );
+        #[cfg(not(feature = "test-observability"))]
+        let _ = comparisons;
         let mut children = std::collections::HashSet::new();
         for pair in installed.exported_roots.chunks_exact(2) {
             assert_eq!(
@@ -6966,7 +6992,7 @@ fn fragment_head_memo_refusal_keeps_original_owners_and_retries() {
 
 #[test]
 fn fragment_head_memo_qualifies_exact_retained_bindings() {
-    for heads in [1, 32] {
+    for heads in [1, 32, 64, 65, 1024] {
         run_fragment_head_memo_bindings(heads, 1);
     }
 }
@@ -6988,7 +7014,7 @@ fn measure_fragment_head_memo() {
     let digest = if bindings {
         run_fragment_head_memo_bindings(heads, repetitions)
     } else {
-        run_fragment_head_memo_case(heads, shared, nested, repetitions, false).0
+        run_fragment_head_memo_case(heads, shared, nested, repetitions, false)
     };
     std::hint::black_box(digest);
     println!(
