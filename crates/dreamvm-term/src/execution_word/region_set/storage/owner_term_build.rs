@@ -373,6 +373,7 @@ impl RegionSetOwner {
             )?;
         }
         let mut candidate = prepared.candidate;
+        candidate.pin_active_writable_slots(&prepared.match_lease_pins);
         let retirement_incident = self.commit_stopped_replacement(
             &mut candidate,
             prepared.retirement,
@@ -829,6 +830,7 @@ impl RegionSetOwner {
             pending_magic,
             exported_root,
             replacement_young_binary_words,
+            match_lease_pins,
         } = stage;
         // Pending magnitudes remain in the plan through all fallible staging.
         // Their normalized shape and destination slots are already checked.
@@ -865,6 +867,7 @@ impl RegionSetOwner {
                 .take()
                 .expect("a checked magic node retains its payload until final handoff");
         }
+        self.pin_active_writable_slots(&match_lease_pins);
         self.commit_prepared_term_tail(PreparedTermBuildTail {
             placement,
             publication,
@@ -1152,7 +1155,7 @@ impl RegionSetOwner {
                     }
                     let mut window = term_build_binary_view_words_with_loan(
                         source, plan, roots, *value, expected, *kind, *bit_start, *bit_len,
-                        &mut work, qualified,
+                        *is_match_context_backing, &mut work, qualified,
                     )?;
                     if *is_match_context_backing {
                         window[1] = ObjectStorageWord::from_raw(BINARY_WINDOW_MATCH_BACKING);
@@ -1819,6 +1822,7 @@ impl RegionSetOwner {
         } else {
             None
         };
+        let match_lease_pins = prepare_match_lease_pins(source, plan, roots, qualified)?;
         Ok(Some(PreparedTermBuildTailStage {
             placement,
             publication: source.marker().pin_receipt(),
@@ -1831,6 +1835,7 @@ impl RegionSetOwner {
             pending_magic,
             exported_root,
             replacement_young_binary_words,
+            match_lease_pins,
         }))
     }
 

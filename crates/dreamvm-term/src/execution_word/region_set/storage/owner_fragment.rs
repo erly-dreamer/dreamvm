@@ -2590,6 +2590,7 @@ impl RegionSetOwner {
         match prepared {
             PreparedFragmentCopy::Replacement(prepared) => {
                 let mut candidate = prepared.candidate;
+                candidate.pin_active_writable_slots(&prepared.match_lease_pins);
                 let placed_in_fragment =
                     matches!(prepared.placement, HeapObjectPlacement::Fragment)
                         && prepared.imported_allocation_words > 0;
@@ -2626,6 +2627,7 @@ impl RegionSetOwner {
                         retirement_incident.then_some(B5RetirementIncident::StagedDestination),
                     ));
                 }
+                self.pin_active_writable_slots(&prepared.match_lease_pins);
                 let placed_in_fragment =
                     matches!(prepared.tail.placement, HeapObjectPlacement::Fragment)
                         && prepared.imported_allocation_words > 0;
@@ -3228,6 +3230,13 @@ impl RegionSetOwner {
             retain_term_build_identities(&source, lease, &mut plan.nodes)
                 .map_err(map_term_build_fragment_rejection)?;
         }
+        let match_lease_pins = match &*output_plan {
+            MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } => {
+                prepare_match_lease_pins(&source, plan, existing_roots, None)
+                    .map_err(map_term_build_fragment_rejection)?
+            }
+            _ => smallvec::SmallVec::new(),
+        };
         for word in existing_roots.iter().copied() {
             match word
                 .decode()
@@ -3760,6 +3769,7 @@ impl RegionSetOwner {
                         exported_roots: outputs,
                         binary_vheap_base,
                         imported_allocation_words,
+                        match_lease_pins,
                     }),
                     source_root_counts,
                 ));
@@ -3797,6 +3807,7 @@ impl RegionSetOwner {
                     private_map_starts,
                     exported_roots,
                     binary_vheap_base,
+                    match_lease_pins,
                 }),
                 source_root_counts,
             ));
@@ -3846,6 +3857,7 @@ impl RegionSetOwner {
                     private_map_starts,
                     exported_roots,
                     binary_vheap_base,
+                    match_lease_pins,
                 }),
                 source_root_counts,
             ));
@@ -3930,6 +3942,7 @@ impl RegionSetOwner {
                     private_map_starts,
                     exported_roots,
                     binary_vheap_base,
+                    match_lease_pins,
                 }),
                 source_root_counts,
             ));
@@ -4374,6 +4387,7 @@ impl RegionSetOwner {
                 replacement_old_binary_words,
                 retirement: source.retirement_plan(),
                 placement: new_placement,
+                match_lease_pins,
             }),
             finish_exact_box(root_counts, source_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?,

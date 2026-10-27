@@ -6503,6 +6503,7 @@ struct PreparedFragmentHeapCopy {
     retirement: B5RetirementPlan,
     imported_allocation_words: usize,
     placement: HeapObjectPlacement,
+    match_lease_pins: smallvec::SmallVec<[usize; 1]>,
 }
 
 enum PreparedFragmentCopy {
@@ -6517,6 +6518,7 @@ struct PreparedDirectFragmentAppend {
     exported_roots: Box<[ExecutionWord]>,
     binary_vheap_base: RegionSetFragmentInstallVHeapBase,
     imported_allocation_words: usize,
+    match_lease_pins: smallvec::SmallVec<[usize; 1]>,
 }
 
 struct MultiFragmentHeapCopySuccess {
@@ -6647,6 +6649,7 @@ struct PreparedRegionSetTermBuild {
     replacement_old_binary_words: usize,
     retirement: B5RetirementPlan,
     active_writable_alias: Option<PreparedActiveWritableAlias>,
+    match_lease_pins: smallvec::SmallVec<[usize; 1]>,
 }
 
 #[derive(Clone)]
@@ -9279,6 +9282,7 @@ struct PreparedTermBuildTailStage {
     pending_magic: BuildVec<(usize, usize)>,
     exported_root: ExecutionWord,
     replacement_young_binary_words: usize,
+    match_lease_pins: smallvec::SmallVec<[usize; 1]>,
 }
 
 type BinaryMatchSourceQualification = (ExecutionWord, ValidatedBinaryWindow, Option<(u64, u64)>);
@@ -11672,9 +11676,11 @@ impl RegionSetOwner {
                 replacement_old_binary_words,
                 retirement,
                 active_writable_alias,
+                match_lease_pins,
             } = prepared;
             assert!(cohort_outputs.is_none());
             assert!(active_writable_alias.is_none());
+            assert!(match_lease_pins.is_empty());
             let retirement_incident = self.commit_stopped_replacement(
                 &mut candidate,
                 retirement,
@@ -11986,8 +11992,10 @@ impl RegionSetOwner {
             replacement_old_binary_words,
             retirement,
             active_writable_alias,
+            match_lease_pins,
         } = prepared;
         assert!(cohort_outputs.is_none());
+        assert!(match_lease_pins.is_empty());
         let active_writable_alias = active_writable_alias
             .expect("an active writable append prepares exactly one result window");
         let retirement_incident = self.commit_stopped_replacement(
@@ -12921,7 +12929,7 @@ impl RegionSetOwner {
         replacement_old_binary_words: usize,
     ) -> Result<PreparedRegionSetTermBuild, RegionSetTermBuildRejection> {
         let source = LiveB5Source::open(self).map_err(map_term_build_relocation_rejection)?;
-        normalize_term_build_flat_atoms(&mut plan, existing_roots, &[])?;
+        let match_lease_pins = prepare_match_lease_pins(&source, &plan, existing_roots, None)?;
         let new_placement = match plan.message_purpose {
             TermBuildMessagePurpose::Ordinary => HeapObjectPlacement::Heap,
             TermBuildMessagePurpose::Incoming(None) => HeapObjectPlacement::Fragment,
@@ -13626,6 +13634,7 @@ impl RegionSetOwner {
                         *kind,
                         *bit_start,
                         *bit_len,
+                        *is_match_context_backing,
                         &mut work,
                     )?;
                     if *is_match_context_backing {
@@ -13977,6 +13986,7 @@ impl RegionSetOwner {
             replacement_old_binary_words,
             retirement: source.retirement_plan(),
             active_writable_alias,
+            match_lease_pins,
         })
     }
 
@@ -16817,6 +16827,7 @@ fn qualify_term_build_binary_view_source_with_loan(
     expected: &BinaryViewSourceExpectation,
     bit_start: u64,
     bit_len: u64,
+    allow_writable: bool,
     qualified: Option<&QualifiedBinaryMatchSource<'_, '_>>,
 ) -> Result<(ExecutionWord, ValidatedBinaryWindow), RegionSetTermBuildRejection> {
     if let Some(qualified) = qualified {
@@ -16834,8 +16845,8 @@ fn qualify_term_build_binary_view_source_with_loan(
             if qualified.cursor != expected.context_cursor
                 || window.bit_start != Some(expected.bit_start)
                 || window.bit_len != expected.bit_len
-                || window.active_writable_epoch.is_some()
-                || lease.writable_active
+                || (!allow_writable && window.active_writable_epoch.is_some())
+                || (!allow_writable && lease.writable_active)
                 || lease.root_identity != expected.owner.root_identity()
                 || bit_start
                     .checked_add(bit_len)
@@ -16846,7 +16857,9 @@ fn qualify_term_build_binary_view_source_with_loan(
             return Ok((qualified.binary_word, window));
         }
     }
-    qualify_term_build_binary_view_source(source, plan, roots, value, expected, bit_start, bit_len)
+    qualify_term_build_binary_view_source(
+        source, plan, roots, value, expected, bit_start, bit_len, allow_writable,
+    )
 }
 
 fn qualify_term_build_binary_view_source(
@@ -16857,6 +16870,7 @@ fn qualify_term_build_binary_view_source(
     expected: &BinaryViewSourceExpectation,
     bit_start: u64,
     bit_len: u64,
+    allow_writable: bool,
 ) -> Result<(ExecutionWord, ValidatedBinaryWindow), RegionSetTermBuildRejection> {
     let Some(PreparedTermBuildValue::ExistingRoot(ordinal)) = plan.values.get(value) else {
         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -16913,7 +16927,7 @@ fn qualify_term_build_binary_view_source(
     if context_cursor != expected.context_cursor
         || window.bit_start != Some(expected.bit_start)
         || window.bit_len != expected.bit_len
-        || window.active_writable_epoch.is_some()
+        || (!allow_writable && window.active_writable_epoch.is_some())
         || bit_start
             .checked_add(bit_len)
             .is_none_or(|end| end > window.bit_len)
@@ -16923,10 +16937,46 @@ fn qualify_term_build_binary_view_source(
     let lease = window
         .lease
         .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-    if lease.root_identity != expected.owner.root_identity() || lease.writable_active {
+    if lease.root_identity != expected.owner.root_identity()
+        || (!allow_writable && lease.writable_active)
+    {
         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
     }
     Ok((word, window))
+}
+
+fn prepare_match_lease_pins(
+    source: &LiveB5Source<'_>,
+    plan: &PreparedTermBuild,
+    roots: &[ExecutionWord],
+    qualified: Option<&QualifiedBinaryMatchSource<'_, '_>>,
+) -> Result<smallvec::SmallVec<[usize; 1]>, RegionSetTermBuildRejection> {
+    let mut slots = smallvec::SmallVec::new();
+    for node in &plan.nodes {
+        let TermBuildNode::BinaryView {
+            expected,
+            source: value,
+            bit_start,
+            bit_len,
+            is_match_context_backing: true,
+            ..
+        } = node else {
+            continue;
+        };
+        let (_, window) = qualify_term_build_binary_view_source_with_loan(
+            source, plan, roots, *value, expected, *bit_start, *bit_len, true, qualified,
+        )?;
+        let lease = window
+            .lease
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        if lease.writable_active {
+            slots
+                .try_reserve(1)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            slots.push(lease.slot_index);
+        }
+    }
+    Ok(slots)
 }
 
 #[allow(
@@ -17041,10 +17091,11 @@ fn term_build_binary_view_words(
     kind: ObjectKind,
     bit_start: u64,
     bit_len: u64,
+    allow_writable: bool,
     work: &mut B5RelocationWork,
 ) -> Result<[ObjectStorageWord; 6], RegionSetTermBuildRejection> {
     term_build_binary_view_words_with_loan(
-        source, plan, roots, value, expected, kind, bit_start, bit_len, work, None,
+        source, plan, roots, value, expected, kind, bit_start, bit_len, allow_writable, work, None,
     )
 }
 
@@ -17061,11 +17112,12 @@ fn term_build_binary_view_words_with_loan(
     kind: ObjectKind,
     bit_start: u64,
     bit_len: u64,
+    allow_writable: bool,
     work: &mut B5RelocationWork,
     qualified: Option<&QualifiedBinaryMatchSource<'_, '_>>,
 ) -> Result<[ObjectStorageWord; 6], RegionSetTermBuildRejection> {
     let (_, window) = qualify_term_build_binary_view_source_with_loan(
-        source, plan, roots, value, expected, bit_start, bit_len, qualified,
+        source, plan, roots, value, expected, bit_start, bit_len, allow_writable, qualified,
     )?;
     let lease = window
         .lease
@@ -17232,6 +17284,7 @@ fn resolve_term_build_match_context_source_with_loan(
             expected,
             0,
             expected.bit_len,
+            false,
             qualified,
         )?;
         source
@@ -18364,6 +18417,7 @@ fn initialize_term_build_nodes(
                     *kind,
                     *bit_start,
                     *bit_len,
+                    *is_match_context_backing,
                     work,
                 )?;
                 if *is_match_context_backing {

@@ -1140,7 +1140,7 @@ impl<'build> TermBuilder<'build> {
             });
             return self.push_value(TermBuildValue::Node(node));
         }
-        if !source.root_alias_eligible {
+        if !source.match_root_eligible {
             return self.binary_match_context(source);
         }
         let (binary, expected) = if source.original_context_cursor.is_some() {
