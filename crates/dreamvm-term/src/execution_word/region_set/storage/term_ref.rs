@@ -4994,7 +4994,7 @@ impl<'owner> RegionSetTermRef<'owner> {
         .map(|window| window.is_some())
     }
 
-    /// Select one existing base/overlay union leaf under this map loan.
+    /// Select one existing Direct HAMT leaf under this map loan.
     ///
     /// The original map root must remain retained until every selected entry
     /// is published. Flat storage and an invalid packed child rank are
@@ -5068,54 +5068,20 @@ impl<'owner> RegionSetTermRef<'owner> {
                                 | DirectMapAllocationKind::HamtHead { .. }
                         )
                     ) {
-                        return Ok(PreparedResidentMapIterationSelection::Flat);
+                        Ok(PreparedResidentMapIterationSelection::Flat)
+                    } else {
+                        Err(malformed())
                     }
-                    return Err(malformed());
                 }
                 DescriptorRecordKind::ResidentFlatMap => {
                     if reference.word_offset() != 0 {
                         return Err(malformed());
                     }
-                    return Ok(PreparedResidentMapIterationSelection::Flat);
+                    Ok(PreparedResidentMapIterationSelection::Flat)
                 }
-                _ => return Err(malformed()),
+                _ => Err(malformed()),
             }
-            let descriptor = self
-                .owner
-                .project_hamt_descriptor_in_source(qualified, Some(source))
-                .map_err(|_| malformed())?;
-            descriptor
-                .validate_vm(source.marker())
-                .map_err(|_| malformed())?;
-            let Ok(selected) = crate::otp_hamt::select_union_iteration(
-                descriptor.store.iteration_routing_map(),
-                &descriptor.origins.map,
-                path,
-                reverse,
-            ) else {
-                return Ok(PreparedResidentMapIterationSelection::InvalidPath);
-            };
-            let stored_hash = selected
-                .base
-                .entry(0)
-                .map(|entry| entry.hash().get())
-                .or_else(|| selected.overlay.entry(0).map(|entry| entry.hash().get()))
-                .ok_or_else(malformed)?;
-            Ok(PreparedResidentMapIterationSelection::Run(
-                PreparedResidentMapIterationRun {
-                    source: PreparedResidentMapIterationSource::Hybrid {
-                        version: PreparedMapUpdateHybridVersion::new(descriptor)
-                            .map_err(map_live_semantic_rejection)?,
-                        base: selected.base.checkpoint(0),
-                        overlay: selected.overlay.checkpoint(0),
-                        base_len: selected.base.len(),
-                        overlay_len: selected.overlay.len(),
-                        stored_hash,
-                    },
-                    member: selected.member,
-                    next_path: selected.next,
-                },
-            ))
+
         })
     }
 
