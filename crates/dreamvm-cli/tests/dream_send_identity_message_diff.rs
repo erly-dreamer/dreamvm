@@ -112,6 +112,45 @@ fn dream_identity_messages_match_otp_size_and_placement() {
     }
 }
 
+#[test]
+fn send_copy_reductions_match_otp_at_word_boundary() {
+    let Some(otp) = support::canonical_otp() else {
+        return;
+    };
+    let fixture = dreamvm_test_fixtures::fixture_path("send_identity_message_sizes");
+    let fixture_dir = fixture.parent().expect("fixture has a parent directory");
+    let mut oracle = Command::new(otp.executable("erl").expect("pinned erl"));
+    oracle
+        .args(["+S", "1:1", "-noshell", "-boot", "no_dot_erlang", "-pz"])
+        .arg(fixture_dir)
+        .arg("-eval")
+        .arg(r#"io:format("~0p~n", [send_identity_message_sizes:send_copy_boundary()]), halt(0)."#);
+    let oracle = support::run_bounded(oracle, WALL);
+    assert!(
+        !oracle.timed_out && oracle.status.success(),
+        "OTP: {}",
+        oracle.stderr
+    );
+    let mut dream = Command::new(support::dream_bin());
+    dream
+        .arg("run")
+        .arg(fixture)
+        .arg("send_identity_message_sizes:send_copy_boundary/0")
+        .env("DREAM_OTP_ROOT", otp.root())
+        .env("DREAM_SCHEDULERS", "1")
+        .env("DREAM_LOG", "off")
+        .env("RUST_LOG", "off");
+    let dream = support::run_bounded(dream, WALL);
+    assert!(
+        !dream.timed_out && dream.status.success(),
+        "DREAM: {}",
+        dream.stderr
+    );
+    let expected = compact_term(&oracle.stdout);
+    assert_eq!(expected, "[0,0,1]", "pinned OTP threshold");
+    assert_eq!(compact_term(&dream.stdout), expected, "sender copy debit");
+}
+
 /// Probe rows (shape order, `on_heap` before `off_heap`) whose placement still
 /// differs from C BEAM, with the placement DREAM gives them and why.
 const KNOWN_GAPS: [(usize, (&str, &str), &str); 0] = [];

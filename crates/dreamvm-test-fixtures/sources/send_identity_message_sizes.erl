@@ -6,7 +6,7 @@
 %% total_heap_size after taking the first copy, and a second copy sent after
 %% that report must compare equal to the first.
 -module(send_identity_message_sizes).
--export([run/0, receiver/1]).
+-export([run/0, receiver/1, send_copy_boundary/0]).
 
 run() ->
     P = self(),
@@ -81,3 +81,28 @@ receiver(Parent) ->
                     Parent ! {second, self(), First =:= Second}
             end
     end.
+
+
+%% Construct before the measured sends so only copied message words vary.
+send_copy_boundary() ->
+    Parent = self(),
+    Pid = spawn_opt(fun() -> Parent ! ready, copy_boundary_receiver() end,
+                    [{message_queue_data, off_heap}]),
+    receive ready -> ok end,
+    Payloads = [list_to_tuple(lists:duplicate(N, 42)) || N <- [62, 63, 64]],
+    Deltas = [begin
+                  Scalar = send_copy_measure(Pid, 42),
+                  Compound = send_copy_measure(Pid, Payload),
+                  Compound - Scalar
+              end || Payload <- Payloads],
+    Pid ! stop,
+    Deltas.
+
+send_copy_measure(Pid, Payload) ->
+    {reductions, Before} = process_info(self(), reductions),
+    Payload = Pid ! Payload,
+    {reductions, After} = process_info(self(), reductions),
+    After - Before.
+
+copy_boundary_receiver() ->
+    receive stop -> ok; _ -> copy_boundary_receiver() end.
