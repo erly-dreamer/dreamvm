@@ -5,8 +5,9 @@ use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
     YieldingMapSnapshotDirection, YieldingMapSnapshotId, YieldingMapSnapshotOrder,
-    YieldingMapSnapshotRole, YieldingMapSnapshotStep, YieldingResumeContext, YieldingResumeFailure,
-    YieldingRootId, YieldingRootSeed,
+    YieldingFlatMergeSettlement, YieldingMapSnapshotRole, YieldingMapSnapshotStep,
+    YieldingMapValueStep, YieldingResumeContext, YieldingResumeFailure, YieldingRootId,
+    YieldingRootSeed,
 };
 
 /// Build a map from a proper pair list, retaining the last exact duplicate value.
@@ -163,6 +164,8 @@ impl YieldingBifSeed for Seed {
             read_count: 0,
             total_billed: 0,
             pair_count: 0,
+            flat_keys: [None, None],
+            flat_index: 0,
         }))
     }
 }
@@ -175,6 +178,9 @@ struct Row {
 #[derive(Clone, Copy)]
 enum Phase {
     ValidateMerge,
+    QualifyFlatMerge,
+    ProbeFlatMerge,
+    SettleFlatMerge,
     OpenMerge,
     Snapshot,
     Read,
@@ -210,6 +216,8 @@ struct Construction {
     read_count: usize,
     total_billed: u32,
     pair_count: usize,
+    flat_keys: [Option<YieldingRootId>; 2],
+    flat_index: usize,
 }
 /// Steps one slice may take. A slice that bills nothing still costs the
 /// scheduler a reduction, so a slice is long enough that those stay a small
@@ -268,7 +276,78 @@ impl YieldingBifContinuation for Construction {
                             return Ok(YieldingBifStep::Complete { reductions: billed });
                         }
                     }
-                    self.phase = Phase::OpenMerge;
+                    self.phase = Phase::QualifyFlatMerge;
+                }
+                Phase::QualifyFlatMerge => {
+                    let maps = self.maps.unwrap();
+                    for index in 0..2 {
+                        if self.flat_keys[index].is_none() {
+                            self.flat_keys[index] = context.retain_flat_map_keys(maps[index])?;
+                            if self.flat_keys[index].is_none() {
+                                if let Some(keys) = self.flat_keys[0].take() {
+                                    context.release_root(keys)?;
+                                }
+                                self.phase = Phase::OpenMerge;
+                                break;
+                            }
+                        }
+                    }
+                    if self.flat_keys.iter().all(Option::is_some) {
+                        let left = context.tuple_arity(self.flat_keys[0].unwrap())?
+                            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                        let right = context.tuple_arity(self.flat_keys[1].unwrap())?
+                            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                        if left == 0 || left > right {
+                            for keys in &mut self.flat_keys {
+                                context.release_root(keys.take().unwrap())?;
+                            }
+                            self.phase = Phase::OpenMerge;
+                        } else {
+                            self.pair_count = left;
+                            self.phase = Phase::ProbeFlatMerge;
+                        }
+                    }
+                }
+                Phase::ProbeFlatMerge => {
+                    if self.flat_index == self.pair_count {
+                        self.phase = Phase::SettleFlatMerge;
+                        continue;
+                    }
+                    if self.key.is_none() {
+                        self.key = Some(context.retain_tuple_element(
+                            self.flat_keys[0].unwrap(),
+                            self.flat_index,
+                        )?);
+                    }
+                    match context.select_map_value(self.maps.unwrap()[1], self.key.unwrap(), self.result)? {
+                        YieldingMapValueStep::Pending => {
+                            return Ok(YieldingBifStep::Yielded { reductions: billed });
+                        }
+                        YieldingMapValueStep::Found => {
+                            context.release_root(self.key.take().unwrap())?;
+                            self.flat_index += 1;
+                        }
+                        YieldingMapValueStep::Missing => {
+                            context.release_root(self.key.take().unwrap())?;
+                            for keys in &mut self.flat_keys {
+                                context.release_root(keys.take().unwrap())?;
+                            }
+                            self.phase = Phase::OpenMerge;
+                        }
+                    }
+                }
+                Phase::SettleFlatMerge => {
+                    let maps = self.maps.unwrap();
+                    let keys = [self.flat_keys[0].unwrap(), self.flat_keys[1].unwrap()];
+                    match context.settle_flat_merge_reuse(maps, keys)? {
+                        YieldingFlatMergeSettlement::Pending => {
+                            return Ok(YieldingBifStep::Yielded { reductions: billed });
+                        }
+                        YieldingFlatMergeSettlement::Reused => {
+                            context.return_root(maps[1])?;
+                            return Ok(YieldingBifStep::Complete { reductions: billed });
+                        }
+                    }
                 }
                 Phase::OpenMerge => {
                     self.snapshot = context.open_map_snapshot(

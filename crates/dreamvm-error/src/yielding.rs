@@ -385,6 +385,16 @@ pub enum YieldingMapValueStep {
     Found,
 }
 
+/// Settlement of a proven Flat-map subset merge.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingFlatMergeSettlement {
+    /// Admission must be retried with the same rooted operands.
+    Pending,
+    /// The right operand retains the result, including any admitted key graft.
+    Reused,
+}
+
 /// Completed result of one yielding semantic pair operation.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1321,6 +1331,25 @@ pub trait YieldingResumeDestination {
         target: YieldingRootId,
     ) -> Result<YieldingMapValueStep, YieldingResumeFailure> {
         let _ = (map, key, target);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Retain the checked key tuple of a Flat map, or report another shape.
+    fn retain_flat_map_keys(
+        &mut self,
+        map: YieldingRootId,
+    ) -> Result<Option<YieldingRootId>, YieldingResumeFailure> {
+        let _ = map;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Settle a proven subset against the same rooted map and key tuples.
+    fn settle_flat_merge_reuse(
+        &mut self,
+        maps: [YieldingRootId; 2],
+        keys: [YieldingRootId; 2],
+    ) -> Result<YieldingFlatMergeSettlement, YieldingResumeFailure> {
+        let _ = (maps, keys);
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
@@ -2509,6 +2538,31 @@ impl<'resume> YieldingResumeContext<'resume> {
     ) -> Result<YieldingMapValueStep, YieldingResumeFailure> {
         self.require_active()?;
         self.destination.select_map_value(map, key, target)
+    }
+
+    /// Retain the original key tuple when the rooted map is Flat.
+    ///
+    /// # Errors
+    /// Returns a refusal without changing the map root.
+    pub fn retain_flat_map_keys(
+        &mut self,
+        map: YieldingRootId,
+    ) -> Result<Option<YieldingRootId>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.retain_flat_map_keys(map)
+    }
+
+    /// Settle a proven subset without losing the original map or key roots.
+    ///
+    /// # Errors
+    /// Returns a refusal before publishing any graft.
+    pub fn settle_flat_merge_reuse(
+        &mut self,
+        maps: [YieldingRootId; 2],
+        keys: [YieldingRootId; 2],
+    ) -> Result<YieldingFlatMergeSettlement, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.settle_flat_merge_reuse(maps, keys)
     }
 
     /// Select one physical terminal of the retained map.
