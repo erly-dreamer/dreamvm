@@ -2157,13 +2157,14 @@ pub struct PreparedResidentEntryCommit<'producer> {
 
 impl PreparedResidentEntryCommit<'_> {
     /// Publish one routed user message with its committed Fragment placement.
-    /// The supplied mode is read while this admission retains the ingress guard.
+    /// The exact route's mode is read while this admission retains the ingress guard.
     #[doc(hidden)]
     pub fn commit_routed_fragment(
         mut self,
-        effective_off_heap: impl FnOnce() -> bool,
+        route: &crate::ResolvedPidRoute,
     ) -> (Option<ArrivalWakeClaim>, InboxMessageDataMode) {
-        let mode = InboxMessageDataMode::from_off_heap(effective_off_heap());
+        assert!(route.same_arrival_ingress(self.producer));
+        let mode = InboxMessageDataMode::from_off_heap(route.effective_mailbox_off_heap());
         let batch = self.batch.as_mut().expect("an admission retains its source");
         let message = batch.iter_mut().find_map(|entry| match entry {
             StagedEntry::ResidentMessage(message) => Some(message),
