@@ -1142,7 +1142,7 @@ impl RegionSetOwner {
                     kind,
                     bit_start,
                     bit_len,
-                    ..
+                    is_match_context_backing,
                 } => {
                     let TermBuildNodePlacement::Direct { offset, .. } = *placement else {
                         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -1150,10 +1150,14 @@ impl RegionSetOwner {
                     if offset != words.len() {
                         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                     }
-                    words.extend(term_build_binary_view_words_with_loan(
+                    let mut window = term_build_binary_view_words_with_loan(
                         source, plan, roots, *value, expected, *kind, *bit_start, *bit_len,
                         &mut work, qualified,
-                    )?);
+                    )?;
+                    if *is_match_context_backing {
+                        window[1] = ObjectStorageWord::from_raw(BINARY_WINDOW_MATCH_BACKING);
+                    }
+                    words.extend(window);
                     None
                 }
                 TermBuildNode::Binary {

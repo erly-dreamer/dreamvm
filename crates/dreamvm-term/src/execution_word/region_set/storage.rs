@@ -296,13 +296,13 @@ use super::super::term_domain::{
 };
 use super::super::{
     BINARY_WINDOW_ACTIVE_WRITABLE, BINARY_WINDOW_ALIAS, BINARY_WINDOW_INLINE, BINARY_WINDOW_LEASED,
-    DecodedExecutionWord, DecodedFragmentStorageWord, DirectKind, DirectReference, ExecutionWord,
-    ExecutionWordError, ExternalKind, ExternalReference, FragmentBuildRejection,
-    FragmentReferenceKind, FragmentStorageWord, FragmentStorageWordError, LexicalFconvF64,
-    LexicalFunctionArityArgument, LexicalTermClass, MAX_EXECUTION_EXTERNAL_OWNER_SLOT,
-    MAX_PROCESS_HEAP_WORDS, ObjectKind, ObjectStorageControl, ObjectStorageWord,
-    RegionOwnerGeneration, RegionSetExactImmediate, RegionSetExactProbe, SegmentId, TermScopeEpoch,
-    WordCount, WordOffset,
+    BINARY_WINDOW_MATCH_BACKING, DecodedExecutionWord, DecodedFragmentStorageWord, DirectKind,
+    DirectReference, ExecutionWord, ExecutionWordError, ExternalKind, ExternalReference,
+    FragmentBuildRejection, FragmentReferenceKind, FragmentStorageWord, FragmentStorageWordError,
+    LexicalFconvF64, LexicalFunctionArityArgument, LexicalTermClass,
+    MAX_EXECUTION_EXTERNAL_OWNER_SLOT, MAX_PROCESS_HEAP_WORDS, ObjectKind, ObjectStorageControl,
+    ObjectStorageWord, RegionOwnerGeneration, RegionSetExactImmediate, RegionSetExactProbe,
+    SegmentId, TermScopeEpoch, WordCount, WordOffset,
 };
 use super::super::{
     OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
@@ -7812,7 +7812,7 @@ impl<'owner> LiveB5Source<'owner> {
             if payload >= 2 {
                 let mode = self.word(space, index + 1)?.raw();
                 let active = mode == BINARY_WINDOW_ACTIVE_WRITABLE;
-                if mode == BINARY_WINDOW_LEASED || active {
+                if matches!(mode, BINARY_WINDOW_LEASED | BINARY_WINDOW_MATCH_BACKING) || active {
                     if payload != if active { 6 } else { 5 } {
                         return Err(DescriptorPayloadRejection::BinaryWindow(
                             BinaryWindowPayloadRejection::WrongPayloadWords,
@@ -8020,7 +8020,7 @@ impl<'owner> LiveB5Source<'owner> {
                     None,
                 ))
             }
-            BINARY_WINDOW_LEASED | BINARY_WINDOW_ACTIVE_WRITABLE => {
+            BINARY_WINDOW_LEASED | BINARY_WINDOW_MATCH_BACKING | BINARY_WINDOW_ACTIVE_WRITABLE => {
                 let active_writable = mode == BINARY_WINDOW_ACTIVE_WRITABLE;
                 if payload_words != if active_writable { 6 } else { 5 } {
                     return Err(DescriptorPayloadRejection::BinaryWindow(
@@ -13433,7 +13433,7 @@ impl RegionSetOwner {
                     kind,
                     bit_start,
                     bit_len,
-                    ..
+                    is_match_context_backing,
                 } => {
                     let TermBuildNodePlacement::Direct { offset, .. } = placement else {
                         return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
@@ -13443,7 +13443,7 @@ impl RegionSetOwner {
                         .young_len
                         .checked_add(offset)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                    let words = term_build_binary_view_words(
+                    let mut words = term_build_binary_view_words(
                         &source,
                         &plan,
                         existing_roots,
@@ -13454,6 +13454,9 @@ impl RegionSetOwner {
                         *bit_len,
                         &mut work,
                     )?;
+                    if *is_match_context_backing {
+                        words[1] = ObjectStorageWord::from_raw(BINARY_WINDOW_MATCH_BACKING);
+                    }
                     for (offset, word) in words.into_iter().enumerate() {
                         write_relocated_direct_word(
                             &mut draft,
@@ -18083,7 +18086,7 @@ fn initialize_term_build_nodes(
                 kind,
                 bit_start,
                 bit_len,
-                ..
+                is_match_context_backing,
             } => {
                 let TermBuildNodePlacement::Direct { offset, .. } = placement else {
                     return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
@@ -18091,7 +18094,7 @@ fn initialize_term_build_nodes(
                 let index = first_direct_index
                     .checked_add(offset)
                     .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                let words = term_build_binary_view_words(
+                let mut words = term_build_binary_view_words(
                     source,
                     plan,
                     existing_roots,
@@ -18102,6 +18105,9 @@ fn initialize_term_build_nodes(
                     *bit_len,
                     work,
                 )?;
+                if *is_match_context_backing {
+                    words[1] = ObjectStorageWord::from_raw(BINARY_WINDOW_MATCH_BACKING);
+                }
                 for (offset, word) in words.into_iter().enumerate() {
                     write_relocated_direct_word(
                         draft,
