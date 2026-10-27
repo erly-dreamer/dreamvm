@@ -15306,11 +15306,11 @@ mod tests {
     // runs on a non-empty mailbox.
     //
     // The BEAM test-observability composition measures Process=896,
-    // ResidentBody=1312 and ResidentSlot=80. The explicit inner/fetched inbox
-    // segments and typed required-prefix receipt accept 48 bytes over the
-    // prior 1344-byte baseline (3.57% of store structure). This records the
-    // slot plus body cost, not whole-process PSS or a memory saving.
-    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1392;
+    // ResidentBody=1320 and ResidentSlot=80. Retaining panic containment with
+    // its exact retry payload grows that payload from 40 to 48 bytes and the
+    // pending terminal from 80 to 88 bytes. The previous body was 1312 bytes.
+    // This records slot plus body cost, not whole-process PSS or a memory saving.
+    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1400;
 
     /// Structural density of one current resident.
     ///
@@ -15337,6 +15337,14 @@ mod tests {
             size_of::<Option<crate::process_kernel::PreparedSelectedResidentTerminal>>(),
             size_of::<crate::process_kernel::PreparedResidentTerminalCleanupOwner>(),
             size_of::<dreamvm_alloc::OriginAllocator>()
+        );
+        assert!(
+            size_of::<crate::process_kernel::LivePanicOwnerExitPayload>() <= 48,
+            "the retained live panic payload exceeds its recorded 48-byte cost"
+        );
+        assert!(
+            size_of::<Option<crate::process_kernel::PendingSelectedResidentTerminal>>() <= 88,
+            "the pending terminal exceeds its recorded 88-byte cost"
         );
         assert!(
             slot + body <= RECORDED_LIVE_RESIDENT_BYTES,
