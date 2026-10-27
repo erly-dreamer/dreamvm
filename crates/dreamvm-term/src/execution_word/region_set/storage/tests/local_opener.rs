@@ -9,67 +9,54 @@ fn bounded_map_fixture(
     domain: &Domain,
     unrelated_cold_slots: usize,
 ) -> (RegionSetOwner, ExecutionWord) {
-    // Keep a small address-like tuple in the immutable Store, and add a
-    // resident overlay value that points to a nested FlatMap. The latter
-    // exercises borrowed-source compound projection without
-    // adding a fixture-only resident tuple constructor.
-    let fragments = HamtFragmentDomain::new(&domain.vm);
-    let (address_tuple, _tuple_backing_probe) = fragments.tuple_root(&[6, 60]);
-    let mut base_pairs = (0..3)
-        .map(|key| (persistent_small(key), persistent_small(key * 10 + 1)))
-        .collect::<Vec<_>>();
-    base_pairs.push((persistent_small(4), address_tuple));
-    let store = Arc::new(
-        PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), base_pairs).unwrap(),
-    );
-    let origin_slot = unrelated_cold_slots;
-    let nested_map_slot = origin_slot + 1;
-    let hamt_slot = nested_map_slot + 1;
-    let root_slot = u32::try_from(hamt_slot + 1).unwrap();
-    let one_based_origin_slot = u32::try_from(origin_slot + 1).unwrap();
-    let nested_map_one_based_slot = u32::try_from(nested_map_slot + 1).unwrap();
-    let overlay_hash = store
-        .map_update_hash_for_test(&persistent_small(3))
-        .unwrap();
-    let mut resident_descriptors = (0..unrelated_cold_slots)
+    let resident_descriptors = (0..unrelated_cold_slots)
         .map(|index| Some(float(index as f64)))
         .collect::<Vec<_>>();
-    resident_descriptors.push(Some(ResidentDescriptorInput::MapOrigin(
-        ResidentMapOriginDescriptor::new([
-            ExecutionWord::small(3).unwrap(),
-            external_word(nested_map_one_based_slot),
-        ]),
-    )));
-    resident_descriptors.push(Some(ResidentDescriptorInput::FlatMap(
-        ResidentFlatMapDescriptor::new(
-            1,
-            FlatMapPhysicalOrder::CanonicalAtBuild,
-            vec![
-                ExecutionWord::small(6).unwrap(),
-                ExecutionWord::small(60).unwrap(),
-            ]
-            .into_boxed_slice(),
-        )
-        .unwrap(),
-    )));
-    let owner = RegionSetOwner::build(
+    let mut owner = RegionSetOwner::build(
         &domain.lease,
         FreshB5Input {
             young: FreshDirectInput::empty(),
             old: FreshDirectInput::empty(),
             resident_descriptors: resident_descriptors.into_boxed_slice(),
-            hamt_descriptors: vec![hybrid_hamt_descriptor_for_store_origin_hash(
-                store,
-                hamt_slot,
-                one_based_origin_slot,
-                overlay_hash,
-            )]
-            .into_boxed_slice(),
-            descriptor_capacity: unrelated_cold_slots + 3,
+            descriptor_capacity: unrelated_cold_slots,
         },
     )
     .unwrap();
-    (owner, external_word(root_slot))
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let six = builder.small(6)?;
+        let sixty = builder.small(60)?;
+        let tuple = builder.tuple(&[six, sixty])?;
+        let nested = builder.canonical_map(
+            &[(six, sixty)],
+            CanonicalMapBuildBudget::new(1, 8, 1_000_000, 1 << 20),
+        )?;
+        let mut pairs = Vec::new();
+        for key in 0..3 {
+            pairs.push((builder.small(key)?, builder.small(key * 10 + 1)?));
+        }
+        pairs.push((builder.small(3)?, nested));
+        pairs.push((builder.small(4)?, tuple));
+        let map = builder.canonical_map(
+            &pairs,
+            CanonicalMapBuildBudget::new(5, 25, 1_000_000, 1 << 20),
+        )?;
+        builder.select_result(map)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let result = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+    (owner, result.exported_root)
 }
 
 fn active_writers_fixture(
