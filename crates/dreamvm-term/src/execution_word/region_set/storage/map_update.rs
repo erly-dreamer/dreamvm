@@ -667,9 +667,11 @@ impl PreparedMapUpdateResidentSemanticRootNeed {
                 (
                     PreparedMapUpdateResidentSemanticRootLocus::DirectHamtCandidate {
                         receipt: left_receipt,
+                        candidate: left_candidate,
                     },
                     PreparedMapUpdateResidentSemanticRootLocus::DirectHamtCandidate {
                         receipt: right_receipt,
+                        candidate: right_candidate,
                     },
                 ) => left_receipt == right_receipt && left_candidate == right_candidate,
                 (
@@ -3269,7 +3271,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     ))
                 || self.receipt_pair.is_some()
                 || self.routed_lookup.is_some()
-                || self.candidate.is_some()
                 || !self.semantic.is_clear()
                 || self.pending_resident_root_after_pair.is_some()
                 || self.pending_resident_role_after_pair.is_some()

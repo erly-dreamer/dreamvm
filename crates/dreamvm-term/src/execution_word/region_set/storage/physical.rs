@@ -28,6 +28,10 @@ pub(super) enum ColdRecord {
 }
 
 impl ColdRecord {
+    pub(super) const fn is_vacant(&self) -> bool {
+        matches!(self, Self::Vacant)
+    }
+
     pub(super) fn prepare(
         input: ResidentDescriptorInput,
         allocator: &OriginAllocator,

@@ -4999,7 +4999,6 @@ fn map_update_failure_test_holder(
         pair_order: pair_order.into_boxed_slice(),
         pair_scratch: vec![0; pair_count].into_boxed_slice(),
         selections: Vec::new(),
-        semantic_plan: None,
         direct_hamt_candidates: None,
         source_kind: None,
         candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),

@@ -2206,8 +2206,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             let slot = NonZeroU32::new(reference.owner_slot())
                 .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            let qualified = self
-                .owner
+            self.owner
                 .descriptor_reference_in_source(slot, projection_source)
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         }

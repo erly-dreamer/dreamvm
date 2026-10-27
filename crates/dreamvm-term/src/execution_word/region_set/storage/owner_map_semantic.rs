@@ -790,7 +790,7 @@ impl RegionSetOwner {
             }
 
             workspace.clear();
-            Err(fail(PreparedMapUpdateSemanticPlanRejection::SourceChanged, work_charged))
+            return Err(fail(PreparedMapUpdateSemanticPlanRejection::SourceChanged, work_charged));
         }
     }
 
@@ -2727,7 +2727,7 @@ impl RegionSetOwner {
         let source = roots
             .word(map_role)
             .ok_or_else(|| fail(PreparedMapUpdateSemanticPlanRejection::RoleMismatch))?;
-        let PreparedRoutedMapLookupStage::Matched { candidate, .. } = query.stage else {
+        let PreparedRoutedMapLookupStage::Matched { candidate, hash } = query.stage else {
             workspace.clear();
             return Err(fail(PreparedMapUpdateSemanticPlanRejection::Candidate));
         };

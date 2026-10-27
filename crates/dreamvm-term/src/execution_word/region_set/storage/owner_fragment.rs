@@ -4193,7 +4193,7 @@ impl RegionSetOwner {
         }
         record_kinds.extend(source.record_kinds());
         for plan in &plans {
-            for input in &plan.descriptor_inputs {
+            for input in plan.descriptor_inputs.iter() {
                 let kind = input
                     .as_ref()
                     .expect("planned descriptor is present")

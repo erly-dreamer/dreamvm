@@ -1669,7 +1669,7 @@ impl RegionSetOwner {
                     };
                     let family = object_family(header.kind());
                     let binary = match b5_family_admission(family) {
-                        B5FamilyAdmission::DirectTuple | B5FamilyAdmission::DirectFlatMap => None,
+                        B5FamilyAdmission::DirectTuple | B5FamilyAdmission::DirectFlatMap | B5FamilyAdmission::DirectHamt => None,
                         B5FamilyAdmission::DirectBinaryWindow => {
                             Some(source.validate_binary_window(space, source_index, header)?)
                         }
