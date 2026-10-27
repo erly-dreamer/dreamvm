@@ -2313,6 +2313,8 @@ pub enum ResidentRootlessStagedFrontPreparation<'drain> {
     Prepared(GuardedResidentRootlessStagedPublication<'drain>),
     /// A rooted source remains armed at the exact FIFO front.
     Rooted(GuardedResidentStagedFront<'drain>),
+    /// An already canceled conversion retains its original staged front.
+    Discard(GuardedResidentStagedFront<'drain>),
     /// Temporary destination storage refusal retains the exact source.
     Retry(GuardedResidentStagedFront<'drain>),
     /// A permanent reservation or validation failure retains the exact front.
@@ -2509,7 +2511,7 @@ impl GuardedResidentStagedFront<'_> {
         (recipe, failure)
     }
 
-    pub(crate) fn owned_message_purpose(&self) -> Option<(bool, bool)> {
+    pub(crate) fn owned_message_purpose(&self) -> Option<(bool, bool, Option<InboxMessageDataMode>)> {
         let Some(StagedEntry::ResidentMessage(message)) = self.entry.as_ref() else {
             return None;
         };
@@ -2520,7 +2522,13 @@ impl GuardedResidentStagedFront<'_> {
         .then_some((
             message.priority,
             matches!(message.token, ResidentStagedSeqTrace::Live(_)),
+            message.accepted_fragment_mode,
         ))
+    }
+
+    pub(crate) fn is_message_queue_data_conversion(&self) -> bool {
+        matches!(self.entry.as_ref(), Some(StagedEntry::Signal(signal))
+            if matches!(&signal.0, StagedSignalKind::MessageQueueDataConversion(_)))
     }
 
     #[doc(hidden)]

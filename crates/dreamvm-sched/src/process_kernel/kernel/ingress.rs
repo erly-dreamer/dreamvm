@@ -1420,6 +1420,11 @@ impl ProcessKernel {
                             dreamvm_process::ResidentRootlessStagedFrontPreparation::Prepared(
                                 publication,
                             ) => publication,
+                            dreamvm_process::ResidentRootlessStagedFrontPreparation::Discard(front) => {
+                                let (source, owner) = front.discard_and_take_owner_claim();
+                                resident.process_mut().restore_arrival_owner_claim(owner);
+                                break ResidentStagedDrainTransaction::Discarded { source };
+                            }
                             dreamvm_process::ResidentRootlessStagedFrontPreparation::Rooted(
                                 front,
                             ) => {
@@ -3214,14 +3219,16 @@ mod self_signal_drain_tests {
                     .expect("the reserved root stays original")
                     .install(built)
                     .unwrap_or_else(|_| panic!("install the exact original payload"));
-                process
-                    .commit_owner_local_arrival(batch)
-                    .unwrap_or_else(|_| panic!("retain the original staged arrival"));
                 let marker = process
                     .prepare_message_queue_data_conversion()
                     .expect("admit the ordered conversion");
-                process.commit_message_queue_data_conversion(marker);
-                process.set_message_queue_data_requested(true);
+                process.try_commit_direct_message_queue_data_conversion(marker, &mut || true)
+                    .unwrap_or_else(|_| panic!("publish the ordered conversion"));
+                process.try_reserve_selected_internal_system_task().unwrap();
+                assert!(process.commit_next_selected_internal_system_task(false));
+                process
+                    .commit_owner_local_arrival(batch)
+                    .unwrap_or_else(|_| panic!("retain the original staged arrival"));
                 let Some(dreamvm_process::MessageQueueDataConversionStep::Copy {
                     candidate, ..
                 }) = process.next_message_queue_data_conversion_step(false)

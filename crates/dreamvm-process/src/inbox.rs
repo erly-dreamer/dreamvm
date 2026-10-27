@@ -5557,24 +5557,30 @@ impl Inbox {
     /// sliced, so following controls cannot pass it.
     #[doc(hidden)]
     pub(crate) fn retire_message_queue_data_conversion_marker(&mut self) {
+        assert!(self.try_retire_message_queue_data_conversion_marker());
+    }
+
+    /// Retire either the queued record or its installed continuation on exit.
+    pub(crate) fn try_retire_message_queue_data_conversion_marker(&mut self) -> bool {
         let index = self
             .entries
             .iter()
             .position(|entry| {
                 matches!(entry, InboxEntry::Signal(signal)
-                    if matches!(signal.as_ref(), Signal::MessageQueueDataConversionContinuation))
-            })
-            .expect("the pending queue-mode conversion retains its Inbox marker");
+                    if matches!(signal.as_ref(), Signal::MessageQueueDataConversionContinuation | Signal::MessageQueueDataConversion(_)))
+            });
+        let Some(index) = index else { return false; };
         let marker = self.remove_entry(index);
         assert!(
             matches!(marker, InboxEntry::Signal(signal)
-                if matches!(signal.as_ref(), Signal::MessageQueueDataConversionContinuation)),
+                if matches!(signal.as_ref(), Signal::MessageQueueDataConversionContinuation | Signal::MessageQueueDataConversion(_))),
             "the queue-mode conversion retires its original marker"
         );
         self.signal_count = self
             .signal_count
             .checked_sub(1)
             .expect("the queue-mode continuation remains in the signal count");
+        true
     }
 
     pub(crate) fn capture_literal_release_frontier(&mut self, signal: &mut Signal) {

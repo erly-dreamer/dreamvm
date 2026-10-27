@@ -2763,12 +2763,13 @@ fn build_owned_deferred_message_slice<'roots>(
     atom_table: &dreamvm_atom_table::AtomTable,
     plan: dreamvm_term::PreparedTermBuildPlan,
     owned: &[dreamvm_term::OwnedTerm],
+    force_fragment: bool,
     ref_events: Option<&mut dyn FnMut([u32; 3])>,
     admit: impl FnOnce(
         &mut ProcessRegionRootAdmission<'_>,
     ) -> Result<RootInventory<'roots>, RootInventoryAdmissionError>,
 ) -> Result<(dreamvm_gc::ProcessBuiltTerm, bool), ()> {
-    let mut retained_zero_roots = None;
+    let retained_zero_roots = std::cell::Cell::new(None);
     let prepared = heap_scope
         .prepare_borrowed_owned_term_term_build(
             term_lease,
@@ -2778,18 +2779,31 @@ fn build_owned_deferred_message_slice<'roots>(
             |admission| {
                 let inventory = admit(admission).map_err(|_| ())?;
                 let (roots, zero) = inventory.into_process_region_install_parts();
-                retained_zero_roots = Some(zero);
+                retained_zero_roots.set(Some(zero));
                 Ok::<_, ()>(roots)
             },
         )
         .map_err(|_| ())?;
-    let commit = match ref_events {
-        Some(events) => prepared.install_tuple_payload_with_ref_events(events),
-        None => prepared.install(),
+    let commit = if force_fragment {
+        let mut reserve_fragment = || {
+            let mut roots = retained_zero_roots.take().expect("the selected build retains its Inbox authority");
+            let result = roots.try_reserve_next_inbox_fragment_slot()
+                .map_err(|_| RegionSetTermBuildRejection::Allocation);
+            retained_zero_roots.set(Some(roots));
+            result
+        };
+        prepared
+            .with_incoming_message_allocation(Some(dreamvm_term::RegionSetIncomingMessageAllocation::new(0)))
+            .install_message_with_fragment_slot_and_ref_events(&mut reserve_fragment, ref_events)
+    } else {
+        match ref_events {
+            Some(events) => prepared.install_tuple_payload_with_ref_events(events),
+            None => prepared.install(),
+        }
     }
     .map_err(|_| ())?;
     let (built, _, _, incident) = commit.into_parts();
-    drop(retained_zero_roots);
+    drop(retained_zero_roots.into_inner());
     Ok((built, incident))
 }
 
@@ -2837,6 +2851,7 @@ fn drive_pending_system_task_id_slice(
             atom_table,
             plan,
             core::slice::from_ref(request.owned_id()),
+            false,
             None,
             |admission| RootInventory::admit(scope, root_plan, admission),
         )
@@ -3094,6 +3109,7 @@ fn drive_deferred_message_slice(
                 builder
                     .owned_inputs()
                     .expect("the withdrawn builder retains its owned roles"),
+                builder.accepted_fragment_mode().is_some(),
                 ref_events,
                 |admission| RootInventory::admit(build_scope, root_plan, admission),
             )
@@ -3156,21 +3172,37 @@ fn drive_deferred_message_slice(
                 _ => unreachable!(),
             };
             let mut messages = [heap_scope.nil(); 2];
-            let _literal_area_admissions = heap_scope
-                .unpack_built_tuple_into_slice(built, &mut messages[..message_count])
-                .unwrap_or_else(|_| {
-                    panic!("a deferred-message plan selected its exact tuple arity")
-                });
+            let selected_fragment = owned_builder.as_ref()
+                .is_some_and(|builder| builder.accepted_fragment_mode().is_some());
+            let (fragment_words, fragment_span, _literal_area_admissions) = if selected_fragment {
+                let fragment_words = built.fragment_words();
+                let (cohort, span) = built.into_cohort_and_fragment_span()
+                    .unwrap_or_else(|_| panic!("a selected send retains its output cohort"));
+                assert_eq!(cohort.len(), message_count);
+                let mut custody = [dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default(), dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default()];
+                for ((slot, retained), mut output) in messages.iter_mut().zip(custody.iter_mut()).zip(cohort.into_values()) {
+                    *retained = output.take_literal_area_admission_custody();
+                    output.publish_into(slot);
+                }
+                (fragment_words, span, custody)
+            } else {
+                let custody = heap_scope
+                    .unpack_built_tuple_into_slice(built, &mut messages[..message_count])
+                    .unwrap_or_else(|_| panic!("a deferred-message plan selected its exact tuple arity"));
+                (0, None, [custody, dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default()])
+            };
             let publication = publication
                 .take()
                 .expect("a complete deferred slice reserved publication");
             let (bookmark, priority_insert_count_units) = match disposition {
                 dreamvm_error::DeferredMessageBuildDisposition::CompleteSignal {
                     has_trace_label,
-                } => process.inbox.publish_deferred_signal_message(
+                } => process.inbox.publish_deferred_signal_message_with_fragment_span(
                     publication,
                     messages[0],
                     has_trace_label.then_some(messages[1]),
+                    u32::try_from(fragment_words).unwrap_or(u32::MAX),
+                    fragment_span,
                 ),
                 _ => process
                     .inbox

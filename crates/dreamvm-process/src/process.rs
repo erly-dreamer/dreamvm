@@ -1201,7 +1201,6 @@ impl PendingMessageQueueDataConversion {
 #[doc(hidden)]
 pub struct PreparedMessageQueueDataConversion {
     marker: crate::inbox::PreparedMessageQueueDataConversionMarker,
-    acceptance_frontier: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
     signal: crate::inbox::PreparedResidentSignalBatch,
 }
 
@@ -4333,6 +4332,7 @@ impl DeferredMonitorFlushRetirement {
 #[doc(hidden)]
 pub struct DeferredMessageEntry {
     builder: Box<dyn DeferredMessageBuilder>,
+    accepted_fragment_mode: Option<crate::InboxMessageDataMode>,
     receive_trace: Option<DeferredReceiveTracePurpose>,
     monitor_flush: Option<DeferredMonitorMessagePurpose>,
     /// Offset of the resident payload within this builder's root sequence.
@@ -4346,6 +4346,7 @@ impl DeferredMessageEntry {
     fn new(builder: Box<dyn DeferredMessageBuilder>) -> Self {
         Self {
             builder,
+            accepted_fragment_mode: None,
             receive_trace: None,
             monitor_flush: None,
             resident_payload_root_offset: None,
@@ -4355,6 +4356,12 @@ impl DeferredMessageEntry {
     #[doc(hidden)]
     pub fn owned_inputs(&self) -> Option<&[OwnedTerm]> {
         self.builder.owned_inputs()
+    }
+
+    /// The selected send's placement decision, retained across a fenced import.
+    #[doc(hidden)]
+    pub fn accepted_fragment_mode(&self) -> Option<crate::InboxMessageDataMode> {
+        self.accepted_fragment_mode
     }
 
     fn prepare_selected(
@@ -4397,6 +4404,7 @@ enum DeferredMessageRecipe {
 struct DeferredSignalMessageBuilder {
     recipe: DeferredMessageRecipe,
     roots: DeferredSignalMessageRoots,
+    selected_send: bool,
 }
 
 impl dreamvm_error::DeferredMessageBuilder for DeferredSignalMessageBuilder {
@@ -4414,7 +4422,17 @@ impl dreamvm_error::DeferredMessageBuilder for DeferredSignalMessageBuilder {
             DeferredMessageRecipe::Message
             | DeferredMessageRecipe::Signal(ResidentSignalFoldSnapshot::AliasMessage { .. }) => {
                 let root_count = 1 + usize::from(output_label);
-                PreparedTermBuildPlan::build(root_count, |builder, roots| {
+                if self.selected_send {
+                    dreamvm_term::PreparedTermBuildCohortPlan::build(root_count, |builder, roots| {
+                        let payload = builder.existing(roots.get(0).ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?)?;
+                        if output_label {
+                            let label = builder.existing(roots.get(1).ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?)?;
+                            builder.select_cohort_results(&[payload, label])
+                        } else {
+                            builder.select_cohort_results(&[payload])
+                        }
+                    }).map(|plan| plan.into_transaction_plan())
+                } else { PreparedTermBuildPlan::build(root_count, |builder, roots| {
                     let payload = builder.existing(
                         roots
                             .get(0)
@@ -4431,7 +4449,7 @@ impl dreamvm_error::DeferredMessageBuilder for DeferredSignalMessageBuilder {
                         builder.tuple(&[payload])?
                     };
                     builder.select_result(output)
-                })
+                }) }
                 .map(|plan| ResidentSignalFoldMessagePlan { plan, root_count })
                 .map_err(|_| ())
             }
@@ -6182,6 +6200,41 @@ impl Process {
             ProcessMailboxMode::Published(cell) => cell.set_requested(off_heap),
         }
     }
+
+    /// Set a requested mode at the caller's terminal publication boundary.
+    #[doc(hidden)]
+    pub fn commit_message_queue_data_requested_with(
+        &mut self,
+        off_heap: bool,
+        terminal: impl FnOnce() -> bool,
+    ) -> bool {
+        match &mut self.mailbox_mode {
+            ProcessMailboxMode::Private(mode) => {
+                if !terminal() {
+                    return false;
+                }
+                *mode = u8::from(off_heap) + if *mode >= 2 { 2 } else { 0 };
+                true
+            }
+            ProcessMailboxMode::Published(cell) => cell.with_publication(|ingress, mode| {
+                let update = || {
+                    if !terminal() {
+                        return false;
+                    }
+                    let current = mode.load(std::sync::atomic::Ordering::Relaxed);
+                    mode.store(
+                        u8::from(off_heap) + if current >= 2 { 2 } else { 0 },
+                        std::sync::atomic::Ordering::Release,
+                    );
+                    true
+                };
+                match ingress {
+                    Some(ingress) => ingress.with_admission_lock(update),
+                    None => update(),
+                }
+            }),
+        }
+    }
     /// Return the explicit one-based scheduler binding, if any.
     ///
     /// Ordinary placement never creates a binding. A bound process may
@@ -6913,6 +6966,9 @@ impl Process {
         &mut self,
         front: crate::GuardedResidentStagedFront<'drain>,
     ) -> ResidentRootlessStagedFrontPreparation<'drain> {
+        if front.is_message_queue_data_conversion() && !self.has_pending_message_queue_data_conversion() {
+            return ResidentRootlessStagedFrontPreparation::Discard(front);
+        }
         self.inbox
             .prepare_selected_rootless_staged_publication(front)
     }
@@ -7061,6 +7117,9 @@ impl Process {
     ) -> crate::ResidentStagedFrontPreparation<'drain> {
         let direct_kill = front.has_staged_direct_kill() || self.inbox.has_pending_direct_kill();
         self.cancel_message_queue_data_conversion_for_direct_kill(direct_kill);
+        if front.is_message_queue_data_conversion() && !self.has_pending_message_queue_data_conversion() {
+            return crate::ResidentStagedFrontPreparation::Discard(front);
+        }
         if self.staged_same_owner_front_needs_message_queue_data_conversion(&front) {
             return crate::ResidentStagedFrontPreparation::MessageQueueDataConversionRequired(
                 front,
@@ -8133,7 +8192,7 @@ impl Process {
         mut front: crate::GuardedResidentStagedFront<'drain>,
         routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
     ) -> Result<(), crate::GuardedResidentStagedFront<'drain>> {
-        let Some((priority, has_trace_label)) = front.owned_message_purpose() else {
+        let Some((priority, has_trace_label, accepted_fragment_mode)) = front.owned_message_purpose() else {
             return Err(front);
         };
         if self.rare.is_none() {
@@ -8152,14 +8211,15 @@ impl Process {
         };
         let mut builder = Box::new(DeferredSignalMessageBuilder {
             recipe: DeferredMessageRecipe::Message,
+            selected_send: accepted_fragment_mode.is_some(),
             roots: DeferredSignalMessageRoots::Owned {
                 roles: Vec::new(),
                 has_trace_label,
             },
         });
-        let data_mode = crate::InboxMessageDataMode::from_off_heap(
+        let data_mode = accepted_fragment_mode.unwrap_or_else(|| crate::InboxMessageDataMode::from_off_heap(
             self.effective_message_queue_data_off_heap(),
-        );
+        ));
         let Ok(publication) = self
             .inbox
             .prepare_deferred_owned_arrival(id, priority, data_mode)
@@ -8187,6 +8247,7 @@ impl Process {
                     id,
                     DeferredMessageEntry {
                         builder,
+                        accepted_fragment_mode,
                         receive_trace: trace,
                         monitor_flush: None,
                         resident_payload_root_offset: None,
@@ -8741,6 +8802,7 @@ impl Process {
             matches!(&snapshot, ResidentSignalFoldSnapshot::AliasMessage { .. }).then_some(0);
         let builder: Box<dyn dreamvm_error::DeferredMessageBuilder> =
             Box::new(DeferredSignalMessageBuilder {
+                selected_send: false,
                 recipe: DeferredMessageRecipe::Signal(snapshot),
                 roots: DeferredSignalMessageRoots::Resident(roots),
             });
@@ -8769,6 +8831,7 @@ impl Process {
                     id,
                     DeferredMessageEntry {
                         builder,
+                        accepted_fragment_mode: None,
                         receive_trace: trace,
                         monitor_flush,
                         resident_payload_root_offset,
@@ -8807,6 +8870,7 @@ impl Process {
         let monitor_flush = DeferredMonitorMessagePurpose::from_snapshot(&snapshot);
         // Allocate the sole builder before withdrawing any source or relationship.
         let mut builder = Box::new(DeferredSignalMessageBuilder {
+            selected_send: false,
             recipe: DeferredMessageRecipe::Signal(snapshot),
             roots: DeferredSignalMessageRoots::Owned {
                 roles: Vec::new(),
@@ -8850,6 +8914,7 @@ impl Process {
                     id,
                     DeferredMessageEntry {
                         builder,
+                        accepted_fragment_mode: None,
                         receive_trace: trace,
                         monitor_flush,
                         resident_payload_root_offset: None,
@@ -12224,23 +12289,14 @@ impl Process {
         // either publication seat, so no selected work allocates after the
         // requested flag changes.
         self.try_prepare_signal_count_units().map_err(|_| ())?;
-        self.rare_opt_mut()
-            .expect("signal receipt admission retains the cold process owner")
-            .pending_internal_system_tasks
-            .try_reserve(1)
-            .map_err(|_| ())?;
         let marker = self
             .inbox
             .try_prepare_message_queue_data_conversion_marker()?;
-        let acceptance_frontier = self
-            .inbox
-            .message_queue_data_conversion_acceptance_frontier();
         let signal = crate::inbox::PreparedResidentSignalBatch::try_identity(
             Signal::MessageQueueDataConversion(PendingMessageQueueDataConversion::new()),
         ).map_err(|_| ())?;
         Ok(PreparedMessageQueueDataConversion {
             marker,
-            acceptance_frontier,
             signal,
         })
     }
@@ -12308,48 +12364,18 @@ impl Process {
             let Some(ingress) = ingress.filter(|ingress| wake.matches_ingress(ingress)) else {
                 return Err(prepared);
             };
-            let PreparedMessageQueueDataConversion { marker, acceptance_frontier, signal } = prepared;
+            let PreparedMessageQueueDataConversion { marker, signal } = prepared;
             let commit = match ingress.begin_prepared_resident_signal_commit(signal) {
                 Ok(commit) => commit,
-                Err(signal) => return Err(PreparedMessageQueueDataConversion { marker, acceptance_frontier, signal }),
+                Err(signal) => return Err(PreparedMessageQueueDataConversion { marker, signal }),
             };
             if !terminal() {
                 let signal = commit.into_uncommitted_signal();
-                return Err(PreparedMessageQueueDataConversion { marker, acceptance_frontier, signal });
+                return Err(PreparedMessageQueueDataConversion { marker, signal });
             }
             let claim = commit.commit_with(|| mode.store(3, std::sync::atomic::Ordering::Release));
             Ok(claim)
         })
-    }
-
-    /// Commit the preadmitted ordered anchor and its sole task owner.
-    #[doc(hidden)]
-    pub fn commit_message_queue_data_conversion(
-        &mut self,
-        prepared: PreparedMessageQueueDataConversion,
-    ) {
-        assert!(
-            !self.has_pending_message_queue_data_conversion(),
-            "one process owns at most one active queue-mode conversion"
-        );
-        self.inbox
-            .commit_message_queue_data_conversion_marker(prepared.marker);
-        self.rare_opt_mut()
-            .expect("conversion admission retains the cold process owner")
-            .pending_internal_system_tasks
-            .push(PendingInternalSystemTask::MessageQueueDataConversion(
-                PendingMessageQueueDataConversion {
-                    frontier: None,
-                    acceptance_frontier: prepared.acceptance_frontier,
-                    cursors: [None; 3],
-                    lane_positions: [0; 3],
-                    adjustment_slice_messages: 0,
-                    adjustment_slice_raw_units: 0,
-                    adjustment_slice_raw_limit: None,
-                    adjustment_slice_open: false,
-                    adjustment_active_candidate: None,
-                },
-            ));
     }
 
     /// Whether the retained conversion marker has a live OTP queue successor.
@@ -12638,15 +12664,26 @@ impl Process {
     /// Committed raw work stays in the original signal receipt.
     #[doc(hidden)]
     pub fn cancel_message_queue_data_conversion_for_owner_exit(&mut self) -> bool {
-        if !self.rare_opt().is_some_and(|rare| {
-            matches!(
-                rare.pending_internal_system_tasks.first(),
-                Some(PendingInternalSystemTask::MessageQueueDataConversion(_))
-            )
-        }) {
+        if !self.has_pending_message_queue_data_conversion() {
             return false;
         }
-        self.finish_message_queue_data_conversion();
+        let position = self.rare_opt().and_then(|rare| {
+            rare.pending_internal_system_tasks.iter().position(|task| {
+                matches!(task, PendingInternalSystemTask::MessageQueueDataConversion(_))
+            })
+        });
+        if position == Some(0) {
+            self.finish_message_queue_data_conversion_adjustment_slice(false);
+        }
+        self.inbox.try_retire_message_queue_data_conversion_marker();
+        if let Some(position) = position {
+            self.rare_opt_mut().expect("the conversion task remains resident")
+                .pending_internal_system_tasks.remove(position);
+        }
+        match &mut self.mailbox_mode {
+            ProcessMailboxMode::Private(mode) => *mode &= 1,
+            ProcessMailboxMode::Published(cell) => cell.finish_conversion(),
+        }
         true
     }
 

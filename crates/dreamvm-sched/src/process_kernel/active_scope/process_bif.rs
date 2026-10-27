@@ -458,9 +458,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             },
             PreparedSelectedProcessFlag::MessageQueueDataOffHeap { value, conversion, wake: _ } => {
                 let process = self.process_mut();
-                if let Some(conversion) = conversion {
-                    process.commit_message_queue_data_conversion(conversion);
-                }
+                assert!(conversion.is_none(), "conversion commits at its guarded terminal");
                 process.set_message_queue_data_requested(value);
             }
         }
@@ -2774,6 +2772,32 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if matches!(
                     &process_flag,
                     Some(PreparedSelectedProcessFlag::MessageQueueDataOffHeap {
+                        conversion: None, ..
+                    })
+                ) {
+                    let Some(PreparedSelectedProcessFlag::MessageQueueDataOffHeap {
+                        value, conversion: None, ..
+                    }) = process_flag.take() else {
+                        unreachable!();
+                    };
+                    let PreparedDirectTerminal::ReturnAtom(atom) = prepared_terminal else {
+                        return Err(ResidentStatelessBifFailure::Dispatch);
+                    };
+                    let mut terminal_result = None;
+                    self.process_mut().commit_message_queue_data_requested_with(value, || {
+                        let result = task.interp.finish_direct_process_bif_return_atom(
+                            heap_scope, call, &atom,
+                        );
+                        let accepted = result.is_ok();
+                        terminal_result = Some(result);
+                        accepted
+                    });
+                    terminal_result.expect("the mode terminal runs once")?;
+                    return Ok(RunningSelectedProcessBifSettlement::Continue);
+                }
+                if matches!(
+                    &process_flag,
+                    Some(PreparedSelectedProcessFlag::MessageQueueDataOffHeap {
                         conversion: Some(_), ..
                     })
                 ) {
@@ -2785,6 +2809,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     let PreparedDirectTerminal::ReturnAtom(atom) = prepared_terminal else {
                         return Err(ResidentStatelessBifFailure::Dispatch);
                     };
+                    let pid = self.process().pid.clone();
+                    self.context.prepare_general_service(&pid)
+                        .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
                     let mut containment = self.prepare_running_process_bif_postpublication_containment()?;
                     let mut original_call = Some(call);
                     let mut terminal_result = None;

@@ -809,31 +809,6 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         self.backend.record_selective_receive_removal();
     }
 
-    /// Replace the requested mailbox storage policy and return its prior value.
-    ///
-    /// Switching an existing queue from on-heap to off-heap first admits the
-    /// original ordered conversion marker and task. Allocation refusal leaves
-    /// the prior policy and Inbox unchanged.
-    pub fn set_message_queue_data_off_heap(
-        &mut self,
-        pid: &Pid,
-        value: bool,
-    ) -> Option<Result<bool, ()>> {
-        self.write_process(pid, |process| {
-            let process = process?;
-            let previous = process.message_queue_data_off_heap();
-            if value && !previous && !process.has_pending_message_queue_data_conversion() {
-                let prepared = match process.prepare_message_queue_data_conversion() {
-                    Ok(prepared) => prepared,
-                    Err(()) => return Some(Err(())),
-                };
-                process.commit_message_queue_data_conversion(prepared);
-            }
-            process.set_message_queue_data_requested(value);
-            Some(Ok(previous))
-        })
-    }
-
     /// Restore a deferred-message signal to its original arrival slot.
     pub fn restore_deferred_message_signal(&mut self, pid: &Pid, index: usize, id: u64) {
         self.write_process(pid, |process| {

@@ -63,6 +63,14 @@ fn push_priority_alias(process: &mut Process, publication_epoch: u64, value: i64
     });
 }
 
+fn commit_conversion(process: &mut Process, prepared: PreparedMessageQueueDataConversion) {
+    process
+        .try_commit_direct_message_queue_data_conversion(prepared, &mut || true)
+        .unwrap_or_else(|_| panic!("the test admits the conversion control"));
+    process.try_reserve_selected_internal_system_task().unwrap();
+    assert!(process.commit_next_selected_internal_system_task(false));
+}
+
 fn conversion_raw_units_for_message_count(message_count: usize) -> u64 {
     let mut admission = process_admission();
     let process = admission.process_mut();
@@ -74,7 +82,7 @@ fn conversion_raw_units_for_message_count(message_count: usize) -> u64 {
     let prepared = process
         .prepare_message_queue_data_conversion()
         .expect("the marker and raw receipt are admitted together");
-    process.commit_message_queue_data_conversion(prepared);
+    commit_conversion(process, prepared);
     process.set_message_queue_data_requested(true);
     process.begin_signal_invocation(Some(SignalInvocationLimit {
         preferred_reductions: 1_000,
@@ -127,6 +135,38 @@ fn direct_conversion_control_waits_for_its_ordered_task_fold() {
     process.finish_message_queue_data_conversion();
     assert!(!process.has_pending_message_queue_data_conversion());
     assert!(process.message_queue_data_off_heap());
+}
+
+#[test]
+fn requested_mode_terminal_preserves_conversion_and_refusal() {
+    let mut admission = process_admission();
+    let process = admission.process_mut();
+    let prepared = process.prepare_message_queue_data_conversion().unwrap();
+    process
+        .try_commit_direct_message_queue_data_conversion(prepared, &mut || true)
+        .unwrap_or_else(|_| panic!("the empty private arrival frontier admits conversion"));
+
+    assert!(!process.commit_message_queue_data_requested_with(false, || false));
+    assert!(process.message_queue_data_off_heap());
+    assert!(process.commit_message_queue_data_requested_with(false, || true));
+    assert!(!process.message_queue_data_off_heap());
+    assert!(process.effective_message_queue_data_off_heap());
+    assert!(process.has_pending_message_queue_data_conversion());
+}
+
+#[test]
+fn owner_exit_retires_queued_conversion_before_its_fifo_fold() {
+    let mut admission = process_admission();
+    let process = admission.process_mut();
+    let prepared = process.prepare_message_queue_data_conversion().unwrap();
+    process
+        .try_commit_direct_message_queue_data_conversion(prepared, &mut || true)
+        .unwrap_or_else(|_| panic!("the empty private arrival frontier admits conversion"));
+    assert!(process.next_signal_is_selected_internal_system_task(false));
+    assert!(process.cancel_message_queue_data_conversion_for_owner_exit());
+    assert!(!process.next_signal_is_selected_internal_system_task(false));
+    assert!(!process.has_pending_message_queue_data_conversion());
+    assert!(!process.cancel_message_queue_data_conversion_for_owner_exit());
 }
 
 #[test]
@@ -185,8 +225,8 @@ fn prepared_conversion_keeps_the_requested_mode_and_admits_off_heap_senders() {
     assert!(!process.message_queue_data_off_heap());
     assert!(!process.effective_message_queue_data_off_heap());
 
-    process.commit_message_queue_data_conversion(prepared);
-    assert!(!process.message_queue_data_off_heap());
+    commit_conversion(process, prepared);
+    assert!(process.message_queue_data_off_heap());
     assert!(process.effective_message_queue_data_off_heap());
     assert!(process.has_pending_message_queue_data_conversion());
 }
@@ -199,7 +239,7 @@ fn latest_requested_mode_cancels_or_keeps_the_same_ordered_transition() {
     let prepared = process
         .prepare_message_queue_data_conversion()
         .expect("the off-heap request reserves its transition");
-    process.commit_message_queue_data_conversion(prepared);
+    commit_conversion(process, prepared);
 
     // An on-heap request before the original marker is serviced cancels this
     // conversion without allowing any intervening sender to use heap mode.
@@ -217,7 +257,7 @@ fn latest_requested_mode_cancels_or_keeps_the_same_ordered_transition() {
     let prepared = process
         .prepare_message_queue_data_conversion()
         .expect("the settled transition releases its original task seat");
-    process.commit_message_queue_data_conversion(prepared);
+    commit_conversion(process, prepared);
     process.set_message_queue_data_requested(false);
     assert!(process.effective_message_queue_data_off_heap());
     process.set_message_queue_data_requested(true);
@@ -238,7 +278,7 @@ fn conversion_marker_stays_at_its_original_signal_position() {
     let prepared = process
         .prepare_message_queue_data_conversion()
         .expect("the marker is preadmitted");
-    process.commit_message_queue_data_conversion(prepared);
+    commit_conversion(process, prepared);
 
     let later_pid = process.identity_domain.mint_pid(2, 0).unwrap();
     process.inbox.push_signal(Signal::Exit {
@@ -272,7 +312,7 @@ fn conversion_following_entry_uses_marker_position_and_acceptance_cutoff() {
     let prepared = process
         .prepare_message_queue_data_conversion()
         .expect("the marker is preadmitted");
-    process.commit_message_queue_data_conversion(prepared);
+    commit_conversion(process, prepared);
     assert!(!process.message_queue_data_conversion_has_following_entry());
 
     process
@@ -292,7 +332,7 @@ fn conversion_following_priority_entry_stops_counting_after_removal() {
     let prepared = process
         .prepare_message_queue_data_conversion()
         .expect("the marker is preadmitted");
-    process.commit_message_queue_data_conversion(prepared);
+    commit_conversion(process, prepared);
     process
         .inbox
         .push_test_priority_message(dreamvm_term::execution_word_proof().nil());
@@ -337,8 +377,8 @@ fn conversion_priority_successor_uses_alias_source_order_and_live_maximum() {
     let prepared = process
         .prepare_message_queue_data_conversion()
         .expect("the conversion captures the alias's original arrival epoch");
-    process.commit_message_queue_data_conversion(prepared);
-    assert!(!process.message_queue_data_conversion_has_following_entry());
+    process.try_commit_direct_message_queue_data_conversion(prepared, &mut || true)
+        .unwrap_or_else(|_| panic!("the test admits the conversion control"));
 
     // This real lane publication is after the conversion marker. The earlier
     // alias folds only after it, so the priority lane tail is not the greatest
@@ -352,6 +392,8 @@ fn conversion_priority_successor_uses_alias_source_order_and_live_maximum() {
     process
         .publish_resident_alias_signal_fold(request, true)
         .expect("the resident alias folds into the priority lane");
+    process.try_reserve_selected_internal_system_task().unwrap();
+    assert!(process.commit_next_selected_internal_system_task(false));
     assert!(process.message_queue_data_conversion_has_following_entry());
 
     let mut cursor = process.inbox.resident_mailbox_await_cursor().unwrap();
@@ -406,7 +448,7 @@ fn conversion_same_owner_successor_tracks_slot_reuse_and_out_of_order_retirement
     let prepared = process
         .prepare_message_queue_data_conversion()
         .expect("the marker captures the accepted same-owner prefix");
-    process.commit_message_queue_data_conversion(prepared);
+    commit_conversion(process, prepared);
     let (reused, reused_batch) = process
         .inbox
         .prepare_same_owner_arrival(
@@ -474,7 +516,7 @@ fn conversion_scan_skips_reused_slot_beyond_frontier_before_live_later_slot() {
     let prepared = process
         .prepare_message_queue_data_conversion()
         .expect("the conversion marker captures the current message prefix");
-    process.commit_message_queue_data_conversion(prepared);
+    commit_conversion(process, prepared);
 
     assert!(process.inbox.cancel_same_owner_arrival(&retired));
     drop(retired_batch);
@@ -513,7 +555,7 @@ fn conversion_following_entry_ignores_prior_lane_rows_and_internal_markers() {
     let prepared = process
         .prepare_message_queue_data_conversion()
         .expect("the marker is preadmitted");
-    process.commit_message_queue_data_conversion(prepared);
+    commit_conversion(process, prepared);
     process
         .inbox
         .push_signal(Signal::LiteralReleaseContinuation);
@@ -542,7 +584,7 @@ fn adjustment_physical_retry_keeps_one_entry_and_message_cadence() {
     let prepared = process
         .prepare_message_queue_data_conversion()
         .expect("the marker and raw receipt are admitted together");
-    process.commit_message_queue_data_conversion(prepared);
+    commit_conversion(process, prepared);
     process.set_message_queue_data_requested(true);
     process.begin_signal_invocation(Some(SignalInvocationLimit {
         preferred_reductions: 10,
@@ -612,7 +654,7 @@ fn adjustment_true_budget_yield_reopens_with_fresh_handler_cadence() {
     let prepared = process
         .prepare_message_queue_data_conversion()
         .expect("the marker and raw receipt are admitted together");
-    process.commit_message_queue_data_conversion(prepared);
+    commit_conversion(process, prepared);
     process.set_message_queue_data_requested(true);
     let limit = SignalInvocationLimit {
         preferred_reductions: 1,

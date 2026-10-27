@@ -2911,7 +2911,7 @@ impl Inbox {
         reservation: DeferredMessagePublicationReservation,
         messages: &[ExecutionWord],
     ) -> (Option<SelectedInboxMessageBookmark>, u64) {
-        self.publish_deferred_message_outputs(reservation, messages, None)
+        self.publish_deferred_message_outputs(reservation, messages, None, 0, None)
     }
 
     #[doc(hidden)]
@@ -2921,7 +2921,20 @@ impl Inbox {
         message: ExecutionWord,
         label: Option<ExecutionWord>,
     ) -> (Option<SelectedInboxMessageBookmark>, u64) {
-        self.publish_deferred_message_outputs(reservation, &[message], label)
+        self.publish_deferred_message_outputs(reservation, &[message], label, 0, None)
+    }
+
+    /// Publish a selected deferred send with the Fragment built for its original arrival.
+    #[doc(hidden)]
+    pub fn publish_deferred_signal_message_with_fragment_span(
+        &mut self,
+        reservation: DeferredMessagePublicationReservation,
+        message: ExecutionWord,
+        label: Option<ExecutionWord>,
+        fragment_words: u32,
+        fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+    ) -> (Option<SelectedInboxMessageBookmark>, u64) {
+        self.publish_deferred_message_outputs(reservation, &[message], label, fragment_words, fragment_span)
     }
 
     fn publish_deferred_message_outputs(
@@ -2929,6 +2942,8 @@ impl Inbox {
         mut reservation: DeferredMessagePublicationReservation,
         messages: &[ExecutionWord],
         label: Option<ExecutionWord>,
+        fragment_words: u32,
+        fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
     ) -> (Option<SelectedInboxMessageBookmark>, u64) {
         assert_eq!(messages.len(), reservation.message_count);
         reservation
@@ -2956,7 +2971,7 @@ impl Inbox {
             unreachable!()
         };
         let publication = publication.take();
-        let (token, epoch, message_data) = publication.map_or_else(
+        let (token, epoch, mut message_data) = publication.map_or_else(
             || {
                 (
                     ResidentInboxMsgToken::Undefined,
@@ -2977,6 +2992,15 @@ impl Inbox {
             epoch,
         });
         let message_fragment_words = message_data.fragment_words;
+        let added_fragment = fragment_span.is_some();
+        if added_fragment {
+            assert_eq!(message_data.fragment_words, 0);
+            assert!(message_data.fragment_span.is_none());
+            message_data.fragment_words = fragment_words;
+            message_data.fragment_span = fragment_span;
+        } else {
+            assert_eq!(fragment_words, 0);
+        }
         let entry = InboxEntry::Message {
             term: messages[0],
             token,
@@ -3058,6 +3082,9 @@ impl Inbox {
                 .as_mut()
                 .expect("an attached message retains its fragment accounting owner")
                 .queued_on_heap_fragment_words = queued_on_heap_fragment_words;
+        }
+        if added_fragment {
+            self.add_queued_fragment_words(fragment_words, reservation.data_mode, true);
         }
         debug_assert_eq!(
             reservation.queued_on_heap_fragment_words.is_some(),
