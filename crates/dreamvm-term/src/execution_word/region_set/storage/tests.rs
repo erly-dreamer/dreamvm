@@ -6479,8 +6479,7 @@ fn candidate_workspace_buffers(
         workspace
             .map_schedules
             .iter()
-            .filter_map(PreparedMapUpdateResidentMapScheduleIn::hybrid)
-            .map(|schedule| selection_values_pointer(&schedule.order_semantic))
+            .map(|schedule| selection_values_pointer(schedule.order_semantic()))
             .collect(),
         workspace.map_schedules.as_ptr().cast(),
     )
