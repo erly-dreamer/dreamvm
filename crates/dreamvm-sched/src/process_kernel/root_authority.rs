@@ -393,10 +393,6 @@ pub(crate) fn admit_native_selected_process_roots<'roots, 'owner>(
         }
         placements = Some(root_placements);
     }
-    fragments.retain(|fragment| {
-        fragment.kind != dreamvm_gc::ProcessRegionQueuedFragmentKind::Message
-            || (retain_off_heap_messages && fragment.off_heap)
-    });
     let refresh = dreamvm_gc::ProcessRegionPostCollection::none()
         .with_queued_fragments(fragments, placements);
     let roots = dreamvm_gc::Rootset::from_complete_slots(slots)
