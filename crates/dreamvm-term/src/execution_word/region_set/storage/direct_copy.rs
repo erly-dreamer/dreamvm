@@ -712,7 +712,7 @@ fn expand_literal_area_message_node(
                 bit_start,
                 bit_len,
                 ..
-            } = backing.joined_binary_projection(root).map_err(|_| invalid())?
+            } = owner.joined_binary_projection(root).map_err(|_| invalid())?
             {
                 *semantic_shell = Some(ERL_REFC_BITS_WORDS);
                 return Ok(TermBuildNode::Binary {
