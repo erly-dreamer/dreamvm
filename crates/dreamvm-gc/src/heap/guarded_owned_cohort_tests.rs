@@ -355,6 +355,9 @@ fn failed_detach_pin_keeps_publication_and_cohort_for_deferred_retirement() {
     assert!(work_performed > 0);
     let retained_roots = session.root_count();
     assert!(retained_roots > 0);
+    let mut visited = 0;
+    session.visit_roots_mut(|_| visited += 1);
+    assert_eq!(retained_roots, visited);
     assert_eq!(
         lease.fragment_lifecycle_snapshot().live_registrations,
         live_registrations + 1
@@ -375,6 +378,9 @@ fn failed_detach_pin_keeps_publication_and_cohort_for_deferred_retirement() {
             ))
         ));
         assert_eq!(session.root_count(), retained_roots);
+        let mut visited = 0;
+        session.visit_roots_mut(|_| visited += 1);
+        assert_eq!(retained_roots, visited);
         session.into_cancellation()
     });
     let source_identity_after = heap.region_set.root_scan_identity(&lease).unwrap();
