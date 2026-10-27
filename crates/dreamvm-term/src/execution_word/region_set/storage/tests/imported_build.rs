@@ -7026,6 +7026,23 @@ fn nested_message_binary_keeps_its_original_literal_lease_role() {
         .copy_retired_persistent_literals(&domain.lease, &mut roots, &release)
         .unwrap();
     let source = LiveB5Source::open(&receiver).unwrap();
+    let released_old_leases: Vec<_> = source
+        .core
+        .cold
+        .iter()
+        .filter_map(|slot| match &slot.record {
+            ColdRecord::BinaryLease(lease) if lease.generation == BinaryLeaseGeneration::Old => {
+                Some(lease)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!released_old_leases.is_empty());
+    assert!(
+        released_old_leases
+            .iter()
+            .all(|lease| lease.policy_credited_words == 0)
+    );
     let shell = match roots[0].decode().unwrap() {
         DecodedExecutionWord::Direct(root) => source
             .direct_coordinate(root, RelocationWordLocation::Root(0))
