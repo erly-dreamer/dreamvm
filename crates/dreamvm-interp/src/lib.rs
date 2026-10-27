@@ -8623,7 +8623,6 @@ fn resolve_direct_mfa_target(
 fn module_is_sticky(ctx: &ProcessBifCtx<'_, '_>, m: &erly_symbols::Atom) -> bool {
     let flagged = ctx
         .code_server
-        .as_deref()
         .map(|mu| mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
         .as_deref()
         .is_some_and(|server| server.is_flagged_sticky(m));
@@ -8638,7 +8637,6 @@ fn module_is_sticky(ctx: &ProcessBifCtx<'_, '_>, m: &erly_symbols::Atom) -> bool
     });
     let in_code_server = ctx
         .code_server
-        .as_deref()
         .map(|mu| mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
         .as_deref()
         .is_some_and(|server| server.is_loaded(m));
@@ -11858,7 +11856,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         &self,
         module: &Atom,
     ) -> Option<dreamvm_code_server::CallableGenerationRetry> {
-        let code_server = self.proc_ctx.as_ref()?.code_server.as_deref()?;
+        let code_server = self.proc_ctx.as_ref()?.code_server?;
         let guard = code_server.lock().unwrap_or_else(|e| e.into_inner());
         guard.first_load_on_load_retry(module)
     }

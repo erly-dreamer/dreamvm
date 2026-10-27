@@ -1153,7 +1153,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         };
         let stripped = ctx
             .code_server
-            .as_deref()
             .map(|server| {
                 server
                     .lock()

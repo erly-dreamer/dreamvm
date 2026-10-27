@@ -1617,7 +1617,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     let ctx = self.proc_ctx.as_deref()?;
                     let root = ctx
                         .code_path
-                        .as_deref()
                         .map(|path| {
                             path.read()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1630,7 +1629,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         .and_then(InitArgs::installation_root)
                         .or_else(|| {
                             ctx.init_args
-                                .as_deref()
                                 .and_then(|args| args.get("root"))
                                 .and_then(|occs| occs.last())
                                 .and_then(|occ| occ.first())
@@ -1684,7 +1682,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 }
                 let root = ctx
                     .code_path
-                    .as_deref()
                     .map(|path| {
                         path.read()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1914,7 +1911,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
 
         let answer = {
-            let code_path = self.proc_ctx.as_ref()?.code_path.as_deref()?.read().ok()?;
+            let code_path = self.proc_ctx.as_ref()?.code_path?.read().ok()?;
             if !code_path.embedded_owns(virtual_path) {
                 return None;
             }
@@ -2005,7 +2002,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     .proc_ctx
                     .as_ref()?
                     .code_path
-                    .as_deref()
                     .and_then(|code_path| code_path.read().ok())
                     .map(|code_path| {
                         code_path
@@ -2028,7 +2024,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     .proc_ctx
                     .as_ref()?
                     .code_path
-                    .as_deref()
                     .and_then(|code_path| code_path.read().ok())
                     .and_then(|code_path| {
                         code_path
@@ -2045,7 +2040,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     .proc_ctx
                     .as_ref()?
                     .code_path
-                    .as_deref()
                     .and_then(|code_path| code_path.read().ok());
                 code_path
                     .filter(|code_path| {
@@ -2068,7 +2062,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     .proc_ctx
                     .as_ref()?
                     .code_path
-                    .as_deref()
                     .and_then(|code_path| code_path.read().ok());
                 code_path
                     .filter(|code_path| code_path.embedded_owns(virtual_path))
@@ -2707,9 +2700,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let ctx = self.proc_ctx.as_deref()?;
         let path_arc = ctx.code_path;
         let root = {
-            let path_guard = path_arc
-                .as_deref()
-                .map(|rw| rw.read().unwrap_or_else(std::sync::PoisonError::into_inner));
+            let path_guard =
+                path_arc.map(|rw| rw.read().unwrap_or_else(std::sync::PoisonError::into_inner));
             resolve_dream_root(path_guard.as_deref(), ctx.init_args.map(Arc::as_ref))
         };
         let (service, caller) = self.proc_ctx.as_ref().and_then(|ctx| {
