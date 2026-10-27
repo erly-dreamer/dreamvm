@@ -93,6 +93,7 @@ fn persistent_write_detach_keeps_inline_and_literal_roles_in_order() {
             ));
             let mut total_work = 0usize;
             let mut ready = false;
+            let mut transferred_lower = false;
             for _ in 0..512 {
                 let step =
                     scope.advance_owned_term_cohort_detach_with_budget(&lease, &mut session, 1);
@@ -110,6 +111,16 @@ fn persistent_write_detach_keeps_inline_and_literal_roles_in_order() {
                     .with_term_ref(inline, |term| assert_eq!(term.as_small(), Some(17)))
                     .unwrap();
                 total_work += step.work_performed;
+                if session.detach.is_some() && !transferred_lower {
+                    let root_count = session.root_count();
+                    let forward = session.prepare_owner_transfer_storage(&mut scope, &lease).unwrap();
+                    let inverse = session.prepare_owner_rollback_storage(&mut scope, &lease).unwrap();
+                    let transfer = session.into_prepared_owner_transfer(forward);
+                    assert_eq!(&transfer.core[0] as *const ProcessOwnedTermCohortDetachCore, original_core);
+                    session = transfer.into_prepared_owner_restore(inverse);
+                    assert_eq!(session.root_count(), root_count);
+                    transferred_lower = true;
+                }
                 match step.result.unwrap() {
                     ProcessOwnedTermCohortDetachProgress::Pending => {}
                     ProcessOwnedTermCohortDetachProgress::Ready => {
@@ -119,6 +130,7 @@ fn persistent_write_detach_keeps_inline_and_literal_roles_in_order() {
                 }
             }
             assert!(ready, "the bounded detach reaches Ready");
+            assert!(transferred_lower, "the active lower detach transfers and restores");
             assert!(total_work > 0, "the compound source is physically copied");
             scope
                 .finish_owned_term_cohort_detach(&lease, &mut session)

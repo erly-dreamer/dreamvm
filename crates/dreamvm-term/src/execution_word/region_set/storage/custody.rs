@@ -777,7 +777,7 @@ impl<C: PinCustody> RegionSetFragmentDetachSessionIn<C> {
         owner: &RegionSetOwner,
         lease: &SchedulerTermLease,
     ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
-        validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
+        validate_semantic_transfer_identity(owner, lease, Some(&self.core[0].identity))?;
         Ok(())
     }
 
@@ -790,9 +790,9 @@ impl<C: PinCustody> RegionSetFragmentDetachSessionIn<C> {
         lease: &SchedulerTermLease,
     ) -> Result<RegionSetFragmentDetachSessionStorage<D>, RegionSetSemanticWorkspaceTransferRejection>
     {
-        validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
+        validate_semantic_transfer_identity(owner, lease, Some(&self.core[0].identity))?;
         Ok(RegionSetFragmentDetachSessionStorage {
-            identity: self.identity.clone(),
+            identity: self.core[0].identity.clone(),
             _custody: PhantomData,
         })
     }
@@ -802,7 +802,7 @@ impl<C: PinCustody> RegionSetFragmentDetachSessionIn<C> {
         storage: RegionSetFragmentDetachSessionStorage<C::Other>,
     ) -> RegionSetFragmentDetachSessionIn<C::Other> {
         assert!(
-            self.identity.same_publication(&storage.identity),
+            self.core[0].identity.same_publication(&storage.identity),
             "detach custody storage belongs to its original owner publication"
         );
         RegionSetFragmentDetachSessionIn {

@@ -303,17 +303,18 @@ impl RegionSetFragmentDetachSession {
     /// Number of execution roots retained by [`Self::visit_roots_mut`].
     #[must_use]
     pub fn root_count(&self) -> usize {
-        let traversal_roots = self.traversal.as_ref().map_or(0, |t| t.resident_roots);
-        let output_roots = self.output.as_ref().map_or(0, |o| o.resident_root_count());
-        let prepared_roots = self
+        let core = &self.core[0];
+        let traversal_roots = core.traversal.as_ref().map_or(0, |t| t.resident_roots);
+        let output_roots = core.output.as_ref().map_or(0, |o| o.resident_root_count());
+        let prepared_roots = core
             .prepared_output
             .as_ref()
             .map_or(0, |p| p.traversal.resident_roots);
-        let publication_roots = self
+        let publication_roots = core
             .publication
             .as_ref()
             .map_or(0, RegionSetFragmentDetachPublication::root_count);
-        self.roots
+        core.roots
             .len()
             .saturating_add(traversal_roots)
             .saturating_add(output_roots)

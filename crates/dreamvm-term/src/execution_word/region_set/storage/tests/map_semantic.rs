@@ -7653,7 +7653,7 @@ fn finish_detach_discovery_for_test(
     session: &mut RegionSetFragmentDetachSession,
 ) {
     for _ in 0..16_384 {
-        if region_set_detach_traversal_complete(session.traversal.as_ref().unwrap()) {
+        if region_set_detach_traversal_complete(session.core[0].traversal.as_ref().unwrap()) {
             return;
         }
         owner
@@ -7914,7 +7914,7 @@ fn check_flat_map_head_detach(
             .unwrap();
         finish_detach_discovery_for_test(&sender, &domain.lease, &mut ordinary_session);
         assert!(
-            ordinary_session
+            ordinary_session.core[0]
                 .traversal
                 .as_ref()
                 .unwrap()
@@ -7935,7 +7935,7 @@ fn check_flat_map_head_detach(
     if check_private_roots {
         finish_detach_discovery_for_test(&sender, &domain.lease, &mut session);
         assert!(
-            session
+            session.core[0]
                 .traversal
                 .as_ref()
                 .unwrap()
@@ -7951,8 +7951,8 @@ fn check_flat_map_head_detach(
     }
     if literal_descendant {
         finish_detach_discovery_for_test(&sender, &domain.lease, &mut session);
-        let source_raw = session.roots[raw_ordinal];
-        let node = session
+        let source_raw = session.core[0].roots[raw_ordinal];
+        let node = session.core[0]
             .traversal
             .as_ref()
             .unwrap()

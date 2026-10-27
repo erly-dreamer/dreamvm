@@ -21154,8 +21154,7 @@ pub struct RegionSetFragmentDetachSessionIn<C: PinCustody> {
 }
 
 /// Private operation storage shared by seated, transferred and cancelled custody.
-#[doc(hidden)]
-pub struct RegionSetFragmentDetachCore {
+struct RegionSetFragmentDetachCore {
     identity: RegionRootScanIdentity,
     roots: Vec<ExecutionWord>,
     completion: RegionSetFragmentDetachCompletion,
@@ -21176,20 +21175,6 @@ pub struct RegionSetFragmentDetachCore {
     publication_report: Option<RegionSetFragmentDetachReport>,
     publication: Option<RegionSetFragmentDetachPublication>,
     output_refresh: Option<RegionSetDetachOutputRefresh>,
-}
-
-impl<C: PinCustody> core::ops::Deref for RegionSetFragmentDetachSessionIn<C> {
-    type Target = RegionSetFragmentDetachCore;
-
-    fn deref(&self) -> &Self::Target {
-        &self.core[0]
-    }
-}
-
-impl<C: PinCustody> core::ops::DerefMut for RegionSetFragmentDetachSessionIn<C> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.core[0]
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

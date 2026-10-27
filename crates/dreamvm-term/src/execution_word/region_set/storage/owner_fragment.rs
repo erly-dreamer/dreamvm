@@ -1187,6 +1187,7 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         session: &mut RegionSetFragmentDetachSession,
     ) -> RegionSetFragmentDetachStep<RegionSetFragmentDetachCommit> {
+        let session = &mut session.core[0];
         let mut work_performed = 0usize;
         let result = (|| {
             if session.completion != RegionSetFragmentDetachCompletion::UniqueFragment {
@@ -1256,6 +1257,7 @@ impl RegionSetOwner {
         _lease: &SchedulerTermLease,
         mut session: RegionSetFragmentDetachSession,
     ) -> Result<RegionSetFragmentDetachPublication, RegionSetFragmentDetachPreparationFailure> {
+        let session = &mut session.core[0];
         if session.completion != RegionSetFragmentDetachCompletion::OwnedRootGroup {
             return Err(RegionSetFragmentDetachPreparationFailure::Detach(
                 RegionSetFragmentDetachRejection::OwnerStorageInvariant,

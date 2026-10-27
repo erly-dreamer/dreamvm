@@ -6364,7 +6364,7 @@ fn start_midway_detach_session(
         .start_fragment_root_batch_detach(lease, vec![root])
         .unwrap();
     for _ in 0..16_384 {
-        if session
+        if session.core[0]
             .traversal
             .as_ref()
             .is_some_and(|traversal| traversal.root_cursor == 1 && !traversal.work.is_empty())
@@ -6381,7 +6381,7 @@ fn start_midway_detach_session(
 }
 
 fn detach_progress_marker(session: &RegionSetFragmentDetachSession) -> (usize, usize, usize) {
-    let traversal = session.traversal.as_ref();
+    let traversal = session.core[0].traversal.as_ref();
     (
         traversal.map_or(0, |traversal| traversal.root_cursor),
         traversal.map_or(0, |traversal| traversal.nodes.len()),

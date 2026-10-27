@@ -180,8 +180,7 @@ pub struct ProcessOwnedTermCohortDetachSession {
 }
 
 /// Custody-neutral storage admitted before the source transaction starts.
-#[doc(hidden)]
-pub struct ProcessOwnedTermCohortDetachCore {
+pub(super) struct ProcessOwnedTermCohortDetachCore {
     pub(super) roots: Vec<ExecutionWord>,
     pub(super) root_cursor: usize,
     pub(super) roles: Vec<ProcessOwnedTermCohortProjection>,
@@ -195,14 +194,6 @@ pub struct ProcessOwnedTermCohortDetachCore {
     pub(super) role_cursor: usize,
     pub(super) cohort_preparation: Option<dreamvm_term::OwnedTermCohortPreparation>,
     pub(super) prepared_cohort: Option<OwnedTermCohort>,
-}
-
-impl core::ops::Deref for ProcessOwnedTermCohortDetachSession {
-    type Target = ProcessOwnedTermCohortDetachCore;
-    fn deref(&self) -> &Self::Target { &self.core[0] }
-}
-impl core::ops::DerefMut for ProcessOwnedTermCohortDetachSession {
-    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.core[0] }
 }
 
 /// Inert custody of the original bounded source transaction and its outputs.
@@ -330,9 +321,9 @@ impl ProcessOwnedTermCohortDetachSession {
         self.detach
             .as_ref()
             .map_or(0, RegionSetFragmentDetachSession::root_count)
-            + self.roots.len()
-            + self.compound_roots.len()
-            + self.publication.as_ref().map_or(
+            + self.core[0].roots.len()
+            + self.core[0].compound_roots.len()
+            + self.core[0].publication.as_ref().map_or(
                 0,
                 dreamvm_term::RegionSetFragmentDetachPublication::root_count,
             )

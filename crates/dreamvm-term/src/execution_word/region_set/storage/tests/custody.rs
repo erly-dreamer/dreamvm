@@ -230,7 +230,7 @@ fn detach_session_custody_receipt_matches_the_converted_owner() {
     let fresh = other_owner
         .start_fragment_root_batch_detach(&domain.lease, vec![other_root])
         .unwrap();
-    assert!(fresh.traversal.as_ref().unwrap().nodes.is_empty());
+    assert!(fresh.core[0].traversal.as_ref().unwrap().nodes.is_empty());
     let storage_for_midway = midway
         .prepare_owner_transfer_storage(&owner, &domain.lease)
         .unwrap();
@@ -252,10 +252,12 @@ fn detach_session_custody_receipt_matches_the_converted_owner() {
         .prepare_owner_restore_storage(&owner, &domain.lease)
         .unwrap();
     let restored = transfer.into_prepared_owner_restore(inverse);
-    assert_eq!(restored.roots, vec![root]);
+    assert_eq!(restored.core[0].roots, vec![root]);
     restored.into_cancellation().retire().unwrap();
-    midway
-        .into_cancellation()
+    let core_address = &midway.core[0] as *const RegionSetFragmentDetachCore;
+    let cancellation = midway.into_cancellation();
+    assert_eq!(&cancellation.core[0] as *const RegionSetFragmentDetachCore, core_address);
+    cancellation
         .retire()
         .expect("midway detach cancellation retires after owner access ends");
     owner.close();
