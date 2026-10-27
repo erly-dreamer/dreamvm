@@ -714,7 +714,17 @@ impl ResidentYieldingBif {
                     .expect("active yielding snapshot retains its exact map root")
             });
         }
-        if let Some((left, right, _)) = self.semantic_pair.identity {
+        if let Some((left, right, purpose)) = self.semantic_pair.identity {
+            if purpose == dreamvm_error::YieldingSemanticPurpose::FlatMapMerge {
+                let maps = [
+                    self.roots.word(left).expect("merge retains its left map"),
+                    self.roots.word(right).expect("merge retains its right map"),
+                ];
+                self.semantic_pair
+                    .semantics
+                    .validate_flat_map_merge_sources(maps, &self.semantic_pair.semantic_roots)
+                    .expect("merge sources match their original rooted operation");
+            }
             self.semantic_pair.postcollection_left_category_ordinal = Some(
                 self.roots
                     .category_ordinal(left)
