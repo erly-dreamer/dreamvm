@@ -148,8 +148,6 @@ pub(super) enum PersistentMapRejection {
     DuplicateKey,
     MissingKey,
     SemanticPlanIdentityMismatch,
-    SemanticPlanSourceChanged,
-    SemanticPlanRoleMismatch,
     SemanticPlanBindingExpired,
     Storage {
         stage: &'static str,
@@ -226,12 +224,6 @@ impl fmt::Display for PersistentMapRejection {
             Self::MissingKey => formatter.write_str("persistent map update key is absent"),
             Self::SemanticPlanIdentityMismatch => {
                 formatter.write_str("persistent semantic plan belongs to another source")
-            }
-            Self::SemanticPlanSourceChanged => {
-                formatter.write_str("persistent semantic plan source publication changed")
-            }
-            Self::SemanticPlanRoleMismatch => {
-                formatter.write_str("persistent semantic plan source role changed")
             }
             Self::SemanticPlanBindingExpired => {
                 formatter.write_str("persistent semantic plan owner binding expired")
