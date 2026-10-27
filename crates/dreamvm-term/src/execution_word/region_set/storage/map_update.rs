@@ -855,22 +855,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             && self.semantic.is_clear()
     }
 
-    pub(super) fn clear_candidate_state(&mut self) {
-        self.pending_resident_root = None;
-        self.pending_resident_role = None;
-        self.pending_resident_root_after_pair = None;
-        self.pending_resident_role_after_pair = None;
-        self.resident_publication = None;
-        self.resident_identities.clear();
-        self.resident_roles.clear();
-        self.pending_resident_identity_capacity = false;
-        self.flat_snapshot_entry = None;
-        self.pending_direct_hamt_snapshot = None;
-        self.map_schedules.clear();
-        self.map_schedule_indices.clear();
-        self.semantic.clear();
-    }
-
     fn semantic_for_target(
         &self,
         target: PreparedMapUpdateSemanticTaskTarget,
@@ -3656,27 +3640,6 @@ pub(super) fn map_map_update_point_relocation_rejection(
             RegionSetMapUpdatePointRejection::SourceChanged
         }
         _ => RegionSetMapUpdatePointRejection::OwnerStorage,
-    }
-}
-
-pub(super) fn map_update_same_portable_word(word: ExecutionWord, root: &PersistentRoot) -> bool {
-    let Some(stored) = root.as_inline() else {
-        return false;
-    };
-    match word.decode() {
-        Ok(DecodedExecutionWord::Small(value)) => stored.as_small() == Some(value),
-        Ok(DecodedExecutionWord::Atom(index)) => stored.as_atom().is_some_and(|atom| {
-            crate::atom_registry::resolve(index)
-                .is_some_and(|entry| entry.atom_index().atom().as_str() == atom.as_str())
-        }),
-        Ok(DecodedExecutionWord::EmptyTuple) => stored.is_empty_tuple(),
-        Ok(DecodedExecutionWord::Nil) => stored.is_nil(),
-        Ok(
-            DecodedExecutionWord::Direct(_)
-            | DecodedExecutionWord::External(_)
-            | DecodedExecutionWord::NonValue,
-        )
-        | Err(_) => false,
     }
 }
 

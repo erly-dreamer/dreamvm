@@ -557,7 +557,7 @@ impl RegionSetOwner {
         workspace.receipt_update_generation = Some(snapshot_generation);
         workspace.receipt_source = Some(identity);
         workspace.resident_publication = Some(observed);
-        let mut work_charged = 0_usize;
+        let work_charged = 0_usize;
         // The owner stays immutable through this invocation. Share only its
         // scoped reader; every role and projection retains its own checks.
         let mut open_source = None;

@@ -230,24 +230,6 @@ impl PreparedLexicalSemanticWorkspace {
             && self.get_map_elements.is_none()
     }
 
-    pub(super) fn pending_candidate_child(&self) -> Option<(PreparedSemanticObject, usize)> {
-        let locus = match self.scalar_cursor {
-            Some(PreparedLexicalSemanticScalarCursor::Pair { right, .. }) => Some(right),
-            _ => match self.pair_tasks.last().copied() {
-                Some(PreparedLexicalSemanticPairTask::Values { right, .. }) => Some(right),
-                _ => None,
-            },
-        }?;
-        let PreparedLexicalSemanticValueLocus::Child {
-            object: PreparedLexicalSemanticObjectLocus::Candidate(object),
-            index,
-        } = locus
-        else {
-            return None;
-        };
-        Some((object, index))
-    }
-
     // Membership's outer candidate has physical order. A nested map with
     // the same role still compares canonically once that candidate expands.
     pub(super) fn is_physical_map_child(

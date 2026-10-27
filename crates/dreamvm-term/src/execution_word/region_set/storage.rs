@@ -9101,17 +9101,6 @@ impl RelocationFaultSelector {
         }
     }
 
-    fn is_selected(&self) -> bool {
-        #[cfg(test)]
-        {
-            self.selected.is_some()
-        }
-        #[cfg(not(test))]
-        {
-            false
-        }
-    }
-
     fn check(&self, point: RelocationFaultPoint) -> Result<(), B5RelocationRejection> {
         #[cfg(test)]
         if self.selected == Some(point) {
@@ -19367,7 +19356,6 @@ enum RegionSetDetachSourcePath {
 // refresh, semantic materialization, seal, and cancellation. Payload owners
 // and supplied root containers keep their existing ownership.
 type DetachMap<K, V> = hashbrown::HashMap<K, V, CoordinateHashState, OriginAllocator>;
-type DetachSet<K> = hashbrown::HashSet<K, CoordinateHashState, OriginAllocator>;
 type DetachCarrierIntoIter =
     hashbrown::hash_map::IntoIter<RegionSetDetachBinaryLeaseKey, usize, OriginAllocator>;
 

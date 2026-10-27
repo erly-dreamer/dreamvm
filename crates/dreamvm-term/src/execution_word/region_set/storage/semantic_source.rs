@@ -2000,7 +2000,6 @@ impl ExactMapKeySemanticSource for LiveRegionSemanticSource<'_> {
                     _ => Ok(None),
                 }
             }
-            _ => Ok(None),
         }
     }
 }
@@ -2263,14 +2262,6 @@ impl<'source> ExactMapKeySemanticSource for SocketMessageSource<'source> {
             }
             SocketMessageObject::Live(LiveSemanticObject::Resident(object)) => {
                 self.word_value(self.live.resident_field_word(object, index)?)
-            }
-            SocketMessageObject::Live(object) => {
-                Ok(match self.live.object_field_value(object, index)? {
-                    SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
-                    SemanticValue::Object(object) => {
-                        SemanticValue::Object(SocketMessageObject::Live(object))
-                    }
-                })
             }
         }
     }

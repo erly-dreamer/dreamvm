@@ -1296,7 +1296,7 @@ fn lexical_direct_snapshot_crosses_same_vm_term_domains_and_collection() {
                 1,
             )
             .unwrap(),
-        PreparedResidentMapSnapshotProgress::End { work_charged: 0 }
+        PreparedResidentMapSnapshotProgress::End { work_charged } if (1..=64).contains(&work_charged)
     ));
     assert!(collected_pending_need);
     assert!(

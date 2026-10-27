@@ -3985,24 +3985,6 @@ pub(super) fn appended_direct_heap_word_stock(
     Ok(stock)
 }
 
-pub(super) fn appended_cold_heap_word_stock(
-    core: &RegionSetCore,
-    start: usize,
-    end: usize,
-) -> Result<RegionSetHeapWordObservation, B5RelocationRejection> {
-    if start > end || end > core.cold.len() {
-        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
-    }
-    let mut stock = RegionSetHeapWordObservation::default();
-    for slot in &core.cold[start..end] {
-        let words = slot.record.ordinary_heap_words()?;
-        if words != 0 {
-            stock.include_cold(slot.age, slot.placement, words)?;
-        }
-    }
-    Ok(stock)
-}
-
 pub(super) fn appended_cold_heap_word_stock_for_slots(
     core: &RegionSetCore,
     indices: impl IntoIterator<Item = usize>,
