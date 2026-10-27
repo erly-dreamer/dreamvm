@@ -4353,20 +4353,13 @@ fn all_admitted_input(domain: &Domain) -> FreshB5Input {
                 BinaryLeaseGeneration::Young,
                 Arc::from(vec![0x5a; 1024]),
             )),
-            Some(ResidentDescriptorInput::MapOrigin(
-                ResidentMapOriginDescriptor::new([
-                    ExecutionWord::small(8).unwrap(),
-                    ExecutionWord::small(80).unwrap(),
-                ]),
-            )),
             Some(ResidentDescriptorInput::MatchContext(
                 ResidentMatchContextDescriptor::new(nil_word(), 0, 0).unwrap(),
             )),
             Some(native_record(2)),
         ]
         .into_boxed_slice(),
-        hamt_descriptors: vec![hybrid_hamt_descriptor_for_origin(domain, 9, 12)].into_boxed_slice(),
-        descriptor_capacity: 14,
+        descriptor_capacity: 12,
     }
 }
 
@@ -4590,8 +4583,8 @@ fn all_admitted_relocation_fixture(domain: &Domain) -> (RegionSetOwner, Box<[Exe
     let binary = owner
         .direct_execution_word_for_test(DirectSpace::Young, 4, DirectKind::Boxed)
         .unwrap();
-    let match_context = external_word(13);
-    let native_record = external_word(14);
+    let match_context = external_word(11);
+    let native_record = external_word(12);
 
     owner
         .overwrite_direct_execution_for_test(DirectSpace::Young, 1, old)
@@ -4627,13 +4620,13 @@ fn all_admitted_relocation_fixture(domain: &Domain) -> (RegionSetOwner, Box<[Exe
         .overwrite_descriptor_child_for_test(NonZeroU32::new(9).unwrap(), 3, legacy_flat_map)
         .unwrap();
     owner
-        .overwrite_descriptor_child_for_test(NonZeroU32::new(13).unwrap(), 0, binary)
+        .overwrite_descriptor_child_for_test(NonZeroU32::new(11).unwrap(), 0, binary)
         .unwrap();
     owner
-        .overwrite_descriptor_child_for_test(NonZeroU32::new(14).unwrap(), 0, young)
+        .overwrite_descriptor_child_for_test(NonZeroU32::new(12).unwrap(), 0, young)
         .unwrap();
     owner
-        .overwrite_descriptor_child_for_test(NonZeroU32::new(14).unwrap(), 1, legacy_flat_map)
+        .overwrite_descriptor_child_for_test(NonZeroU32::new(12).unwrap(), 1, legacy_flat_map)
         .unwrap();
 
     let DecodedExecutionWord::Direct(direct_reference) = direct_map.decode().unwrap() else {

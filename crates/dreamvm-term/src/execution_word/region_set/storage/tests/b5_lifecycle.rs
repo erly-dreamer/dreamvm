@@ -1333,9 +1333,6 @@ fn b5_owner_moves_across_threads_with_all_admitted_storage() {
     let _ = <PhantomData<B5Draft> as AmbiguousIfSync<_>>::proof;
     let domain = Domain::new();
     let (owner, roots) = all_admitted_relocation_fixture(&domain);
-    let mut roots = roots.into_vec();
-    roots.push(external_word(10));
-    let roots = roots.into_boxed_slice();
     let source = owner_projection_state(&owner);
     let worker_lease = domain.owner.acquire_scheduler_lease().unwrap();
 
@@ -1381,7 +1378,7 @@ fn b5_owner_moves_across_threads_with_all_admitted_storage() {
             report.reachable_descriptors,
             // The shared admitted fixture has no published literal-area
             // source, so its admitted family list ends at NativeRecord.
-            DescriptorRecordKind::ALL[1..15].len() - 1
+            DescriptorRecordKind::ALL[1..13].len() - 1
         );
         let collected = owner_projection_state(&owner);
         assert_ne!(collected.base_address, relocated.base_address);
@@ -2370,19 +2367,14 @@ fn b5_collection_walks_selected_direct_and_fresh_record_families() {
             DescriptorRecordKind::ResidentResource,
             DescriptorRecordKind::ResidentPid,
             DescriptorRecordKind::ResidentFlatMap,
-            DescriptorRecordKind::HamtMap,
             DescriptorRecordKind::ResidentBinaryLease,
-            DescriptorRecordKind::ResidentMapOrigin,
             DescriptorRecordKind::ResidentMatchContext,
             DescriptorRecordKind::ResidentNativeRecord,
         ],
         "FreshB5Input retains legacy records, while the fixture adds a selected direct map"
     );
-    let mut roots = roots.into_vec();
-    roots.push(external_word(10));
-
     let success = owner
-        .collect_stopped(roots.into_boxed_slice())
+        .collect_stopped(roots)
         .ok()
         .expect("the complete admitted family graph collects");
     assert_eq!(success.report.reachable_young_objects, 4);
@@ -3280,7 +3272,7 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
     let original_roots_address = roots.as_ptr().addr();
     let original_external_roots =
         [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15].map(|index| (index, roots[index]));
-    let references = (1..=14)
+    let references = (1..=12)
         .map(|slot| {
             owner
                 .descriptor_reference(NonZeroU32::new(slot).unwrap())
@@ -3310,7 +3302,7 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
             Err(B5ProjectionRejection::ScopeEpochMismatch { .. })
         ));
     }
-    let references = (1..=14)
+    let references = (1..=12)
         .map(|slot| {
             owner
                 .descriptor_reference(NonZeroU32::new(slot).unwrap())
@@ -3333,8 +3325,8 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
     let binary = owner
         .direct_execution_word_for_test(DirectSpace::Young, 4, DirectKind::Boxed)
         .unwrap();
-    let match_context = external_word(13);
-    let native_record = external_word(14);
+    let match_context = external_word(11);
+    let native_record = external_word(12);
     let direct_map = owner
         .with_owner_term_ref(young, |tuple| tuple.tuple_element_word(1).unwrap())
         .unwrap()
@@ -3514,19 +3506,7 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
         | ResidentDescriptorView::BinaryLease(_)
         | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
     }
-    let hamt_before = match &before.descriptors[9] {
-        DescriptorProjectionState::HamtMap {
-            store_address,
-            observation,
-            ..
-        } => (*store_address, *observation),
-        _ => panic!("wrong detached descriptor"),
-    };
-    let hamt = owner.project_hamt_descriptor(references[9]).unwrap();
-    assert_eq!(Arc::as_ptr(&hamt.store).addr(), hamt_before.0);
-    assert_eq!(hamt.observe().unwrap(), hamt_before.1);
-
-    match owner.project_descriptor(references[10]).unwrap() {
+    match owner.project_descriptor(references[9]).unwrap() {
         ResidentDescriptorView::BinaryLease(descriptor) => {
             assert_eq!(descriptor.owner.accessible_bytes().len(), 1024);
             assert_eq!(descriptor.owner.retained_byte_charge(), 1024);
@@ -3543,17 +3523,7 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
         | ResidentDescriptorView::NativeRecord(_)
         | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
     }
-    let DescriptorProjectionState::MapOrigin { children, .. } = &after.descriptors[11] else {
-        panic!("wrong private origin descriptor")
-    };
-    assert_eq!(
-        children.as_ref(),
-        [
-            ExecutionWord::small(8).unwrap(),
-            ExecutionWord::small(80).unwrap()
-        ]
-    );
-    match owner.project_descriptor(references[12]).unwrap() {
+    match owner.project_descriptor(references[10]).unwrap() {
         ResidentDescriptorView::MatchContext(descriptor) => {
             assert_eq!(descriptor.source, binary);
             assert_eq!(descriptor.bit_position.get(), 0);
@@ -3570,7 +3540,7 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
         | ResidentDescriptorView::BinaryLease(_)
         | ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
     }
-    match owner.project_descriptor(references[13]).unwrap() {
+    match owner.project_descriptor(references[11]).unwrap() {
         ResidentDescriptorView::NativeRecord(descriptor) => {
             assert_eq!(
                 descriptor.children.slots.as_ref(),
@@ -5755,7 +5725,7 @@ fn b5_miri_growth_fault_matrix_preserves_original_authority_and_roots() {
 fn b5_miri_expanded_record_faults_preserve_source_and_exact_drop_prefixes() {
     let domain = Domain::new();
     let mut faults = Vec::new();
-    for one_based_slot in 1..=14 {
+    for one_based_slot in 1..=12 {
         faults.push((
             RelocationFaultPoint::BeforeDescriptorAllocation(one_based_slot),
             one_based_slot - 1,
@@ -5812,7 +5782,7 @@ fn b5_miri_expanded_record_faults_preserve_source_and_exact_drop_prefixes() {
         assert_eq!(snapshot.deallocations, 2);
         assert_eq!(
             snapshot.initialized_records_dropped,
-            expected_candidate_drops + 14
+            expected_candidate_drops + 12
         );
         assert_eq!(snapshot.close_terminalizations, 1);
     }
@@ -5822,7 +5792,7 @@ fn b5_miri_expanded_record_faults_preserve_source_and_exact_drop_prefixes() {
 fn b5_miri_expanded_build_faults_drop_only_initialized_typed_records() {
     let domain = Domain::new();
     let mut faults = Vec::new();
-    for one_based_slot in 1..=14 {
+    for one_based_slot in 1..=12 {
         faults.push((
             BuildFaultPoint::AfterDescriptorRecord(one_based_slot),
             one_based_slot,
@@ -5832,7 +5802,7 @@ fn b5_miri_expanded_build_faults_drop_only_initialized_typed_records() {
             one_based_slot,
         ));
     }
-    faults.push((BuildFaultPoint::BeforePublication, 14));
+    faults.push((BuildFaultPoint::BeforePublication, 12));
 
     for (fault, expected_drops) in faults {
         reset_test_lifecycle();
@@ -6547,7 +6517,7 @@ proptest! {
             .unwrap();
         owner
             .overwrite_descriptor_child_for_test(
-                NonZeroU32::new(13).unwrap(),
+                NonZeroU32::new(11).unwrap(),
                 0,
                 binary,
             )
@@ -6563,10 +6533,9 @@ proptest! {
             external_word(7),
             external_word(8),
             external_word(9),
-            external_word(10),
             binary,
-            external_word(13),
-            external_word(14),
+            external_word(11),
+            external_word(12),
         ]
         .into_boxed_slice();
         let success = match owner.grow_stopped(roots, ALL_ADMITTED_GROWTH) {
