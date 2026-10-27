@@ -6642,7 +6642,6 @@ impl DirectCollectionPlan {
             }
             source_index = end;
         }
-        validate_direct_tail(source, space)?;
         let live_words = destination_starts.len();
         Ok(Self {
             source_space: space,
@@ -6663,13 +6662,6 @@ pub(super) fn direct_live_len(source: &LiveB5Source<'_>, space: DirectSpace) -> 
     match space {
         DirectSpace::Young => source.descriptor.young_len,
         DirectSpace::Old => source.descriptor.old_len,
-    }
-}
-
-fn direct_capacity(source: &LiveB5Source<'_>, space: DirectSpace) -> usize {
-    match space {
-        DirectSpace::Young => source.descriptor.young_capacity,
-        DirectSpace::Old => source.descriptor.old_capacity,
     }
 }
 
@@ -6741,29 +6733,6 @@ pub(super) fn direct_object_end(
             })
         }
     }
-}
-
-fn validate_direct_tail(
-    source: &LiveB5Source<'_>,
-    space: DirectSpace,
-) -> Result<(), B5RelocationRejection> {
-    for index in direct_live_len(source, space)..direct_capacity(source, space) {
-        let observed = source.start(space, index)?;
-        if observed != DirectStartShape::Vacant {
-            return Err(B5RelocationRejection::InvalidDirectStart {
-                space,
-                index,
-                observed,
-            });
-        }
-        if !matches!(
-            source.word(space, index)?.decode_control(),
-            Ok(ObjectStorageControl::Uninitialized)
-        ) {
-            return Err(B5RelocationRejection::NoncanonicalDirectTail { space, index });
-        }
-    }
-    Ok(())
 }
 
 fn literal_reachability_marks(

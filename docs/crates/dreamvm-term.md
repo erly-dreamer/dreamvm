@@ -657,6 +657,12 @@ reserve when it fits and grows it geometrically at the existing replacement
 boundary when it does not. This storage reservation does not change semantic
 Minor/Major selection or heap debits.
 
+Direct buffers initialize their vacant suffix when created. Checked tail
+publication extends the live prefix without truncation, and live field updates
+stay within it. Collection plans validate the live ranges and starts without
+rescanning that private vacant suffix; stopped growth retains its separate
+rewrite validation.
+
 The ordinary Minor trace stops at qualified Old objects without projecting
 their payloads. Unreachable Old garbage and its committed semantic occupancy
 and binary-lease charges remain until Full or Hibernate reclaims them. Exact
