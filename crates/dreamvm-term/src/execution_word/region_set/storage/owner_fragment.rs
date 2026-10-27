@@ -127,8 +127,11 @@ fn advance_output_refresh_one(
                 let nodes = output
                     .source_node_batch_mut(batch)
                     .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                let before = nodes[ordinal].selection.resident_word().is_ok();
                 let coordinate =
                     refresh_detach_node_after_collection(&source, roots, nodes, ordinal)?;
+                let after = nodes[ordinal].selection.resident_word().is_ok();
+                output.adjust_resident_roots(batch, before, after);
                 let index = output
                     .source_index_mut(batch)
                     .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;

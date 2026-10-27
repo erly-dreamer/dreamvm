@@ -21053,6 +21053,7 @@ struct RegionSetDetachTraversal {
     root_count: usize,
     work: BuildVec<RegionSetDetachWorkItem>,
     nodes: BuildVec<RegionSetDetachNode>,
+    resident_roots: usize,
     refresh: Option<RegionSetDetachRefresh>,
     index: DetachMap<RegionSetDetachCoordinate, usize>,
     binary_carriers: DetachMap<RegionSetDetachBinaryLeaseKey, usize>,
@@ -21238,13 +21239,7 @@ impl RegionSetFragmentDetachPublication {
     /// Exact source-root count exposed during immutable publication.
     #[must_use]
     pub fn root_count(&self) -> usize {
-        self.roots.len()
-            + self
-                .traversal
-                .nodes
-                .iter()
-                .map(|node| usize::from(node.selection.resident_word().is_ok()))
-                .sum::<usize>()
+        self.roots.len() + self.traversal.resident_roots
     }
 
     /// Publish one immutable root capability.
@@ -21834,6 +21829,7 @@ fn new_region_set_detach_traversal(
         root_count,
         work,
         nodes,
+        resident_roots: 0,
         refresh: None,
         index,
         binary_carriers,
@@ -22111,6 +22107,7 @@ fn advance_region_set_detach_traversal(
         &mut traversal.manifest_lease_count,
         faults,
     )?;
+    traversal.resident_roots += usize::from(selection.resident_word().is_ok());
     traversal.nodes.push(RegionSetDetachNode {
         selection,
         source_path,

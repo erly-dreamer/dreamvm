@@ -342,28 +342,12 @@ impl RegionSetFragmentDetachSession {
     /// Number of execution roots retained by [`Self::visit_roots_mut`].
     #[must_use]
     pub fn root_count(&self) -> usize {
-        let traversal_roots = self.traversal.as_ref().map_or(0, |traversal| {
-            traversal
-                .nodes
-                .iter()
-                .map(|node| usize::from(node.selection.resident_word().is_ok()))
-                .sum::<usize>()
-        });
-        let output_roots = self.output.as_ref().map_or(0, |output| {
-            (0..2)
-                .filter_map(|batch| output.source_node_batch(batch))
-                .flat_map(|nodes| nodes.iter())
-                .map(|node| usize::from(node.selection.resident_word().is_ok()))
-                .sum::<usize>()
-        });
-        let prepared_roots = self.prepared_output.as_ref().map_or(0, |prepared| {
-            prepared
-                .traversal
-                .nodes
-                .iter()
-                .map(|node| usize::from(node.selection.resident_word().is_ok()))
-                .sum::<usize>()
-        });
+        let traversal_roots = self.traversal.as_ref().map_or(0, |t| t.resident_roots);
+        let output_roots = self.output.as_ref().map_or(0, |o| o.resident_root_count());
+        let prepared_roots = self
+            .prepared_output
+            .as_ref()
+            .map_or(0, |p| p.traversal.resident_roots);
         let publication_roots = self
             .publication
             .as_ref()
@@ -858,8 +842,12 @@ pub(super) fn refresh_detach_traversal_after_collection(
             .as_ref()
             .map(|refresh| refresh.cursor)
             .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+        let before = traversal.nodes[ordinal].selection.resident_word().is_ok();
         let coordinate =
             refresh_detach_node_after_collection(&source, roots, &mut traversal.nodes, ordinal)?;
+        let after = traversal.nodes[ordinal].selection.resident_word().is_ok();
+        traversal.resident_roots =
+            traversal.resident_roots - usize::from(before) + usize::from(after);
         let node = traversal
             .nodes
             .get(ordinal)

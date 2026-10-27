@@ -221,6 +221,7 @@ pub(super) struct PersistentLiteralCopyPreparation {
     pending: BuildVec<usize>,
     work: BuildVec<Occurrence>,
     pub(super) nodes: BuildVec<RegionSetDetachNode>,
+    pub(super) resident_roots: usize,
     pub(super) index: DetachMap<RegionSetDetachCoordinate, usize>,
     pub(super) binary_carriers: DetachMap<RegionSetDetachBinaryLeaseKey, usize>,
     bindings: Option<PersistentLiteralBindings>,
@@ -254,6 +255,7 @@ impl PersistentLiteralCopyPreparation {
             pending: BuildVec::new_in(allocator.clone()),
             work: BuildVec::new_in(allocator.clone()),
             nodes: BuildVec::new_in(allocator.clone()),
+            resident_roots: 0,
             index: DetachMap::with_hasher_in(Default::default(), allocator.clone()),
             binary_carriers: DetachMap::with_hasher_in(Default::default(), allocator.clone()),
             bindings: Some(PersistentLiteralBindings {
@@ -715,6 +717,7 @@ impl PersistentLiteralCopyPreparation {
                 });
                 set_destination(bindings, occurrence.destination, ordinal);
                 self.index.entry(node.coordinate).or_insert(ordinal);
+                self.resident_roots += usize::from(node.selection.resident_word().is_ok());
                 self.nodes.push(node);
                 if !literal {
                     self.ordinary[original] = Some(ordinal);

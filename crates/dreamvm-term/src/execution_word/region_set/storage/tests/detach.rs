@@ -2074,6 +2074,46 @@ fn production_b5_detach_rejections_and_faults_preserve_source() {
 }
 
 #[test]
+fn detach_root_count_matches_inventory_through_publication() {
+    let domain = Domain::new();
+    let fixtures = HamtFragmentDomain::new(&domain.vm);
+    let source = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let transit = source
+        .prepare_fragment_heap_copy_transit(&domain.lease, fixtures.sealed_deep_cons_chain(128))
+        .unwrap();
+    let mut installed = source
+        .install_fragment_copy(&domain.lease, Box::new([]), transit)
+        .unwrap();
+    let mut session = installed
+        .owner
+        .start_fragment_root_batch_detach(&domain.lease, installed.exported_roots.to_vec())
+        .unwrap();
+    loop {
+        let expected = session.root_count();
+        let mut visited = 0;
+        session.visit_roots_mut(|_| visited += 1);
+        assert_eq!(expected, visited);
+        let step = installed
+            .owner
+            .advance_fragment_root_batch_detach(&domain.lease, &mut session);
+        if matches!(step.result.unwrap(), RegionSetFragmentDetachProgress::Ready) {
+            break;
+        }
+    }
+    let publication = installed
+        .owner
+        .prepare_fragment_root_batch_detach_publication(&domain.lease, session)
+        .unwrap();
+    let mut publication = publication;
+    let expected = publication.root_count();
+    let mut visited = 0;
+    publication.visit_roots_mut(|_| visited += 1);
+    assert_eq!(expected, visited);
+    drop(publication);
+    installed.owner.close();
+}
+
+#[test]
 fn production_b5_detach_is_iterative_for_deep_cons_graphs() {
     const DEPTH: usize = 10_000;
 

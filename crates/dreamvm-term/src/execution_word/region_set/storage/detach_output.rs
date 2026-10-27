@@ -130,6 +130,32 @@ impl RegionSetDetachOutputPreparation {
         }
     }
 
+    pub(super) fn resident_root_count(&self) -> usize {
+        self.traversal.as_ref().map_or(0, |t| t.resident_roots)
+            + self.literal_copy.as_ref().map_or(0, |c| c.resident_roots)
+    }
+
+    pub(super) fn adjust_resident_roots(&mut self, batch: usize, before: bool, after: bool) {
+        let count = match batch {
+            0 => {
+                &mut self
+                    .traversal
+                    .as_mut()
+                    .expect("traversal batch")
+                    .resident_roots
+            }
+            1 => {
+                &mut self
+                    .literal_copy
+                    .as_mut()
+                    .expect("literal batch")
+                    .resident_roots
+            }
+            _ => unreachable!("valid source batch"),
+        };
+        *count = *count - usize::from(before) + usize::from(after);
+    }
+
     pub(super) fn source_node_batch(&self, batch: usize) -> Option<&[RegionSetDetachNode]> {
         match batch {
             0 => self.traversal.as_ref().map(|traversal| &*traversal.nodes),
