@@ -908,11 +908,7 @@ impl<'build> TermBuilder<'build> {
             .backing_bit_start()
             .checked_add(bit_start)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        let inline_result = bit_len <= BINARY_INLINE_BITS_LIMIT
-            && !matches!(
-                source_provenance,
-                TermBuildBinarySource::MatchContextBacking
-            );
+        let inline_result = bit_len <= BINARY_INLINE_BITS_LIMIT;
         if matches!(
             source.backing,
             PreparedResidentBinaryMatchBacking::Inline(_)
@@ -938,13 +934,10 @@ impl<'build> TermBuilder<'build> {
         let PreparedResidentBinaryMatchBacking::Leased { descriptor, .. } = &source.backing else {
             return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
         };
-        let mut descriptor = ResidentBinaryLeaseDescriptor::from_validated_owner(
+        let descriptor = ResidentBinaryLeaseDescriptor::from_validated_owner(
             BinaryLeaseGeneration::Young,
             descriptor.owner.clone_exact(),
         );
-        if source_provenance == TermBuildBinarySource::MatchContextBacking {
-            descriptor.purpose = BinaryLeasePurpose::MatchBacking;
-        }
         self.nodes
             .try_reserve(1)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;

@@ -1071,7 +1071,6 @@ impl TermBuildNode {
                 source,
                 ..
             } => match source {
-                TermBuildBinarySource::MatchContextBacking => Ok(0),
                 TermBuildBinarySource::ExtractedSlice => Ok(ERL_SUB_BITS_WORDS),
                 TermBuildBinarySource::Refc => {
                     if matches!(payload, Some(TermBuildBinaryPayload::Leased(_))) {

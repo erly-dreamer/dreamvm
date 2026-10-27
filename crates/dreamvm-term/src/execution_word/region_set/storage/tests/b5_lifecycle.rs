@@ -7438,7 +7438,7 @@ fn match_context_retains_its_source_after_original_root_dies() {
         // Keep only the context so collection must retain its actual source,
         // rather than relying on the original binary or fixture roots.
         roots = vec![commit.exported_root];
-        assert_eq!(commit.constructed_words, ERL_SUB_BITS_WORDS);
+        assert_eq!(commit.allocation_words, ERL_SUB_BITS_WORDS);
         assert_eq!(
             owner.heap_word_observation().young_words,
             before.young_words + ERL_SUB_BITS_WORDS

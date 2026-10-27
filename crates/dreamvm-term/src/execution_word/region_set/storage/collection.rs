@@ -4351,10 +4351,7 @@ fn direct_object_heap_words_with_purpose(
         if matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) {
             source.validate_collection_binary_window(space, index, header, young_only)?;
             let mode = source.word(space, index + 1)?.raw();
-            if matches!(
-                mode,
-                BINARY_WINDOW_MATCH_BACKING | BINARY_WINDOW_MATCH_INLINE
-            ) {
+            if mode == BINARY_WINDOW_MATCH_BACKING {
                 return Ok(0);
             }
             if matches!(

@@ -1167,7 +1167,7 @@ impl RegionSetOwner {
                     payload,
                     source: provenance,
                 } => {
-                    let match_backing = *provenance == TermBuildBinarySource::MatchContextBacking;
+
                     let temporary_inline = *provenance == TermBuildBinarySource::TemporaryWritable
                         && *bit_len <= BINARY_INLINE_BITS_LIMIT;
                     let TermBuildNodePlacement::Binary {
@@ -1218,9 +1218,7 @@ impl RegionSetOwner {
                                 ObjectStorageWord::header(*kind, (extent - 1) as u64)
                                     .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
                             );
-                            words.push(ObjectStorageWord::from_raw(if match_backing {
-                                BINARY_WINDOW_MATCH_BACKING
-                            } else if temporary_inline {
+                            words.push(ObjectStorageWord::from_raw(if temporary_inline {
                                 BINARY_WINDOW_TEMP_INLINE
                             } else if active_epoch == 0 {
                                 BINARY_WINDOW_LEASED
@@ -1261,11 +1259,7 @@ impl RegionSetOwner {
                                         .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
                                 )
                                 .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
-                                ObjectStorageWord::from_raw(if match_backing {
-                                    BINARY_WINDOW_MATCH_INLINE
-                                } else {
-                                    BINARY_WINDOW_INLINE
-                                }),
+                                ObjectStorageWord::from_raw(BINARY_WINDOW_INLINE),
                                 ObjectStorageWord::from_raw(*bit_len),
                             ]);
                             for chunk in binary.bytes.chunks(BEAM_WORD_BYTES) {

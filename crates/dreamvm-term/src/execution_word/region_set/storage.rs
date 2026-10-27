@@ -296,7 +296,7 @@ use super::super::term_domain::{
 };
 use super::super::{
     BINARY_WINDOW_ACTIVE_WRITABLE, BINARY_WINDOW_ALIAS, BINARY_WINDOW_INLINE, BINARY_WINDOW_LEASED,
-    BINARY_WINDOW_MATCH_BACKING, BINARY_WINDOW_MATCH_INLINE, BINARY_WINDOW_PADDED_INLINE,
+    BINARY_WINDOW_MATCH_BACKING, BINARY_WINDOW_PADDED_INLINE,
     BINARY_WINDOW_TEMP_INLINE, DecodedExecutionWord, DecodedFragmentStorageWord, DirectKind,
     DirectReference, ExecutionWord, ExecutionWordError, ExternalKind, ExternalReference,
     FragmentBuildRejection, FragmentReferenceKind, FragmentStorageWord, FragmentStorageWordError,
@@ -796,7 +796,6 @@ enum BinaryLeaseGeneration {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BinaryLeasePurpose {
     Ordinary,
-    MatchBacking,
     TemporaryInline,
 }
 
@@ -3343,7 +3342,6 @@ pub(super) enum TermBuildBinarySource {
     Refc,
     ExtractedSlice,
     TemporaryWritable,
-    MatchContextBacking,
 }
 
 enum TermBuildBinaryPayload {
@@ -8044,7 +8042,7 @@ impl<'owner> LiveB5Source<'owner> {
         }
 
         match mode {
-            BINARY_WINDOW_INLINE | BINARY_WINDOW_MATCH_INLINE | BINARY_WINDOW_PADDED_INLINE => {
+            BINARY_WINDOW_INLINE | BINARY_WINDOW_PADDED_INLINE => {
                 if bit_len > BINARY_INLINE_BITS_LIMIT {
                     return Err(DescriptorPayloadRejection::BinaryWindow(
                         BinaryWindowPayloadRejection::InlineLengthLimit,
@@ -13649,7 +13647,7 @@ impl RegionSetOwner {
                     ..
                 } => {
                     let (kind, bit_start, bit_len) = (*kind, *bit_start, *bit_len);
-                    let match_backing = *provenance == TermBuildBinarySource::MatchContextBacking;
+
                     let temporary_inline = *provenance == TermBuildBinarySource::TemporaryWritable
                         && bit_len <= BINARY_INLINE_BITS_LIMIT;
                     let TermBuildNodePlacement::Binary {
@@ -13710,9 +13708,7 @@ impl RegionSetOwner {
                             ObjectStorageWord::header(kind, (extent - 1) as u64)
                                 .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
                         );
-                        words.push(ObjectStorageWord::from_raw(if match_backing {
-                            BINARY_WINDOW_MATCH_BACKING
-                        } else if temporary_inline {
+                        words.push(ObjectStorageWord::from_raw(if temporary_inline {
                             BINARY_WINDOW_TEMP_INLINE
                         } else if active_epoch == 0 {
                             BINARY_WINDOW_LEASED
@@ -13761,11 +13757,7 @@ impl RegionSetOwner {
                         .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
                         for (word_offset, word) in [
                             header,
-                            ObjectStorageWord::from_raw(if match_backing {
-                                BINARY_WINDOW_MATCH_INLINE
-                            } else {
-                                BINARY_WINDOW_INLINE
-                            }),
+                            ObjectStorageWord::from_raw(BINARY_WINDOW_INLINE),
                             ObjectStorageWord::from_raw(bit_len),
                         ]
                         .into_iter()
@@ -18398,7 +18390,7 @@ fn initialize_term_build_nodes(
                 let kind = *kind;
                 let bit_start = *bit_start;
                 let bit_len = *bit_len;
-                let match_backing = *provenance == TermBuildBinarySource::MatchContextBacking;
+
                 let temporary_inline = *provenance == TermBuildBinarySource::TemporaryWritable
                     && bit_len <= BINARY_INLINE_BITS_LIMIT;
                 let TermBuildNodePlacement::Binary {
@@ -18452,9 +18444,7 @@ fn initialize_term_build_nodes(
                     };
                     words[0] = ObjectStorageWord::header(kind, (extent - 1) as u64)
                         .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-                    words[1] = ObjectStorageWord::from_raw(if match_backing {
-                        BINARY_WINDOW_MATCH_BACKING
-                    } else if temporary_inline {
+                    words[1] = ObjectStorageWord::from_raw(if temporary_inline {
                         BINARY_WINDOW_TEMP_INLINE
                     } else if active_epoch == 0 {
                         BINARY_WINDOW_LEASED
@@ -18516,11 +18506,7 @@ fn initialize_term_build_nodes(
                     .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
                     for (word_offset, word) in [
                         header,
-                        ObjectStorageWord::from_raw(if match_backing {
-                            BINARY_WINDOW_MATCH_INLINE
-                        } else {
-                            BINARY_WINDOW_INLINE
-                        }),
+                        ObjectStorageWord::from_raw(BINARY_WINDOW_INLINE),
                         ObjectStorageWord::from_raw(bit_len),
                     ]
                     .into_iter()
