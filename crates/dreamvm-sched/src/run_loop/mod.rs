@@ -916,13 +916,28 @@ impl PendingGc {
     }
 
     pub(crate) fn freezes_source(&self) -> bool {
+        fn phase_freezes(phase: &PendingSelectedGcPhase) -> bool {
+            matches!(
+                phase,
+                PendingSelectedGcPhase::Admission(
+                    dreamvm_gc::ProcessRegionCollectionAdmission::Resume(_)
+                ) | PendingSelectedGcPhase::Max(_)
+                    | PendingSelectedGcPhase::MinorEnd(_)
+                    | PendingSelectedGcPhase::MajorStart(_)
+            )
+        }
         match self {
             Self::SystemTask(pending) => {
-                !matches!(pending.phase, Some(PendingSelectedGcPhase::Cancelled))
+                if matches!(pending.purpose, PendingSystemTaskGcPurpose::LiteralRelease { .. }) {
+                    !matches!(pending.phase, Some(PendingSelectedGcPhase::Cancelled))
+                } else {
+                    pending.phase.as_ref().is_some_and(phase_freezes)
+                }
             }
-            Self::PostDispatch(pending) => matches!(pending.state.as_ref(),
-                Some(PendingPostDispatchGcState::BeforeCollection { phase: Some(phase), .. })
-                    if !matches!(phase, PendingSelectedGcPhase::Cancelled)),
+            Self::PostDispatch(pending) => match pending.state.as_ref() {
+                Some(PendingPostDispatchGcState::BeforeCollection { phase: Some(phase), .. }) => phase_freezes(phase),
+                _ => false,
+            },
         }
     }
 
