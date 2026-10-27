@@ -437,6 +437,12 @@ fn dream_map_semantics_match_otp() {
         "merge_es     -> true",
         "merge_ss     -> true",
         "merge_ll     -> true",
+        "merge_subset -> {true,right}",
+        "merge_equal  -> {true,right}",
+        "merge_missing-> false",
+        "merge_deep   -> {true,right}",
+        "merge_badpair-> {badmap,first_bad}",
+        "merge_graft  -> {false,true,true,4}",
         "merge_value  -> [{a,1},{b,2}]",
     ] {
         assert!(
