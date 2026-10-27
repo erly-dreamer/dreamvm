@@ -1181,7 +1181,10 @@ restoration join the exact seated heap through ProcessTermScope; refusal
 retains the complete source transaction. Whole resident transfer and complete
 inventory provenance remain scheduler responsibilities. A budgeted turn advances
 the same elementary transaction under one loan, reports physical work even on
-refusal, and bounds zero-work transitions by its call allowance.
+refusal, and bounds zero-work transitions by its call allowance. The final
+carrier pin is an indivisible publication tail and reports its actual work
+separately; a cohort with many active writable carriers can exceed a turn's
+remaining allowance.
 
 ProcessTermScope forwards borrowed original-pin transfer and restore
 qualification to its canonical RegionSet owner. These empty local custody
