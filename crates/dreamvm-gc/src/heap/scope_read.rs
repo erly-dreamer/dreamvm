@@ -3,19 +3,18 @@
 use super::*;
 
 impl ProcessTermScope<'_> {
-    /// Retire the semantic footprint of the exact finalized inline writer.
+    /// Convert the finalized inline writer at its original age and placement.
     ///
     /// # Errors
-    /// Rejects a foreign, stale, non-inline or already retired writer.
+    /// Rejects a foreign, stale, non-inline or already finalized writer.
     #[doc(hidden)]
-    pub fn retire_fresh_inline_writer_semantic(
+    pub fn finalize_fresh_inline_writer_in_place(
         &mut self,
         writer: ExecutionWord,
-        result: ExecutionWord,
     ) -> Result<(), RegionSetTermProjectionRejection> {
         self.region
             .owner_mut()
-            .retire_fresh_inline_writer_semantic(writer, result)
+            .finalize_fresh_inline_writer_in_place(writer)
     }
 
     /// Whether installed metadata may retain a literal-area-backed term.

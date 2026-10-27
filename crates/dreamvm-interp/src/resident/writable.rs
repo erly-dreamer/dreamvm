@@ -773,62 +773,6 @@ impl ProcessImpl {
         dispatch::binary::finish_selected_writable_construction(self, terms, request)
     }
 
-    /// Prepare canonical inline output from the exact completed writer root.
-    ///
-    /// Storage refusal leaves the finalized source and every operand root in
-    /// the original holder. Neither phase one nor any ordered put is replayed.
-    ///
-    /// # Errors
-    /// Returns an exact request, projection, or scratch-allocation rejection.
-    #[doc(hidden)]
-    pub fn fresh_inline_writable_construction_plan(
-        &self,
-        terms: &dreamvm_process::ProcessTermContext<'_>,
-        request: &WritableConstructionSettlementRequest,
-    ) -> Result<dreamvm_term::PreparedTermBuildPlan, WritableConstructionSettlementFailure> {
-        use WritableConstructionSettlementFailure as Failure;
-        let holder = self
-            .resident_writable_construction
-            .as_ref()
-            .ok_or(Failure::StaleRequest)?;
-        if holder.generation != request.generation
-            || holder.resume_ip != request.resume_ip
-            || holder.live != request.live
-            || self.ip != request.resume_ip
-            || !matches!(holder.stage, ResidentWritableConstructionStage::FreshInline)
-        {
-            return Err(Failure::StaleRequest);
-        }
-        let mut projected = None;
-        terms
-            .with_term_ref(holder.phase_one_writer, &mut |term| {
-                projected = Some(term.prepare_binary_match_source());
-            })
-            .map_err(|_| Failure::HeapInstall)?;
-        let source = projected
-            .ok_or(Failure::HeapInstall)?
-            .map_err(|error| match error {
-                dreamvm_term::RegionSetTermProjectionRejection::Allocation => Failure::Allocation,
-                _ => Failure::HeapInstall,
-            })?
-            .ok_or(Failure::HeapInstall)?;
-        let bits = source.bit_end();
-        dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
-            let value = builder.binary_match_value(
-                &source,
-                &dreamvm_term::PreparedResidentBinaryMatchValue::Binary {
-                    bit_start: 0,
-                    bit_len: bits,
-                },
-            )?;
-            builder.select_result(value)
-        })
-        .map_err(|error| match error {
-            dreamvm_term::RegionSetTermBuildRejection::Allocation => Failure::Allocation,
-            _ => Failure::HeapInstall,
-        })
-    }
-
     /// Borrow the current writer word for the exact completed inline request.
     ///
     /// # Errors

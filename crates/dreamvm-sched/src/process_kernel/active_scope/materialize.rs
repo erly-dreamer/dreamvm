@@ -2928,141 +2928,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    /// Install ordinary small output from the same finalized construction root.
+    /// Publish the finalized inline writer at its original age and placement.
     fn install_running_fresh_inline_writable_construction(
         &mut self,
         task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: &dreamvm_interp::WritableConstructionSettlementRequest,
-    ) -> RunningWritableConstructionPostAppend {
-        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as BuildFailure;
-        use dreamvm_interp::WritableConstructionSettlementFailure as Failure;
-        let plan = {
-            let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
-            task.interp
-                .fresh_inline_writable_construction_plan(&terms, request)
-        };
-        let plan = match plan {
-            Ok(plan) => plan,
-            Err(Failure::Allocation) => return RunningWritableConstructionPostAppend::Retry,
-            Err(failure) => return RunningWritableConstructionPostAppend::Fatal(failure),
-        };
-        let atom_table = self.context.state.atom_table();
-        let pending = match heap_scope.try_term_tail_build(
-            self.context.state.term_domain_lease(),
-            plan,
-            Vec::new(),
-            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-        ) {
-            Ok(dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built)) => {
-                let mut result = heap_scope.nil();
-                built.publish_into(&mut result);
-                return Self::finish_fresh_inline_writable_construction(
-                    task, heap_scope, request, result,
-                );
-            }
-            Ok(dreamvm_gc::ProcessRegionTermTailBuildAttempt::NeedsInventory(pending)) => pending,
-            Err(failure) => {
-                let retry = matches!(
-                    &failure,
-                    dreamvm_gc::ProcessRegionTermTailBuildFailure::Unprepared {
-                        failure: BuildFailure::RootScratchAllocationFailure
-                            | BuildFailure::Plan(
-                                dreamvm_term::TermBuildPlanPreparationRejection::Allocation
-                            ),
-                        ..
-                    } | dreamvm_gc::ProcessRegionTermTailBuildFailure::Refused {
-                        rejection: dreamvm_term::RegionSetTermBuildRejection::Allocation,
-                        ..
-                    }
-                );
-                if let Some(incident) = retire_selected_send_values(failure) {
-                    crate::host_attachment::retire_panic_contained(incident);
-                    return RunningWritableConstructionPostAppend::Fatal(Failure::HeapInstall);
-                }
-                return if retry {
-                    RunningWritableConstructionPostAppend::Retry
-                } else {
-                    RunningWritableConstructionPostAppend::Fatal(Failure::HeapInstall)
-                };
-            }
-        };
-        let x_extent = request.live();
-        let y_extent = task.interp.initialized_y_root_extent();
-        let root_plan = RootCountPlan::running(
-            self.process(),
-            &task.interp,
-            x_extent,
-            y_extent,
-            task.parked_apply_task(),
-        );
-        let attempt = self.with_running_root_inventory(
-            task,
-            x_extent,
-            y_extent,
-            root_plan,
-            |term_lease, inventory| {
-                let mut retained_zero_roots = None;
-                let prepared = heap_scope.prepare_term_tail_build_with_inventory(
-                    term_lease,
-                    pending,
-                    |admission| {
-                        let inventory = inventory.admit(admission)?;
-                        let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                        retained_zero_roots = Some(zero_roots);
-                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-                    },
-                );
-                let prepared = match prepared {
-                    Ok(prepared) => prepared,
-                    Err((pending, failure)) => {
-                        let kind = match &failure {
-                            dreamvm_gc::ProcessRegionTermTailInventoryFailure::Preparation(
-                                BuildFailure::RootScratchAllocationFailure,
-                            ) => Failure::Allocation,
-                            dreamvm_gc::ProcessRegionTermTailInventoryFailure::Preparation(
-                                BuildFailure::Inventory(_),
-                            ) => Failure::RootInventory,
-                            _ => Failure::HeapInstall,
-                        };
-                        if let Some(incident) = retire_selected_send_values((pending, failure)) {
-                            crate::host_attachment::retire_panic_contained(incident);
-                            return Err(Failure::HeapInstall);
-                        }
-                        return Err(kind);
-                    }
-                };
-                let retained_zero_roots = retained_zero_roots
-                    .expect("fresh inline completion admits the original writer and all roots");
-                let commit = prepared.build().map_err(|error| match error {
-                    dreamvm_term::RegionSetTermBuildRejection::Allocation => Failure::Allocation,
-                    _ => Failure::HeapInstall,
-                })?;
-                let (built, _objects, _words, retirement_incident) = commit.into_parts();
-                drop(retained_zero_roots);
-                if retirement_incident {
-                    return Err(Failure::HeapInstall);
-                }
-                Ok(built)
-            },
-        );
-        match attempt {
-            Ok(Ok(built)) => {
-                let mut result = heap_scope.nil();
-                built.publish_into(&mut result);
-                Self::finish_fresh_inline_writable_construction(task, heap_scope, request, result)
-            }
-            Ok(Err(Failure::Allocation)) => RunningWritableConstructionPostAppend::Retry,
-            Ok(Err(failure)) => RunningWritableConstructionPostAppend::Fatal(failure),
-            Err(_) => RunningWritableConstructionPostAppend::Fatal(Failure::RootInventory),
-        }
-    }
-
-    fn finish_fresh_inline_writable_construction(
-        task: &mut crate::Task,
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        request: &dreamvm_interp::WritableConstructionSettlementRequest,
-        result: dreamvm_interp::ProcessWord,
     ) -> RunningWritableConstructionPostAppend {
         use dreamvm_interp::WritableConstructionSettlementFailure as Failure;
         let writer = match task
@@ -3073,14 +2944,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Err(failure) => return RunningWritableConstructionPostAppend::Fatal(failure),
         };
         if heap_scope
-            .retire_fresh_inline_writer_semantic(writer, result)
+            .finalize_fresh_inline_writer_in_place(writer)
             .is_err()
         {
             return RunningWritableConstructionPostAppend::Fatal(Failure::PostcommitInvariant);
         }
         match task
             .interp
-            .finish_fresh_inline_writable_construction(request, result)
+            .finish_fresh_inline_writable_construction(request, writer)
         {
             Ok(()) => RunningWritableConstructionPostAppend::Installed,
             Err(failure) => RunningWritableConstructionPostAppend::Fatal(failure),
