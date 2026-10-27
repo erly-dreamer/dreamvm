@@ -573,7 +573,9 @@ impl ProcessImpl {
             .is_some())
     }
 
-    pub(crate) fn retire_selected_owned_send_preparation(&mut self) {
+    /// Move unfinished selected-send preparation into postlease cancellation.
+    #[doc(hidden)]
+    pub fn retire_selected_owned_send_preparation(&mut self) {
         let preparation = self
             .selected_send
             .as_mut()

@@ -5931,6 +5931,7 @@ impl PreparedResidentTerminal {
                     assert!(self.cleanup.ets_clear_retirement.is_none());
                     self.cleanup.ets_clear_retirement = Some(retirement);
                 }
+                task.interp.retire_selected_owned_send_preparation();
                 task.interp.take_resident_nif_init_cancellation()
             })
             .expect("a BEAM terminal retains its exact Task");
