@@ -5569,6 +5569,8 @@ impl Inbox {
 
     pub(crate) fn capture_literal_release_frontier(&mut self, signal: &mut Signal) {
         if let Signal::MessageQueueDataConversion(request) = signal {
+            self.refresh_same_owner_latest_live_ordinal();
+            self.refresh_priority_latest_live_message_ordinal();
             request.acceptance_frontier = self.message_queue_data_conversion_acceptance_frontier();
         }
         if let Signal::LiteralRelease { frontier, .. } = signal
@@ -5752,6 +5754,7 @@ impl Inbox {
                     | Signal::LiteralRelease { .. }
                     | Signal::LiteralReleaseContinuation
                     | Signal::MessageQueueDataConversionContinuation
+                    | Signal::MessageQueueDataConversion(_)
             )
         })
     }

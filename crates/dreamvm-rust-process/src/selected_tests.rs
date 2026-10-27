@@ -41,7 +41,7 @@ fn selected_spawn_publishes_one_prepared_native_resident() {
         .expect("selected native admission");
     let process = table.get(&pid).expect("published native resident");
     assert_eq!(process.status, ProcessStatus::Runnable);
-    assert!(process.flags.message_queue_data_off_heap);
+    assert!(process.message_queue_data_off_heap());
     assert_eq!(table.len(), 1);
 }
 

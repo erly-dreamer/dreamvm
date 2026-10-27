@@ -16780,6 +16780,9 @@ mod migration_tests {
             "the committed semantic check retires the anchor before later GC"
         );
         process.push_pending_system_code_check(public_request(42));
+        let conversion = process.prepare_message_queue_data_conversion().unwrap();
+        process.commit_message_queue_data_conversion(conversion);
+        process.set_message_queue_data_requested(true);
 
         let before_release = process
             .prepare_selected_pending_system_code_checks()
@@ -16808,6 +16811,8 @@ mod migration_tests {
             dreamvm_term::execution_word_proof().small(42).unwrap()
         );
         process.commit_selected_pending_system_code_checks(&after_release);
+        assert!(process.has_pending_message_queue_data_conversion());
+        process.finish_message_queue_data_conversion();
         assert!(!process.has_pending_selected_system_tasks());
     }
 
