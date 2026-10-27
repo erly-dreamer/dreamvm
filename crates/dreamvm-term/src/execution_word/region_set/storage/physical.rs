@@ -369,7 +369,6 @@ pub(super) struct RegionSetCore {
     pub(super) native_record_word_stock: RegionSetHeapWordObservation,
     pub(super) physical_binary_stock: B5BinaryVHeapScan,
     pub(super) old_direct_object_count: usize,
-    pub(super) literal_origins: Vec<ResidentLiteralOrigin>,
 }
 
 impl RegionSetCore {
@@ -418,7 +417,6 @@ impl RegionSetCore {
                 native_record_word_stock: RegionSetHeapWordObservation::default(),
                 physical_binary_stock: B5BinaryVHeapScan::default(),
                 old_direct_object_count: 0,
-                literal_origins: Vec::new(),
             },
             allocator,
         )
@@ -670,51 +668,6 @@ impl RegionSetCore {
         record
     }
 
-    /// Restore a reused slot to its prior vacant state during tail rollback.
-    /// Reused Young entries were appended in publication order, so rollback
-    /// removes them from the end without searching the Young index.
-    pub(super) fn restore_reused_slot_after_rollback(
-        &mut self,
-        index: usize,
-        generation: DescriptorSlotGeneration,
-    ) -> ColdRecord {
-        let was_young = {
-            let slot = self
-                .cold
-                .get(index)
-                .expect("the reused slot retains its directory ordinal");
-            assert!(!slot.record.is_vacant());
-            slot.age != HeapObjectAge::Old
-        };
-        let boxed_record_bytes = self.cold[index].record.boxed_requested_bytes();
-        let native = Self::native_record_stock(&self.cold[index]);
-        let binary = Self::binary_stock(&self.cold[index]);
-        self.remove_cold_stocks(native, binary);
-        let record = std::mem::replace(&mut self.cold[index].record, ColdRecord::Vacant);
-        if was_young {
-            let index_u32 = u32::try_from(index).expect("cold indices fit their wire slot");
-            assert_eq!(
-                self.young_cold_slots.pop(),
-                Some(index_u32),
-                "rollback withdraws Young records in reverse publication order"
-            );
-        }
-        self.cold[index].generation = generation;
-        self.cold[index].age = HeapObjectAge::Old;
-        self.cold[index].placement = HeapObjectPlacement::Heap;
-        self.free_cold_slots
-            .push(u32::try_from(index).expect("cold indices fit their wire slot"));
-        self.cold_occupied = self
-            .cold_occupied
-            .checked_sub(1)
-            .expect("the withdrawn cold slot is occupied");
-        self.boxed_record_bytes = self
-            .boxed_record_bytes
-            .checked_sub(boxed_record_bytes)
-            .expect("the withdrawn descriptor contributes its exact box extent");
-        record
-    }
-
     pub(super) fn rebuild_young_cold_slots(&mut self) {
         let mut write = 0;
         for read in 0..self.young_cold_slots.len() {
@@ -729,32 +682,6 @@ impl RegionSetCore {
         self.young_cold_slots.truncate(write);
     }
 
-    pub(super) fn pop_record(&mut self) -> Option<ColdRecord> {
-        let slot = self.cold.pop()?;
-        assert!(!slot.record.is_vacant());
-        let native = Self::native_record_stock(&slot);
-        let binary = Self::binary_stock(&slot);
-        self.remove_cold_stocks(native, binary);
-        self.boxed_record_bytes = self
-            .boxed_record_bytes
-            .checked_sub(slot.record.boxed_requested_bytes())
-            .expect("the withdrawn descriptor contributes its exact box extent");
-        self.cold_occupied = self
-            .cold_occupied
-            .checked_sub(1)
-            .expect("the withdrawn cold slot is occupied");
-        if slot.age != HeapObjectAge::Old {
-            let index_u32 =
-                u32::try_from(self.cold.len()).expect("cold indices fit their wire slot");
-            assert_eq!(
-                self.young_cold_slots.pop(),
-                Some(index_u32),
-                "tail rollback withdraws Young records in reverse publication order"
-            );
-        }
-        Some(slot.record)
-    }
-
     /// Requested extents of the actual owning containers, excluding external
     /// payload backing. Vector capacity denotes real allocated elements here.
     pub(super) fn requested_bytes(&self) -> usize {
@@ -764,7 +691,6 @@ impl RegionSetCore {
             + self.cold.capacity() * size_of::<ColdSlot>()
             + self.young_cold_slots.capacity() * size_of::<u32>()
             + self.free_cold_slots.capacity() * size_of::<u32>()
-            + self.literal_origins.capacity() * size_of::<ResidentLiteralOrigin>()
             + self.boxed_record_bytes
     }
 }

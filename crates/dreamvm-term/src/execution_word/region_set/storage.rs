@@ -1547,13 +1547,6 @@ pub struct RegionSetOwner {
     core: Option<ControlBox<RegionSetCore, OriginAllocator>>,
 }
 
-#[derive(Clone)]
-struct ResidentLiteralOrigin {
-    origin: ImmutableLiteralSourceOrigin,
-    source_root: ResolvedFragmentRoot,
-    word: ExecutionWord,
-}
-
 /// Seal one opaque Store edge as one canonical detached HAMT Fragment root.
 /// The work is fixed: three words, one object, one root, and one manifest edge.
 /// Store entries and transitive Store edges are never traversed. Every failure
@@ -6960,7 +6953,6 @@ impl B5LayoutPlan {
 struct LiveB5Source<'owner> {
     core: &'owner RegionSetCore,
     descriptor: CanonicalDescriptor,
-    literal_origins: &'owner [ResidentLiteralOrigin],
     // A segment keeps the matching domain alive for this source loan.
     domain_pinned: bool,
 }
@@ -6975,7 +6967,6 @@ impl<'owner> LiveB5Source<'owner> {
         Ok(Self {
             core,
             descriptor: core.descriptor,
-            literal_origins: &core.literal_origins,
             domain_pinned: false,
         })
     }
@@ -6997,7 +6988,6 @@ impl<'owner> LiveB5Source<'owner> {
         Ok(Self {
             core,
             descriptor: geometry.descriptor,
-            literal_origins: &core.literal_origins,
             domain_pinned: true,
         })
     }
@@ -7022,7 +7012,6 @@ impl<'owner> LiveB5Source<'owner> {
         Ok(Self {
             core,
             descriptor: core.descriptor,
-            literal_origins: &core.literal_origins,
             domain_pinned: false,
         })
     }
