@@ -509,6 +509,7 @@ pub(super) struct DirectHamtPointRoute {
 /// root and follows those ordinals through its typed links, so a scheduler may
 /// retain this value across collection without keeping process coordinates or
 /// private execution words alive.
+#[derive(Clone)]
 pub(super) struct DirectHamtPairCursor {
     path: [usize; 17],
     next_child: [usize; 17],

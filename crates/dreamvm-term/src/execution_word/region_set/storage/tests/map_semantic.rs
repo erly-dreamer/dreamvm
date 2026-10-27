@@ -10663,3 +10663,287 @@ fn finish_direct_routed_value_for_test(
         matched_candidate,
     }
 }
+
+#[test]
+fn scalar_snapshot_batches_preserve_growth_collection_and_compound_fronts() {
+    let domain = Domain::new();
+    let literals = [false, true].map(|compound| {
+        EtfTerm::Map(
+            (0..70)
+                .map(|key| {
+                    let value = if compound && key % 3 == 0 {
+                        EtfTerm::Tuple(vec![EtfTerm::Integer(key)])
+                    } else {
+                        EtfTerm::Integer(key)
+                    };
+                    (EtfTerm::Integer(key), value)
+                })
+                .collect(),
+        )
+    });
+    let qualification = domain
+        .lease
+        .activate_module_literal_image(
+            &literals
+                .iter()
+                .map(ModuleLiteralInput::etf)
+                .collect::<Vec<_>>(),
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    qualification
+        .resident_literal_area()
+        .unwrap()
+        .enable_admission()
+        .unwrap();
+    let capability = qualification.lexical_semantic_capability();
+    let base = RegionSetFragmentInstallVHeapBase::default();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let bytes: Arc<[u8]> = Arc::from(vec![0_u8; 1]);
+    let mut saw_growth = false;
+    let mut saw_compound_front = false;
+    let mut saw_partial_prefix = false;
+    for source in 0..3 {
+        for role in [
+            RegionSetPersistentMapSnapshotRole::Key,
+            RegionSetPersistentMapSnapshotRole::Value,
+        ] {
+            for direction in [
+                RegionSetPersistentMapSnapshotDirection::Forward,
+                RegionSetPersistentMapSnapshotDirection::Reverse,
+            ] {
+                let (mut owner, map) = if source == 2 {
+                    point_validation_direct(&domain, &fragments, "small", &bytes, 1)
+                } else {
+                    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+                    let installed = owner
+                        .install_prepared_same_vm_module_literal_batch(
+                            &domain.lease,
+                            Box::new([]),
+                            prepare_module_literal_batch(&qualification, &[source], &domain.lease),
+                            base,
+                        )
+                        .unwrap();
+                    (owner, installed.exported_roots[0])
+                };
+                let number = |owner: &RegionSetOwner, word| {
+                    owner
+                        .with_owner_term_ref(word, |term| {
+                            term.as_small().unwrap_or_else(|| {
+                                term.with_tuple_element(0, |field| field.as_small().unwrap())
+                                    .unwrap()
+                                    .unwrap()
+                            })
+                        })
+                        .unwrap()
+                };
+                let mut expected = resident_map_pairs(&owner, map)
+                    .into_iter()
+                    .map(|(key, value)| {
+                        number(
+                            &owner,
+                            if role == RegionSetPersistentMapSnapshotRole::Key {
+                                key
+                            } else {
+                                value
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if direction == RegionSetPersistentMapSnapshotDirection::Forward {
+                    expected.reverse();
+                }
+                let pair_count = expected.len();
+                let mut roots = vec![map, ExecutionWord::nil()];
+                let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+                let mut position = 0;
+                let mut collected = false;
+                while position < pair_count {
+                    if position > 0 && !collected {
+                        for kind in [
+                            RegionSetCollectionKind::Minor,
+                            RegionSetCollectionKind::Full,
+                        ] {
+                            owner
+                                .compact_stopped_roots(&domain.lease, kind, &mut roots)
+                                .unwrap();
+                            owner
+                                .refresh_lexical_map_update_candidate_semantics_after_collection(
+                                    &domain.lease,
+                                    &capability,
+                                    901,
+                                    &mut workspace,
+                                    &roots,
+                                    &[],
+                                )
+                                .unwrap();
+                        }
+                        collected = true;
+                    }
+                    if let Some(batch) = workspace
+                        .prepare_scalar_snapshot_batch(901, 0, position, direction, role, 64)
+                        .unwrap()
+                    {
+                        let before = owner_projection_state(&owner);
+                        let batch = match owner
+                            .try_install_scalar_snapshot_batch_tail(
+                                &domain.lease,
+                                roots.clone().into_boxed_slice(),
+                                batch,
+                                base,
+                            )
+                            .unwrap()
+                        {
+                            Ok(committed) => {
+                                let count = committed.associations;
+                                roots[1] = committed.commit.exported_root;
+                                workspace.commit_scalar_snapshot_batch(committed.batch, count);
+                                position += count;
+                                continue;
+                            }
+                            Err(batch) => {
+                                assert_eq!(owner_projection_state(&owner), before);
+                                assert_eq!(
+                                    workspace
+                                        .direct_snapshots_for_test()
+                                        .next()
+                                        .unwrap()
+                                        .discovered,
+                                    position
+                                );
+                                batch
+                            }
+                        };
+                        let committed = owner
+                            .install_scalar_snapshot_batch(
+                                &domain.lease,
+                                roots.clone().into_boxed_slice(),
+                                0,
+                                1,
+                                batch,
+                                base,
+                            )
+                            .unwrap();
+                        if let Some(committed) = committed {
+                            let count = committed.associations;
+                            saw_partial_prefix |= count < 64.min(pair_count - position);
+                            if let Some(rewritten) = committed.commit.rewritten_existing_roots {
+                                roots = rewritten.into_vec();
+                                owner.refresh_lexical_map_update_candidate_semantics_after_collection(
+                                    &domain.lease, &capability, 901, &mut workspace, &roots, &[],
+                                ).unwrap();
+                                saw_growth = true;
+                            }
+                            roots[1] = committed.commit.exported_root;
+                            assert_eq!(committed.has_more, position + count < pair_count);
+                            workspace.commit_scalar_snapshot_batch(committed.batch, count);
+                            position += count;
+                            continue;
+                        }
+                        saw_compound_front = true;
+                        assert_eq!(owner_projection_state(&owner), before);
+                    }
+                    let PreparedResidentMapSnapshotProgress::Ready { entry, .. } =
+                        finish_resident_snapshot_entry_for_test(
+                            &mut owner,
+                            &domain.lease,
+                            &capability,
+                            901,
+                            &mut workspace,
+                            &mut roots,
+                            position,
+                            direction,
+                            role,
+                            PreparedResidentMapSnapshotOrder::Representation,
+                            &mut true,
+                            &mut true,
+                        )
+                    else {
+                        panic!("the ordinary compound fallback retains its entry");
+                    };
+                    let item = match role {
+                        RegionSetPersistentMapSnapshotRole::Key => entry.key_role().unwrap(),
+                        RegionSetPersistentMapSnapshotRole::Value => entry.value_role().unwrap(),
+                        _ => unreachable!(),
+                    };
+                    let plan = PreparedTermBuildPlan::build(2, |builder, inputs| {
+                        let item = builder.existing(inputs.get(0).unwrap())?;
+                        let tail = builder.existing(inputs.get(1).unwrap())?;
+                        let output = builder.cons(item, tail)?;
+                        builder.select_result(output)
+                    })
+                    .unwrap()
+                    .prepare_same_vm_process_term_build(
+                        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                        TermBuildRootMap::from_complete_inventory_ordinals(
+                            roots.len(),
+                            Box::new([item, 1]),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                    let committed = owner
+                        .install_prepared_term_build(
+                            &domain.lease,
+                            roots.clone().into_boxed_slice(),
+                            base,
+                            plan,
+                        )
+                        .unwrap();
+                    if let Some(rewritten) = committed.rewritten_existing_roots {
+                        roots = rewritten.into_vec();
+                        owner
+                            .refresh_lexical_map_update_candidate_semantics_after_collection(
+                                &domain.lease,
+                                &capability,
+                                901,
+                                &mut workspace,
+                                &roots,
+                                &[],
+                            )
+                            .unwrap();
+                    }
+                    roots[1] = committed.exported_root;
+                    if workspace.can_retire_snapshot_scalar_root(
+                        0,
+                        position,
+                        direction,
+                        role,
+                        entry,
+                        roots.len() - 1,
+                    ) {
+                        workspace.retire_published_snapshot_scalar_root(
+                            0,
+                            position,
+                            direction,
+                            role,
+                            entry,
+                            roots.len() - 1,
+                        );
+                        roots.pop();
+                    }
+                    position += 1;
+                }
+                let mut list = roots[1];
+                let mut actual = Vec::new();
+                loop {
+                    let mut head = ExecutionWord::nil();
+                    match owner
+                        .project_owner_list_cell_into(&mut list, &mut head)
+                        .unwrap()
+                    {
+                        RegionSetResidentListCell::Cons => actual.push(number(&owner, head)),
+                        RegionSetResidentListCell::Nil => break,
+                        _ => panic!("the accumulated result is a proper list"),
+                    }
+                }
+                assert_eq!(actual, expected);
+                owner.close();
+            }
+        }
+    }
+    assert!(saw_growth);
+    assert!(saw_compound_front);
+    assert!(saw_partial_prefix);
+}

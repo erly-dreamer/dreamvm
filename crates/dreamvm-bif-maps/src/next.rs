@@ -131,6 +131,8 @@ enum Phase {
     OrderedTail,
     Open,
     Snapshot,
+    EnumerationSnapshot,
+    EnumerationSnapshotBody,
     NextKey,
     Point,
     Convert,
@@ -331,6 +333,18 @@ impl YieldingBifContinuation for Next {
                         );
                     self.pair_count = pairs;
                     self.large = pairs > 32 && !self.ordered;
+                    if self.large && self.enumeration.is_some() {
+                        // Actual Direct and Area HAMT births retain canonical
+                        // routes and exact-key collision order. Private node
+                        // starts come only from those builders or copies of
+                        // admitted nodes; raw public large Flat maps remain
+                        // Flat and retain the reconstruction below.
+                        self.physical = matches!(
+                            context.select_map_iteration_run(self.map, [0; 2], true)?,
+                            dreamvm_term::PreparedResidentMapIterationSelection::Run(run)
+                                if run.stored_hash().is_none()
+                        );
+                    }
                     let allowance = self.allowance.expect("the original invocation has a grant");
                     self.quota = if self.enumeration.is_some() {
                         pairs
@@ -610,17 +624,17 @@ impl YieldingBifContinuation for Next {
                 Phase::Open => {
                     // Full enumeration and Flat storage use the original
                     // snapshot walk and canonical row reconstruction.
-                    if self.large {
+                    if self.large && !self.physical {
                         self.rows
                             .try_reserve_exact(self.pair_count - self.rows.len())
                             .map_err(|_| YieldingResumeFailure::Allocation)?;
                     }
-                    if self.large {
+                    if self.large && !self.physical {
                         self.hashes
                             .try_reserve_exact(self.pair_count - self.hashes.len())
                             .map_err(|_| YieldingResumeFailure::Allocation)?;
                     }
-                    let (direction, role) = if !self.large
+                    let (direction, role) = if (!self.large || self.physical)
                         && let Some(role) = self.enumeration
                     {
                         (YieldingMapSnapshotDirection::Reverse, role)
@@ -655,7 +669,59 @@ impl YieldingBifContinuation for Next {
                     if self.snapshot.is_none() {
                         return Err(YieldingResumeFailure::BackendInvariant);
                     }
-                    self.phase = Phase::Snapshot;
+                    self.phase = if self.physical && self.enumeration.is_some() {
+                        Phase::EnumerationSnapshot
+                    } else {
+                        Phase::Snapshot
+                    };
+                }
+                Phase::EnumerationSnapshot | Phase::EnumerationSnapshotBody => {
+                    let pending_body = matches!(self.phase, Phase::EnumerationSnapshotBody);
+                    let limit = if pending_body {
+                        1
+                    } else {
+                        let allowance =
+                            u64::from(self.allowance.expect("enumeration retains its grant"));
+                        let before_trap =
+                            (allowance * 15).saturating_sub(self.enumeration_units + 1);
+                        if before_trap == 0 {
+                            // YCF consumes the threshold unit before its body.
+                            // Refill resumes that body without another unit.
+                            self.phase = Phase::EnumerationSnapshotBody;
+                            return self
+                                .consume_enumeration_unit()
+                                .ok_or(YieldingResumeFailure::BackendInvariant);
+                        }
+                        before_trap.min(64) as usize
+                    };
+                    match context.advance_map_snapshot_batch(
+                        self.snapshot.unwrap(),
+                        self.output,
+                        limit,
+                    )? {
+                        YieldingMapSnapshotBatchStep::Pending { .. } => {
+                            return Ok(YieldingBifStep::Yielded { reductions: 0 });
+                        }
+                        YieldingMapSnapshotBatchStep::Advanced {
+                            associations,
+                            has_more,
+                        } => {
+                            if !pending_body {
+                                self.enumeration_units += associations as u64;
+                            }
+                            steps = steps.saturating_add(associations as u32);
+                            self.phase = if has_more {
+                                Phase::EnumerationSnapshot
+                            } else {
+                                self.snapshot = None;
+                                Phase::Finish
+                            };
+                        }
+                        YieldingMapSnapshotBatchStep::End => {
+                            self.snapshot = None;
+                            self.phase = Phase::Finish;
+                        }
+                    }
                 }
                 Phase::Snapshot => {
                     match context.advance_map_snapshot_batch(

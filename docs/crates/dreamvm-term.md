@@ -266,6 +266,14 @@ role, pair count, initial position, order and direction across retries and
 collection. Clearing drops schedule contents and inner ordering buffers while
 retaining the outer table capacity.
 
+Representation snapshots batch immediate Direct and literal-area keys or
+values through a source-free cursor copy. A compound front leaves the original
+cursor unchanged for ordinary semantic-root admission. Fitting prefixes use
+qualified local pins; growth admits the complete inventory. Publication commits
+the resulting cons list and cursor together. Published scalar key and value
+roles retire only at the semantic-root tail, without pending admission or a
+resident identity. These batches do not alter collection policy.
+
 Flat replacement and removal receipts retain canonical membership ordinals.
 The stopped writer resolves the selected source key to its physical slot
 before indexing values. Insertion positions and promotion hashes retain

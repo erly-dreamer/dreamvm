@@ -1383,20 +1383,93 @@ impl ProcessTermScope<'_> {
         })
     }
 
-    /// Commit a bounded immediate overlay-key prefix under one complete root
+    /// Append a scalar snapshot prefix before complete inventory admission.
+    /// A capacity or compound-first miss retains the original batch.
+    ///
+    /// # Errors
+    /// Rejects stale pins, source qualification, allocation, or build failure.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn try_scalar_snapshot_batch_tail(
+        &mut self,
+        lease: &SchedulerTermLease,
+        pins: Vec<RegionSetPinnedTerm>,
+        batch: dreamvm_term::PreparedResidentScalarSnapshotBatch,
+    ) -> Result<
+        Result<
+            (
+                ProcessBuiltTerm,
+                usize,
+                bool,
+                dreamvm_term::PreparedResidentScalarSnapshotBatch,
+            ),
+            dreamvm_term::PreparedResidentScalarSnapshotBatch,
+        >,
+        ProcessRegionResidentMapSnapshotFailure<core::convert::Infallible>,
+    > {
+        use ProcessRegionResidentMapSnapshotFailure as Failure;
+        let identity = self
+            .region
+            .owner()
+            .root_scan_identity(lease)
+            .map_err(Failure::TermDomain)?;
+        let roots = self
+            .region
+            .owner()
+            .combine_complete_roots_and_pins(&identity, 0, core::iter::empty(), pins)
+            .map_err(|_| Failure::RootScratchAllocationFailure)?;
+        if roots.len() != 2 {
+            return Err(Failure::Build(
+                RegionSetTermBuildRejection::InvalidBuiltTerm,
+            ));
+        }
+        let base = self.policy.region_set_binary_vheap_base();
+        let committed = match self
+            .region
+            .owner_mut()
+            .try_install_scalar_snapshot_batch_tail(lease, roots, batch, base)
+            .map_err(Failure::Build)?
+        {
+            Ok(committed) => committed,
+            Err(batch) => return Ok(Err(batch)),
+        };
+        let commit = committed.commit;
+        debug_assert!(commit.rewritten_existing_roots.is_none());
+        self.policy
+            .account_constructed_words(commit.allocation_words);
+        self.policy.settle_region_set_binary_usage(
+            commit.replacement_young_binary_words,
+            commit.replacement_old_binary_words,
+        );
+        Ok(Ok((
+            ProcessBuiltTerm {
+                fragment_words: 0,
+                fragment_span: None,
+                cohort_outputs: None,
+                literal_area_admissions: None,
+                word: commit.exported_root,
+                _thread_bound: core::marker::PhantomData,
+            },
+            committed.associations,
+            committed.has_more,
+            committed.batch,
+        )))
+    }
+
+    /// Commit a bounded immediate snapshot prefix under one complete root
     /// admission. `None` leaves the owner and snapshot cursor unchanged so the
-    /// ordinary per-entry terminal can handle the first non-scalar key.
+    /// ordinary per-entry terminal can handle the first compound field.
     ///
     /// # Errors
     ///
     /// Returns an inventory, root admission, allocation, or snapshot-install rejection.
     #[allow(clippy::too_many_arguments)]
-    pub fn install_scalar_overlay_snapshot_batch<'roots, InventoryError>(
+    pub fn install_scalar_snapshot_batch<'roots, InventoryError>(
         &mut self,
         lease: &SchedulerTermLease,
         map_root_ordinal: usize,
         accumulator_root_ordinal: usize,
-        batch: dreamvm_term::PreparedResidentScalarOverlaySnapshotBatch,
+        batch: dreamvm_term::PreparedResidentScalarSnapshotBatch,
         capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
@@ -1405,7 +1478,12 @@ impl ProcessTermScope<'_> {
             InventoryError,
         >,
     ) -> Result<
-        Option<(ProcessBuiltTerm, usize, bool)>,
+        Option<(
+            ProcessBuiltTerm,
+            usize,
+            bool,
+            dreamvm_term::PreparedResidentScalarSnapshotBatch,
+        )>,
         ProcessRegionResidentMapSnapshotFailure<InventoryError>,
     > {
         let identity = self
@@ -1424,7 +1502,7 @@ impl ProcessTermScope<'_> {
         let Some(committed) = self
             .region
             .owner_mut()
-            .install_scalar_overlay_snapshot_batch(
+            .install_scalar_snapshot_batch(
                 lease,
                 root_words.into_boxed_slice(),
                 map_root_ordinal,
@@ -1458,6 +1536,7 @@ impl ProcessTermScope<'_> {
             },
             committed.associations,
             committed.has_more,
+            committed.batch,
         )))
     }
 

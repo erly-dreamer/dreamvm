@@ -437,11 +437,14 @@ local input cohort and exact owner publication; fallback rechecks that receipt,
 admits complete roots, and prepends their ordinals before the existing moving
 installer. No temporary empty inventory substitutes for complete moving roots.
 
-The selected scalar overlay snapshot terminal admits the map and accumulator
-with every other live process root once for a bounded key prefix. It delegates
-source projection and direct cons writes to the RegionSet owner, applies one
-root rewrite if growth moved the cohort, and settles binary virtual-heap
-accounting before returning the built accumulator to the interpreter.
+The scalar snapshot terminal appends bounded immediate Direct/Area key or
+value prefixes and resident overlay key prefixes. Qualified map and accumulator
+pins first try the nonmoving owner writer. A capacity miss retains the original
+source-free batch for complete inventory admission and checked growth. The
+owner validates every selected head and destination cell before writing. The
+scope applies any complete-root rewrite and settles binary virtual-heap
+accounting before the interpreter publishes the accumulator and matching cursor.
+A compound-first miss advances neither owner nor snapshot.
 
 Direct and cold descriptor references remain qualified by their owning
 RegionSet and generation state. Full retirement and reuse require a trace of

@@ -61,11 +61,14 @@ literal-area HAMT nodes by packed child rank. Store-backed roots retain their
 original Store/resident union routing. Each selected association enters
 through the existing snapshot transaction. Only a full-hash collision terminal
 needs retained-root exact-key sorting. Physical runs need no leaf rehash or
-cached routing hash. Full `maps:keys/1` and `maps:values/1`
-enumeration retain the direct snapshot walk, including key collection for
-ordered iteration. Physical Flat maps retain representation-order snapshots
-and the existing hash-route/exact-collision reconstruction, including valid
-large Flat maps. Small enumeration retains exact-key snapshots.
+cached routing hash. Full `maps:keys/1` and `maps:values/1` enumeration of
+Direct and literal-area HAMTs walks a reverse representation snapshot and
+conses the requested field directly. Admitted private node producers establish
+canonical routes and exact-key collision order; copies preserve that topology.
+Public raw construction cannot mint private HAMT starts. This consumer needs no
+whole-map association list, leaf rehash, or sorting buffer. Store/overlay and
+valid raw large Flat maps retain their existing reconstruction. Small
+enumeration retains exact-key snapshots.
 Ordered/custom-key iteration uses the existing resident exact-key point
 transaction for each admitted key. Direct and literal-area HAMTs rederive the
 requested key's actual route after bounded hashing and compare only its
@@ -88,8 +91,9 @@ root and bypass the map transaction.
 `maps:keys/1` and `maps:values/1` classify the live map through
 `NativeCall` and start the same purpose-owned continuation used by
 `erts_internal:map_next/3`. Their seeds retain the actual map argument
-and empty list seats. Small maps project an exact-key snapshot; large
-maps share the canonical route ordering and collision comparison used by
+and empty list seats. Small maps project an exact-key snapshot. Large Direct
+and literal-area maps consume their canonical physical order; remaining large
+sources reconstruct the same canonical route and collision order used by
 `maps:to_list/1`. Key and value lists therefore retain
 the same association order as that function. The map, association roots,
 accumulator, and cursor stay in the existing root slab between slices.

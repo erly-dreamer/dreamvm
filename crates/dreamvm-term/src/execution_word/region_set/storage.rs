@@ -5314,22 +5314,32 @@ pub struct PreparedResidentMapSnapshotEntry {
     value_role: Option<usize>,
 }
 
-/// Source-free overlay-key prefix selected from one representation snapshot.
-/// Each need is requalified by the stopped owner before any cons is written.
+/// Source-free scalar prefix selected from one representation snapshot.
+/// The stopped owner requalifies its original map before writing any cons.
 #[doc(hidden)]
-pub struct PreparedResidentScalarOverlaySnapshotBatch {
+pub struct PreparedResidentScalarSnapshotBatch {
     source_role: usize,
     position: usize,
     pair_count: usize,
-    needs: Box<[PreparedMapUpdateResidentSemanticRootNeed]>,
+    source: PreparedResidentScalarSnapshotSource,
+    limit: usize,
 }
 
-/// One scalar overlay prefix committed under the complete process inventory.
+enum PreparedResidentScalarSnapshotSource {
+    Overlay(Box<[PreparedMapUpdateResidentSemanticRootNeed]>),
+    Direct {
+        cursor: DirectHamtPairCursor,
+        role: RegionSetPersistentMapSnapshotRole,
+    },
+}
+
+/// One scalar prefix committed under the complete process inventory.
 #[doc(hidden)]
-pub struct RegionSetScalarOverlaySnapshotBatchCommit {
+pub struct RegionSetScalarSnapshotBatchCommit {
     pub commit: RegionSetTermBuildCommit,
     pub associations: usize,
     pub has_more: bool,
+    pub batch: PreparedResidentScalarSnapshotBatch,
 }
 
 /// Bounded progress while preparing one resident map snapshot entry.

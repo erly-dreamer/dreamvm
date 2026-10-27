@@ -2691,6 +2691,41 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             .interp
             .prepare_resident_yielding_map_snapshot_batch(snapshot, accumulator, limit)?
         {
+            let pins = self.task.interp.pin_resident_yielding_roots(
+                self.heap_scope,
+                &[prepared.map_root(), prepared.accumulator_root()],
+            )?;
+            let owner_batch = prepared.take_owner_batch();
+            let owner_batch = match self
+                .heap_scope
+                .try_scalar_snapshot_batch_tail(
+                    self.resident.context.state.term_domain_lease(),
+                    pins,
+                    owner_batch,
+                )
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?
+            {
+                Ok((built, associations, has_more, batch)) => {
+                    self.task
+                        .interp
+                        .resident_yielding_map_snapshot_batch_result_partition(
+                            prepared,
+                            associations,
+                            batch,
+                        )
+                        .publish(built);
+                    if !has_more {
+                        self.task
+                            .interp
+                            .retire_resident_yielding_map_snapshot(snapshot);
+                    }
+                    return Ok(dreamvm_error::YieldingMapSnapshotBatchStep::Advanced {
+                        associations,
+                        has_more,
+                    });
+                }
+                Err(batch) => batch,
+            };
             let local = self
                 .task
                 .interp
@@ -2717,7 +2752,6 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 .interp
                 .current_dispatch_literal_semantic_authority()
                 .ok_or(dreamvm_error::YieldingResumeFailure::Projection)?;
-            let owner_batch = prepared.take_owner_batch();
             let committed = authority
                 .consume(|capability| {
                     self.resident.with_running_root_inventory(
@@ -2727,7 +2761,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                         root_plan,
                         |term_lease, inventory| {
                             let mut retained_zero_roots = None;
-                            let built = self.heap_scope.install_scalar_overlay_snapshot_batch(
+                            let built = self.heap_scope.install_scalar_snapshot_batch(
                                 term_lease,
                                 map_ordinal,
                                 accumulator_ordinal,
@@ -2750,10 +2784,14 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 })
                 .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?
                 .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
-            if let Some((built, associations, has_more)) = committed {
+            if let Some((built, associations, has_more, batch)) = committed {
                 self.task
                     .interp
-                    .resident_yielding_map_snapshot_batch_result_partition(prepared, associations)
+                    .resident_yielding_map_snapshot_batch_result_partition(
+                        prepared,
+                        associations,
+                        batch,
+                    )
                     .publish(built);
                 if !has_more {
                     self.task

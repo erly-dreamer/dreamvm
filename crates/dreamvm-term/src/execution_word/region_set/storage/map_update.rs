@@ -584,17 +584,17 @@ impl PreparedResidentMapSnapshotEntry {
     }
 }
 
-impl PreparedResidentScalarOverlaySnapshotBatch {
-    /// Number of selected overlay entries, bounded by the caller's request.
+impl PreparedResidentScalarSnapshotBatch {
+    /// Number of planned scalar entries, bounded by the caller's request.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.needs.len()
+        self.limit
     }
 
-    /// A batch always contains at least its first selected overlay entry.
+    /// A batch always contains at least its first planned entry.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.needs.is_empty()
+        self.limit == 0
     }
 }
 
@@ -5164,20 +5164,26 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         Ok(())
     }
 
-    /// Prove that a published representation-key snapshot can release its
-    /// current scalar child after the result cons commits.
+    /// Prove that a published representation snapshot can release its
+    /// selected scalar child after the result cons commits.
     ///
     /// A scalar child has no resident identity or backing to keep alive. The
     /// tail condition ensures retiring it changes no other snapshot role.
     #[must_use]
-    pub fn can_retire_snapshot_scalar_key(
+    pub fn can_retire_snapshot_scalar_root(
         &self,
         parent_role: usize,
         position: usize,
         direction: RegionSetPersistentMapSnapshotDirection,
+        role: RegionSetPersistentMapSnapshotRole,
         entry: PreparedResidentMapSnapshotEntry,
         semantic_root_count: usize,
     ) -> bool {
+        let child_role = match role {
+            RegionSetPersistentMapSnapshotRole::Key => entry.key_role,
+            RegionSetPersistentMapSnapshotRole::Value => entry.value_role,
+            RegionSetPersistentMapSnapshotRole::Association => return false,
+        };
         if semantic_root_count == 0
             || self.pending_resident_role.is_some()
             || self.pending_resident_root.is_some()
@@ -5214,7 +5220,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     selected.checkpoint,
                     PreparedMapUpdateHybridEntryCheckpoint::Overlay(_)
                 ) && entry.checkpoint == Some(selected.checkpoint)
-                    && entry.key_role == Some(semantic_root_count)
+                    && child_role == Some(semantic_root_count)
                     && selected.key_role == entry.key_role
                     && selected.value_role == entry.value_role
             });
@@ -5235,31 +5241,33 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         })
         .is_some_and(|selected| {
             entry.checkpoint.is_none()
-                && entry.key_role == Some(semantic_root_count)
+                && child_role == Some(semantic_root_count)
                 && selected.key_role == entry.key_role
                 && selected.value_role == entry.value_role
         })
     }
 
-    /// Complete the prevalidated scalar-key retirement after result publication.
+    /// Complete the prevalidated scalar-root retirement after result publication.
     /// The caller's move-only snapshot step carries the precommit proof.
     ///
     /// # Panics
     ///
     /// Panics if the supplied retirement proof does not match the retained
     /// schedule, selected entry, direction, and semantic-root count.
-    pub fn retire_published_snapshot_scalar_key(
+    pub fn retire_published_snapshot_scalar_root(
         &mut self,
         parent_role: usize,
         position: usize,
         direction: RegionSetPersistentMapSnapshotDirection,
+        role: RegionSetPersistentMapSnapshotRole,
         entry: PreparedResidentMapSnapshotEntry,
         semantic_root_count: usize,
     ) {
-        assert!(self.can_retire_snapshot_scalar_key(
+        assert!(self.can_retire_snapshot_scalar_root(
             parent_role,
             position,
             direction,
+            role,
             entry,
             semantic_root_count,
         ));
@@ -5278,7 +5286,15 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     schedule.entries.len() - position - 1
                 }
             };
-            schedule.entries[pair].key_role = None;
+            match role {
+                RegionSetPersistentMapSnapshotRole::Key => schedule.entries[pair].key_role = None,
+                RegionSetPersistentMapSnapshotRole::Value => {
+                    schedule.entries[pair].value_role = None
+                }
+                RegionSetPersistentMapSnapshotRole::Association => {
+                    unreachable!("retirement proof rejects associations")
+                }
+            }
         } else {
             let snapshot = self
                 .direct_snapshot_mut(
@@ -5291,33 +5307,39 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                         && snapshot.direction == direction
                         && snapshot.representation_position == Some(position)
                 })
-                .expect("the validated Direct HAMT key remains selected");
+                .expect("the validated Direct HAMT field remains selected");
             let selected = snapshot
                 .representation_entry
                 .as_mut()
                 .expect("the validated Direct HAMT entry remains selected");
-            assert_eq!(selected.key_role.take(), Some(semantic_root_count));
+            let retired = match role {
+                RegionSetPersistentMapSnapshotRole::Key => selected.key_role.take(),
+                RegionSetPersistentMapSnapshotRole::Value => selected.value_role.take(),
+                RegionSetPersistentMapSnapshotRole::Association => {
+                    unreachable!("retirement proof rejects associations")
+                }
+            };
+            assert_eq!(retired, Some(semantic_root_count));
         }
     }
 
-    /// Select a bounded source-free overlay-key prefix. Physical qualification
+    /// Select a bounded source-free scalar snapshot prefix. Physical qualification
     /// and scalar admission remain with the stopped RegionSet owner.
     ///
     /// # Errors
     ///
     /// Returns `Candidate` for an invalid batch limit, or `Allocation` if
     /// storage for the selected needs cannot be reserved.
-    pub fn prepare_scalar_overlay_snapshot_batch(
+    pub fn prepare_scalar_snapshot_batch(
         &self,
         snapshot_generation: u64,
         parent_role: usize,
         position: usize,
         direction: RegionSetPersistentMapSnapshotDirection,
+        role: RegionSetPersistentMapSnapshotRole,
         limit: usize,
-    ) -> Result<
-        Option<PreparedResidentScalarOverlaySnapshotBatch>,
-        PreparedMapUpdateSemanticPlanRejection,
-    > {
+    ) -> Result<Option<PreparedResidentScalarSnapshotBatch>, PreparedMapUpdateSemanticPlanRejection>
+    {
         if limit == 0 || limit > 64 {
             return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
         }
@@ -5329,6 +5351,34 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             || self.pending_resident_role.is_some()
             || self.pending_resident_root.is_some()
         {
+            return Ok(None);
+        }
+        if let Some(snapshot) = self.direct_snapshot(
+            parent_role,
+            PreparedResidentMapSnapshotOrder::Representation,
+        ) {
+            if snapshot.direction != direction
+                || snapshot.discovered != position
+                || snapshot
+                    .representation_position
+                    .is_some_and(|selected| selected + 1 != position)
+                || position >= snapshot.pair_count
+                || role == RegionSetPersistentMapSnapshotRole::Association
+            {
+                return Ok(None);
+            }
+            return Ok(Some(PreparedResidentScalarSnapshotBatch {
+                source_role: parent_role,
+                position,
+                pair_count: snapshot.pair_count,
+                source: PreparedResidentScalarSnapshotSource::Direct {
+                    cursor: snapshot.cursor.clone(),
+                    role,
+                },
+                limit: limit.min(snapshot.pair_count - position),
+            }));
+        }
+        if role != RegionSetPersistentMapSnapshotRole::Key {
             return Ok(None);
         }
         let Some(schedule) = self
@@ -5386,12 +5436,37 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         if needs.is_empty() {
             return Ok(None);
         }
-        Ok(Some(PreparedResidentScalarOverlaySnapshotBatch {
+        Ok(Some(PreparedResidentScalarSnapshotBatch {
             source_role: parent_role,
             position,
             pair_count: schedule.entries.len(),
-            needs: needs.into_boxed_slice(),
+            limit: needs.len(),
+            source: PreparedResidentScalarSnapshotSource::Overlay(needs.into_boxed_slice()),
         }))
+    }
+
+    /// Publish a committed scalar prefix through its original snapshot owner.
+    /// The caller has already committed the matching accumulator.
+    pub fn commit_scalar_snapshot_batch(
+        &mut self,
+        batch: PreparedResidentScalarSnapshotBatch,
+        associations: usize,
+    ) {
+        assert!(associations > 0 && associations <= batch.limit);
+        if let PreparedResidentScalarSnapshotSource::Direct { cursor, .. } = batch.source {
+            let snapshot = self
+                .direct_snapshot_mut(
+                    batch.source_role,
+                    PreparedResidentMapSnapshotOrder::Representation,
+                )
+                .expect("a committed scalar batch retains its Direct snapshot");
+            assert_eq!(snapshot.discovered, batch.position);
+            assert_eq!(snapshot.pair_count, batch.pair_count);
+            snapshot.cursor = cursor;
+            snapshot.discovered = batch.position + associations;
+            snapshot.representation_position = None;
+            snapshot.representation_entry = None;
+        }
     }
 
     /// Retire the pending receipt for one fulfilled Flat point candidate.

@@ -61,11 +61,11 @@ pub struct PreparedYieldingMapSnapshotStep {
     has_more: bool,
     direction: dreamvm_error::YieldingMapSnapshotDirection,
     role: dreamvm_error::YieldingMapSnapshotRole,
-    retire_scalar_key: bool,
+    retire_scalar_root: bool,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
-/// Move-only proof for a bounded scalar overlay prefix. No semantic child
+/// Move-only proof for a bounded scalar snapshot prefix. No semantic child
 /// roles are admitted, so publication advances only the snapshot cursor.
 #[doc(hidden)]
 pub struct PreparedYieldingMapSnapshotBatch {
@@ -73,7 +73,7 @@ pub struct PreparedYieldingMapSnapshotBatch {
     map: dreamvm_error::YieldingRootId,
     accumulator: dreamvm_error::YieldingRootId,
     position: usize,
-    batch: Option<dreamvm_term::PreparedResidentScalarOverlaySnapshotBatch>,
+    batch: Option<dreamvm_term::PreparedResidentScalarSnapshotBatch>,
     planned_associations: usize,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -104,7 +104,7 @@ impl PreparedYieldingMapSnapshotBatch {
     /// # Panics
     ///
     /// Panics if the batch has already been taken.
-    pub fn take_owner_batch(&mut self) -> dreamvm_term::PreparedResidentScalarOverlaySnapshotBatch {
+    pub fn take_owner_batch(&mut self) -> dreamvm_term::PreparedResidentScalarSnapshotBatch {
         self.batch
             .take()
             .expect("a prepared batch is consumed once")
@@ -116,6 +116,9 @@ impl PreparedYieldingMapSnapshotBatch {
 #[must_use = "a committed snapshot batch must publish its result and cursor"]
 pub struct YieldingMapSnapshotBatchResultPartition<'slot> {
     result: &'slot mut ProcessWord,
+    semantics: &'slot mut PreparedMapUpdateCandidateSemanticWorkspace,
+    batch: Option<dreamvm_term::PreparedResidentScalarSnapshotBatch>,
+    associations: usize,
     position: &'slot mut usize,
     next_position: usize,
     published: bool,
@@ -127,6 +130,10 @@ impl YieldingMapSnapshotBatchResultPartition<'_> {
         let mut result = result;
         let literal_area_admissions = result.take_literal_area_admission_custody();
         result.publish_into(self.result);
+        self.semantics.commit_scalar_snapshot_batch(
+            self.batch.take().expect("one batch cursor publishes once"),
+            self.associations,
+        );
         *self.position = self.next_position;
         self.published = true;
         drop(literal_area_admissions);
@@ -278,7 +285,8 @@ pub struct YieldingMapSnapshotResultPartition<'slot> {
     entry: dreamvm_term::PreparedResidentMapSnapshotEntry,
     old_position: usize,
     direction: dreamvm_term::RegionSetPersistentMapSnapshotDirection,
-    retire_scalar_key: bool,
+    retire_scalar_root: bool,
+    role: dreamvm_term::RegionSetPersistentMapSnapshotRole,
     next_position: usize,
     published: bool,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
@@ -286,11 +294,12 @@ pub struct YieldingMapSnapshotResultPartition<'slot> {
 
 impl YieldingMapSnapshotResultPartition<'_> {
     fn publish_progress(&mut self) {
-        if self.retire_scalar_key {
-            self.semantics.retire_published_snapshot_scalar_key(
+        if self.retire_scalar_root {
+            self.semantics.retire_published_snapshot_scalar_root(
                 0,
                 self.old_position,
                 self.direction,
+                self.role,
                 self.entry,
                 self.semantic_roots.len(),
             );
@@ -5183,7 +5192,7 @@ impl ProcessImpl {
         .map_err(|_| YieldingResumeFailure::Build)
     }
 
-    /// Select a scalar representation-key prefix before per-entry semantic
+    /// Select a scalar representation prefix before per-entry semantic
     /// root admission. A missing prefix leaves the ordinary step untouched.
     #[doc(hidden)]
     pub fn prepare_resident_yielding_map_snapshot_batch(
@@ -5211,7 +5220,7 @@ impl ProcessImpl {
             return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
         }
         if slot.order != dreamvm_term::PreparedResidentMapSnapshotOrder::Representation
-            || slot.role != dreamvm_error::YieldingMapSnapshotRole::Key
+            || slot.role == dreamvm_error::YieldingMapSnapshotRole::Association
             || slot.semantic_root_admission.is_some()
             || slot.ready_entry.is_some()
             || slot.ready_has_more.is_some()
@@ -5228,11 +5237,22 @@ impl ProcessImpl {
         };
         let batch = slot
             .semantics
-            .prepare_scalar_overlay_snapshot_batch(
+            .prepare_scalar_snapshot_batch(
                 slot.generation.get(),
                 0,
                 slot.position,
                 direction,
+                match slot.role {
+                    dreamvm_error::YieldingMapSnapshotRole::Key => {
+                        dreamvm_term::RegionSetPersistentMapSnapshotRole::Key
+                    }
+                    dreamvm_error::YieldingMapSnapshotRole::Value => {
+                        dreamvm_term::RegionSetPersistentMapSnapshotRole::Value
+                    }
+                    dreamvm_error::YieldingMapSnapshotRole::Association => {
+                        unreachable!("batch role checked above")
+                    }
+                },
                 limit,
             )
             .map_err(|failure| match failure {
@@ -5259,6 +5279,7 @@ impl ProcessImpl {
         &mut self,
         prepared: PreparedYieldingMapSnapshotBatch,
         associations: usize,
+        batch: dreamvm_term::PreparedResidentScalarSnapshotBatch,
     ) -> YieldingMapSnapshotBatchResultPartition<'_> {
         let wrapper = self
             .yielding_bif
@@ -5275,7 +5296,10 @@ impl ProcessImpl {
         let slot = &mut wrapper.map_snapshots.slots[index];
         assert_eq!(slot.map, Some(prepared.map));
         assert_eq!(slot.position, prepared.position);
-        assert_eq!(slot.role, dreamvm_error::YieldingMapSnapshotRole::Key);
+        assert_ne!(
+            slot.role,
+            dreamvm_error::YieldingMapSnapshotRole::Association
+        );
         assert_eq!(
             slot.order,
             dreamvm_term::PreparedResidentMapSnapshotOrder::Representation
@@ -5293,6 +5317,9 @@ impl ProcessImpl {
             .expect("a prepared batch retains its accumulator");
         YieldingMapSnapshotBatchResultPartition {
             result,
+            semantics: &mut slot.semantics,
+            batch: Some(batch),
+            associations,
             position: &mut slot.position,
             next_position,
             published: false,
@@ -5339,13 +5366,24 @@ impl ProcessImpl {
                 dreamvm_term::RegionSetPersistentMapSnapshotDirection::Reverse
             }
         };
-        let retire_scalar_key = slot.order
+        let retire_scalar_root = slot.order
             == dreamvm_term::PreparedResidentMapSnapshotOrder::Representation
-            && slot.role == dreamvm_error::YieldingMapSnapshotRole::Key
-            && slot.semantics.can_retire_snapshot_scalar_key(
+            && slot.role != dreamvm_error::YieldingMapSnapshotRole::Association
+            && slot.semantics.can_retire_snapshot_scalar_root(
                 0,
                 slot.position,
                 term_direction,
+                match slot.role {
+                    dreamvm_error::YieldingMapSnapshotRole::Key => {
+                        dreamvm_term::RegionSetPersistentMapSnapshotRole::Key
+                    }
+                    dreamvm_error::YieldingMapSnapshotRole::Value => {
+                        dreamvm_term::RegionSetPersistentMapSnapshotRole::Value
+                    }
+                    dreamvm_error::YieldingMapSnapshotRole::Association => {
+                        unreachable!("scalar retirement excludes associations")
+                    }
+                },
                 entry,
                 slot.semantic_roots.len(),
             );
@@ -5359,7 +5397,7 @@ impl ProcessImpl {
             has_more,
             direction: slot.direction,
             role: slot.role,
-            retire_scalar_key,
+            retire_scalar_root,
             _thread_bound: core::marker::PhantomData,
         })
     }
@@ -5383,7 +5421,7 @@ impl ProcessImpl {
             || current.has_more != prepared.has_more
             || current.direction != prepared.direction
             || current.role != prepared.role
-            || current.retire_scalar_key != prepared.retire_scalar_key
+            || current.retire_scalar_root != prepared.retire_scalar_root
         {
             return Err(Failure::InvalidRoot);
         }
@@ -5467,7 +5505,7 @@ impl ProcessImpl {
             || current.has_more != prepared.has_more
             || current.direction != prepared.direction
             || current.role != prepared.role
-            || current.retire_scalar_key != prepared.retire_scalar_key
+            || current.retire_scalar_root != prepared.retire_scalar_root
         {
             return Err(Failure::InvalidRoot);
         }
@@ -5563,7 +5601,18 @@ impl ProcessImpl {
             entry: prepared.entry,
             old_position: prepared.position,
             direction,
-            retire_scalar_key: prepared.retire_scalar_key,
+            retire_scalar_root: prepared.retire_scalar_root,
+            role: match prepared.role {
+                dreamvm_error::YieldingMapSnapshotRole::Key => {
+                    dreamvm_term::RegionSetPersistentMapSnapshotRole::Key
+                }
+                dreamvm_error::YieldingMapSnapshotRole::Value => {
+                    dreamvm_term::RegionSetPersistentMapSnapshotRole::Value
+                }
+                dreamvm_error::YieldingMapSnapshotRole::Association => {
+                    dreamvm_term::RegionSetPersistentMapSnapshotRole::Association
+                }
+            },
             next_position,
             published: false,
             _thread_bound: core::marker::PhantomData,

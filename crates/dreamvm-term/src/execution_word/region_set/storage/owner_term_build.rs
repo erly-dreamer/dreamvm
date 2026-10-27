@@ -960,21 +960,71 @@ impl RegionSetOwner {
         })
     }
 
-    /// Append one validated scalar overlay prefix under a single complete
+    /// Append one validated scalar snapshot prefix under a single complete
     /// inventory admission. Every key and destination slot is checked before
     /// the first cons; the audited single-cons writer then has no retry edge.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
-    pub fn install_scalar_overlay_snapshot_batch(
+    pub fn install_scalar_snapshot_batch(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        map_root_ordinal: usize,
+        accumulator_root_ordinal: usize,
+        batch: PreparedResidentScalarSnapshotBatch,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<Option<RegionSetScalarSnapshotBatchCommit>, RegionSetTermBuildRejection> {
+        self.install_scalar_snapshot_batch_inner(
+            lease,
+            existing_roots,
+            map_root_ordinal,
+            accumulator_root_ordinal,
+            batch,
+            binary_vheap_base,
+            true,
+        )
+        .map(Result::ok)
+    }
+
+    /// Try a bounded scalar prefix using only qualified local pins.
+    /// A tail miss returns the unchanged source-free batch for full admission.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn try_install_scalar_snapshot_batch_tail(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: Box<[ExecutionWord]>,
+        batch: PreparedResidentScalarSnapshotBatch,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<
+        Result<RegionSetScalarSnapshotBatchCommit, PreparedResidentScalarSnapshotBatch>,
+        RegionSetTermBuildRejection,
+    > {
+        self.install_scalar_snapshot_batch_inner(
+            lease,
+            roots,
+            0,
+            1,
+            batch,
+            binary_vheap_base,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
+    fn install_scalar_snapshot_batch_inner(
         &mut self,
         lease: &SchedulerTermLease,
         mut existing_roots: Box<[ExecutionWord]>,
         map_root_ordinal: usize,
         accumulator_root_ordinal: usize,
-        batch: PreparedResidentScalarOverlaySnapshotBatch,
+        mut batch: PreparedResidentScalarSnapshotBatch,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
-    ) -> Result<Option<RegionSetScalarOverlaySnapshotBatchCommit>, RegionSetTermBuildRejection>
-    {
+        allow_growth: bool,
+    ) -> Result<
+        Result<RegionSetScalarSnapshotBatchCommit, PreparedResidentScalarSnapshotBatch>,
+        RegionSetTermBuildRejection,
+    > {
         let identity = self
             .root_scan_identity(lease)
             .map_err(RegionSetTermBuildRejection::TermDomain)?;
@@ -990,49 +1040,101 @@ impl RegionSetOwner {
             .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
         if map_root_ordinal == accumulator_root_ordinal
             || batch.source_role != 0
-            || batch.needs.is_empty()
+            || batch.limit == 0
             || batch.position >= batch.pair_count
-            || batch.needs.len() > 64
-            || batch.needs.len() > batch.pair_count - batch.position
+            || batch.limit > 64
+            || batch.limit > batch.pair_count - batch.position
         {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
         self.with_term_ref(lease, accumulator, |_| ())
             .map_err(RegionSetTermBuildRejection::ExistingValue)?;
+        let original_cursor = match &batch.source {
+            PreparedResidentScalarSnapshotSource::Direct { cursor, .. } => Some(cursor.clone()),
+            PreparedResidentScalarSnapshotSource::Overlay(_) => None,
+        };
         let mut heads = Vec::new();
         heads
-            .try_reserve_exact(batch.needs.len())
+            .try_reserve_exact(batch.limit)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        let mut open_source = None;
-        for need in &batch.needs {
-            if need.source_role() != batch.source_role {
-                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-            }
-            let mut head = ExecutionWord::nil();
-            self.fulfill_map_update_resident_semantic_root_with_identity(
-                &identity,
-                map,
-                batch.source_role,
-                need,
-                &mut head,
-                &mut open_source,
-            )
-            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        let scalar = |head: ExecutionWord| -> Result<bool, RegionSetTermBuildRejection> {
             match head.decode_public() {
                 Ok(
                     DecodedExecutionWord::Small(_)
                     | DecodedExecutionWord::Atom(_)
                     | DecodedExecutionWord::EmptyTuple
                     | DecodedExecutionWord::Nil,
-                ) => heads.push(head),
-                Ok(DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_)) => break,
+                ) => Ok(true),
+                Ok(DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_)) => {
+                    Ok(false)
+                }
                 Ok(DecodedExecutionWord::NonValue) | Err(_) => {
+                    Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
+                }
+            }
+        };
+        match &mut batch.source {
+            PreparedResidentScalarSnapshotSource::Overlay(needs) => {
+                let mut open_source = None;
+                for need in needs.iter() {
+                    if need.source_role() != batch.source_role {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    let mut head = ExecutionWord::nil();
+                    self.fulfill_map_update_resident_semantic_root_with_identity(
+                        &identity,
+                        map,
+                        batch.source_role,
+                        need,
+                        &mut head,
+                        &mut open_source,
+                    )
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    if !scalar(head)? {
+                        break;
+                    }
+                    heads.push(head);
+                }
+            }
+            PreparedResidentScalarSnapshotSource::Direct { cursor, role } => {
+                let source = LiveRegionSemanticSource::new(self, map)
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let SemanticValue::Object(object) = source
+                    .root_value()
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                else {
                     return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                };
+                let (root, pair_count) = source
+                    .direct_hamt_root(object)
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                if pair_count != batch.pair_count {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                let side = match role {
+                    RegionSetPersistentMapSnapshotRole::Key => 0,
+                    RegionSetPersistentMapSnapshotRole::Value => 1,
+                    RegionSetPersistentMapSnapshotRole::Association => {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                };
+                for _ in 0..batch.limit {
+                    let mut next = cursor.clone();
+                    let pair = next
+                        .next_pair(&source.source, root)
+                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    if !scalar(pair[side])? {
+                        break;
+                    }
+                    heads.push(pair[side]);
+                    *cursor = next;
                 }
             }
         }
         if heads.is_empty() {
-            return Ok(None);
+            return Ok(Err(batch));
         }
         let count = heads.len();
         let words = count
@@ -1048,6 +1150,16 @@ impl RegionSetOwner {
         let mut grew = false;
         let mut retirement_incident = false;
         if needed > descriptor.young_capacity || !collection::direct_tail_fits(descriptor, needed) {
+            if !allow_growth {
+                if let (
+                    Some(original),
+                    PreparedResidentScalarSnapshotSource::Direct { cursor, .. },
+                ) = (original_cursor, &mut batch.source)
+                {
+                    *cursor = original;
+                }
+                return Ok(Err(batch));
+            }
             let minimum = needed
                 .max(descriptor.young_capacity.saturating_add(1))
                 .max(64);
@@ -1136,10 +1248,11 @@ impl RegionSetOwner {
         if grew {
             commit.rewritten_existing_roots = Some(existing_roots);
         }
-        Ok(Some(RegionSetScalarOverlaySnapshotBatchCommit {
+        Ok(Ok(RegionSetScalarSnapshotBatchCommit {
             commit,
             associations: count,
             has_more: batch.position + count < batch.pair_count,
+            batch,
         }))
     }
 
