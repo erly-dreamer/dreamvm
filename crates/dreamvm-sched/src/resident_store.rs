@@ -1183,6 +1183,9 @@ pub(crate) struct ResidentBodyContents {
     pub(crate) pending_owner_exit: Option<crate::process_kernel::PendingSelectedResidentTerminal>,
     /// Coalesced stable-ingress and selected system-task retry nomination.
     pending_service: Option<PendingResidentServiceRetry>,
+    /// Original GC retry purpose retained by this resident across service turns.
+    #[cfg(feature = "beam")]
+    pending_gc: Option<crate::run_loop::GcRetrySeat>,
     /// One accepted relationship event retained by the same Service membership.
     #[cfg(feature = "beam")]
     pending_relationship_trace: Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
@@ -1406,6 +1409,8 @@ impl ResidentBody {
 
             pending_service,
             #[cfg(feature = "beam")]
+            pending_gc,
+            #[cfg(feature = "beam")]
             pending_relationship_trace,
 
             deferred_owner_exit,
@@ -1425,6 +1430,8 @@ impl ResidentBody {
         let _: &Option<crate::process_kernel::PendingSelectedResidentTerminal> = pending_owner_exit;
 
         let _: &Option<PendingResidentServiceRetry> = pending_service;
+        #[cfg(feature = "beam")]
+        let _: &Option<crate::run_loop::GcRetrySeat> = pending_gc;
         #[cfg(feature = "beam")]
         let _: &Option<crate::process_kernel::PreparedSelectedRelationshipTrace> =
             pending_relationship_trace;
@@ -1502,6 +1509,8 @@ impl ResidentBody {
                     pending_owner_exit: None,
 
                     pending_service: None,
+                    #[cfg(feature = "beam")]
+                    pending_gc: None,
                     #[cfg(feature = "beam")]
                     pending_relationship_trace: None,
 
@@ -9678,6 +9687,8 @@ impl<'store> RunLease<'store> {
 
             pending_service,
             #[cfg(feature = "beam")]
+            pending_gc,
+            #[cfg(feature = "beam")]
             pending_relationship_trace,
 
             deferred_owner_exit: _,
@@ -9694,6 +9705,8 @@ impl<'store> RunLease<'store> {
         let _: &RequiredInboxPrefix = required_inbox_prefix;
 
         let _: &Option<PendingResidentServiceRetry> = pending_service;
+        #[cfg(feature = "beam")]
+        let _: &Option<crate::run_loop::GcRetrySeat> = pending_gc;
         #[cfg(feature = "beam")]
         let _: &Option<crate::process_kernel::PreparedSelectedRelationshipTrace> =
             pending_relationship_trace;
@@ -9772,6 +9785,8 @@ impl<'store> RunLease<'store> {
             pending_owner_exit: _,
 
             pending_service,
+            #[cfg(feature = "beam")]
+            pending_gc: _,
 
             deferred_owner_exit: _,
             process,
@@ -10369,6 +10384,8 @@ impl<'store> RunLease<'store> {
             required_inbox_prefix,
             pending_owner_exit: _,
             pending_service,
+            #[cfg(feature = "beam")]
+            pending_gc: _,
             deferred_owner_exit: _,
             process,
             heap,
@@ -13514,6 +13531,8 @@ fn drop_terminal_resident_body(body: ResidentBodyOwner) -> std::thread::Result<(
 
         pending_service,
         #[cfg(feature = "beam")]
+        mut pending_gc,
+        #[cfg(feature = "beam")]
         pending_relationship_trace,
 
         deferred_owner_exit,
@@ -13554,9 +13573,7 @@ fn drop_terminal_resident_body(body: ResidentBodyOwner) -> std::thread::Result<(
         }
     }
     #[cfg(feature = "beam")]
-    if let ResidentExecution::Active(ActiveExecution::Beam(task)) = &mut execution
-        && let Some(pending) = task
-            .pending_post_dispatch_gc
+    if let Some(pending) = pending_gc
             .as_mut()
             .and_then(|seat| seat[0].as_mut())
         && let Err(incident) = pending.retire_literal_source()
@@ -13567,6 +13584,8 @@ fn drop_terminal_resident_body(body: ResidentBodyOwner) -> std::thread::Result<(
             crate::host_attachment::retire_panic_contained(incident);
         }
     }
+    #[cfg(feature = "beam")]
+    catch_terminal_drop(pending_gc, &mut first);
     catch_terminal_drop(execution, &mut first);
     catch_terminal_drop(startup_cleanup, &mut first);
 
