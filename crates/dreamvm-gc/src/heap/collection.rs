@@ -372,9 +372,16 @@ fn collection_max_heap_admission(
         }
     };
     if policy.include_shared_binaries {
-        total = total
-            .saturating_add(before.observation.bin_vheap)
+        let binary = before
+            .observation
+            .bin_vheap
             .saturating_add(before.observation.bin_old_vheap);
+        total = total.saturating_add(subtract(
+            binary,
+            excluded
+                .young_binary_words_before
+                .saturating_add(excluded.old_binary_words_before),
+        ));
     }
     ProcessRegionMaxHeapAdmission {
         total_words: total,
