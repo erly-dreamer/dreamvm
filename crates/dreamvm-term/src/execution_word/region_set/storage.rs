@@ -4787,7 +4787,6 @@ struct PreparedRoutedMapLookup {
 }
 
 enum PreparedRoutedMapLookupSource {
-    Store(PreparedMapUpdateSemanticPlanReceipt),
     Direct {
         pair_count: usize,
         candidates: Option<PreparedDirectHamtPointCandidates>,
