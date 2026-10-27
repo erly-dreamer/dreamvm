@@ -237,7 +237,7 @@ impl ProcessKernel {
         self.residents
             .with_native_gc_seat(pid, |seat| {
                 matches!(
-                    seat,
+                    seat.as_ref().and_then(|seat| seat[0].as_ref()),
                     Some(dreamvm_gc::ProcessRegionCollectionAdmission::Resume(_))
                 )
             })

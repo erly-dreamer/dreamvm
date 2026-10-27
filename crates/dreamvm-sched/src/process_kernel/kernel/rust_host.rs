@@ -3903,7 +3903,24 @@ impl ProcessKernel {
         else {
             return;
         };
-        let mut phase = lease.body_mut().pending_gc.take();
+        let mut seat = lease.body_mut().pending_gc.take();
+        if seat.is_none() && lease.process().flags.gc_request.is_some() {
+            let mut slots = Vec::new();
+            if slots.try_reserve_exact(1).is_err() {
+                lease
+                    .restore_origin()
+                    .expect("native GC seat refusal restores its resident");
+                return;
+            }
+            slots.push(None);
+            seat = Some(
+                slots
+                    .into_boxed_slice()
+                    .try_into()
+                    .unwrap_or_else(|_| unreachable!("one admitted native GC seat")),
+            );
+        }
+        let mut phase = seat.as_mut().and_then(|seat| seat[0].take());
         let term_lease = state.term_domain_lease();
         let collected =
             lease.with_native_selected_action_gc_scope(|process, mut heap, mut store, _action| {
@@ -4010,7 +4027,11 @@ impl ProcessKernel {
                     }
                 }
             });
-        lease.body_mut().pending_gc = phase;
+        if let Some(phase) = phase {
+            let mut seat = seat.expect("a retained native collection has an admitted seat");
+            seat[0] = Some(phase);
+            lease.body_mut().pending_gc = Some(seat);
+        }
         lease
             .restore_origin()
             .expect("native host collection restores exact membership");

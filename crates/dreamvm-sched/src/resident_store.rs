@@ -1195,7 +1195,7 @@ pub(crate) struct ResidentBodyContents {
     #[cfg(feature = "beam")]
     pub(crate) pending_gc: Option<crate::run_loop::GcRetrySeat>,
     #[cfg(not(feature = "beam"))]
-    pub(crate) pending_gc: Option<dreamvm_gc::ProcessRegionCollectionAdmission>,
+    pub(crate) pending_gc: Option<Box<[Option<dreamvm_gc::ProcessRegionCollectionAdmission>; 1]>>,
     /// One accepted relationship event retained by the same Service membership.
     #[cfg(feature = "beam")]
     pending_relationship_trace: Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
@@ -1442,7 +1442,7 @@ impl ResidentBody {
         #[cfg(feature = "beam")]
         let _: &Option<crate::run_loop::GcRetrySeat> = pending_gc;
         #[cfg(not(feature = "beam"))]
-        let _: &Option<dreamvm_gc::ProcessRegionCollectionAdmission> = pending_gc;
+        let _: &Option<Box<[Option<dreamvm_gc::ProcessRegionCollectionAdmission>; 1]>> = pending_gc;
         #[cfg(feature = "beam")]
         let _: &Option<crate::process_kernel::PreparedSelectedRelationshipTrace> =
             pending_relationship_trace;
@@ -6183,7 +6183,7 @@ impl ResidentStore {
     pub(crate) fn with_native_gc_seat<R>(
         &self,
         pid: &Pid,
-        read: impl FnOnce(&Option<dreamvm_gc::ProcessRegionCollectionAdmission>) -> R,
+        read: impl FnOnce(&Option<Box<[Option<dreamvm_gc::ProcessRegionCollectionAdmission>; 1]>>) -> R,
     ) -> Result<Option<R>, ResidentSeatError> {
         let Some(address) = self.observe(pid)? else {
             return Ok(None);
@@ -9827,7 +9827,7 @@ impl<'store> RunLease<'store> {
         #[cfg(feature = "beam")]
         let _: &Option<crate::run_loop::GcRetrySeat> = pending_gc;
         #[cfg(not(feature = "beam"))]
-        let _: &Option<dreamvm_gc::ProcessRegionCollectionAdmission> = pending_gc;
+        let _: &Option<Box<[Option<dreamvm_gc::ProcessRegionCollectionAdmission>; 1]>> = pending_gc;
         #[cfg(feature = "beam")]
         let _: &Option<crate::process_kernel::PreparedSelectedRelationshipTrace> =
             pending_relationship_trace;
@@ -9971,7 +9971,10 @@ impl<'store> RunLease<'store> {
         ) -> R,
     ) -> Result<R, ResidentRootAuthorityBlock> {
         if matches!(
-            &self.body().pending_gc,
+            self.body()
+                .pending_gc
+                .as_ref()
+                .and_then(|seat| seat[0].as_ref()),
             Some(dreamvm_gc::ProcessRegionCollectionAdmission::Resume(_))
         ) {
             return Err(ResidentRootAuthorityBlock::Collection);
