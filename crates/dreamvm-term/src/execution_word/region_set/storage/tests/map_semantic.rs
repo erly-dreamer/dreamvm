@@ -7643,52 +7643,13 @@ fn direct_and_nested_literal_hamt_snapshots_survive_collection() {
 #[test]
 fn direct_hamt_exact_key_snapshot_schedules_nested_hamt_map_keys() {
     let domain = Domain::new();
-    let nested_maps = (0..32)
-        .map(|key| {
-            Arc::new(
-                PersistentMapStore::from_hamt_pairs_last_wins(
-                    domain.vm.clone(),
-                    vec![(persistent_small(key), persistent_small(key + 100))],
-                )
-                .unwrap(),
-            )
-        })
-        .collect::<Vec<_>>();
-    let mut resident_descriptors = Vec::with_capacity(nested_maps.len());
-    let mut hamt_descriptors = Vec::with_capacity(nested_maps.len());
-    for (index, map) in nested_maps.iter().enumerate() {
-        let origin_key = i64::try_from(index + 1_000).unwrap();
-        let origin_value = i64::try_from(index + 2_000).unwrap();
-        let hash = map
-            .map_update_hash_for_test(&persistent_small(origin_key))
-            .unwrap();
-        resident_descriptors.push(Some(ResidentDescriptorInput::MapOrigin(
-            ResidentMapOriginDescriptor::new([
-                ExecutionWord::small(origin_key).unwrap(),
-                ExecutionWord::small(origin_value).unwrap(),
-            ]),
-        )));
-        hamt_descriptors.push(hybrid_hamt_descriptor_for_store_origin_hash(
-            Arc::clone(map),
-            nested_maps.len() + index,
-            u32::try_from(index + 1).unwrap(),
-            hash,
-        ));
+    let nested_maps = (0..32).collect::<Vec<_>>();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let mut roots = Vec::new();
+    for index in &nested_maps {
+        let pairs = (0..33).map(|key| (key, i64::from(*index))).collect::<Vec<_>>();
+        append_canonical_direct_map(&mut owner, &domain, &mut roots, &pairs);
     }
-    let mut owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: resident_descriptors.into_boxed_slice(),
-            hamt_descriptors: hamt_descriptors.into_boxed_slice(),
-            descriptor_capacity: nested_maps.len() * 2,
-        },
-    )
-    .unwrap();
-    let mut roots = (0..nested_maps.len())
-        .map(|index| external_word(u32::try_from(nested_maps.len() + index + 1).unwrap()))
-        .collect::<Vec<_>>();
     let inventory_ordinals = (0..roots.len()).collect::<Vec<_>>().into_boxed_slice();
     let plan = PreparedTermBuildPlan::build(roots.len(), |builder, inventory| {
         let mut pairs = Vec::with_capacity(32);
