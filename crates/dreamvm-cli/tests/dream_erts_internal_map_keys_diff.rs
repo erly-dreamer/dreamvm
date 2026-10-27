@@ -11,10 +11,16 @@ main(_) ->
     io:format("keys=~p~n", [erts_internal:map_to_tuple_keys(
         #{[1,2] => foo, a => bar, {b} => baz, 0 => zero})]),
     io:format("empty=~p~n", [erts_internal:map_to_tuple_keys(#{})]),
+    Map = maps:from_list([{id(1), left}, {id(2), right}]),
+    Keys = erts_internal:map_to_tuple_keys(Map),
+    io:format("identity=~p~n", [erts_debug:same(Keys,
+        erts_internal:map_to_tuple_keys(Map))]),
     io:format("badmap=~p~n", [reason(fun() ->
         erts_internal:map_to_tuple_keys(42) end)]),
     io:format("hashmap=~p~n", [reason(fun() ->
         erts_internal:map_to_tuple_keys(Large) end)]).
+
+id(X) -> X.
 
 reason(Fun) ->
     try Fun() of Value -> {ok, Value}
@@ -25,7 +31,7 @@ fn result_lines(output: &str) -> Vec<&str> {
     output
         .lines()
         .filter(|line| {
-            ["keys=", "empty=", "badmap=", "hashmap="]
+            ["keys=", "empty=", "identity=", "badmap=", "hashmap="]
                 .iter()
                 .any(|prefix| line.starts_with(prefix))
         })
@@ -45,6 +51,7 @@ fn dream_erts_internal_flatmap_keys_match_pinned_otp() {
     let expected = [
         "keys={0,a,{b},[1,2]}",
         "empty={}",
+        "identity=true",
         "badmap={error,{badmap,42}}",
         "hashmap={error,badarg}",
     ];

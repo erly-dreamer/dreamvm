@@ -785,7 +785,7 @@ pub fn bif_erts_internal_term_type_selected<'call>(
 
 /// `erts_internal:map_to_tuple_keys(Map) -> {Key, ...}`.
 ///
-/// Returns the keys of a flatmap as a sorted tuple. Used by `erts_debug.erl`
+/// Returns the original key tuple of a flatmap. Used by `erts_debug.erl`
 /// `pp_map/1` to display map internals.
 ///
 /// OTP source: `erts/emulator/beam/erl_map.c` `map_to_tuple_keys_1`.
