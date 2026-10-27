@@ -364,6 +364,20 @@ fn installed_ingress_preserves_messages_through_mode_reversal() {
             Term::Pid(target.to_erly()),
         ])
     );
+    let self_message = scheds[SCHED_P]
+        .test_with_resident(&target, |process| {
+            let mut messages = Vec::new();
+            process
+                .inbox
+                .visit_message_root_cohorts(|lane, ordinal, _, _, fragment_words| {
+                    messages.push((lane, ordinal, fragment_words));
+                });
+            messages
+        })
+        .expect("the original target remains alive");
+    assert_eq!(self_message.len(), 1);
+    assert_eq!(self_message[0].2, 0, "the self-message starts on heap");
+    let (self_lane, self_ordinal, _) = self_message[0];
     let first = Term::Tuple(vec![
         Term::Atom(erly_symbols::Atom::known("first")),
         Term::SmallInteger(11),
@@ -435,13 +449,35 @@ fn installed_ingress_preserves_messages_through_mode_reversal() {
                 process.message_queue_data_off_heap(),
                 process.has_pending_message_queue_data_conversion(),
                 process.inbox.message_len(),
-                process.inbox.literal_area_fragment_span_counts(),
             )
         })
         .expect("the original target remains alive");
     assert_eq!((state.0, state.1, state.2), (true, false, 3));
-    assert!(
-        state.3.0 >= 1,
+    let self_has_span = scheds[SCHED_P]
+        .test_with_resident_mut_preserving_membership(&target, |process| {
+            let mut self_has_span = None;
+            let _authority = process.inbox.visit_roots_and_literal_message_carriers_mut(
+                |_, _| {},
+                |carrier| {
+                    if let dreamvm_process::InboxLiteralMessageCarrier::Message {
+                        lane,
+                        ordinal,
+                        fragment_span,
+                        ..
+                    } = carrier
+                        && (lane, ordinal) == (self_lane, self_ordinal)
+                    {
+                        assert!(self_has_span.is_none(), "self-message coordinate is unique");
+                        self_has_span = Some(fragment_span.is_some());
+                    }
+                },
+            );
+            self_has_span
+        })
+        .expect("the original target remains alive");
+    assert_eq!(
+        self_has_span,
+        Some(true),
         "the unread self-message retains converted Fragment custody"
     );
     send_from_sibling(
