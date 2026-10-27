@@ -270,18 +270,17 @@ fn completed_large_return_yields_to_a_co_scheduled_process() {
                     worker_exited,
                     "the sibling must run before the return finishes"
                 );
-                let erly_etf::Term::List { elements, tail } =
-                    dreamvm_etf::owned_to_etf(value).unwrap()
-                else {
+                let projected = dreamvm_etf::owned_to_etf(value).unwrap();
+                let erly_etf::Term::List { elements, tail } = &projected else {
                     panic!("the return remains a list");
                 };
-                assert!(matches!(*tail, erly_etf::Term::Nil));
+                assert!(matches!(tail.as_ref(), erly_etf::Term::Nil));
                 assert_eq!(elements.len(), CELLS as usize);
-                for (index, value) in elements.into_iter().enumerate() {
+                for (index, value) in elements.iter().enumerate() {
                     let expected = ((CELLS as usize - 1 - index) % 256) as i64;
                     let observed = match value {
-                        erly_etf::Term::SmallInteger(n) => i64::from(n),
-                        erly_etf::Term::Integer(n) => i64::from(n),
+                        erly_etf::Term::SmallInteger(n) => i64::from(*n),
+                        erly_etf::Term::Integer(n) => i64::from(*n),
                         other => panic!("unexpected list element {other:?}"),
                     };
                     assert_eq!(observed, expected);
