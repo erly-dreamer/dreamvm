@@ -1435,15 +1435,14 @@ impl RegionSetOwner {
         ) && let (PreparedLexicalSemanticOperandRef::Resident(map), Some(map_role), None) =
             (left, left_resident_role, left_activated_ordinal)
             && roots.word(map_role).map(ExecutionWord::raw) == Some(map.raw())
-            && (self.map_update_hamt_descriptor(map).is_some()
-                || (purpose == PreparedLexicalSemanticPurpose::GetMapElements
+            && (purpose == PreparedLexicalSemanticPurpose::GetMapElements
                     && self
                         .map_update_direct_hamt_shape(map)
                         .map_err(|rejection| PreparedMapUpdateCandidateSemanticFailure {
                             rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(rejection),
                             work_charged: 0,
                         })?
-                        .is_some()))
+                        .is_some())
         {
             let result = self.start_or_resume_routed_map_lookup(
                 lease,
@@ -3469,10 +3468,7 @@ impl RegionSetOwner {
         // each overlay key does not rebuild the entire cold directory.
         let validation_word = if matches!(
             &need.locus,
-            PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate { .. }
-                | PreparedMapUpdateResidentSemanticRootLocus::HybridEntry { .. }
-                | PreparedMapUpdateResidentSemanticRootLocus::SnapshotEntry { .. }
-                | PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry { .. }
+            PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry { .. }
         ) {
             ExecutionWord::nil()
         } else {
@@ -3512,68 +3508,6 @@ impl RegionSetOwner {
                 route
                     .candidate_key(live, *candidate)
                     .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Candidate)?
-            }
-            PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate {
-                hash,
-                candidate,
-                base_candidate_count,
-                base_depth,
-                overlay_candidate_count,
-                overlay_depth,
-                plan,
-                store,
-            } => {
-                let descriptor = self
-                    .map_update_hamt_descriptor_with_open_source(source, open_source)
-                    .map(|(_, descriptor)| descriptor)
-                    .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
-                if !std::ptr::eq(plan.as_ptr(), Arc::as_ptr(descriptor.semantic_plan()))
-                    || !std::ptr::eq(store.as_ptr(), Arc::as_ptr(&descriptor.store))
-                {
-                    return Err(PreparedMapUpdateSemanticPlanRejection::PlanIdentityMismatch);
-                }
-                let base_route = descriptor
-                    .store
-                    .prepare_map_update_query_route(*hash)
-                    .map_err(map_map_update_plan_rejection)?;
-                let overlay_route =
-                    descriptor
-                        .origins
-                        .map
-                        .prepare_query_route(*hash)
-                        .map_err(|rejection| {
-                            map_map_update_plan_rejection(map_overlay_query_rejection(rejection))
-                        })?;
-                if base_route.candidate_count() != *base_candidate_count
-                    || base_route.route_depth() != *base_depth
-                    || overlay_route.candidate_count() != *overlay_candidate_count
-                    || overlay_route.report().route_depth != *overlay_depth
-                    || *candidate >= *overlay_candidate_count
-                {
-                    return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
-                }
-                let token = overlay_route
-                    .candidate(*candidate)
-                    .map_err(|rejection| {
-                        map_map_update_plan_rejection(map_overlay_query_rejection(rejection))
-                    })?
-                    .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
-                    .key();
-                let live = open_source
-                    .as_ref()
-                    .ok_or(PreparedMapUpdateSemanticPlanRejection::BindingExpired)?;
-                let qualified = live
-                    .qualify_resident_map_origin(
-                        descriptor,
-                        *token,
-                        ResidentMapOriginRole::Key,
-                        RelocationWordLocation::Root(0),
-                    )
-                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::BindingExpired)?;
-                qualified
-                    .descriptor
-                    .child(qualified.offset)
-                    .ok_or(PreparedMapUpdateSemanticPlanRejection::BindingExpired)?
             }
             PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
                 parent_role,
@@ -3618,69 +3552,6 @@ impl RegionSetOwner {
                     semantic.resident_field_word(parent, *field)
                 }
                 .map_err(map_map_update_plan_rejection)?
-            }
-            PreparedMapUpdateResidentSemanticRootLocus::HybridEntry {
-                parent_role,
-                pair,
-                pair_count,
-                side,
-                checkpoint,
-                version,
-                ..
-            }
-            | PreparedMapUpdateResidentSemanticRootLocus::SnapshotEntry {
-                parent_role,
-                pair,
-                pair_count,
-                side,
-                checkpoint,
-                version,
-            } => {
-                if *parent_role != source_role {
-                    return Err(PreparedMapUpdateSemanticPlanRejection::RoleMismatch);
-                }
-                if (*pair_count != version.logical_len
-                    && !(*pair_count == 1 && checkpoint.is_selected_iteration()))
-                    || *pair >= *pair_count
-                {
-                    return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
-                }
-                let PreparedMapUpdateHybridEntryCheckpoint::Overlay(checkpoint) = checkpoint else {
-                    return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
-                };
-                let descriptor = self
-                    .map_update_hamt_descriptor_with_open_source(source, open_source)
-                    .map(|(_, descriptor)| descriptor)
-                    .filter(|descriptor| version.matches_logical_after_collection(descriptor))
-                    .ok_or(PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
-                let entry = descriptor
-                    .origins
-                    .map
-                    .entry_from_checkpoint(*checkpoint)
-                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
-                let (token, role) = match side {
-                    PreparedMapUpdateHybridEntrySide::Key => {
-                        (*entry.key(), ResidentMapOriginRole::Key)
-                    }
-                    PreparedMapUpdateHybridEntrySide::Value => {
-                        (*entry.value(), ResidentMapOriginRole::Value)
-                    }
-                };
-                let live = open_source
-                    .as_ref()
-                    .ok_or(PreparedMapUpdateSemanticPlanRejection::BindingExpired)?;
-                let qualified = live
-                    .qualify_resident_map_origin(
-                        descriptor,
-                        token,
-                        role,
-                        RelocationWordLocation::Root(0),
-                    )
-                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::BindingExpired)?;
-                qualified
-                    .descriptor
-                    .child(qualified.offset)
-                    .ok_or(PreparedMapUpdateSemanticPlanRejection::BindingExpired)?
             }
             PreparedMapUpdateResidentSemanticRootLocus::FlatSnapshotEntry {
                 parent_role,
@@ -3798,50 +3669,6 @@ impl RegionSetOwner {
         #[cfg(feature = "test-observability")]
         crate::storage_access_observation::note_semantic_child_root_admission();
         Ok(())
-    }
-
-    pub(super) fn revalidate_map_update_semantic_plan<'receipt>(
-        &self,
-        lease: &SchedulerTermLease,
-        receipt: &'receipt PreparedMapUpdateSemanticPlanReceipt,
-        source: ExecutionWord,
-        update_generation: u64,
-        source_role: usize,
-    ) -> Result<&'receipt Arc<PersistentSemanticPlan>, PersistentMapRejection> {
-        self.root_scan_identity(lease)
-            .map_err(|_| PersistentMapRejection::SemanticPlanSourceChanged)?;
-        if update_generation != receipt.update_generation || source_role != receipt.source_role {
-            return Err(PersistentMapRejection::SemanticPlanRoleMismatch);
-        }
-        // The receipt is bound to this exact descriptor's plan and store, and
-        // the targeted projection validates the source root in the live owner.
-        let descriptor = self
-            .map_update_hamt_descriptor(source)
-            .ok_or(PersistentMapRejection::SemanticPlanSourceChanged)?;
-        if !Arc::ptr_eq(descriptor.semantic_plan(), &receipt.plan)
-            || !std::ptr::eq(
-                receipt.source_store.as_ptr(),
-                Arc::as_ptr(&descriptor.store),
-            )
-        {
-            return Err(PersistentMapRejection::SemanticPlanIdentityMismatch);
-        }
-        Ok(&receipt.plan)
-    }
-
-    pub(super) fn map_update_hamt_descriptor(
-        &self,
-        source: ExecutionWord,
-    ) -> Option<&HamtDescriptor> {
-        self.map_update_hamt_descriptor_with_reference(source)
-            .map(|(_, descriptor)| descriptor)
-    }
-
-    fn map_update_hamt_descriptor_with_reference(
-        &self,
-        source: ExecutionWord,
-    ) -> Option<(DescriptorReference, &HamtDescriptor)> {
-        self.map_update_hamt_descriptor_with_open_source(source, &mut None)
     }
 
     pub(super) fn map_update_flat_descriptor(

@@ -13722,46 +13722,6 @@ impl RegionSetOwner {
             .map(|_| ())
     }
 
-    fn map_update_hamt_descriptor_with_open_source<'owner>(
-        &'owner self,
-        source: ExecutionWord,
-        open_source: &mut Option<LiveB5Source<'owner>>,
-    ) -> Option<(DescriptorReference, &'owner HamtDescriptor)> {
-        let DecodedExecutionWord::External(reference) = source.decode().ok()? else {
-            return None;
-        };
-        if reference.kind() != ExternalKind::Boxed || reference.word_offset() != 0 {
-            return None;
-        }
-        let one_based_slot = NonZeroU32::new(reference.owner_slot())?;
-        let index = usize::try_from(one_based_slot.get() - 1).ok()?;
-        if open_source.is_none() {
-            *open_source = Some(LiveB5Source::open_region_set_detach(self).ok()?);
-        }
-        let published = open_source.as_ref()?;
-        let (slot, plan, record) = published.record_pointer(index).ok()?;
-        if plan.kind != DescriptorRecordKind::HamtMap {
-            return None;
-        }
-        // SAFETY: this private published owner retains the exact initialized
-        // slot and the targeted record projection checks kind, offset, and
-        // allocation extent before the typed borrow. The returned reference
-        // cannot outlive the shared borrow of the owner.
-        let descriptor = record.hamt();
-        descriptor.validate_vm(published.marker()).ok()?;
-        let (owner_generation, scope_epoch) = self.owner_identity().ok()?;
-        Some((
-            DescriptorReference {
-                one_based_slot,
-                owner_generation,
-                scope_epoch,
-                generation: slot.generation,
-                kind: plan.kind,
-            },
-            descriptor,
-        ))
-    }
-
     fn map_update_flat_descriptor_with_open_source<'owner>(
         &'owner self,
         source: ExecutionWord,

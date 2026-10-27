@@ -1527,17 +1527,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         let word = roots
             .word(role)
             .ok_or(PreparedMapUpdateSemanticPlanRejection::RoleMismatch)?;
-        // A Hybrid map is already an exact published descriptor object.
-        // Qualify its targeted authority directly rather than projecting the
-        // same object again through the generic semantic view.
-        if let Some((reference, descriptor)) =
-            owner.map_update_hamt_descriptor_with_open_source(word, open_source)
-            && matches!(&descriptor.semantic, HamtSemanticAuthority::Hybrid { .. })
-        {
-            return Ok(Some(LiveSemanticObject::Resident(
-                LiveResidentSemanticObject::Descriptor(reference),
-            )));
-        }
         if qualified_immediate_term_class(owner, word, open_source.as_ref())
             .map_err(map_map_update_plan_rejection)?
             .is_some()
