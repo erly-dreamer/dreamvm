@@ -1271,6 +1271,42 @@ fn fiber_send_and_self_pid_effect_verbs() {
     );
 }
 
+#[cfg(feature = "test-observability")]
+#[test]
+fn fiber_send_charges_the_copied_payload_once() {
+    let (mut sched, _sibling_mod) = build_fiber_sched();
+    let collector = sched.test_admit_resident(SpawnOpts::default());
+    let target = local_pid(&sched, &collector);
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("copy-debit"), move |fib: &mut Fiber| {
+            fib.send(target, vec![7_u32; 33]).expect("send succeeds");
+            normal_completion()
+        })
+        .expect("stack alloc"),
+    );
+    let _ = dreamvm_sched::effect_counters::take();
+    let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
+        .expect("the fiber resumes after its send");
+    assert!(matches!(reason, SchedulerExitReason::Normal));
+    let receipt = dreamvm_sched::effect_counters::take();
+    assert_eq!(receipt.native_copy_receipts, 1);
+    assert_eq!(receipt.native_copy_reductions, 1);
+    let got = (0..200_000)
+        .find_map(|_| {
+            let _ = sched.run_one();
+            take_message(&mut sched, &collector)
+        })
+        .expect("the collector receives the send");
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(got).unwrap(),
+        erly_etf::Term::List {
+            elements: vec![erly_etf::Term::SmallInteger(7); 33],
+            tail: Box::new(erly_etf::Term::Nil),
+        }
+    );
+}
+
 #[test]
 fn fiber_registered_send_routes_to_the_observed_pid_and_traces_the_name() {
     let (mut sched, sibling_mod) = build_fiber_sched();
