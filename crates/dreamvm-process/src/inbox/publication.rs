@@ -796,7 +796,7 @@ pub(super) struct ResidentInboxPublicationCredit {
     pub(super) after_counts: u64,
     pub(super) final_state: InboxPublicationSnapshot,
     pub(super) data_mode: InboxMessageDataMode,
-    accepted_fragment_mode: Option<InboxMessageDataMode>,
+    pub(super) accepted_fragment_mode: Option<InboxMessageDataMode>,
     pub(super) priority_marker_scan: Option<InboxPriorityMessageMarkerScan>,
     pub(super) literal_area_admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
 }
@@ -4853,4 +4853,31 @@ impl Inbox {
             reject_postcommit: false,
         })
     }
+}
+
+#[cfg(test)]
+mod routed_fragment_tests {
+    use super::*;
+
+#[test]
+fn routed_fragment_admission_survives_import_retry_and_mode_change() {
+    let mut inbox = Inbox::new();
+    let mut message = ResidentStagedMessage::try_from_selected_system_payload(
+        OwnedTerm::portable_small(7).unwrap(),
+        dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
+    ).unwrap();
+    message.accepted_fragment_mode = Some(InboxMessageDataMode::OnHeap);
+    let prepared = inbox.prepare_resident_message_publication(
+        dreamvm_term::execution_word_proof().nil(), message, InboxMessageDataMode::OffHeap,
+    ).unwrap();
+    assert_eq!(prepared.credit.data_mode, InboxMessageDataMode::OnHeap);
+    let retained = restore_prepared_message(prepared);
+    assert_eq!(retained.accepted_fragment_mode, Some(InboxMessageDataMode::OnHeap));
+    let retried = inbox.prepare_resident_message_publication(
+        dreamvm_term::execution_word_proof().nil(), retained, InboxMessageDataMode::OffHeap,
+    ).unwrap();
+    assert_eq!(retried.credit.data_mode, InboxMessageDataMode::OnHeap);
+    assert_eq!(retried.credit.accepted_fragment_mode, Some(InboxMessageDataMode::OnHeap));
+}
+
 }
