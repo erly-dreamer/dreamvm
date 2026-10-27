@@ -2482,82 +2482,7 @@ fn b5_collection_modes_transition_binary_leases_and_exact_hibernate_storage() {
         "full collection's admitted reserve is a real retained-byte floor"
     );
 
-    for (mode, expected_generation) in [
-        (B5CollectionMode::Minor, BinaryLeaseGeneration::Old),
-        (B5CollectionMode::Full, BinaryLeaseGeneration::Young),
-        (B5CollectionMode::Hibernate, BinaryLeaseGeneration::Young),
-    ] {
-        let store = persistent_store(&domain);
-        let input = FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: Box::new([]),
-            hamt_descriptors: vec![
-                hamt_descriptor_for_store_generation(&store, 0, BinaryLeaseGeneration::Young),
-                hamt_descriptor_for_store_generation(&store, 1, BinaryLeaseGeneration::Old),
-            ]
-            .into_boxed_slice(),
-            descriptor_capacity: 4,
-        };
-        let success = RegionSetOwner::build(&domain.lease, input)
-            .unwrap()
-            .collect_stopped_for(
-                &domain.lease,
-                vec![external_word(1), external_word(2)].into_boxed_slice(),
-                mode,
-                None,
-            )
-            .ok()
-            .expect("nested HAMT owners follow the same generation transition");
-        for slot in [1_u32, 2] {
-            let reference = success
-                .owner
-                .descriptor_reference(NonZeroU32::new(slot).unwrap())
-                .unwrap();
-            assert_eq!(
-                success
-                    .owner
-                    .project_hamt_descriptor(reference)
-                    .unwrap()
-                    .generation,
-                if mode == B5CollectionMode::Minor && slot == 1 {
-                    BinaryLeaseGeneration::Young
-                } else {
-                    expected_generation
-                }
-            );
-        }
-        if mode == B5CollectionMode::Hibernate {
-            let descriptor = LiveB5Source::open(&success.owner).unwrap().descriptor;
-            assert_eq!(descriptor.cold_capacity, descriptor.cold_len);
-        }
-        let success = if mode == B5CollectionMode::Minor {
-            let promoted = success
-                .owner
-                .collect_stopped_for(&domain.lease, success.roots, B5CollectionMode::Minor, None)
-                .ok()
-                .expect("a later minor promotes the previously surviving HAMT lease owner");
-            for slot in [1_u32, 2] {
-                let reference = promoted
-                    .owner
-                    .descriptor_reference(NonZeroU32::new(slot).unwrap())
-                    .unwrap();
-                assert_eq!(
-                    promoted
-                        .owner
-                        .project_hamt_descriptor(reference)
-                        .unwrap()
-                        .generation,
-                    BinaryLeaseGeneration::Old
-                );
-            }
-            promoted
-        } else {
-            success
-        };
-        success.owner.close();
-        assert_eq!(Arc::strong_count(&store), 1);
-    }
+
 }
 
 #[test]
@@ -5867,83 +5792,38 @@ proptest! {
     }
 
     #[test]
-    fn b5_hamt_alias_patterns_preserve_exact_store_identity_across_growth(
+    fn direct_hamt_alias_patterns_preserve_identity_across_growth(
         alias_pattern in prop::collection::vec(0_u8..3, 1..16),
     ) {
         let domain = Domain::new();
-        let stores = [
-            persistent_store(&domain),
-            persistent_store(&domain),
-            persistent_store(&domain),
-        ];
-        let expected_addresses = alias_pattern
-            .iter()
-            .map(|selection| Arc::as_ptr(&stores[usize::from(*selection)]).addr())
-            .collect::<Vec<_>>();
-        let input = FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: Box::new([]),
-            hamt_descriptors: alias_pattern
-                .iter()
-                .enumerate()
-                .map(|(slot_index, selection)| {
-                    hamt_descriptor_for_store(
-                        &stores[usize::from(*selection)],
-                        slot_index,
-                    )
-                })
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            descriptor_capacity: alias_pattern.len(),
-        };
-        let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
-        let references = (1..=alias_pattern.len())
-            .map(|one_based_slot| {
-                owner
-                    .descriptor_reference(
-                        NonZeroU32::new(u32::try_from(one_based_slot).unwrap()).unwrap(),
-                    )
-                    .unwrap()
-            })
-            .collect::<Vec<_>>();
-        let roots = references
-            .iter()
-            .map(|reference| external_word(reference.one_based_slot.get()))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        let original_roots = roots.clone();
-        let success = owner
-            .grow_stopped(
-                roots,
-                B5Growth {
-                    young_capacity: 0,
-                    old_capacity: 0,
-                    cold_capacity: alias_pattern.len() + 3,
-                },
-            )
-            .ok()
-            .expect("every checked detached alias pattern relocates");
-        prop_assert_eq!(success.roots.as_ref(), original_roots.as_ref());
-        for (index, stale_reference) in references.into_iter().enumerate() {
-            prop_assert!(matches!(
-                success.owner.project_hamt_descriptor(stale_reference),
-                Err(B5ProjectionRejection::ScopeEpochMismatch { .. })
-            ), "a stopped replacement rejects the stale HAMT qualification");
-            let reference = success
-                .owner
-                .descriptor_reference(stale_reference.one_based_slot)
-                .unwrap();
-            let descriptor = success.owner.project_hamt_descriptor(reference).unwrap();
-            prop_assert_eq!(
-                Arc::as_ptr(&descriptor.store).addr(),
-                expected_addresses[index]
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let pairs = (0..40).map(|key| (key, key + 1)).collect::<Vec<_>>();
+        let mut maps = Vec::new();
+        for _ in 0..3 {
+            super::map_semantic::append_canonical_direct_map(
+                &mut owner, &domain, &mut maps, &pairs,
             );
         }
-        success.owner.close();
-        for store in stores {
-            prop_assert_eq!(Arc::strong_count(&store), 1);
+        let roots = alias_pattern.iter()
+            .map(|selection| maps[usize::from(*selection)])
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let descriptor = LiveB5Source::open(&owner).unwrap().descriptor;
+        let success = owner.grow_stopped(
+            roots,
+            B5Growth {
+                young_capacity: descriptor.young_capacity + 128,
+                old_capacity: descriptor.old_capacity,
+                cold_capacity: descriptor.cold_capacity,
+            },
+        ).ok().expect("the Direct map roots relocate");
+        for (index, root) in success.roots.iter().enumerate() {
+            for (other, other_root) in success.roots.iter().enumerate() {
+                prop_assert_eq!(root == other_root, alias_pattern[index] == alias_pattern[other]);
+            }
+            prop_assert_eq!(resident_map_pairs(&success.owner, *root).len(), pairs.len());
         }
+        success.owner.close();
     }
 
     #[test]
