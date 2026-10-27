@@ -207,10 +207,34 @@ impl ProcessSelectedSendCopyObservation {
     /// Occurrence-expanded fee words for one original input role.
     #[must_use]
     pub fn role_words(&self, role: usize) -> Option<usize> {
+        if self
+            .observation
+            .as_ref()
+            .is_some_and(|observation| observation.requires_reprice())
+        {
+            return None;
+        }
         match *self.mapping.get(role)? {
             None => Some(0),
             Some(index) => self.observation.as_ref()?.role_words(index),
         }
+    }
+
+    /// Complete paid-role fees for the selected send's captured prefix.
+    /// The payload is role zero and an optional ordinary token label is role
+    /// one. No partial inline-payload success can hide an invalidated label.
+    #[must_use]
+    pub fn paid_copy_words(&self) -> Option<(usize, Option<usize>)> {
+        if self.role_purpose(0)? != dreamvm_term::SelectedSendCopyRole::PayloadLitopt {
+            return None;
+        }
+        let payload = self.role_words(0)?;
+        let label = if self.role_purpose(1) == Some(dreamvm_term::SelectedSendCopyRole::Ordinary) {
+            Some(self.role_words(1)?)
+        } else {
+            None
+        };
+        Some((payload, label))
     }
 
     /// Acquire final, allocation-free claims, or request owning preparation.

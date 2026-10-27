@@ -622,3 +622,107 @@ fn selected_send_observation_keeps_original_roles_after_inline_projection() {
     drop(copy.try_admit_literal_areas().unwrap());
     assert!(session.take_selected_send_copy_observation().is_none());
 }
+
+#[test]
+fn selected_send_invalidated_label_refuses_the_complete_paid_observation() {
+    use core::num::NonZeroU64;
+    use dreamvm_term::{
+        ActivatedModuleLiteralSelection, ModuleLiteralActivationIdentity, ModuleLiteralInput,
+        SelectedSendCopyRole::{Ordinary, PayloadLitopt},
+        SelectedSendLiteralAdmissionFailure,
+    };
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let value = erly_etf::Term::Tuple(vec![erly_etf::Term::SmallInteger(31)]);
+    let literals = lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&value)],
+            ModuleLiteralActivationIdentity::new(
+                NonZeroU64::new(1).unwrap(),
+                NonZeroU64::new(1).unwrap(),
+            ),
+            |atom| Ok::<_, Infallible>(dreamvm_term::atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let area = literals.resident_literal_area().unwrap().clone();
+    area.enable_admission().unwrap();
+    let prepared =
+        ActivatedModuleLiteralSelection::prepare_same_vm_process_module_literal_batch_import(
+            vec![
+                literals
+                    .select_role(literals.roles().first().unwrap())
+                    .unwrap(),
+            ],
+            &lease,
+        )
+        .unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let label = heap
+        .region_set
+        .install_prepared_same_vm_module_literal_batch(
+            &lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_roots[0];
+    let payload = heap.with_term_scope(|scope| scope.nil());
+    let mut session = heap.with_term_scope(|mut scope| {
+        scope
+            .start_selected_send_cohort_detach(
+                &lease,
+                vec![payload, label],
+                vec![PayloadLitopt, Ordinary],
+            )
+            .unwrap()
+    });
+    loop {
+        let step = heap.with_term_scope(|mut scope| {
+            scope.advance_owned_term_cohort_detach_with_budget(&lease, &mut session, 1)
+        });
+        assert!(step.work_performed <= 1);
+        assert_eq!(area.outstanding_admissions(), 0);
+        if matches!(
+            step.result.unwrap(),
+            ProcessOwnedTermCohortDetachProgress::Ready
+        ) {
+            break;
+        }
+    }
+    let output = heap.with_term_scope(|mut scope| {
+        scope
+            .finish_owned_term_cohort_detach(&lease, &mut session)
+            .result
+            .unwrap()
+    });
+    let mut copy = session.take_selected_send_copy_observation().unwrap();
+    assert_eq!(copy.paid_copy_words(), Some((0, Some(2))));
+    area.close_admission();
+    assert!(matches!(
+        copy.try_admit_literal_areas(),
+        Err(SelectedSendLiteralAdmissionFailure::NeedsReprice)
+    ));
+    assert_eq!(
+        copy.role_words(0),
+        None,
+        "inline payload is not a complete ready receipt"
+    );
+    assert_eq!(copy.role_words(1), None);
+    assert_eq!(copy.paid_copy_words(), None);
+    assert_eq!(
+        copy.role_purpose(1),
+        Some(Ordinary),
+        "captured token purpose survives invalidation"
+    );
+    assert_eq!(area.outstanding_admissions(), 0);
+    assert_eq!(output.len(), 2);
+    assert_eq!(
+        heap.with_term_scope(|mut scope| scope
+            .with_term_ref(label, |term| {
+                term.with_tuple_element(0, |child| child.as_small()).unwrap().unwrap()
+            })
+            .unwrap()),
+        Some(31)
+    );
+}

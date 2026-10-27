@@ -59,6 +59,13 @@ pub struct SelectedSendCopyObservation {
 }
 
 impl SelectedSendCopyObservation {
+    /// Whether final admission has invalidated this entire observation.
+    /// False still requires the final provisional-Area admission check.
+    #[must_use]
+    pub fn requires_reprice(&self) -> bool {
+        self.needs_reprice
+    }
+
     /// Fee words for an original role, capped only at the maximum send debit.
     #[must_use]
     pub fn role_words(&self, role: usize) -> Option<usize> {
