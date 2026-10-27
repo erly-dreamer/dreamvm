@@ -2720,3 +2720,50 @@ impl ProcessHeap {
         })
     }
 }
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn minor_selection_uses_original_exclusive_old_and_mature_words() {
+        let runtime =
+            dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+        let mut observation = heap.observation();
+        observation.max_heap_old_limit = 210;
+        let before = ProcessRegionCollectionBefore {
+            request: ProcessRegionCollectionRequest {
+                kind: RegionSetCollectionKind::Minor,
+                min_heap_size: INITIAL_HEAP_SIZE,
+                capacity: ProcessRegionCollectionCapacity::default(),
+                max_heap: ProcessRegionMaxHeapPolicy {
+                    limit: None,
+                    kill: false,
+                    include_shared_binaries: false,
+                    off_heap_mailbox: true,
+                    check_minor_before_full: false,
+                },
+            },
+            observation,
+            words: dreamvm_term::RegionSetHeapWordObservation {
+                young_words: 20,
+                old_words: 200,
+                young_survivor_words: 20,
+                ..Default::default()
+            },
+            excluded_roots: None,
+            started: Instant::now(),
+        };
+        assert!(minor_requires_full(before, Default::default()));
+        let excluded = RegionSetCollectionExcludedReachability {
+            old_heap_words_before: 20,
+            ..Default::default()
+        };
+        assert!(!minor_requires_full(before, excluded));
+        let mut binary_full = before;
+        binary_full.observation.bin_old_vheap = binary_full.observation.bin_old_vheap_size;
+        assert!(minor_requires_full(binary_full, excluded));
+    }
+}
