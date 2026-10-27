@@ -3448,12 +3448,44 @@ impl<Local> PreparedResidentDeliveryCommit<Local> {
 }
 
 impl PreparedResidentSignalDelivery {
-    /// Withdraw a stale selected-send label without dropping its owner.
+    /// Withdraw the exact selected-send sources for bounded preparation.
     #[doc(hidden)]
-    pub fn take_stale_selected_send_label(&mut self) -> Option<dreamvm_term::OwnedTerm> {
+    pub fn take_selected_send_roles(&mut self) -> Vec<dreamvm_term::OwnedTerm> {
         match &mut self.batch {
-            PreparedResidentDeliveryBatch::Message(batch) => batch.take_selected_send_label(),
-            PreparedResidentDeliveryBatch::Signal(batch) => batch.take_selected_send_label(),
+            PreparedResidentDeliveryBatch::Message(batch) => {
+                batch.selected_send_message_mut().take_selected_send_roles()
+            }
+            PreparedResidentDeliveryBatch::Signal(batch) => {
+                batch.selected_send_recipe_mut().take_selected_send_roles()
+            }
+            _ => unreachable!("selected send retains its original delivery"),
+        }
+    }
+
+    /// Restore the original or prepared roles before publication.
+    #[doc(hidden)]
+    pub fn restore_selected_send_roles(&mut self, roles: Vec<dreamvm_term::OwnedTerm>) {
+        match &mut self.batch {
+            PreparedResidentDeliveryBatch::Message(batch) => batch
+                .selected_send_message_mut()
+                .restore_selected_send_roles(roles),
+            PreparedResidentDeliveryBatch::Signal(batch) => batch
+                .selected_send_recipe_mut()
+                .restore_selected_send_roles(roles),
+            _ => unreachable!("selected send retains its original delivery"),
+        }
+    }
+
+    /// Reset a stale token after its label enters postlease retirement.
+    #[doc(hidden)]
+    pub fn reset_selected_send_token(&mut self) {
+        match &mut self.batch {
+            PreparedResidentDeliveryBatch::Message(batch) => batch
+                .selected_send_message_mut()
+                .reset_selected_send_token(),
+            PreparedResidentDeliveryBatch::Signal(batch) => {
+                batch.selected_send_recipe_mut().reset_selected_send_token()
+            }
             _ => unreachable!("selected send retains its original delivery"),
         }
     }

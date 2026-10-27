@@ -1170,17 +1170,30 @@ pub(crate) enum ResidentStagedSeqTrace {
 }
 
 impl ResidentStagedMessage {
-    pub(super) fn take_selected_send_label(&mut self) -> Option<OwnedTerm> {
-        if !matches!(self.token, ResidentStagedSeqTrace::Live(_)) {
-            return None;
-        }
+    pub(super) fn take_selected_send_roles(&mut self) -> Vec<OwnedTerm> {
         let ResidentStagedMessageSource::Owned(roles) = &mut self.source else {
-            unreachable!("a selected live token owns its detached label");
+            unreachable!("a selected send retains its detached roles");
         };
-        assert_eq!(roles.len(), 2, "a selected send owns payload and label");
-        self.token = ResidentStagedSeqTrace::Reset;
-        roles.pop()
+        std::mem::take(roles)
     }
+
+    pub(super) fn restore_selected_send_roles(&mut self, replacement: Vec<OwnedTerm>) {
+        let ResidentStagedMessageSource::Owned(roles) = &mut self.source else {
+            unreachable!("a selected send retains its detached roles");
+        };
+        assert!(roles.is_empty(), "the selected roles are withdrawn once");
+        assert_eq!(
+            replacement.len(),
+            1 + usize::from(matches!(self.token, ResidentStagedSeqTrace::Live(_)))
+        );
+        *roles = replacement;
+    }
+
+    pub(super) fn reset_selected_send_token(&mut self) {
+        assert!(matches!(self.token, ResidentStagedSeqTrace::Live(_)));
+        self.token = ResidentStagedSeqTrace::Reset;
+    }
+
     /// Retain a source-free native socket registry message at its original
     /// Arrival position. The receiver builds it under its complete roots.
     #[doc(hidden)]

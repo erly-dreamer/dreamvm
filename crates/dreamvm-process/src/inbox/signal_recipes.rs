@@ -559,20 +559,36 @@ impl PreparedTwoRootSignal {
 }
 
 impl ResidentSignalPublicationRecipe {
-    pub(super) fn take_selected_send_label(&mut self) -> Option<OwnedTerm> {
-        let ResidentSignalRecipeKind::AliasMessage { token, .. } = &mut self.kind else {
-            unreachable!("selected signal delivery retains its alias recipe");
-        };
-        if !matches!(token, ResidentStagedSeqTrace::Live(_)) {
-            return None;
-        }
+    pub(crate) fn take_selected_send_roles(&mut self) -> Vec<OwnedTerm> {
         let Some(ResidentSignalOwnedRoots::Batch(roles)) = &mut self.roots else {
             unreachable!("a selected alias retains its detached roles");
         };
-        assert_eq!(roles.len(), 2, "a selected alias owns payload and label");
-        *token = ResidentStagedSeqTrace::Reset;
-        roles.pop()
+        std::mem::take(roles)
     }
+
+    pub(crate) fn restore_selected_send_roles(&mut self, replacement: Vec<OwnedTerm>) {
+        let ResidentSignalRecipeKind::AliasMessage { token, .. } = &self.kind else {
+            unreachable!("selected signal delivery retains its alias recipe");
+        };
+        let Some(ResidentSignalOwnedRoots::Batch(roles)) = &mut self.roots else {
+            unreachable!("a selected alias retains its detached roles");
+        };
+        assert!(roles.is_empty(), "the selected roles are withdrawn once");
+        assert_eq!(
+            replacement.len(),
+            1 + usize::from(matches!(token, ResidentStagedSeqTrace::Live(_)))
+        );
+        *roles = replacement;
+    }
+
+    pub(crate) fn reset_selected_send_token(&mut self) {
+        let ResidentSignalRecipeKind::AliasMessage { token, .. } = &mut self.kind else {
+            unreachable!("selected signal delivery retains its alias recipe");
+        };
+        assert!(matches!(token, ResidentStagedSeqTrace::Live(_)));
+        *token = ResidentStagedSeqTrace::Reset;
+    }
+
     pub(crate) fn set_selected_alias_fragment_mode(&mut self, mode: InboxMessageDataMode) {
         assert!(matches!(
             self.kind,
