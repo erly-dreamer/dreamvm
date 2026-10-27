@@ -156,8 +156,6 @@ pub(crate) enum RunningWritableConstructionPhaseOne {
 #[cfg(feature = "beam")]
 pub(crate) enum RunningWritableConstructionPostAppend {
     Installed,
-    /// The original finalized source waits for destination storage.
-    Retry,
     Branched,
     ExceptionRequired,
     Fatal(dreamvm_interp::WritableConstructionSettlementFailure),

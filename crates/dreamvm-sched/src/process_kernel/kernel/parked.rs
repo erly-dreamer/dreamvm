@@ -2035,7 +2035,7 @@ impl ProcessKernel {
                 return Ok(());
             };
             let generation = lease.address().directory_generation();
-            let initialize = |process: &mut dreamvm_process::Process,
+            let initialize = crate::resident_store::rust_host_gc_callback(|process: &mut dreamvm_process::Process,
                               heap: dreamvm_gc::ProcessTermScope<'_>,
                               _store| {
                 if process.has_deferred_message_builders()
@@ -2099,7 +2099,7 @@ impl ProcessKernel {
                         Phase::Start(request)
                     }),
                 }))
-            };
+            });
             let initial = if literal_release {
                 lease.with_rust_host_literal_release_scope(key, initialize)
             } else {
@@ -2221,7 +2221,7 @@ impl ProcessKernel {
                 .take()
                 .expect("Rust host GC retains its resident seat");
             let term_lease = state.term_domain_lease();
-            let advance = |process: &mut dreamvm_process::Process,
+            let advance = crate::resident_store::rust_host_gc_callback(|process: &mut dreamvm_process::Process,
                            mut heap: dreamvm_gc::ProcessTermScope<'_>,
                            store| {
                 let Some(PendingGc::SystemTask(pending)) = seat[0].as_mut() else {
@@ -2346,7 +2346,7 @@ impl ProcessKernel {
                         true
                     }
                 }
-            };
+            });
             let advanced = if literal_release {
                 lease.with_rust_host_literal_release_scope(key, advance)
             } else {

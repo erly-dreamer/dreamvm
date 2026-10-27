@@ -3038,9 +3038,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
 
         match self.finish_running_writable_construction_postappend(task, heap_scope, &request) {
-            RunningWritableConstructionPostAppend::Retry => {
-                RunningWritableConstructionSettlement::RetryPhaseOne(request)
-            }
             RunningWritableConstructionPostAppend::Installed
             | RunningWritableConstructionPostAppend::Branched => {
                 RunningWritableConstructionSettlement::Installed

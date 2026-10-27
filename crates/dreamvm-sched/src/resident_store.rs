@@ -616,6 +616,25 @@ impl TasklessResidentStoreRootAuthority<'_> {
     }
 }
 
+// Preserve the scope lifetime when the same callback can enter either GC or
+// literal-release custody. The bound gives closure inference the same loan
+// contract as both entry points.
+#[cfg(feature = "beam")]
+pub(crate) fn taskless_gc_callback<R, F>(callback: F) -> F
+where
+    F: for<'scope> FnOnce(&'scope mut Process, ProcessTermScope<'scope>, TasklessResidentStoreRootAuthority<'scope>) -> R,
+{
+    callback
+}
+
+#[cfg(feature = "beam")]
+pub(crate) fn rust_host_gc_callback<R, F>(callback: F) -> F
+where
+    F: for<'scope> FnOnce(&'scope mut Process, ProcessTermScope<'scope>, RustHostResidentStoreRootAuthority<'scope>) -> R,
+{
+    callback
+}
+
 /// Exact taskless capability for retiring the current Action while ingress is locked.
 pub(crate) struct CurrentPendingResidentAction<'scope> {
     index: &'scope mut PendingResidentIndex,
@@ -10518,6 +10537,8 @@ impl<'store> RunLease<'store> {
             pending_service,
             #[cfg(feature = "beam")]
             pending_gc,
+            #[cfg(not(feature = "beam"))]
+            pending_gc: _,
             deferred_owner_exit: _,
             process,
             heap,

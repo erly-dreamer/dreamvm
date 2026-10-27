@@ -15864,6 +15864,7 @@ mod suspended_signal_service_tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum DeferredGcOrigin {
         SystemTask,
+        SystemTaskStart,
         Running,
         RunningMinorBeforeFull,
     }
@@ -15873,6 +15874,15 @@ mod suspended_signal_service_tests {
         on_beam_stack(|| {
             deferred_gc_freezes_arrivals_and_retires_for_a_direct_kill_on_stack(
                 DeferredGcOrigin::SystemTask,
+            )
+        });
+    }
+
+    #[test]
+    fn captured_system_gc_start_freezes_arrivals_until_collection() {
+        on_beam_stack(|| {
+            deferred_gc_freezes_arrivals_and_retires_for_a_direct_kill_on_stack(
+                DeferredGcOrigin::SystemTaskStart,
             )
         });
     }
@@ -15898,7 +15908,8 @@ mod suspended_signal_service_tests {
     fn deferred_gc_freezes_arrivals_and_retires_for_a_direct_kill_on_stack(
         origin: DeferredGcOrigin,
     ) {
-        let running = origin != DeferredGcOrigin::SystemTask;
+        let start_edge = origin == DeferredGcOrigin::SystemTaskStart;
+        let running = !matches!(origin, DeferredGcOrigin::SystemTask | DeferredGcOrigin::SystemTaskStart);
         let first_minor = origin == DeferredGcOrigin::RunningMinorBeforeFull;
         use dreamvm_trace::registry::{
             SelectedTraceDestination, SelectedTraceeAssociation, SelectedTraceePublication,
@@ -15943,7 +15954,7 @@ mod suspended_signal_service_tests {
         sched
             .test_with_resident_mut_preserving_membership(&target, |process| {
                 process.flags.trace_flags |= dreamvm_trace::flags::TRACE_GC;
-                process.flags.max_heap_size = Some(1);
+                process.flags.max_heap_size = (!start_edge).then_some(1);
                 process.flags.max_heap_size_kill = true;
                 process.flags.max_heap_size_error_logger = false;
                 if running {
@@ -16123,8 +16134,11 @@ mod suspended_signal_service_tests {
                         );
                     }
                     Some(
-                        matches!(phase, Some(PendingSelectedGcPhase::Max(_)))
-                            && trace
+                        (if start_edge {
+                            matches!(phase, Some(PendingSelectedGcPhase::Start(_)))
+                        } else {
+                            matches!(phase, Some(PendingSelectedGcPhase::Max(_)))
+                        }) && trace
                                 .as_ref()
                                 .and_then(|trace| trace.prepared.as_ref())
                                 .is_some_and(|trace| trace.cursor < trace.events.len()),
@@ -16184,7 +16198,7 @@ mod suspended_signal_service_tests {
         });
         assert!(
             held,
-            "the actual max edge retains its original preparation budget refusal: {position:?}"
+            "the actual trace edge retains its original preparation budget refusal: {position:?}"
         );
         assert!(sched.kernel.gc_source_is_frozen(&target));
         assert_eq!(
@@ -16223,6 +16237,36 @@ mod suspended_signal_service_tests {
             Some(0)
         );
         assert!(sched.kernel.resident_has_staged_ingress(&target));
+        if start_edge {
+            let start_info = sched.kernel.with_gc_seat(&target, |seat| {
+                let Some(PendingGc::SystemTask(pending)) = seat.as_ref()?.first()?.as_ref() else {
+                    return None;
+                };
+                pending.start_info
+            }).flatten().expect("captured start keeps its qualified observation");
+            for _ in 0..OBSERVATION_BUDGET {
+                let _ = sched.kernel.collect_parked_beam_process(
+                    &target, GcRequest::Major, &mut sched.io.port_table,
+                ).unwrap();
+                if !sched.kernel.has_pending_gc_purpose(&target) {
+                    break;
+                }
+                sched.kernel.with_gc_seat(&target, |seat| {
+                    if let Some(PendingGc::SystemTask(pending)) = seat.as_ref().and_then(|seat| seat[0].as_ref())
+                        && matches!(pending.phase, Some(PendingSelectedGcPhase::Start(_)))
+                    {
+                        assert_eq!(pending.start_info.map(|info| info.values), Some(start_info.values));
+                    }
+                });
+            }
+            assert!(!sched.kernel.has_pending_gc_purpose(&target));
+            let _ = sched.kernel.drain_selected_resident_staging(&target, None);
+            assert_eq!(sched.kernel.with_resident(&target, |process| process.inbox.message_len()), Some(1));
+            let message = take_mailbox(&mut sched, &target).expect("the staged message is delivered after GC");
+            assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(), erly_etf::Term::Atom(Atom::known("late_message")));
+            assert!(take_mailbox(&mut sched, &target).is_none());
+            return;
+        }
         let recipe = dreamvm_process::ResidentSignalPublicationRecipe::selected_local_exit(
             requester.clone(),
             dreamvm_process::SelectedInboundDistExitReasonKind::Kill,

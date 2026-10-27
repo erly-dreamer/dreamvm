@@ -1195,7 +1195,8 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
         let allocation = dreamvm_term::RegionSetIncomingMessageAllocation::new(
             self.heap
                 .policy
-                .young_limit
+                .max_heap_limits
+                .young
                 .saturating_sub(occupied)
                 .saturating_sub(crate::MESSAGE_HEAP_REDZONE_WORDS),
         );

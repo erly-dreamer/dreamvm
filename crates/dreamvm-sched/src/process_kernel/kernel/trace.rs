@@ -1036,7 +1036,7 @@ impl ProcessKernel {
                     return None;
                 }
                 let term_lease = state.term_domain_lease();
-                let observe = |process: &mut dreamvm_process::Process,
+                let observe = crate::resident_store::taskless_gc_callback(|process: &mut dreamvm_process::Process,
                                mut heap: dreamvm_gc::ProcessTermScope<'_>,
                                store| {
                     let off_heap = process.flags.message_queue_data_off_heap;
@@ -1065,7 +1065,7 @@ impl ProcessKernel {
                     });
                     drop(zero);
                     observed.ok().map(|heap| (heap, 0))
-                };
+                });
                 let result = if literal_release {
                     lease.with_taskless_literal_release_scope(observe)
                 } else {
@@ -1090,7 +1090,7 @@ impl ProcessKernel {
                     .ok()?;
                 let mut lease = residents.lease_pid(pid).ok()??;
                 let term_lease = state.term_domain_lease();
-                let observe = |process: &mut dreamvm_process::Process,
+                let observe = crate::resident_store::rust_host_gc_callback(|process: &mut dreamvm_process::Process,
                                mut heap: dreamvm_gc::ProcessTermScope<'_>,
                                store| {
                     let off_heap = process.flags.message_queue_data_off_heap;
@@ -1117,7 +1117,7 @@ impl ProcessKernel {
                     });
                     drop(zero);
                     observed.ok().map(|heap| (heap, 0))
-                };
+                });
                 let result = if literal_release {
                     lease.with_rust_host_literal_release_scope(key, observe)
                 } else {
