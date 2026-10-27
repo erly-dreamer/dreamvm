@@ -56,6 +56,7 @@ pub(super) enum PreparedResidentBinaryMatchBacking<'source> {
 #[must_use = "a prepared binary match source must be built or retired"]
 pub struct ResidentBinaryMatchSource<'source> {
     pub(super) root_alias_eligible: bool,
+    pub(super) match_root_eligible: bool,
     pub(super) original_context_cursor: Option<(u64, u64)>,
     pub(super) backing: PreparedResidentBinaryMatchBacking<'source>,
     pub(super) bit_len: u64,
@@ -133,6 +134,7 @@ impl ResidentBinaryMatchSource<'_> {
         };
         Ok(ResidentBinaryMatchSource {
             root_alias_eligible: self.root_alias_eligible,
+            match_root_eligible: self.match_root_eligible,
             original_context_cursor: self.original_context_cursor,
             backing,
             bit_len: self.bit_len,
@@ -196,6 +198,7 @@ impl ResidentBinaryMatchSource<'_> {
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         Ok(Self {
             root_alias_eligible: false,
+            match_root_eligible: false,
             original_context_cursor: None,
             backing: PreparedResidentBinaryMatchBacking::Leased {
                 descriptor: BinaryMatchLease::Owned(

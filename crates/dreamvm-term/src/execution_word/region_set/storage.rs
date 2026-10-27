@@ -2801,6 +2801,7 @@ fn prepared_resident_binary_match_source_from_fragment_projection(
     };
     Ok(ResidentBinaryMatchSource {
         root_alias_eligible: false,
+        match_root_eligible: false,
         original_context_cursor: None,
         backing,
         bit_len,
@@ -2959,6 +2960,7 @@ impl RetainedBinaryRange {
                 RetainedBinaryRangeOrigin::ConstructedOrCheckedRange,
                 PreparedResidentBinaryMatchSource {
                     root_alias_eligible: false,
+                    match_root_eligible: false,
                     original_context_cursor: None,
                     backing: PreparedResidentBinaryMatchBacking::Inline(
                         OwnedBinaryBytes::from_vec(copied),
@@ -3010,6 +3012,7 @@ impl RetainedBinaryRange {
             origin,
             PreparedResidentBinaryMatchSource {
                 root_alias_eligible: false,
+                match_root_eligible: false,
                 original_context_cursor: None,
                 backing: PreparedResidentBinaryMatchBacking::Leased {
                     descriptor: BinaryMatchLease::Owned(descriptor),

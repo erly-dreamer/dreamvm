@@ -456,6 +456,7 @@ fn resource_builder_reserve_failure_contains_panicking_final_owner() {
 fn small_binary_match_extraction_preserves_unaligned_bounds_and_fallback() {
     let make_source = || PreparedResidentBinaryMatchSource {
         root_alias_eligible: false,
+        match_root_eligible: false,
         original_context_cursor: None,
         backing: PreparedResidentBinaryMatchBacking::Inline(OwnedBinaryBytes::from_vec(vec![
             0xff, 0x81, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
@@ -582,6 +583,7 @@ fn unaligned_binary_match_source(
     }
     PreparedResidentBinaryMatchSource {
         root_alias_eligible: false,
+        match_root_eligible: false,
         original_context_cursor: None,
         backing: PreparedResidentBinaryMatchBacking::Inline(OwnedBinaryBytes::from_vec(bytes)),
         bit_len: bit_end,
@@ -610,6 +612,7 @@ fn leased_binary_match_source(
     .unwrap_or_else(|_| panic!("test binary lease admission must succeed"));
     PreparedResidentBinaryMatchSource {
         root_alias_eligible: false,
+        match_root_eligible: false,
         original_context_cursor: None,
         backing: PreparedResidentBinaryMatchBacking::Leased {
             descriptor: BinaryMatchLease::Owned(descriptor),
@@ -1373,6 +1376,7 @@ fn retained_binary_range_preserves_captured_backing_and_checked_copy_policy() {
         RetainedBinaryRangeOrigin::Source,
         PreparedResidentBinaryMatchSource {
             root_alias_eligible: false,
+            match_root_eligible: false,
             original_context_cursor: None,
             backing: PreparedResidentBinaryMatchBacking::Leased {
                 descriptor: BinaryMatchLease::Owned(descriptor),
@@ -1608,6 +1612,7 @@ fn retained_binary_range_keeps_small_native_source_until_plan_retirement() {
         RetainedBinaryRangeOrigin::Source,
         PreparedResidentBinaryMatchSource {
             root_alias_eligible: false,
+            match_root_eligible: false,
             original_context_cursor: None,
             backing: PreparedResidentBinaryMatchBacking::Leased {
                 descriptor: BinaryMatchLease::Owned(descriptor),

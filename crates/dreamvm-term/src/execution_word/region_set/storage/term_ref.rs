@@ -3388,6 +3388,7 @@ impl<'owner> RegionSetTermRef<'owner> {
             return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
         }
         let mut root_alias_eligible = false;
+        let mut match_root_eligible = false;
         let backing = match (window.bit_start, window.lease) {
             (Some(bit_start), Some(lease)) => {
                 let one_based_slot = u32::try_from(lease.slot_index)
@@ -3421,6 +3422,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                 root_alias_eligible = !descriptor.writable_active
                     && descriptor.purpose == BinaryLeasePurpose::Ordinary
                     && window.active_writable_epoch.is_none();
+                match_root_eligible = descriptor.purpose == BinaryLeasePurpose::Ordinary;
                 PreparedResidentBinaryMatchBacking::Leased {
                     descriptor: BinaryMatchLease::Borrowed(descriptor),
                     bit_start,
@@ -3452,6 +3454,7 @@ impl<'owner> RegionSetTermRef<'owner> {
         *qualification = Some((binary_word, window, cursor));
         Ok(Some(ResidentBinaryMatchSource {
             root_alias_eligible,
+            match_root_eligible,
             original_context_cursor: cursor,
             backing,
             bit_len: window.bit_len,
