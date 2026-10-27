@@ -460,6 +460,17 @@ storage to admit all sources, releases partial claims on refusal, and keeps
 successful claims until the carrier enters ordered release inventory. Closed
 admission invalidates the old observation and requires owning preparation.
 
+Owned selected-send preparation uses the same detach continuation. It admits
+immutable Fragment and Store source edges one field or map allocation at a
+time, then completes the ordinary and literal-optimized occurrence totals
+through the existing discovery stack. Inputs remain in the session until
+postlease cancellation. When an original Area is no longer eligible, the
+existing writer and sealer produce owning output with that origin removed;
+still-live origins keep their original source coordinates. The final result
+preserves the paid role order, including immediate payloads and labels, while
+only compound roots enter the physical output root group. An unrelated
+collection updates the session publication identity without restarting its
+immutable source, fee or output work. No Area admission spans a pending step.
 
 Ordinary graph copy preserves aliases. Incoming Message copy is a distinct
 purpose: within qualified nonliteral graphs, repeated roots and child edges

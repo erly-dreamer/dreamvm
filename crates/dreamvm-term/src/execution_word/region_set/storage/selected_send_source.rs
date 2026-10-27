@@ -1013,7 +1013,16 @@ impl RegionSetOriginalDetachSource<'_> {
                         {
                             usize::try_from(identity.flat_copy_words()).map_err(|_| invalid())?
                         } else if node.shape == FragmentObjectShape::Ref {
-                            node.fragment_span
+                            let crate::vm_identity::ValidatedLocalIdentityPayload::Reference {
+                                len,
+                                ..
+                            } = backing.identity_projection(object).map_err(|_| invalid())?
+                            else {
+                                return Err(invalid());
+                            };
+                            // The Fragment stores each ID in a full storage word.
+                            // OTP's internal Ref shell packs those u32 IDs.
+                            3 + usize::from(len == 5)
                         } else {
                             0
                         }

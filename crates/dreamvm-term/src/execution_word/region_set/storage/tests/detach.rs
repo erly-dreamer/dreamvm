@@ -3502,3 +3502,421 @@ fn selected_send_observer_prices_actual_literal_area_hamt_private_allocations() 
     drop(publication);
     owner.close();
 }
+
+fn finish_selected_owned_for_test(
+    owner: &mut RegionSetOwner,
+    lease: &SchedulerTermLease,
+    session: &mut RegionSetFragmentDetachSession,
+) -> (Vec<OwnedTerm>, SelectedSendCopyObservation) {
+    for _ in 0..100_000 {
+        let step = owner.advance_fragment_root_batch_detach(lease, session);
+        assert!(
+            step.work_performed <= 1,
+            "each source/output step is bounded"
+        );
+        if step.result.unwrap() == RegionSetFragmentDetachProgress::Ready {
+            return owner
+                .finish_selected_owned_send_preparation(lease, session)
+                .result
+                .unwrap();
+        }
+    }
+    panic!("selected immutable preparation must complete");
+}
+
+#[test]
+fn selected_owned_send_preserves_immediate_roles_and_refused_inputs() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    for count in [1, 2] {
+        let mut inputs: Vec<_> = (0..count)
+            .map(|index| OwnedTerm::portable_small(31 + index as i64).unwrap())
+            .collect();
+        let purposes = if count == 1 {
+            vec![SelectedSendCopyRole::PayloadLitopt]
+        } else {
+            vec![
+                SelectedSendCopyRole::PayloadLitopt,
+                SelectedSendCopyRole::Ordinary,
+            ]
+        };
+        owner_fragment::reject_next_detach_core_admission();
+        assert!(matches!(
+            owner.start_selected_owned_send_preparation(
+                &domain.lease,
+                &mut inputs,
+                purposes.clone()
+            ),
+            Err(RegionSetFragmentDetachRejection::AllocationFailure)
+        ));
+        assert_eq!(inputs.len(), count);
+        for (index, input) in inputs.iter().enumerate() {
+            assert_eq!(input.as_portable_small(), Some(31 + index as i64));
+        }
+        let before = owner_projection_state(&owner);
+        let mut session = owner
+            .start_selected_owned_send_preparation(&domain.lease, &mut inputs, purposes)
+            .unwrap();
+        assert!(inputs.is_empty());
+        let (output, mut observation) =
+            finish_selected_owned_for_test(&mut owner, &domain.lease, &mut session);
+        assert_eq!(output.len(), count);
+        assert_eq!(
+            session.core[0].original.as_ref().unwrap().inputs.len(),
+            count
+        );
+        for (index, value) in output.iter().enumerate() {
+            assert_eq!(value.as_portable_small(), Some(31 + index as i64));
+            assert_eq!(observation.role_words(index), Some(0));
+        }
+        assert_eq!(observation.role_words(count), None);
+        drop(observation.try_admit_literal_areas().unwrap());
+        assert_eq!(before, owner_projection_state(&owner));
+        session.into_cancellation().retire().unwrap();
+    }
+    owner.close();
+}
+
+#[test]
+fn selected_owned_send_replaces_retired_literal_output_and_preserves_aliases() {
+    let domain = Domain::new();
+    let (mut owner, root) = literal_area_detach_fixture(&domain, 1, 1, Some(0));
+    let mut retirement = None;
+    let detached = owner
+        .detach_fragment_root_batch(&domain.lease, &[root], &mut retirement)
+        .result
+        .unwrap();
+    let input = detached
+        .fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    assert!(retirement.is_none());
+    let original = input.clone_persistent_root_for_semantics();
+    let original_edge = original.fragment_root().unwrap();
+    let original_identity = original_edge.fragment_identity();
+    let backing = original_edge.projection().unwrap().0;
+    let original_object = original_edge.resolve().unwrap();
+    let first = backing.object_fields(original_object).unwrap()[0];
+    let DecodedFragmentStorageWord::Local(first) = first.decode().unwrap() else {
+        panic!("literal child is represented in the detached cohort");
+    };
+    let literal = backing.resolve_reference(first).unwrap();
+    let mut next = 0;
+    let origin = loop {
+        match original_edge.literal_copy_origin_step(literal, next) {
+            Some(Some((origin, _))) => break origin,
+            Some(None) => panic!("detach preserves the original literal source"),
+            None => next += 1,
+        }
+    };
+    let area = origin.resident_area().unwrap().clone();
+    let mut inputs = vec![input.clone(), input];
+    let purposes = vec![
+        SelectedSendCopyRole::PayloadLitopt,
+        SelectedSendCopyRole::Ordinary,
+    ];
+    let mut session = owner
+        .start_selected_owned_send_preparation(&domain.lease, &mut inputs, purposes.clone())
+        .unwrap();
+    let (unchanged, mut observation) =
+        finish_selected_owned_for_test(&mut owner, &domain.lease, &mut session);
+    assert_eq!(observation.role_words(0), Some(3));
+    assert_eq!(observation.role_words(1), Some(7));
+    for value in &unchanged {
+        assert_eq!(
+            value
+                .clone_persistent_root_for_semantics()
+                .fragment_root()
+                .unwrap()
+                .fragment_identity(),
+            original_identity
+        );
+    }
+    assert_eq!(area.outstanding_admissions(), 0);
+    drop(observation.try_admit_literal_areas().unwrap());
+    session.into_cancellation().retire().unwrap();
+    area.close_admission();
+    assert!(matches!(
+        observation.try_admit_literal_areas(),
+        Err(SelectedSendLiteralAdmissionFailure::NeedsReprice)
+    ));
+    let mut inputs = unchanged;
+    let mut session = owner
+        .start_selected_owned_send_preparation(&domain.lease, &mut inputs, purposes)
+        .unwrap();
+    // Immutable source work survives actual owner collections without restarting.
+    let mut pending_steps = 0;
+    loop {
+        let step = owner.advance_fragment_root_batch_detach(&domain.lease, &mut session);
+        assert!(step.work_performed <= 1);
+        assert_eq!(area.outstanding_admissions(), 0);
+        if step.result.unwrap() == RegionSetFragmentDetachProgress::Ready {
+            break;
+        }
+        pending_steps += 1;
+        if pending_steps % 17 == 0 {
+            owner
+                .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut [])
+                .unwrap();
+        }
+        assert!(pending_steps < 10_000);
+    }
+    let (output, mut repriced) = owner
+        .finish_selected_owned_send_preparation(&domain.lease, &mut session)
+        .result
+        .unwrap();
+    assert_eq!(output.len(), 2);
+    assert_eq!(repriced.role_words(0), Some(7));
+    assert_eq!(repriced.role_words(1), Some(7));
+    drop(repriced.try_admit_literal_areas().unwrap());
+    let replacement = output[0].clone_persistent_root_for_semantics();
+    let edge = replacement.fragment_root().unwrap();
+    assert_ne!(edge.fragment_identity(), original_identity);
+    assert_eq!(
+        output[1]
+            .clone_persistent_root_for_semantics()
+            .fragment_root()
+            .unwrap()
+            .fragment_identity(),
+        edge.fragment_identity()
+    );
+    let backing = edge.projection().unwrap().0;
+    let object = edge.resolve().unwrap();
+    let left = backing.object_fields(object).unwrap()[0];
+    assert_eq!(
+        left,
+        backing.object_fields(object).unwrap()[1],
+        "replacement keeps the shared literal child"
+    );
+    let DecodedFragmentStorageWord::Local(left) = left.decode().unwrap() else {
+        panic!("copied child remains a real local tuple")
+    };
+    let child = backing.resolve_reference(left).unwrap();
+    assert!(
+        matches!(edge.literal_copy_origin_step(child, 0), Some(None)),
+        "the replacement no longer depends on the retired Area"
+    );
+    assert_eq!(
+        backing.object_fields(child).unwrap()[0].decode().unwrap(),
+        DecodedFragmentStorageWord::Small(0)
+    );
+    assert_eq!(original_edge.fragment_identity(), original_identity);
+    session.into_cancellation().retire().unwrap();
+    owner.close();
+}
+
+#[test]
+fn selected_owned_send_keeps_live_map_origins_and_export_fun_during_replacement() {
+    for pairs in [4, 128] {
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let mut literal_roots = Vec::new();
+        let mut areas = Vec::new();
+        for value in [
+            EtfTerm::Tuple(vec![EtfTerm::SmallInteger(31)]),
+            EtfTerm::Map(
+                (0..pairs)
+                    .map(|index| (EtfTerm::Integer(index), EtfTerm::Integer(index + 1)))
+                    .collect(),
+            ),
+        ] {
+            let cohort = domain
+                .lease
+                .activate_module_literal_image(
+                    &[ModuleLiteralInput::etf(&value)],
+                    module_literal_activation_identity(),
+                    |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                )
+                .unwrap();
+            let area = cohort.resident_literal_area().unwrap().clone();
+            area.enable_admission().unwrap();
+            let installed = owner
+                .install_prepared_same_vm_module_literal_batch(
+                    &domain.lease,
+                    literal_roots.clone().into_boxed_slice(),
+                    prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+                    RegionSetFragmentInstallVHeapBase::default(),
+                )
+                .unwrap();
+            if let Some(rewritten) = installed.rewritten_existing_roots {
+                literal_roots = rewritten.into_vec();
+            }
+            literal_roots.push(installed.exported_roots[0]);
+            areas.push(area);
+        }
+        let map_words = owner
+            .with_term_ref(&domain.lease, literal_roots[1], |term| {
+                term.flat_copy_words()
+            })
+            .unwrap()
+            .unwrap() as usize;
+        let plan = PreparedTermBuildPlan::build(2, |builder, roots| {
+            let retired = builder.existing(roots.get(0).unwrap())?;
+            let live_map = builder.existing(roots.get(1).unwrap())?;
+            let fun = builder.external_fun(Atom::known("erlang"), Atom::known("self"), 0)?;
+            let result = builder.tuple(&[retired, live_map, fun, fun])?;
+            builder.select_result(result)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            TermBuildRootMap::from_complete_inventory_ordinals(2, Box::new([0, 1])).unwrap(),
+        )
+        .unwrap();
+        let root = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                literal_roots.into_boxed_slice(),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap()
+            .exported_root;
+        let input = owner
+            .detach_fragment_root_batch_for_test(&domain.lease, &[root])
+            .result
+            .unwrap()
+            .fragment
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        areas[0].close_admission();
+        for inline_payload in [false, true] {
+            let mut inputs = vec![
+                if inline_payload {
+                    OwnedTerm::portable_small(9).unwrap()
+                } else {
+                    input.clone()
+                },
+                input.clone(),
+            ];
+            let mut session = owner
+                .start_selected_owned_send_preparation(
+                    &domain.lease,
+                    &mut inputs,
+                    vec![
+                        SelectedSendCopyRole::PayloadLitopt,
+                        SelectedSendCopyRole::Ordinary,
+                    ],
+                )
+                .unwrap();
+            let (output, mut observation) =
+                finish_selected_owned_for_test(&mut owner, &domain.lease, &mut session);
+            assert_eq!(output.len(), 2);
+            assert_eq!(
+                observation.role_words(0),
+                Some(if inline_payload { 0 } else { 7 })
+            );
+            assert_eq!(observation.role_words(1), Some(11 + map_words));
+            if inline_payload {
+                assert_eq!(output[0].as_portable_small(), Some(9));
+            }
+            assert_eq!(areas[1].outstanding_admissions(), 0);
+            let claims = observation.try_admit_literal_areas().unwrap();
+            assert_eq!(areas[0].outstanding_admissions(), 0);
+            assert_eq!(areas[1].outstanding_admissions(), 1);
+            drop(claims);
+            let root = output[1].clone_persistent_root_for_semantics();
+            let edge = root.fragment_root().unwrap();
+            let (backing, root) = edge.projection().unwrap();
+            let fields = backing.object_fields(root).unwrap();
+            assert_eq!(fields[2], fields[3]);
+            let child = |word: FragmentStorageWord| {
+                let DecodedFragmentStorageWord::Local(reference) = word.decode().unwrap() else {
+                    panic!("tuple child remains compound")
+                };
+                backing.resolve_reference(reference).unwrap()
+            };
+            assert_eq!(
+                backing.fun_projection(child(fields[2])).unwrap().carrier,
+                FunCarrier::GlobalExport,
+                "owning replacement preserves global literal funs"
+            );
+            assert!(matches!(
+                edge.literal_copy_origin_step(child(fields[0]), 0),
+                Some(None) | None
+            ));
+            let live_map = child(fields[1]);
+            let mut origin_index = 0;
+            loop {
+                match edge.literal_copy_origin_step(live_map, origin_index) {
+                    Some(Some((origin, _))) => {
+                        assert!(origin.matches_literal_area(&areas[1]));
+                        break;
+                    }
+                    Some(None) => panic!("live map keeps its actual origin"),
+                    None => origin_index += 1,
+                }
+            }
+            session.into_cancellation().retire().unwrap();
+        }
+        owner.close();
+    }
+}
+
+#[test]
+fn selected_owned_send_prices_local_reference_shells_at_send_cutoff() {
+    let domain = Domain::new();
+    let reference = domain.vm.mint_ref_words(&[41, 43, 47]).unwrap();
+    let reference_words = reference.beam_heap_words() as usize;
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let reference = builder.reference(reference.clone())?;
+        let result = builder.tuple(&[reference; 15])?;
+        builder.select_result(result)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let root = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
+    let value = owner
+        .detach_fragment_root_batch_for_test(&domain.lease, &[root])
+        .result
+        .unwrap()
+        .fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let mut inputs = vec![value.clone(), value];
+    let mut session = owner
+        .start_selected_owned_send_preparation(
+            &domain.lease,
+            &mut inputs,
+            vec![
+                SelectedSendCopyRole::PayloadLitopt,
+                SelectedSendCopyRole::Ordinary,
+            ],
+        )
+        .unwrap();
+    let (output, observation) =
+        finish_selected_owned_for_test(&mut owner, &domain.lease, &mut session);
+    assert_eq!(output.len(), 2);
+    let expected = 16 + 15 * reference_words;
+    assert_eq!(expected, 61);
+    assert_eq!(observation.role_words(0), Some(expected));
+    assert_eq!(observation.role_words(1), Some(expected));
+    assert!(
+        expected <= 64,
+        "physical Fragment ID words cannot trigger a send fee"
+    );
+    session.into_cancellation().retire().unwrap();
+    owner.close();
+}
