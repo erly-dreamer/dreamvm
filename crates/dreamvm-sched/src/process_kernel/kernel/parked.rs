@@ -1779,17 +1779,23 @@ impl ProcessKernel {
                 return Err(SelectedSystemTaskService::Retry);
             };
             if let Some(pending) = initial {
-                let mut seat = Vec::new();
-                if seat.try_reserve_exact(1).is_err() {
-                    let _ = lease.restore_origin();
-                    return Err(SelectedSystemTaskService::Retry);
-                }
-                seat.push(Some(PendingGc::SystemTask(pending)));
-                let seat: crate::run_loop::GcRetrySeat = seat
-                    .into_boxed_slice()
-                    .try_into()
-                    .unwrap_or_else(|_| unreachable!("one admitted GC seat"));
-                assert!(lease.body().pending_gc.is_none());
+                let mut seat = match lease.body_mut().pending_gc.take() {
+                    Some(seat) => seat,
+                    None => {
+                        let mut values = Vec::new();
+                        if values.try_reserve_exact(1).is_err() {
+                            let _ = lease.restore_origin();
+                            return Err(SelectedSystemTaskService::Retry);
+                        }
+                        values.push(None);
+                        values
+                            .into_boxed_slice()
+                            .try_into()
+                            .unwrap_or_else(|_| unreachable!("one admitted GC seat"))
+                    }
+                };
+                assert!(seat[0].is_none(), "the original GC seat is empty");
+                seat[0] = Some(PendingGc::SystemTask(pending));
                 lease.body_mut().pending_gc = Some(seat);
             }
             lease
