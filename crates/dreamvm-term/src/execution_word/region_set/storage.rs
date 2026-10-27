@@ -20611,33 +20611,9 @@ fn advance_region_set_detach_traversal(
 }
 
 // The table is invocation-local and leaves discovery order and the trace index intact.
-fn detach_literal_origin_coordinate(
-    source: &LiveB5Source<'_>,
-    origin: &ResidentLiteralOrigin,
-) -> Option<RegionSetDetachCoordinate> {
-    Some(match origin.word.decode().ok()? {
-        DecodedExecutionWord::Direct(reference) => {
-            let (space, index, _) = source
-                .direct_coordinate(reference, RelocationWordLocation::Root(0))
-                .ok()?;
-            RegionSetDetachCoordinate::Direct { space, index }
-        }
-        DecodedExecutionWord::External(reference) => {
-            source
-                .validate_external(reference, RelocationWordLocation::Root(0))
-                .ok()?;
-            let slot_index = usize::try_from(reference.owner_slot() - 1).ok()?;
-            let (slot, _, _) = source.record_pointer(slot_index).ok()?;
-            RegionSetDetachCoordinate::descriptor(slot_index, slot.generation, reference)
-        }
-        _ => return None,
-    })
-}
-
 fn detached_literal_origin_candidate(
     source: &LiveB5Source<'_>,
     node: &RegionSetDetachNode,
-    legacy: Option<&ResidentLiteralOrigin>,
 ) -> Result<
     Option<(ImmutableLiteralSourceOrigin, ResolvedFragmentRoot)>,
     RegionSetFragmentDetachRejection,
@@ -20683,7 +20659,7 @@ fn detached_literal_origin_candidate(
             return Ok(Some((origin, source_root)));
         }
     }
-    Ok(legacy.map(|entry| (entry.origin.clone(), entry.source_root)))
+    Ok(None)
 }
 
 #[cfg(test)]

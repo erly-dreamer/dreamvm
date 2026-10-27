@@ -49,9 +49,6 @@ pub(super) enum RegionSetDetachOutputProgress {
 enum OutputPhase {
     Literals,
     Geometry(usize),
-    ReserveOrigins,
-    InitializeOrigins,
-    SelectOrigins(usize),
     CountOrigins(usize),
     ReserveLiteralOrigins,
     LiteralOrigins(usize),
@@ -73,15 +70,12 @@ pub(super) struct RegionSetDetachOutputPreparation {
     literal_copy: Option<persistent_literal_copy::PersistentLiteralCopyPreparation>,
     literal_bindings: Option<persistent_literal_copy::PersistentLiteralBindings>,
     phase: OutputPhase,
-    resume_after_origins: Option<OutputPhase>,
     faults: RegionSetFragmentDetachFaultSelector,
     root_count: usize,
     word_count: usize,
     object_count: usize,
     origin_count: usize,
     literal_selection_peak: usize,
-    selected_origins: BuildVec<Option<usize>>,
-    single_origin: Option<usize>,
     literal_origins: BuildVec<DetachedModuleLiteralOrigin>,
     words: BuildVec<FragmentStorageWord>,
     starts: BuildVec<FragmentObjectStart>,
@@ -109,15 +103,12 @@ impl RegionSetDetachOutputPreparation {
             traversal: Some(traversal),
             literal_bindings: None,
             phase: OutputPhase::Literals,
-            resume_after_origins: None,
             faults,
             root_count,
             word_count: 0,
             object_count: 0,
             origin_count: 0,
             literal_selection_peak: 0,
-            selected_origins: BuildVec::new_in(allocator.clone()),
-            single_origin: None,
             literal_origins: BuildVec::new_in(allocator.clone()),
             words: BuildVec::new_in(allocator.clone()),
             starts: BuildVec::new_in(allocator.clone()),
@@ -231,19 +222,6 @@ impl RegionSetDetachOutputPreparation {
                 }
             }
             OutputPhase::Geometry(_) | OutputPhase::Complete => {}
-            OutputPhase::ReserveOrigins
-            | OutputPhase::InitializeOrigins
-            | OutputPhase::SelectOrigins(_) => {
-                self.phase = OutputPhase::ReserveOrigins;
-            }
-            phase @ (OutputPhase::CountOrigins(_)
-            | OutputPhase::ReserveLiteralOrigins
-            | OutputPhase::LiteralOrigins(_)) => {
-                if self.resume_after_origins.is_none() {
-                    self.resume_after_origins = Some(phase);
-                }
-                self.phase = OutputPhase::ReserveOrigins;
-            }
             _ => {}
         }
     }
@@ -323,59 +301,7 @@ impl RegionSetDetachOutputPreparation {
                         .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
                     self.phase = OutputPhase::Geometry(index + 1);
                 } else {
-                    self.phase = OutputPhase::ReserveOrigins;
-                }
-            }
-            OutputPhase::ReserveOrigins => {
-                self.selected_origins.clear();
-                self.single_origin = None;
-                if !traversal.copy_literals
-                    && traversal.nodes.len() > 1
-                    && let RegionSetDetachSource::Resident(resident) = source
-                    && !resident.literal_origins.is_empty()
-                {
-                    self.faults.check(
-                        RegionSetFragmentDetachFaultPoint::LiteralOriginSelectionAllocation,
-                    )?;
-                    self.selected_origins
-                        .try_reserve_exact(traversal.nodes.len())
-                        .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
-                }
-                self.phase = OutputPhase::InitializeOrigins;
-            }
-            OutputPhase::InitializeOrigins => {
-                let enabled = !traversal.copy_literals
-                    && traversal.nodes.len() > 1
-                    && matches!(source, RegionSetDetachSource::Resident(resident) if !resident.literal_origins.is_empty());
-                if enabled && self.selected_origins.len() < traversal.nodes.len() {
-                    self.selected_origins.push(None);
-                } else {
-                    self.phase = OutputPhase::SelectOrigins(0);
-                }
-            }
-            OutputPhase::SelectOrigins(index) => {
-                if !traversal.copy_literals
-                    && let RegionSetDetachSource::Resident(resident) = source
-                    && let Some(origin) = resident.literal_origins.get(index)
-                {
-                    if let Some(ordinal) = detach_literal_origin_coordinate(resident, origin)
-                        .and_then(|coordinate| traversal.index.get(&coordinate))
-                        .copied()
-                        && traversal.nodes[ordinal].selection.resident_word().ok()
-                            == Some(origin.word)
-                    {
-                        if traversal.nodes.len() == 1 {
-                            self.single_origin.get_or_insert(index);
-                        } else {
-                            self.selected_origins[ordinal].get_or_insert(index);
-                        }
-                    }
-                    self.phase = OutputPhase::SelectOrigins(index + 1);
-                } else {
-                    self.phase = self
-                        .resume_after_origins
-                        .take()
-                        .unwrap_or(OutputPhase::CountOrigins(0));
+                    self.phase = OutputPhase::CountOrigins(0);
                 }
             }
             OutputPhase::CountOrigins(index) => {
@@ -385,13 +311,7 @@ impl RegionSetDetachOutputPreparation {
                     let RegionSetDetachSource::Resident(resident) = source else {
                         return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
                     };
-                    let origin = selected_origin(
-                        resident,
-                        &self.selected_origins,
-                        self.single_origin,
-                        index,
-                    );
-                    if detached_literal_origin_candidate(resident, node, origin)?.is_some() {
+                    if detached_literal_origin_candidate(resident, node)?.is_some() {
                         self.origin_count = self
                             .origin_count
                             .checked_add(1)
@@ -423,14 +343,8 @@ impl RegionSetDetachOutputPreparation {
                     let RegionSetDetachSource::Resident(resident) = source else {
                         return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
                     };
-                    let origin = selected_origin(
-                        resident,
-                        &self.selected_origins,
-                        self.single_origin,
-                        index,
-                    );
                     if let Some((origin, source_root)) =
-                        detached_literal_origin_candidate(resident, node, origin)?
+                        detached_literal_origin_candidate(resident, node)?
                     {
                         if !origin.belongs_to_vm(vm) {
                             return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
@@ -457,17 +371,8 @@ impl RegionSetDetachOutputPreparation {
             OutputPhase::ReserveWords => {
                 self.literal_selection_peak =
                     detach_vec_payload_bytes::<RegionSetDetachNode>(traversal.nodes.capacity())?
-                        .checked_add(detach_vec_payload_bytes::<Option<usize>>(
-                            self.selected_origins.capacity(),
-                        )?)
-                        .and_then(|bytes| {
-                            bytes.checked_add(
-                                self.accounting.literal_origin_metadata_requested_bytes,
-                            )
-                        })
+                        .checked_add(self.accounting.literal_origin_metadata_requested_bytes)
                         .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
-                self.selected_origins = BuildVec::new_in(traversal.nodes.allocator().clone());
-                self.single_origin = None;
                 self.faults
                     .check(RegionSetFragmentDetachFaultPoint::WordBackingAllocation)?;
                 self.words
@@ -764,19 +669,6 @@ impl RegionSetDetachOutputPreparation {
         self.phase = OutputPhase::Complete;
         Ok(())
     }
-}
-
-fn selected_origin<'a>(
-    source: &'a LiveB5Source<'_>,
-    selected: &[Option<usize>],
-    single: Option<usize>,
-    ordinal: usize,
-) -> Option<&'a ResidentLiteralOrigin> {
-    source.literal_origins.get(if selected.is_empty() {
-        single?
-    } else {
-        selected[ordinal]?
-    })
 }
 
 fn detached_writable_carrier(

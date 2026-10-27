@@ -894,15 +894,6 @@ fn expand_message_graph(
     let mut starts = BuildVec::new_in(allocator.clone());
     let mut outputs = BuildVec::new_in(allocator.clone());
     let mut work: BuildVec<(ExecutionWord, usize, bool)> = BuildVec::new_in(allocator.clone());
-    // A literal-origin graph keeps its shared literal aliasing on the detached
-    // path. Origins are rare, so the sorted words are built only when present.
-    let mut literal_words: Vec<u64> = source
-        .literal_origins
-        .iter()
-        .map(|origin| origin.word.raw())
-        .collect();
-    literal_words.sort_unstable();
-    let is_literal = |word: ExecutionWord| literal_words.binary_search(&word.raw()).is_ok();
     outputs
         .try_reserve_exact(roots.len())
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -928,10 +919,10 @@ fn expand_message_graph(
         // A peer cannot reuse source coordinates, and copying here would
         // discard the literal origin needed by unread release. The detached
         // path retains that provenance and its admission transaction.
-        if !literal_reuse_payload && (literal_area || is_literal(word)) {
+        if !literal_reuse_payload && literal_area {
             return Ok(MessageExpansion::Unsupported);
         }
-        if reuse_literal && (literal_area || is_literal(word)) {
+        if reuse_literal && literal_area {
             existing_roots
                 .try_reserve(1)
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -1377,13 +1368,6 @@ impl RegionSetOwner {
                     }
                 }
                 if scalar {
-                    if source
-                        .literal_origins
-                        .iter()
-                        .any(|origin| origin.word == *root)
-                    {
-                        return Ok(ScalarTupleCopyPreparation::Miss);
-                    }
                     let target = LiveB5Source::open_region_set_detach(self)
                         .map_err(map_term_build_relocation_rejection)?;
                     let Some(stage) =
@@ -1598,51 +1582,6 @@ impl RegionSetOwner {
                     | FragmentObjectShape::Ref
             )
         }) {
-            return Ok(callback(None));
-        }
-        // Coordinate qualification and hashing cost more than a short word
-        // scan. Keep that bounded scan for small graphs; above it, probe the
-        // existing trace index once per origin rather than once per node.
-        let has_literal = if traversal.nodes.len() < 128 {
-            traversal.nodes.iter().any(|node| {
-                source
-                    .literal_origins
-                    .iter()
-                    .any(|origin| node.selection.resident_word().ok() == Some(origin.word))
-            })
-        } else {
-            source.literal_origins.iter().any(|origin| {
-                (|| {
-                    let coordinate = match origin.word.decode().ok()? {
-                        DecodedExecutionWord::Direct(reference) => {
-                            let (space, index, _) = source
-                                .direct_coordinate(reference, RelocationWordLocation::Root(0))
-                                .ok()?;
-                            RegionSetDetachCoordinate::Direct { space, index }
-                        }
-                        DecodedExecutionWord::External(reference) => {
-                            source
-                                .validate_external(reference, RelocationWordLocation::Root(0))
-                                .ok()?;
-                            let slot_index = usize::try_from(reference.owner_slot() - 1).ok()?;
-                            let (slot, _, _) = source.record_pointer(slot_index).ok()?;
-                            RegionSetDetachCoordinate::descriptor(
-                                slot_index,
-                                slot.generation,
-                                reference,
-                            )
-                        }
-                        _ => return None,
-                    };
-                    let index = traversal.index.get(&coordinate)?;
-                    Some(
-                        traversal.nodes[*index].selection.resident_word().ok() == Some(origin.word),
-                    )
-                })()
-                .unwrap_or(false)
-            })
-        };
-        if has_literal {
             return Ok(callback(None));
         }
         let placement = HeapObjectPlacement::Heap;

@@ -21,13 +21,6 @@ impl RegionSetDetachNode {
         &self,
         source: &LiveB5Source<'_>,
     ) -> Result<bool, RegionSetFragmentDetachRejection> {
-        if source
-            .literal_origins
-            .iter()
-            .any(|origin| self.selection.resident_word().ok() == Some(origin.word))
-        {
-            return Ok(true);
-        }
         let RegionSetDetachCoordinate::Descriptor {
             slot_index,
             slot_generation,
