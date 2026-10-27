@@ -240,10 +240,9 @@ fn is_atom_named(t: &Term, name: &str) -> bool {
     matches!(t, Term::Atom(a) if a.as_str() == name)
 }
 
-/// An accepted foreign request yields with OTP's await_result continuation.
-/// Reply ingress may retain typed construction work before the answer is ready.
-/// The first executable requester slice must complete its tail return without
-/// parking an IO-style direct trap.
+/// A forced foreign query parks in OTP's await_result receive. Reply ingress
+/// may retain typed construction work before the answer is ready. The first
+/// executable requester slice completes its tail return without an IO trap.
 #[test]
 fn constructed_sibling_reply_returns_in_its_first_slice() {
     let (mut scheds, placement) = two_scheds();
@@ -253,10 +252,7 @@ fn constructed_sibling_reply_returns_in_its_first_slice() {
         .activate_portable_module(std::sync::Arc::new(module))
         .expect("activate same-slot process-info probe");
     let entry = scheds[SCHED_P]
-        .prepare_selected_direct_entry(
-            function,
-            &[Term::Pid(q.to_erly()), atom_term("registered_name")],
-        )
+        .prepare_selected_direct_entry(function, &[Term::Pid(q.to_erly()), atom_term("messages")])
         .expect("prepare same-slot probe arguments in the shared VM");
     let p = scheds[SCHED_P].spawn_activated_module(module, entry, SpawnOpts::default());
     placement.lock().unwrap().insert(
@@ -264,14 +260,31 @@ fn constructed_sibling_reply_returns_in_its_first_slice() {
         SCHED_P,
     );
 
-    let first = scheds[SCHED_P].run_one();
+    // `messages` forces OTP's signal path. Drive only the caller until the
+    // real helper has scanned its mailbox and parked at the receive boundary.
+    for _ in 0..DRIVE_BUDGET {
+        if scheds[SCHED_P].test_at_process_info_receive_boundary(&p) {
+            break;
+        }
+        let step = scheds[SCHED_P].run_one();
+        assert!(
+            !matches!(
+                step,
+                RunResult::Exception(_, _)
+                    | RunResult::Exited(_, _, _)
+                    | RunResult::NodeTerminated(_)
+                    | RunResult::HaltRequested(_)
+            ),
+            "the requester must reach its BEAM receive: {step:?}"
+        );
+        assert!(
+            !scheds[SCHED_P].test_has_parked_direct_process_bif_trap(&p),
+            "the request must not park a direct IO trap"
+        );
+    }
     assert!(
-        matches!(first, RunResult::Yielded(ref pid) if pid == &p),
-        "the accepted request must yield before entering await_result, got {first:?}"
-    );
-    assert_eq!(
-        scheds[SCHED_P].test_with_resident(&p, |process| process.status.clone()),
-        Some(dreamvm_process::ProcessStatus::Runnable)
+        scheds[SCHED_P].test_at_process_info_receive_boundary(&p),
+        "the original await_result receive must park before the sibling replies"
     );
     assert!(
         !scheds[SCHED_P].test_has_parked_direct_process_bif_trap(&p),
@@ -294,6 +307,10 @@ fn constructed_sibling_reply_returns_in_its_first_slice() {
     let mut reply_queued = false;
     for _ in 0..DRIVE_BUDGET {
         let step = scheds[SCHED_Q].run_one();
+        assert!(
+            !scheds[SCHED_P].test_has_parked_direct_process_bif_trap(&p),
+            "the sibling reply must not park a direct IO trap"
+        );
         assert!(
             !matches!(
                 step,
@@ -357,11 +374,16 @@ fn constructed_sibling_reply_returns_in_its_first_slice() {
     // Exit publication detaches the completed resident result through its
     // existing inventory transaction after execution has already returned.
     for _ in 0..DRIVE_BUDGET {
-        match scheds[SCHED_P].run_one() {
+        let step = scheds[SCHED_P].run_one();
+        assert!(
+            !scheds[SCHED_P].test_has_parked_direct_process_bif_trap(&p),
+            "tail return publication must not park a direct IO trap"
+        );
+        match step {
             RunResult::Exited(pid, _, value) if pid == p => {
                 assert_eq!(
                     dreamvm_etf::owned_to_etf(value).expect("project same-slot reply"),
-                    Term::Nil
+                    Term::Tuple(vec![atom_term("messages"), Term::Nil])
                 );
                 return;
             }
@@ -371,7 +393,7 @@ fn constructed_sibling_reply_returns_in_its_first_slice() {
             _ => {}
         }
     }
-    panic!("same-slot reply did not publish its completed nil return within the driver budget");
+    panic!("same-slot reply did not publish its completed return within the driver budget");
 }
 
 /// `process_info(SiblingPid, status)` from sched 0 for a live receiver on sched 1
