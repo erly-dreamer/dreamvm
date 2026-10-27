@@ -25,8 +25,11 @@ pairs(I, Size, _) when I > Size -> [];
 pairs(I, Size, Kind) -> [{key(I, Kind), value(I, Kind)} | pairs(I + 1, Size, Kind)].
 key(I, inline) -> I;
 key(I, scalar) -> I;
-key(1, collision) -> <<0:64, 0:64>>;
-key(2, collision) -> <<1:64, 13273473002673812088:64>>;
+%% Distinct 256-bit binaries with the same complete canonical hash.
+key(1, collision) -> <<0:256>>;
+key(2, collision) ->
+    <<1:64/little, 0:64/little, 16#a382696e96ea7ebf:64/little,
+      16#613e85a9e8da4a3d:64/little>>;
 key(I, collision) -> <<2:64, I:64>>;
 key(I, compound) -> {key, [I, I + 1], <<I:32>>}.
 value(I, inline) -> I;

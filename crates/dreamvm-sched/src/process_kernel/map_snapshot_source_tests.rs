@@ -169,10 +169,11 @@ fn check_partition_and_appends(
                         )));
                     }
                     if keys == "collision" {
-                        let a = [0_u8; 16];
-                        let mut b = [0_u8; 16];
-                        b[..8].copy_from_slice(&1_u64.to_be_bytes());
-                        b[8..].copy_from_slice(&13273473002673812088_u64.to_be_bytes());
+                        let a = [0_u8; 32];
+                        let mut b = [0_u8; 32];
+                        b[..8].copy_from_slice(&1_u64.to_le_bytes());
+                        b[16..24].copy_from_slice(&0xa382_696e_96ea_7ebf_u64.to_le_bytes());
+                        b[24..].copy_from_slice(&0x613e_85a9_e8da_4a3d_u64.to_le_bytes());
                         assert!(matches!(
                             map.snapshot_binary_map_key_pair(&a, &b, 0),
                             Err(dreamvm_term::RegionSetMapLookupRejection::Limit { .. })

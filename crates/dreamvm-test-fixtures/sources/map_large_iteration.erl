@@ -112,11 +112,11 @@ iterator_ordered_point() ->
 ordered_point_key(I) ->
     {I, maps:from_list([{J, {nested, I, J}} || J <- lists:seq(1, 128)])}.
 
-%% These distinct binaries share DREAM's full retained-root hash. This is
-%% not a claim about OTP's internal hash or packed iterator coordinates.
+%% These distinct binaries share the full canonical retained-root hash.
 iterator_binary_pair() ->
-    A = <<0:64, 0:64>>,
-    B = <<1:64, 13273473002673812088:64>>,
+    A = <<0:256>>,
+    B = <<1:64/little, 0:64/little, 16#a382696e96ea7ebf:64/little,
+          16#613e85a9e8da4a3d:64/little>>,
     Pairs = [{A, first_binary}, {B, second_binary} |
              [{I, {value, I}} || I <- lists:seq(1, 38)]],
     Expected = lists:sort(Pairs),
