@@ -243,7 +243,7 @@ impl PreparedSelectedSendAdmission {
         })
     }
 
-    pub(crate) fn into_containment(mut self) -> PreparedRunningProcessBifContainment {
+    pub(crate) fn take_containment(&mut self) -> PreparedRunningProcessBifContainment {
         assert_eq!(
             self.containment.len(),
             1,
@@ -252,6 +252,25 @@ impl PreparedSelectedSendAdmission {
         self.containment
             .pop()
             .expect("the sole containment is consumed once")
+    }
+
+    pub(crate) fn restore_containment(
+        &mut self,
+        containment: PreparedRunningProcessBifContainment,
+    ) {
+        assert!(self.containment.is_empty());
+        assert!(self.containment.capacity() >= 1);
+        self.containment.push(containment);
+    }
+
+    pub(crate) fn retain_for_retry(
+        mut admission: Option<Self>,
+        containment: PreparedRunningProcessBifContainment,
+    ) -> Option<Self> {
+        if let Some(admission) = &mut admission {
+            admission.restore_containment(containment);
+        }
+        admission
     }
 }
 

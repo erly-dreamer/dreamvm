@@ -4706,6 +4706,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
             if needs_callback_loan
                 || matches!(payload, PendingResidentSendPayload::ChannelAlias { .. })
+                || (seq_trace.is_some()
+                    && matches!(
+                        (&completion, &payload),
+                        (
+                            crate::task::PendingResidentSendCompletion::Beam(_),
+                            PendingResidentSendPayload::Ready(..)
+                                | PendingResidentSendPayload::SelfReady(..)
+                        )
+                    ))
             {
                 match PreparedSelectedSendAdmission::try_new(containment) {
                     Ok(prepared) => admission = Some(prepared),
@@ -4842,9 +4851,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 },
             );
         }
-        let mut postpublication_containment = admission
-            .take()
-            .map(PreparedSelectedSendAdmission::into_containment)
+        let mut retained_admission = admission.take();
+        let mut postpublication_containment = retained_admission
+            .as_mut()
+            .map(PreparedSelectedSendAdmission::take_containment)
             .or(local_containment)
             .expect("the exact local or retained containment precedes publication");
 
@@ -4852,10 +4862,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if matches!(payload, PendingResidentSendPayload::DeadSource(_)) {
             let mut retired = Vec::new();
             if retired.try_reserve_exact(1).is_err() {
-                drop(postpublication_containment);
                 return RunningResidentSendSettlement::Retry(
                     crate::task::PendingResidentSend::Prepared {
-                        admission: None,
+                        admission: PreparedSelectedSendAdmission::retain_for_retry(
+                            retained_admission,
+                            postpublication_containment,
+                        ),
                         completion,
                         ordinary,
                         seq_trace,
@@ -4877,10 +4889,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             match self.context.prepare_message_pending_monitor(delivery) {
                 Ok(reference) => reference,
                 Err(()) => {
-                    drop(postpublication_containment);
                     return RunningResidentSendSettlement::Retry(
                         crate::task::PendingResidentSend::Prepared {
-                            admission: None,
+                            admission: PreparedSelectedSendAdmission::retain_for_retry(
+                                retained_admission,
+                                postpublication_containment,
+                            ),
                             completion,
                             ordinary,
                             seq_trace,
@@ -4893,10 +4907,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             None
         };
         if !Self::begin_request_send_publication(task, &completion) {
-            drop(postpublication_containment);
             return RunningResidentSendSettlement::Retry(
                 crate::task::PendingResidentSend::Prepared {
-                    admission: None,
+                    admission: PreparedSelectedSendAdmission::retain_for_retry(
+                        retained_admission,
+                        postpublication_containment,
+                    ),
                     completion,
                     ordinary,
                     seq_trace,
@@ -4976,10 +4992,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
         if self_shared && self_delivery_retirement.is_empty() {
             if self_delivery_retirement.try_reserve_exact(1).is_err() {
-                drop(postpublication_containment);
                 return RunningResidentSendSettlement::Retry(
                     crate::task::PendingResidentSend::Prepared {
-                        admission: None,
+                        admission: PreparedSelectedSendAdmission::retain_for_retry(
+                            retained_admission,
+                            postpublication_containment,
+                        ),
                         completion,
                         ordinary,
                         seq_trace,
@@ -5022,10 +5040,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if self_shared {
                     payload = PendingResidentSendPayload::SelfReady(self_delivery_retirement);
                 }
-                drop(postpublication_containment);
+
                 return RunningResidentSendSettlement::Retry(
                     crate::task::PendingResidentSend::Prepared {
-                        admission: None,
+                        admission: PreparedSelectedSendAdmission::retain_for_retry(
+                            retained_admission,
+                            postpublication_containment,
+                        ),
                         completion,
                         ordinary,
                         seq_trace,
@@ -5109,10 +5130,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             payload =
                                 PendingResidentSendPayload::SelfReady(self_delivery_retirement);
                         }
-                        drop(postpublication_containment);
+
                         return RunningResidentSendSettlement::Retry(
                             crate::task::PendingResidentSend::Prepared {
-                                admission: None,
+                                admission: PreparedSelectedSendAdmission::retain_for_retry(
+                                    retained_admission,
+                                    postpublication_containment,
+                                ),
                                 completion,
                                 ordinary: Default::default(),
                                 seq_trace,
@@ -5215,10 +5239,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 // make progress before the same rooted send retries.
                 let _ = self.context.prepare_general_service(&sender);
                 payload = PendingResidentSendPayload::SelfReady(self_delivery_retirement);
-                drop(postpublication_containment);
+
                 return RunningResidentSendSettlement::Retry(
                     crate::task::PendingResidentSend::Prepared {
-                        admission: None,
+                        admission: PreparedSelectedSendAdmission::retain_for_retry(
+                            retained_admission,
+                            postpublication_containment,
+                        ),
                         completion,
                         ordinary: Default::default(),
                         seq_trace: None,
@@ -5295,10 +5322,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             );
                             return RunningResidentSendSettlement::Fatal(failure);
                         }
-                        drop(postpublication_containment);
+
                         return RunningResidentSendSettlement::Retry(
                             crate::task::PendingResidentSend::Prepared {
-                                admission: None,
+                                admission: PreparedSelectedSendAdmission::retain_for_retry(
+                                    retained_admission,
+                                    postpublication_containment,
+                                ),
                                 completion,
                                 ordinary: Default::default(),
                                 seq_trace,
@@ -5311,10 +5341,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                     let observation = &mut copy_observation[0];
                     let Some(words) = observation.role_words(0) else {
-                        drop(postpublication_containment);
                         return RunningResidentSendSettlement::Retry(
                             crate::task::PendingResidentSend::Prepared {
-                                admission: None,
+                                admission: PreparedSelectedSendAdmission::retain_for_retry(
+                                    retained_admission,
+                                    postpublication_containment,
+                                ),
                                 completion,
                                 ordinary: Default::default(),
                                 seq_trace: None,
@@ -5343,10 +5375,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         // The alternate signal copies the five-element token
                         // tuple and its info-tuple slot as well as the label.
                         let Some(label_words) = observation.role_words(1) else {
-                            drop(postpublication_containment);
                             return RunningResidentSendSettlement::Retry(
                                 crate::task::PendingResidentSend::Prepared {
-                                    admission: None,
+                                    admission: PreparedSelectedSendAdmission::retain_for_retry(
+                                        retained_admission,
+                                        postpublication_containment,
+                                    ),
                                     completion,
                                     ordinary: Default::default(),
                                     seq_trace: None,
@@ -5404,10 +5438,57 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 .monitor_target_is_live(delivery.destination_pid());
                             if !dead {
                                 // The exact source and receipt survive a refusal.
-                                drop(postpublication_containment);
+
                                 return RunningResidentSendSettlement::Retry(
                                     crate::task::PendingResidentSend::Prepared {
-                                        admission: None,
+                                        admission: PreparedSelectedSendAdmission::retain_for_retry(
+                                            retained_admission,
+                                            postpublication_containment,
+                                        ),
+                                        completion,
+                                        ordinary: Default::default(),
+                                        seq_trace: None,
+                                        payload: PendingResidentSendPayload::Ready(
+                                            delivery,
+                                            copy_observation,
+                                        ),
+                                    },
+                                );
+                            }
+                            let off_heap = task
+                                .interp
+                                .selected_send_copy_acceptance(request)
+                                .expect("selected lookup state")
+                                .expect("the closed copy retains its accepted cell")
+                                .0
+                                .effective_off_heap();
+                            let qualified = match observation.try_admit_literal_areas() {
+                                Ok(_claims) => {
+                                    let debit =
+                                        crate::process_kernel::send::selected_message_copy_debit(
+                                            words,
+                                            alias.as_ref(),
+                                            priority,
+                                            off_heap,
+                                            true,
+                                        );
+                                    task.interp.settle_selected_send_copy(request, debit);
+                                    Ok(())
+                                }
+                                Err(error) => Err(error),
+                            };
+                            if matches!(
+                                qualified,
+                                Err(
+                                    dreamvm_term::SelectedSendLiteralAdmissionFailure::NeedsReprice
+                                )
+                            ) {
+                                return RunningResidentSendSettlement::Retry(
+                                    crate::task::PendingResidentSend::Prepared {
+                                        admission: PreparedSelectedSendAdmission::retain_for_retry(
+                                            retained_admission,
+                                            postpublication_containment,
+                                        ),
                                         completion,
                                         ordinary: Default::default(),
                                         seq_trace: None,
@@ -5425,21 +5506,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     retirement,
                                 ),
                             );
-                            let off_heap = task
-                                .interp
-                                .selected_send_copy_acceptance(request)
-                                .expect("selected lookup state")
-                                .expect("the closed copy retains its accepted cell")
-                                .0
-                                .effective_off_heap();
-                            let debit = crate::process_kernel::send::selected_message_copy_debit(
-                                words,
-                                alias.as_ref(),
-                                priority,
-                                off_heap,
-                                true,
-                            );
-                            task.interp.settle_selected_send_copy(request, debit);
+                            if qualified.is_err() {
+                                let failure = self.abort_selected_send_completion(
+                                    task,
+                                    &mut completion,
+                                    Failure::Detach,
+                                );
+                                return RunningResidentSendSettlement::Fatal(failure);
+                            }
                         }
                         Ok(Ok(_)) => {
                             assert!(
@@ -5491,10 +5565,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .context
                         .commit_message_with_pending_monitor(delivery, pending_monitor);
                     if let Ok(Err(delivery)) = committed {
-                        drop(postpublication_containment);
                         return RunningResidentSendSettlement::Retry(
                             crate::task::PendingResidentSend::Prepared {
-                                admission: None,
+                                admission: PreparedSelectedSendAdmission::retain_for_retry(
+                                    retained_admission,
+                                    postpublication_containment,
+                                ),
                                 completion,
                                 ordinary: Default::default(),
                                 seq_trace: None,
