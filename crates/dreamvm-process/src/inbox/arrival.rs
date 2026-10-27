@@ -1217,11 +1217,22 @@ pub enum OwnerLocalArrivalCommit {
 
 impl PreparedOwnerLocalArrivalBatch {
     pub(crate) fn set_selected_fragment_mode(&mut self, mode: InboxMessageDataMode) {
-        let message = self.batch.iter_mut().find_map(|entry| match entry {
-            StagedEntry::ResidentMessage(message) => Some(message),
-            _ => None,
-        }).expect("a selected local user send retains one message");
-        assert!(message.accepted_fragment_mode.replace(mode).is_none());
+        for entry in self.batch.iter_mut() {
+            match entry {
+                StagedEntry::ResidentMessage(message) => {
+                    assert!(message.accepted_fragment_mode.replace(mode).is_none());
+                    return;
+                }
+                StagedEntry::Signal(signal) => {
+                    if let StagedSignalKind::Resident(recipe) = &mut signal.0 {
+                        recipe.set_selected_alias_fragment_mode(mode);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("a selected local send retains its message or alias signal");
     }
 
     /// Recover the original single Link signal after an owner-local refusal.
@@ -2110,6 +2121,25 @@ pub(crate) struct PreparedResidentSignalCommit<'producer> {
 }
 
 impl PreparedResidentSignalCommit<'_> {
+    pub(crate) fn commit_selected_alias(
+        mut self,
+        route: &crate::ResolvedPidRoute,
+        accepted: &mut Option<InboxMessageDataMode>,
+    ) -> Option<ArrivalWakeClaim> {
+        assert!(accepted.is_none());
+        assert!(route.same_arrival_ingress(self.producer));
+        let mode = InboxMessageDataMode::from_off_heap(route.effective_mailbox_off_heap());
+        let batch = self.batch.as_mut().expect("an admission retains its source");
+        let recipe = batch.iter_mut().find_map(|entry| match entry {
+            StagedEntry::Signal(signal) => match &mut signal.0 {
+                StagedSignalKind::Resident(recipe) => Some(recipe),
+                _ => None,
+            },
+            _ => None,
+        }).expect("a selected alias retains its signal recipe");
+        recipe.set_selected_alias_fragment_mode(mode);
+        self.commit_with(|| *accepted = Some(mode))
+    }
     /// Restore the original allocation-complete signal after a revoked loan.
     /// The arrival lock is released before returning its unchanged source.
     pub(crate) fn into_uncommitted_signal(mut self) -> PreparedResidentSignalBatch {

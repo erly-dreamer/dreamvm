@@ -696,6 +696,7 @@ pub(super) struct ResidentSignalPublicationCredit {
     after_signal_count: usize,
     pub(super) final_state: InboxPublicationSnapshot,
     pub(super) literal_area_admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
+    pub(super) accepted_fragment_mode: Option<InboxMessageDataMode>,
 }
 
 #[derive(Debug)]
@@ -1333,10 +1334,12 @@ pub(super) fn restore_prevalidated_signal(
     roots: Option<ResidentSignalOwnedRoots>,
     target: PreparedSignalTarget,
 ) -> ResidentSignalPublicationRecipe {
+    let accepted_fragment_mode = credit.accepted_fragment_mode;
     drop(credit);
     ResidentSignalPublicationRecipe {
         roots,
         kind: target.into_recipe_kind(),
+        accepted_fragment_mode,
     }
 }
 
@@ -3584,6 +3587,7 @@ impl Inbox {
             after_signal_count,
             final_state,
             literal_area_admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default(),
+            accepted_fragment_mode: None,
         })
     }
 
@@ -4229,7 +4233,7 @@ impl Inbox {
         _placeholder: ExecutionWord,
         recipe: ResidentSignalPublicationRecipe,
     ) -> Result<PreparedResidentSignalPublication, ResidentSignalPublicationPreparationError> {
-        let credit = match self.reserve_signal_credit() {
+        let mut credit = match self.reserve_signal_credit() {
             Ok(credit) => credit,
             Err(SignalCreditReservationRejection::Reservation(rejection)) => {
                 return Err(ResidentSignalPublicationPreparationError::Reservation {
@@ -4247,6 +4251,7 @@ impl Inbox {
                 return Err(ResidentSignalPublicationPreparationError::CounterOverflow { recipe });
             }
         };
+        credit.accepted_fragment_mode = recipe.accepted_fragment_mode;
         recipe.retain_scalar_contract();
         let (roots, target) = recipe.into_prepared_signal();
         Ok(PreparedResidentSignalPublication {

@@ -8617,9 +8617,16 @@ impl Process {
                 materializes_message,
             )?;
         }
-        let data_mode = crate::InboxMessageDataMode::from_off_heap(
-            self.effective_message_queue_data_off_heap(),
-        );
+        let data_mode = self.rare_opt()
+            .and_then(|rare| rare.resident_signal_fold.as_ref())
+            .filter(|holder| holder.request == request)
+            .and_then(|holder| match &holder.signal {
+                ResidentSignalFoldSource::Staged(recipe) => recipe.accepted_fragment_mode,
+                ResidentSignalFoldSource::Resident(_) => None,
+            })
+            .unwrap_or_else(|| crate::InboxMessageDataMode::from_off_heap(
+                self.effective_message_queue_data_off_heap(),
+            ));
         self.inbox
             .reserve_resident_signal_fold_publication_with_data_mode(
                 request.generation,
@@ -8866,11 +8873,12 @@ impl Process {
             return Err(());
         };
         recipe.normalize_fold_roles()?;
+        let accepted_fragment_mode = recipe.accepted_fragment_mode;
         let has_trace_label = recipe.deferred_message_root_count() == 2;
         let monitor_flush = DeferredMonitorMessagePurpose::from_snapshot(&snapshot);
         // Allocate the sole builder before withdrawing any source or relationship.
         let mut builder = Box::new(DeferredSignalMessageBuilder {
-            selected_send: false,
+            selected_send: accepted_fragment_mode.is_some(),
             recipe: DeferredMessageRecipe::Signal(snapshot),
             roots: DeferredSignalMessageRoots::Owned {
                 roles: Vec::new(),
@@ -8914,7 +8922,7 @@ impl Process {
                     id,
                     DeferredMessageEntry {
                         builder,
-                        accepted_fragment_mode: None,
+                        accepted_fragment_mode,
                         receive_trace: trace,
                         monitor_flush,
                         resident_payload_root_offset: None,

@@ -8894,6 +8894,31 @@ pub fn commit_prepared_rootless_signal_delivery_with<O: ResidentOwner>(
     permit: Option<&dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
     sender_commit: impl FnOnce(&mut O),
 ) -> std::thread::Result<PreparedResidentLinkDeliveryCommit> {
+    commit_prepared_signal_delivery_inner(owner, delivery, permit, sender_commit, None)
+}
+
+/// Publish a selected alias and retain its exact accepted mode before wake.
+#[doc(hidden)]
+pub fn commit_selected_resident_alias_delivery(
+    owner: &mut impl ResidentOwner,
+    delivery: PreparedResidentSignalDelivery,
+    accepted_mode: &mut Option<crate::InboxMessageDataMode>,
+) -> std::thread::Result<Result<bool, PreparedResidentSignalDelivery>> {
+    use PreparedResidentLinkDeliveryCommit as Outcome;
+    let outcome = commit_prepared_signal_delivery_inner(owner, delivery, None, |_| {}, Some(accepted_mode))?;
+    Ok(match outcome {
+        Outcome::Settled => Ok(true),
+        Outcome::Rejected(delivery) | Outcome::Retry(delivery) | Outcome::Revoked(delivery) => Err(delivery),
+    })
+}
+
+fn commit_prepared_signal_delivery_inner<O: ResidentOwner>(
+    owner: &mut O,
+    delivery: PreparedResidentSignalDelivery,
+    permit: Option<&dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
+    sender_commit: impl FnOnce(&mut O),
+    mut accepted_mode: Option<&mut Option<crate::InboxMessageDataMode>>,
+) -> std::thread::Result<PreparedResidentLinkDeliveryCommit> {
     use PreparedResidentLinkDeliveryCommit as Outcome;
     let PreparedResidentSignalDelivery { route, batch } = delivery;
     assert!(
@@ -8936,16 +8961,12 @@ pub fn commit_prepared_rootless_signal_delivery_with<O: ResidentOwner>(
             let mut prepared = Some(prepared);
             let mut batch = Some(batch);
             let mut enqueue = || {
-                let result = owner.commit_prepared_owner_local_arrival(
-                    prepared
-                        .take()
-                        .expect("the original target Action was admitted"),
-                    batch
-                        .take()
-                        .expect("one original local link")
-                        .into_owner_local(),
-                    &mut storage,
-                );
+                let prepared = prepared.take().expect("the original target Action was admitted");
+                let batch = batch.take().expect("one original local signal").into_owner_local();
+                let result = match accepted_mode.as_deref_mut() {
+                    Some(accepted) => owner.commit_selected_owner_local_message_with(prepared, batch, &mut storage, || true, accepted),
+                    None => owner.commit_prepared_owner_local_arrival(prepared, batch, &mut storage),
+                };
                 if matches!(&result, Ok(crate::OwnerLocalArrivalCommit::Accepted)) {
                     publish(owner);
                 }
@@ -9000,7 +9021,11 @@ pub fn commit_prepared_rootless_signal_delivery_with<O: ResidentOwner>(
                 }
             };
             let mut enqueue = || {
-                let claim = commit.take().expect("one prepared link enqueue").commit();
+                let commit = commit.take().expect("one prepared signal enqueue");
+                let claim = match accepted_mode.as_deref_mut() {
+                    Some(accepted) => commit.commit_selected_alias(&route, accepted),
+                    None => commit.commit(),
+                };
                 publish(owner);
                 claim
             };
@@ -9105,7 +9130,11 @@ pub fn commit_prepared_rootless_signal_delivery_with<O: ResidentOwner>(
                 }
             };
             let mut enqueue = || {
-                let claim = commit.take().expect("one prepared link enqueue").commit();
+                let commit = commit.take().expect("one prepared signal enqueue");
+                let claim = match accepted_mode.as_deref_mut() {
+                    Some(accepted) => commit.commit_selected_alias(&route, accepted),
+                    None => commit.commit(),
+                };
                 publish(owner);
                 claim
             };

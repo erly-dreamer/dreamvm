@@ -799,6 +799,7 @@ impl ResidentOwnedSendPayload {
             metadata
         });
         ResidentSignalPublicationRecipe {
+            accepted_fragment_mode: None,
             roots: (!roots.is_empty()).then_some(ResidentSignalOwnedRoots::Batch(roots)),
             kind: ResidentSignalRecipeKind::Exit {
                 from,
@@ -834,6 +835,7 @@ impl ResidentOwnedSendPayload {
             }
         };
         ResidentSignalPublicationRecipe {
+            accepted_fragment_mode: None,
             roots: Some(ResidentSignalOwnedRoots::Batch(roots)),
             kind: ResidentSignalRecipeKind::AliasMessage {
                 alias,
