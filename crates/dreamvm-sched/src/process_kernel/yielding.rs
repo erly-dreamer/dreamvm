@@ -2469,7 +2469,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         root: dreamvm_error::YieldingRootId,
     ) -> Result<u64, dreamvm_error::YieldingResumeFailure> {
         #[cfg(test)]
-        yielding_slice_tests::observe_iterator_hash(self)?;
+        yielding_slice_tests::observe_iterator_hash(self);
         self.task
             .interp
             .resident_yielding_root_hash(self.heap_scope, root)

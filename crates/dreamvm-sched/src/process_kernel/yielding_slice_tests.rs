@@ -25,7 +25,6 @@ struct Probe {
     root_map_next_hash_calls: usize,
     root_route_calls: usize,
     root_equality_calls: usize,
-    root_refuse_hash_once: bool,
     root_refuse_route_once: bool,
     root_semantic_calls: usize,
     root_snapshots: usize,
@@ -95,9 +94,7 @@ pub(super) fn observe_printer_order(
     })
 }
 
-pub(super) fn observe_iterator_hash(
-    destination: &RunningYieldingResumeDestination<'_, '_>,
-) -> Result<(), YieldingResumeFailure> {
+pub(super) fn observe_iterator_hash(destination: &RunningYieldingResumeDestination<'_, '_>) {
     PROBE.with(|probe| {
         let mut probe = probe.borrow_mut();
         if probe.root_order_pid.as_ref() == Some(&destination.task.interp.pid) {
@@ -120,11 +117,7 @@ pub(super) fn observe_iterator_hash(
             {
                 probe.root_map_next_hash_calls += 1;
             }
-            if core::mem::take(&mut probe.root_refuse_hash_once) {
-                return Err(YieldingResumeFailure::Allocation);
-            }
         }
-        Ok(())
     })
 }
 
@@ -904,7 +897,12 @@ fn real_ordered_map_point_query_survives_gc_and_inventory_retry() {
 fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_once: bool) {
     let iterator = iterator_entry.is_some();
     let binary_pair = iterator_entry == Some("iterator_binary_pair");
-    let routed = iterator_entry == Some("iterator_routed_hybrid");
+    // Both map producers publish Direct nodes, so iterator admission consumes
+    // their stored routes rather than hashing the keys again.
+    let routed = matches!(
+        iterator_entry,
+        Some("iterator_routed_hybrid" | "iterator_nested_hybrid")
+    );
     let ordered_point = iterator_entry == Some("iterator_ordered_point");
     use erly_etf::Term;
     std::thread::Builder::new()
@@ -1022,14 +1020,12 @@ fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_
                                     probe.root_refuse_map_value_inventory_once = true;
                                 } else if routed {
                                     probe.root_refuse_route_once = refuse_order_once;
-                                } else if binary_pair {
-                                    // Construction is complete before this iterator snapshot.
-                                    // Only subsequent full-hash tie comparisons count.
-                                    probe.root_order_calls = 0;
-                                    probe.root_refuse_order_once = refuse_order_once;
-                                } else if iterator {
-                                    probe.root_refuse_hash_once = refuse_order_once;
                                 } else {
+                                    if binary_pair {
+                                        // Construction is complete before this iterator snapshot.
+                                        // Only subsequent full-hash tie comparisons count.
+                                        probe.root_order_calls = 0;
+                                    }
                                     probe.root_refuse_order_once = refuse_order_once;
                                 }
                             });
@@ -1144,7 +1140,6 @@ fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_
                     if !refuse_order_once && !ordered_point {
                         assert!(probe.root_order_calls > 0);
                     }
-                    assert!(!probe.root_refuse_hash_once);
                 } else {
                     assert!(probe.root_order_calls > 1000);
                 }
