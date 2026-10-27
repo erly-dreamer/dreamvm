@@ -328,7 +328,7 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
                 )))
             }
             LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(_))
-            | LiveSemanticObject::Store { .. } => Ok(None),
+            => Ok(None),
         }
     }
 
@@ -815,18 +815,6 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
     }
 
-    fn wrap_store_value(
-        descriptor: DescriptorReference,
-        value: SemanticValue<'_, PreparedSemanticObject>,
-    ) -> SemanticValue<'_, LiveSemanticObject> {
-        match value {
-            SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
-            SemanticValue::Object(object) => {
-                SemanticValue::Object(LiveSemanticObject::Store { descriptor, object })
-            }
-        }
-    }
-
     pub(super) fn word_value(
         &self,
         word: ExecutionWord,
@@ -1024,28 +1012,6 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
             }) => Ok(SemanticValue::Object(LiveSemanticObject::Resident(
                 LiveResidentSemanticObject::Descriptor(qualified),
             ))),
-            Err(B5ProjectionRejection::DetachedDescriptorRequiresTypedProjection {
-                kind: DescriptorRecordKind::HamtMap,
-            }) => {
-                let descriptor = self
-                    .owner
-                    .project_hamt_descriptor_in_source(qualified, Some(&self.source))
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                match &descriptor.semantic {
-                    HamtSemanticAuthority::Detached { .. } => {
-                        let (semantic, semantic_root) = descriptor.detached_semantic()?;
-                        Ok(Self::wrap_store_value(
-                            qualified,
-                            semantic.root_value_at(semantic_root)?,
-                        ))
-                    }
-                    HamtSemanticAuthority::Hybrid { .. } => {
-                        Ok(SemanticValue::Object(LiveSemanticObject::Resident(
-                            LiveResidentSemanticObject::Descriptor(qualified),
-                        )))
-                    }
-                }
-            }
             Err(_) => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
     }
@@ -1250,20 +1216,6 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
                     Ok(SemanticObjectHeader::Map {
                         pair_count: map.pair_count,
                         field_count: map.children.len(),
-                    })
-                }
-                DescriptorRecordKind::HamtMap => {
-                    let descriptor = self
-                        .owner
-                        .project_hamt_descriptor_in_source(reference, Some(&self.source))
-                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                    let pair_count = descriptor.logical_len()?;
-                    let field_count = pair_count
-                        .checked_mul(2)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    Ok(SemanticObjectHeader::Map {
-                        pair_count,
-                        field_count,
                     })
                 }
                 DescriptorRecordKind::ResidentNativeRecord => {
@@ -1880,18 +1832,6 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
             LiveSemanticObject::Resident(object) => {
                 self.word_value(self.resident_loader_field_word(object, index)?)
             }
-            LiveSemanticObject::Store { descriptor, object } => {
-                let descriptor_ref = descriptor;
-                let descriptor = self
-                    .owner
-                    .project_hamt_descriptor_in_source(descriptor, Some(&self.source))
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                let (semantic, semantic_root) = descriptor.detached_semantic()?;
-                Ok(Self::wrap_store_value(
-                    descriptor_ref,
-                    semantic.object_loader_field_value_at(semantic_root, object, index)?,
-                ))
-            }
         }
     }
 }
@@ -1909,14 +1849,6 @@ impl ExactMapKeySemanticSource for LiveRegionSemanticSource<'_> {
     ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
         match object {
             LiveSemanticObject::Resident(object) => self.resident_object_header(object),
-            LiveSemanticObject::Store { descriptor, object } => {
-                let descriptor = self
-                    .owner
-                    .project_hamt_descriptor_in_source(descriptor, Some(&self.source))
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                let (semantic, semantic_root) = descriptor.detached_semantic()?;
-                semantic.object_header_at(semantic_root, object)
-            }
         }
     }
 
@@ -1960,14 +1892,6 @@ impl ExactMapKeySemanticSource for LiveRegionSemanticSource<'_> {
                     .field_name_str(index)
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)
             }
-            LiveSemanticObject::Store { descriptor, object } => {
-                let descriptor = self
-                    .owner
-                    .project_hamt_descriptor_in_source(descriptor, Some(&self.source))
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                let (semantic, semantic_root) = descriptor.detached_semantic()?;
-                semantic.native_record_field_name_at(semantic_root, object, index)
-            }
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
     }
@@ -1980,18 +1904,6 @@ impl ExactMapKeySemanticSource for LiveRegionSemanticSource<'_> {
         match object {
             LiveSemanticObject::Resident(object) => {
                 self.word_value(self.resident_field_word(object, index)?)
-            }
-            LiveSemanticObject::Store { descriptor, object } => {
-                let descriptor_ref = descriptor;
-                let descriptor = self
-                    .owner
-                    .project_hamt_descriptor_in_source(descriptor, Some(&self.source))
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                let (semantic, semantic_root) = descriptor.detached_semantic()?;
-                Ok(Self::wrap_store_value(
-                    descriptor_ref,
-                    semantic.object_field_value_at(semantic_root, object, index)?,
-                ))
             }
         }
     }
@@ -2170,20 +2082,7 @@ impl<'source> SocketMessageSource<'source> {
                     }
                 });
             }
-            let qualified = LiveRegionSemanticSource::qualified_descriptor(
-                self.live.owner,
-                &self.live.source,
-                reference,
-            )?;
-            if qualified.kind == DescriptorRecordKind::HamtMap {
-                self.live
-                    .owner
-                    .project_hamt_descriptor(qualified)
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                return Ok(SemanticValue::Object(SocketMessageObject::Live(
-                    LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(qualified)),
-                )));
-            }
+
         }
         Ok(match self.live.word_value(word)? {
             SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
@@ -2191,25 +2090,6 @@ impl<'source> SocketMessageSource<'source> {
                 SemanticValue::Object(SocketMessageObject::Live(object))
             }
         })
-    }
-
-    pub(super) fn origin_value(
-        &self,
-        descriptor: &HamtDescriptor,
-        token: ResidentMapOriginToken,
-        role: ResidentMapOriginRole,
-    ) -> Result<SemanticValue<'_, SocketMessageObject<'source>>, PersistentMapRejection> {
-        let qualified = self
-            .live
-            .source
-            .qualify_resident_map_origin(descriptor, token, role, RelocationWordLocation::Root(0))
-            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-        self.word_value(
-            qualified
-                .descriptor
-                .child(qualified.offset)
-                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
-        )
     }
 
     pub(super) fn persistent_value(
@@ -2266,29 +2146,6 @@ impl<'source> ExactMapKeySemanticSource for SocketMessageSource<'source> {
             SocketMessageObject::Persistent(SocketPersistentObject::Map(store)) => {
                 Ok(store.semantic_hash_root_node())
             }
-            SocketMessageObject::Live(LiveSemanticObject::Store { descriptor, object }) => {
-                let descriptor = self
-                    .live
-                    .owner
-                    .project_hamt_descriptor_in_source(descriptor, Some(&self.live.source))
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                let (forest, root) = descriptor.detached_semantic()?;
-                forest.map_hash_node_at(root, object)
-            }
-            SocketMessageObject::Live(LiveSemanticObject::Resident(
-                LiveResidentSemanticObject::Descriptor(reference),
-            )) if reference.kind == DescriptorRecordKind::HamtMap => {
-                let descriptor = self
-                    .live
-                    .owner
-                    .project_hamt_descriptor_in_source(reference, Some(&self.live.source))
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                Ok(
-                    matches!(descriptor.semantic, HamtSemanticAuthority::Detached { .. })
-                        .then(|| descriptor.store.semantic_hash_root_node())
-                        .flatten(),
-                )
-            }
             _ => Ok(None),
         }
     }
@@ -2300,39 +2157,8 @@ impl<'source> ExactMapKeySemanticSource for SocketMessageSource<'source> {
         index: usize,
         role: OtpHashEntryRole,
     ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
-        if let SocketMessageObject::Live(LiveSemanticObject::Store { descriptor, object }) = map {
-            let descriptor_ref = descriptor;
-            let descriptor = self
-                .live
-                .owner
-                .project_hamt_descriptor_in_source(descriptor, Some(&self.live.source))
-                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-            let (forest, root) = descriptor.detached_semantic()?;
-            return Ok(
-                match forest.map_hash_entry_at(root, object, path, index, role)? {
-                    SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
-                    SemanticValue::Object(object) => SemanticValue::Object(
-                        SocketMessageObject::Live(LiveSemanticObject::Store {
-                            descriptor: descriptor_ref,
-                            object,
-                        }),
-                    ),
-                },
-            );
-        }
         let store = match map {
             SocketMessageObject::Persistent(SocketPersistentObject::Map(store)) => store,
-            SocketMessageObject::Live(LiveSemanticObject::Resident(
-                LiveResidentSemanticObject::Descriptor(reference),
-            )) if reference.kind == DescriptorRecordKind::HamtMap => {
-                let descriptor = self
-                    .live
-                    .owner
-                    .project_hamt_descriptor_in_source(reference, Some(&self.live.source))
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                descriptor.detached_semantic()?;
-                &descriptor.store
-            }
             _ => return Err(PersistentMapRejection::InvalidFragmentProjection),
         };
         let node = path.resolve(
@@ -2445,81 +2271,6 @@ impl<'source> ExactMapKeySemanticSource for SocketMessageSource<'source> {
                     }
                 })
             }
-            SocketMessageObject::Live(LiveSemanticObject::Resident(
-                LiveResidentSemanticObject::Descriptor(reference),
-            )) if reference.kind == DescriptorRecordKind::HamtMap => {
-                let descriptor = self
-                    .live
-                    .owner
-                    .project_hamt_descriptor(reference)
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                if matches!(descriptor.semantic, HamtSemanticAuthority::Detached { .. }) {
-                    let (forest, root) = descriptor.detached_semantic()?;
-                    let SemanticValue::Object(map) = forest.root_value_at(root)? else {
-                        return Err(PersistentMapRejection::InvalidFragmentProjection);
-                    };
-                    return Ok(match forest.object_field_value_at(root, map, index)? {
-                        SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
-                        SemanticValue::Object(object) => SemanticValue::Object(
-                            SocketMessageObject::Live(LiveSemanticObject::Store {
-                                descriptor: reference,
-                                object,
-                            }),
-                        ),
-                    });
-                }
-                let count = descriptor.logical_len()?;
-                if index
-                    >= count
-                        .checked_mul(2)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?
-                {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                }
-                let pair = index % count;
-                let base_count = descriptor.store.len();
-                if pair < base_count {
-                    let mut checkpoint = PersistentMapSnapshotCheckpoint::Initial;
-                    for selected_pair in 0..=pair {
-                        match descriptor.store.representation_snapshot_borrowed_entry(
-                            checkpoint,
-                            PersistentMapSnapshotDirection::Forward,
-                        )? {
-                            PersistentMapSnapshotBorrowedSelection::Selected {
-                                key,
-                                value,
-                                next_checkpoint,
-                                ..
-                            } => {
-                                if selected_pair == pair {
-                                    return self.persistent_value(if index < count {
-                                        key
-                                    } else {
-                                        value
-                                    });
-                                }
-                                checkpoint = next_checkpoint;
-                            }
-                            PersistentMapSnapshotBorrowedSelection::End { .. } => {
-                                return Err(PersistentMapRejection::InvalidFragmentProjection);
-                            }
-                        }
-                    }
-                    Err(PersistentMapRejection::InvalidFragmentProjection)
-                } else {
-                    let entry = descriptor
-                        .origins
-                        .entries()
-                        .nth(pair - base_count)
-                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                    let (token, role) = if index < count {
-                        (*entry.key(), ResidentMapOriginRole::Key)
-                    } else {
-                        (*entry.value(), ResidentMapOriginRole::Value)
-                    };
-                    self.origin_value(descriptor, token, role)
-                }
-            }
             SocketMessageObject::Live(LiveSemanticObject::Resident(object)) => {
                 self.word_value(self.live.resident_field_word(object, index)?)
             }
@@ -2548,75 +2299,6 @@ impl<'source> ExactMapKeySemanticSource for SocketMessageSource<'source> {
         ) -> Result<bool, PersistentMapRejection>,
     {
         match object {
-            SocketMessageObject::Live(LiveSemanticObject::Resident(
-                LiveResidentSemanticObject::Descriptor(reference),
-            )) if reference.kind == DescriptorRecordKind::HamtMap => {
-                let descriptor = self
-                    .live
-                    .owner
-                    .project_hamt_descriptor(reference)
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                if descriptor.logical_len()? != pair_count {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                }
-                let base_count = descriptor.store.len();
-                let mut pair = 0usize;
-                let mut checkpoint = PersistentMapSnapshotCheckpoint::Initial;
-                for _ in 0..base_count {
-                    let PersistentMapSnapshotBorrowedSelection::Selected {
-                        key,
-                        value,
-                        next_checkpoint,
-                        ..
-                    } = descriptor.store.representation_snapshot_borrowed_entry(
-                        checkpoint,
-                        PersistentMapSnapshotDirection::Forward,
-                    )?
-                    else {
-                        return Err(PersistentMapRejection::InvalidFragmentProjection);
-                    };
-                    if !visit(
-                        pair,
-                        self.persistent_value(key)?,
-                        self.persistent_value(value)?,
-                    )? {
-                        return Ok(false);
-                    }
-                    pair = pair
-                        .checked_add(1)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    checkpoint = next_checkpoint;
-                }
-                if !matches!(
-                    descriptor.store.representation_snapshot_borrowed_entry(
-                        checkpoint,
-                        PersistentMapSnapshotDirection::Forward,
-                    )?,
-                    PersistentMapSnapshotBorrowedSelection::End { .. }
-                ) {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                }
-                for entry in descriptor.origins.entries() {
-                    if !visit(
-                        pair,
-                        self.origin_value(descriptor, *entry.key(), ResidentMapOriginRole::Key)?,
-                        self.origin_value(
-                            descriptor,
-                            *entry.value(),
-                            ResidentMapOriginRole::Value,
-                        )?,
-                    )? {
-                        return Ok(false);
-                    }
-                    pair = pair
-                        .checked_add(1)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                }
-                if pair != pair_count {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                }
-                Ok(true)
-            }
             SocketMessageObject::Live(object) => {
                 self.live
                     .visit_map_pairs(object, pair_count, &mut |pair, key, value| {
@@ -2795,116 +2477,9 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
         }
     }
 
-    fn live_store_object(
-        &self,
-        role: usize,
-        object: PreparedSemanticObject,
-    ) -> Result<LiveSemanticObject, PersistentMapRejection> {
-        let LiveSemanticObject::Store { descriptor, .. } = self.live_root_object(role)? else {
-            return Err(PersistentMapRejection::InvalidFragmentProjection);
-        };
-        Ok(LiveSemanticObject::Store { descriptor, object })
-    }
-
-    fn hybrid_base_source(
-        &self,
-        role: usize,
-        pair: usize,
-        side: PreparedMapUpdateHybridEntrySide,
-    ) -> Result<
-        crate::execution_word::persistent_map_store::PreparedSemanticSource<'_>,
-        PersistentMapRejection,
-    > {
-        let word = self
-            .roots
-            .word(role)
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-        let descriptor = self
-            .source
-            .owner
-            .map_update_hamt_descriptor(word)
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-        let schedule = self
-            .map_schedule_indices
-            .get(&role)
-            .and_then(|index| self.map_schedules.get(*index))
-            .and_then(PreparedMapUpdateResidentMapScheduleIn::hybrid)
-            .filter(|schedule| {
-                schedule.parent_role == role
-                    && schedule.version.matches(descriptor)
-                    && schedule.state.entries_are_projectable()
-            })
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-        let PreparedMapUpdateHybridEntryCheckpoint::Base(checkpoint) = schedule
-            .entries
-            .get(pair)
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
-            .checkpoint
-        else {
-            return Err(PersistentMapRejection::InvalidFragmentProjection);
-        };
-        let selection = descriptor.store.representation_snapshot_borrowed_entry(
-            checkpoint,
-            PersistentMapSnapshotDirection::Forward,
-        )?;
-        let PersistentMapSnapshotBorrowedSelection::Selected {
-            key,
-            value,
-            checkpoint: observed,
-            ..
-        } = selection
-        else {
-            return Err(PersistentMapRejection::InvalidFragmentProjection);
-        };
-        if observed != checkpoint {
-            return Err(PersistentMapRejection::InvalidFragmentProjection);
-        }
-        let root = match side {
-            PreparedMapUpdateHybridEntrySide::Key => key,
-            PreparedMapUpdateHybridEntrySide::Value => value,
-        };
-        schedule
-            .bindings
-            .prepared_source(descriptor.semantic_plan(), root)
-    }
-
-    fn wrap_hybrid_base_value<'value>(
-        role: usize,
-        pair: usize,
-        side: PreparedMapUpdateHybridEntrySide,
-        value: SemanticValue<'value, PreparedSemanticObject>,
-    ) -> SemanticValue<'value, PreparedLexicalSemanticObjectLocus> {
-        match value {
-            SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
-            SemanticValue::Object(object) => {
-                SemanticValue::Object(PreparedLexicalSemanticObjectLocus::HybridBase {
-                    role,
-                    pair,
-                    side,
-                    object,
-                })
-            }
-        }
-    }
-
-    fn wrap_rooted_store_value<'value>(
-        role: usize,
-        value: SemanticValue<'value, PreparedSemanticObject>,
-    ) -> SemanticValue<'value, PreparedLexicalSemanticObjectLocus> {
-        match value {
-            SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
-            SemanticValue::Object(object) => {
-                SemanticValue::Object(PreparedLexicalSemanticObjectLocus::RootedStore {
-                    role,
-                    object,
-                })
-            }
-        }
-    }
-
     fn wrap_child_value<'value>(
         &'value self,
-        parent_role: usize,
+        _parent_role: usize,
         value: SemanticValue<'value, LiveSemanticObject>,
     ) -> Result<SemanticValue<'value, PreparedLexicalSemanticObjectLocus>, PersistentMapRejection>
     {
@@ -2915,12 +2490,7 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                     self.canonical_role(object)?,
                 )),
             ),
-            SemanticValue::Object(LiveSemanticObject::Store { object, .. }) => Ok(
-                SemanticValue::Object(PreparedLexicalSemanticObjectLocus::RootedStore {
-                    role: parent_role,
-                    object,
-                }),
-            ),
+
         }
     }
 
@@ -3054,14 +2624,6 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
             }
             PreparedLexicalSemanticValueLocus::Root => self.wrap_root_value(self.root_role),
             PreparedLexicalSemanticValueLocus::RootedRole(role) => self.wrap_root_value(role),
-            PreparedLexicalSemanticValueLocus::HybridBaseRoot {
-                parent_role,
-                pair,
-                side,
-            } => self
-                .hybrid_base_source(parent_role, pair, side)?
-                .root_value_borrowed()
-                .map(|value| Self::wrap_hybrid_base_value(parent_role, pair, side, value)),
             PreparedLexicalSemanticValueLocus::Child {
                 object: PreparedLexicalSemanticObjectLocus::RootedResident(role),
                 index,
@@ -3072,27 +2634,6 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
                 self.wrap_child_value(role, self.source.rooted_object_field_value(word, index)?)
             }
-            PreparedLexicalSemanticValueLocus::Child {
-                object: PreparedLexicalSemanticObjectLocus::RootedStore { role, object },
-                index,
-            } => self.wrap_child_value(
-                role,
-                self.source
-                    .object_field_value(self.live_store_object(role, object)?, index)?,
-            ),
-            PreparedLexicalSemanticValueLocus::Child {
-                object:
-                    PreparedLexicalSemanticObjectLocus::HybridBase {
-                        role,
-                        pair,
-                        side,
-                        object,
-                    },
-                index,
-            } => self
-                .hybrid_base_source(role, pair, side)?
-                .object_field_value_borrowed(object, index)
-                .map(|value| Self::wrap_hybrid_base_value(role, pair, side, value)),
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
     }
@@ -3134,37 +2675,6 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                     self.source.rooted_object_loader_field_value(word, index)?,
                 )
             }
-            PreparedLexicalSemanticValueLocus::Child {
-                object: PreparedLexicalSemanticObjectLocus::RootedStore { role, object },
-                index,
-            } => {
-                let LiveSemanticObject::Store { descriptor, .. } = self.live_root_object(role)?
-                else {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                };
-                let descriptor = self
-                    .source
-                    .owner
-                    .project_hamt_descriptor(descriptor)
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                let (semantic, semantic_root) = descriptor.detached_semantic()?;
-                semantic
-                    .object_loader_field_value_at(semantic_root, object, index)
-                    .map(|value| Self::wrap_rooted_store_value(role, value))
-            }
-            PreparedLexicalSemanticValueLocus::Child {
-                object:
-                    PreparedLexicalSemanticObjectLocus::HybridBase {
-                        role,
-                        pair,
-                        side,
-                        object,
-                    },
-                index,
-            } => self
-                .hybrid_base_source(role, pair, side)?
-                .object_loader_field_value_borrowed(object, index)
-                .map(|value| Self::wrap_hybrid_base_value(role, pair, side, value)),
             _ => self.value(locus),
         }
     }
@@ -3177,17 +2687,6 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
             PreparedLexicalSemanticObjectLocus::RootedResident(role) => {
                 self.source.object_header(self.live_root_object(role)?)
             }
-            PreparedLexicalSemanticObjectLocus::RootedStore { role, object } => self
-                .source
-                .object_header(self.live_store_object(role, object)?),
-            PreparedLexicalSemanticObjectLocus::HybridBase {
-                role,
-                pair,
-                side,
-                object,
-            } => self
-                .hybrid_base_source(role, pair, side)?
-                .object_header_borrowed(object),
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
     }
@@ -3201,17 +2700,6 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
             PreparedLexicalSemanticObjectLocus::RootedResident(role) => self
                 .source
                 .native_record_field_name(self.live_root_object(role)?, index),
-            PreparedLexicalSemanticObjectLocus::RootedStore { role, object } => self
-                .source
-                .native_record_field_name(self.live_store_object(role, object)?, index),
-            PreparedLexicalSemanticObjectLocus::HybridBase {
-                role,
-                pair,
-                side,
-                object,
-            } => self
-                .hybrid_base_source(role, pair, side)?
-                .native_record_field_name_borrowed(object, index),
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
     }
@@ -3251,104 +2739,6 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                     .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
                     .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
                 Ok(PreparedGetMapElementsValueSelection::Resident(pin))
-            }
-            LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(reference))
-                if reference.kind == DescriptorRecordKind::HamtMap =>
-            {
-                let descriptor = self
-                    .source
-                    .owner
-                    .project_hamt_descriptor(reference)
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                let schedule = self
-                    .map_schedule_indices
-                    .get(&role)
-                    .and_then(|index| self.map_schedules.get(*index))
-                    .and_then(PreparedMapUpdateResidentMapScheduleIn::hybrid)
-                    .filter(|schedule| {
-                        schedule.parent_role == role
-                            && schedule.version.matches(descriptor)
-                            && matches!(
-                                schedule.state,
-                                PreparedMapUpdateHybridScheduleState::ReadyOrdered
-                                    | PreparedMapUpdateHybridScheduleState::ReadyUnordered
-                            )
-                            && schedule.entries.len() == pair_count
-                    })
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                let entry = schedule
-                    .entries
-                    .get(pair)
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                match entry.checkpoint {
-                    PreparedMapUpdateHybridEntryCheckpoint::Base(checkpoint) => {
-                        let selected = descriptor.store.prepare_representation_snapshot_import(
-                            checkpoint,
-                            PersistentMapSnapshotDirection::Forward,
-                            PersistentMapSnapshotRole::Value,
-                        )?;
-                        let PersistentMapSnapshotSelection::Selected {
-                            import: PersistentMapSnapshotImport::Value(value),
-                            ..
-                        } = selected
-                        else {
-                            return Err(PersistentMapRejection::InvalidFragmentProjection);
-                        };
-                        Ok(PreparedGetMapElementsValueSelection::Imported(value))
-                    }
-                    PreparedMapUpdateHybridEntryCheckpoint::Overlay(checkpoint) => {
-                        let entry = descriptor
-                            .origins
-                            .map
-                            .entry_from_checkpoint(checkpoint)
-                            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                        let live = LiveB5Source::open_region_set_detach(self.source.owner)
-                            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                        let qualified = live
-                            .qualify_resident_map_origin(
-                                descriptor,
-                                *entry.value(),
-                                ResidentMapOriginRole::Value,
-                                RelocationWordLocation::Root(0),
-                            )
-                            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                        let word = qualified
-                            .descriptor
-                            .child(qualified.offset)
-                            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                        let pin = self
-                            .source
-                            .owner
-                            .with_owner_term_ref(word, |term| term.pin())
-                            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
-                            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                        Ok(PreparedGetMapElementsValueSelection::Resident(pin))
-                    }
-                }
-            }
-            LiveSemanticObject::Store { descriptor, object } => {
-                let descriptor = self
-                    .source
-                    .owner
-                    .project_hamt_descriptor(descriptor)
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                let (semantic, semantic_root) = descriptor.detached_semantic()?;
-                let expected_fields = pair_count
-                    .checked_mul(2)
-                    .ok_or(PersistentMapRejection::CounterOverflow)?;
-                let header_matches = matches!(
-                    semantic.object_header_at(semantic_root, object)?,
-                    SemanticObjectHeader::Map {
-                        pair_count: observed_pairs,
-                        field_count,
-                    } if observed_pairs == pair_count && field_count == expected_fields
-                );
-                if !header_matches || pair >= pair_count {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                }
-                semantic
-                    .map_value_import_at(semantic_root, object, pair)
-                    .map(PreparedGetMapElementsValueSelection::Imported)
             }
             LiveSemanticObject::Resident(object) => {
                 let SemanticObjectHeader::Map {

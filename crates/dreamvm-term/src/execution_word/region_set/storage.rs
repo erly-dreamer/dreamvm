@@ -15875,10 +15875,6 @@ enum LiveResidentSemanticObject {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum LiveSemanticObject {
     Resident(LiveResidentSemanticObject),
-    Store {
-        descriptor: DescriptorReference,
-        object: PreparedSemanticObject,
-    },
 }
 
 #[derive(Clone, Copy)]

@@ -4269,15 +4269,13 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                         PreparedMapUpdateHybridEntrySide::Value => 1,
                     }]
                 } else {
-                    match parent {
-                        LiveSemanticObject::Resident(resident) => if loader_order {
-                            source.resident_loader_field_word(resident, field)
-                        } else {
-                            source.resident_field_word(resident, field)
-                        }
-                        .map_err(map_map_update_plan_rejection)?,
-                        LiveSemanticObject::Store { .. } => continue,
+                    let LiveSemanticObject::Resident(resident) = parent;
+                    if loader_order {
+                        source.resident_loader_field_word(resident, field)
+                    } else {
+                        source.resident_field_word(resident, field)
                     }
+                    .map_err(map_map_update_plan_rejection)?
                 };
                 let child = source
                     .word_value(word)

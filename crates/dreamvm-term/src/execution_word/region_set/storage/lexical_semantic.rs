@@ -1381,22 +1381,6 @@ impl PreparedLexicalSemanticSource<'_> {
                     .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
                 Ok(PreparedGetMapElementsValueSelection::Resident(pin))
             }
-            (
-                Self::Resident(source),
-                PreparedLexicalSemanticObjectLocus::Resident(LiveSemanticObject::Store {
-                    descriptor,
-                    object,
-                }),
-            ) => {
-                let descriptor = source
-                    .owner
-                    .project_hamt_descriptor(descriptor)
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                let (semantic, semantic_root) = descriptor.detached_semantic()?;
-                semantic
-                    .map_value_import_at(semantic_root, object, pair)
-                    .map(PreparedGetMapElementsValueSelection::Imported)
-            }
             (Self::Activated(source), PreparedLexicalSemanticObjectLocus::Activated(object)) => {
                 source
                     .prepare_get_map_elements_value_import(object, pair)
