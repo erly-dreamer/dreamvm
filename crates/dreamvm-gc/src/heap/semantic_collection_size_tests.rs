@@ -50,6 +50,43 @@ fn collect(
 }
 
 #[test]
+fn ordinary_reductions_charge_cold_survivors_and_only_new_promotions() {
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let mut fields = Vec::new();
+        for number in 0..60 {
+            fields.push(builder.float(f64::from(number) + 0.5)?);
+        }
+        let tuple = builder.tuple(&fields)?;
+        builder.select_result(tuple)
+    })
+    .unwrap();
+    let mut root = build(&mut heap, &lease, plan);
+    let mut charge = |heap: &mut ProcessHeap, kind| {
+        heap.with_term_scope(|mut scope| {
+            scope
+                .collect_with_region_root_inventory(&lease, kind, |admission| {
+                    admission.admit(root).unwrap();
+                    let mut roots = Rootset::with_capacity(1);
+                    roots.push(&mut root);
+                    Ok::<_, Infallible>((roots, ProcessRegionPostCollection::none()))
+                })
+                .unwrap()
+        })
+    };
+    let full = charge(&mut heap, RegionSetCollectionKind::Full);
+    assert_eq!(full.heap_after.young_words, 181);
+    assert_eq!(full.reduction_cost, 18);
+    assert!(full.stats.total_kept() < full.heap_after.young_words);
+    let promotion = charge(&mut heap, RegionSetCollectionKind::Minor);
+    assert_eq!(promotion.reduction_cost, 18);
+    let old_only = charge(&mut heap, RegionSetCollectionKind::Minor);
+    assert_eq!(old_only.reduction_cost, 1);
+}
+
+#[test]
 fn old_full_gate_includes_committed_cold_float_words() {
     let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
     let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();

@@ -287,7 +287,7 @@ impl ProcessKernel {
                 commit
             })).expect("actual BEAM root lender");
             assert!(!commit.retirement_incident);
-            task.interp.charge_reductions(u32::try_from(commit.stats.reduction_cost()).unwrap_or(u32::MAX));
+            task.interp.charge_reductions(u32::try_from(commit.reduction_cost).unwrap_or(u32::MAX));
             assert_eq!(task.interp.execution_root_counts(Lifecycle::Running { x_extent: x, y_extent: y }, false).get(Role::ResidentPortSource), 1);
         }, |_, _, _| {}).unwrap().expect("original waiting owner has its nominated service turn");
         assert!(driven.prepared_terminal.is_none());

@@ -3356,7 +3356,7 @@ impl ProcessKernel {
                                 .inbox
                                 .collection_completed(process.flags.message_queue_data_off_heap);
                             let reductions =
-                                u32::try_from(commit.stats.reduction_cost()).unwrap_or(u32::MAX);
+                                u32::try_from(commit.reduction_cost).unwrap_or(u32::MAX);
                             if let Some(trace) = &mut pending.trace {
                                 let after = heap.gc_info_observation();
                                 trace.finish_collection(crate::run_loop::selected_gc_trace_info(

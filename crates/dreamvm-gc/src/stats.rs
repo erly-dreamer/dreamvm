@@ -78,30 +78,6 @@ impl GcStats {
     pub fn total_dropped(&self) -> usize {
         self.young_dropped.saturating_add(self.old_dropped)
     }
-
-    /// Reduction cost to charge the process for this collection.
-    ///
-    /// Matches C BEAM: a GC is not free, it is charged to the running
-    /// process's reduction budget proportional to the live data it moved,
-    /// so a GC-heavy process yields the scheduler sooner instead of
-    /// out-competing allocation-light processes (OTP's `BUMP_REDS(p, reds)`
-    /// after `garbage_collect`).
-    ///
-    /// `live_words` is [`total_kept`](Self::total_kept). The selected RegionSet
-    /// counts every moved cons as two words and process-owned boxes by their
-    /// shallow BEAM footprint; nested allocations are counted separately.
-    /// `resize_words` is 0: DREAM's collector reclaims into a fresh region
-    /// rather than performing OTP's separate
-    /// `grow_new_heap`/`adjust_after_fullsweep` resize-move, so there is no
-    /// distinct resize-word count to charge. This preserves OTP's
-    /// proportionality: where OTP charges the resize term, that term is at
-    /// most `size_after/100` and never changes the dominant `size_after/10`
-    /// component (e.g. `gc_cost(50, 50) == gc_cost(50, 0) == 5`).
-    ///
-    /// RegionSet collection charges physical BEAM words.
-    pub fn reduction_cost(&self) -> usize {
-        gc_cost(self.total_kept(), 0)
-    }
 }
 
 #[cfg(test)]
@@ -128,6 +104,5 @@ mod tests {
 
         assert_eq!(stats.total_kept(), usize::MAX);
         assert_eq!(stats.total_dropped(), usize::MAX);
-        assert_eq!(stats.reduction_cost(), i32::MAX as usize);
     }
 }

@@ -800,7 +800,12 @@ Nested boxes are accounted for at their own allocation sites.
 `GcAccounting` aggregates completed collections and reclaimed words for
 `erlang:statistics(garbage_collection)`.
 
-Hibernate reductions do not use `GcStats`' physical kept-word total. The
+Ordinary collection reductions use the marked semantic young survivors and
+actual promotions, plus OTP's separate resize charge. The semantic geometry
+tracks the deferred full-sweep growth request and sizes the prospective block
+before max-heap admission. Physical `GcStats` remain diagnostic counters.
+
+Hibernate reductions use a separate receipt. The
 `RegionSetGcCommit` projects the semantic post-collection heap, removes the
 selected excluded roots, and adds the stopped stack plus reserve from the
 original collection capacity before calling `gc_cost(final, final)`. The

@@ -269,15 +269,19 @@ source neither bumps reductions nor yields.
 max(1, live_words / 10 + resize_words / 100)
 ```
 
-`GcStats::reduction_cost` applies it to the words retained by an ordinary
-collection. DREAM uses zero for `resize_words` because its collectors reclaim
-into another region instead of performing OTP's separate heap-resize copy.
+Ordinary Minor charges semantic surviving young words, including retained
+message fragments, and actual promotions. Full charges semantic surviving
+young words and retained message fragments. Minor's resize term is the
+surviving contiguous young heap when the modeled heap is adjusted; Full's is
+its full surviving size when adjusted. Stack and reserve affect the sizing
+decision but are not moved-word charges. The modeled Full transition retains
+OTP's deferred growth request and applies it to the next matching replacement.
+`GcStats` remains a physical diagnostic and is not a substitute for this debit.
 Hibernate uses the semantic post-collection heap census from
 `RegionSetGcCommit`, subtracts roots excluded from that collection, and adds
 the stopped stack and reserved words captured in
 `ProcessRegionCollectionCapacity`. It passes this final size as both arguments
-to match OTP's exact-size compaction shape. `GcStats` remains a physical
-diagnostic and is not a substitute for that debit. `hibernate/0` retains its
+to match OTP's exact-size compaction shape. `hibernate/0` retains its
 current stopped stack; `hibernate/3` retains the one `CP_SIZE` sentinel word
 selected by OTP's `stop = hend - CP_SIZE` transition. These inputs follow the
 pinned OTP 29.0.5 `erl_gc.c::garbage_collect_hibernate`,

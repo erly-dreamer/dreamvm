@@ -34,10 +34,8 @@
 //! - `process_info(reductions)` delta ~= 176000.
 //! - `erlang:statistics(garbage_collection)` = `{412, 568464, 0}` for the run.
 //!
-//! DREAM does not match OTP's reduction delta exactly: the per-instruction
-//! lowering granularity differs (design `reduction-cost-model.md` 3.2 --
-//! match yielding *behaviour*, not exact integers). K3 Gap A landed: GC
-//! reduction cost is now charged via `GcStats::reduction_cost()` at the
+//! DREAM does not match this aggregate OTP reduction delta exactly. The GC
+//! reduction cost is charged via the semantic collection receipt at the
 //! scheduler GC site, so a GC-heavy process's delta reflects the
 //! collection work. The `reductions_delta_minimum = 500` lower bound stays
 //! conservative; DREAM's actual delta is much larger (test failure = real
@@ -48,7 +46,7 @@
 //! - `oracle_gc.rs` / `gc_stress_oracle.toml`: pins gc_stress correctness at
 //!   the harness level (slot-boundary GC does not corrupt terms).
 //! - `gc_reduction_count_oracle.rs` (in dreamvm-gc): pins the OTP gc_cost
-//!   formula (`L/10 + R/100`) and the K3 Gap A `reduction_cost()` charge.
+//!   formula (`L/10 + R/100`) and the semantic collection charge.
 //! - This file: pins GC + reduction *accounting* observables via process_info,
 //!   exercised through the full VM stack (`Harness::run_scheduled`).
 //!

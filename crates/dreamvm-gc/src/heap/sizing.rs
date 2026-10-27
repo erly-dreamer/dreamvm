@@ -646,16 +646,16 @@ pub(super) fn size_limits_after_minor(
 /// The RegionSet physically owns selected off-heap mailbox graphs, while OTP
 /// keeps those graphs in message fragments. Callers therefore pass occupancy
 /// with the mailbox-exclusive reachability removed. The sizing transitions
-/// use the original semantic occupancy, stopped stack and combined reservation.
-/// The reservation covers the allocation that caused the collection, so the
-/// semantic limit is ready for the instruction to retry. Full follows
-/// the prospective block and undoubled post-sweep need from OTP's
-/// `major_collection` and `adjust_after_fullsweep`; physical growth headroom
-/// does not select this observable max-heap quantity.
+/// use the original semantic occupancy, stopped stack, guard, and triggering
+/// allocation need. Full follows the prospective block and post-sweep need
+/// from OTP's `major_collection` and `adjust_after_fullsweep`, retaining its
+/// deferred growth flag. Returns whether that transition resized the block;
+/// physical growth headroom does not select this observable quantity.
 pub(super) fn size_max_heap_limits_after_region_collection(
     limits: &mut MaxHeapSizeLimits,
+    grow_after_full: &mut bool,
     sizing: MaxHeapCollectionSizing,
-) {
+) -> bool {
     let MaxHeapCollectionSizing {
         kind,
         young_before,
@@ -665,23 +665,24 @@ pub(super) fn size_max_heap_limits_after_region_collection(
         min_heap_size,
         capacity,
     } = sizing;
-    match kind {
+    let stack = capacity
+        .stack_and_guard_words
+        .saturating_sub(crate::STACK_HEAP_RESERVED_WORDS);
+    let need = capacity
+        .additional_words
+        .saturating_add(crate::STACK_HEAP_RESERVED_WORDS);
+    let needed = young_after.saturating_add(need).saturating_add(stack);
+    let adjusted = match kind {
         RegionSetCollectionKind::Minor => {
             limits.old = minor_old_block(young_before, young_survivor_before, limits.old);
-            let stack = capacity
-                .stack_and_guard_words
-                .saturating_sub(crate::STACK_HEAP_RESERVED_WORDS);
-            let need = capacity
-                .additional_words
-                .saturating_add(crate::STACK_HEAP_RESERVED_WORDS);
             let replacement = next_heap_size(
                 stack
                     .saturating_add(young_before.max(need))
                     .max(min_heap_size),
                 0,
             );
-            let needed = young_after.saturating_add(capacity.reserved_young_words);
-            limits.young = if replacement > 3_000
+            let mut result = replacement;
+            if replacement > 3_000
                 && needed.saturating_mul(4) < replacement
                 && (replacement > 8_000 || replacement > limits.old)
             {
@@ -689,33 +690,45 @@ pub(super) fn size_max_heap_limits_after_region_collection(
                 if wanted.saturating_mul(9) < limits.old {
                     wanted = wanted.max(limits.old / 8);
                 }
-                next_heap_size(wanted.max(min_heap_size), 0).min(replacement)
+                result = next_heap_size(wanted.max(min_heap_size), 0).min(replacement);
             } else if needed > replacement {
-                next_heap_size(needed.max(min_heap_size), 0)
-            } else {
-                replacement
-            };
+                result = next_heap_size(needed.max(min_heap_size), 0);
+            }
+            limits.young = result;
+            result != replacement
         }
         RegionSetCollectionKind::Full => {
             limits.old = 0;
-            limits.young = full_collection_young_limit(
-                young_before,
-                old_before,
-                young_after,
-                min_heap_size,
-                capacity,
+            let mut replacement = next_heap_size(
+                young_before
+                    .saturating_add(old_before)
+                    .saturating_add(capacity.stack_and_guard_words)
+                    .max(min_heap_size),
+                0,
             );
+            if replacement == limits.young && *grow_after_full {
+                replacement = next_heap_size(replacement, 1);
+            }
+            *grow_after_full = false;
+            let mut result = replacement;
+            if needed > replacement {
+                result = next_heap_size(needed.max(min_heap_size), 0);
+            } else if replacement.saturating_mul(3) < needed.saturating_mul(4) {
+                *grow_after_full = true;
+            } else if needed.saturating_mul(4) < replacement {
+                result =
+                    next_heap_size(needed.saturating_mul(2).max(min_heap_size), 0).min(replacement);
+            }
+            limits.young = result;
+            result != replacement
         }
         RegionSetCollectionKind::Hibernate => {
             limits.old = 0;
-            limits.young = hibernate_region_set_young_limit(young_after);
+            limits.young = young_after.saturating_add(capacity.stack_and_guard_words);
+            false
         }
-    }
-
-    let required = young_after.saturating_add(capacity.reserved_young_words);
-    if required > limits.young {
-        limits.young = grow_to_fit(limits.young, required);
-    }
+    };
+    adjusted
 }
 
 /// Resize the young generation limit after a Full collection.
@@ -773,6 +786,59 @@ mod selected_max_heap_limit_tests {
     use super::*;
 
     #[test]
+    fn full_growth_request_is_consumed_by_the_next_matching_replacement() {
+        let mut limits = MaxHeapSizeLimits { young: 233, old: 0 };
+        let capacity = ProcessRegionCollectionCapacity::new(2, 2, 0);
+        let mut grow_after_full = false;
+        let sizing = || MaxHeapCollectionSizing {
+            kind: RegionSetCollectionKind::Full,
+            young_before: 200,
+            young_survivor_before: 0,
+            old_before: 0,
+            young_after: 200,
+            min_heap_size: 233,
+            capacity,
+        };
+        assert!(!size_max_heap_limits_after_region_collection(
+            &mut limits,
+            &mut grow_after_full,
+            sizing()
+        ));
+        assert_eq!(limits.young, 233);
+        assert!(grow_after_full);
+        assert!(!size_max_heap_limits_after_region_collection(
+            &mut limits,
+            &mut grow_after_full,
+            sizing()
+        ));
+        assert_eq!(limits.young, 376);
+        assert!(!grow_after_full);
+    }
+
+    #[test]
+    fn minor_resize_receipt_distinguishes_replacement_from_adjustment() {
+        let mut limits = MaxHeapSizeLimits {
+            young: 6765,
+            old: 0,
+        };
+        let adjusted = size_max_heap_limits_after_region_collection(
+            &mut limits,
+            &mut false,
+            MaxHeapCollectionSizing {
+                kind: RegionSetCollectionKind::Minor,
+                young_before: 5000,
+                young_survivor_before: 0,
+                old_before: 0,
+                young_after: 100,
+                min_heap_size: 233,
+                capacity: ProcessRegionCollectionCapacity::new(2, 2, 0),
+            },
+        );
+        assert!(adjusted);
+        assert_eq!(limits.young, 376);
+    }
+
+    #[test]
     fn full_check_keeps_both_original_blocks_until_replacement() {
         // Live usage plus a prospective block alone fits this limit. Retaining
         // the unused original young and old spaces crosses it, as in the real
@@ -818,6 +884,7 @@ mod selected_max_heap_limit_tests {
 
         size_max_heap_limits_after_region_collection(
             &mut limits,
+            &mut false,
             MaxHeapCollectionSizing {
                 kind: RegionSetCollectionKind::Minor,
                 young_before: 100,
@@ -853,6 +920,7 @@ mod selected_max_heap_limit_tests {
         let mut limits = MaxHeapSizeLimits { young: 233, old: 0 };
         size_max_heap_limits_after_region_collection(
             &mut limits,
+            &mut false,
             MaxHeapCollectionSizing {
                 kind: RegionSetCollectionKind::Minor,
                 young_before: 100,
@@ -908,6 +976,7 @@ mod selected_max_heap_limit_tests {
 
         size_max_heap_limits_after_region_collection(
             &mut limits,
+            &mut false,
             MaxHeapCollectionSizing {
                 kind: RegionSetCollectionKind::Full,
                 young_before: 1_000,
@@ -925,6 +994,7 @@ mod selected_max_heap_limit_tests {
         limits.old = 987;
         size_max_heap_limits_after_region_collection(
             &mut limits,
+            &mut false,
             MaxHeapCollectionSizing {
                 kind: RegionSetCollectionKind::Hibernate,
                 young_before: 1,
@@ -936,7 +1006,7 @@ mod selected_max_heap_limit_tests {
                 capacity: ProcessRegionCollectionCapacity::default(),
             },
         );
-        assert_eq!(limits.young, 401);
+        assert_eq!(limits.young, 400);
         assert_eq!(limits.old, 0);
     }
 
@@ -952,6 +1022,7 @@ mod selected_max_heap_limit_tests {
         };
         size_max_heap_limits_after_region_collection(
             &mut limits,
+            &mut false,
             MaxHeapCollectionSizing {
                 kind: RegionSetCollectionKind::Full,
                 young_before: 1_000,
@@ -987,6 +1058,7 @@ mod selected_max_heap_limit_tests {
 
         size_max_heap_limits_after_region_collection(
             &mut limits,
+            &mut false,
             MaxHeapCollectionSizing {
                 kind: RegionSetCollectionKind::Full,
                 young_before: 100,
@@ -1016,6 +1088,7 @@ mod selected_max_heap_limit_tests {
             let mut limits = MaxHeapSizeLimits { young: 233, old: 0 };
             size_max_heap_limits_after_region_collection(
                 &mut limits,
+                &mut false,
                 MaxHeapCollectionSizing {
                     kind: RegionSetCollectionKind::Full,
                     young_before: 200,

@@ -11843,7 +11843,7 @@ impl Scheduler {
                                         panic!("running collection retired a contained destructor panic");
                                     }
                                     slot.env.vm_registries.gc_accounting.record(&commit.stats);
-                                    gc_reds_cell.set(commit.stats.reduction_cost());
+                                    gc_reds_cell.set(commit.reduction_cost);
                                     did_gc_cell.set(true);
                                     break;
                                 }

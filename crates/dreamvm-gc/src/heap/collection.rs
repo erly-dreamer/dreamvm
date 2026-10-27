@@ -114,6 +114,7 @@ struct ProcessRegionCollectionBefore {
 struct SelectedCollectionLimits {
     young: usize,
     old: usize,
+    marked: dreamvm_term::RegionSetCollectionMarkedFacts,
 }
 
 fn select_collection_limits(
@@ -145,6 +146,7 @@ fn select_collection_limits(
     let mut limits = SelectedCollectionLimits {
         young: before.observation.young_limit,
         old: before.observation.old_limit,
+        marked: facts,
     };
     match request.kind {
         RegionSetCollectionKind::Minor => size_limits_after_minor(
@@ -316,13 +318,20 @@ fn collection_max_heap_admission(
             minor_old,
         ),
         RegionSetCollectionKind::Full | RegionSetCollectionKind::Hibernate => {
-            let extra = sizing::next_heap_size(
+            let mut extra = sizing::next_heap_size(
                 young
                     .saturating_add(old)
                     .saturating_add(capacity.stack_and_guard_words)
                     .max(request.min_heap_size),
                 0,
             );
+            let original_extra = extra;
+            if request.kind == RegionSetCollectionKind::Full
+                && extra == young_capacity
+                && before.observation.max_heap_grow_after_full
+            {
+                extra = sizing::next_heap_size(extra, 1);
+            }
             (
                 young
                     .saturating_add(old)
@@ -337,7 +346,8 @@ fn collection_max_heap_admission(
                             .stack_and_guard_words
                             .saturating_sub(crate::STACK_HEAP_RESERVED_WORDS),
                         request.min_heap_size,
-                    )),
+                    ))
+                    .saturating_add(extra.saturating_sub(original_extra)),
                 extra,
                 0,
             )
@@ -867,6 +877,7 @@ impl ProcessTermScope<'_> {
                     Err(rejection) => {
                         Err(ProcessRegionCollectionFailure::LiteralMessageReferences {
                             rejection,
+                            reduction_cost: crate::gc_cost(moved, resized),
                             retirement_incident: commit.retirement_incident,
                             message_progress: commit.message_progress,
                         })
@@ -2204,10 +2215,6 @@ impl HeapParts<'_> {
             .checked_sub(report.excluded.old_heap_words_before)
             .expect("exclusive old roots cannot exceed physical old occupancy");
         let heap_after = self.region_set.heap_word_observation();
-        let semantic_young_after = heap_after
-            .young_words
-            .checked_sub(report.excluded.young_heap_words_after)
-            .expect("exclusive young roots cannot exceed post-GC young occupancy");
         self.policy.young_limit = limits.young;
         self.policy.old_limit = limits.old;
         match kind {
@@ -2230,18 +2237,55 @@ impl HeapParts<'_> {
             .young_survivor_words
             .checked_sub(report.excluded.young_survivor_words_before)
             .expect("exclusive survivors are a subset of the original mature prefix");
-        size_max_heap_limits_after_region_collection(
+        let marked_young = limits
+            .marked
+            .heap_words_after
+            .young_words
+            .checked_sub(report.excluded.young_heap_words_after)
+            .expect("exclusive roots are a subset of marked young occupancy");
+        let marked_fragment = limits
+            .marked
+            .heap_words_after
+            .young_fragment_words
+            .checked_sub(report.excluded.young_fragment_words_after)
+            .expect("exclusive roots are a subset of marked fragment occupancy");
+        let marked_heap = marked_young
+            .checked_sub(marked_fragment)
+            .expect("fragment occupancy is part of young occupancy");
+        let adjusted = size_max_heap_limits_after_region_collection(
             &mut self.policy.max_heap_limits,
+            &mut self.policy.grow_after_full,
             MaxHeapCollectionSizing {
                 kind,
                 young_before: semantic_young_before,
                 young_survivor_before: semantic_mature_before,
                 old_before: semantic_old_before,
-                young_after: semantic_young_after,
+                young_after: marked_heap,
                 min_heap_size,
                 capacity,
             },
         );
+        let moved = match kind {
+            RegionSetCollectionKind::Minor => marked_young
+                .checked_add(
+                    report
+                        .promoted_heap_words
+                        .checked_sub(report.excluded.promoted_heap_words)
+                        .expect("exclusive promotions are a subset of promotions"),
+                )
+                .expect("semantic moved words fit usize"),
+            RegionSetCollectionKind::Full => marked_young,
+            RegionSetCollectionKind::Hibernate => 0,
+        };
+        let resized = if adjusted {
+            match kind {
+                RegionSetCollectionKind::Minor => marked_heap,
+                RegionSetCollectionKind::Full => marked_young,
+                RegionSetCollectionKind::Hibernate => 0,
+            }
+        } else {
+            0
+        };
         let (old_kept, old_dropped) = if kind == RegionSetCollectionKind::Minor {
             (0, 0)
         } else {

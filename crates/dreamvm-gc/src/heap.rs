@@ -242,6 +242,8 @@ fn take_replacement_owner_exit_fanout_storage_fault(
 pub struct RegionSetGcCommit {
     /// OTP generation-attributed collection counters.
     pub stats: GcStats,
+    /// Semantic OTP reduction debit for an ordinary Minor or Full collection.
+    pub reduction_cost: usize,
     /// An unreachable contained payload panicked while retiring after commit.
     pub retirement_incident: bool,
     /// Graph reachability attributable only to the caller-selected root range.
@@ -325,6 +327,8 @@ pub struct ProcessHeapObservation {
     pub max_heap_young_limit: usize,
     /// BEAM-visible old heap capacity paired with `max_heap_young_limit`.
     pub max_heap_old_limit: usize,
+    /// Deferred growth requested by the preceding full collection.
+    pub max_heap_grow_after_full: bool,
 }
 
 impl ProcessHeapObservation {
@@ -504,6 +508,8 @@ pub(crate) struct ProcessHeapPolicy {
     max_minor_gcs: u16,
     /// Fresh copied arguments have not yet crossed a collection boundary.
     has_collected: bool,
+    /// OTP full-sweep growth request retained until a Full consumes it.
+    grow_after_full: bool,
     /// Cumulative semantic words committed by selected construction.
     committed_allocation_words: u64,
     cold_collection_baseline_words: usize,
@@ -764,6 +770,7 @@ impl ProcessHeapPolicy {
             has_collected: self.has_collected,
             max_heap_young_limit: self.max_heap_limits.young,
             max_heap_old_limit: self.max_heap_limits.old,
+            max_heap_grow_after_full: self.grow_after_full,
         }
     }
 }
@@ -1200,6 +1207,7 @@ impl ProcessHeap {
                 minor_gc_count: 0,
                 max_minor_gcs: DEFAULT_MAX_MINOR_GCS,
                 has_collected: false,
+                grow_after_full: false,
                 committed_allocation_words: 0,
                 cold_collection_baseline_words: 0,
             },
