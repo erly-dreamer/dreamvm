@@ -178,7 +178,7 @@ pub use execution_word::{
     RegionSetNativeRecordFieldIdentity, RegionSetNativeRecordFieldProjection,
     RegionSetNativeRecordRef, RegionSetNumber, RegionSetOwner, RegionSetOwnerBuildRejection,
     RegionSetOwnerResourceMapFields, RegionSetPersistentMapPairFailure,
-    RegionSetPersistentMapPairRejection, RegionSetPersistentMapSnapshotCheckpoint,
+    RegionSetPersistentMapPairRejection,
     RegionSetPersistentMapSnapshotDirection, RegionSetPersistentMapSnapshotRole,
     RegionSetPinnedRootScratch, RegionSetPinnedTerm,
     RegionSetPinnedTermBatchRejection, RegionSetPinnedTermOwnerRestoreStorage,

@@ -1585,7 +1585,6 @@ mod tests {
                     .unwrap(),
                 ))]
                 .into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 1,
             },
         )

@@ -253,7 +253,7 @@ pub use region_set::{
     RegionSetNativeRecordFieldIdentity, RegionSetNativeRecordFieldProjection,
     RegionSetNativeRecordRef, RegionSetNumber, RegionSetOwner, RegionSetOwnerBuildRejection,
     RegionSetPersistentMapPairFailure, RegionSetPersistentMapPairRejection,
-    RegionSetPersistentMapSnapshotCheckpoint, RegionSetPersistentMapSnapshotDirection,
+    RegionSetPersistentMapSnapshotDirection,
     RegionSetPersistentMapSnapshotRole,
     RegionSetPinnedRootScratch, RegionSetPinnedTerm, RegionSetPinnedTermBatchRejection,
     RegionSetPinnedTermOwnerRestoreStorage, RegionSetPinnedTermOwnerTransferStorage,

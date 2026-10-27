@@ -80,7 +80,7 @@ pub use storage::{
     RegionSetMapUpdatePointFailure, RegionSetMapUpdatePointRejection, RegionSetMapValueRef,
     RegionSetNativeRecordFieldIdentity, RegionSetNativeRecordFieldProjection,
     RegionSetNativeRecordRef, RegionSetNumber, RegionSetOwner, RegionSetPersistentMapPairFailure,
-    RegionSetPersistentMapPairRejection, RegionSetPersistentMapSnapshotCheckpoint,
+    RegionSetPersistentMapPairRejection,
     RegionSetPersistentMapSnapshotDirection, RegionSetPersistentMapSnapshotRole,
     RegionSetPinnedRootScratch, RegionSetPinnedTerm,
     RegionSetPinnedTermBatchRejection, RegionSetPinnedTermOwnerRestoreStorage,

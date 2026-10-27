@@ -3764,23 +3764,6 @@ pub enum RegionSetPersistentMapSnapshotRole {
     Value,
 }
 
-/// Opaque allocation-free physical progress through one retained map.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct RegionSetPersistentMapSnapshotCheckpoint {
-    inner: PersistentMapSnapshotCheckpoint,
-}
-
-impl RegionSetPersistentMapSnapshotCheckpoint {
-    /// Start one representation-order snapshot.
-    #[must_use]
-    pub const fn initial() -> Self {
-        Self {
-            inner: PersistentMapSnapshotCheckpoint::Initial,
-        }
-    }
-}
-
 /// Writer policy for one active-writable bitstring append.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]

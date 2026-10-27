@@ -7206,7 +7206,6 @@ fn yielding_roots_named_by_open_work_cannot_be_released_or_taken() {
                 map: Some(root(0)),
                 direction: dreamvm_error::YieldingMapSnapshotDirection::Forward,
                 role: dreamvm_error::YieldingMapSnapshotRole::Association,
-                checkpoint: dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint::initial(),
                 position: 0,
                 order: dreamvm_term::PreparedResidentMapSnapshotOrder::ExactKey,
                 semantic_roots: Vec::new(),

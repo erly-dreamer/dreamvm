@@ -34,7 +34,7 @@ use dreamvm_term::{
     RegionSetFragmentInstallVHeapBase, RegionSetFunEnvironmentProjectionRejection,
     RegionSetImportedTermBuildCommit, RegionSetListItem, RegionSetListVisit, RegionSetOwner,
     RegionSetOwnerBuildRejection, RegionSetPersistentMapPairFailure,
-    RegionSetPersistentMapSnapshotCheckpoint, RegionSetPersistentMapSnapshotDirection,
+    RegionSetPersistentMapSnapshotDirection,
     RegionSetPersistentMapSnapshotRole,
     RegionSetPinnedRootScratch, RegionSetPinnedTerm, RegionSetPinnedTermBatchRejection,
     RegionSetResidentListCell, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
@@ -121,7 +121,7 @@ mod scope_map;
 pub use scope_map::{
     PreparedProcessRegionMapUpdatePoint, ProcessRegionMapUpdatePointFailure,
     ProcessRegionMapUpdateSemanticRootFailure, ProcessRegionPersistentMapPairFailure,
-    ProcessRegionPersistentMapSnapshotStep, ProcessRegionResidentMapSnapshotFailure,
+    ProcessRegionResidentMapSnapshotFailure,
     ProcessRegionScalarSnapshotBatchCommit,
 };
 mod scope_read;

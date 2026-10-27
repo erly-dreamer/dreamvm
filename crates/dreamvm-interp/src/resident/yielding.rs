@@ -46,16 +46,14 @@ pub struct YieldingBuildResultPartition<'slot> {
 
 /// Allocation-complete validation for one resident map snapshot step.
 ///
-/// The token owns only wrapper-qualified scalar coordinates and the term
-/// kernel's opaque physical checkpoint. It may be abandoned before heap
-/// commit. Its sole production consumer is the scheduler's complete-root map
+/// The token owns only wrapper-qualified scalar coordinates and the selected
+/// entry. It may be abandoned before heap commit. Its sole production consumer is the scheduler's complete-root map
 /// snapshot terminal.
 #[doc(hidden)]
 pub struct PreparedYieldingMapSnapshotStep {
     snapshot: dreamvm_error::YieldingMapSnapshotId,
     map: dreamvm_error::YieldingRootId,
     accumulator: dreamvm_error::YieldingRootId,
-    pub(crate) checkpoint: dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint,
     entry: dreamvm_term::PreparedResidentMapSnapshotEntry,
     pub(crate) position: usize,
     has_more: bool,
@@ -243,12 +241,6 @@ impl PreparedYieldingMapSnapshotStep {
 
     #[doc(hidden)]
     #[must_use]
-    pub const fn checkpoint(&self) -> dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint {
-        self.checkpoint
-    }
-
-    #[doc(hidden)]
-    #[must_use]
     pub const fn entry(&self) -> dreamvm_term::PreparedResidentMapSnapshotEntry {
         self.entry
     }
@@ -274,13 +266,11 @@ impl PreparedYieldingMapSnapshotStep {
 
 /// One-shot postcommit publication for an advanced map snapshot.
 #[doc(hidden)]
-#[must_use = "an advanced map snapshot must publish its result and checkpoint"]
+#[must_use = "an advanced map snapshot must publish its result and position"]
 pub struct YieldingMapSnapshotResultPartition<'slot> {
     result: &'slot mut ProcessWord,
     semantic_roots: &'slot mut Vec<ProcessWord>,
     semantics: &'slot mut PreparedMapUpdateCandidateSemanticWorkspace,
-    checkpoint: &'slot mut dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint,
-    next_checkpoint: dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint,
     position: &'slot mut usize,
     ready_entry: &'slot mut Option<dreamvm_term::PreparedResidentMapSnapshotEntry>,
     ready_has_more: &'slot mut Option<bool>,
@@ -309,7 +299,6 @@ impl YieldingMapSnapshotResultPartition<'_> {
                 .pop()
                 .expect("a prevalidated scalar snapshot root remains at the tail");
         }
-        *self.checkpoint = self.next_checkpoint;
         *self.position = self.next_position;
         *self.ready_entry = None;
         *self.ready_has_more = None;
@@ -395,7 +384,6 @@ pub(crate) struct ResidentYieldingMapSnapshotSlot {
     pub(crate) map: Option<dreamvm_error::YieldingRootId>,
     pub(crate) direction: dreamvm_error::YieldingMapSnapshotDirection,
     pub(crate) role: dreamvm_error::YieldingMapSnapshotRole,
-    pub(crate) checkpoint: dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint,
     pub(crate) position: usize,
     pub(crate) order: dreamvm_term::PreparedResidentMapSnapshotOrder,
     pub(crate) semantic_roots: Vec<ProcessWord>,
@@ -468,7 +456,6 @@ impl ResidentYieldingMapSnapshotSlab {
             slot.map = Some(map);
             slot.direction = direction;
             slot.role = role;
-            slot.checkpoint = dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint::initial();
             slot.position = 0;
             slot.order = order;
             slot.semantic_roots.clear();
@@ -493,7 +480,6 @@ impl ResidentYieldingMapSnapshotSlab {
             map: Some(map),
             direction,
             role,
-            checkpoint: dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint::initial(),
             position: 0,
             order,
             semantic_roots: Vec::new(),
@@ -5385,7 +5371,6 @@ impl ProcessImpl {
             snapshot,
             map,
             accumulator,
-            checkpoint: slot.checkpoint,
             entry,
             position: slot.position,
             has_more,
@@ -5409,7 +5394,6 @@ impl ProcessImpl {
         let current = self
             .prepare_resident_yielding_map_snapshot_step(prepared.snapshot, prepared.accumulator)?;
         if current.map != prepared.map
-            || current.checkpoint != prepared.checkpoint
             || current.entry != prepared.entry
             || current.position != prepared.position
             || current.has_more != prepared.has_more
@@ -5470,7 +5454,6 @@ impl ProcessImpl {
     pub fn resident_yielding_map_snapshot_result_partition(
         &mut self,
         prepared: PreparedYieldingMapSnapshotStep,
-        next_checkpoint: dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint,
     ) -> YieldingMapSnapshotResultPartition<'_> {
         let wrapper = self
             .yielding_bif
@@ -5488,7 +5471,6 @@ impl ProcessImpl {
         assert_eq!(snapshot_slot.map, Some(prepared.map));
         assert_eq!(snapshot_slot.direction, prepared.direction);
         assert_eq!(snapshot_slot.role, prepared.role);
-        assert_eq!(snapshot_slot.checkpoint, prepared.checkpoint);
         assert_eq!(snapshot_slot.position, prepared.position);
         assert_eq!(snapshot_slot.ready_entry, Some(prepared.entry));
         assert_eq!(snapshot_slot.ready_has_more, Some(prepared.has_more));
@@ -5512,8 +5494,6 @@ impl ProcessImpl {
             result,
             semantic_roots: &mut snapshot_slot.semantic_roots,
             semantics: &mut snapshot_slot.semantics,
-            checkpoint: &mut snapshot_slot.checkpoint,
-            next_checkpoint,
             position: &mut snapshot_slot.position,
             ready_entry: &mut snapshot_slot.ready_entry,
             ready_has_more: &mut snapshot_slot.ready_has_more,

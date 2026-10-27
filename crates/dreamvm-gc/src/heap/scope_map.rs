@@ -1551,15 +1551,3 @@ impl PreparedProcessRegionMapUpdatePoint {
         self.receipt.take_flat_promotion()
     }
 }
-
-/// Opaque result and scalar progress from one persistent-map snapshot step.
-#[doc(hidden)]
-#[derive(Debug)]
-pub enum ProcessRegionPersistentMapSnapshotStep {
-    End,
-    Advanced {
-        next_checkpoint: RegionSetPersistentMapSnapshotCheckpoint,
-        has_more: bool,
-        retirement_incident: bool,
-    },
-}

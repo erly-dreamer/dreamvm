@@ -2997,10 +2997,9 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             let built = self.build_plan_with_lexical_yielding_map_refresh(plan, &prepared)?;
             let has_more = prepared.has_more();
             let snapshot = prepared.snapshot();
-            let checkpoint = prepared.checkpoint();
             self.task
                 .interp
-                .resident_yielding_map_snapshot_result_partition(prepared, checkpoint)
+                .resident_yielding_map_snapshot_result_partition(prepared)
                 .publish(built);
             if !has_more {
                 self.task
@@ -3033,10 +3032,9 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         let built = self.build_plan_with_lexical_yielding_map_refresh(plan, &prepared)?;
         let has_more = prepared.has_more();
         let snapshot = prepared.snapshot();
-        let checkpoint = prepared.checkpoint();
         self.task
             .interp
-            .resident_yielding_map_snapshot_result_partition(prepared, checkpoint)
+            .resident_yielding_map_snapshot_result_partition(prepared)
             .publish(built);
         if !has_more {
             self.task

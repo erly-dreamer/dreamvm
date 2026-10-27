@@ -87,7 +87,6 @@ impl ResidentYieldingMapSnapshotSlab {
                 map: Some(map),
                 direction: seed.direction(),
                 role: seed.role(),
-                checkpoint: dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint::initial(),
                 position: 0,
                 order: dreamvm_term::PreparedResidentMapSnapshotOrder::Representation,
                 semantic_roots: Vec::new(),
@@ -3654,7 +3653,6 @@ pub(crate) struct ResidentYieldingMapSnapshotSlotOwnerFlight {
     map: Option<dreamvm_error::YieldingRootId>,
     direction: dreamvm_error::YieldingMapSnapshotDirection,
     role: dreamvm_error::YieldingMapSnapshotRole,
-    checkpoint: dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint,
     position: usize,
     order: dreamvm_term::PreparedResidentMapSnapshotOrder,
     semantic_roots: Vec<ProcessWord>,
@@ -3711,7 +3709,6 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingMapSnapshotSlot
             map,
             direction,
             role,
-            checkpoint,
             position,
             order,
             semantic_roots,
@@ -3721,7 +3718,7 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingMapSnapshotSlot
             ready_has_more,
             postcollection_source_category_ordinal,
         } = self;
-        ResidentYieldingMapSnapshotSlotOwnerFlight { generation, map, direction, role, checkpoint, position, order, semantic_roots, semantic_root_admission, semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::withdraw(semantics, semantics_storage), ready_entry, ready_has_more, postcollection_source_category_ordinal }
+        ResidentYieldingMapSnapshotSlotOwnerFlight { generation, map, direction, role, position, order, semantic_roots, semantic_root_admission, semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::withdraw(semantics, semantics_storage), ready_entry, ready_has_more, postcollection_source_category_ordinal }
     }
 
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
@@ -3731,7 +3728,6 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingMapSnapshotSlot
             map,
             direction,
             role,
-            checkpoint,
             position,
             order,
             semantic_roots,
@@ -3741,7 +3737,7 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingMapSnapshotSlot
             ready_has_more,
             postcollection_source_category_ordinal,
         } = source;
-        ResidentYieldingMapSnapshotSlot { generation, map, direction, role, checkpoint, position, order, semantic_roots, semantic_root_admission, semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::restore(semantics, semantics_storage), ready_entry, ready_has_more, postcollection_source_category_ordinal }
+        ResidentYieldingMapSnapshotSlot { generation, map, direction, role, position, order, semantic_roots, semantic_root_admission, semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::restore(semantics, semantics_storage), ready_entry, ready_has_more, postcollection_source_category_ordinal }
     }
 }
 

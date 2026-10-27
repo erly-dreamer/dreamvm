@@ -1,5 +1,0 @@
-error[E0432]: unresolved import `dreamvm_term::HamtDescriptor`
- --> tests/ui/persistent_root/hamt_descriptor_private.rs:1:5
-  |
-1 | use dreamvm_term::HamtDescriptor;
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `HamtDescriptor` in the root

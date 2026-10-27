@@ -124,7 +124,7 @@ pub use heap::{
     ProcessRegionOwnedTermImportBatchInstaller, ProcessRegionOwnedTermInstallPreparationFailure,
     ProcessRegionOwnedTermInstaller, ProcessRegionOwnedTermTermBuildInstaller,
     ProcessRegionOwnedTermTermBuildPreparationFailure, ProcessRegionPersistentMapPairFailure,
-    ProcessRegionPersistentMapSnapshotStep, ProcessRegionPostCollection,
+    ProcessRegionPostCollection,
     ProcessRegionQueuedFragment, ProcessRegionQueuedFragmentKind, ProcessRegionRecordBuildAttempt,
     ProcessRegionRecordBuildFailure, ProcessRegionRecoverableOwnedTermTermBuildInstaller,
     ProcessRegionResidentMapSnapshotFailure, ProcessRegionRootAdmission,

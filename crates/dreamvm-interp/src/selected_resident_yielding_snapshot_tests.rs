@@ -81,7 +81,6 @@ fn snapshot_collection_authority_uses_occupied_root_ordinals_across_holes() {
                 map: Some(root(2)),
                 direction: YieldingMapSnapshotDirection::Forward,
                 role: YieldingMapSnapshotRole::Association,
-                checkpoint: dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint::initial(),
                 position: 0,
                 order: dreamvm_term::PreparedResidentMapSnapshotOrder::ExactKey,
                 semantic_roots: vec![proof.small(30).unwrap()],
@@ -476,7 +475,6 @@ fn snapshot_collection_authority_uses_occupied_root_ordinals_across_holes() {
             ));
             let slot = &process.yielding_bif.as_ref().unwrap().map_snapshots.slots[0];
             assert_eq!(slot.position, 0);
-            assert_eq!(slot.checkpoint, prepared.checkpoint);
             assert_eq!(slot.ready_entry, Some(entry));
             assert_eq!(slot.ready_has_more, Some(false));
         }
