@@ -1089,7 +1089,10 @@ impl TermBuildNode {
                 }
                 TermBuildBinarySource::TemporaryWritable => {
                     if *bit_len <= BINARY_INLINE_BITS_LIMIT {
-                        Ok(0)
+                        usize::try_from(bit_len.div_ceil(64))
+                            .ok()
+                            .and_then(|words| words.checked_add(2))
+                            .ok_or(RegionSetTermBuildRejection::Capacity)
                     } else {
                         Ok(ERL_REFC_BITS_WORDS)
                     }

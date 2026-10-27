@@ -296,14 +296,14 @@ use super::super::term_domain::{
 };
 use super::super::{
     BINARY_WINDOW_ACTIVE_WRITABLE, BINARY_WINDOW_ALIAS, BINARY_WINDOW_INLINE, BINARY_WINDOW_LEASED,
-    BINARY_WINDOW_MATCH_BACKING, BINARY_WINDOW_PADDED_INLINE,
-    BINARY_WINDOW_TEMP_INLINE, DecodedExecutionWord, DecodedFragmentStorageWord, DirectKind,
-    DirectReference, ExecutionWord, ExecutionWordError, ExternalKind, ExternalReference,
-    FragmentBuildRejection, FragmentReferenceKind, FragmentStorageWord, FragmentStorageWordError,
-    LexicalFconvF64, LexicalFunctionArityArgument, LexicalTermClass,
-    MAX_EXECUTION_EXTERNAL_OWNER_SLOT, MAX_PROCESS_HEAP_WORDS, ObjectKind, ObjectStorageControl,
-    ObjectStorageWord, RegionOwnerGeneration, RegionSetExactImmediate, RegionSetExactProbe,
-    SegmentId, TermScopeEpoch, WordCount, WordOffset,
+    BINARY_WINDOW_MATCH_BACKING, BINARY_WINDOW_PADDED_INLINE, BINARY_WINDOW_TEMP_INLINE,
+    DecodedExecutionWord, DecodedFragmentStorageWord, DirectKind, DirectReference, ExecutionWord,
+    ExecutionWordError, ExternalKind, ExternalReference, FragmentBuildRejection,
+    FragmentReferenceKind, FragmentStorageWord, FragmentStorageWordError, LexicalFconvF64,
+    LexicalFunctionArityArgument, LexicalTermClass, MAX_EXECUTION_EXTERNAL_OWNER_SLOT,
+    MAX_PROCESS_HEAP_WORDS, ObjectKind, ObjectStorageControl, ObjectStorageWord,
+    RegionOwnerGeneration, RegionSetExactImmediate, RegionSetExactProbe, SegmentId, TermScopeEpoch,
+    WordCount, WordOffset,
 };
 use super::super::{
     OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
@@ -2224,6 +2224,8 @@ pub struct RegionSetCollectionExcludedReachability {
     pub young_survivor_words_before: usize,
     /// Qualified semantic young words private to these roots after GC.
     pub young_heap_words_after: usize,
+    /// Qualified post-collection young survivors private to these roots.
+    pub young_survivor_words_after: usize,
     /// Semantic words still retained in original attached Fragment spans.
     pub young_fragment_words_after: usize,
     /// Exclusive young-survivor heap words promoted by this Minor.
@@ -6187,7 +6189,6 @@ enum RegionSetFragmentDetachFaultPoint {
     ReachableNodeAllocation,
     ReachableIndexAllocation,
     BinaryCarrierIndexAllocation,
-    LiteralOriginSelectionAllocation,
     WordBackingAllocation,
     ObjectLedgerAllocation,
     RootBackingAllocation,
@@ -6413,6 +6414,7 @@ struct PreparedB5CollectionTrace {
     mode: B5CollectionMode,
     reachability: B5Reachability,
     excluded: RegionSetCollectionExcludedReachability,
+    excluded_full_binary_policy_words: usize,
     // Exact source projections retained as scalars after admission. Collection
     // sizing keeps every marked family charge; committed occupancy keeps the
     // existing ordinary census families.
@@ -12929,6 +12931,7 @@ impl RegionSetOwner {
         replacement_old_binary_words: usize,
     ) -> Result<PreparedRegionSetTermBuild, RegionSetTermBuildRejection> {
         let source = LiveB5Source::open(self).map_err(map_term_build_relocation_rejection)?;
+        normalize_term_build_flat_atoms(&mut plan, existing_roots, &[])?;
         let match_lease_pins = prepare_match_lease_pins(&source, &plan, existing_roots, None)?;
         let new_placement = match plan.message_purpose {
             TermBuildMessagePurpose::Ordinary => HeapObjectPlacement::Heap,
@@ -16858,7 +16861,14 @@ fn qualify_term_build_binary_view_source_with_loan(
         }
     }
     qualify_term_build_binary_view_source(
-        source, plan, roots, value, expected, bit_start, bit_len, allow_writable,
+        source,
+        plan,
+        roots,
+        value,
+        expected,
+        bit_start,
+        bit_len,
+        allow_writable,
     )
 }
 
@@ -16960,7 +16970,8 @@ fn prepare_match_lease_pins(
             bit_len,
             is_match_context_backing: true,
             ..
-        } = node else {
+        } = node
+        else {
             continue;
         };
         let (_, window) = qualify_term_build_binary_view_source_with_loan(
@@ -17095,7 +17106,17 @@ fn term_build_binary_view_words(
     work: &mut B5RelocationWork,
 ) -> Result<[ObjectStorageWord; 6], RegionSetTermBuildRejection> {
     term_build_binary_view_words_with_loan(
-        source, plan, roots, value, expected, kind, bit_start, bit_len, allow_writable, work, None,
+        source,
+        plan,
+        roots,
+        value,
+        expected,
+        kind,
+        bit_start,
+        bit_len,
+        allow_writable,
+        work,
+        None,
     )
 }
 
@@ -17117,7 +17138,15 @@ fn term_build_binary_view_words_with_loan(
     qualified: Option<&QualifiedBinaryMatchSource<'_, '_>>,
 ) -> Result<[ObjectStorageWord; 6], RegionSetTermBuildRejection> {
     let (_, window) = qualify_term_build_binary_view_source_with_loan(
-        source, plan, roots, value, expected, bit_start, bit_len, allow_writable, qualified,
+        source,
+        plan,
+        roots,
+        value,
+        expected,
+        bit_start,
+        bit_len,
+        allow_writable,
+        qualified,
     )?;
     let lease = window
         .lease

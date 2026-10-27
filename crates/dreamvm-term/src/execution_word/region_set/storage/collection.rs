@@ -356,6 +356,10 @@ impl RegionSetOwner {
             .checked_add(excluded.old_heap_words_before)
             .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
         excluded.old_heap_words_after = 0;
+        excluded.young_survivor_words_after = excluded
+            .young_heap_words_after
+            .checked_sub(excluded.young_fragment_words_after)
+            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
         excluded.young_direct_words_after = excluded
             .young_direct_words_before
             .checked_add(excluded.old_direct_words_before)
@@ -366,6 +370,8 @@ impl RegionSetOwner {
             .checked_add(excluded.old_binary_words_before)
             .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
         excluded.old_binary_words_after = 0;
+        excluded.young_binary_policy_words_after = trace.excluded_full_binary_policy_words;
+        excluded.old_binary_policy_words_after = 0;
         excluded.promoted_heap_words = 0;
         let dense_query = trace.reachability.old_object_starts.len() == source.descriptor.old_len
             && trace.reachability.descriptors.len() == source.descriptor.cold_len;
@@ -1145,6 +1151,7 @@ impl RegionSetOwner {
         let traced_roots = roots;
         let mut existing_literals = None;
         let mut existing_totals = None;
+        let mut excluded_full_binary_policy_words = 0;
         let (mut reachability, excluded, retained_fragment_starts, retained_fragment_cold) =
             match excluded_selection {
                 None => (
@@ -1262,6 +1269,12 @@ impl RegionSetOwner {
                     let exclusive = checked_reachability_difference(with_excluded, ordinary)?;
                     let mut excluded = excluded_reachability_after_collection(exclusive, mode)?;
                     excluded.young_fragment_words_after = retained_exclusive;
+                    if mode != B5CollectionMode::Preserve {
+                        excluded.young_survivor_words_after = excluded
+                            .young_survivor_words_after
+                            .checked_sub(retained_exclusive)
+                            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+                    }
                     let garbage_credit =
                         untraced_attached_binary_credit(&source, &reachability, fragments)?;
                     excluded.young_binary_credited_words_before = reachability.binary_policy_credit
@@ -1286,6 +1299,9 @@ impl RegionSetOwner {
                         .young_binary_policy_survivors
                         .checked_sub(ordinary_binary_survivors)
                         .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+                    excluded_full_binary_policy_words = attached_charge[0]
+                        .checked_add(attached_charge[1])
+                        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
                     (
                         excluded.young_binary_policy_words_after,
                         excluded.old_binary_policy_words_after,
@@ -1317,6 +1333,7 @@ impl RegionSetOwner {
             mode,
             reachability,
             excluded,
+            excluded_full_binary_policy_words,
             marked_geometry: existing_totals
                 .map(B5ReachabilityTotals::marked_geometry)
                 .transpose()?,
@@ -5359,6 +5376,10 @@ fn excluded_reachability_after_collection(
         young_binary_credited_words_before: before.binary_policy_credit[0],
         old_binary_credited_words_before: before.binary_policy_credit[1],
         young_heap_words_after: before.marked_heap_words.after_collection(mode)?.young_words,
+        young_survivor_words_after: before
+            .marked_heap_words
+            .after_collection(mode)?
+            .young_survivor_words,
         old_heap_words_after: before.marked_heap_words.after_collection(mode)?.old_words,
         young_direct_words_before: before.young_direct_words,
         old_direct_words_before: before.old_direct_words,

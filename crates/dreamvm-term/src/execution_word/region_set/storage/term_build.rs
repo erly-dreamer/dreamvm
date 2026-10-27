@@ -962,12 +962,8 @@ impl<'build> TermBuilder<'build> {
         &mut self,
         source: &PreparedResidentBinaryMatchSource,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        let binary = self.stage_binary_match_range(
-            source,
-            0,
-            source.bit_len,
-            TermBuildBinarySource::Refc,
-        )?;
+        let binary =
+            self.stage_binary_match_range(source, 0, source.bit_len, TermBuildBinarySource::Refc)?;
         let binary = self.validate_value(binary)?;
         self.nodes
             .try_reserve(1)
@@ -1154,12 +1150,14 @@ impl<'build> TermBuilder<'build> {
             let original = self.existing(source_root)?;
             (
                 self.validate_value(original)?,
-                Some(MatchContextSourceExpectation::Leased(BinaryViewSourceExpectation {
-                    owner: descriptor.owner.clone_exact(),
-                    bit_start: *bit_start,
-                    bit_len: source.bit_len,
-                    context_cursor: source.original_context_cursor,
-                })),
+                Some(MatchContextSourceExpectation::Leased(
+                    BinaryViewSourceExpectation {
+                        owner: descriptor.owner.clone_exact(),
+                        bit_start: *bit_start,
+                        bit_len: source.bit_len,
+                        context_cursor: source.original_context_cursor,
+                    },
+                )),
             )
         } else {
             let binary = self.stage_binary_view(source_root, source, 0, source.bit_len, true)?;

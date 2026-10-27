@@ -1154,8 +1154,17 @@ impl RegionSetOwner {
                         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                     }
                     let mut window = term_build_binary_view_words_with_loan(
-                        source, plan, roots, *value, expected, *kind, *bit_start, *bit_len,
-                        *is_match_context_backing, &mut work, qualified,
+                        source,
+                        plan,
+                        roots,
+                        *value,
+                        expected,
+                        *kind,
+                        *bit_start,
+                        *bit_len,
+                        *is_match_context_backing,
+                        &mut work,
+                        qualified,
                     )?;
                     if *is_match_context_backing {
                         window[1] = ObjectStorageWord::from_raw(BINARY_WINDOW_MATCH_BACKING);
@@ -1170,7 +1179,6 @@ impl RegionSetOwner {
                     payload,
                     source: provenance,
                 } => {
-
                     let temporary_inline = *provenance == TermBuildBinarySource::TemporaryWritable
                         && *bit_len <= BINARY_INLINE_BITS_LIMIT;
                     let TermBuildNodePlacement::Binary {

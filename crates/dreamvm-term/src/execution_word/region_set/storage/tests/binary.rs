@@ -2417,20 +2417,23 @@ fn visible_match_slice_reuses_the_pinned_original_lease() {
     .unwrap();
     let base = owner.scan_binary_vheap(&[active]).unwrap();
     let context_plan = match owner.try_install_prepared_term_tail_build(
-            &domain.lease,
-            &[active],
-            context_plan,
-            RegionSetFragmentInstallVHeapBase {
-                young_binary_words: base.young_words,
-                old_binary_words: base.old_words,
-            },
-        ) {
+        &domain.lease,
+        &[active],
+        context_plan,
+        RegionSetFragmentInstallVHeapBase {
+            young_binary_words: base.young_words,
+            old_binary_words: base.old_words,
+        },
+    ) {
         Ok(Err(plan)) => plan,
         Ok(Ok(_)) => panic!("the full cold tail must request the moving installer"),
         Err((_, rejection)) => panic!("unexpected match preparation refusal: {rejection:?}"),
     };
     let (_, writer) = owner.active_writable_descriptor(active).unwrap();
-    assert!(writer.writable_active, "a fitting-tail miss must not pin the writer");
+    assert!(
+        writer.writable_active,
+        "a fitting-tail miss must not pin the writer"
+    );
     let context = owner
         .install_prepared_term_build(
             &domain.lease,
@@ -2448,7 +2451,10 @@ fn visible_match_slice_reuses_the_pinned_original_lease() {
             term.prepare_binary_match_source().unwrap().unwrap()
         })
         .unwrap();
-    assert!(source.root_alias_eligible, "match start pins the original lease");
+    assert!(
+        source.root_alias_eligible,
+        "match start pins the original lease"
+    );
     let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
         let value = builder.binary_match_value_from_root(
             roots.get(0).unwrap(),

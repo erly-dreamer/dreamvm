@@ -4496,7 +4496,7 @@ fn activated_module_literal_import_freezes_flat_order_and_builds_hamt() {
         .literal_area_binding(hamt_reference, RelocationWordLocation::Root(0))
         .unwrap();
     assert!(flat_area.same_source(hamt_area));
-    for (root, reference) in [(flat_root, flat_reference), (hamt_root, hamt_reference)] {
+    for reference in [flat_reference, hamt_reference] {
         let (_, bound_area) = source
             .literal_area_binding(reference, RelocationWordLocation::Root(0))
             .unwrap();

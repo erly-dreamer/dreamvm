@@ -2573,6 +2573,7 @@ fn collection_exclusion_counts_only_graphs_private_to_the_selected_range_before_
             old_heap_words_before: 2,
             young_survivor_words_before: 0,
             young_heap_words_after: 0,
+            young_survivor_words_after: 0,
             young_fragment_words_after: 0,
             promoted_heap_words: 0,
             old_heap_words_after: 2,
@@ -7408,7 +7409,9 @@ fn match_context_retains_its_source_after_original_root_dies() {
                 let DecodedExecutionWord::External(context) = context.decode().unwrap() else {
                     panic!("the result is a match context");
                 };
-                let (_, _, record) = source.record_pointer(context.owner_slot() as usize - 1).unwrap();
+                let (_, _, record) = source
+                    .record_pointer(context.owner_slot() as usize - 1)
+                    .unwrap();
                 let context_source = record.match_context().source;
                 if inline {
                     assert_eq!(context_source, original_binary);

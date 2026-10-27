@@ -2,6 +2,66 @@
 
 use super::*;
 
+#[test]
+fn deferred_minor_retarget_uses_full_binary_charge_and_survivor_age() {
+    let domain = Domain::new();
+    let bytes = vec![0xa5; 65];
+    let (mut owner, writer, _) = active_writable_fixture(&domain, 4096, &bytes, 520);
+    let mut roots = [writer];
+    for _ in 0..2 {
+        owner
+            .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+            .unwrap();
+    }
+    assert!(
+        owner
+            .pin_writable_binary_for_match_context(roots[0])
+            .unwrap()
+    );
+    let (old_credit, current_charge) = {
+        let source = LiveB5Source::open(&owner).unwrap();
+        let (_, _, record) = source.record_pointer(0).unwrap();
+        let lease = record.binary_lease();
+        (lease.policy_credited_words, lease.policy_charge_words())
+    };
+    assert_ne!(old_credit, current_charge);
+    let deferred = owner
+        .compact_stopped_roots_with_admitted_layout_and_fragments(
+            &domain.lease,
+            RegionSetCollectionKind::Minor,
+            &mut roots,
+            Some(RegionSetCollectionRootSelection::Range(
+                RegionSetCollectionRootRange::new(0, 1),
+            )),
+            &literal_area_scan::NoRetainedFragments,
+            |_| false,
+            |_| panic!("refusal precedes layout"),
+        )
+        .unwrap()
+        .expect_err("the original Minor is deferred");
+    let commit = owner
+        .resume_deferred_collection_as(
+            &domain.lease,
+            &mut roots,
+            deferred,
+            RegionSetCollectionKind::Full,
+            &literal_area_scan::NoRetainedFragments,
+            None,
+            |_| 0,
+        )
+        .unwrap();
+    let excluded = commit.report.excluded;
+    assert_eq!(excluded.old_binary_credited_words_before, old_credit);
+    assert_eq!(excluded.young_binary_policy_words_after, current_charge);
+    assert_eq!(excluded.old_binary_policy_words_after, 0);
+    assert_eq!(
+        excluded.young_survivor_words_after,
+        excluded.young_heap_words_after
+    );
+    assert_eq!(excluded.old_heap_words_after, 0);
+    owner.close();
+}
+
 fn prepare(
     plan: PreparedTermBuildPlan,
     root_count: usize,
@@ -227,7 +287,8 @@ fn young_minor_fragment_receipt_does_not_certify_an_old_descendant() {
             },
             built.exported_root,
         ];
-        let mut spans = Box::new([built.fragment_span.unwrap()]);
+        let mut spans: Box<[RegionSetLiteralAreaFragmentSpan]> =
+            vec![built.fragment_span.unwrap()].into_boxed_slice();
         let placements = [
             RegionSetHeapRootPlacement::Ordinary,
             RegionSetHeapRootPlacement::OffHeap,
@@ -250,8 +311,9 @@ fn young_minor_fragment_receipt_does_not_certify_an_old_descendant() {
                 if ordinary_alias { 0 } else { 2 }
             );
             assert_eq!(committed.report.excluded.young_fragment_words_before, 2);
+            assert_eq!(committed.report.excluded.young_survivor_words_after, 0);
             assert_eq!(fields(&owner, roots[1]), [old_root]);
-            spans = committed.retained_fragment_spans.try_into().unwrap();
+            spans = committed.retained_fragment_spans;
         }
         owner.close();
     }

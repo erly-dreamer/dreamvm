@@ -242,7 +242,7 @@ fn committed_heap_stock_tracks_float_direct_append_and_minor_promotion() {
 }
 
 #[test]
-fn collection_keeps_native_record_charges_out_of_committed_stock() {
+fn collection_preserves_native_record_charges_in_committed_stock() {
     let domain = Domain::new();
     for kind in [
         RegionSetCollectionKind::Minor,
@@ -259,12 +259,19 @@ fn collection_keeps_native_record_charges_out_of_committed_stock() {
             },
         )
         .unwrap();
-        let old_record = &mut owner.core.as_deref_mut().unwrap().cold[1];
-        old_record.age = HeapObjectAge::Old;
-        old_record.placement = HeapObjectPlacement::Heap;
+        let core = owner.core.as_deref_mut().unwrap();
+        core.cold[1].age = HeapObjectAge::Old;
+        core.cold[1].placement = HeapObjectPlacement::Heap;
+        core.rebuild_young_cold_slots();
+        core.heap_word_stock.young_words -= 3;
+        core.heap_word_stock.old_words += 3;
         assert_eq!(
             owner.heap_word_observation(),
-            RegionSetHeapWordObservation::default()
+            RegionSetHeapWordObservation {
+                young_words: 3,
+                old_words: 3,
+                ..Default::default()
+            }
         );
         assert_heap_stock_matches_census(&owner);
 
@@ -325,10 +332,7 @@ fn collection_keeps_native_record_charges_out_of_committed_stock() {
                 },
             }
         );
-        assert_eq!(
-            owner.heap_word_observation(),
-            RegionSetHeapWordObservation::default()
-        );
+        assert_eq!(owner.heap_word_observation(), marked.heap_words_after);
         assert_heap_stock_matches_census(&owner);
         owner.close();
     }
