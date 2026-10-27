@@ -6039,10 +6039,19 @@ fn check_flat_map_head_detach(
             )
             .unwrap(),
         );
-        let source_owner =
-            RegionSetOwner::build(&domain.lease, hamt_only_input(&wrapper, 1, 1)).unwrap();
+        let edge = PersistentNestedStoreEdge::from_shared(wrapper);
+        let (outer_fragment, _) = seal_nested_store_owned_fragment(&domain.lease, &edge).unwrap();
+        let terms = outer_fragment.into_owned_roots().unwrap().into_terms().collect();
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+            terms,
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        ).unwrap();
+        let mut source_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let imported = source_owner.install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease, Box::new([]), prepared, RegionSetFragmentInstallVHeapBase::default(),
+        ).unwrap();
         source_owner.with_owner_term_read_loan(|reader| {
-            let source = reader.etf_encode_source(external_word(1)).unwrap();
+            let source = reader.etf_encode_source(imported.exported_roots[0]).unwrap();
             let (_, nested) = reader
                 .etf_encode_map_next(&source, &mut RegionSetEtfEncodeMapCursor::default())
                 .unwrap()
@@ -6054,9 +6063,10 @@ fn check_flat_map_head_detach(
             }
             assert_eq!(
                 actual, expected_keys,
-                "detached source reads retain the original SmallFlat order"
+                "imported Fragment reads retain the original SmallFlat order"
             );
         });
+        source_owner.close();
         let cohort = if child_first {
             vec![roots[raw_index], roots[twin_index], parent]
         } else {
