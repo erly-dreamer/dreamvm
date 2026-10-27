@@ -452,9 +452,8 @@ use Direct HAMT nodes. Canonical identity leases remain unchanged.
 Qualified literals share their original backing; ordinary runtime edges keep
 occurrence copies. An admitted Area leaf contributes no copied words and keeps
 its original public root and shared descriptor. An activated literal can reuse
-that public root through the current source-qualified Area binding. Legacy
-Direct origins keep their per-root lookup. The Area leaf participates in the
-same on-heap fit decision without forcing Fragment placement. Source exports that
+that public root through the current source-qualified Area binding. The Area
+leaf participates in the same on-heap fit decision without forcing Fragment placement. Source exports that
 feed one Message recipe retain this purpose; independently exported trace
 labels keep their separate `copy_struct` rules.
 Payload-bearing references and other cold or literal
@@ -585,16 +584,15 @@ subtraction must use those quantities rather than physical direct extents.
 The committed observation is an O(1) stock of this existing census. Collection
 publication reuses its exact marked totals; other replacement paths without
 those totals seed the stock from the census. Fitting ordinary tails add the
-shallow charge of their new direct objects and selected cold records. Literal
-origin changes and unread literal grafts rebuild it from literal reachability,
-so descendants shared with ordinary roots remain zero-charge as before. The
-stock counts direct objects, normalized BigInts, finite Floats at two words,
-ordinary Ref/PID/Port identities, Fun, FlatMap, and owned BinaryLease shells.
-Borrowed literal leases and literal-reachable descendants contribute zero.
-MagicRef, Resource, MatchContext, and NativeRecord cold records remain
-outside this census. Direct HAMT objects contribute through their direct words. This is not complete OTP heap accounting; the
-exact census remains available as the test/debug oracle and fallback where an
-existing producer does not already materialize exact occupancy.
+shallow charge of their new Direct objects and cold records. A qualified Area
+graft changes edges without changing allocation stock. The stock includes
+normalized BigInts, finite Floats, Ref/PID/Port identities, MagicRef, Resource,
+Fun, FlatMap, MatchContext, NativeRecord and owned BinaryLease shells. Direct
+HAMT allocations use their semantic geometry. Borrowed literal leases, Area
+bodies and internal match backings contribute no process semantic words. This
+is not complete OTP heap accounting; the exact census remains available as the
+test/debug oracle and fallback where an existing producer does not already
+materialize exact occupancy.
 ProcessHeap observations, old-full checks, slot pressure, and contiguous
 on-heap fit use this same stock. Fragment-placed young words remain in
 `young_words` and `young_fragment_words`, outside contiguous fit. Root-range
