@@ -5568,6 +5568,9 @@ impl Inbox {
     }
 
     pub(crate) fn capture_literal_release_frontier(&mut self, signal: &mut Signal) {
+        if let Signal::MessageQueueDataConversion(request) = signal {
+            request.acceptance_frontier = self.message_queue_data_conversion_acceptance_frontier();
+        }
         if let Signal::LiteralRelease { frontier, .. } = signal
             && frontier.is_none()
         {
@@ -6033,7 +6036,8 @@ impl Inbox {
     pub fn next_signal_is_selected_internal_system_task(&self, encode_fenced: bool) -> bool {
         matches!(
             self.front_signal(encode_fenced),
-            Some(Signal::InternalSystemTask { .. } | Signal::LiteralRelease { .. })
+            Some(Signal::InternalSystemTask { .. } | Signal::LiteralRelease { .. }
+                | Signal::MessageQueueDataConversion(_))
         )
     }
 
@@ -6211,7 +6215,8 @@ impl Inbox {
             self.front_signal(encode_fenced),
             Some(Signal::LiteralRelease { .. })
         );
-        let (index, signal) = if literal_release {
+        let conversion = matches!(self.front_signal(encode_fenced), Some(Signal::MessageQueueDataConversion(_)));
+        let (index, signal) = if literal_release || conversion {
             self.debug_assert_signal_floor();
             let mut first_signal = None;
             let index = (self.signal_floor..self.entries.len()).find(|&index| {
@@ -6232,7 +6237,12 @@ impl Inbox {
             let InboxEntry::Signal(slot) = &mut self.entries[index] else {
                 unreachable!("the literal release probe retains its signal slot");
             };
-            let signal = std::mem::replace(slot.as_mut(), Signal::LiteralReleaseContinuation);
+            let continuation = if conversion {
+                Signal::MessageQueueDataConversionContinuation
+            } else {
+                Signal::LiteralReleaseContinuation
+            };
+            let signal = std::mem::replace(slot.as_mut(), continuation);
             (index, signal)
         } else {
             self.take_next_queued_signal(encode_fenced)
@@ -6246,6 +6256,8 @@ impl Inbox {
                     public_predecessors: usize::MAX,
                 })
             }
+            Signal::MessageQueueDataConversion(request) =>
+                crate::PendingInternalSystemTask::MessageQueueDataConversion(request),
             Signal::LiteralRelease {
                 area,
                 kind,
@@ -6280,7 +6292,7 @@ impl Inbox {
             ),
             _ => unreachable!("the internal system-task probe retains its exact variant"),
         };
-        if !literal_release {
+        if !literal_release && !conversion {
             self.discard_signal_slot(index);
         }
         Some(task)

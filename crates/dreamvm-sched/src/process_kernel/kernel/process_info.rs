@@ -414,7 +414,7 @@ impl ProcessKernel {
                 let (task, mut heap_scope, mut store_roots, mut resident) = scope.into_parts();
                 let parsed = probe_parsed(request)?;
                     let heap_observation = if crate::process_kernel::introspect::selected_process_info_requires_heap_inventory(&parsed) {
-                        let off_heap = resident.process().flags.message_queue_data_off_heap;
+                        let off_heap = resident.process().message_queue_data_off_heap();
                         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                         let plan = RootCountPlan::running(resident.process(), &task.interp,
                             x_extent, y_extent, task.parked_apply_task());
@@ -451,7 +451,7 @@ impl ProcessKernel {
             ResidentExecutionKind::Taskless => lease.with_taskless_gc_scope(|process, mut heap_scope, store_roots| {
                 let parsed = probe_parsed(request)?;
                     let heap_observation = if crate::process_kernel::introspect::selected_process_info_requires_heap_inventory(&parsed) {
-                        let off_heap = process.flags.message_queue_data_off_heap;
+                        let off_heap = process.message_queue_data_off_heap();
                         let plan = RootCountPlan::taskless(process);
                         let roots = RootScope::split_taskless(process,
                             TasklessResidentRootAuthorities { state: state.gc_root_authorities(), store: store_roots },
@@ -519,7 +519,7 @@ impl ProcessKernel {
         let transaction = lease.with_rust_host_gc_scope(key, |process, mut heap_scope, mut store_roots| {
             let parsed = probe_parsed(request)?;
                     let observation = if crate::process_kernel::introspect::selected_process_info_requires_heap_inventory(&parsed) {
-                        let off_heap = process.flags.message_queue_data_off_heap;
+                        let off_heap = process.message_queue_data_off_heap();
                         let plan = RootCountPlan::rust_host(process);
                         let authorities = RustHostResidentRootAuthorities {
                             state: state.gc_root_authorities(),

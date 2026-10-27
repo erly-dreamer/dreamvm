@@ -667,7 +667,7 @@ impl ProcessKernel {
                     limit: flags.max_heap_size,
                     kill: flags.max_heap_size_kill,
                     include_shared_binaries: flags.max_heap_size_include_shared_binaries,
-                    off_heap_mailbox: flags.message_queue_data_off_heap,
+                    off_heap_mailbox: process.message_queue_data_off_heap(),
                     check_minor_before_full: false,
                 };
                 let Ok(allocation) =

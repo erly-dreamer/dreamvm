@@ -230,7 +230,7 @@ fn drive_selected_victim_to_receive(
         if scheduler
             .test_with_resident(pid, |process| {
                 process.status == dreamvm_process::ProcessStatus::Waiting
-                    && process.flags.message_queue_data_off_heap == expect_off_heap
+                    && process.message_queue_data_off_heap() == expect_off_heap
                     && process.flags.max_heap_size == Some(expected_max_heap_size)
             })
             .unwrap_or(false)

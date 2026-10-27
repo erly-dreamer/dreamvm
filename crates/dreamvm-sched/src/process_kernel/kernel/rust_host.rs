@@ -2684,7 +2684,7 @@ impl ProcessKernel {
                         parse_taskless_selected_introspect_request(process, &mut heap_scope, &items)
                             .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
                     let observation = if crate::process_kernel::introspect::selected_process_info_requires_heap_inventory(&parsed) {
-                        let off_heap = process.flags.message_queue_data_off_heap;
+                        let off_heap = process.message_queue_data_off_heap();
                         let plan = RootCountPlan::rust_host(process);
                         let authorities = RustHostResidentRootAuthorities {
                             state: state.gc_root_authorities(),
@@ -3638,7 +3638,7 @@ impl ProcessKernel {
                     limit: flags.max_heap_size,
                     kill: flags.max_heap_size_kill,
                     include_shared_binaries: flags.max_heap_size_include_shared_binaries,
-                    off_heap_mailbox: flags.message_queue_data_off_heap,
+                    off_heap_mailbox: process.message_queue_data_off_heap(),
                     check_minor_before_full: false,
                 };
                 let Ok(allocation) =
@@ -3885,7 +3885,7 @@ impl ProcessKernel {
                                 include_shared_binaries: process
                                     .flags
                                     .max_heap_size_include_shared_binaries,
-                                off_heap_mailbox: process.flags.message_queue_data_off_heap,
+                                off_heap_mailbox: process.message_queue_data_off_heap(),
                                 check_minor_before_full: false,
                             },
                         },
@@ -3954,7 +3954,7 @@ impl ProcessKernel {
                         Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Completed(commit)) => {
                             process
                                 .inbox
-                                .collection_completed(process.flags.message_queue_data_off_heap);
+                                .collection_completed(process.message_queue_data_off_heap());
                             process.take_gc_request();
                             process.reductions = process
                                 .reductions

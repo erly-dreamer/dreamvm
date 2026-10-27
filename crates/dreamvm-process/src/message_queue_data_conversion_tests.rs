@@ -75,7 +75,7 @@ fn conversion_raw_units_for_message_count(message_count: usize) -> u64 {
         .prepare_message_queue_data_conversion()
         .expect("the marker and raw receipt are admitted together");
     process.commit_message_queue_data_conversion(prepared);
-    process.flags.message_queue_data_off_heap = true;
+    process.set_message_queue_data_requested(true);
     process.begin_signal_invocation(Some(SignalInvocationLimit {
         preferred_reductions: 1_000,
         absolute_reductions: 1_000,
@@ -117,11 +117,11 @@ fn prepared_conversion_keeps_the_requested_mode_and_admits_off_heap_senders() {
     let prepared = process
         .prepare_message_queue_data_conversion()
         .expect("the marker and sole task seat are reserved together");
-    assert!(!process.flags.message_queue_data_off_heap);
+    assert!(!process.message_queue_data_off_heap());
     assert!(!process.effective_message_queue_data_off_heap());
 
     process.commit_message_queue_data_conversion(prepared);
-    assert!(!process.flags.message_queue_data_off_heap);
+    assert!(!process.message_queue_data_off_heap());
     assert!(process.effective_message_queue_data_off_heap());
     assert!(process.has_pending_message_queue_data_conversion());
 }
@@ -138,7 +138,7 @@ fn latest_requested_mode_cancels_or_keeps_the_same_ordered_transition() {
 
     // An on-heap request before the original marker is serviced cancels this
     // conversion without allowing any intervening sender to use heap mode.
-    process.flags.message_queue_data_off_heap = false;
+    process.set_message_queue_data_requested(false);
     assert!(process.effective_message_queue_data_off_heap());
     assert_eq!(
         process.next_message_queue_data_conversion_step(false),
@@ -153,9 +153,9 @@ fn latest_requested_mode_cancels_or_keeps_the_same_ordered_transition() {
         .prepare_message_queue_data_conversion()
         .expect("the settled transition releases its original task seat");
     process.commit_message_queue_data_conversion(prepared);
-    process.flags.message_queue_data_off_heap = false;
+    process.set_message_queue_data_requested(false);
     assert!(process.effective_message_queue_data_off_heap());
-    process.flags.message_queue_data_off_heap = true;
+    process.set_message_queue_data_requested(true);
     let Some(MessageQueueDataConversionWork::Copy(scan)) =
         process.message_queue_data_conversion_work(false)
     else {
@@ -478,7 +478,7 @@ fn adjustment_physical_retry_keeps_one_entry_and_message_cadence() {
         .prepare_message_queue_data_conversion()
         .expect("the marker and raw receipt are admitted together");
     process.commit_message_queue_data_conversion(prepared);
-    process.flags.message_queue_data_off_heap = true;
+    process.set_message_queue_data_requested(true);
     process.begin_signal_invocation(Some(SignalInvocationLimit {
         preferred_reductions: 10,
         absolute_reductions: 10,
@@ -548,7 +548,7 @@ fn adjustment_true_budget_yield_reopens_with_fresh_handler_cadence() {
         .prepare_message_queue_data_conversion()
         .expect("the marker and raw receipt are admitted together");
     process.commit_message_queue_data_conversion(prepared);
-    process.flags.message_queue_data_off_heap = true;
+    process.set_message_queue_data_requested(true);
     let limit = SignalInvocationLimit {
         preferred_reductions: 1,
         absolute_reductions: 1,

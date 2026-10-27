@@ -230,14 +230,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             dreamvm_process::SelectedProcessFlag::MessageQueueDataOffHeap(value) => {
                 let prior = Prior::Atom(erly_symbols::Atom::known(
-                    if self.process().flags.message_queue_data_off_heap {
+                    if self.process().message_queue_data_off_heap() {
                         "off_heap"
                     } else {
                         "on_heap"
                     },
                 ));
                 let conversion = if value
-                    && !self.process().flags.message_queue_data_off_heap
+                    && !self.process().message_queue_data_off_heap()
                     && !self.process().has_pending_message_queue_data_conversion()
                 {
                     Some(
@@ -455,7 +455,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if let Some(conversion) = conversion {
                     process.commit_message_queue_data_conversion(conversion);
                 }
-                process.flags.message_queue_data_off_heap = value;
+                process.set_message_queue_data_requested(value);
             }
         }
     }

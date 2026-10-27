@@ -11373,7 +11373,7 @@ impl Scheduler {
 
                                 min_heap_size: p.flags.min_heap_size,
 
-                                message_queue_data_off_heap: p.flags.message_queue_data_off_heap,
+                                message_queue_data_off_heap: p.message_queue_data_off_heap(),
                             })
                             .unwrap_or_default()
                     };
@@ -11734,7 +11734,7 @@ impl Scheduler {
                                     let process = active_kernel.process_mut();
                                     process
                                         .inbox
-                                        .collection_completed(process.flags.message_queue_data_off_heap);
+                                        .collection_completed(process.message_queue_data_off_heap());
                                     #[cfg(feature = "test-observability")]
                                     committed_root_report
                                         .expect("a committed collection retains its verified report")
@@ -15902,7 +15902,7 @@ mod suspended_signal_service_tests {
                             .flags
                             .max_heap_size_include_shared_binaries,
                         min_heap_size: process.flags.min_heap_size,
-                        message_queue_data_off_heap: process.flags.message_queue_data_off_heap,
+                        message_queue_data_off_heap: process.message_queue_data_off_heap(),
                     };
                     let stack_guard = task
                         .interp
@@ -15922,7 +15922,7 @@ mod suspended_signal_service_tests {
                             include_shared_binaries: process
                                 .flags
                                 .max_heap_size_include_shared_binaries,
-                            off_heap_mailbox: process.flags.message_queue_data_off_heap,
+                            off_heap_mailbox: process.message_queue_data_off_heap(),
                             check_minor_before_full: true,
                         },
                     };

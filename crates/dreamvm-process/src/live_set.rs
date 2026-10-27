@@ -391,6 +391,20 @@ impl MailboxModeCell {
     pub(crate) fn converting(&self) -> bool {
         self.0.mailbox_mode.load(Ordering::Acquire) >= 2
     }
+
+    pub(crate) fn set_requested(&self, off_heap: bool) {
+        let _state = self.0.state.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let update = || {
+            let mode = self.0.mailbox_mode.load(Ordering::Relaxed);
+            let next = u8::from(off_heap) + if mode >= 2 { 2 } else { 0 };
+            self.0.mailbox_mode.store(next, Ordering::Release);
+        };
+        if let Some(ingress) = self.0.ingress() {
+            ingress.with_admission_lock(update);
+        } else {
+            update();
+        }
+    }
 }
 
 impl ArrivalCell {

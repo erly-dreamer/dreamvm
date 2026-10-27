@@ -5669,7 +5669,7 @@ impl<'roots> RootInventory<'roots> {
         let argument_register_count = scope.argument_register_prefix();
         let additional_argument_register = scope.additional_argument_register();
         let stack_semantic_words = scope.otp_stack_scan_words();
-        let retain_off_heap_messages = scope.process.process.flags.message_queue_data_off_heap;
+        let retain_off_heap_messages = scope.process.process.message_queue_data_off_heap();
         if capture_message_carriers && plan.inbox_roots != 0 {
             scope
                 .process

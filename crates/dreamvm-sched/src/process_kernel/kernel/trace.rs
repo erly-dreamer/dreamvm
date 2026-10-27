@@ -983,7 +983,7 @@ impl ProcessKernel {
                 let result = lease
                     .with_active_beam(|scope| {
                         let (task, mut heap, store, mut resident) = scope.into_parts();
-                        let off_heap = resident.process().flags.message_queue_data_off_heap;
+                        let off_heap = resident.process().message_queue_data_off_heap();
                         let plan = RootCountPlan::running(
                             resident.process(),
                             &task.interp,
@@ -1040,7 +1040,7 @@ impl ProcessKernel {
                     |process: &mut dreamvm_process::Process,
                      mut heap: dreamvm_gc::ProcessTermScope<'_>,
                      store| {
-                        let off_heap = process.flags.message_queue_data_off_heap;
+                        let off_heap = process.message_queue_data_off_heap();
                         let plan = RootCountPlan::taskless(process);
                         let scope = RootScope::split_taskless(
                             process,
@@ -1098,7 +1098,7 @@ impl ProcessKernel {
                     |process: &mut dreamvm_process::Process,
                      mut heap: dreamvm_gc::ProcessTermScope<'_>,
                      store| {
-                        let off_heap = process.flags.message_queue_data_off_heap;
+                        let off_heap = process.message_queue_data_off_heap();
                         let plan = RootCountPlan::rust_host(process);
                         let scope = RootScope::split_rust_host(
                             process,

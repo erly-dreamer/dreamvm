@@ -744,7 +744,7 @@ fn fiber_apply_waits_for_unread_queue_mode_conversion() {
         let pending_conversion = sched
             .test_with_resident(&fiber, |process| {
                 process.status == ProcessStatus::Waiting
-                    && process.flags.message_queue_data_off_heap
+                    && process.message_queue_data_off_heap()
                     && process.has_pending_message_queue_data_conversion()
             })
             .unwrap_or(false);

@@ -184,7 +184,7 @@ pub(crate) fn admit_native_selected_process_roots<'roots, 'owner>(
     );
     let expected = counts.total();
     let (carrier_count, matched_fragment_count) = process.literal_area_fragment_span_counts();
-    let retain_off_heap_messages = process.flags.message_queue_data_off_heap;
+    let retain_off_heap_messages = process.message_queue_data_off_heap();
     const CARRIER_ROLES: [dreamvm_process::ProcessExecutionRootKind; 7] = [
         dreamvm_process::ProcessExecutionRootKind::InboxMessage,
         dreamvm_process::ProcessExecutionRootKind::InboxSeqTraceLabel,

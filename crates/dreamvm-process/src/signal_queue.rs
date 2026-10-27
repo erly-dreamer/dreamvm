@@ -508,6 +508,10 @@ pub enum Signal {
     #[doc(hidden)]
     MessageQueueDataConversionContinuation,
 
+    /// Conversion accepted in arrival order but not yet folded into its task FIFO.
+    #[doc(hidden)]
+    MessageQueueDataConversion(crate::PendingMessageQueueDataConversion),
+
     /// Ordered liveness request for selected `erlang:is_process_alive/1`.
     ///
     /// Draining this rootless request after every older signal proves that the
@@ -892,6 +896,7 @@ impl Signal {
             }
             Self::LiteralReleaseContinuation => {}
             Self::MessageQueueDataConversionContinuation => {}
+            Self::MessageQueueDataConversion(_) => {}
             Self::SelectedTraceChange { request } => {
                 let _: &crate::SelectedTraceChangeRequest = request;
             }
@@ -1047,6 +1052,7 @@ impl Signal {
             | Self::LiteralRelease { .. }
             | Self::LiteralReleaseContinuation
             | Self::MessageQueueDataConversionContinuation
+            | Self::MessageQueueDataConversion(_)
             | Self::GroupLeaderRequest { .. }
             | Self::SelectedTraceChange { .. }
             | Self::ProcessBooleanQuery { .. }
@@ -1176,6 +1182,7 @@ impl Signal {
             | Self::LiteralRelease { .. }
             | Self::LiteralReleaseContinuation
             | Self::MessageQueueDataConversionContinuation
+            | Self::MessageQueueDataConversion(_)
             | Self::GroupLeaderRequest { .. }
             | Self::SelectedTraceChange { .. }
             | Self::ProcessBooleanQuery { .. }

@@ -3280,6 +3280,10 @@ impl Drop for GuardedResidentStagedDrain {
 }
 
 impl ArrivalIngress {
+    pub(crate) fn with_admission_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.staged.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        f()
+    }
     /// Keep future producers behind one direct owner publication while this
     /// ingress has no accepted or borrowed arrival and no outstanding wake.
     pub(crate) fn with_quiet_owner_local_arrival<R>(

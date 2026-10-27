@@ -332,7 +332,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             if crate::process_kernel::introspect::selected_process_info_requires_heap_inventory(
                 &parsed,
             ) {
-                let off_heap = self.process().flags.message_queue_data_off_heap;
+                let off_heap = self.process().message_queue_data_off_heap();
                 let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let plan = RootCountPlan::running(
                     self.process(),

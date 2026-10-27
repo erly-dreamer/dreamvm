@@ -4444,7 +4444,7 @@ fn completed_native_fiber_stays_installed_until_composite_close() {
             (
                 process.status.clone(),
                 process.flags.is_fiber,
-                process.flags.message_queue_data_off_heap,
+                process.message_queue_data_off_heap(),
             )
         })
         .expect("the root native fiber is resident after publication");
@@ -8014,7 +8014,7 @@ fn root_host_first_visibility_has_exact_native_fields_and_attachment() {
     );
     kernel
         .with_resident(&pid, |process| {
-            assert!(process.flags.message_queue_data_off_heap);
+            assert!(process.message_queue_data_off_heap());
             assert!(process.flags.trap_exit);
             let (module, function, arity) = process
                 .initial_call
@@ -8843,7 +8843,7 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                 assert_eq!(before.young_survivor_len, before.young_contiguous_len);
                 assert!(before.young_contiguous_len < before.young_len);
                 let unread_fragment_words = before.young_len - before.young_contiguous_len;
-                assert!(process.flags.message_queue_data_off_heap);
+                assert!(process.message_queue_data_off_heap());
                 assert_eq!(
                     process.literal_area_fragment_span_counts(),
                     (1, 0),
@@ -12660,7 +12660,7 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
                 .publish_runtime_mailbox(&mut kernel.state, &pid, reservation)
         );
         assert_eq!(
-            kernel.with_resident(&pid, |process| process.flags.message_queue_data_off_heap),
+            kernel.with_resident(&pid, |process| process.message_queue_data_off_heap()),
             Some(false)
         );
         let publication = kernel

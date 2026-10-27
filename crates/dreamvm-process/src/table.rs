@@ -14436,7 +14436,7 @@ impl ReservedProcess {
         native_type: &'static str,
     ) {
         let process = stored_process_mut(&mut self.process);
-        process.flags.message_queue_data_off_heap = true;
+        process.set_message_queue_data_requested(true);
         process.flags.trap_exit = trap_exit;
         if let Some(tracker) = tracker {
             process.install_pending_message_tracker(tracker);
@@ -14457,7 +14457,7 @@ impl ReservedProcess {
     #[doc(hidden)]
     pub fn prepare_pending_native_fiber(&mut self) {
         let process = stored_process_mut(&mut self.process);
-        process.flags.message_queue_data_off_heap = true;
+        process.set_message_queue_data_requested(true);
         process.flags.is_fiber = true;
     }
 
@@ -14465,7 +14465,7 @@ impl ReservedProcess {
     #[doc(hidden)]
     pub fn prepare_beam_fiber(&mut self) {
         let process = stored_process_mut(&mut self.process);
-        process.flags.message_queue_data_off_heap = true;
+        process.set_message_queue_data_requested(true);
         process.flags.is_fiber = true;
     }
 

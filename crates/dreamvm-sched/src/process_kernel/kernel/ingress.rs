@@ -3216,7 +3216,7 @@ mod self_signal_drain_tests {
                     .prepare_message_queue_data_conversion()
                     .expect("admit the ordered conversion");
                 process.commit_message_queue_data_conversion(marker);
-                process.flags.message_queue_data_off_heap = true;
+                process.set_message_queue_data_requested(true);
                 let Some(dreamvm_process::MessageQueueDataConversionStep::Copy {
                     candidate, ..
                 }) = process.next_message_queue_data_conversion_step(false)

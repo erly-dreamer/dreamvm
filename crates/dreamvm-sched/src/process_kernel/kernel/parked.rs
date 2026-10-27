@@ -1760,7 +1760,7 @@ impl ProcessKernel {
                             include_shared_binaries: process
                                 .flags
                                 .max_heap_size_include_shared_binaries,
-                            off_heap_mailbox: process.flags.message_queue_data_off_heap,
+                            off_heap_mailbox: process.message_queue_data_off_heap(),
                             check_minor_before_full: false,
                         },
                     };
@@ -1932,7 +1932,7 @@ impl ProcessKernel {
                     Phase::Max(deferred) | Phase::MajorStart(deferred) => dreamvm_gc::ProcessRegionCollectionAdmission::Resume(deferred),
                     other => { pending.phase = Some(other); return false; }
                 };
-                    let off_heap = process.flags.message_queue_data_off_heap;
+                    let off_heap = process.message_queue_data_off_heap();
                     let plan = RootCountPlan::taskless(process);
                     let scope = RootScope::split_taskless(
                         process,
@@ -2127,7 +2127,7 @@ impl ProcessKernel {
                             include_shared_binaries: process
                                 .flags
                                 .max_heap_size_include_shared_binaries,
-                            off_heap_mailbox: process.flags.message_queue_data_off_heap,
+                            off_heap_mailbox: process.message_queue_data_off_heap(),
                             check_minor_before_full: false,
                         },
                     };
@@ -2309,7 +2309,7 @@ impl ProcessKernel {
                     Phase::Max(deferred) | Phase::MajorStart(deferred) => dreamvm_gc::ProcessRegionCollectionAdmission::Resume(deferred),
                     other => { pending.phase = Some(other); return false; }
                 };
-                    let off_heap = process.flags.message_queue_data_off_heap;
+                    let off_heap = process.message_queue_data_off_heap();
                     let plan = RootCountPlan::rust_host(process);
                     let scope = RootScope::split_rust_host(
                         process,
@@ -2820,7 +2820,7 @@ impl ProcessKernel {
                         parse_taskless_selected_introspect_request(process, &mut heap_scope, &items)
                             .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
                     let heap_observation = if crate::process_kernel::introspect::selected_process_info_requires_heap_inventory(&parsed) {
-                        let off_heap = process.flags.message_queue_data_off_heap;
+                        let off_heap = process.message_queue_data_off_heap();
                         let plan = RootCountPlan::taskless(process);
                         let roots = RootScope::split_taskless(process,
                             TasklessResidentRootAuthorities { state: state.gc_root_authorities(), store: store_roots },
@@ -3096,7 +3096,7 @@ impl ProcessKernel {
                         .parse_selected_introspect_request(&mut heap_scope, &items)
                         .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
                     let heap_observation = if crate::process_kernel::introspect::selected_process_info_requires_heap_inventory(&parsed) {
-                        let off_heap = resident.process().flags.message_queue_data_off_heap;
+                        let off_heap = resident.process().message_queue_data_off_heap();
                         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                         let plan = RootCountPlan::running(resident.process(), &task.interp,
                             x_extent, y_extent, task.parked_apply_task());
@@ -3708,7 +3708,7 @@ impl ProcessKernel {
                             include_shared_binaries: process
                                 .flags
                                 .max_heap_size_include_shared_binaries,
-                            off_heap_mailbox: process.flags.message_queue_data_off_heap,
+                            off_heap_mailbox: process.message_queue_data_off_heap(),
                             check_minor_before_full: kind
                                 == dreamvm_term::RegionSetCollectionKind::Full
                                 && mode == dreamvm_process::GcRequest::Minor
@@ -3962,7 +3962,7 @@ impl ProcessKernel {
                         *resident.pending_gc = Some(seat);
                         return None;
                     };
-                    let off_heap = resident.process().flags.message_queue_data_off_heap;
+                    let off_heap = resident.process().message_queue_data_off_heap();
                     let mut task_roots = task.split_gc_roots();
                     let roots = RootScope::split_running(
                         resident.process_mut(),
@@ -4025,7 +4025,7 @@ impl ProcessKernel {
                             let process = resident.process_mut();
                             process
                                 .inbox
-                                .collection_completed(process.flags.message_queue_data_off_heap);
+                                .collection_completed(process.message_queue_data_off_heap());
                             let reductions =
                                 u32::try_from(commit.reduction_cost).unwrap_or(u32::MAX);
                             if let Some(trace) = &mut pending.trace {
@@ -4116,7 +4116,7 @@ impl ProcessKernel {
                             limit: flags.max_heap_size,
                             kill: flags.max_heap_size_kill,
                             include_shared_binaries: flags.max_heap_size_include_shared_binaries,
-                            off_heap_mailbox: flags.message_queue_data_off_heap,
+                            off_heap_mailbox: resident.process().message_queue_data_off_heap(),
                             check_minor_before_full: false,
                         };
                         let Ok(admitted) =
@@ -4413,7 +4413,7 @@ impl ProcessKernel {
                 let process = resident.process_mut();
                 process
                     .inbox
-                    .collection_completed(process.flags.message_queue_data_off_heap);
+                    .collection_completed(process.message_queue_data_off_heap());
                 task.pending_hibernate_collection = None;
                 task.hibernated_continuation = Some(continuation);
                 if process_status != ProcessStatus::Suspended {

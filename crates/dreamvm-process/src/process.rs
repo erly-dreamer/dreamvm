@@ -2508,18 +2508,6 @@ pub struct ProcessFlags {
     /// `erts_set_gc_state`.
     pub fullsweep_after: Option<u32>,
 
-    /// `process_flag(message_queue_data, Mode)` -- mailbox storage policy.
-    ///
-    /// `on_heap` (default): mailbox words contribute to `max_heap_size`.
-    /// `off_heap`: the collector excludes the exact mailbox contribution
-    /// from that limit. The selected B5 mailbox keeps heap-owned message
-    /// roots in either mode; the flag does not create a second physical
-    /// message owner.
-    ///
-    /// OTP source: `erl_process.h` `F_OFF_HEAP_MSGQ` flag;
-    /// `bif.c::process_flag_2` `am_message_queue_data` arm.
-    pub message_queue_data_off_heap: bool,
-
     /// Self-GC and system-task explicit GC request.
     ///
     /// Set by `erlang:garbage_collect/0`, `erts_internal:garbage_collect/1`,
@@ -2708,7 +2696,6 @@ impl Default for ProcessFlags {
             max_heap_size_error_logger: true,
             max_heap_size_include_shared_binaries: false,
             fullsweep_after: None,
-            message_queue_data_off_heap: false,
             gc_request: None,
             save_calls_depth: None,
             system_process: false,
@@ -2750,7 +2737,6 @@ impl ProcessFlags {
             max_heap_size_error_logger,
             max_heap_size_include_shared_binaries,
             fullsweep_after,
-            message_queue_data_off_heap,
             gc_request,
             save_calls_depth,
             system_process,
@@ -2777,7 +2763,6 @@ impl ProcessFlags {
         let _: &bool = max_heap_size_error_logger;
         let _: &bool = max_heap_size_include_shared_binaries;
         let _: &Option<u32> = fullsweep_after;
-        let _: &bool = message_queue_data_off_heap;
         let _: &Option<GcRequest> = gc_request;
         let _: &Option<usize> = save_calls_depth;
         let _: &bool = system_process;
@@ -6171,6 +6156,15 @@ impl Process {
             ProcessMailboxMode::Published(cell) => cell.requested_off_heap(),
         }
     }
+
+    /// Set the requested mode while retaining any active conversion.
+    #[doc(hidden)]
+    pub fn set_message_queue_data_requested(&mut self, off_heap: bool) {
+        match &mut self.mailbox_mode {
+            ProcessMailboxMode::Private(value) => *value = off_heap,
+            ProcessMailboxMode::Published(cell) => cell.set_requested(off_heap),
+        }
+    }
     /// Return the explicit one-based scheduler binding, if any.
     ///
     /// Ordinary placement never creates a binding. A bound process may
@@ -6617,7 +6611,7 @@ impl Process {
             group_leader: self.group_leader.clone(),
             trace_flags: self.flags.trace_flags,
             min_bin_vheap_current: heap.bin_vheap_size,
-            message_queue_data_off_heap: self.flags.message_queue_data_off_heap,
+            message_queue_data_off_heap: self.message_queue_data_off_heap(),
             parent: self.parent.clone(),
             async_dist: self.flags.async_dist,
             gc_info: {
@@ -9465,8 +9459,6 @@ impl Process {
                     max_heap_size_include_shared_binaries: opts
                         .max_heap_size_include_shared_binaries
                         .unwrap_or(defaults.max_heap_size_include_shared_binaries),
-                    // Per-spawn message_queue_data: off_heap if explicitly requested.
-                    message_queue_data_off_heap,
                     // Per-spawn async_dist: OTP's `SPO_ASYNC_DIST` spawn flag. The
                     // VM-wide default is `false` (`+pad false`), so an absent opt
                     // leaves the child unflagged.
@@ -12120,7 +12112,7 @@ impl Process {
     #[must_use]
     #[doc(hidden)]
     pub fn effective_message_queue_data_off_heap(&self) -> bool {
-        self.flags.message_queue_data_off_heap || self.has_pending_message_queue_data_conversion()
+        self.message_queue_data_off_heap() || self.has_pending_message_queue_data_conversion()
     }
 
     /// Whether the existing internal-task FIFO owns a queue conversion.
@@ -12525,7 +12517,7 @@ impl Process {
             // existing FIFO. Its original marker stays installed meanwhile.
             return None;
         }
-        if !self.flags.message_queue_data_off_heap {
+        if !self.message_queue_data_off_heap() {
             return Some(MessageQueueDataConversionWork::Cancel);
         }
         let current_frontier = self

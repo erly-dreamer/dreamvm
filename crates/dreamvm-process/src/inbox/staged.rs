@@ -308,7 +308,8 @@ impl StagedEntry {
         match self {
             Self::ResidentSystemTaskRequest { .. } => true,
             Self::Signal(signal) => {
-                matches!(&signal.0, StagedSignalKind::LiteralRelease { .. })
+                matches!(&signal.0, StagedSignalKind::LiteralRelease { .. }
+                    | StagedSignalKind::MessageQueueDataConversion(_))
             }
             Self::ResidentMessage(_)
             | Self::ResidentSystemTaskReply(_)
@@ -665,6 +666,7 @@ pub(super) enum StagedSignalKind {
     },
     LiteralReleaseContinuation,
     MessageQueueDataConversionContinuation,
+    MessageQueueDataConversion(crate::PendingMessageQueueDataConversion),
 
     IntrospectRequest {
         items: dreamvm_resources::IntrospectItems,
@@ -800,6 +802,7 @@ impl StagedSignalKind {
             }
             Self::LiteralReleaseContinuation => {}
             Self::MessageQueueDataConversionContinuation => {}
+            Self::MessageQueueDataConversion(_) => {}
 
             Self::IntrospectRequest {
                 items,
@@ -943,6 +946,9 @@ impl StagedSignal {
             }
             StagedSignalKind::MessageQueueDataConversionContinuation => {
                 ResidentStagedSignal::Identity(Signal::MessageQueueDataConversionContinuation)
+            }
+            StagedSignalKind::MessageQueueDataConversion(task) => {
+                ResidentStagedSignal::Identity(Signal::MessageQueueDataConversion(task))
             }
             StagedSignalKind::IntrospectRequest {
                 items,
@@ -1104,6 +1110,9 @@ impl StagedSignal {
             Signal::LiteralReleaseContinuation => StagedSignalKind::LiteralReleaseContinuation,
             Signal::MessageQueueDataConversionContinuation => {
                 StagedSignalKind::MessageQueueDataConversionContinuation
+            }
+            Signal::MessageQueueDataConversion(task) => {
+                StagedSignalKind::MessageQueueDataConversion(task)
             }
             Signal::IntrospectRequest {
                 items,

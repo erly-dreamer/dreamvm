@@ -821,7 +821,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     ) -> Option<Result<bool, ()>> {
         self.write_process(pid, |process| {
             let process = process?;
-            let previous = process.flags.message_queue_data_off_heap;
+            let previous = process.message_queue_data_off_heap();
             if value && !previous && !process.has_pending_message_queue_data_conversion() {
                 let prepared = match process.prepare_message_queue_data_conversion() {
                     Ok(prepared) => prepared,
@@ -829,7 +829,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
                 };
                 process.commit_message_queue_data_conversion(prepared);
             }
-            process.flags.message_queue_data_off_heap = value;
+            process.set_message_queue_data_requested(value);
             Some(Ok(previous))
         })
     }

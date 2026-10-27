@@ -234,7 +234,7 @@ fn snapshot_total_heap_size_counts_the_received_fragments_in_both_queue_modes() 
     let process = admission.process_mut();
     process.inbox.set_received_fragment_words_for_test(40);
     for off_heap in [false, true] {
-        process.flags.message_queue_data_off_heap = off_heap;
+        process.set_message_queue_data_requested(off_heap);
         let snapshot = process.selected_process_info_snapshot(heap);
         assert_eq!(snapshot.heap_size, 300);
         assert_eq!(
