@@ -6348,7 +6348,7 @@ struct PreparedB5CollectionTrace {
 struct B5MarkedCollectionGeometry {
     // Full collection-accounting projection used by limits and sizing.
     marked_heap_words: RegionSetHeapWordObservation,
-    // Existing committed-stock census omits NativeRecord instances.
+    // Exact committed semantic occupancy.
     ordinary_heap_words: RegionSetHeapWordObservation,
     destination_young_words: usize,
 }
@@ -12504,6 +12504,18 @@ impl RegionSetOwner {
         }
         draft.validate_before_publication(expected_descriptor)?;
         if observe_heap_stock {
+            let source =
+                LiveB5Source::from_core(draft.core()).map_err(map_draft_publish_build_rejection)?;
+            let mut index = 0;
+            let mut old_objects = 0usize;
+            while index < source.descriptor.old_len {
+                index = direct_object_end(&source, DirectSpace::Old, index)
+                    .map_err(map_draft_publish_build_rejection)?;
+                old_objects = old_objects
+                    .checked_add(1)
+                    .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+            }
+            draft.core_mut().old_direct_object_count = old_objects;
             draft.publish().map_err(map_draft_publish_build_rejection)
         } else {
             // Deliberately malformed scanner fixtures need to reach their
@@ -21328,9 +21340,7 @@ impl B5ReachabilityTotals {
     fn marked_geometry(self) -> Result<B5MarkedCollectionGeometry, B5RelocationRejection> {
         Ok(B5MarkedCollectionGeometry {
             marked_heap_words: self.marked_heap_words,
-            ordinary_heap_words: self
-                .marked_heap_words
-                .checked_difference(self.native_record_heap_words)?,
+            ordinary_heap_words: self.marked_heap_words,
             destination_young_words: self.destination_young_words,
         })
     }
