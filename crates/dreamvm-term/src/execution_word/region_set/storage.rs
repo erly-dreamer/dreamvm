@@ -4516,7 +4516,6 @@ pub struct PreparedMapUpdateCandidateSemanticWorkspaceIn<C: PinCustody> {
     flat_snapshot_entry: Option<PreparedMapUpdateFlatSnapshotEntry>,
     pending_direct_hamt_snapshot: Option<PreparedMapUpdateDirectHamtSnapshotRequest>,
     map_schedules: Vec<PreparedMapUpdateResidentMapScheduleIn<C>>,
-    cancellation_bindings: Vec<PersistentSemanticPlanBindingSession>,
     map_schedule_indices: HashMap<usize, usize>,
     pending_binding_task_target: Option<PreparedMapUpdateSemanticTaskTarget>,
     pending_root_binding: Option<ReachableSemanticBindingFamily>,

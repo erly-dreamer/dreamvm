@@ -216,9 +216,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             self.map_schedule_indices
                 .try_reserve(1)
                 .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Allocation)?;
-            self.cancellation_bindings
-                .try_reserve(1)
-                .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Allocation)?;
             self.map_schedules
                 .push(PreparedMapUpdateResidentMapScheduleIn::Direct(
                     PreparedMapUpdateDirectHamtScheduleIn {
@@ -847,7 +844,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             flat_snapshot_entry: None,
             pending_direct_hamt_snapshot: None,
             map_schedules: Vec::new(),
-            cancellation_bindings: Vec::new(),
             map_schedule_indices: HashMap::new(),
             pending_binding_task_target: None,
             pending_root_binding: None,
@@ -3414,7 +3410,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 || self.candidate.is_some()
                 || !self.semantic.is_clear()
                 || !self.bindings.is_empty()
-                || !self.cancellation_bindings.is_empty()
                 || self.pending_resident_root_after_pair.is_some()
                 || self.pending_resident_role_after_pair.is_some()
                 || self.pending_resident_identity_capacity
