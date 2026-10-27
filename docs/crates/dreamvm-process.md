@@ -61,6 +61,10 @@ owns the detailed producer/consumer map. The
 [process contract](../design/process/rust-beam-process-convergence.md) owns
 same-pid execution across Rust and BEAM, and the
 [mailbox design](../design/process/process-home-mailbox.md) owns native receive.
+Native mailbox and send detachment advance under the caller's bounded service
+allowance, retain the selected source across turns and report physical work even
+on refusal. Signal folding still revalidates the selected mailbox entry before
+each turn.
 
 ## PID lifecycle and transfer
 

@@ -3763,6 +3763,7 @@ impl ProcessKernel {
                 resident.process_mut(),
                 term_lease,
                 refs,
+                super::REQUEST_SERVICE_WORK,
                 &mut detach_retirement,
             )
         });

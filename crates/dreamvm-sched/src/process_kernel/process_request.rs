@@ -1386,6 +1386,7 @@ impl ProcessKernel {
                     resident.process_mut(),
                     self.state.term_domain_lease(),
                     refs,
+                    super::REQUEST_SERVICE_WORK,
                     &mut detach_retirement,
                 )
             } else {
@@ -1393,6 +1394,7 @@ impl ProcessKernel {
                     resident.process_mut(),
                     self.state.term_domain_lease(),
                     refs,
+                    super::REQUEST_SERVICE_WORK,
                     &mut detach_retirement,
                 )
             }

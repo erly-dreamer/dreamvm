@@ -2013,28 +2013,6 @@ impl ProcessTermContext<'_> {
         }
     }
 
-    /// Rebind every source-relative receipt after one complete collection.
-    #[doc(hidden)]
-    pub fn refresh_exact_resident_send_source_detach_after_collection(
-        &self,
-        lease: &SchedulerTermLease,
-        session: &mut ResidentSendSourceDetachSession,
-    ) -> ResidentSendSourceDetachStep<usize> {
-        let Some(detach) = &mut session.detach else {
-            return ResidentSendSourceDetachStep {
-                work_performed: 0,
-                result: Ok(0),
-            };
-        };
-        let refresh = self.refresh_owned_term_cohort_detach_after_collection(lease, detach);
-        ResidentSendSourceDetachStep {
-            work_performed: refresh.work_performed,
-            result: refresh
-                .result
-                .map_err(ResidentSendSourcePreparationFailure::Detach),
-        }
-    }
-
     /// Publish a ready bounded source cohort and then commit its send token.
     #[doc(hidden)]
     pub fn finish_exact_resident_send_source_detach(
@@ -2493,6 +2471,7 @@ impl ResidentNativeMailboxTermScope<'_, '_> {
         process: &mut Process,
         lease: &SchedulerTermLease,
         _identity_domain: &VmIdentityDomain,
+        budget: usize,
         retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> ResidentNativeMailboxTakeOutcome<Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>>
     {
@@ -2513,6 +2492,7 @@ impl ResidentNativeMailboxTermScope<'_, '_> {
                     process,
                     lease,
                     std::slice::from_ref(reference),
+                    budget,
                     retirement,
                 )
                 .map(|matched| matched.map(|(message, _, _, token)| (message, token)));
@@ -2523,6 +2503,7 @@ impl ResidentNativeMailboxTermScope<'_, '_> {
                 self.heap,
                 lease,
                 NativeMailboxTakeMode::AliasRequest(std::slice::from_ref(reference)),
+                budget,
                 retirement,
             )
         } else {
@@ -2531,6 +2512,7 @@ impl ResidentNativeMailboxTermScope<'_, '_> {
                 self.heap,
                 lease,
                 self.purpose,
+                budget,
                 retirement,
             )
         };
@@ -2576,6 +2558,7 @@ pub(super) fn take_native_mailbox_message_owned_from(
     heap: &ProcessTermContext<'_>,
     lease: &SchedulerTermLease,
     mode: NativeMailboxTakeMode<'_>,
+    budget: usize,
     retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
 ) -> ResidentNativeMailboxTakeOutcome<Option<NativeMailboxTaken>> {
     let mut work_performed = 0usize;
@@ -2859,19 +2842,11 @@ pub(super) fn take_native_mailbox_message_owned_from(
         }
         process.install_resident_native_mailbox_detach(request, session);
 
-        let refresh = process.with_resident_native_mailbox_detach_mut(request, |session| {
-            heap.refresh_owned_term_cohort_detach_after_collection(lease, &mut session.detach)
-        })?;
-        let refresh = settle_native_mailbox_detach_operation(process, request, refresh, retirement);
-        work_performed = refresh.work_performed;
-        let refresh_work = refresh.result?;
         let advance = process.with_resident_native_mailbox_detach_mut(request, |session| {
-            heap.advance_owned_term_cohort_detach(lease, &mut session.detach)
+            heap.advance_owned_term_cohort_detach_with_budget(lease, &mut session.detach, budget)
         })?;
         let step = settle_native_mailbox_detach_operation(process, request, advance, retirement);
-        work_performed = refresh_work
-            .checked_add(step.work_performed)
-            .expect("one native-mailbox detach receipt fits usize");
+        work_performed = step.work_performed;
         let progress = step.result?;
         match progress {
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending => {

@@ -701,6 +701,7 @@ impl ResidentCallbackContext<'_, '_> {
             resident.process_mut(),
             term_lease,
             identity_domain,
+            crate::process_kernel::REQUEST_SERVICE_WORK,
             retirement,
         )
     }

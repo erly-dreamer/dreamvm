@@ -1158,6 +1158,7 @@ fn take_step_with_work(
             &context,
             lease,
             NativeMailboxTakeMode::Any,
+            1,
             &mut retirement,
         );
         ResidentNativeMailboxTakeOutcome {
@@ -1201,6 +1202,7 @@ fn take_refs_step_with_work(
             process,
             lease,
             refs,
+            1,
             &mut retirement,
         )
     });
@@ -1221,7 +1223,7 @@ fn take_request_refs_step(
     let mut retirement = None;
     let result = heap.with_term_scope(|mut scope| {
         ProcessTermContext::new(&mut scope)
-            .take_native_request_matching_owned_with_kind(process, lease, refs, &mut retirement)
+            .take_native_request_matching_owned_with_kind(process, lease, refs, 1, &mut retirement)
             .result
     });
     if let Some(retirement) = retirement
@@ -2502,6 +2504,7 @@ fn native_sys_metadata_refreshes_and_cancels_without_consuming_the_inbox() {
                     &context,
                     lease,
                     NativeMailboxTakeMode::Metadata,
+                    1,
                     &mut retirement,
                 )
             });
