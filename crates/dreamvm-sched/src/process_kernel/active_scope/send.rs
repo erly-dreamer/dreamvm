@@ -5010,12 +5010,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .expect("the selected send retains its original target");
                     let alternate = priority || self.process().has_selected_seq_trace_token();
                     let mut accepted = None;
-                    let committed = self.context.commit_selected_message_with_pending_monitor(
-                        delivery,
-                        pending_monitor,
-                        || observation.try_admit_literal_areas().ok(),
-                        &mut accepted,
-                    );
+                    let committed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.context.commit_selected_message_with_pending_monitor(
+                            delivery,
+                            pending_monitor,
+                            || observation.try_admit_literal_areas().ok(),
+                            &mut accepted,
+                        )
+                    }))
+                    .and_then(|result| result);
                     if let Some(mode) = accepted {
                         let debit = crate::process_kernel::send::selected_message_copy_debit(
                             words,
