@@ -1585,8 +1585,8 @@ impl RegionSetOwner {
         };
         // The live graph trace is authoritative. Family eligibility only chooses
         // a nonmoving attempt; every other graph retains detached delivery.
-        // These families have no hybrid materialization. Their original detach
-        // discovery and seal are synchronous; advance charges zero, and refresh
+        // Their original detach discovery and seal are synchronous; advance
+        // charges zero, and refresh
         // charges zero without a collection. Extending this set must preserve
         // that cost contract or carry the original charged work protocol.
         if traversal.nodes.iter().any(|node| {

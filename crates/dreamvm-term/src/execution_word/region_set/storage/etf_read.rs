@@ -102,7 +102,7 @@ impl RegionSetEtfEncodeMapCursor {
     }
 
     /// Consume actual internal bitmap descents selected by the preceding step.
-    /// Provider heads, overlay bookkeeping and collisions are never debits.
+    /// Provider heads and collisions are never debits.
     #[doc(hidden)]
     pub fn take_internal_bitmap_work(&mut self) -> usize {
         std::mem::take(&mut self.entered_internal_bitmaps)
