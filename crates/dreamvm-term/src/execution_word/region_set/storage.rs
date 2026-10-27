@@ -39,6 +39,9 @@ pub use direct_copy::{
     RegionSetSameOwnerMessageConversionAttempt,
 };
 mod flat_copy_size;
+mod flat_merge;
+use flat_merge::FlatMergeProgress;
+pub use flat_merge::RegionSetFlatMapMergeReuseStep;
 mod fragment_copy;
 mod shared_copy_size;
 mod term_build;
@@ -4396,6 +4399,7 @@ pub enum RegionSetMapUpdatePointCommit {
 #[doc(hidden)]
 #[must_use = "a resumable session must resume, transfer, or retire"]
 pub struct PreparedMapUpdateCandidateSemanticWorkspaceIn<C: PinCustody> {
+    flat_merge: Option<ControlBox<FlatMergeProgress, OriginAllocator>>,
     receipt_update_generation: Option<u64>,
     routed_lookup: Option<PreparedRoutedMapLookup>,
     receipt_source: Option<PreparedMapUpdateSemanticReceiptSource>,
@@ -21569,7 +21573,9 @@ fn reachable_cold_heap_words(
                             .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
                     )
                 }
-                DescriptorRecordKind::ResidentLiteralArea => Some(0),
+                // The opaque literal binding has no ordinary heap extent.
+                // Its Fragment receipt may outlive co-aging with a heap head.
+                DescriptorRecordKind::ResidentLiteralArea => None,
                 DescriptorRecordKind::ResidentBinaryLease => {
                     // SAFETY: the qualified slot kind and checked record extent
                     // select the original concrete lease in this source loan.

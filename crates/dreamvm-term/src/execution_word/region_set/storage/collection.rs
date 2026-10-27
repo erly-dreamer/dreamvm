@@ -2028,6 +2028,10 @@ fn trace_b5_collection_reachability(
     trace_b5_reachability_inner(source, roots, 0, mode, Some(private_map_roots))
 }
 
+// Existing retained-cold marks distinguish the one opaque support record from
+// ordinary Fresh Fragment allocations; they do not add an owning inventory.
+pub(super) const RETAINED_LITERAL_AREA_BINDING: u8 = 2;
+
 /// Add the entire attached allocation cohort after original root attribution
 /// and max-heap admission. The receipt, not payload reachability, selects
 /// physical hfrag allocations; their child edges use the collector's existing
@@ -2090,10 +2094,21 @@ fn extend_retained_fragment_reachability(
                             ));
                         }
                     }
-                    literal_area_scan::FragmentAllocation::Cold { index, .. } => {
-                        if source.slot(index)?.age != HeapObjectAge::Fresh
-                            || core::mem::replace(&mut cold_marks[index], 1) != 0
-                        {
+                    literal_area_scan::FragmentAllocation::Cold { index, record } => {
+                        if core::mem::replace(&mut cold_marks[index], 1) != 0 {
+                            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                        }
+                        if matches!(record, ColdRecord::LiteralArea(_)) {
+                            // A Flat merge may co-age this same opaque binding
+                            // while its original message still owns the receipt.
+                            // Age this opaque support record like ordinary heap
+                            // storage, without entering its immutable payload or
+                            // reclassifying the original Fragment placement.
+                            cold_marks[index] = RETAINED_LITERAL_AREA_BINDING;
+                            reachability.descriptors[index] = 1;
+                            return Ok(());
+                        }
+                        if source.slot(index)?.age != HeapObjectAge::Fresh {
                             return Err(B5RelocationRejection::CandidateReachabilityMismatch);
                         }
                         cold_roots
@@ -5140,7 +5155,18 @@ impl B5CollectionPlan {
         source_index: usize,
         source: HeapObjectAge,
     ) -> HeapObjectAge {
-        if self
+        if self.retained_fragment_cold.get(source_index).copied()
+            == Some(RETAINED_LITERAL_AREA_BINDING)
+        {
+            // Only the typed literal binding gate can admit this mark. Its
+            // immutable external graph has no Young process children. Follow
+            // ordinary heap aging so a grafted head and binding stay co-aged.
+            if self.releases_cold(source_index) {
+                HeapObjectAge::Old
+            } else {
+                source.after_collection(self.mode)
+            }
+        } else if self
             .retained_fragment_cold
             .get(source_index)
             .is_some_and(|mark| *mark != 0)
@@ -5927,7 +5953,7 @@ pub(super) fn semantic_heap_word_stock_with_workspace(
     }
     for index in 0..source.descriptor.cold_len {
         let (slot, _, record) = source.record_pointer(index)?;
-        if marks.descriptors[index] == 0 {
+        if marks.descriptors[index] == 0 && !matches!(record, ColdRecord::LiteralArea(_)) {
             words.include_cold(slot.age, slot.placement, record.ordinary_heap_words()?)?;
         }
     }

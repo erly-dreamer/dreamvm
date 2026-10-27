@@ -249,9 +249,20 @@ impl RegionSetLiteralAreaFragmentSpan {
         additional
             .try_reserve_exact(self.component_count() - 1)
             .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        let cold_count = self
+            .cold_loci()
+            .iter()
+            .filter(|(slot, _)| {
+                collection
+                    .cold
+                    .destination_by_source_slot
+                    .get(*slot)
+                    .is_some_and(|destination| *destination != COLLECTION_UNMAPPED)
+            })
+            .count();
         let mut cold_loci = BuildVec::new_in(capture_allocator());
         cold_loci
-            .try_reserve_exact(self.cold_loci().len())
+            .try_reserve_exact(cold_count)
             .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
         let mut first = None;
         for component in self.components() {
@@ -281,13 +292,17 @@ impl RegionSetLiteralAreaFragmentSpan {
                     .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
                 source_index = end;
             }
+            let cold_start = cold_loci.len();
             for &(source_slot, generation) in self
                 .cold_loci()
                 .get(component.cold_start..component.cold_end)
                 .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?
             {
                 if source.slot(source_slot)?.generation != generation
-                    || collection.retained_fragment_cold.get(source_slot).copied() != Some(1)
+                    || collection
+                        .retained_fragment_cold
+                        .get(source_slot)
+                        .is_none_or(|mark| *mark == 0)
                 {
                     return Err(B5RelocationRejection::CandidateReachabilityMismatch);
                 }
@@ -297,7 +312,21 @@ impl RegionSetLiteralAreaFragmentSpan {
                     .get(source_slot)
                     .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
                 if destination_slot == COLLECTION_UNMAPPED {
-                    return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                    let (_, plan, record) = source.record_pointer(source_slot)?;
+                    let released_binding =
+                        collection.literal_release.as_ref().is_some_and(|release| {
+                            plan.kind == DescriptorRecordKind::ResidentLiteralArea
+                                && release.cold.get(source_slot).copied() == Some(1)
+                                && record.literal_area().same_source(&release.area)
+                        });
+                    if !released_binding {
+                        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                    }
+                    // The exact selected Area binding retires after every
+                    // reference is rewritten by this same release plan. It
+                    // contributes no ordinary allocation to the original
+                    // component. Keep all other loci and component boundaries.
+                    continue;
                 }
                 cold_loci.push((
                     destination_slot,
@@ -315,8 +344,8 @@ impl RegionSetLiteralAreaFragmentSpan {
                 } else {
                     0
                 },
-                cold_start: component.cold_start,
-                cold_end: component.cold_end,
+                cold_start,
+                cold_end: cold_loci.len(),
             };
             if first.is_none() {
                 first = Some(mapped);
@@ -327,7 +356,7 @@ impl RegionSetLiteralAreaFragmentSpan {
         let first = first.ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
         let additional_components = finish_exact_build_box(additional, self.component_count() - 1)
             .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-        let cold_loci = finish_exact_build_box(cold_loci, self.cold_loci().len())
+        let cold_loci = finish_exact_build_box(cold_loci, cold_count)
             .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
         let data = RegionSetLiteralAreaFragmentSpanData {
             owner_generation: destination.marker.generation(),

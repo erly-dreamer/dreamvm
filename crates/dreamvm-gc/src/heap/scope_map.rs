@@ -1551,3 +1551,42 @@ impl PreparedProcessRegionMapUpdatePoint {
         self.receipt.take_flat_promotion()
     }
 }
+
+impl ProcessTermScope<'_> {
+    /// Advance original Flat map reuse, including the permitted literal-key graft.
+    ///
+    /// The two map seeds and the semantic root bank remain in the execution
+    /// owner's complete inventory across retries. The term owner derives and
+    /// retains subset proof; callers cannot supply a completed comparison.
+    ///
+    /// # Errors
+    /// Returns source, role or domain rejection before modifying either map.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn advance_flat_map_merge_reuse(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        maps: [ExecutionWord; 2],
+        semantic_roots: &mut Vec<ExecutionWord>,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::RegionSetFlatMapMergeReuseStep,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankFailure,
+    > {
+        if self.is_encode_fenced() {
+            return Err(dreamvm_term::PreparedMapUpdateSemanticPlanRejection::SourceChanged.into());
+        }
+        self.region.owner_mut().advance_flat_map_merge_reuse(
+            lease,
+            update_generation,
+            workspace,
+            maps,
+            semantic_roots,
+            capability,
+            work_budget,
+        )
+    }
+}

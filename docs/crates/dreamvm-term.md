@@ -285,6 +285,20 @@ before indexing values. Insertion positions and promotion hashes retain
 physical loader order. Replacement preserves the original keys tuple,
 including a tuple retained in a literal area.
 
+Flat merge reuse belongs to one private operation in the existing rooted
+semantic workspace. It derives the original key tuples and each left key,
+proves exact membership with bounded descendant admission, and retains the
+right head when the left keys are a subset. Its original source receipts reject
+operand substitution; the complete inventory alone refreshes them after GC.
+Generic comparison entrypoints cannot supply or replace its completed proof.
+For equal key sets, a literal-left, nonliteral-right keys tuple permits the
+private final graft selected by OTP `erl_map.c::flatmap_merge`. The exact Area
+binding is co-aged with the target before its keys field changes. Young-index
+search is resumable; publication changes neither binding identity nor ordinary
+allocation stock. Abandoned owned keys remain occupied until collection.
+The read projection used by `erts_internal:map_to_tuple_keys/1` returns this
+actual tuple through the same checked Direct and Area shape authority.
+
 Tuple-update recipes accept initialized Direct tuples and checked Area tuples
 in the current draft. Unchanged Area children retain that binding in the new
 tuple; updated fields use the original recipe. Shape and arity failures discard

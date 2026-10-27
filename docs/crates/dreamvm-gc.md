@@ -678,8 +678,16 @@ Stopped collection receives the sealed per-root placement projection and the
 original selected carrier receipts separately. Exclusive attribution uses the
 same ordinary and combined reachability difference, including selected attached
 allocations no longer reachable from a payload. Retained off-heap and
-signal-held cohorts keep Fresh Fragment placement outside the mature prefix;
-ordinary on-heap and matched cohorts follow actual incorporation. Replacement
+signal-held ordinary allocations keep Fresh Fragment placement outside the
+mature prefix; ordinary on-heap and matched cohorts follow actual incorporation.
+A typed literal Area support binding is the narrow exception. Flat merge can
+co-age that same binding with a live heap head while the original carrier
+retains its generation-qualified receipt. Its immutable external graph has no
+Young process children. The binding therefore follows ordinary Minor, Full and
+Hibernate age transitions while preserving its Fragment placement and source.
+The existing retained-cold mark identifies this typed case; other zero-charge
+records do not receive the exception. Its ordinary semantic stock and binary
+credit remain zero. Replacement
 receipts publish through the original carrier seats with the collection commit.
 Focused controls cover repeated Minor, Full and Hibernate with attached tuple
 and float allocations unreachable from a message payload, followed by exact

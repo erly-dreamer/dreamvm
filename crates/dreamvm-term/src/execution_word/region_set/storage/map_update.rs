@@ -773,6 +773,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
     /// Create empty candidate semantic authority without allocating.
     pub fn new() -> Self {
         Self {
+            flat_merge: None,
             receipt_update_generation: None,
             routed_lookup: None,
             receipt_source: None,
@@ -814,6 +815,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
 
     /// Drop every logical route receipt and strong semantic owner.
     pub fn clear(&mut self) {
+        self.flat_merge = None;
         self.routed_lookup = None;
         self.receipt_update_generation = None;
         self.receipt_source = None;
@@ -836,7 +838,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
     /// Report whether no candidate route, binding, or semantic task remains.
     #[must_use]
     pub fn is_clear(&self) -> bool {
-        self.routed_lookup.is_none()
+        self.flat_merge.is_none()
+            && self.routed_lookup.is_none()
             && self.receipt_update_generation.is_none()
             && self.receipt_source.is_none()
             && self.receipt_pair.is_none()
@@ -1129,6 +1132,9 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         roots: PreparedMapUpdateResidentRootSet<'_>,
         observed: &RegionRootScanIdentity,
     ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
+        if let Some(merge) = self.flat_merge.as_mut() {
+            merge.refresh_after_collection(owner, roots, observed)?;
+        }
         if self.resident_identities.capacity() < self.resident_roles.len() {
             return Err(PreparedMapUpdateSemanticPlanRejection::Allocation);
         }

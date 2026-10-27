@@ -507,6 +507,11 @@ impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
         lease: &SchedulerTermLease,
     ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
         validate_semantic_transfer_identity(owner, lease, self.resident_publication.as_ref())?;
+        validate_semantic_transfer_identity(
+            owner,
+            lease,
+            self.flat_merge.as_ref().map(|merge| &merge.publication),
+        )?;
         self.semantic.validate_custody(owner, lease)?;
         for schedule in &self.map_schedules {
             schedule.order_semantic().validate_custody(owner, lease)?;
@@ -528,6 +533,11 @@ impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
         RegionSetSemanticWorkspaceTransferRejection,
     > {
         validate_semantic_transfer_identity(owner, lease, self.resident_publication.as_ref())?;
+        validate_semantic_transfer_identity(
+            owner,
+            lease,
+            self.flat_merge.as_ref().map(|merge| &merge.publication),
+        )?;
         let semantic = self.semantic.custody_storage::<D>(owner, lease)?;
         let mut schedule_semantics = Vec::new();
         let mut map_schedules = Vec::new();
@@ -564,6 +574,7 @@ impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
         assert!(schedules.is_empty());
         assert!(schedules.capacity() >= self.map_schedules.len());
         let Self {
+            flat_merge,
             receipt_update_generation,
             routed_lookup,
             receipt_source,
@@ -588,6 +599,7 @@ impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
         }
         let map_schedules = schedules;
         PreparedMapUpdateCandidateSemanticWorkspaceIn {
+            flat_merge,
             receipt_update_generation,
             routed_lookup,
             receipt_source,

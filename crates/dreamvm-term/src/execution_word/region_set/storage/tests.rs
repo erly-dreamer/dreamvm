@@ -4,6 +4,7 @@ mod basics;
 mod binary;
 mod custody;
 mod detach;
+mod flat_merge;
 mod fragment_heap_copy;
 mod imported_build;
 mod inline_exact;

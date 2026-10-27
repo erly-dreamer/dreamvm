@@ -1388,6 +1388,14 @@ impl RegionSetOwner {
         wire_identity: &mut Option<(erly_symbols::Atom, u32)>,
     ) -> Result<PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticFailure>
     {
+        if workspace.flat_merge.is_some() {
+            return Err(PreparedMapUpdateCandidateSemanticFailure {
+                rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                    PreparedMapUpdateSemanticPlanRejection::RoleMismatch,
+                ),
+                work_charged: 0,
+            });
+        }
         if matches!(authority, PreparedLexicalSemanticAuthority::Resident(_))
             && (!matches!(
                 purpose,
@@ -3237,6 +3245,12 @@ impl RegionSetOwner {
         workspace: &PreparedMapUpdateCandidateSemanticWorkspace,
         roots: &PreparedMapUpdateResidentRootSet<'_>,
     ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
+        if let Some(merge) = &workspace.flat_merge
+            && (merge.generation != update_generation
+                || (0..5).any(|role| roots.word(role).is_none()))
+        {
+            return Err(PreparedMapUpdateSemanticPlanRejection::RoleMismatch);
+        }
         if let Some(query) = &workspace.routed_lookup
             && (query.generation != update_generation
                 || roots.word(query.map_role).is_none()
