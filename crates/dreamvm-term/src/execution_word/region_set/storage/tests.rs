@@ -180,7 +180,6 @@ fn committed_heap_stock_tracks_float_direct_append_and_minor_promotion() {
             young: direct_input_with_capacity(0, 8, DirectStartShape::Boxed),
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 4,
         },
     )
@@ -254,7 +253,6 @@ fn collection_keeps_native_record_charges_out_of_committed_stock() {
                 old: FreshDirectInput::empty(),
                 resident_descriptors: vec![Some(native_record(1)), Some(native_record(1))]
                     .into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 2,
             },
         )
@@ -3529,7 +3527,6 @@ fn fused_tuple_update_relocates_existing_compound_roots_once() {
                 },
                 old: FreshDirectInput::empty(),
                 resident_descriptors: Box::new([]),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 0,
             };
             let mut owner = RegionSetOwner::build(&domain.lease, input).unwrap();
@@ -3813,7 +3810,6 @@ fn magic_only_input(
         old: FreshDirectInput::empty(),
         resident_descriptors: vec![Some(magic_reference_input(identity, payload))]
             .into_boxed_slice(),
-        hamt_descriptors: Box::new([]),
         descriptor_capacity,
     }
 }
@@ -3872,7 +3868,6 @@ fn resource_only_input(resource_ref: ResourceRef, descriptor_capacity: usize) ->
         young: FreshDirectInput::empty(),
         old: FreshDirectInput::empty(),
         resident_descriptors: vec![Some(resource(resource_ref))].into_boxed_slice(),
-        hamt_descriptors: Box::new([]),
         descriptor_capacity,
     }
 }
@@ -4081,7 +4076,6 @@ fn active_writable_fixture(
             old: FreshDirectInput::empty(),
             resident_descriptors: vec![Some(ResidentDescriptorInput::BinaryLease(descriptor))]
                 .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 1,
         },
     )
@@ -4335,7 +4329,6 @@ fn inhabited_input() -> FreshB5Input {
         young: direct_input(2, DirectStartShape::Boxed),
         old: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
         resident_descriptors: vec![Some(flat_map(2)), Some(native_record(2))].into_boxed_slice(),
-        hamt_descriptors: Box::new([]),
         descriptor_capacity: 2,
     }
 }
@@ -4398,7 +4391,6 @@ fn relocation_fixture(domain: &Domain) -> (RegionSetOwner, Box<[ExecutionWord]>)
         young: direct_input_with_capacity(4, 6, DirectStartShape::Boxed),
         old: direct_input_with_capacity(2, 6, DirectStartShape::Cons),
         resident_descriptors: vec![Some(flat_map(2)), Some(native_record(2))].into_boxed_slice(),
-        hamt_descriptors: Box::new([]),
         descriptor_capacity: 3,
     };
     let mut owner = RegionSetOwner::build(&domain.lease, input).unwrap();
@@ -4773,7 +4765,6 @@ fn binary_graph_fixture_with_cold_capacity(
             Some(flat_map(2)),
         ]
         .into_boxed_slice(),
-        hamt_descriptors: Box::new([]),
         descriptor_capacity: cold_capacity,
     };
     let mut owner = RegionSetOwner::build(&domain.lease, input).unwrap();
@@ -4885,7 +4876,6 @@ fn native_binary_graph_fixture(domain: &Domain) -> NativeBinaryGraphFixture {
                 )),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 3,
         },
     )
@@ -5270,7 +5260,6 @@ fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
                 Some(ResidentDescriptorInput::FlatMap(flat())),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 2,
         },
     )
@@ -5388,7 +5377,6 @@ fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
             old: FreshDirectInput::empty(),
             resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(descriptor))]
                 .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 1,
         },
     )
@@ -6328,7 +6316,6 @@ fn direct_detach_fixture(domain: &Domain) -> (RegionSetOwner, ExecutionWord) {
             young: direct_input(4, DirectStartShape::Boxed),
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )
@@ -7365,7 +7352,6 @@ fn run_yielding_semantic_pair_rebinds_distinct_children_after_collection(residen
             young,
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )

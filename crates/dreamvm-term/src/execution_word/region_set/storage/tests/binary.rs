@@ -328,7 +328,6 @@ fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
             BinaryLeaseGeneration::Young,
             BinaryStorage::ordinary(bytes.clone().into()),
         ))]),
-        hamt_descriptors: Box::new([]),
         descriptor_capacity: 8,
     };
     let mut owner = RegionSetOwner::build(&domain.lease, input).unwrap();
@@ -1793,7 +1792,6 @@ fn active_writable_shared_current_append_uses_reserved_tail_with_cow() {
             old: FreshDirectInput::empty(),
             resident_descriptors: vec![Some(ResidentDescriptorInput::BinaryLease(descriptor))]
                 .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 1,
         },
     )

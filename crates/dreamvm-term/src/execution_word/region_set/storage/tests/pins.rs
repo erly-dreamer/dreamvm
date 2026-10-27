@@ -69,7 +69,6 @@ fn scoped_binary_projection_preserves_leased_windows_and_inline_bounds() {
                 )),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 3,
         },
     )

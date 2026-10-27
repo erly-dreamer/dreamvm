@@ -1051,7 +1051,6 @@ fn wide_flat_equality_prepares_each_atom_permutation_once() {
             young: FreshDirectInput::empty(),
             old: FreshDirectInput::empty(),
             resident_descriptors: vec![Some(descriptor()), Some(descriptor())].into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 2,
         },
     )

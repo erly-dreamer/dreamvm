@@ -11,7 +11,6 @@ fn b5_minor_promotes_only_the_previous_young_survivors_after_growth() {
             young: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )
@@ -376,7 +375,6 @@ fn b5_minor_keeps_an_existing_old_reservation_when_all_young_words_die() {
             young: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
             old: direct_input_with_capacity(0, 4, DirectStartShape::Cons),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )
@@ -542,7 +540,6 @@ fn b5_minor_preserves_survivor_age_after_compacting_a_dead_prefix_object() {
             young: direct_input_with_capacity(4, 8, DirectStartShape::Cons),
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )
@@ -618,7 +615,6 @@ fn b5_minor_refusal_preserves_original_survivor_and_cold_ages() {
                     ResidentBigIntSign::Negative,
                     &[7, 1],
                 ))]),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 2,
             },
         )
@@ -688,7 +684,6 @@ fn b5_retirement_contains_panicking_descriptor_and_panic_payload_drop() {
                 Some(big_int(ResidentBigIntSign::Positive, &[5, 1])),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 2,
         },
     )
@@ -748,7 +743,6 @@ fn b5_retirement_contains_panicking_descriptor_and_panic_payload_drop() {
                 Some(big_int(ResidentBigIntSign::Negative, &[7, 2])),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 2,
         },
     )
@@ -1066,7 +1060,6 @@ fn fitting_bigint_limbs_survive_late_refusal_and_move_with_mixed_payloads() {
             young: direct_input_with_capacity(0, 128, DirectStartShape::Cons),
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 8,
         },
     )
@@ -2179,7 +2172,6 @@ fn collection_duplicate_root_inventory_preserves_modes_and_fault_rollback() {
                         FreshDirectInput::empty()
                     },
                     resident_descriptors: Box::new([]),
-                    hamt_descriptors: Box::new([]),
                     descriptor_capacity: 0,
                 };
                 let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
@@ -2935,7 +2927,6 @@ fn b5_collection_modes_preserve_minor_slots_and_replace_dead_full_sources() {
                 .map(|_| Some(flat_map(0)))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 32,
         };
         let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
@@ -3036,7 +3027,6 @@ fn collection_exclusion_counts_boxed_integer_words_once_per_original_object() {
                 Some(big_int(ResidentBigIntSign::Positive, &[9, 1])),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 2,
         },
     )
@@ -3082,7 +3072,6 @@ fn collection_exclusion_counts_float_words_once_per_original_object() {
                 )),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 2,
         },
     )
@@ -3133,7 +3122,6 @@ fn collection_exclusion_counts_identity_shells_once_per_original_object() {
                 })),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 3,
         },
     )
@@ -3815,7 +3803,6 @@ fn b5_binary_owner_lease_covers_every_storage_form_and_small_retention_law() {
                 )),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 5,
         },
     )
@@ -3967,7 +3954,6 @@ fn b5_binary_owner_faults_retire_candidate_edges_and_preserve_sources() {
                     writable,
                 ))]
                 .into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 1,
             },
             fault,
@@ -4016,7 +4002,6 @@ fn b5_binary_owner_faults_retire_candidate_edges_and_preserve_sources() {
                 ),
             ))]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 2,
         },
     )
@@ -4106,7 +4091,6 @@ fn b5_repacked_roots_and_unreachable_writable_retire_exactly() {
                 )),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 2,
         },
     )
@@ -4156,7 +4140,6 @@ fn b5_repacked_roots_and_unreachable_writable_retire_exactly() {
                 writable,
             ))]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 1,
         },
     )
@@ -4230,7 +4213,6 @@ fn b5_native_binary_selectors_over_one_allocation_charge_separate_leases() {
                 )),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 2,
         },
     )
@@ -4566,7 +4548,6 @@ fn b5_binary_scanners_reject_stale_windows_and_invalid_cursors() {
                     Arc::from(vec![0x5a; 65]),
                 ))]
                 .into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 1,
             },
         )
@@ -4636,7 +4617,6 @@ fn b5_binary_scanners_reject_stale_windows_and_invalid_cursors() {
                 )),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 2,
         },
     )
@@ -4695,7 +4675,6 @@ fn b5_binary_threshold_keeps_inline_values_and_exact_forced_owners_distinct() {
                     young: inline,
                     old: FreshDirectInput::empty(),
                     resident_descriptors: Box::new([]),
-                    hamt_descriptors: Box::new([]),
                     descriptor_capacity: 0,
                 },
             )
@@ -4728,7 +4707,6 @@ fn b5_binary_threshold_keeps_inline_values_and_exact_forced_owners_distinct() {
                     writable,
                 ))]
                 .into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 1,
             },
         )
@@ -4786,7 +4764,6 @@ fn b5_binary_threshold_keeps_inline_values_and_exact_forced_owners_distinct() {
                     storage,
                 ))]
                 .into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 1,
             },
         )
@@ -4857,7 +4834,6 @@ fn b5_binary_threshold_keeps_inline_values_and_exact_forced_owners_distinct() {
                 native.clone(),
             ))]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 1,
         },
     )
@@ -4902,7 +4878,6 @@ fn b5_binary_threshold_keeps_inline_values_and_exact_forced_owners_distinct() {
                     native,
                 ))]
                 .into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 1,
             },
         )
@@ -5548,7 +5523,6 @@ fn b5_growth_rejects_unqualified_roots_children_tails_and_unscanned_families() {
         },
         old: FreshDirectInput::empty(),
         resident_descriptors: Box::new([]),
-        hamt_descriptors: Box::new([]),
         descriptor_capacity: 0,
     };
     let unsupported_owner = RegionSetOwner::build(&domain.lease, unsupported_input).unwrap();
@@ -5595,7 +5569,6 @@ fn b5_direct_scanner_rejects_descriptor_only_families_typed() {
         },
         old: FreshDirectInput::empty(),
         resident_descriptors: Box::new([]),
-        hamt_descriptors: Box::new([]),
         descriptor_capacity: 0,
     };
     let growth = B5Growth {
@@ -6048,7 +6021,6 @@ fn b5_invalid_geometry_faults_retire_the_safe_core() {
             young: direct_input(2, DirectStartShape::Cons),
             old: direct_input(2, DirectStartShape::Cons),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )
@@ -6144,7 +6116,6 @@ proptest! {
                 ),
                 old: FreshDirectInput::empty(),
                 resident_descriptors: Box::new([]),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 0,
             },
         )
@@ -6374,7 +6345,6 @@ proptest! {
                 )
             },
             resident_descriptors,
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: flat_pairs.len(),
         };
         let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
@@ -6449,7 +6419,6 @@ proptest! {
                 DirectStartShape::Boxed,
             ),
             resident_descriptors,
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: cold_capacity,
         };
         let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
@@ -6699,7 +6668,6 @@ proptest! {
                     Arc::clone(&payload),
                 ))]
                 .into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 2,
             },
         )
@@ -6817,7 +6785,6 @@ proptest! {
                     lease.clone(),
                 ))]
                 .into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 2,
             },
         )
@@ -6942,7 +6909,6 @@ fn descriptor_inputs_reject_inexact_child_ownership() {
         },
         old: FreshDirectInput::empty(),
         resident_descriptors: Box::new([]),
-        hamt_descriptors: Box::new([]),
         descriptor_capacity: 0,
     };
     assert!(matches!(
@@ -6961,7 +6927,6 @@ fn descriptor_inputs_reject_inexact_child_ownership() {
         },
         old: FreshDirectInput::empty(),
         resident_descriptors: Box::new([]),
-        hamt_descriptors: Box::new([]),
         descriptor_capacity: 0,
     };
     assert!(matches!(
@@ -7168,7 +7133,6 @@ fn collection_young_floor_preserves_live_capacity_and_releases_dead_highwater() 
                 young: direct_input_with_capacity(2, 256, DirectStartShape::Cons),
                 old: FreshDirectInput::empty(),
                 resident_descriptors: Box::new([]),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 0,
             },
         )
@@ -7502,7 +7466,6 @@ fn check_literal_area_binary_projection_and_active_append(alias_bit_len: u64) {
             old: FreshDirectInput::empty(),
             resident_descriptors: vec![Some(ResidentDescriptorInput::LiteralArea(area.clone()))]
                 .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 4,
         },
     )
@@ -7755,7 +7718,6 @@ fn check_literal_area_binary_projection_and_active_append(alias_bit_len: u64) {
             old: FreshDirectInput::empty(),
             resident_descriptors: vec![Some(ResidentDescriptorInput::LiteralArea(area.clone()))]
                 .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 4,
         },
     )

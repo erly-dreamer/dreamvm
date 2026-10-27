@@ -206,7 +206,6 @@ fn four_word_owner(domain: &Domain) -> RegionSetOwner {
             young,
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )
@@ -222,7 +221,6 @@ fn incoming_fragment_receipt_uses_reused_cold_generation_through_collection() {
             young: direct_input_with_capacity(2, 128, DirectStartShape::Cons),
             old: FreshDirectInput::empty(),
             resident_descriptors: vec![Some(float(1.0))].into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 2,
         },
     )
@@ -386,7 +384,6 @@ fn moving_message_fragment_reserves_cold_custody_before_commit() {
                 young,
                 old: FreshDirectInput::empty(),
                 resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 1,
             },
         )
@@ -665,7 +662,6 @@ fn lexical_peer_graph_copy_preserves_aliases_and_miss_owners() {
                 young,
                 old: FreshDirectInput::empty(),
                 resident_descriptors: Box::new([]),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 0,
             },
         )
@@ -744,7 +740,6 @@ fn lexical_peer_message_copy_uses_repeated_edges_and_strict_fit() {
                 young,
                 old: FreshDirectInput::empty(),
                 resident_descriptors: Box::new([]),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 0,
             },
         )
@@ -1189,7 +1184,6 @@ fn same_owner_message_conversion_copies_activated_literal_label_independently() 
             young,
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 16,
         },
     )
@@ -1279,7 +1273,6 @@ fn lexical_peer_message_copy_copies_unpublished_module_literal() {
             young,
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )
@@ -1446,7 +1439,6 @@ fn lexical_peer_message_copy_preserves_literal_area_through_fallback() {
                 young,
                 old: FreshDirectInput::empty(),
                 resident_descriptors: Box::new([]),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 8,
             },
         )
@@ -1600,7 +1592,6 @@ fn lexical_peer_message_copy_declines_nested_literal_without_mutation() {
             young,
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 4,
         },
     )
@@ -1640,7 +1631,6 @@ fn lexical_peer_message_copy_refuses_flattened_overflow_without_mutation() {
                 young,
                 old: FreshDirectInput::empty(),
                 resident_descriptors: Box::new([]),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 0,
             },
         )
@@ -2188,7 +2178,6 @@ fn direct_term_builder_rewrites_complete_roots_and_links_existing_values_atomica
             young: direct_input_with_capacity(0, 64, DirectStartShape::Cons),
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 4,
         },
     )
@@ -2278,7 +2267,6 @@ fn direct_term_builder_shallow_tuple_update_stages_values_and_rejects_shape() {
             young: direct_input(4, DirectStartShape::Boxed),
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )
@@ -2713,7 +2701,6 @@ fn lexical_map_list_visits_hybrid_base_and_overlay_after_collection() {
             young: input,
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )
@@ -2813,7 +2800,6 @@ fn lexical_list_visit_and_selected_walk_report_an_exact_cycle() {
             young: direct_input(6, DirectStartShape::Cons),
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )
@@ -4348,7 +4334,6 @@ fn lexical_peer_message_copy_materializes_identity_records_per_occurrence() {
                 young,
                 old: FreshDirectInput::empty(),
                 resident_descriptors: Box::new([]),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 16,
             },
         )
@@ -4500,7 +4485,6 @@ fn lexical_peer_message_copy_carries_inline_binaries() {
                 young,
                 old: FreshDirectInput::empty(),
                 resident_descriptors: Box::new([]),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 0,
             },
         )
@@ -4608,7 +4592,6 @@ fn lexical_peer_message_copy_reuses_flat_map_word_receipt() {
             young,
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 8,
         },
     )
@@ -4674,7 +4657,6 @@ fn lexical_peer_message_copy_routes_large_flat_map_placement() {
             young: undersized,
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 4,
         },
     )
@@ -4702,7 +4684,6 @@ fn lexical_peer_message_copy_routes_large_flat_map_placement() {
                 young,
                 old: FreshDirectInput::empty(),
                 resident_descriptors: Box::new([]),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 4,
             },
         )
@@ -4880,7 +4861,6 @@ fn lexical_peer_message_copy_carries_each_leased_binary_occurrence() {
                 young,
                 old: FreshDirectInput::empty(),
                 resident_descriptors: Box::new([]),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 16,
             },
         )
@@ -5272,7 +5252,6 @@ fn canonical_large_map_build_hashes_nested_keys_through_its_output_routes() {
             young: direct_input_with_capacity(0, 4096, DirectStartShape::Boxed),
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )

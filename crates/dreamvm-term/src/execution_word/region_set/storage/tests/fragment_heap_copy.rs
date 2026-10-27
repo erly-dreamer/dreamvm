@@ -354,7 +354,6 @@ pub(super) fn fragment_heap_copy_resource_import_has_exact_inhabited_layout_delt
                 young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
                 old: direct_input_with_capacity(2, 10, DirectStartShape::Cons),
                 resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 4,
             },
         )
@@ -512,7 +511,6 @@ pub(super) fn fragment_heap_copy_magic_aliases_and_distinct_loci_have_exact_cold
             young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
             old: direct_input_with_capacity(2, 10, DirectStartShape::Cons),
             resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 4,
         },
     )
@@ -652,7 +650,6 @@ pub(super) fn fragment_heap_copy_magic_faults_preserve_inhabited_owner_roots_and
                 young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
                 old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
                 resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 4,
             },
         )
@@ -743,7 +740,6 @@ pub(super) fn fragment_heap_copy_magic_existing_relocation_and_two_slot_faults_a
                 young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
                 old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
                 resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 4,
             },
         )
@@ -1117,7 +1113,6 @@ pub(super) fn fragment_heap_copy_resource_faults_preserve_inhabited_owner_and_so
                 young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
                 old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
                 resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 4,
             },
         )
@@ -1217,7 +1212,6 @@ pub(super) fn fragment_heap_copy_existing_relocation_faults_keep_resource_source
                 young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
                 old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
                 resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 4,
             },
         )
@@ -1736,7 +1730,6 @@ pub(super) fn fragment_heap_copy_binary_allocation_fault_is_pre_candidate_and_at
             young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
             old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
             resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 4,
         },
     )
@@ -1798,7 +1791,6 @@ pub(super) fn fragment_heap_copy_binary_import_has_exact_inhabited_layout_delta(
             young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
             old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
             resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 4,
         },
     )
@@ -1868,7 +1860,6 @@ pub(super) fn fragment_heap_copy_binary_faults_preserve_inhabited_owner_and_sour
                 young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
                 old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
                 resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 4,
             },
         )
@@ -2292,7 +2283,6 @@ fn production_fragment_batch_install_rewrites_existing_roots_and_publishes_alias
             young: direct_input_with_capacity(0, 4, DirectStartShape::Boxed),
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )
@@ -3187,7 +3177,6 @@ pub(super) fn fragment_heap_copy_identity_faults_are_import_relative_on_inhabite
                 young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
                 old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
                 resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 5,
             },
         )
@@ -3277,7 +3266,6 @@ pub(super) fn fragment_heap_copy_native_record_faults_preserve_inhabited_owner()
                 young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
                 old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
                 resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 4,
             },
         )
@@ -3354,7 +3342,6 @@ fn native_record_exact_boxes_are_named_failure_atomic_sites() {
                 young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
                 old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
                 resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 4,
             },
         )
@@ -3438,7 +3425,6 @@ fn fragment_heap_copy_cold_only_import_has_no_start_byte_fault_seam() {
             young: direct_input_with_capacity(3, 5, DirectStartShape::Boxed),
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 3,
         },
     )
@@ -3492,7 +3478,6 @@ fn fragment_heap_copy_faults_cover_existing_b5_replacement() {
                 young: direct_input_with_capacity(3, 3, DirectStartShape::Boxed),
                 old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
                 resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 2,
             },
         )
@@ -5200,7 +5185,6 @@ fn ordinary_owned_inbox_pid_ref_fit_preserves_identity_and_aliases() {
             young: direct_input(2, DirectStartShape::Cons),
             old: direct_input(0, DirectStartShape::Cons),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )
@@ -5353,7 +5337,6 @@ fn fragment_heap_copy_pid_ref_fits_preserve_owner_roots_and_aliases() {
                 young: direct_input(2, DirectStartShape::Cons),
                 old: direct_input(0, DirectStartShape::Cons),
                 resident_descriptors: Box::new([]),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 0,
             },
         )
@@ -5507,7 +5490,6 @@ fn fragment_heap_copy_pid_ref_cold_slot_miss_uses_replacement() {
             young: direct_input_with_capacity(2, 64, DirectStartShape::Cons),
             old: direct_input(0, DirectStartShape::Cons),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )
@@ -5546,7 +5528,6 @@ fn fragment_heap_copy_pid_ref_fitting_faults_preserve_original_owner() {
                 young: direct_input(2, DirectStartShape::Cons),
                 old: direct_input(0, DirectStartShape::Cons),
                 resident_descriptors: Box::new([]),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 0,
             },
         )
@@ -5650,7 +5631,6 @@ fn fragment_heap_copy_preserves_inhabited_destination_and_root_cohort() {
             young: direct_input_with_capacity(3, 5, DirectStartShape::Boxed),
             old: direct_input_with_capacity(2, 7, DirectStartShape::Cons),
             resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 2,
         },
     )
@@ -5845,7 +5825,6 @@ fn draft_rollback_contains_real_descriptor_and_nested_fragment_panics() {
                 lease,
             ))]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 1,
         },
         BuildFaultPoint::AfterDescriptorRecord(1),
@@ -5879,7 +5858,6 @@ fn draft_rollback_contains_real_descriptor_and_nested_fragment_panics() {
             old: FreshDirectInput::empty(),
             resident_descriptors: vec![Some(big_int(ResidentBigIntSign::Positive, &[7, 1]))]
                 .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 3,
         },
     )

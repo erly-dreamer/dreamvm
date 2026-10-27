@@ -182,7 +182,6 @@ fn b5_boxed_extent_accounting_withdraws_before_contained_retirement() {
                     Some(native_record(2)),
                 ]
                 .into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 7,
             },
         )
@@ -264,7 +263,6 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
             young: FreshDirectInput::empty(),
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 7,
         },
     )
@@ -345,7 +343,6 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
                     young: FreshDirectInput::empty(),
                     old: FreshDirectInput::empty(),
                     resident_descriptors: vec![Some(record)].into_boxed_slice(),
-                    hamt_descriptors: Box::new([]),
                     descriptor_capacity: capacity,
                 },
             )
@@ -379,7 +376,6 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
                 young: FreshDirectInput::empty(),
                 old: FreshDirectInput::empty(),
                 resident_descriptors: vec![Some(record)].into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 1,
             },
         )
@@ -415,7 +411,6 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
                 young,
                 old,
                 resident_descriptors: Box::new([]),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 0,
             },
         )
@@ -691,7 +686,6 @@ fn b5_magic_ref_owner_preserves_every_constructible_shell_and_exact_layout() {
         young: FreshDirectInput::empty(),
         old: FreshDirectInput::empty(),
         resident_descriptors: Box::new([]),
-        hamt_descriptors: Box::new([]),
         descriptor_capacity: 1,
     })
     .unwrap();
@@ -715,7 +709,6 @@ fn b5_magic_ref_owner_preserves_every_constructible_shell_and_exact_layout() {
             )),
         ]
         .into_boxed_slice(),
-        hamt_descriptors: Box::new([]),
         descriptor_capacity: 2,
     })
     .unwrap();
@@ -730,7 +723,6 @@ fn b5_magic_ref_owner_preserves_every_constructible_shell_and_exact_layout() {
             )),
         ]
         .into_boxed_slice(),
-        hamt_descriptors: Box::new([]),
         descriptor_capacity: 2,
     })
     .unwrap();
@@ -775,7 +767,6 @@ fn b5_magic_ref_owner_preserves_every_constructible_shell_and_exact_layout() {
                 )),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 2,
         },
     )
@@ -1180,7 +1171,6 @@ fn b5_magic_ref_hostile_unreachable_and_terminal_retirement_are_contained() {
                 Some(big_int(ResidentBigIntSign::Positive, &[17])),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 3,
         },
     )
@@ -1258,7 +1248,6 @@ fn b5_resource_owner_has_exact_layout_identity_and_explicit_close_separation() {
         young: FreshDirectInput::empty(),
         old: FreshDirectInput::empty(),
         resident_descriptors: Box::new([]),
-        hamt_descriptors: Box::new([]),
         descriptor_capacity: 1,
     };
     let reserved_plan = B5LayoutPlan::prepare(&reserved_slot_only).unwrap();
@@ -1273,7 +1262,6 @@ fn b5_resource_owner_has_exact_layout_identity_and_explicit_close_separation() {
             Some(resource(second_resource)),
         ]
         .into_boxed_slice(),
-        hamt_descriptors: Box::new([]),
         descriptor_capacity: 2,
     };
     let two_plan = B5LayoutPlan::prepare(&two_resources).unwrap();
@@ -1572,7 +1560,6 @@ fn b5_miri_resource_grow_collect_and_receiver_loss_preserve_exact_arc() {
                 Some(resource(resource_ref)),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 2,
         },
     )
@@ -1783,7 +1770,6 @@ fn b5_resource_unreachable_retirement_contains_hostile_final_drop() {
                 Some(big_int(ResidentBigIntSign::Positive, &[17])),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 3,
         },
     )
@@ -3282,7 +3268,6 @@ fn b5_external_fun_copy_retains_heap_shell_through_import_and_collection() {
                 Some(canonical_export(FunCarrier::GlobalExport, 301)),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 4,
         },
     )
@@ -3539,7 +3524,6 @@ fn snapshot_association_tail_exact_fit_is_atomic_and_survives_collection() {
                 young: direct_input_with_capacity(2, 2 + free_words, DirectStartShape::Cons),
                 old: FreshDirectInput::empty(),
                 resident_descriptors: Box::new([]),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 0,
             },
         )

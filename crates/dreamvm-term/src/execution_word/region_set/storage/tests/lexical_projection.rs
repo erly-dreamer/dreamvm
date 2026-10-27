@@ -226,7 +226,6 @@ fn lexical_numeric_and_callable_projections_are_scalar_and_otp_compatible() {
                 Some(external_fun(9)),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 6,
         },
     )
@@ -347,7 +346,6 @@ fn resident_tagged_tuple_projection_checks_arity_and_canonical_tag() {
             young,
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )
@@ -418,7 +416,6 @@ fn live_equivalent_equality_keeps_map_keys_exact_across_shared_roles() {
                 flat(external_word(4), small),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 6,
         },
     )
@@ -454,7 +451,6 @@ fn live_equivalent_equality_does_not_round_small_integers_to_float() {
             young: FreshDirectInput::empty(),
             old: FreshDirectInput::empty(),
             resident_descriptors: vec![Some(float(9_007_199_254_740_992.0))].into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 1,
         },
     )
@@ -488,7 +484,6 @@ fn live_semantic_source_preserves_numeric_relations_and_hamt_hash_parity() {
             young: FreshDirectInput::empty(),
             old: FreshDirectInput::empty(),
             resident_descriptors: vec![Some(float(1.0))].into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 1,
         },
     )
@@ -601,7 +596,6 @@ fn select_val_scalar_exact_comparison_is_allocation_free_and_otp_exact() {
                 Some(float(1.5)),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 6,
         },
     )
@@ -708,7 +702,6 @@ fn live_semantic_source_rejects_test_only_retained_flat_map_order() {
                 .unwrap(),
             ))]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 1,
         },
     )
@@ -903,7 +896,6 @@ fn live_semantic_operation_preserves_binary_dag_and_cycle_laws() {
                 Arc::from(vec![0xa5; 1024]),
             ))]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 1,
         },
     )
@@ -945,7 +937,6 @@ fn live_semantic_operation_preserves_binary_dag_and_cycle_laws() {
             young: dag_words,
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )
@@ -981,7 +972,6 @@ fn live_semantic_operation_preserves_binary_dag_and_cycle_laws() {
             young: direct_input(2, DirectStartShape::Cons),
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )
@@ -1046,7 +1036,6 @@ fn live_equality_rejects_scalar_tail_cycles_with_unequal_periods() {
             young: direct_input(10, DirectStartShape::Cons),
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )

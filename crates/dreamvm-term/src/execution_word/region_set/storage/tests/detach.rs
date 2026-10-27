@@ -1609,7 +1609,6 @@ fn selected_inline_io_reply_retires_compound_fragment_before_exact_atom_install(
             young,
             old: FreshDirectInput::empty(),
             resident_descriptors: vec![Some(reference(&domain, [71, 73, 79]))].into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 1,
         },
     )
@@ -1721,7 +1720,6 @@ fn io_reply_classifier_distinguishes_positive_integer_before_detach() {
                 young,
                 old: FreshDirectInput::empty(),
                 resident_descriptors: vec![Some(reference(domain, ids))].into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 1,
             },
         )

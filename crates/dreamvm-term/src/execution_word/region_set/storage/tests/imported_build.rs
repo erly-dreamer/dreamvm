@@ -1236,7 +1236,6 @@ fn fused_module_literal_area_tuple_update_rewrites_unchanged_local_children() {
             young: direct_input_with_capacity(0, 16, DirectStartShape::Boxed),
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 4,
         },
     )
@@ -2202,7 +2201,6 @@ fn fitting_cold_literal_cohort_uses_vacancies_and_preserves_compound_aliases() {
             old: FreshDirectInput::empty(),
             resident_descriptors: vec![Some(float(2.0)), Some(float(3.0)), Some(float(4.0))]
                 .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 3,
         },
     )
@@ -2383,7 +2381,6 @@ fn fitting_ets_row_build_reuses_vacant_imported_and_generated_cold_slots() {
                 old: FreshDirectInput::empty(),
                 resident_descriptors: vec![Some(float(1.0)), Some(float(2.0)), Some(float(3.0))]
                     .into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 4,
             },
         )
@@ -2581,7 +2578,6 @@ fn fused_flat_map_remaps_generated_key_and_value_into_reused_cold_slots() {
             old: FreshDirectInput::empty(),
             resident_descriptors: vec![Some(float(1.0)), Some(float(2.0)), Some(float(3.0))]
                 .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 4,
         },
     )
@@ -8176,7 +8172,6 @@ fn get_map_elements_mixed_roots_append_or_replace_one_complete_cohort() {
                 young: direct_input(2, DirectStartShape::Cons),
                 old: FreshDirectInput::empty(),
                 resident_descriptors: Box::new([]),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 0,
             },
         )
@@ -8538,7 +8533,6 @@ fn incoming_owned_message_copies_each_child_and_role_occurrence() {
                 young,
                 old: FreshDirectInput::empty(),
                 resident_descriptors: Box::new([]),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 0,
             },
         )
@@ -8813,7 +8807,6 @@ fn incoming_direct_hamt_message_numbers_term_links_without_controls() {
                 young,
                 old: FreshDirectInput::empty(),
                 resident_descriptors: Box::new([]),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 0,
             },
         )

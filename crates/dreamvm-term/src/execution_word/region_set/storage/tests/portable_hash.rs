@@ -11,7 +11,6 @@ fn resident_portable_hash_capacity_refusal_and_cancel_preserve_exact_source() {
             young: FreshDirectInput::empty(),
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )

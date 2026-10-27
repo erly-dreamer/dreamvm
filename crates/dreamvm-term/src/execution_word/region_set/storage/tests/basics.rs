@@ -39,7 +39,6 @@ fn public_value_admission_rejects_a_private_map_allocation_start() {
             },
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )
@@ -151,7 +150,6 @@ fn lexical_class_preserves_tuple_validation_and_expired_domain_refusal() {
             },
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )

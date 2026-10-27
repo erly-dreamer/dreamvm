@@ -118,7 +118,6 @@ fn active_writers_fixture(
             young,
             old: FreshDirectInput::empty(),
             resident_descriptors: descriptors.into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: writer_count + unrelated_cold_slots,
         },
     )

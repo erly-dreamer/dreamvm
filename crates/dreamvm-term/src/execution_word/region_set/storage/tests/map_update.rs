@@ -790,7 +790,6 @@ fn stopped_flat_map_remove_point_deletes_exact_pair() {
             old: FreshDirectInput::empty(),
             resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(descriptor))]
                 .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 1,
         },
     )
@@ -987,7 +986,6 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
                 young: direct_input_with_capacity(0, FLAT_MAP_WORDS, DirectStartShape::Boxed),
                 old: FreshDirectInput::empty(),
                 resident_descriptors: Box::new([]),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 0,
             },
         )
@@ -1320,7 +1318,6 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
             young: direct_input_with_capacity(0, 512, DirectStartShape::Boxed),
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )
@@ -1675,7 +1672,6 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
             young: direct_input_with_capacity(0, 512, DirectStartShape::Boxed),
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )

@@ -189,7 +189,6 @@ fn operand_local_exact_equality_is_one_pass_bounded_and_revalidates_receipts() {
         young: direct_input(ARITY + 1, DirectStartShape::Boxed),
         old: FreshDirectInput::empty(),
         resident_descriptors: Box::new([]),
-        hamt_descriptors: Box::new([]),
         descriptor_capacity: 0,
     };
     let mut owner = RegionSetOwner::build(&domain.lease, input).unwrap();
@@ -262,7 +261,6 @@ fn operand_local_exact_equality_is_one_pass_bounded_and_revalidates_receipts() {
         young: direct_input(3, DirectStartShape::Boxed),
         old: FreshDirectInput::empty(),
         resident_descriptors: Box::new([]),
-        hamt_descriptors: Box::new([]),
         descriptor_capacity: 0,
     };
     let pair_owner = RegionSetOwner::build(&domain.lease, pair_input).unwrap();
@@ -371,7 +369,6 @@ fn map_update_rooted_hash_rejects_role_switch_before_resuming_work() {
                 )),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 4,
         },
     )
@@ -599,7 +596,6 @@ fn map_update_flat_key_order_uses_resident_atom_indices_and_nested_flat_schedule
                 )),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 2,
         },
     )
@@ -3402,7 +3398,6 @@ fn fixed_ac_tab_atom_key_hash_matches_activated_lexical_hash() {
                 },
                 old: FreshDirectInput::empty(),
                 resident_descriptors: Box::new([]),
-                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 0,
             },
         )
@@ -3524,7 +3519,6 @@ fn operand_local_exact_hash_matches_store_stream_and_repeats_capacity_need() {
                 )),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 2,
         },
     )
@@ -3679,7 +3673,6 @@ fn operand_local_exact_hash_matches_store_stream_and_repeats_capacity_need() {
                 .unwrap(),
             ))]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 1,
         },
     )
@@ -3794,7 +3787,6 @@ fn operand_local_equivalent_equality_coerces_values_but_not_map_keys() {
                 .unwrap(),
             ))]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 1,
         },
     )
@@ -3933,7 +3925,6 @@ fn operand_local_map_membership_is_bounded_exact_and_storage_independent() {
                 .unwrap(),
             ))]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 1,
         },
     )
@@ -4699,7 +4690,6 @@ fn get_map_elements_selection_keeps_pins_private_and_installs_one_cohort() {
                 .unwrap(),
             ))]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 1,
         },
     )
@@ -5101,7 +5091,6 @@ fn operand_local_arithmetic_order_is_bounded_and_keeps_map_keys_exact() {
             old: FreshDirectInput::empty(),
             resident_descriptors: vec![Some(big_int(ResidentBigIntSign::Positive, &[128, 1]))]
                 .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 1,
         },
     )
@@ -5125,7 +5114,6 @@ fn operand_local_arithmetic_order_is_bounded_and_keeps_map_keys_exact() {
             old: FreshDirectInput::empty(),
             resident_descriptors: vec![Some(float(18_446_744_073_709_551_616.0))]
                 .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 1,
         },
     )
@@ -5162,7 +5150,6 @@ fn operand_local_arithmetic_order_is_bounded_and_keeps_map_keys_exact() {
                 .unwrap(),
             ))]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 1,
         },
     )
@@ -5246,7 +5233,6 @@ fn resident_flat_map_comparison_respects_canonical_atom_name_order_over_registry
                 Some(ResidentDescriptorInput::FlatMap(f2_desc)),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 2,
         },
     )
@@ -5371,7 +5357,6 @@ fn resident_flat_map_comparison_respects_canonical_atom_name_order_over_registry
                 Some(ResidentDescriptorInput::FlatMap(f4_desc)),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 2,
         },
     )
@@ -5533,7 +5518,6 @@ fn flat_map_point_update_and_remove_materializes_canonical_direct_flat() {
             old: FreshDirectInput::empty(),
             resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(descriptor))]
                 .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 1,
         },
     )
@@ -7117,7 +7101,6 @@ fn selected_union_projection_keeps_large_physical_flat_maps_on_fallback() {
             young: FreshDirectInput::empty(),
             old: FreshDirectInput::empty(),
             resident_descriptors: descriptors,
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: sizes.len(),
         },
     )
@@ -8191,7 +8174,6 @@ fn flat_binary_probe_bounds_work_and_keeps_canonical_ordinals() {
                 )),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 3,
         },
     )
@@ -8344,7 +8326,6 @@ fn flat_snapshot_reads_direct_area_and_cold_roots_across_collection() {
                         .unwrap(),
                     ))]
                     .into_boxed_slice(),
-                    hamt_descriptors: Box::new([]),
                     descriptor_capacity: 1,
                 },
             )
@@ -8621,7 +8602,6 @@ fn direct_hamt_packed_paths_validate_ranks_and_collision_members() {
             },
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         },
     )

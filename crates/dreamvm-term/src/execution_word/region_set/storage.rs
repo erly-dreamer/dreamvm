@@ -7545,31 +7545,7 @@ struct FreshB5Input {
     young: FreshDirectInput,
     old: FreshDirectInput,
     resident_descriptors: Box<[Option<ResidentDescriptorInput>]>,
-    hamt_descriptors: Box<[FreshHamtDescriptorInput]>,
     descriptor_capacity: usize,
-}
-
-/// Copy-only preparation metadata identifying one typed input inventory.
-///
-/// The metadata never owns a descriptor. Resident records and detached HAMT
-/// owners therefore retain their distinct access and auto-trait laws through
-/// the complete fallible build.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(test)]
-enum FreshDescriptorInputIndex {
-    Resident(usize),
-    Hamt(usize),
-}
-
-/// One detached-only input and its final dense-directory position.
-///
-/// The inventory is sorted by `slot_index`; all other positions are occupied
-/// by the resident inventory in its existing order. This preserves arbitrary
-/// physical record order without putting either owner form in an owning enum.
-#[cfg(test)]
-struct FreshHamtDescriptorInput {
-    slot_index: usize,
-    descriptor: Option<HamtDescriptor>,
 }
 
 #[cfg(test)]
@@ -7579,7 +7555,6 @@ impl FreshB5Input {
             young: FreshDirectInput::empty(),
             old: FreshDirectInput::empty(),
             resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         }
     }
@@ -7589,110 +7564,24 @@ impl FreshB5Input {
     }
 
     fn descriptor_len(&self) -> Result<usize, B5BuildRejection> {
-        self.resident_descriptors
-            .len()
-            .checked_add(self.hamt_descriptors.len())
-            .ok_or(B5BuildRejection::InvalidAllocationLayout)
-    }
-
-    fn descriptor_input_index(&self, index: usize) -> Option<FreshDescriptorInputIndex> {
-        if let Some((hamt_index, _)) = self
-            .hamt_descriptors
-            .iter()
-            .enumerate()
-            .find(|(_, input)| input.slot_index == index)
-        {
-            return Some(FreshDescriptorInputIndex::Hamt(hamt_index));
-        }
-        let preceding_hamts = self
-            .hamt_descriptors
-            .iter()
-            .take_while(|input| input.slot_index < index)
-            .count();
-        index
-            .checked_sub(preceding_hamts)
-            .filter(|index| *index < self.resident_descriptors.len())
-            .map(FreshDescriptorInputIndex::Resident)
-    }
-
-    fn validate_descriptor_order(&self) -> Result<(), B5BuildRejection> {
-        let descriptor_len = self.descriptor_len()?;
-        let mut previous: Option<usize> = None;
-        for input in &self.hamt_descriptors {
-            if input.slot_index >= descriptor_len {
-                return Err(B5BuildRejection::HamtDescriptorSlotOutOfBounds {
-                    slot_index: input.slot_index,
-                    descriptor_len,
-                });
-            }
-            if let Some(previous_slot_index) = previous
-                && input.slot_index <= previous_slot_index
-            {
-                return Err(B5BuildRejection::HamtDescriptorSlotsNotStrictlyIncreasing {
-                    previous_slot_index,
-                    slot_index: input.slot_index,
-                });
-            }
-            if input.descriptor.is_none() {
-                return Err(B5BuildRejection::MissingHamtDescriptor {
-                    slot_index: input.slot_index,
-                });
-            }
-            previous = Some(input.slot_index);
-        }
-        Ok(())
+        Ok(self.resident_descriptors.len())
     }
 
     fn validate_external_domains(
         &self,
         lease: &SchedulerTermLease,
     ) -> Result<(), B5BuildRejection> {
-        self.validate_descriptor_order()?;
-        let descriptor_len = self.descriptor_len()?;
-        for dense_index in 0..descriptor_len {
-            let one_based_slot = dense_index
-                .checked_add(1)
-                .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
-            match self
-                .descriptor_input_index(dense_index)
-                .ok_or(B5BuildRejection::MissingDescriptorInput)?
-            {
-                FreshDescriptorInputIndex::Resident(resident_index) => {
-                    let input = self
-                        .resident_descriptors
-                        .get(resident_index)
-                        .and_then(Option::as_ref)
-                        .ok_or(B5BuildRejection::MissingDescriptorInput)?;
-                    if let ResidentDescriptorInput::MagicRef(descriptor) = input {
-                        descriptor.get().validate_lease(lease).map_err(|_| {
-                            B5BuildRejection::ForeignInternalMagicRef { one_based_slot }
-                        })?;
-                    }
-                }
-                FreshDescriptorInputIndex::Hamt(hamt_index) => {
-                    let input = self
-                        .hamt_descriptors
-                        .get(hamt_index)
-                        .ok_or(B5BuildRejection::MissingDescriptorInput)?;
-                    let descriptor = input.descriptor.as_ref().ok_or(
-                        B5BuildRejection::MissingHamtDescriptor {
-                            slot_index: input.slot_index,
-                        },
-                    )?;
-                    if !lease.belongs_to_vm(descriptor.store.vm_domain()) {
-                        return Err(B5BuildRejection::ForeignPersistentMapStore { one_based_slot });
-                    }
-                    descriptor.store.external_lease_census().map_err(|error| {
-                        B5BuildRejection::PersistentMapStore {
-                            one_based_slot,
-                            error,
-                        }
-                    })?;
-                }
+        for (index, input) in self.resident_descriptors.iter().enumerate() {
+            let input = input.as_ref().ok_or(B5BuildRejection::MissingDescriptorInput)?;
+            if let ResidentDescriptorInput::MagicRef(descriptor) = input {
+                descriptor.get().validate_lease(lease).map_err(|_| {
+                    B5BuildRejection::ForeignInternalMagicRef { one_based_slot: index + 1 }
+                })?;
             }
         }
         Ok(())
     }
+
 }
 
 #[derive(Clone, Copy)]
@@ -7752,7 +7641,6 @@ impl B5LayoutPlan {
         validate_direct_input(&input.young, DirectSpace::Young)?;
         validate_direct_input(&input.old, DirectSpace::Old)?;
         let descriptor_len = input.descriptor_len()?;
-        input.validate_descriptor_order()?;
         if descriptor_len > input.descriptor_capacity {
             return Err(B5BuildRejection::ColdLengthExceedsCapacity {
                 len: descriptor_len,
@@ -7779,26 +7667,8 @@ impl B5LayoutPlan {
         kinds
             .try_reserve_exact(descriptor_len)
             .map_err(|_| B5BuildRejection::AllocationFailure)?;
-        for index in 0..descriptor_len {
-            match input
-                .descriptor_input_index(index)
-                .ok_or(B5BuildRejection::MissingDescriptorInput)?
-            {
-                FreshDescriptorInputIndex::Resident(index) => kinds.push(
-                    input.resident_descriptors[index]
-                        .as_ref()
-                        .ok_or(B5BuildRejection::MissingDescriptorInput)?
-                        .kind(),
-                ),
-                FreshDescriptorInputIndex::Hamt(index) => {
-                    input.hamt_descriptors[index].descriptor.as_ref().ok_or(
-                        B5BuildRejection::MissingHamtDescriptor {
-                            slot_index: input.hamt_descriptors[index].slot_index,
-                        },
-                    )?;
-                    kinds.push(DescriptorRecordKind::HamtMap);
-                }
-            }
+        for input in &input.resident_descriptors {
+            kinds.push(input.as_ref().ok_or(B5BuildRejection::MissingDescriptorInput)?.kind());
         }
         Self::prepare_descriptor(descriptor, &kinds)
     }
@@ -13774,30 +13644,14 @@ impl RegionSetOwner {
         )?;
         initialize_start_bytes(&mut draft, DirectSpace::Old, &input.old.starts, &faults)?;
         for index in 0..draft.plan.records.len() {
-            let input_index = input
-                .descriptor_input_index(index)
-                .ok_or(B5BuildRejection::MissingDescriptorInput)?;
-            let record = match input_index {
-                FreshDescriptorInputIndex::Resident(input_index) => ColdRecord::prepare(
-                    input.resident_descriptors[input_index]
-                        .take()
-                        .ok_or(B5BuildRejection::MissingDescriptorInput)?,
-                    draft.core().cold.allocator(),
-                )?,
-                FreshDescriptorInputIndex::Hamt(input_index) => ColdRecord::Hamt(
-                    input.hamt_descriptors[input_index]
-                        .descriptor
-                        .take()
-                        .ok_or(B5BuildRejection::MissingHamtDescriptor {
-                            slot_index: input.hamt_descriptors[input_index].slot_index,
-                        })?,
-                ),
-            };
+            let record = ColdRecord::prepare(
+                input.resident_descriptors[index]
+                    .take()
+                    .ok_or(B5BuildRejection::MissingDescriptorInput)?,
+                draft.core().cold.allocator(),
+            )?;
             let age = match &record {
                 ColdRecord::BinaryLease(record) => {
-                    HeapObjectAge::from_binary_generation(record.generation)
-                }
-                ColdRecord::Hamt(record) => {
                     HeapObjectAge::from_binary_generation(record.generation)
                 }
                 _ => HeapObjectAge::Fresh,
