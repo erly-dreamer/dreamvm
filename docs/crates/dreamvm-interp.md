@@ -239,13 +239,16 @@ Inline `Bif` and `GcBif` sites remain instruction preparation even when they
 use a resident process-BIF provider. Their activated compound literal operands
 reuse a surviving process-owned copy in the retained argument holder; a missing
 or collected copy follows the existing installation path. A completed return
-can settle on a spent allowance without invoking its body again.
+retains its result without invoking its body again while detachment waits for
+physical work allowance.
 
 Atomic map lookup, update and lexical preparation use their existing bounded
 physical work slices independently of the remaining allowance. Their virtual
 debits still account for scheduling work without adding public reductions.
 Private Service preserves progress until the original call or return checkpoint;
-a spent allowance cannot reduce every retry to one semantic event.
+a spent allowance cannot reduce every retry to one semantic event. Resident
+cohort detachment uses the remaining physical allowance and the same virtual
+debit, with its source retained across yields.
 
 An external stateless BIF retains its inspected target and original arguments
 through successful-return settlement. A ready return held across Service or GC

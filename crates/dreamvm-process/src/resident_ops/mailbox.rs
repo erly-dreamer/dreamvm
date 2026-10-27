@@ -1982,19 +1982,9 @@ impl ProcessTermContext<'_> {
         })
     }
 
-    /// Advance at most one charged unit of a bounded ordinary-send detach.
-    #[doc(hidden)]
-    pub fn advance_exact_resident_send_source_detach(
-        &self,
-        lease: &SchedulerTermLease,
-        session: &mut ResidentSendSourceDetachSession,
-    ) -> ResidentSendSourceDetachStep {
-        self.advance_exact_resident_send_source_detach_with_budget(lease, session, 1)
-    }
-
     /// Advance a bounded send detach turn under the same source loan.
     #[doc(hidden)]
-    pub fn advance_exact_resident_send_source_detach_with_budget(
+    pub fn advance_exact_resident_send_source_detach(
         &self,
         lease: &SchedulerTermLease,
         session: &mut ResidentSendSourceDetachSession,

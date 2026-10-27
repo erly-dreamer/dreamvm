@@ -1173,6 +1173,10 @@ impl ProcessTermScope<'_> {
     ///
     /// Zero-work transitions also consume one call from the allowance, so a
     /// pending transaction cannot monopolize the current process loan.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original detach rejection with its completed work receipt.
     #[doc(hidden)]
     pub fn advance_owned_term_cohort_detach_with_budget(
         &mut self,

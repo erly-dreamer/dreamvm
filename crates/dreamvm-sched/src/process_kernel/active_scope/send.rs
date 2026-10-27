@@ -723,7 +723,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let budget = interp.resident_detach_work_allowance();
             let step = interp
                 .with_selected_send_detach_mut(request, |detach| {
-                    term_context.advance_exact_resident_send_source_detach_with_budget(term_lease, detach, budget)
+                    term_context
+                        .advance_exact_resident_send_source_detach(term_lease, detach, budget)
                 })
                 .map_err(Failure::Request)?;
             interp.charge_resident_detach_work(step.work_performed);

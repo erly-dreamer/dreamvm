@@ -3419,7 +3419,7 @@ impl<'roots> RustHostRootInventory<'roots> {
             }
             let step = process
                 .with_resident_send_source_detach_mut(request, |detach| {
-                    term_context.advance_exact_resident_send_source_detach_with_budget(
+                    term_context.advance_exact_resident_send_source_detach(
                         term_lease, detach, crate::process_kernel::REQUEST_SERVICE_WORK,
                     )
                 })
@@ -4459,19 +4459,13 @@ impl<'roots> RunningRootInventory<'roots> {
         term_lease: &dreamvm_term::SchedulerTermLease,
         request: &dreamvm_interp::ResidentNifInitRequest,
     ) -> Result<RunningResidentNifInitDetachOutcome, RunningResidentNifInitPreparationFailure> {
-        let refresh_step = interp
-            .with_resident_nif_init_detach_mut(request, |detach| {
-                term_context.refresh_resident_nif_init_detach_after_collection(term_lease, detach)
-            })
-            .map_err(RunningResidentNifInitPreparationFailure::Request)?;
-        refresh_step
-            .result
-            .map_err(|_| RunningResidentNifInitPreparationFailure::Source)?;
+        let budget = interp.resident_detach_work_allowance();
         let step = interp
             .with_resident_nif_init_detach_mut(request, |detach| {
-                term_context.advance_resident_nif_init_detach(term_lease, detach)
+                term_context.advance_resident_nif_init_detach(term_lease, detach, budget)
             })
             .map_err(RunningResidentNifInitPreparationFailure::Request)?;
+        interp.charge_resident_detach_work(step.work_performed);
         let progress = step.result.map_err(|_| {
             RunningResidentNifInitPreparationFailure::Source
         })?;
@@ -4499,6 +4493,7 @@ impl<'roots> RunningRootInventory<'roots> {
                 term_context.finish_resident_nif_init_detach(term_lease, detach)
             })
             .map_err(RunningResidentNifInitPreparationFailure::Request)?;
+        interp.charge_resident_detach_work(finish.work_performed);
         let source = finish
             .result
             .map_err(|_| RunningResidentNifInitPreparationFailure::Source)?;

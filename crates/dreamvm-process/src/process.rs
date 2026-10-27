@@ -17198,7 +17198,7 @@ mod migration_tests {
         for _ in 0..16 {
             let progress = admission.heap.with_term_scope(|mut scope| {
                 ProcessTermContext::new(&mut scope)
-                    .advance_exact_resident_send_source_detach(lease, &mut session)
+                    .advance_exact_resident_send_source_detach(lease, &mut session, 1)
                     .result
                     .expect("portable label roles advance")
             });
@@ -17254,7 +17254,7 @@ mod migration_tests {
         for _ in 0..512 {
             let progress = admission.heap.with_term_scope(|mut scope| {
                 ProcessTermContext::new(&mut scope)
-                    .advance_exact_resident_send_source_detach(lease, &mut session)
+                    .advance_exact_resident_send_source_detach(lease, &mut session, 1)
                     .result
                     .expect("portable immediate roles advance")
             });

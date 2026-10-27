@@ -69,9 +69,9 @@ mod mailbox_await;
 mod mailbox_publication;
 mod native_fiber;
 mod process_request;
-pub(crate) use process_request::REQUEST_SERVICE_WORK;
 pub(crate) use process_request::FiberRequestDrive;
 pub(crate) use process_request::FiberRequestGroup;
+pub(crate) use process_request::REQUEST_SERVICE_WORK;
 #[cfg(feature = "beam")]
 pub(crate) use process_request::ResidentRequest;
 pub(crate) use process_request::ResidentRequestBox;

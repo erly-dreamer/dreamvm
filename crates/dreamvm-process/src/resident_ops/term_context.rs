@@ -1285,24 +1285,15 @@ impl<'scope> ProcessTermContext<'scope> {
         self.start_owned_term_cohort_detach(lease, vec![source])
     }
 
-    /// Advance at most one charged unit of a selected load-info detach.
+    /// Advance a bounded turn of a selected load-info detach.
     #[doc(hidden)]
     pub fn advance_resident_nif_init_detach(
         &self,
         lease: &SchedulerTermLease,
         session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        budget: usize,
     ) -> dreamvm_gc::ProcessOwnedTermCohortDetachStep {
-        self.advance_owned_term_cohort_detach(lease, session)
-    }
-
-    /// Rebind retained load-info detach identities after collection.
-    #[doc(hidden)]
-    pub fn refresh_resident_nif_init_detach_after_collection(
-        &self,
-        lease: &SchedulerTermLease,
-        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-    ) -> dreamvm_gc::ProcessOwnedTermCohortDetachStep<usize> {
-        self.refresh_owned_term_cohort_detach_after_collection(lease, session)
+        self.advance_owned_term_cohort_detach_with_budget(lease, session, budget)
     }
 
     /// Finish one ready load-info detach and enforce exact-one cardinality.
@@ -1374,7 +1365,8 @@ impl<'scope> ProcessTermContext<'scope> {
         session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
         budget: usize,
     ) -> dreamvm_gc::ProcessOwnedTermCohortDetachStep {
-        self.borrow_mut().advance_owned_term_cohort_detach_with_budget(lease, session, budget)
+        self.borrow_mut()
+            .advance_owned_term_cohort_detach_with_budget(lease, session, budget)
     }
 
     pub(super) fn refresh_owned_term_cohort_detach_after_collection(

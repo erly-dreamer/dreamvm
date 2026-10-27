@@ -2081,14 +2081,26 @@ fn detach_root_count_matches_inventory_through_publication() {
     let transit = source
         .prepare_fragment_heap_copy_transit(&domain.lease, fixtures.sealed_deep_cons_chain(128))
         .unwrap();
-    let installed = source
+    let mut installed = source
         .install_fragment_copy(&domain.lease, Box::new([]), transit)
         .unwrap_or_else(|_| panic!("install fixture"));
     let mut session = installed
         .owner
         .start_owned_root_group_fragment_detach(&domain.lease, installed.exported_roots.to_vec())
         .unwrap();
+    let mut advances = 0;
     loop {
+        if advances == 100 || advances == 600 {
+            let mut roots = Vec::new();
+            session.visit_roots_mut(|root| roots.push(*root));
+            installed
+                .owner
+                .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+                .unwrap();
+            let mut rewritten = roots.into_iter();
+            session.visit_roots_mut(|root| *root = rewritten.next().unwrap());
+            assert!(rewritten.next().is_none());
+        }
         let expected = session.root_count();
         let mut visited = 0;
         session.visit_roots_mut(|_| visited += 1);
@@ -2096,6 +2108,7 @@ fn detach_root_count_matches_inventory_through_publication() {
         let step = installed
             .owner
             .advance_fragment_root_batch_detach(&domain.lease, &mut session);
+        advances += 1;
         if matches!(step.result.unwrap(), RegionSetFragmentDetachProgress::Ready) {
             break;
         }
