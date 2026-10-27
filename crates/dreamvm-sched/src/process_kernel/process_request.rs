@@ -573,6 +573,10 @@ impl ProcessKernel {
         let mut retry = false;
         let mut work_performed = 0usize;
         for _ in 0..REQUEST_SERVICE_WORK {
+            if work_performed >= REQUEST_SERVICE_WORK {
+                retry = true;
+                break;
+            }
             for index in 0..group.responses.len() {
                 let Some(response) = &mut group.responses[index] else {
                     continue;
@@ -685,7 +689,8 @@ impl ProcessKernel {
             if group.scan_refs.is_empty() {
                 break;
             }
-            let taken = self.take_process_request_messages(caller, &group.scan_refs, false);
+            let budget = REQUEST_SERVICE_WORK.saturating_sub(work_performed);
+            let taken = self.take_process_request_messages(caller, &group.scan_refs, false, budget);
             work_performed = work_performed.saturating_add(taken.work_performed);
             match taken.result {
                 Ok(Some((message, watched, kind, token))) => {
@@ -1193,6 +1198,13 @@ impl ProcessKernel {
         let mut progressed = false;
         let mut work_performed = 0usize;
         for _ in 0..REQUEST_SERVICE_WORK {
+            if work_performed >= REQUEST_SERVICE_WORK {
+                return (
+                    progressed || work_performed != 0,
+                    self.host_attachments.request_pending(caller),
+                    work_performed,
+                );
+            }
             let Some(mut storage) = self.host_attachments.take_request(caller) else {
                 return (progressed, false, work_performed);
             };
@@ -1305,7 +1317,8 @@ impl ProcessKernel {
             }
             RequestPhase::Waiting if !scan_waiting => RequestStep::Waiting,
             RequestPhase::Waiting | RequestPhase::Cleanup => {
-                let taken = self.take_process_request_message(caller, request);
+                let budget = REQUEST_SERVICE_WORK.saturating_sub(*work_performed);
+                let taken = self.take_process_request_message(caller, request, budget);
                 *work_performed = work_performed.saturating_add(taken.work_performed);
                 match taken.result {
                     Ok(Some((message, _, kind, token))) => {
@@ -1350,6 +1363,7 @@ impl ProcessKernel {
         &mut self,
         caller: &DreamPid,
         request: &ResidentRequest,
+        budget: usize,
     ) -> dreamvm_process::ResidentNativeMailboxTakeOutcome<
         Option<dreamvm_process::ResidentNativeOwnedMatch>,
     > {
@@ -1357,6 +1371,7 @@ impl ProcessKernel {
             caller,
             std::slice::from_ref(&request.reference),
             request.phase == RequestPhase::Cleanup,
+            budget,
         )
     }
 
@@ -1365,6 +1380,7 @@ impl ProcessKernel {
         caller: &DreamPid,
         refs: &[DreamRef],
         cleanup: bool,
+        budget: usize,
     ) -> dreamvm_process::ResidentNativeMailboxTakeOutcome<
         Option<dreamvm_process::ResidentNativeOwnedMatch>,
     > {
@@ -1386,7 +1402,7 @@ impl ProcessKernel {
                     resident.process_mut(),
                     self.state.term_domain_lease(),
                     refs,
-                    super::REQUEST_SERVICE_WORK,
+                    budget,
                     &mut detach_retirement,
                 )
             } else {
@@ -1394,7 +1410,7 @@ impl ProcessKernel {
                     resident.process_mut(),
                     self.state.term_domain_lease(),
                     refs,
-                    super::REQUEST_SERVICE_WORK,
+                    budget,
                     &mut detach_retirement,
                 )
             }
