@@ -447,17 +447,6 @@ pub(super) fn resident_semantic_root_word(
 }
 
 impl PreparedResidentMapSnapshotEntry {
-    /// Return the immutable Store checkpoint for a base entry.
-    #[must_use]
-    pub const fn base_checkpoint(self) -> Option<RegionSetPersistentMapSnapshotCheckpoint> {
-        match self.checkpoint {
-            Some(PreparedMapUpdateHybridEntryCheckpoint::Base(inner)) => {
-                Some(RegionSetPersistentMapSnapshotCheckpoint { inner })
-            }
-            Some(PreparedMapUpdateHybridEntryCheckpoint::Overlay(_)) | None => None,
-        }
-    }
-
     /// Return an inventoried key role when this is a resident entry.
     #[must_use]
     pub const fn key_role(self) -> Option<usize> {
@@ -1806,7 +1795,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         Ok(PreparedResidentMapSnapshotProgress::Ready {
             work_charged: 0,
             entry: PreparedResidentMapSnapshotEntry {
-                checkpoint: None,
                 key_role: entry.key_role,
                 value_role: entry.value_role,
             },
@@ -1871,7 +1859,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         Ok(PreparedResidentMapSnapshotProgress::Ready {
             work_charged: 0,
             entry: PreparedResidentMapSnapshotEntry {
-                checkpoint: None,
                 key_role: entry.key_role,
                 value_role: entry.value_role,
             },
@@ -2141,8 +2128,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                         return Ok(PreparedResidentMapSnapshotProgress::Ready {
                             work_charged,
                             entry: PreparedResidentMapSnapshotEntry {
-                                checkpoint: None,
-                                key_role: entry.key_role,
+                                                key_role: entry.key_role,
                                 value_role: entry.value_role,
                             },
                             has_more: position + 1 < pair_count,
@@ -2630,8 +2616,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     return Ok(PreparedResidentMapSnapshotProgress::Ready {
                         work_charged,
                         entry: PreparedResidentMapSnapshotEntry {
-                            checkpoint: None,
-                            key_role: if role == RegionSetPersistentMapSnapshotRole::Value {
+                                        key_role: if role == RegionSetPersistentMapSnapshotRole::Value {
                                 None
                             } else {
                                 entry.key_role

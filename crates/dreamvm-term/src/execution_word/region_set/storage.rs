@@ -5283,7 +5283,6 @@ impl PreparedResidentMapIterationRun {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct PreparedResidentMapSnapshotEntry {
-    checkpoint: Option<PreparedMapUpdateHybridEntryCheckpoint>,
     key_role: Option<usize>,
     value_role: Option<usize>,
 }
@@ -5392,12 +5391,6 @@ enum PreparedMapUpdateSemanticTaskTarget {
 enum PreparedMapUpdateHybridEntrySide {
     Key,
     Value,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PreparedMapUpdateHybridEntryCheckpoint {
-    Base(PersistentMapSnapshotCheckpoint),
-    Overlay(crate::otp_hamt::OtpHamtEntryCheckpoint),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

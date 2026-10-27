@@ -2997,7 +2997,6 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             .task
             .interp
             .prepare_resident_yielding_map_snapshot_step(snapshot, accumulator)?;
-        if prepared.entry().base_checkpoint().is_none() {
             if matches!(
                 prepared.role(),
                 dreamvm_error::YieldingMapSnapshotRole::Key
@@ -3067,9 +3066,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                     .interp
                     .retire_resident_yielding_map_snapshot(snapshot);
             }
-            return Ok(dreamvm_error::YieldingMapSnapshotStep::Advanced { has_more });
-        }
-        Err(dreamvm_error::YieldingResumeFailure::Projection)
+            Ok(dreamvm_error::YieldingMapSnapshotStep::Advanced { has_more })
     }
 
     fn open_map_snapshot(

@@ -5442,17 +5442,7 @@ impl ProcessImpl {
                 .ok_or(Failure::InvalidRoot)
         };
         let accumulator = wrapper.roots.word(prepared.accumulator)?;
-        let inputs = if current.entry.base_checkpoint().is_some() {
-            if current.role == dreamvm_error::YieldingMapSnapshotRole::Association {
-                return Err(Failure::InvalidRoot);
-            }
-            [
-                Some(wrapper.roots.word(prepared.map)?),
-                Some(accumulator),
-                None,
-            ]
-        } else {
-            match current.role {
+        let inputs = match current.role {
                 dreamvm_error::YieldingMapSnapshotRole::Association => [
                     Some(rooted(current.entry.key_role())?),
                     Some(rooted(current.entry.value_role())?),
@@ -5468,7 +5458,6 @@ impl ProcessImpl {
                     Some(accumulator),
                     None,
                 ],
-            }
         };
         let mut pins = Vec::new();
         pins.try_reserve_exact(inputs.iter().flatten().count())
