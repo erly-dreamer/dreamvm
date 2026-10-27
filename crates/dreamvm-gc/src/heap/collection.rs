@@ -282,13 +282,9 @@ fn collection_max_heap_admission(
     let request = before.request;
     let policy = request.max_heap;
     let subtract = |value: usize, excluded: usize| {
-        if policy.off_heap_mailbox {
-            value
-                .checked_sub(excluded)
-                .expect("exclusive graph is a subset of original occupancy")
-        } else {
-            value
-        }
+        value
+            .checked_sub(excluded)
+            .expect("exclusive graph is a subset of original occupancy")
     };
     let young = subtract(before.words.young_words, excluded.young_heap_words_before);
     let fragments = subtract(
@@ -376,12 +372,14 @@ fn collection_max_heap_admission(
             .observation
             .bin_vheap
             .saturating_add(before.observation.bin_old_vheap);
-        total = total.saturating_add(subtract(
-            binary,
+        let excluded_binary = if policy.off_heap_mailbox {
             excluded
                 .young_binary_words_before
-                .saturating_add(excluded.old_binary_words_before),
-        ));
+                .saturating_add(excluded.old_binary_words_before)
+        } else {
+            0
+        };
+        total = total.saturating_add(subtract(binary, excluded_binary));
     }
     ProcessRegionMaxHeapAdmission {
         total_words: total,
