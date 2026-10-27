@@ -3325,6 +3325,29 @@ mod tests {
     }
 
     #[test]
+    fn accepted_copy_retains_terminal_effective_mode_after_close() {
+        let domain = VmIdentityDomain::new();
+        let set = LiveSet::new(domain.clone());
+        let target = pid(&domain, 7, 0);
+        publish(&set, target.clone());
+
+        let receipt = set.prepare_send_copy_acceptance(&target).unwrap().unwrap();
+        assert!(!receipt.effective_off_heap());
+        // The owner has begun an on-to-off transition, then requested on-heap
+        // before conversion finishes. Effective placement remains off-heap.
+        receipt
+            .0
+            .with_publication(|_, mode| mode.store(3, Ordering::Release));
+        receipt.0.set_requested(false);
+        assert!(!receipt.0.requested_off_heap());
+        assert!(receipt.effective_off_heap());
+        assert!(set.remove(&target));
+        receipt.0.cancel_conversion_for_exit();
+        assert!(receipt.effective_off_heap());
+        assert!(set.prepare_send_copy_acceptance(&target).unwrap().is_none());
+    }
+
+    #[test]
     fn closing_owner_drop_reopens_claim_without_publishing_dead() {
         let domain = VmIdentityDomain::new();
         let set = LiveSet::new(domain.clone());

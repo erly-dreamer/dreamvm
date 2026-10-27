@@ -419,6 +419,41 @@ impl Custody for dreamvm_process::ResidentSendSourceDetachSession {
     }
 }
 
+impl Custody for dreamvm_gc::ProcessSelectedOwnedSendPreparation {
+    type Flight = dreamvm_gc::ProcessSelectedOwnedSendPreparationTransfer;
+    type Forward = dreamvm_term::RegionSetFragmentDetachSessionOwnerTransferStorage;
+    type Inverse = dreamvm_term::RegionSetFragmentDetachSessionOwnerRestoreStorage;
+    fn prepare(
+        &self,
+        scope: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+    ) -> Result<(Self::Forward, Self::Inverse), Refusal> {
+        let forward = self.prepare_owner_transfer_storage(scope, lease)?;
+        let inverse = self.prepare_owner_rollback_storage(scope, lease)?;
+        Ok((forward, inverse))
+    }
+    fn prepare_restore(
+        source: &Self::Flight,
+        scope: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+    ) -> Result<Self::Inverse, Refusal> {
+        source.prepare_owner_restore_storage(scope, lease)
+    }
+    fn validate_restore(
+        source: &Self::Flight,
+        scope: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), Refusal> {
+        source.validate_owner_restore(scope, lease)
+    }
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        self.into_prepared_owner_transfer(storage)
+    }
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        source.into_prepared_owner_restore(storage)
+    }
+}
+
 impl Custody for dreamvm_term::PreparedTermBuildPlan {
     type Flight = dreamvm_term::PreparedTermBuildPlanTransfer;
     type Forward = ();

@@ -4382,6 +4382,9 @@ pub(crate) struct SelectedSendHolderOwnerFlight {
     detach: crate::resident_owner_transfer::Flight<
         Option<dreamvm_process::ResidentSendSourceDetachSession>,
     >,
+    owned_send_preparation: crate::resident_owner_transfer::Flight<
+        Option<dreamvm_gc::ProcessSelectedOwnedSendPreparation>,
+    >,
     badarg_prepared: bool,
     copy_settled: bool,
     copy_acceptance: Option<dreamvm_process::PreparedResidentSendCopyAcceptance>,
@@ -4401,11 +4404,17 @@ impl crate::resident_owner_transfer::Custody for SelectedSendHolder {
         crate::resident_owner_transfer::Forward<
             Option<dreamvm_process::ResidentSendSourceDetachSession>,
         >,
+        crate::resident_owner_transfer::Forward<
+            Option<dreamvm_gc::ProcessSelectedOwnedSendPreparation>,
+        >,
     );
 
     type Inverse = (
         crate::resident_owner_transfer::Inverse<
             Option<dreamvm_process::ResidentSendSourceDetachSession>,
+        >,
+        crate::resident_owner_transfer::Inverse<
+            Option<dreamvm_gc::ProcessSelectedOwnedSendPreparation>,
         >,
     );
 
@@ -4422,7 +4431,17 @@ impl crate::resident_owner_transfer::Custody for SelectedSendHolder {
         > as crate::resident_owner_transfer::Custody>::prepare(
             &self.detach, scope, lease
         )?;
-        Ok(((detach_forward,), (detach_inverse,)))
+        let (owned_forward, owned_inverse) = <Option<
+            dreamvm_gc::ProcessSelectedOwnedSendPreparation,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.owned_send_preparation,
+            scope,
+            lease,
+        )?;
+        Ok((
+            (detach_forward, owned_forward),
+            (detach_inverse, owned_inverse),
+        ))
     }
 
     fn prepare_restore(
@@ -4431,7 +4450,8 @@ impl crate::resident_owner_transfer::Custody for SelectedSendHolder {
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
         let detach_storage = <Option<dreamvm_process::ResidentSendSourceDetachSession> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.detach, scope, lease)?;
-        Ok((detach_storage,))
+        let owned_storage = <Option<dreamvm_gc::ProcessSelectedOwnedSendPreparation> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.owned_send_preparation, scope, lease)?;
+        Ok((detach_storage, owned_storage))
     }
 
     fn validate_restore(
@@ -4440,11 +4460,12 @@ impl crate::resident_owner_transfer::Custody for SelectedSendHolder {
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
         <Option<dreamvm_process::ResidentSendSourceDetachSession> as crate::resident_owner_transfer::Custody>::validate_restore(&source.detach, scope, lease)?;
+        <Option<dreamvm_gc::ProcessSelectedOwnedSendPreparation> as crate::resident_owner_transfer::Custody>::validate_restore(&source.owned_send_preparation, scope, lease)?;
         Ok(())
     }
 
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (detach_storage,) = storage;
+        let (detach_storage, owned_storage) = storage;
         let SelectedSendHolder {
             generation,
             resume_ip,
@@ -4452,6 +4473,7 @@ impl crate::resident_owner_transfer::Custody for SelectedSendHolder {
             target,
             routes,
             detach,
+            owned_send_preparation,
             badarg_prepared,
             copy_settled,
             copy_acceptance,
@@ -4460,11 +4482,11 @@ impl crate::resident_owner_transfer::Custody for SelectedSendHolder {
             copy_retirement,
             policy,
         } = self;
-        SelectedSendHolderOwnerFlight { generation, resume_ip, site, target, routes, detach: <Option<dreamvm_process::ResidentSendSourceDetachSession> as crate::resident_owner_transfer::Custody>::withdraw(detach, detach_storage), badarg_prepared, copy_settled, copy_acceptance, copy_token_accepted, saved_call_recorded, copy_retirement, policy }
+        SelectedSendHolderOwnerFlight { generation, resume_ip, site, target, routes, detach: <Option<dreamvm_process::ResidentSendSourceDetachSession> as crate::resident_owner_transfer::Custody>::withdraw(detach, detach_storage), owned_send_preparation: <Option<dreamvm_gc::ProcessSelectedOwnedSendPreparation> as crate::resident_owner_transfer::Custody>::withdraw(owned_send_preparation, owned_storage), badarg_prepared, copy_settled, copy_acceptance, copy_token_accepted, saved_call_recorded, copy_retirement, policy }
     }
 
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (detach_storage,) = storage;
+        let (detach_storage, owned_storage) = storage;
         let SelectedSendHolderOwnerFlight {
             generation,
             resume_ip,
@@ -4472,6 +4494,7 @@ impl crate::resident_owner_transfer::Custody for SelectedSendHolder {
             target,
             routes,
             detach,
+            owned_send_preparation,
             badarg_prepared,
             copy_settled,
             copy_acceptance,
@@ -4480,7 +4503,7 @@ impl crate::resident_owner_transfer::Custody for SelectedSendHolder {
             copy_retirement,
             policy,
         } = source;
-        SelectedSendHolder { generation, resume_ip, site, target, routes, detach: <Option<dreamvm_process::ResidentSendSourceDetachSession> as crate::resident_owner_transfer::Custody>::restore(detach, detach_storage), badarg_prepared, copy_settled, copy_acceptance, copy_token_accepted, saved_call_recorded, copy_retirement, policy }
+        SelectedSendHolder { generation, resume_ip, site, target, routes, detach: <Option<dreamvm_process::ResidentSendSourceDetachSession> as crate::resident_owner_transfer::Custody>::restore(detach, detach_storage), owned_send_preparation: <Option<dreamvm_gc::ProcessSelectedOwnedSendPreparation> as crate::resident_owner_transfer::Custody>::restore(owned_send_preparation, owned_storage), badarg_prepared, copy_settled, copy_acceptance, copy_token_accepted, saved_call_recorded, copy_retirement, policy }
     }
 }
 

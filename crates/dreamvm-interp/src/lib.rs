@@ -21263,6 +21263,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .and_then(SelectedSendState::ready)
         {
             if holder.resume_ip != self.process.ip || holder.site != site {
+                self.process.retire_selected_owned_send_preparation();
                 self.process.selected_send = None;
                 return Err(SelectedSendFailure::StaleRequest.into());
             }
@@ -21309,6 +21310,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             target,
             routes,
             detach: None,
+            owned_send_preparation: None,
             badarg_prepared: false,
             copy_settled: false,
             copy_acceptance: None,

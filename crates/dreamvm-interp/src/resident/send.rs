@@ -10,6 +10,7 @@ pub(crate) struct SelectedSendHolder {
     pub(crate) target: SelectedSendTarget,
     pub(crate) routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
     pub(crate) detach: Option<dreamvm_process::ResidentSendSourceDetachSession>,
+    pub(crate) owned_send_preparation: Option<dreamvm_gc::ProcessSelectedOwnedSendPreparation>,
     pub(crate) badarg_prepared: bool,
     pub(crate) copy_settled: bool,
     pub(crate) copy_acceptance: Option<dreamvm_process::PreparedResidentSendCopyAcceptance>,
@@ -511,6 +512,80 @@ impl ProcessImpl {
         self.install_selected_send_detach(request, detach)
     }
 
+    /// Install bounded immutable preparation in the original selected holder.
+    #[doc(hidden)]
+    pub fn install_selected_owned_send_preparation(
+        &mut self,
+        request: &SelectedSendRequest,
+        preparation: dreamvm_gc::ProcessSelectedOwnedSendPreparation,
+    ) -> Result<(), SelectedSendFailure> {
+        self.validate_selected_send_request(request)?;
+        let holder = self
+            .selected_send
+            .as_mut()
+            .and_then(SelectedSendState::ready_mut)
+            .ok_or(SelectedSendFailure::StaleRequest)?;
+        assert!(holder.owned_send_preparation.is_none());
+        holder.owned_send_preparation = Some(preparation);
+        Ok(())
+    }
+
+    /// Lend the existing immutable preparation for one bounded step.
+    #[doc(hidden)]
+    pub fn with_selected_owned_send_preparation_mut<R>(
+        &mut self,
+        request: &SelectedSendRequest,
+        use_preparation: impl FnOnce(&mut dreamvm_gc::ProcessSelectedOwnedSendPreparation) -> R,
+    ) -> Result<R, SelectedSendFailure> {
+        self.validate_selected_send_request(request)?;
+        let preparation = self
+            .selected_send
+            .as_mut()
+            .and_then(SelectedSendState::ready_mut)
+            .and_then(|holder| holder.owned_send_preparation.as_mut())
+            .ok_or(SelectedSendFailure::StaleRequest)?;
+        Ok(use_preparation(preparation))
+    }
+
+    /// Move the completed preparation to its postlease retirement terminal.
+    #[doc(hidden)]
+    pub fn take_selected_owned_send_preparation(
+        &mut self,
+        request: &SelectedSendRequest,
+    ) -> Result<dreamvm_gc::ProcessSelectedOwnedSendPreparation, SelectedSendFailure> {
+        self.validate_selected_send_request(request)?;
+        self.selected_send
+            .as_mut()
+            .and_then(SelectedSendState::ready_mut)
+            .and_then(|holder| holder.owned_send_preparation.take())
+            .ok_or(SelectedSendFailure::StaleRequest)
+    }
+
+    /// Whether the selected holder already owns bounded immutable preparation.
+    #[doc(hidden)]
+    pub fn selected_owned_send_preparation_installed(
+        &self,
+        request: &SelectedSendRequest,
+    ) -> Result<bool, SelectedSendFailure> {
+        Ok(self
+            .validate_selected_send_request(request)?
+            .owned_send_preparation
+            .is_some())
+    }
+
+    pub(crate) fn retire_selected_owned_send_preparation(&mut self) {
+        let preparation = self
+            .selected_send
+            .as_mut()
+            .and_then(SelectedSendState::ready_mut)
+            .and_then(|holder| holder.owned_send_preparation.take());
+        if let Some(preparation) = preparation {
+            self.retain_resident_code_mutation_retirement(
+                ResidentCodeMutationRetirement::DetachCancellation(preparation.into_cancellation()),
+            );
+        }
+    }
+
     /// Record the original SEND saved call once before local target lookup.
     #[doc(hidden)]
     pub fn mark_selected_send_saved_call(&mut self, request: &SelectedSendRequest) -> bool {
@@ -688,6 +763,7 @@ impl ProcessImpl {
                 self.direct_tail_return_pending = true;
             }
         }
+        self.retire_selected_owned_send_preparation();
         self.selected_send = None;
     }
 
@@ -739,6 +815,7 @@ impl ProcessImpl {
         request: dreamvm_error::BusyPortSendResumeRequest,
     ) -> Result<(), SelectedSendFailure> {
         self.validate_busy_port_send_resume(request)?;
+        self.retire_selected_owned_send_preparation();
         self.selected_send = None;
         Ok(())
     }
@@ -790,6 +867,7 @@ impl ProcessImpl {
                 self.direct_tail_return_pending = true;
             }
         }
+        self.retire_selected_owned_send_preparation();
         self.selected_send = None;
     }
 
@@ -801,6 +879,7 @@ impl ProcessImpl {
             .expect("a published invalid send retains its exact holder");
         assert!(holder.badarg_prepared);
         assert!(self.exception.is_some());
+        self.retire_selected_owned_send_preparation();
         self.selected_send = None;
     }
 
@@ -811,6 +890,7 @@ impl ProcessImpl {
         request: &SelectedSendRequest,
     ) -> Result<(), SelectedSendFailure> {
         self.validate_selected_send_request(request)?;
+        self.retire_selected_owned_send_preparation();
         self.selected_send = None;
         Ok(())
     }
