@@ -17696,6 +17696,87 @@ mod selected_tests {
         assert!(table.get(&target).unwrap().has_staged_arrival());
     }
 
+    #[test]
+    fn selected_alias_claim_lives_through_routed_append() {
+        use dreamvm_resources::cross_sched::Channel;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct Claim {
+            ingress: Arc<crate::ArrivalIngress>,
+            seen: Arc<AtomicU64>,
+        }
+        impl Drop for Claim {
+            fn drop(&mut self) {
+                self.seen.store(
+                    self.ingress.test_accepted_frontier().unwrap_or(0),
+                    Ordering::SeqCst,
+                );
+            }
+        }
+
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let (sender, _receiver) = Channel::<CrossSchedSignal>::new();
+        table.install_cross_sched_outbox(0, vec![sender], Box::new(|_| 0));
+        let directory = table.pid_directory_handle().enable_inbox_routes();
+        table.install_inbox_directory(directory);
+        let (sender, _receiver) = Channel::<crate::ArrivalWakeNotice>::new();
+        table.install_arrival_cross_sched_outbox(vec![sender]);
+        let spawn = |table: &mut ProcessTable| {
+            let reserved = table.reserve_direct_process(SpawnOpts::default()).unwrap();
+            let pid = reserved.pid().clone();
+            reserved.publish(table);
+            pid
+        };
+        let observer = spawn(&mut table);
+        let target = spawn(&mut table);
+        let route = table
+            .state
+            .prepare_resident_delivery_route(&target)
+            .unwrap()
+            .unwrap();
+        let PreparedResidentDeliveryTarget::Routed(route) = &route.0 else {
+            panic!("the test uses a routed ingress");
+        };
+        let ingress = Arc::clone(&route.producer);
+        let seen = Arc::new(AtomicU64::new(0));
+        let recipe = crate::ResidentSignalPublicationRecipe::alias_message(
+            table.state.mint_ref(),
+            dreamvm_resources::SelectedMessageFrom::Process(observer),
+            dreamvm_term::OwnedTermCohort::new(vec![OwnedTerm::portable_small(7).unwrap()])
+                .unwrap(),
+            crate::inbox::ResidentStagedSeqTrace::Reset,
+            false,
+        )
+        .unwrap();
+        let delivery = table
+            .state
+            .prepare_resident_delivery_route(&target)
+            .unwrap()
+            .unwrap()
+            .prepare_signal_recipe(recipe)
+            .unwrap();
+        let mut accepted = None;
+        let claim = Claim {
+            ingress,
+            seen: Arc::clone(&seen),
+        };
+        assert!(matches!(
+            commit_selected_resident_alias_delivery(
+                &mut table,
+                delivery,
+                || Some(claim),
+                &mut accepted
+            ),
+            Ok(Ok(true))
+        ));
+        assert_eq!(accepted, Some(crate::InboxMessageDataMode::OnHeap));
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            1,
+            "the claim drops after the accepted append"
+        );
+    }
+
     fn retired_entry(signal: Signal) -> crate::StagedEntry {
         crate::inbox::PreparedResidentSignalBatch::try_identity(signal)
             .expect("the identity signal prepares")

@@ -17525,7 +17525,8 @@ mod migration_tests {
                 .result
                 .expect("the alias-attempt source finishes")
         });
-        let (payload, ordinary, seq, authored_targets) = sources.into_parts();
+        let (payload, ordinary, seq, authored_targets, copy_observation) = sources.into_parts();
+        assert!(copy_observation.is_empty());
         let (_, delivery_token) = payload.into_owned_parts();
         assert!(delivery_token.is_some());
         assert!(ordinary.is_empty());
@@ -17586,7 +17587,8 @@ mod migration_tests {
                 .result
                 .expect("the ready detach finishes exactly once")
         });
-        let (payload, ordinary, seq, authored_targets) = sources.into_parts();
+        let (payload, ordinary, seq, authored_targets, copy_observation) = sources.into_parts();
+        assert!(copy_observation.is_empty());
         let (payload, delivery_token) = payload.into_owned_parts();
         assert_eq!(payload.as_portable_small(), Some(41));
         assert!(delivery_token.is_none());

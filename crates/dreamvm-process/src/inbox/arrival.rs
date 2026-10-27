@@ -3405,6 +3405,11 @@ impl Drop for GuardedResidentStagedDrain {
 }
 
 impl ArrivalIngress {
+    #[cfg(test)]
+    pub(crate) fn test_accepted_frontier(&self) -> Option<u64> {
+        self.staged.try_lock().ok().map(|state| state.accepted)
+    }
+
     pub(crate) fn with_admission_lock<R>(&self, f: impl FnOnce() -> R) -> R {
         let _guard = self
             .staged
