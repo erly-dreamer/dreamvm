@@ -211,6 +211,24 @@ pub(super) fn begin_node(
     observation: &mut SelectedSendCopyObservation,
 ) -> Result<CopyNode, RegionSetFragmentDetachRejection> {
     let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
+    if let RegionSetDetachSource::Original(source) = source_view {
+        let (shell, global_fun, origin) = source.selected_copy_facts(node)?;
+        let literal = if global_fun {
+            true
+        } else if let Some(origin) = origin.filter(|origin| origin.borrowable) {
+            let area = origin.origin.resident_area().ok_or_else(invalid)?;
+            observation.retain_area(&area)?
+        } else {
+            false
+        };
+        let shell = shell.min(COPY_FEE_WORD_LIMIT);
+        return Ok(CopyNode {
+            plain: shell,
+            litopt: if literal { 0 } else { shell },
+            literal,
+            complete: node.field_count == 0,
+        });
+    }
     let RegionSetDetachSource::Resident(source) = source_view else {
         return Err(invalid());
     };
@@ -361,6 +379,18 @@ fn fragment_shell(
                 .literal_copy()
                 .heap_words(node.field_count)
                 .ok_or_else(invalid)?
+        }
+        FragmentObjectShape::Ref | FragmentObjectShape::Port | FragmentObjectShape::Pid => {
+            if let Some(identity) = edge
+                .joined_external_identity_semantic(root)
+                .map_err(|_| invalid())?
+            {
+                usize::try_from(identity.flat_copy_words()).map_err(|_| invalid())?
+            } else if node.shape == FragmentObjectShape::Ref {
+                node.fragment_span
+            } else {
+                0
+            }
         }
         FragmentObjectShape::MagicRef | FragmentObjectShape::Resource => ERTS_MAGIC_REF_WORDS,
         FragmentObjectShape::BigInt => node.fragment_span.checked_sub(1).ok_or_else(invalid)?,

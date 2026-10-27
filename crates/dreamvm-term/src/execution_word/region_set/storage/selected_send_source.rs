@@ -18,12 +18,28 @@ pub(super) struct SelectedOriginalOwners {
     fragment_indices: DetachMap<UniqueFragmentIdentity, usize>,
     stores: Vec<PersistentNestedStoreEdge>,
     store_indices: DetachMap<PersistentNestedStoreIdentity, usize>,
-    origins: DetachMap<
-        (UniqueFragmentIdentity, ResolvedFragmentRoot),
-        (ImmutableLiteralSourceOrigin, ResolvedFragmentRoot),
-    >,
+    origins: DetachMap<(UniqueFragmentIdentity, ResolvedFragmentRoot), SelectedOriginalOrigin>,
+    store_origins: DetachMap<PersistentNestedStoreIdentity, SelectedOriginalOrigin>,
     opaque_maps:
         DetachMap<(UniqueFragmentIdentity, ResolvedFragmentRoot), PersistentNestedStoreIdentity>,
+}
+
+#[derive(Clone)]
+pub(in crate::execution_word::region_set::storage) struct SelectedOriginalOrigin {
+    pub(in crate::execution_word::region_set::storage) origin: ImmutableLiteralSourceOrigin,
+    pub(in crate::execution_word::region_set::storage) source_root: ResolvedFragmentRoot,
+    pub(in crate::execution_word::region_set::storage) borrowable: bool,
+}
+
+impl SelectedOriginalOrigin {
+    fn new(origin: ImmutableLiteralSourceOrigin, source_root: ResolvedFragmentRoot) -> Self {
+        let borrowable = origin.resident_area().is_some_and(|area| area.is_live());
+        Self {
+            origin,
+            source_root,
+            borrowable,
+        }
+    }
 }
 
 impl SelectedOriginalOwners {
@@ -35,6 +51,7 @@ impl SelectedOriginalOwners {
             stores: Vec::new(),
             store_indices: DetachMap::with_hasher_in(Default::default(), allocator.clone()),
             origins: DetachMap::with_hasher_in(Default::default(), allocator.clone()),
+            store_origins: DetachMap::with_hasher_in(Default::default(), allocator.clone()),
             opaque_maps: DetachMap::with_hasher_in(Default::default(), allocator),
         }
     }
@@ -247,6 +264,7 @@ pub(super) struct SelectedOriginalPreparation {
     pub(super) source: RegionSetOriginalDetachSource<'static>,
     work: Vec<SourceWork>,
     visited: DetachMap<(UniqueFragmentIdentity, ResolvedFragmentRoot), ()>,
+    pub(super) requires_copy: bool,
 }
 
 impl SelectedOriginalPreparation {
@@ -259,6 +277,7 @@ impl SelectedOriginalPreparation {
                 maps: DetachMap::with_hasher_in(Default::default(), allocator.clone()),
             },
             work: Vec::new(),
+            requires_copy: false,
             visited: DetachMap::with_hasher_in(Default::default(), allocator),
         }
     }
@@ -364,7 +383,7 @@ impl SelectedOriginalPreparation {
                     .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
                 self.owners_mut().origins.insert(
                     (identity, object),
-                    (
+                    SelectedOriginalOrigin::new(
                         ImmutableLiteralSourceOrigin::persistent_value(source, identity),
                         object,
                     ),
@@ -411,7 +430,15 @@ impl SelectedOriginalPreparation {
             self.visited
                 .try_reserve(1)
                 .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+            self.work
+                .try_reserve(1)
+                .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
             self.visited.insert((identity, object), ());
+            self.work.push(SourceWork::Origin {
+                identity,
+                object,
+                next: 0,
+            });
             return Ok(());
         }
         let backing = edge.semantic_backing().map_err(|_| invalid())?;
@@ -487,11 +514,17 @@ impl SelectedOriginalPreparation {
                 object,
                 next,
             } => {
-                let result = self
-                    .owners()
-                    .fragment(identity)
-                    .map_err(|_| invalid())?
-                    .literal_copy_origin_step(object, next);
+                let result = if let Some(origin) = self.owners().origins.get(&(identity, object)) {
+                    Some(Some(origin.clone()))
+                } else {
+                    self.owners()
+                        .fragment(identity)
+                        .map_err(|_| invalid())?
+                        .literal_copy_origin_step(object, next)
+                        .map(|origin| {
+                            origin.map(|(origin, root)| SelectedOriginalOrigin::new(origin, root))
+                        })
+                };
                 match result {
                     None => {
                         self.work[index] = SourceWork::Origin {
@@ -506,6 +539,18 @@ impl SelectedOriginalPreparation {
                             .origins
                             .try_reserve(1)
                             .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+                        self.requires_copy |= !origin.borrowable;
+                        if let Some(store) =
+                            self.owners().opaque_maps.get(&(identity, object)).copied()
+                        {
+                            self.owners_mut()
+                                .store_origins
+                                .try_reserve(1)
+                                .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+                            self.owners_mut()
+                                .store_origins
+                                .insert(store, origin.clone());
+                        }
                         self.owners_mut().origins.insert((identity, object), origin);
                     }
                     Some(None) => {}
@@ -885,5 +930,106 @@ impl SelectedOriginalPreparation {
             next: Some(next + 1),
         };
         Ok(())
+    }
+}
+
+impl RegionSetOriginalDetachSource<'_> {
+    pub(in crate::execution_word::region_set::storage) fn selected_origin(
+        &self,
+        node: &RegionSetDetachNode,
+    ) -> Option<&SelectedOriginalOrigin> {
+        let OriginalDetachOwners::Selected(owners) = &self.owners else {
+            return None;
+        };
+        match node.selection {
+            RegionSetDetachSelection::Fragment {
+                identity, object, ..
+            } => owners.origins.get(&(identity, object)),
+            RegionSetDetachSelection::OriginalMap {
+                identity: OriginalMapAllocation::Flat(store),
+                ..
+            }
+            | RegionSetDetachSelection::OriginalMap {
+                identity:
+                    OriginalMapAllocation::SelectedHamt {
+                        store,
+                        depth: 0,
+                        leaf: None,
+                        ..
+                    },
+                ..
+            } => owners.store_origins.get(&store),
+            _ => None,
+        }
+    }
+
+    pub(in crate::execution_word::region_set::storage) fn selected_copy_facts(
+        &self,
+        node: &RegionSetDetachNode,
+    ) -> Result<(usize, bool, Option<&SelectedOriginalOrigin>), RegionSetFragmentDetachRejection>
+    {
+        let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
+        let (shell, global_fun) = match node.selection {
+            RegionSetDetachSelection::OriginalMap { identity, .. } => {
+                let allocation = self.maps.get(&identity).ok_or_else(invalid)?;
+                let shell = allocation.prefix.len() + allocation.fields.len()
+                    - usize::from(allocation.shape == FragmentObjectShape::HamtMap);
+                (shell, false)
+            }
+            RegionSetDetachSelection::Fragment {
+                identity, object, ..
+            } => {
+                let edge = self
+                    .original_copy_fragment(identity)
+                    .map_err(|_| invalid())?;
+                let backing = edge.semantic_backing().map_err(|_| invalid())?;
+                let mut global_fun = false;
+                let shell = match node.shape {
+                    FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => {
+                        usize::try_from(
+                            edge.joined_binary_semantic_view(object)
+                                .map_err(|_| invalid())?
+                                .flat_copy_words(),
+                        )
+                        .map_err(|_| invalid())?
+                    }
+                    FragmentObjectShape::Fun => {
+                        let fun = backing.fun_projection(object).map_err(|_| invalid())?;
+                        global_fun = fun.carrier == FunCarrier::GlobalExport;
+                        fun.carrier
+                            .literal_copy()
+                            .heap_words(node.field_count)
+                            .ok_or_else(invalid)?
+                    }
+                    FragmentObjectShape::BigInt => {
+                        node.fragment_span.checked_sub(1).ok_or_else(invalid)?
+                    }
+                    FragmentObjectShape::Ref
+                    | FragmentObjectShape::Port
+                    | FragmentObjectShape::Pid => {
+                        if let Some(identity) = edge
+                            .joined_external_identity_semantic(object)
+                            .map_err(|_| invalid())?
+                        {
+                            usize::try_from(identity.flat_copy_words()).map_err(|_| invalid())?
+                        } else if node.shape == FragmentObjectShape::Ref {
+                            node.fragment_span
+                        } else {
+                            0
+                        }
+                    }
+                    FragmentObjectShape::MagicRef | FragmentObjectShape::Resource => {
+                        ERTS_MAGIC_REF_WORDS
+                    }
+                    FragmentObjectShape::HamtMap => {
+                        node.fragment_span.checked_sub(1).ok_or_else(invalid)?
+                    }
+                    _ => node.fragment_span,
+                };
+                (shell, global_fun)
+            }
+            _ => return Err(invalid()),
+        };
+        Ok((shell, global_fun, self.selected_origin(node)))
     }
 }
