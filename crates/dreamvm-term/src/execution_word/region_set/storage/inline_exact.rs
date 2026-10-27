@@ -343,5 +343,4 @@ impl RegionSetTermRef<'_> {
         }
         Ok(RegionSetInlineMapQuery::Absent)
     }
-
 }

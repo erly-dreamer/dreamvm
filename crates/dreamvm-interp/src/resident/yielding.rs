@@ -3847,9 +3847,9 @@ impl ProcessImpl {
             YieldingSemanticPairReservation::ResidentIdentity => pair
                 .semantics
                 .try_reserve_pending_resident_identity_capacity(),
-            YieldingSemanticPairReservation::Schedule => pair
-                .semantics
-                .try_reserve_pending_map_schedule_capacity(),
+            YieldingSemanticPairReservation::Schedule => {
+                pair.semantics.try_reserve_pending_map_schedule_capacity()
+            }
         };
         reserved.map_err(|rejection| match rejection {
             dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation => {
@@ -4466,9 +4466,9 @@ impl ProcessImpl {
             YieldingMapSnapshotReservation::ResidentIdentity => slot
                 .semantics
                 .try_reserve_pending_resident_identity_capacity(),
-            YieldingMapSnapshotReservation::Schedule => slot
-                .semantics
-                .try_reserve_pending_map_schedule_capacity(),
+            YieldingMapSnapshotReservation::Schedule => {
+                slot.semantics.try_reserve_pending_map_schedule_capacity()
+            }
         };
         reserved.map_err(|rejection| match rejection {
             dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation => {

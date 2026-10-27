@@ -2665,5 +2665,4 @@ impl RegionSetOwner {
             allocation_words,
         })
     }
-
 }

@@ -941,11 +941,9 @@ pub(crate) fn shared_selected_semantic_pair(
                             work_charged,
                         },
                     )
-                    | Ok(
-                        PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
-                            work_charged,
-                        },
-                    )
+                    | Ok(PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
+                        work_charged,
+                    })
                     | Ok(PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
                         work_charged,
                         ..

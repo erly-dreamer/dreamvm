@@ -33,15 +33,13 @@ use dreamvm_term::{
     RegionSetFragmentInstallFailure, RegionSetFragmentInstallReport,
     RegionSetFragmentInstallVHeapBase, RegionSetFunEnvironmentProjectionRejection,
     RegionSetImportedTermBuildCommit, RegionSetListItem, RegionSetListVisit, RegionSetOwner,
-    RegionSetOwnerBuildRejection, RegionSetPersistentMapPairFailure,
-    RegionSetPersistentMapSnapshotDirection,
-    RegionSetPersistentMapSnapshotRole,
-    RegionSetPinnedRootScratch, RegionSetPinnedTerm, RegionSetPinnedTermBatchRejection,
-    RegionSetResidentListCell, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
-    RegionSetTermRef, RegionSetTermRefRejection, RegionSetWritableAppendMode,
-    RegionSetWritableAppendRejection, RegionSetWritableTailFinishRejection, SchedulerTermLease,
-    SealedUniqueFragment, SharedRootPublicationRejection, TermBuildPlanPreparationRejection,
-    TermBuildRootMap, TermBuildRootMapRejection, TermDomainClockRejection,
+    RegionSetOwnerBuildRejection, RegionSetPersistentMapPairFailure, RegionSetPinnedRootScratch,
+    RegionSetPinnedTerm, RegionSetPinnedTermBatchRejection, RegionSetResidentListCell,
+    RegionSetTermBuildRejection, RegionSetTermProjectionRejection, RegionSetTermRef,
+    RegionSetTermRefRejection, RegionSetWritableAppendMode, RegionSetWritableAppendRejection,
+    RegionSetWritableTailFinishRejection, SchedulerTermLease, SealedUniqueFragment,
+    SharedRootPublicationRejection, TermBuildPlanPreparationRejection, TermBuildRootMap,
+    TermBuildRootMapRejection, TermDomainClockRejection,
 };
 
 use crate::rootset::Rootset;
@@ -121,8 +119,7 @@ mod scope_map;
 pub use scope_map::{
     PreparedProcessRegionMapUpdatePoint, ProcessRegionMapUpdatePointFailure,
     ProcessRegionMapUpdateSemanticRootFailure, ProcessRegionPersistentMapPairFailure,
-    ProcessRegionResidentMapSnapshotFailure,
-    ProcessRegionScalarSnapshotBatchCommit,
+    ProcessRegionResidentMapSnapshotFailure, ProcessRegionScalarSnapshotBatchCommit,
 };
 mod scope_read;
 pub use scope_read::{

@@ -151,9 +151,7 @@ fn check_source_and_appends(
                     let dreamvm_term::RegionSetBoundedMapProjection::Pairs(pairs) =
                         map.bounded_map_pairs(size, 0).unwrap()
                     else {
-                        panic!(
-                            "the original map must project its complete population"
-                        );
+                        panic!("the original map must project its complete population");
                     };
                     assert_eq!(pairs.len(), size);
                     if keys == "inline" {
@@ -552,13 +550,7 @@ fn proof_runtime_persistent_native_send_key_family(keys: &'static str) {
     for size in [33, 256, 1024, 4096] {
         for retained_cells in [0, 4096] {
             for builder in ["host_persistent", "host_updated"] {
-                proof_with_retained(
-                    builder,
-                    keys,
-                    size,
-                    Kind::DirectHamt,
-                    retained_cells,
-                );
+                proof_with_retained(builder, keys, size, Kind::DirectHamt, retained_cells);
             }
         }
     }

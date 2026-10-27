@@ -89,11 +89,7 @@ impl RegionSetEtfEncodeMapCursor {
             Some((bound, publication)) if *bound == word && publication.matches_marker(marker) => {
                 Ok(())
             }
-            None if matches!(
-                self.phase,
-                MapPhase::Initial
-            ) =>
-            {
+            None if matches!(self.phase, MapPhase::Initial) => {
                 self.bound_public_map = Some((word, marker.pin_receipt()));
                 Ok(())
             }
@@ -242,8 +238,6 @@ impl RegionSetTermReadLoan<'_> {
         &self,
         value: &RegionSetEtfEncodeValue,
     ) -> Result<Option<RegionSetEtfEncodeIdentity>, RegionSetTermProjectionRejection> {
-        use crate::execution_word::fragment_lifecycle::B5ExternalIdentityHandoff;
-        use crate::vm_identity::LocalIdentityMaterialization;
         use RegionSetEtfEncodeIdentity as Identity;
         self.with_encode_read(value, |read| match read {
             EncodeRead::Resident(term) => {
@@ -515,7 +509,6 @@ impl RegionSetTermReadLoan<'_> {
     ) -> Result<R, RegionSetTermProjectionRejection> {
         self.with_term_ref(value.word, |term| read(EncodeRead::Resident(term)))
             .map_err(|_| invalid())?
-
     }
 
     /// Classify a retained source coordinate through this exact reader.
@@ -649,10 +642,7 @@ impl RegionSetTermReadLoan<'_> {
                                 if matches!(cursor.phase, MapPhase::Complete) {
                                     return Ok(None);
                                 }
-                                if matches!(
-                                    cursor.phase,
-                                    MapPhase::Initial
-                                ) {
+                                if matches!(cursor.phase, MapPhase::Initial) {
                                     cursor.direct_hamt =
                                         Some(DirectHamtPairCursor::new_reverse(map_size));
                                     cursor.phase = MapPhase::DirectHamt;
@@ -729,10 +719,7 @@ impl RegionSetTermReadLoan<'_> {
                                 if matches!(cursor.phase, MapPhase::Complete) {
                                     return Ok(None);
                                 }
-                                if matches!(
-                                    cursor.phase,
-                                    MapPhase::Initial
-                                ) {
+                                if matches!(cursor.phase, MapPhase::Initial) {
                                     cursor.direct_hamt =
                                         Some(DirectHamtPairCursor::new_reverse(map_size));
                                     cursor.phase = MapPhase::DirectHamt;
@@ -853,7 +840,6 @@ impl RegionSetTermReadLoan<'_> {
                             _ => return Err(invalid()),
                         }
                     }
-
                 }
                 match term.external_descriptor()?.ok_or_else(invalid)? {
                     ResidentDescriptorView::FlatMap(map) => {

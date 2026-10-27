@@ -11,7 +11,11 @@ use crate::execution_word::persistent_map_store::{
     INLINE_EXACT_WORK, InlineWork, semantic_hash_bounded,
 };
 
-pub(super) fn install(domain: &Domain, owner: &mut RegionSetOwner, shapes: &[Shape]) -> Vec<ExecutionWord> {
+pub(super) fn install(
+    domain: &Domain,
+    owner: &mut RegionSetOwner,
+    shapes: &[Shape],
+) -> Vec<ExecutionWord> {
     let plan = PreparedTermBuildPlan::build(0, |builder, _| {
         let items = shapes
             .iter()
@@ -253,7 +257,11 @@ mod hamt {
         let pairs = base
             .iter()
             .map(|(key, item)| (key.clone(), value(*item)))
-            .chain(added.iter().map(|entry| (entry.key.clone(), value(entry.value))))
+            .chain(
+                added
+                    .iter()
+                    .map(|entry| (entry.key.clone(), value(entry.value))),
+            )
             .collect();
         let mut shapes = vec![Shape::Map(pairs)];
         shapes.extend(probes.iter().cloned());
@@ -331,14 +339,25 @@ mod hamt {
         let domain = Domain::new();
         let keys = super::super::map_semantic::canonical_binary_collision_bytes().map(Shape::Bin);
         let expected_hash = hash_of(&domain, &keys[0]);
-        assert!(keys.iter().all(|key| hash_of(&domain, key) == expected_hash));
-        let fillers = (0..33).map(|key| (Shape::Small(key), key)).collect::<Vec<_>>();
+        assert!(
+            keys.iter()
+                .all(|key| hash_of(&domain, key) == expected_hash)
+        );
+        let fillers = (0..33)
+            .map(|key| (Shape::Small(key), key))
+            .collect::<Vec<_>>();
         let entries = |reversed: bool| {
-            let mut entries = keys.iter().enumerate().map(|(index, key)| AddedEntry {
-                key: key.clone(),
-                value: index as i64 + 100,
-            }).collect::<Vec<_>>();
-            if reversed { entries.reverse(); }
+            let mut entries = keys
+                .iter()
+                .enumerate()
+                .map(|(index, key)| AddedEntry {
+                    key: key.clone(),
+                    value: index as i64 + 100,
+                })
+                .collect::<Vec<_>>();
+            if reversed {
+                entries.reverse();
+            }
             entries
         };
         let (left, left_word, _) = fixture(&domain, &fillers, &entries(false), &[]);
@@ -422,24 +441,37 @@ mod hamt {
         let domain = Domain::new();
         let keys = super::super::map_semantic::canonical_binary_collision_bytes().map(Shape::Bin);
         let expected_hash = hash_of(&domain, &keys[0]);
-        assert!(keys.iter().all(|key| hash_of(&domain, key) == expected_hash));
-        let fillers = (0..33).map(|key| (Shape::Small(key), key)).collect::<Vec<_>>();
+        assert!(
+            keys.iter()
+                .all(|key| hash_of(&domain, key) == expected_hash)
+        );
+        let fillers = (0..33)
+            .map(|key| (Shape::Small(key), key))
+            .collect::<Vec<_>>();
         let entries = |reversed: bool| {
-            let mut entries = keys.iter().enumerate().map(|(index, key)| AddedEntry {
-                key: key.clone(),
-                value: index as i64 + 100,
-            }).collect::<Vec<_>>();
-            if reversed { entries.reverse(); }
+            let mut entries = keys
+                .iter()
+                .enumerate()
+                .map(|(index, key)| AddedEntry {
+                    key: key.clone(),
+                    value: index as i64 + 100,
+                })
+                .collect::<Vec<_>>();
+            if reversed {
+                entries.reverse();
+            }
             entries
         };
         let (left, left_word, _) = fixture(&domain, &fillers, &entries(false), &[]);
-        let (right, right_word, _) = fixture_with_numeric_values(&domain, &fillers, &entries(true), &[], true);
+        let (right, right_word, _) =
+            fixture_with_numeric_values(&domain, &fillers, &entries(true), &[], true);
         assert!(equivalent_pair(&left, left_word, &right, right_word));
         assert!(equivalent_pair(&right, right_word, &left, left_word));
         assert!(!exact_pair(&left, left_word, &right, right_word));
         let mut changed = entries(true);
         changed.last_mut().unwrap().value = -1;
-        let (unequal, unequal_word, _) = fixture_with_numeric_values(&domain, &fillers, &changed, &[], true);
+        let (unequal, unequal_word, _) =
+            fixture_with_numeric_values(&domain, &fillers, &changed, &[], true);
         assert!(!equivalent_pair(&left, left_word, &unequal, unequal_word));
         left.close();
         right.close();
@@ -552,10 +584,7 @@ mod hamt {
     fn borrowed_order_direct_keeps_numeric_keys_exact_in_arithmetic_mode() {
         use core::cmp::Ordering::Less;
         let domain = Domain::new();
-        let entry = |key: Shape, value| AddedEntry {
-            key,
-            value,
-        };
+        let entry = |key: Shape, value| AddedEntry { key, value };
         let base = [(Shape::Small(0), 100)];
         let (left, left_word, _) = fixture(&domain, &base, &[entry(Shape::Small(1), 900)], &[]);
         let (right, right_word, _) = fixture(&domain, &base, &[entry(float(1.0), -900)], &[]);
@@ -675,8 +704,11 @@ mod hamt {
     fn direct_hamt_maps_decide_mixed_keys() {
         use Shape::*;
         let mut base = vec![
-            Small(1), Atom(1), Tuple(vec![Small(3), Atom(2)]),
-            Bin(vec![7; 70]), float(-0.0),
+            Small(1),
+            Atom(1),
+            Tuple(vec![Small(3), Atom(2)]),
+            Bin(vec![7; 70]),
+            float(-0.0),
         ];
         base.extend((100..133).map(Small));
         check(base, vec![]);
@@ -685,7 +717,9 @@ mod hamt {
     #[test]
     fn direct_hamt_words_compare_by_word_without_projecting_children() {
         let domain = Domain::new();
-        let base = (0..33).map(|key| (Shape::Small(key), key)).collect::<Vec<_>>();
+        let base = (0..33)
+            .map(|key| (Shape::Small(key), key))
+            .collect::<Vec<_>>();
         let probes = vec![Shape::Small(-1), Shape::Atom(1), Shape::Nil];
         let (owner, map, words) = fixture(&domain, &base, &[], &probes);
         for other in words {
@@ -729,7 +763,10 @@ mod hamt {
         let keys = super::super::map_semantic::canonical_binary_collision_bytes().map(Shape::Bin);
         let hash = hash_of(&domain, &keys[0]);
         assert!(keys.iter().all(|key| hash_of(&domain, key) == hash));
-        check((0..33).map(Shape::Small).collect(), keys.into_iter().collect());
+        check(
+            (0..33).map(Shape::Small).collect(),
+            keys.into_iter().collect(),
+        );
     }
 
     #[test]
@@ -880,7 +917,9 @@ mod hamt {
                 Tuple(vec![Atom(3), List(vec![Small(1), Atom(4)])]),
             ]),
         ];
-        let mut pairs = base.iter().enumerate()
+        let mut pairs = base
+            .iter()
+            .enumerate()
             .map(|(index, key)| (key.clone(), index as i64))
             .collect::<Vec<_>>();
         pairs.extend((100..133).map(|key| (Small(key), key)));

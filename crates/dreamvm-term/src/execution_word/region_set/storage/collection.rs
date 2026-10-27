@@ -1669,7 +1669,9 @@ impl RegionSetOwner {
                     };
                     let family = object_family(header.kind());
                     let binary = match b5_family_admission(family) {
-                        B5FamilyAdmission::DirectTuple | B5FamilyAdmission::DirectFlatMap | B5FamilyAdmission::DirectHamt => None,
+                        B5FamilyAdmission::DirectTuple
+                        | B5FamilyAdmission::DirectFlatMap
+                        | B5FamilyAdmission::DirectHamt => None,
                         B5FamilyAdmission::DirectBinaryWindow => {
                             Some(source.validate_binary_window(space, source_index, header)?)
                         }
@@ -2023,13 +2025,7 @@ fn trace_b5_collection_reachability(
     mode: B5CollectionMode,
     private_map_roots: &[(DirectSpace, usize)],
 ) -> Result<B5Reachability, B5RelocationRejection> {
-    trace_b5_reachability_inner(
-        source,
-        roots,
-        0,
-        mode,
-        Some(private_map_roots),
-    )
+    trace_b5_reachability_inner(source, roots, 0, mode, Some(private_map_roots))
 }
 
 /// Add the entire attached allocation cohort after original root attribution
@@ -2162,11 +2158,8 @@ fn seed_trace_retained_fragments(
     {
         return Ok(());
     }
-    let (direct, cold) = extend_retained_fragment_reachability(
-        source,
-        &mut trace.reachability,
-        fragments,
-    )?;
+    let (direct, cold) =
+        extend_retained_fragment_reachability(source, &mut trace.reachability, fragments)?;
     trace.retained_fragment_starts = direct;
     trace.retained_fragment_cold = cold;
     trace.marked_geometry = None;
@@ -2227,17 +2220,16 @@ fn trace_b5_reachability_inner(
     mode: B5CollectionMode,
     private_map_roots: Option<&[(DirectSpace, usize)]>,
 ) -> Result<B5Reachability, B5RelocationRejection> {
-    let (mut reachability, mut pending, traversal_bound) =
-        new_b5_reachability_trace(
-            source,
-            roots
-                .len()
-                .saturating_add(if mode == B5CollectionMode::Minor {
-                    source.descriptor.cold_len
-                } else {
-                    0
-                }),
-        )?;
+    let (mut reachability, mut pending, traversal_bound) = new_b5_reachability_trace(
+        source,
+        roots
+            .len()
+            .saturating_add(if mode == B5CollectionMode::Minor {
+                source.descriptor.cold_len
+            } else {
+                0
+            }),
+    )?;
     reachability.binary_charge_descriptor_start = first_charged_descriptor;
     let mut cursor = 0;
     extend_b5_reachability(
@@ -2332,7 +2324,6 @@ fn extend_cold_collection_roots(
             ImplicitOldColdRoot::LiteralArea => {
                 reachability.descriptors[index] = 1;
             }
-
         }
     }
     Ok(())
@@ -2356,11 +2347,7 @@ fn new_b5_reachability_trace(
         binary_vheap: B5BinaryVHeapScan::default(),
         young_binary_survivors: B5BinaryVHeapScan::default(),
     };
-    Ok((
-        reachability,
-        pending,
-        traversal_bound,
-    ))
+    Ok((reachability, pending, traversal_bound))
 }
 
 #[derive(Default)]
@@ -6138,11 +6125,7 @@ impl RegionSetOwner {
                                     .then_some((word, RelocationWordLocation::Root(index)))
                             }),
                     )?;
-                    let _ = extend_retained_fragment_reachability(
-                        &source,
-                        &mut marks,
-                        fragments,
-                    )?;
+                    let _ = extend_retained_fragment_reachability(&source, &mut marks, fragments)?;
                     let (combined, combined_binary) =
                         semantic_heap_observation(self, Some(&marks), None, None)?;
                     let exclusive = combined.checked_difference(normal)?;

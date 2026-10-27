@@ -5705,7 +5705,9 @@ impl ProcessImpl {
         Err(MapUpdateSettlementFailure::StaleRequest)
     }
 
-    fn map_update_point_ready(&mut self) -> Result<MapUpdateSettlementAction, MapUpdateSettlementFailure> {
+    fn map_update_point_ready(
+        &mut self,
+    ) -> Result<MapUpdateSettlementAction, MapUpdateSettlementFailure> {
         let stage = self
             .resident_map_update
             .as_ref()
@@ -6436,8 +6438,6 @@ impl ProcessImpl {
         terms: &dreamvm_process::ProcessTermContext<'_>,
         lease: &SchedulerTermLease,
     ) -> Result<MapUpdateSettlementAction, MapUpdateSettlementFailure> {
-        const SEMANTIC_SLICE_WORK: usize = 64;
-
         let (stage, activated_source) = {
             let holder = self
                 .resident_map_update

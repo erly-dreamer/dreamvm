@@ -790,7 +790,10 @@ impl RegionSetOwner {
             }
 
             workspace.clear();
-            return Err(fail(PreparedMapUpdateSemanticPlanRejection::SourceChanged, work_charged));
+            return Err(fail(
+                PreparedMapUpdateSemanticPlanRejection::SourceChanged,
+                work_charged,
+            ));
         }
     }
 
@@ -1212,7 +1215,8 @@ impl RegionSetOwner {
                         workspace.semantic.operand_sequence = sequence;
                         workspace.semantic.get_map_elements = selection;
                         workspace.resident_publication = Some(observed.clone());
-                        query.stage = PreparedRoutedMapLookupStage::RetireRoots { hash, candidate: 0 };
+                        query.stage =
+                            PreparedRoutedMapLookupStage::RetireRoots { hash, candidate: 0 };
                         PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged }
                     }
                     PreparedMapUpdateCandidateSemanticProgress::Ready {
@@ -1246,7 +1250,8 @@ impl RegionSetOwner {
                             let candidate = candidate.checked_add(1).ok_or_else(|| {
                                 fail(PreparedMapUpdateSemanticPlanRejection::Candidate)
                             })?;
-                            query.stage = PreparedRoutedMapLookupStage::RetireRoots { hash, candidate };
+                            query.stage =
+                                PreparedRoutedMapLookupStage::RetireRoots { hash, candidate };
                             PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged }
                         }
                     }
@@ -1428,13 +1433,13 @@ impl RegionSetOwner {
             (left, left_resident_role, left_activated_ordinal)
             && roots.word(map_role).map(ExecutionWord::raw) == Some(map.raw())
             && (purpose == PreparedLexicalSemanticPurpose::GetMapElements
-                    && self
-                        .map_update_direct_hamt_shape(map)
-                        .map_err(|rejection| PreparedMapUpdateCandidateSemanticFailure {
-                            rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(rejection),
-                            work_charged: 0,
-                        })?
-                        .is_some())
+                && self
+                    .map_update_direct_hamt_shape(map)
+                    .map_err(|rejection| PreparedMapUpdateCandidateSemanticFailure {
+                        rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(rejection),
+                        work_charged: 0,
+                    })?
+                    .is_some())
         {
             let result = self.start_or_resume_routed_map_lookup(
                 lease,
@@ -2799,7 +2804,6 @@ impl RegionSetOwner {
                     .map_err(|_| fail(PreparedMapUpdateSemanticPlanRejection::SourceChanged))?;
                 PreparedGetMapElementsValueSelection::Resident(pin)
             }
-
         };
         let mut state = workspace
             .semantic

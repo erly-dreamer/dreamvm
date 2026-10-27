@@ -449,12 +449,14 @@ impl SelectedEtfContinuation {
             let SelectedEtfIovecSourceOrigin::Raw(raw) = &source.origin else {
                 continue;
             };
-            let word = reader.etf_encode_output_source(raw).map_err(|error| match error {
-                dreamvm_term::RegionSetTermProjectionRejection::Allocation => {
-                    YieldingResumeFailure::Allocation
-                }
-                _ => YieldingResumeFailure::Projection,
-            })?;
+            let word = reader
+                .etf_encode_output_source(raw)
+                .map_err(|error| match error {
+                    dreamvm_term::RegionSetTermProjectionRejection::Allocation => {
+                        YieldingResumeFailure::Allocation
+                    }
+                    _ => YieldingResumeFailure::Projection,
+                })?;
             words.push(word);
         }
         if !words.is_empty() {

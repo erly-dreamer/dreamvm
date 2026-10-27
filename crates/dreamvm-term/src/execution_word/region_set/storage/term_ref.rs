@@ -1827,10 +1827,7 @@ impl<'owner> RegionSetTermRef<'owner> {
             DecodedExecutionWord::External(reference) => {
                 let qualified =
                     LiveRegionSemanticSource::qualified_descriptor(self.owner, source, reference)?;
-                if matches!(
-                    qualified.kind,
-                    DescriptorRecordKind::ResidentLiteralArea
-                ) {
+                if matches!(qualified.kind, DescriptorRecordKind::ResidentLiteralArea) {
                     // Store and area roots retain their selected semantic projection.
                     return Ok(None);
                 }
@@ -5076,7 +5073,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                 }
                 _ => Err(malformed()),
             }
-
         })
     }
 

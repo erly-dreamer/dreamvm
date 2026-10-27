@@ -123,8 +123,7 @@ impl ColdRecord {
             | Self::Resource(_)
             | Self::LiteralArea(_)
             | Self::MatchContext(_)
-            | Self::NativeRecord(_)
-            => 0,
+            | Self::NativeRecord(_) => 0,
         })
     }
 

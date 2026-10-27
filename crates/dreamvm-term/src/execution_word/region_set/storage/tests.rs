@@ -80,7 +80,7 @@ use super::super::super::{
 use super::*;
 use crate::atom_registry;
 use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
-use crate::otp_hamt::{InsertPolicy, KeySemantics, MapKeyHash64, ValueIdentity};
+use crate::otp_hamt::MapKeyHash64;
 use crate::{
     ExternalNodeLease, FragmentStorageWord, ModuleLiteralInput, NodeIdentityReservation, OwnedTerm,
     OwnedTermCohort, OwnedTermVisitEvent, OwnedTermVisitFailure, OwnedTermVisitor, Pid, Port,
@@ -4169,19 +4169,6 @@ fn persistent_store(domain: &Domain) -> Arc<PersistentMapStore> {
     )
 }
 
-fn fragment_persistent_store(
-    domain: &Domain,
-    fragments: &HamtFragmentDomain,
-) -> (Arc<PersistentMapStore>, Weak<()>) {
-    let (key, backing_probe) = fragments.tuple_root(&[1, 2, 3]);
-    let store = PersistentMapStore::from_hamt_pairs_last_wins(
-        domain.vm.clone(),
-        vec![(key, persistent_small(10))],
-    )
-    .unwrap();
-    (Arc::new(store), backing_probe)
-}
-
 fn inhabited_input() -> FreshB5Input {
     FreshB5Input {
         young: direct_input(2, DirectStartShape::Boxed),
@@ -5994,9 +5981,7 @@ fn custody_candidate_workspace(
             )));
         schedule.order_semantic.get_map_elements =
             Some(custody_selection(owner, lease, word, qualification));
-        workspace
-            .map_schedules
-            .push(schedule);
+        workspace.map_schedules.push(schedule);
         workspace.map_schedule_indices.insert(11 + index, index);
     }
     workspace
@@ -6024,20 +6009,11 @@ fn assert_restored_candidate_workspace(
             PreparedLexicalSemanticValueLocus::Root
         )))
     ));
-    assert_eq!(
-        workspace
-            .map_schedules
-            .iter()
-            .count(),
-        1
-    );
+    assert_eq!(workspace.map_schedules.iter().count(), 1);
     assert_eq!(workspace.map_schedules[0].parent_role, 11);
     assert_eq!(workspace.map_schedule_indices.get(&11), Some(&0));
     assert!(matches!(
-        workspace.map_schedules[0]
-            .order_semantic
-            .hash_tasks
-            .last(),
+        workspace.map_schedules[0].order_semantic.hash_tasks.last(),
         Some(OtpHashTask::RootValue(OtpHashValueLocation::Source(
             PreparedLexicalSemanticValueLocus::RootedRole(0)
         )))

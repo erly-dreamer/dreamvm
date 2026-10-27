@@ -2718,9 +2718,15 @@ fn lexical_map_list_visits_direct_values_after_collection() {
     )
     .unwrap();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-    let root = owner.install_prepared_term_build(
-        &domain.lease, Box::new([]), RegionSetFragmentInstallVHeapBase::default(), plan,
-    ).unwrap().exported_root;
+    let root = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
     let mut roots = [root];
     for collect in [false, true] {
         if collect {
@@ -4197,7 +4203,10 @@ fn bounded_structural_len_matches_legacy_dynamic_cost_shapes() {
     let mut hamt_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let mut roots = Vec::new();
     let map_index = super::map_semantic::append_canonical_direct_map(
-        &mut hamt_owner, &domain, &mut roots, &pairs,
+        &mut hamt_owner,
+        &domain,
+        &mut roots,
+        &pairs,
     );
     hamt_owner
         .with_owner_term_ref(roots[map_index], |map| {

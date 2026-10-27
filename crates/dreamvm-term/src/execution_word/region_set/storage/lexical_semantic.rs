@@ -2961,8 +2961,7 @@ impl RegionSetOwner {
                 // The pair loan can cover bookkeeping and the already
                 // preflighted scalar. A new descendant must return to the
                 // outer admission loop before borrowing or binding its owner.
-                if children != preflighted_children && children.iter().any(Option::is_some)
-                {
+                if children != preflighted_children && children.iter().any(Option::is_some) {
                     return Ok(PreparedLexicalSemanticWorkspaceProgress::Pending { work_charged });
                 }
             }

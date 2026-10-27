@@ -732,13 +732,7 @@ pub(super) fn trace_region_set_detach_cohort(
     faults: RegionSetFragmentDetachFaultSelector,
     copy_literals: bool,
 ) -> Result<RegionSetDetachTraversal, RegionSetFragmentDetachRejection> {
-    trace_resident_detach_cohort(
-        capture_allocator(),
-        source,
-        roots,
-        faults,
-        copy_literals,
-    )
+    trace_resident_detach_cohort(capture_allocator(), source, roots, faults, copy_literals)
 }
 
 pub(super) fn refresh_detach_traversal_after_collection(

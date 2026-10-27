@@ -2575,7 +2575,8 @@ impl FragmentCopyPlan {
                                         .ok_or(FragmentHeapCopyRejection::MapSemantics(
                                             PersistentMapRejection::InvalidFragmentProjection,
                                         ))?;
-                                    semantic.validate_root(semantic_root)
+                                    semantic
+                                        .validate_root(semantic_root)
                                         .map_err(FragmentHeapCopyRejection::MapSemantics)?;
                                     PreparedFragmentDescriptor::CopiedMap(store)
                                 } else {
@@ -4340,7 +4341,9 @@ impl FragmentCopyPlan {
             zero_based_slot
                 .checked_sub(first_descriptor)
                 .and_then(|index| self.descriptor_inputs.get(index))
-                .is_some_and(|input| matches!(input, Some(PreparedFragmentDescriptor::CopiedMap(_))))
+                .is_some_and(|input| {
+                    matches!(input, Some(PreparedFragmentDescriptor::CopiedMap(_)))
+                })
         };
         let identity_template = |object: &PlannedFragmentObject| {
             let FragmentCopyPlacement::Cold { zero_based_slot } = object.placement else {
@@ -4956,7 +4959,9 @@ impl FragmentCopyPlan {
                         .checked_add(descriptors.len())
                         .ok_or(FragmentHeapCopyRejection::Capacity)?,
                 };
-                descriptors.push(Some(PreparedFragmentDescriptor::CopiedMap(Arc::clone(descriptor))));
+                descriptors.push(Some(PreparedFragmentDescriptor::CopiedMap(Arc::clone(
+                    descriptor,
+                ))));
             } else if object.reused.is_none() && identity_template(&object).is_some() {
                 let descriptor = identity_template(&object)
                     .and_then(PreparedFragmentDescriptor::duplicate_identity)

@@ -6,9 +6,6 @@ use std::num::NonZeroU32;
 use super::map_allocation::{direct_hamt_child, direct_hamt_leaf_pair, node_kind};
 use super::*;
 use crate::execution_word::region_set::storage::collection::direct_live_len;
-use crate::execution_word::structural_fragment::{
-    FragmentBinaryProjection, FragmentNumericProjection,
-};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum SharedSizeLocus {
@@ -552,7 +549,6 @@ fn traverse(
                     }
                 }
             }
-
         }
     }
     Ok(())

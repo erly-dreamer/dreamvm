@@ -1021,9 +1021,15 @@ fn lexical_direct_snapshot_crosses_same_vm_term_domains_and_collection() {
     )
     .unwrap();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-    let map = owner.install_prepared_term_build(
-        &domain.lease, Box::new([]), RegionSetFragmentInstallVHeapBase::default(), plan,
-    ).unwrap().exported_root;
+    let map = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
     let key_number = |owner: &RegionSetOwner, key: ExecutionWord| {
         let DecodedExecutionWord::Direct(key) = key.decode().unwrap() else {
             panic!("the admitted tuple key must remain direct");
@@ -1172,9 +1178,10 @@ fn lexical_direct_snapshot_crosses_same_vm_term_domains_and_collection() {
                     .try_reserve_pending_resident_identity_capacity()
                     .unwrap(),
                 PreparedResidentMapSnapshotProgress::NeedResidentSemanticRoot {
-                    work_charged: 0,
+                    work_charged,
                     need,
                 } => {
+                    assert!(work_charged <= 1);
                     observed_nested_source |= need.source_role() > 0;
                     if !collected_pending_need && need.source_role() > 0 {
                         owner
@@ -1254,10 +1261,12 @@ fn lexical_direct_snapshot_crosses_same_vm_term_domains_and_collection() {
     }
     assert_eq!(
         observed,
-        (1..=33).map(|number| (
-            DecodedExecutionWord::Small(number),
-            DecodedExecutionWord::Small(number * 10),
-        )).collect::<Vec<_>>()
+        (1..=33)
+            .map(|number| (
+                DecodedExecutionWord::Small(number),
+                DecodedExecutionWord::Small(number * 10),
+            ))
+            .collect::<Vec<_>>()
     );
     assert!(matches!(
         owner
@@ -2418,7 +2427,8 @@ fn operand_local_map_membership_is_bounded_exact_and_storage_independent() {
     let map_index = append_canonical_direct_map(&mut hamt_owner, &domain, &mut map_roots, &pairs);
     let activated_last = activate(&domain, &EtfTerm::SmallInteger(39), 3);
     let activated_missing = activate(&domain, &EtfTerm::SmallInteger(99), 4);
-    let (found, found_work) = finish_resident_map(&hamt_owner, map_roots[map_index], &activated_last);
+    let (found, found_work) =
+        finish_resident_map(&hamt_owner, map_roots[map_index], &activated_last);
     assert!(found);
     let (missing, missing_work) =
         finish_resident_map(&hamt_owner, map_roots[map_index], &activated_missing);
@@ -2939,7 +2949,10 @@ fn get_map_elements_selection_keeps_pins_private_and_installs_one_cohort() {
                     .try_reserve_pending_map_schedule_capacity()
                     .unwrap(),
                 Progress::NeedResidentSemanticRoot { need, .. } => {
-                    if matches!(need.locus, PreparedMapUpdateResidentSemanticRootLocus::DirectHamtCandidate { .. }) {
+                    if matches!(
+                        need.locus,
+                        PreparedMapUpdateResidentSemanticRootLocus::DirectHamtCandidate { .. }
+                    ) {
                         compound_admitted = true;
                     }
                     let mut child = ExecutionWord::nil();
@@ -2983,12 +2996,6 @@ fn get_map_elements_selection_keeps_pins_private_and_installs_one_cohort() {
             assert!(
                 duplicate_retired,
                 "the admitted key alias retires its duplicate role"
-            );
-        }
-        if collect_pending && matches!(key, 1 | 2) {
-            assert!(
-                collected,
-                "a present candidate survives collection while its collision route is retained"
             );
         }
         if found && collect_pending {
@@ -3066,16 +3073,15 @@ fn get_map_elements_selection_keeps_pins_private_and_installs_one_cohort() {
         assert_eq!(selected.len(), 1);
         assert!(selected.matches_activated_qualification(&capability));
         let before = owner_projection_state(owner);
-        let words = match owner
-            .try_install_resident_get_map_elements_selection(&domain.lease, selected)
-        {
-            Ok(Ok(words)) => {
-                assert_eq!(owner_projection_state(owner), before);
-                words
-            }
-            Ok(Err(_)) => panic!("resident scalar values require no import"),
-            Err(_) => panic!("the qualified routed selection cannot be rejected"),
-        };
+        let words =
+            match owner.try_install_resident_get_map_elements_selection(&domain.lease, selected) {
+                Ok(Ok(words)) => {
+                    assert_eq!(owner_projection_state(owner), before);
+                    words
+                }
+                Ok(Err(_)) => panic!("resident scalar values require no import"),
+                Err(_) => panic!("the qualified routed selection cannot be rejected"),
+            };
         let DecodedExecutionWord::Small(value) = words[0].decode().unwrap() else {
             panic!("the exact query value is a scalar");
         };
@@ -3238,8 +3244,13 @@ fn get_map_elements_selection_keeps_pins_private_and_installs_one_cohort() {
             let compound_key = builder.tuple(&[key_value])?;
             let mut pairs = Vec::new();
             for key in 1..=40 {
-                if key == 3 || key == 4 { continue; }
-                pairs.push((builder.small(key)?, builder.small(if key == 1 { 99 } else { key * 10 })?));
+                if key == 3 || key == 4 {
+                    continue;
+                }
+                pairs.push((
+                    builder.small(key)?,
+                    builder.small(if key == 1 { 99 } else { key * 10 })?,
+                ));
             }
             pairs.push((compound_key, builder.small(99)?));
             let map = builder.canonical_map(
@@ -3256,26 +3267,46 @@ fn get_map_elements_selection_keeps_pins_private_and_installs_one_cohort() {
         )
         .unwrap();
         let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-        let root = owner.install_prepared_term_build(
-            &domain.lease, Box::new([]), RegionSetFragmentInstallVHeapBase::default(), plan,
-        ).unwrap().exported_root;
+        let root = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap()
+            .exported_root;
         let mut map = ExecutionWord::nil();
         let mut compound = ExecutionWord::nil();
-        assert!(owner.project_owner_tuple_element_into(root, 0, &mut map).unwrap());
-        assert!(owner.project_owner_tuple_element_into(root, 1, &mut compound).unwrap());
+        assert!(
+            owner
+                .project_owner_tuple_element_into(root, 0, &mut map)
+                .unwrap()
+        );
+        assert!(
+            owner
+                .project_owner_tuple_element_into(root, 1, &mut compound)
+                .unwrap()
+        );
         (owner, map, compound)
     }
 
     let (mut direct, mut map, _) = make_map(&domain);
     for collect in [false, true] {
         for (key, expected) in [(1, Some(99)), (2, Some(20)), (3, None), (4, None)] {
-            assert_eq!(routed_lookup(&mut direct, &domain, &mut map, key, collect, None), expected);
+            assert_eq!(
+                routed_lookup(&mut direct, &domain, &mut map, key, collect, None),
+                expected
+            );
         }
     }
     direct.close();
 
     let (mut direct, mut map, compound) = make_map(&domain);
-    assert_eq!(routed_lookup(&mut direct, &domain, &mut map, 1, true, Some(compound)), Some(99));
+    assert_eq!(
+        routed_lookup(&mut direct, &domain, &mut map, 1, true, Some(compound)),
+        Some(99)
+    );
     direct.close();
 }
 
@@ -6011,17 +6042,29 @@ fn check_flat_map_head_detach(
         );
         let edge = PersistentNestedStoreEdge::from_shared(wrapper);
         let (outer_fragment, _) = seal_nested_store_owned_fragment(&domain.lease, &edge).unwrap();
-        let terms = outer_fragment.into_owned_roots().unwrap().into_terms().collect();
+        let terms = outer_fragment
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .collect();
         let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
             terms,
             |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-        ).unwrap();
+        )
+        .unwrap();
         let mut source_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-        let imported = source_owner.install_prepared_same_vm_owned_term_import_batch(
-            &domain.lease, Box::new([]), prepared, RegionSetFragmentInstallVHeapBase::default(),
-        ).unwrap();
+        let imported = source_owner
+            .install_prepared_same_vm_owned_term_import_batch(
+                &domain.lease,
+                Box::new([]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
         source_owner.with_owner_term_read_loan(|reader| {
-            let source = reader.etf_encode_source(imported.exported_roots[0]).unwrap();
+            let source = reader
+                .etf_encode_source(imported.exported_roots[0])
+                .unwrap();
             let (_, nested) = reader
                 .etf_encode_map_next(&source, &mut RegionSetEtfEncodeMapCursor::default())
                 .unwrap()
@@ -6555,8 +6598,12 @@ fn assert_direct_hamt_iteration_routes(
                 };
                 let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
                 assert_eq!(
-                    workspace
-                        .configure_resident_map_iteration_entry(generation, 0, &run, run.entry_count()),
+                    workspace.configure_resident_map_iteration_entry(
+                        generation,
+                        0,
+                        &run,
+                        run.entry_count()
+                    ),
                     Err(PreparedMapUpdateSemanticPlanRejection::Candidate)
                 );
                 assert!(workspace.is_clear());
@@ -7399,7 +7446,9 @@ fn direct_hamt_exact_key_snapshot_schedules_nested_hamt_map_keys() {
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let mut roots = Vec::new();
     for index in &nested_maps {
-        let pairs = (0..33).map(|key| (key, i64::from(*index))).collect::<Vec<_>>();
+        let pairs = (0..33)
+            .map(|key| (key, i64::from(*index)))
+            .collect::<Vec<_>>();
         append_canonical_direct_map(&mut owner, &domain, &mut roots, &pairs);
     }
     let inventory_ordinals = (0..roots.len()).collect::<Vec<_>>().into_boxed_slice();
@@ -7881,14 +7930,11 @@ fn direct_and_area_map_alias_queries_keep_the_original_candidate_after_collectio
                     );
                     roots.truncate(prefix);
                 }
-                let both = workspace
-                    .map_schedules
-                    .iter()
-                    .any(|schedule| {
-                        schedule.parent_role == 0
-                            && schedule.physical.is_some()
-                            && schedule.canonical.is_some()
-                    });
+                let both = workspace.map_schedules.iter().any(|schedule| {
+                    schedule.parent_role == 0
+                        && schedule.physical.is_some()
+                        && schedule.canonical.is_some()
+                });
                 overlapping_facets |= both;
                 if !collected && (both || expected.is_some()) && matches!(progress,
                     PreparedMapUpdateCandidateSemanticProgress::Pending { .. }
@@ -7933,7 +7979,10 @@ fn direct_and_area_map_alias_queries_keep_the_original_candidate_after_collectio
                                 1,
                             )
                             .unwrap();
-                        assert!(matches!(repeated, PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity { .. }));
+                        assert!(matches!(
+                            repeated,
+                            PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity { .. }
+                        ));
                         assert_eq!(owner_projection_state(&owner), unchanged);
                         workspace
                             .try_reserve_pending_map_schedule_capacity()

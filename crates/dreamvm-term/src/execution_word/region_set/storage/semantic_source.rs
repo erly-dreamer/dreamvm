@@ -319,8 +319,7 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
                     map_size,
                 )))
             }
-            LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(_))
-            => Ok(None),
+            LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(_)) => Ok(None),
         }
     }
 
@@ -2074,7 +2073,6 @@ impl<'source> SocketMessageSource<'source> {
                     }
                 });
             }
-
         }
         Ok(match self.live.word_value(word)? {
             SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
@@ -2482,7 +2480,6 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                     self.canonical_role(object)?,
                 )),
             ),
-
         }
     }
 

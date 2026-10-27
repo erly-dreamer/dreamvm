@@ -6,10 +6,8 @@ use super::*;
 fn missing_map_remove_preserves_source_and_aliased_key() {
     let domain = Domain::new();
     let plan = PreparedTermBuildPlan::build(0, |builder, _| {
-        let map = builder.canonical_map(
-            &[],
-            CanonicalMapBuildBudget::new(1, 8, 1_000_000, 1 << 20),
-        )?;
+        let map =
+            builder.canonical_map(&[], CanonicalMapBuildBudget::new(1, 8, 1_000_000, 1 << 20))?;
         builder.select_result(map)
     })
     .unwrap()
@@ -30,26 +28,42 @@ fn missing_map_remove_preserves_source_and_aliased_key() {
         .exported_root;
     let before = owner_projection_state(&owner);
     for key in [ExecutionWord::small(1).unwrap(), source] {
-        let hash = owner.with_owner_term_ref(key, |term| term.exact_hash().unwrap()).unwrap();
+        let hash = owner
+            .with_owner_term_ref(key, |term| term.exact_hash().unwrap())
+            .unwrap();
         let mut receipt = owner
             .prepare_map_remove_point_receipt(
-                &domain.lease, 76, 0, source, 1, key, hash,
+                &domain.lease,
+                76,
+                0,
+                source,
+                1,
+                key,
+                hash,
                 PreparedMapUpdatePointRoute::RemoveMissing,
             )
             .unwrap();
         let local_roots = [source, key];
         let complete_roots: Box<[ExecutionWord]> = Box::new([source, source, key]);
-        receipt.rebind_root_roles(&local_roots, &complete_roots, [1, 2, 2]).unwrap();
+        receipt
+            .rebind_root_roles(&local_roots, &complete_roots, [1, 2, 2])
+            .unwrap();
         let result = owner
             .try_install_prepared_nonmoving_map_update_point(
-                &domain.lease, 76, complete_roots, receipt, None,
+                &domain.lease,
+                76,
+                complete_roots,
+                receipt,
+                None,
                 RegionSetFragmentInstallVHeapBase::default(),
             )
             .unwrap()
             .unwrap_or_else(|_| panic!("a missing removal needs no moving roots"));
         let RegionSetMapUpdatePointCommit::NoOp {
-            rewritten_existing_roots, result_root_ordinal,
-        } = result else {
+            rewritten_existing_roots,
+            result_root_ordinal,
+        } = result
+        else {
             panic!("a missing key must preserve the map, including itself as key");
         };
         assert_eq!(result_root_ordinal, 1);
@@ -1294,10 +1308,8 @@ fn stopped_map_update_point_preserves_compound_active_writable_aliases() {
         .overwrite_direct_execution_for_test(DirectSpace::Young, tuple_index + 1, active)
         .unwrap();
     let plan = PreparedTermBuildPlan::build(3, |builder, _| {
-        let map = builder.canonical_map(
-            &[],
-            CanonicalMapBuildBudget::new(1, 8, 1_000_000, 1 << 20),
-        )?;
+        let map =
+            builder.canonical_map(&[], CanonicalMapBuildBudget::new(1, 8, 1_000_000, 1 << 20))?;
         builder.select_result(map)
     })
     .unwrap()
@@ -1338,7 +1350,10 @@ fn stopped_map_update_point_preserves_compound_active_writable_aliases() {
             2,
             tuple,
             hash,
-            PreparedMapUpdatePointRoute::FlatInsert { insertion: 0, pair_count: 0 },
+            PreparedMapUpdatePointRoute::FlatInsert {
+                insertion: 0,
+                pair_count: 0,
+            },
         )
         .unwrap();
     let point = owner
@@ -1364,7 +1379,10 @@ fn stopped_map_update_point_preserves_compound_active_writable_aliases() {
         active_writable_state(&owner, point_roots[4]),
         (Some(1), 1, true, true, 256, unrelated_bytes.clone())
     );
-    assert_eq!(resident_map_pairs(&owner, point_roots[1]), vec![(point_roots[2], point_roots[2])]);
+    assert_eq!(
+        resident_map_pairs(&owner, point_roots[1]),
+        vec![(point_roots[2], point_roots[2])]
+    );
 
     let append = owner
         .install_active_writable_append(
@@ -1406,7 +1424,10 @@ fn stopped_map_update_point_preserves_compound_active_writable_aliases() {
         .project_owner_tuple_element_into(rewritten[2], 0, &mut tuple_child)
         .unwrap();
     assert_eq!(tuple_child.raw(), rewritten[3].raw());
-    assert_eq!(resident_map_pairs(&owner, rewritten[1]), vec![(rewritten[2], rewritten[2])]);
+    assert_eq!(
+        resident_map_pairs(&owner, rewritten[1]),
+        vec![(rewritten[2], rewritten[2])]
+    );
     assert_eq!(
         active_writable_state(&owner, append.exported_root),
         (Some(2), 2, true, true, 256, appended_bytes)
@@ -1417,11 +1438,14 @@ fn stopped_map_update_point_preserves_compound_active_writable_aliases() {
 #[test]
 fn resident_semantic_pair_preserves_alias_and_order() {
     let domain = Domain::new();
-    let qualification = domain.lease.activate_module_literal_image(
-        &[ModuleLiteralInput::etf(&EtfTerm::Nil)],
-        module_literal_activation_identity(),
-        |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
-    ).unwrap();
+    let qualification = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&EtfTerm::Nil)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
     let capability = qualification.lexical_semantic_capability();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let collected_roots: Vec<ExecutionWord> = Vec::new();

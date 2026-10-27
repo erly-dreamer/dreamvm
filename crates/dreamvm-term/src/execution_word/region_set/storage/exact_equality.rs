@@ -122,7 +122,6 @@ impl<'a> ExactSource<'a> {
             }
             ExactNode::Field(object, index) => self.object_field_value(object, index),
             ExactNode::Persistent(root, plan) => Self::persistent(root, plan),
-
         }
     }
 

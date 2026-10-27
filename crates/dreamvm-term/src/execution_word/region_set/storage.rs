@@ -66,8 +66,7 @@ use detach_source::{
 mod etf_read;
 mod exact_equality;
 pub use etf_read::{
-    RegionSetEtfEncodeIdentity, RegionSetEtfEncodeMapCursor,
-    RegionSetEtfEncodeValue,
+    RegionSetEtfEncodeIdentity, RegionSetEtfEncodeMapCursor, RegionSetEtfEncodeValue,
 };
 mod inline_exact;
 mod persistent_literal_copy;
@@ -134,9 +133,8 @@ use lexical_semantic::{
 };
 use map_update::{
     is_immediate_execution_word, map_map_update_plan_rejection,
-    map_map_update_point_build_rejection, map_map_update_point_persistent_rejection,
-    map_map_update_point_relocation_rejection,
-    map_update_same_portable_word, resident_semantic_root_word, semantic_progress_receipt,
+    map_map_update_point_build_rejection, map_map_update_point_relocation_rejection,
+    resident_semantic_root_word, semantic_progress_receipt,
 };
 pub use portable_hash::{
     RegionSetPortableHashAlgorithm, RegionSetPortableHashCapacityNeed,
@@ -172,7 +170,7 @@ use std::alloc::Layout;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use erly_symbols::Atom;
 use erly_term_hash::{
@@ -250,20 +248,17 @@ use super::super::persistent_map_store::{
     LexicalSocketIovPrefix, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES, OwnedSemanticPairCursor,
     OwnedSemanticPairProgress, PERSISTENT_FLAT_MAP_LIMIT, PersistentLiteralProjection,
     PersistentMapRejection, PersistentMapSnapshotBorrowedSelection,
-    PersistentMapSnapshotCheckpoint, PersistentMapSnapshotDirection,
-    PersistentMapSnapshotRole, PersistentMapSnapshotSelection, PersistentMapStore,
+    PersistentMapSnapshotCheckpoint, PersistentMapSnapshotDirection, PersistentMapStore,
     PersistentMapUpdateQueryRoute, PersistentNestedStoreEdge, PersistentSemanticForest,
-    PersistentSemanticPlan, PreparedSemanticObject,
-    PreparedSemanticOperation,
+    PersistentSemanticPlan, PreparedSemanticObject, PreparedSemanticOperation,
     ResidentMapHashChild, ResidentMapHashChildKind, ResidentMapHashNode, SemanticBinary,
     SemanticBinarySource, SemanticCanonicalIdentity, SemanticEquality, SemanticLocalIdentity,
     SemanticObjectHeader, SemanticResourceIdentity, SemanticScalar, SemanticValue,
     SocketPersistentObject, compare_scalars, lexical_atom_map_scalar, lexical_binary_bit_len,
-    lexical_bounded_map_field, lexical_bounded_persistent_root, lexical_callable_arity,
-    lexical_exact_f64, lexical_fconv_f64, lexical_function_arity_argument, lexical_is_tagged_tuple,
-    lexical_otp_utf_sizing_role, lexical_project_iodata, lexical_project_persistent_iodata,
-    lexical_socket_address, lexical_socket_controls, lexical_socket_iov_prefix,
-    lexical_visit_persistent_list, lexical_visit_projected_list, scalar_equal_with, scalar_rank,
+    lexical_bounded_map_field, lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64,
+    lexical_function_arity_argument, lexical_is_tagged_tuple, lexical_otp_utf_sizing_role,
+    lexical_project_iodata, lexical_socket_address, lexical_socket_controls,
+    lexical_socket_iov_prefix, lexical_visit_projected_list, scalar_equal_with, scalar_rank,
     semantic_compare_prepared_operation, semantic_container_copy_words,
     semantic_hash_prepared_operation, semantic_scalar_flat_copy_words, socket_persistent_field,
     socket_persistent_fragment_backing, socket_persistent_fragment_word, socket_persistent_header,
@@ -271,8 +266,7 @@ use super::super::persistent_map_store::{
 };
 #[cfg(test)]
 use super::super::persistent_map_store::{
-    PersistentMapFault, arm_fault as arm_persistent_map_fault, arm_semantic_reserve_fault,
-    clear_semantic_reserve_fault, semantic_equal_prepared_operation,
+    arm_semantic_reserve_fault, clear_semantic_reserve_fault, semantic_equal_prepared_operation,
 };
 use super::super::persistent_map_store::{
     lexical_push_binary, lexical_push_float, lexical_push_integer,
@@ -311,10 +305,7 @@ use super::super::{
     OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
     OwnedTermVisitCursorRejection,
 };
-use crate::otp_hamt::{
-    MapKeyHash64, MapKeyHasher64,
-    OtpHamtPhysicalEvent,
-};
+use crate::otp_hamt::MapKeyHash64;
 
 const START_BITS: usize = 4;
 const STARTS_PER_BYTE: usize = 8 / START_BITS;
@@ -6793,16 +6784,19 @@ impl FreshB5Input {
         lease: &SchedulerTermLease,
     ) -> Result<(), B5BuildRejection> {
         for (index, input) in self.resident_descriptors.iter().enumerate() {
-            let input = input.as_ref().ok_or(B5BuildRejection::MissingDescriptorInput)?;
+            let input = input
+                .as_ref()
+                .ok_or(B5BuildRejection::MissingDescriptorInput)?;
             if let ResidentDescriptorInput::MagicRef(descriptor) = input {
                 descriptor.get().validate_lease(lease).map_err(|_| {
-                    B5BuildRejection::ForeignInternalMagicRef { one_based_slot: index + 1 }
+                    B5BuildRejection::ForeignInternalMagicRef {
+                        one_based_slot: index + 1,
+                    }
                 })?;
             }
         }
         Ok(())
     }
-
 }
 
 #[derive(Clone, Copy)]
@@ -6889,7 +6883,12 @@ impl B5LayoutPlan {
             .try_reserve_exact(descriptor_len)
             .map_err(|_| B5BuildRejection::AllocationFailure)?;
         for input in &input.resident_descriptors {
-            kinds.push(input.as_ref().ok_or(B5BuildRejection::MissingDescriptorInput)?.kind());
+            kinds.push(
+                input
+                    .as_ref()
+                    .ok_or(B5BuildRejection::MissingDescriptorInput)?
+                    .kind(),
+            );
         }
         Self::prepare_descriptor(descriptor, &kinds)
     }
@@ -21298,7 +21297,7 @@ fn extend_b5_reachability(
                 if index >= source.descriptor.cold_len {
                     return Err(B5RelocationRejection::ExternalSlotOutOfBounds { location });
                 }
-                let (slot, plan, record) = source.record_pointer(index)?;
+                let (_slot, plan, record) = source.record_pointer(index)?;
                 if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
                     // The exact source-qualified object start is the root.
                     // Its immutable children stay in the area and are never

@@ -2481,8 +2481,6 @@ fn b5_collection_modes_transition_binary_leases_and_exact_hibernate_storage() {
         retained_bytes[0] > retained_bytes[1],
         "full collection's admitted reserve is a real retained-byte floor"
     );
-
-
 }
 
 #[test]

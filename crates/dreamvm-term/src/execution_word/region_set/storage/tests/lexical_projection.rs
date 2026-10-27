@@ -501,7 +501,11 @@ fn live_semantic_source_preserves_numeric_relations_and_hamt_hash_parity() {
     numeric_owner.close();
 
     use super::inline_exact::Shape;
-    let map = Shape::Map((0..40).map(|key| (Shape::Small(key), Shape::Small(key * 10))).collect());
+    let map = Shape::Map(
+        (0..40)
+            .map(|key| (Shape::Small(key), Shape::Small(key * 10)))
+            .collect(),
+    );
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let words = super::inline_map_query::install(&domain, &mut owner, &[map.clone(), map]);
     owner
@@ -518,21 +522,29 @@ fn live_semantic_source_preserves_numeric_relations_and_hamt_hash_parity() {
 fn synchronous_hash_matches_direct_maps_at_root_and_below_flat_map() {
     use super::inline_exact::Shape;
     let domain = Domain::new();
-    let map = Shape::Map((0..40).map(|key| (Shape::Small(key), Shape::Small(key * 10))).collect());
+    let map = Shape::Map(
+        (0..40)
+            .map(|key| (Shape::Small(key), Shape::Small(key * 10)))
+            .collect(),
+    );
     let nested = Shape::Map(vec![(Shape::Small(0), map.clone())]);
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let words = super::inline_map_query::install(
-        &domain, &mut owner, &[map.clone(), map, nested.clone(), nested],
+        &domain,
+        &mut owner,
+        &[map.clone(), map, nested.clone(), nested],
     );
     for (left, right) in [(words[0], words[1]), (words[2], words[3])] {
-        owner.with_owner_term_ref_pair(left, right, |left, right| {
-            assert!(left.exact_equal(&right).unwrap());
-            assert_eq!(left.exact_hash().unwrap(), right.exact_hash().unwrap());
-            assert_eq!(
-                left.exact_hash_with_limit(0),
-                Err(RegionSetTermProjectionRejection::Allocation),
-            );
-        }).unwrap();
+        owner
+            .with_owner_term_ref_pair(left, right, |left, right| {
+                assert!(left.exact_equal(&right).unwrap());
+                assert_eq!(left.exact_hash().unwrap(), right.exact_hash().unwrap());
+                assert_eq!(
+                    left.exact_hash_with_limit(0),
+                    Err(RegionSetTermProjectionRejection::Allocation),
+                );
+            })
+            .unwrap();
     }
     owner.close();
 }
@@ -764,18 +776,13 @@ fn live_semantic_operation_budget_covers_admitted_resident_families_and_retry() 
     super::map_semantic::append_canonical_direct_map(&mut owner, &domain, &mut roots, &pairs);
     super::map_semantic::append_canonical_direct_map(&mut owner, &domain, &mut roots, &pairs);
 
-    for (left, right) in roots.chunks_exact(2).map(|pair| (pair[0], pair[1]))
-    {
+    for (left, right) in roots.chunks_exact(2).map(|pair| (pair[0], pair[1])) {
         owner
-            .with_owner_term_ref_pair(
-                left,
-                right,
-                |left, right| {
-                    assert!(left.exact_equal(&right).unwrap());
-                    assert!(left.equivalent_equal(&right).unwrap());
-                    assert_eq!(left.exact_hash().unwrap(), right.exact_hash().unwrap());
-                },
-            )
+            .with_owner_term_ref_pair(left, right, |left, right| {
+                assert!(left.exact_equal(&right).unwrap());
+                assert!(left.equivalent_equal(&right).unwrap());
+                assert_eq!(left.exact_hash().unwrap(), right.exact_hash().unwrap());
+            })
             .unwrap();
     }
 

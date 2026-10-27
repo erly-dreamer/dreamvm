@@ -2545,8 +2545,7 @@ impl<'resume> YieldingResumeContext<'resume> {
         member: usize,
     ) -> Result<YieldingMapSnapshotId, YieldingResumeFailure> {
         self.require_active()?;
-        self.destination
-            .open_map_iteration_entry(map, run, member)
+        self.destination.open_map_iteration_entry(map, run, member)
     }
 
     /// Replace one retained target with a canonical map.
