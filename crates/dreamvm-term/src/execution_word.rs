@@ -214,7 +214,7 @@ pub use region_set::{
     PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage,
     PreparedMapUpdateCandidateSemanticWorkspaceTransfer, PreparedMapUpdateFlatPromotion,
     PreparedMapUpdatePointReceipt, PreparedMapUpdatePointRoute, PreparedMapUpdateResidentRootSet,
-    PreparedMapUpdateResidentSemanticRootNeed, PreparedMapUpdateSemanticPlanReceipt,
+    PreparedMapUpdateResidentSemanticRootNeed,
     PreparedMapUpdateSemanticPlanRejection, PreparedMapUpdateSourceKind,
     PreparedModuleLiteralTermBuild, PreparedOwnedTermTermBuild,
     PreparedRegionSetSameOwnerMessageConversion, PreparedResidentBinaryMatchCompletion,

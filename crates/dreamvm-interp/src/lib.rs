@@ -145,7 +145,7 @@ use dreamvm_term::{
     PreparedLexicalSemanticWorkspaceRejection, PreparedMapUpdateCandidateSemanticFailure,
     PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticWorkspace,
     PreparedMapUpdateFlatPromotion, PreparedMapUpdatePointRoute, PreparedMapUpdateResidentRootSet,
-    PreparedMapUpdateResidentSemanticRootNeed, PreparedMapUpdateSemanticPlanReceipt,
+    PreparedMapUpdateResidentSemanticRootNeed,
     PreparedMapUpdateSemanticPlanRejection, PreparedMapUpdateSourceKind,
     PreparedModuleLiteralValueBatch, PreparedResidentBinaryMatchSource,
     PreparedResidentBinaryMatchValue, PreparedTermBuildCohortPlan, PreparedTermBuildPlan,

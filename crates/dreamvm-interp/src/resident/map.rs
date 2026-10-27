@@ -340,7 +340,6 @@ pub(crate) struct ResidentMapUpdateHolder {
     pub(crate) pair_order: Box<[usize]>,
     pub(crate) pair_scratch: Box<[usize]>,
     pub(crate) selections: Vec<ResidentMapUpdateSelection>,
-    pub(crate) semantic_plan: Option<PreparedMapUpdateSemanticPlanReceipt>,
     pub(crate) direct_hamt_candidates: Option<PreparedDirectHamtPointCandidates>,
     pub(crate) source_kind: Option<PreparedMapUpdateSourceKind>,
     pub(crate) candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace,
@@ -401,7 +400,6 @@ impl ResidentMapUpdateHolder {
         self.flat_promotion_hashes.clear();
         self.flat_promotion_roles.clear();
         self.flat_promotion_order.clear();
-        self.semantic_plan = None;
         self.direct_hamt_candidates = None;
         self.stage = match failure {
             ResidentMapUpdateExceptionKind::BadKey { pair_position } => {
@@ -418,7 +416,6 @@ impl ResidentMapUpdateHolder {
             && self.semantic_root_admission.is_none()
             && self.semantic_roots.len() == self.semantic_root_prefix
             && self.resident_candidate_root.is_none()
-            && self.semantic_plan.is_none()
             && self.direct_hamt_candidates.is_none()
             && self.candidate_semantics.is_clear()
             && self.flat_promotion_hashes.is_empty()
@@ -2743,7 +2740,6 @@ impl ProcessImpl {
             pair_order: pair_order.into_boxed_slice(),
             pair_scratch: pair_scratch.into_boxed_slice(),
             selections,
-            semantic_plan: None,
             direct_hamt_candidates: None,
             source_kind: None,
             candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
@@ -5127,7 +5123,6 @@ impl ProcessImpl {
                 return Err(MapUpdateSettlementFailure::StaleRequest);
             };
             if holder.source_kind != Some(PreparedMapUpdateSourceKind::DirectHamt)
-                || holder.semantic_plan.is_some()
                 || holder.semantic_root_admission.is_some()
             {
                 return Err(MapUpdateSettlementFailure::StaleRequest);
@@ -5325,8 +5320,7 @@ impl ProcessImpl {
                     .resident_map_update
                     .as_ref()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
-                if holder.semantic_plan.is_some()
-                    || holder.direct_hamt_candidates.is_some()
+                if holder.direct_hamt_candidates.is_some()
                     || holder.resident_candidate_root.is_some()
                     || !holder.candidate_semantics.is_clear()
                 {
@@ -5387,7 +5381,6 @@ impl ProcessImpl {
                     || receipt.source_role() != current_role
                     || receipt.hash() != hash
                     || receipt.candidate_count() != base_candidates
-                    || holder.semantic_plan.is_some()
                 {
                     return Err(MapUpdateSettlementFailure::StaleRequest);
                 }
@@ -6925,7 +6918,6 @@ impl ProcessImpl {
                     holder.current_result_semantic_ordinal = Some(ordinal);
                     holder.result_initialized = true;
                 }
-                holder.semantic_plan = None;
                 holder.direct_hamt_candidates = None;
                 holder.stage = ResidentMapUpdateStage::PointStart { selection: 0 };
                 return Ok(MapUpdateSettlementAction::Service {
@@ -7946,7 +7938,6 @@ impl ProcessImpl {
             || holder.semantic_roots.len() != holder.semantic_root_prefix
             || holder.semantic_root_admission.is_some()
             || holder.resident_candidate_root.is_some()
-            || holder.semantic_plan.is_some()
             || holder.direct_hamt_candidates.is_some()
             || !holder.candidate_semantics.is_clear()
             || !holder.flat_promotion_hashes.is_empty()
@@ -8323,7 +8314,6 @@ impl ProcessImpl {
         {
             return Err(MapUpdateSettlementFailure::StaleRequest);
         }
-        holder.semantic_plan = None;
         holder.direct_hamt_candidates = None;
         holder.candidate_semantics.clear();
         let next = selection
@@ -8727,7 +8717,6 @@ impl ProcessImpl {
                 pair_order: pair_order.into_boxed_slice(),
                 pair_scratch: pair_scratch.into_boxed_slice(),
                 selections,
-                semantic_plan: None,
                 direct_hamt_candidates: None,
                 source_kind: None,
                 candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),

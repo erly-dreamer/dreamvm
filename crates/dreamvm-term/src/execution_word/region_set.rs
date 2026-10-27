@@ -43,7 +43,7 @@ pub use storage::{
     PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage,
     PreparedMapUpdateCandidateSemanticWorkspaceTransfer, PreparedMapUpdateFlatPromotion,
     PreparedMapUpdatePointReceipt, PreparedMapUpdatePointRoute, PreparedMapUpdateResidentRootSet,
-    PreparedMapUpdateResidentSemanticRootNeed, PreparedMapUpdateSemanticPlanReceipt,
+    PreparedMapUpdateResidentSemanticRootNeed,
     PreparedMapUpdateSemanticPlanRejection, PreparedMapUpdateSourceKind,
     PreparedModuleLiteralTermBuild, PreparedOwnedTermTermBuild,
     PreparedRegionSetSameOwnerMessageConversion, PreparedResidentBinaryMatchCompletion,

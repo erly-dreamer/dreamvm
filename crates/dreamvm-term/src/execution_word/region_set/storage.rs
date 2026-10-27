@@ -4190,21 +4190,6 @@ const _: () = {
     assert_send::<PreparedGetMapElementsSelectionBatchTransfer>();
 };
 
-/// Publication-bound semantic plan retained for one selected map update.
-///
-/// The receipt owns only the payload-owner-free plan and weak immutable Store
-/// identity. It exposes neither the source word nor any Store, Fragment,
-/// descriptor, origin overlay, or candidate root. The current inventoried
-/// source is revalidated on every use, so collection may rewrite the source
-/// word and overlay allocation without invalidating charged logical progress.
-#[doc(hidden)]
-pub struct PreparedMapUpdateSemanticPlanReceipt {
-    update_generation: u64,
-    source_role: usize,
-    plan: Arc<PersistentSemanticPlan>,
-    source_store: Weak<PersistentMapStore>,
-}
-
 struct PreparedRoutedMapLookup {
     generation: u64,
     map_role: usize,

@@ -2272,7 +2272,6 @@ pub(crate) struct ResidentMapUpdateHolderOwnerFlight {
     pair_order: Box<[usize]>,
     pair_scratch: Box<[usize]>,
     selections: Vec<ResidentMapUpdateSelection>,
-    semantic_plan: Option<PreparedMapUpdateSemanticPlanReceipt>,
     direct_hamt_candidates: Option<PreparedDirectHamtPointCandidates>,
     source_kind: Option<PreparedMapUpdateSourceKind>,
     candidate_semantics:
@@ -2361,7 +2360,6 @@ impl crate::resident_owner_transfer::Custody for ResidentMapUpdateHolder {
             pair_order,
             pair_scratch,
             selections,
-            semantic_plan,
             direct_hamt_candidates,
             source_kind,
             candidate_semantics,
@@ -2374,7 +2372,7 @@ impl crate::resident_owner_transfer::Custody for ResidentMapUpdateHolder {
             prepared_action,
             stage,
         } = self;
-        ResidentMapUpdateHolderOwnerFlight { completion, generation, resume_ip, next_ip, bif_tail, owner, operation, fail, fail_ip, destination, dst, live, y_extent, source, resolved_source_role, pairs, resident_coordinates, activated_values, resolved_activated_roles, destination_root_ordinal, roots, semantic_roots, semantic_root_prefix, semantic_root_admission, result, result_initialized, pair_order, pair_scratch, selections, semantic_plan, direct_hamt_candidates, source_kind, candidate_semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::withdraw(candidate_semantics, candidate_semantics_storage), resident_candidate_root, flat_promotion_hashes, flat_promotion_roles, flat_promotion_order, current_result_semantic_ordinal, pending_point, prepared_action, stage }
+        ResidentMapUpdateHolderOwnerFlight { completion, generation, resume_ip, next_ip, bif_tail, owner, operation, fail, fail_ip, destination, dst, live, y_extent, source, resolved_source_role, pairs, resident_coordinates, activated_values, resolved_activated_roles, destination_root_ordinal, roots, semantic_roots, semantic_root_prefix, semantic_root_admission, result, result_initialized, pair_order, pair_scratch, selections, direct_hamt_candidates, source_kind, candidate_semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::withdraw(candidate_semantics, candidate_semantics_storage), resident_candidate_root, flat_promotion_hashes, flat_promotion_roles, flat_promotion_order, current_result_semantic_ordinal, pending_point, prepared_action, stage }
     }
 
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
@@ -2409,7 +2407,6 @@ impl crate::resident_owner_transfer::Custody for ResidentMapUpdateHolder {
             pair_order,
             pair_scratch,
             selections,
-            semantic_plan,
             direct_hamt_candidates,
             source_kind,
             candidate_semantics,
@@ -2422,7 +2419,7 @@ impl crate::resident_owner_transfer::Custody for ResidentMapUpdateHolder {
             prepared_action,
             stage,
         } = source;
-        ResidentMapUpdateHolder { completion, generation, resume_ip, next_ip, bif_tail, owner, operation, fail, fail_ip, destination, dst, live, y_extent, source, resolved_source_role, pairs, resident_coordinates, activated_values, resolved_activated_roles, destination_root_ordinal, roots, semantic_roots, semantic_root_prefix, semantic_root_admission, result, result_initialized, pair_order, pair_scratch, selections, semantic_plan, direct_hamt_candidates, source_kind, candidate_semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::restore(candidate_semantics, candidate_semantics_storage), resident_candidate_root, flat_promotion_hashes, flat_promotion_roles, flat_promotion_order, current_result_semantic_ordinal, pending_point, prepared_action, stage }
+        ResidentMapUpdateHolder { completion, generation, resume_ip, next_ip, bif_tail, owner, operation, fail, fail_ip, destination, dst, live, y_extent, source, resolved_source_role, pairs, resident_coordinates, activated_values, resolved_activated_roles, destination_root_ordinal, roots, semantic_roots, semantic_root_prefix, semantic_root_admission, result, result_initialized, pair_order, pair_scratch, selections, direct_hamt_candidates, source_kind, candidate_semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::restore(candidate_semantics, candidate_semantics_storage), resident_candidate_root, flat_promotion_hashes, flat_promotion_roles, flat_promotion_order, current_result_semantic_ordinal, pending_point, prepared_action, stage }
     }
 }
 
