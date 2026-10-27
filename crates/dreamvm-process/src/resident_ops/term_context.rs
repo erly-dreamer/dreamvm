@@ -1219,6 +1219,19 @@ impl<'scope> ProcessTermContext<'scope> {
             .start_owned_term_cohort_detach(lease, roots)
     }
 
+    pub(super) fn start_selected_send_cohort_detach(
+        &self,
+        lease: &SchedulerTermLease,
+        roots: Vec<ExecutionWord>,
+        roles: Vec<dreamvm_term::SelectedSendCopyRole>,
+    ) -> Result<
+        dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+    > {
+        self.borrow_mut()
+            .start_selected_send_cohort_detach(lease, roots, roles)
+    }
+
     pub(super) fn advance_owned_term_cohort_detach_with_budget(
         &self,
         lease: &SchedulerTermLease,
