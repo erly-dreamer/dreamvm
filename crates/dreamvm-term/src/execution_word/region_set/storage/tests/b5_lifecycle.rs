@@ -7346,7 +7346,7 @@ fn active_binary_append_rejects_match_context_without_mutating_owner() {
 }
 
 #[test]
-fn match_context_backing_keeps_zero_semantic_words_through_full_collection() {
+fn match_context_retains_its_source_after_original_root_dies() {
     for inline in [false, true] {
         let domain = Domain::new();
         let fixture = binary_graph_fixture_with_cold_capacity(&domain, 6);
@@ -7370,6 +7370,7 @@ fn match_context_backing_keeps_zero_semantic_words_through_full_collection() {
                 term.prepare_binary_match_source().unwrap().unwrap()
             })
             .unwrap();
+        let inline_words = 2 + usize::try_from(source.bit_len.div_ceil(64)).unwrap();
         let plan = PreparedTermBuildPlan::build(1, |builder, local| {
             let context = builder.binary_match_context_from_root(local.get(0).unwrap(), &source)?;
             builder.select_result(context)
@@ -7383,7 +7384,7 @@ fn match_context_backing_keeps_zero_semantic_words_through_full_collection() {
         .unwrap();
         let before = owner.heap_word_observation();
         let binary_base = owner.scan_binary_vheap(&roots).unwrap();
-        let original_roots = roots.clone();
+        let original_binary = binary;
         let commit = owner
             .install_prepared_term_build(
                 &domain.lease,
@@ -7395,11 +7396,48 @@ fn match_context_backing_keeps_zero_semantic_words_through_full_collection() {
                 plan,
             )
             .unwrap();
-        roots = commit
-            .rewritten_existing_roots
-            .as_ref()
-            .map_or(original_roots, |rewritten| rewritten.to_vec());
-        roots.push(commit.exported_root);
+        {
+            let original_binary = commit
+                .rewritten_existing_roots
+                .as_ref()
+                .map_or(original_binary, |rewritten| rewritten[ordinal]);
+            let DecodedExecutionWord::External(context) = commit.exported_root.decode().unwrap()
+            else {
+                panic!("the result is a match context");
+            };
+            let source = LiveB5Source::open(&owner).unwrap();
+            let (_, _, record) = source
+                .record_pointer(context.owner_slot() as usize - 1)
+                .unwrap();
+            let context_source = record.match_context().source;
+            if inline {
+                assert_eq!(context_source, original_binary);
+            } else {
+                let lease_slot = |word: ExecutionWord| {
+                    let DecodedExecutionWord::Direct(reference) = word.decode().unwrap() else {
+                        panic!("the binary source is direct");
+                    };
+                    let (space, index, _) = source
+                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                        .unwrap();
+                    let ObjectStorageControl::Header(header) =
+                        source.word(space, index).unwrap().decode_control().unwrap()
+                    else {
+                        panic!("the binary source has a header");
+                    };
+                    let lease = source
+                        .validate_binary_window(space, index, header)
+                        .unwrap()
+                        .lease
+                        .unwrap();
+                    (lease.slot_index, lease.slot_generation)
+                };
+                assert_eq!(lease_slot(context_source), lease_slot(original_binary));
+            }
+        }
+        // Keep only the context so collection must retain its actual source,
+        // rather than relying on the original binary or fixture roots.
+        roots = vec![commit.exported_root];
         assert_eq!(commit.constructed_words, ERL_SUB_BITS_WORDS);
         assert_eq!(
             owner.heap_word_observation().young_words,
@@ -7421,7 +7459,7 @@ fn match_context_backing_keeps_zero_semantic_words_through_full_collection() {
             let DecodedExecutionWord::Direct(backing) =
                 record.match_context().source.decode().unwrap()
             else {
-                panic!("the context retains its synthetic direct backing");
+                panic!("the context retains its direct binary source");
             };
             let (space, index, _) = source
                 .direct_coordinate(backing, RelocationWordLocation::Root(0))
@@ -7429,7 +7467,7 @@ fn match_context_backing_keeps_zero_semantic_words_through_full_collection() {
             assert_eq!(
                 source.word(space, index + 1).unwrap().raw(),
                 if inline {
-                    BINARY_WINDOW_MATCH_INLINE
+                    BINARY_WINDOW_INLINE
                 } else {
                     BINARY_WINDOW_MATCH_BACKING
                 }
@@ -7437,7 +7475,11 @@ fn match_context_backing_keeps_zero_semantic_words_through_full_collection() {
             let end = direct_object_end(&source, space, index).unwrap();
             assert_eq!(
                 collection::direct_object_heap_words(&source, space, index, end).unwrap(),
-                0
+                if inline { inline_words } else { 0 }
+            );
+            assert_eq!(
+                owner.heap_word_observation().young_words,
+                ERL_SUB_BITS_WORDS + if inline { inline_words } else { 3 }
             );
             assert_heap_stock_matches_census(&owner);
         }
