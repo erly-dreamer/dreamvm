@@ -289,7 +289,15 @@ Flat merge reuse belongs to one private operation in the existing rooted
 semantic workspace. It derives the original key tuples and each left key,
 proves exact membership with bounded descendant admission, and retains the
 right head when the left keys are a subset. Its original source receipts reject
-operand substitution; the complete inventory alone refreshes them after GC.
+operand substitution. A scoped mutable workspace loan into actual collection
+checks the original sources and every admitted comparison role, then refreshes
+from that collector's rewritten buffer in its allocation-free commit. Minor,
+Full, Hibernate, deferred collection and retired Area copying preserve completed
+and in-flight comparisons this way. Signal-fold term construction carries the
+same loan through its original moving or tail-publication commit, so repeated
+message arrivals cannot discard a yielded merge's work. Public raw-slice refresh
+discards Flat merge proof; its next bounded advance rebuilds the scratch bank
+and starts over.
 Generic comparison entrypoints cannot supply or replace its completed proof.
 For equal key sets, a literal-left, nonliteral-right keys tuple permits the
 private final graft selected by OTP `erl_map.c::flatmap_merge`. The exact Area

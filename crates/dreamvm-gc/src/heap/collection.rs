@@ -586,10 +586,13 @@ impl ProcessTermScope<'_> {
             )
         })?;
         words.extend(roots.iter().copied());
+        let flat_merge = post.take_flat_merge_refresh();
         self.with_parts(|heap| {
             let mut commit = heap
                 .region_set
-                .copy_retired_literal_area_with_fragment_source(lease, &mut words, area, &post)
+                .copy_retired_literal_area_with_flat_merge_refresh(
+                    lease, &mut words, area, &post, flat_merge,
+                )
                 .map_err(ProcessRegionCollectionFailure::Collection)?;
             post.publish_retained_fragment_spans(core::mem::take(
                 &mut commit.retained_fragment_spans,
@@ -1790,6 +1793,28 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
         self
     }
 
+    pub(crate) fn take_flat_merge_refresh(
+        &mut self,
+    ) -> Option<dreamvm_term::RegionSetFlatMergeCollectionRefresh<'roots>> {
+        if !self
+            .yielding_semantic_pair
+            .as_ref()
+            .is_some_and(|pair| pair.workspace.flat_map_merge_in_progress())
+        {
+            return None;
+        }
+        let pair = self
+            .yielding_semantic_pair
+            .take()
+            .expect("active Flat merge pair");
+        Some(dreamvm_term::RegionSetFlatMergeCollectionRefresh::new(
+            pair.generation,
+            pair.workspace,
+            [pair.left_category_ordinal, pair.right_category_ordinal],
+            pair.semantic_category_start..pair.semantic_category_start + pair.semantic_roots_len,
+        ))
+    }
+
     pub(crate) fn run(
         self,
         owner: &RegionSetOwner,
@@ -2026,7 +2051,7 @@ impl HeapParts<'_> {
         lease: &SchedulerTermLease,
         policy: RegionSetCollectionPolicy,
         roots: &mut Rootset<'_>,
-        post_collection: ProcessRegionPostCollection<'_>,
+        mut post_collection: ProcessRegionPostCollection<'_>,
         yielding_map_capability: Option<
             &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
         >,
@@ -2078,14 +2103,16 @@ impl HeapParts<'_> {
             started,
         };
         let mut selected_limits = None;
+        let flat_merge = post_collection.take_flat_merge_refresh();
         let commit = self
             .region_set
-            .compact_stopped_roots_with_admitted_layout_and_fragments(
+            .compact_stopped_roots_with_flat_merge_refresh(
                 lease,
                 kind,
                 &mut words,
                 post_collection.collection_root_selection(excluded_roots),
                 &post_collection,
+                flat_merge,
                 |_| true,
                 |facts| {
                     let limits = select_collection_limits(before, facts);
@@ -2258,7 +2285,7 @@ impl HeapParts<'_> {
         lease: &SchedulerTermLease,
         phase: ProcessRegionCollectionAdmission,
         roots: &mut Rootset<'_>,
-        post_collection: ProcessRegionPostCollection<'_>,
+        mut post_collection: ProcessRegionPostCollection<'_>,
         excluded_roots: Option<RegionSetCollectionRootRange>,
         capability: Option<&dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>>,
     ) -> Result<
@@ -2311,6 +2338,7 @@ impl HeapParts<'_> {
         }
         words.extend(roots.iter().copied());
         let request = before.request;
+        let flat_merge = post_collection.take_flat_merge_refresh();
         let (commit, limits, admission) = match phase {
             ProcessRegionCollectionAdmission::Prepare(request) => {
                 let mut admission = None;
@@ -2319,12 +2347,13 @@ impl HeapParts<'_> {
                 let preliminary = request.max_heap.check_minor_before_full;
                 match self
                     .region_set
-                    .compact_stopped_roots_with_admitted_layout_and_fragments(
+                    .compact_stopped_roots_with_flat_merge_refresh(
                         lease,
                         request.kind,
                         &mut words,
                         post_collection.collection_root_selection(excluded_roots),
                         &post_collection,
+                        flat_merge,
                         |excluded| {
                             let mut phase_before = before;
                             if preliminary {
@@ -2399,11 +2428,12 @@ impl HeapParts<'_> {
                 let mut selected_limits = None;
                 match self
                     .region_set
-                    .resume_deferred_collection_with_layout_and_fragments(
+                    .resume_deferred_collection_with_flat_merge_refresh(
                         lease,
                         &mut words,
                         term,
                         &post_collection,
+                        flat_merge,
                         |facts| {
                             let limits = select_collection_limits(before, facts);
                             selected_limits = Some(limits);

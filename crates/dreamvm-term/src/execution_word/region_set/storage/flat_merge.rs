@@ -26,7 +26,7 @@ pub enum RegionSetFlatMapMergeReuseStep {
 
 // Words here are current-publication comparison receipts, never read authority.
 // The real holder owns the maps and the root-bank prefix. Only its existing
-// complete-inventory refresh may replace these receipts after collection.
+// collector-owned refresh may replace these receipts after collection.
 pub(super) struct FlatMergeProgress {
     pub(super) generation: u64,
     pub(super) publication: RegionRootScanIdentity,
@@ -35,6 +35,116 @@ pub(super) struct FlatMergeProgress {
     pub(super) next_key: usize,
     key_selected: bool,
     young_index_cursor: usize,
+}
+
+/// A stopped publication's exclusive loan of one active Flat merge workspace.
+///
+/// This is a refresh request, not evidence that roots have moved. Only actual
+/// collection or construction validates its original roots and refreshes from
+/// its own result.
+#[doc(hidden)]
+pub struct RegionSetFlatMergeCollectionRefresh<'a> {
+    generation: u64,
+    workspace: &'a mut PreparedMapUpdateCandidateSemanticWorkspace,
+    maps: [usize; 2],
+    bank: core::ops::Range<usize>,
+}
+
+impl<'a> RegionSetFlatMergeCollectionRefresh<'a> {
+    /// Bind the existing holder's map ordinals and semantic bank in the complete
+    /// root buffer that the collector will validate and rewrite.
+    #[must_use]
+    pub fn new(
+        generation: u64,
+        workspace: &'a mut PreparedMapUpdateCandidateSemanticWorkspace,
+        maps: [usize; 2],
+        bank: core::ops::Range<usize>,
+    ) -> Self {
+        Self {
+            generation,
+            workspace,
+            maps,
+            bank,
+        }
+    }
+
+    fn roots<'r>(
+        &self,
+        roots: &'r [ExecutionWord],
+    ) -> Result<([ExecutionWord; 2], &'r [ExecutionWord]), Rejection> {
+        let maps = self.maps.map(|index| roots.get(index).copied());
+        let [Some(left), Some(right)] = maps else {
+            return Err(Rejection::RoleMismatch);
+        };
+        let bank = roots
+            .get(self.bank.clone())
+            .ok_or(Rejection::RoleMismatch)?;
+        Ok(([left, right], bank))
+    }
+
+    pub(super) fn validate(
+        &self,
+        owner: &RegionSetOwner,
+        observed: &RegionRootScanIdentity,
+        words: &[ExecutionWord],
+    ) -> Result<(), Rejection> {
+        let merge = self
+            .workspace
+            .flat_merge
+            .as_ref()
+            .ok_or(Rejection::RoleMismatch)?;
+        if merge.generation != self.generation || !merge.publication.same_publication(observed) {
+            return Err(Rejection::SourceChanged);
+        }
+        let (maps, bank) = self.roots(words)?;
+        merge.check_sources(owner, maps, bank)?;
+        if merge.key_selected {
+            let mut key = ExecutionWord::nil();
+            if !owner
+                .project_owner_tuple_element_into(bank[0], merge.next_key, &mut key)
+                .map_err(|_| Rejection::SourceChanged)?
+                || bank[2] != key
+            {
+                return Err(Rejection::SourceChanged);
+            }
+        }
+        let roots = PreparedMapUpdateResidentRootSet::new(&maps, bank);
+        RegionSetOwner::validate_map_update_candidate_semantics_refresh(
+            self.generation,
+            self.workspace,
+            &roots,
+        )?;
+        // Each in-flight comparison role must still identify its admitted
+        // object before the actual collector rewrites that exact root slot.
+        for role in self.workspace.resident_roles.iter().copied() {
+            let object = PreparedMapUpdateCandidateSemanticWorkspace::live_object_for_role(
+                owner, roots, role,
+            )?
+            .ok_or(Rejection::SourceChanged)?;
+            if self.workspace.resident_identities.get(&object) != Some(&role) {
+                return Err(Rejection::SourceChanged);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn refresh(
+        self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+        words: &[ExecutionWord],
+    ) {
+        let (maps, bank) = self
+            .roots(words)
+            .expect("validated collector root coordinates remain present");
+        let roots = PreparedMapUpdateResidentRootSet::new(&maps, bank);
+        let observed = owner
+            .root_scan_identity(lease)
+            .expect("committed collector keeps its domain");
+        self.workspace
+            .refresh_resident_identities_after_collection(owner, roots, &observed)
+            .expect("actual Flat merge root rewrite refresh is allocation-free");
+    }
 }
 
 fn pending(work: usize) -> RegionSetFlatMapMergeReuseStep {
@@ -94,6 +204,13 @@ impl FlatMergeProgress {
 }
 
 impl PreparedMapUpdateCandidateSemanticWorkspace {
+    /// Whether this workspace requires the actual collector's scoped refresh.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn flat_map_merge_in_progress(&self) -> bool {
+        self.flat_merge.is_some()
+    }
+
     /// Validate the original Flat merge sources before sealing their GC category.
     ///
     /// # Errors
@@ -174,9 +291,12 @@ impl RegionSetOwner {
         let mut merge = match workspace.flat_merge.take() {
             Some(merge) => merge,
             None => {
-                if !workspace.is_clear() || !bank.is_empty() {
+                if !workspace.is_clear() {
                     return Err(Rejection::RoleMismatch.into());
                 }
+                // A raw-slice refresh discards merge proof. Its previous bank
+                // is scratch owned by this operation and is rebuilt here.
+                bank.clear();
                 let Some(left) = self.map_update_direct_flat_shape(maps[0])? else {
                     return Ok(RegionSetFlatMapMergeReuseStep::NotReusable);
                 };

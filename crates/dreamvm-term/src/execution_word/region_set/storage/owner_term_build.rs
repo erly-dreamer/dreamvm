@@ -78,6 +78,34 @@ impl RegionSetOwner {
             None,
             None,
             false,
+            None,
+        )
+    }
+
+    /// Install an interrupted process's graph while lending its active Flat
+    /// merge to this exact semantic-preserving publication.
+    ///
+    /// # Errors
+    /// Rejects changed original roots or refused construction before publishing
+    /// either the new owner or a refreshed merge proof.
+    #[doc(hidden)]
+    pub fn install_prepared_term_build_with_flat_merge_refresh(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+        plan: PreparedTermBuild,
+        flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
+    ) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
+        self.install_prepared_term_build_inner(
+            lease,
+            existing_roots,
+            binary_vheap_base,
+            plan,
+            None,
+            None,
+            false,
+            flat_merge,
         )
     }
 
@@ -99,6 +127,7 @@ impl RegionSetOwner {
             Some(reserve_fragment_slot),
             ref_events,
             false,
+            None,
         )
     }
 
@@ -120,6 +149,7 @@ impl RegionSetOwner {
             Some(reserve_fragment_slot),
             ref_events,
             true,
+            None,
         )
     }
 
@@ -146,6 +176,7 @@ impl RegionSetOwner {
             None,
             Some(ref_events),
             true,
+            None,
         )
     }
 
@@ -162,6 +193,7 @@ impl RegionSetOwner {
         reserve_fragment_slot: Option<&mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>>,
         mut ref_events: Option<&mut dyn FnMut([u32; 3])>,
         first_tuple_child: bool,
+        flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
     ) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
         if reserve_fragment_slot.is_some() && !plan.message_purpose.is_message() {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -169,6 +201,11 @@ impl RegionSetOwner {
         let identity = self
             .root_scan_identity(lease)
             .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        if let Some(refresh) = &flat_merge {
+            refresh
+                .validate(self, &identity, &existing_roots)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        }
         for (index, word) in existing_roots.iter().copied().enumerate() {
             self.shallow_validate_root_word(&identity, word)
                 .map_err(|rejection| RegionSetTermBuildRejection::Root { index, rejection })?;
@@ -218,6 +255,9 @@ impl RegionSetOwner {
             } else {
                 None
             };
+            if let Some(refresh) = flat_merge {
+                refresh.refresh(self, lease, &existing_roots);
+            }
             return Ok(RegionSetTermBuildCommit {
                 cohort_outputs,
                 rewritten_existing_roots: None,
@@ -237,6 +277,9 @@ impl RegionSetOwner {
             if let Some(commit) =
                 self.try_install_prepared_single_tuple(&existing_roots, &plan, binary_vheap_base)?
             {
+                if let Some(refresh) = flat_merge {
+                    refresh.refresh(self, lease, &existing_roots);
+                }
                 return Ok(commit);
             }
 
@@ -246,6 +289,9 @@ impl RegionSetOwner {
                 &mut plan,
                 binary_vheap_base,
             )? {
+                if let Some(refresh) = flat_merge {
+                    refresh.refresh(self, lease, &existing_roots);
+                }
                 return Ok(commit);
             }
         }
@@ -270,18 +316,30 @@ impl RegionSetOwner {
                 &plan,
                 binary_vheap_base,
             )? {
+                if let Some(refresh) = flat_merge {
+                    refresh.refresh(self, lease, &existing_roots);
+                }
                 return Ok(commit);
             }
             // The complete admitted cohort also serves the existing moving
             // cons writer. Its growth leaves spare capacity for later builds.
-            return self
-                .install_prepared_cons_build_growing(
+            let (commit, _work) = self.install_prepared_cons_build_growing(
+                lease,
+                existing_roots,
+                &plan,
+                binary_vheap_base,
+            )?;
+            if let Some(refresh) = flat_merge {
+                refresh.refresh(
+                    self,
                     lease,
-                    existing_roots,
-                    &plan,
-                    binary_vheap_base,
-                )
-                .map(|(commit, _work)| commit);
+                    commit
+                        .rewritten_existing_roots
+                        .as_deref()
+                        .expect("moving cons construction returns its actual rewritten roots"),
+                );
+            }
+            return Ok(commit);
         }
 
         let prepared = self.prepare_term_build_candidate(
@@ -309,6 +367,9 @@ impl RegionSetOwner {
             prepared.retirement,
             "a validated direct term build publishes one handle",
         );
+        if let Some(refresh) = flat_merge {
+            refresh.refresh(self, lease, &prepared.existing_roots);
+        }
         Ok(RegionSetTermBuildCommit {
             cohort_outputs: prepared.cohort_outputs,
             rewritten_existing_roots: Some(prepared.existing_roots),

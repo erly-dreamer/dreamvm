@@ -3190,7 +3190,10 @@ impl RegionSetOwner {
     /// after collection. Canonical roles and semantic tasks remain logical;
     /// this pass only rebuilds the raw current-publication lookup table. Its
     /// capacity was reserved before each canonical role was admitted, so the
-    /// postcollection pass performs no allocation.
+    /// postcollection pass performs no allocation. An active Flat merge instead
+    /// discards its proof: caller slices cannot attest a semantic rewrite. Its
+    /// next bounded advance rebuilds the scratch bank and starts over. Only a
+    /// scoped loan into the actual collector preserves Flat merge progress.
     #[doc(hidden)]
     pub fn refresh_map_update_candidate_semantics_after_collection(
         &self,
@@ -3209,10 +3212,18 @@ impl RegionSetOwner {
         let observed = self
             .root_scan_identity(lease)
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
+        // Arbitrary caller slices cannot attest that a proved subset was
+        // rewritten by the collector. Restart this operation; only the scoped
+        // collector loan may preserve its completed comparisons.
+        if workspace.flat_merge.is_some() {
+            workspace.clear();
+            return Ok(());
+        }
         workspace.refresh_resident_identities_after_collection(self, roots, &observed)
     }
 
     /// Rebuild lexical snapshot identities under same-VM scheduler authority.
+    /// Active Flat merges discard their proof as in the resident refresh API.
     #[doc(hidden)]
     pub fn refresh_lexical_map_update_candidate_semantics_after_collection(
         &self,
@@ -3237,10 +3248,17 @@ impl RegionSetOwner {
         let observed = self
             .lexical_root_scan_identity(capability.vm())
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
+        // Arbitrary caller slices cannot attest that a proved subset was
+        // rewritten by the collector. Restart this operation; only the scoped
+        // collector loan may preserve its completed comparisons.
+        if workspace.flat_merge.is_some() {
+            workspace.clear();
+            return Ok(());
+        }
         workspace.refresh_resident_identities_after_collection(self, roots, &observed)
     }
 
-    fn validate_map_update_candidate_semantics_refresh(
+    pub(super) fn validate_map_update_candidate_semantics_refresh(
         update_generation: u64,
         workspace: &PreparedMapUpdateCandidateSemanticWorkspace,
         roots: &PreparedMapUpdateResidentRootSet<'_>,

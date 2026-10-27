@@ -41,7 +41,7 @@ pub use direct_copy::{
 mod flat_copy_size;
 mod flat_merge;
 use flat_merge::FlatMergeProgress;
-pub use flat_merge::RegionSetFlatMapMergeReuseStep;
+pub use flat_merge::{RegionSetFlatMapMergeReuseStep, RegionSetFlatMergeCollectionRefresh};
 mod fragment_copy;
 mod shared_copy_size;
 mod term_build;
@@ -10196,6 +10196,32 @@ impl RegionSetOwner {
             roots,
             area,
             fragments,
+            None,
+            &RelocationFaultSelector::default(),
+        )
+    }
+
+    /// Copy retired literal edges and preserve the active merge's proof only
+    /// through this original, allocation-free relocation commit.
+    ///
+    /// # Errors
+    /// Rejects changed original roots, an unready area or refused preparation
+    /// without changing the source owner, roots or merge proof.
+    #[doc(hidden)]
+    pub fn copy_retired_literal_area_with_flat_merge_refresh(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &mut [ExecutionWord],
+        area: &ResidentLiteralArea,
+        fragments: &dyn RegionSetRetainedFragmentSource,
+        flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
+    ) -> Result<RegionSetLiteralReleaseCommit, RegionSetCollectionRejection> {
+        self.copy_retired_literal_area_with_fragments_and_faults(
+            lease,
+            roots,
+            area,
+            fragments,
+            flat_merge,
             &RelocationFaultSelector::default(),
         )
     }
@@ -10227,6 +10253,7 @@ impl RegionSetOwner {
             roots,
             area,
             &literal_area_scan::NoRetainedFragments,
+            None,
             faults,
         )
     }
@@ -10237,11 +10264,17 @@ impl RegionSetOwner {
         roots: &mut [ExecutionWord],
         area: &ResidentLiteralArea,
         fragments: &dyn RegionSetRetainedFragmentSource,
+        flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
         faults: &RelocationFaultSelector,
     ) -> Result<RegionSetLiteralReleaseCommit, RegionSetCollectionRejection> {
         let identity = self
             .root_scan_identity(lease)
             .map_err(RegionSetCollectionRejection::TermDomain)?;
+        if let Some(refresh) = &flat_merge {
+            refresh
+                .validate(self, &identity, roots)
+                .map_err(|_| RegionSetCollectionRejection::DeferredSourceChanged)?;
+        }
         if !area.is_retiring()
             || area.outstanding_admissions() != 0
             || !area.belongs_to_vm(&lease.vm_identity_domain())
@@ -10304,6 +10337,9 @@ impl RegionSetOwner {
             .map_err(map_production_collection_rejection)?;
         self.with_owned(|owner| {
             let success = owner.commit_prepared_collection(prepared);
+            if let Some(refresh) = flat_merge {
+                refresh.refresh(&success.owner, lease, &success.roots);
+            }
             roots.copy_from_slice(&success.roots);
             let result = Ok(RegionSetLiteralReleaseCommit {
                 retirement_incident: success.retirement_incident.is_some(),
@@ -10435,6 +10471,69 @@ impl RegionSetOwner {
         Result<RegionSetCollectionCommit, RegionSetDeferredCollection>,
         RegionSetCollectionRejection,
     > {
+        self.compact_stopped_roots_with_flat_merge_refresh(
+            lease,
+            kind,
+            roots,
+            excluded,
+            fragments,
+            None,
+            admit,
+            select_layout,
+        )
+    }
+
+    /// Collect and refresh an active Flat merge only from the actual original
+    /// and rewritten root buffers. Raw semantic refresh cannot carry its proof.
+    ///
+    /// # Errors
+    /// Rejects changed original sources, root layout or collection preparation
+    /// without changing the owner, roots or merge proof.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn compact_stopped_roots_with_flat_merge_refresh(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        roots: &mut [ExecutionWord],
+        excluded: Option<RegionSetCollectionRootSelection<'_>>,
+        fragments: &dyn RegionSetRetainedFragmentSource,
+        flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
+        admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
+        select_layout: impl FnOnce(RegionSetCollectionMarkedFacts) -> usize,
+    ) -> Result<
+        Result<RegionSetCollectionCommit, RegionSetDeferredCollection>,
+        RegionSetCollectionRejection,
+    > {
+        self.compact_stopped_roots_with_flat_merge_refresh_inner(
+            lease,
+            kind,
+            roots,
+            excluded,
+            fragments,
+            flat_merge,
+            admit,
+            select_layout,
+            RelocationFaultSelector::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compact_stopped_roots_with_flat_merge_refresh_inner(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        roots: &mut [ExecutionWord],
+        excluded: Option<RegionSetCollectionRootSelection<'_>>,
+        fragments: &dyn RegionSetRetainedFragmentSource,
+        flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
+        admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
+        select_layout: impl FnOnce(RegionSetCollectionMarkedFacts) -> usize,
+        faults: RelocationFaultSelector,
+    ) -> Result<
+        Result<RegionSetCollectionCommit, RegionSetDeferredCollection>,
+        RegionSetCollectionRejection,
+    > {
         match excluded {
             Some(RegionSetCollectionRootSelection::Range(range))
                 if range.checked_end(roots.len()).is_none() =>
@@ -10459,6 +10558,11 @@ impl RegionSetOwner {
         let identity = self
             .root_scan_identity(lease)
             .map_err(RegionSetCollectionRejection::TermDomain)?;
+        if let Some(refresh) = &flat_merge {
+            refresh
+                .validate(self, &identity, roots)
+                .map_err(|_| RegionSetCollectionRejection::DeferredSourceChanged)?;
+        }
         for (index, root) in roots.iter().copied().enumerate() {
             self.shallow_validate_root_word(&identity, root)
                 .map_err(|rejection| RegionSetCollectionRejection::Root { index, rejection })?;
@@ -10480,12 +10584,15 @@ impl RegionSetOwner {
                 input,
                 kind.into(),
                 excluded,
-                RelocationFaultSelector::default(),
+                faults,
                 fragments,
                 admit,
                 select_layout,
             ) {
                 Ok(B5CollectionOutcome::Collected(success)) => {
+                    if let Some(refresh) = flat_merge {
+                        refresh.refresh(&success.owner, lease, &success.roots);
+                    }
                     roots.copy_from_slice(&success.roots);
                     let report = RegionSetCollectionReport {
                         reachable_young_objects: success.report.reachable_young_objects,
@@ -10595,8 +10702,38 @@ impl RegionSetOwner {
         &mut self,
         lease: &SchedulerTermLease,
         roots: &mut [ExecutionWord],
+        deferred: RegionSetDeferredCollection,
+        fragments: &dyn RegionSetRetainedFragmentSource,
+        select_layout: impl FnOnce(RegionSetCollectionMarkedFacts) -> usize,
+    ) -> Result<
+        RegionSetCollectionCommit,
+        (RegionSetDeferredCollection, RegionSetCollectionRejection),
+    > {
+        self.resume_deferred_collection_with_flat_merge_refresh(
+            lease,
+            roots,
+            deferred,
+            fragments,
+            None,
+            select_layout,
+        )
+    }
+
+    /// Resume original collection marks with the active merge loan validated
+    /// against the unchanged source, then refresh only from actual output roots.
+    ///
+    /// # Errors
+    /// Returns the original deferred marks on source or preparation refusal.
+    /// The owner, roots and merge proof remain unchanged.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err, clippy::too_many_arguments)]
+    pub fn resume_deferred_collection_with_flat_merge_refresh(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &mut [ExecutionWord],
         mut deferred: RegionSetDeferredCollection,
         fragments: &dyn RegionSetRetainedFragmentSource,
+        flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
         select_layout: impl FnOnce(RegionSetCollectionMarkedFacts) -> usize,
     ) -> Result<
         RegionSetCollectionCommit,
@@ -10607,6 +10744,14 @@ impl RegionSetOwner {
             Err(error) => return Err((deferred, RegionSetCollectionRejection::TermDomain(error))),
         };
         if !deferred.identity.same_owner_generation(&identity) || roots != deferred.roots.as_ref() {
+            return Err((
+                deferred,
+                RegionSetCollectionRejection::DeferredSourceChanged,
+            ));
+        }
+        if let Some(refresh) = &flat_merge
+            && refresh.validate(self, &identity, roots).is_err()
+        {
             return Err((
                 deferred,
                 RegionSetCollectionRejection::DeferredSourceChanged,
@@ -10708,6 +10853,9 @@ impl RegionSetOwner {
                     })
                     .unwrap_or_else(|_| unreachable!("the exact header-only source remains valid"))
             };
+            if let Some(refresh) = flat_merge {
+                refresh.refresh(&success.owner, lease, &success.roots);
+            }
             roots.copy_from_slice(&success.roots);
             let result = Ok(RegionSetCollectionCommit {
                 report: RegionSetCollectionReport {

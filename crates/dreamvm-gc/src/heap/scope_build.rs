@@ -3016,7 +3016,7 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
 
     fn build_inner(
         self,
-        post_rewrite: Option<(
+        mut post_rewrite: Option<(
             ProcessRegionPostCollection<'roots>,
             &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
         )>,
@@ -3068,10 +3068,18 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
                 .install_prepared_tuple_payload_ref_term_build(
                     lease, root_words, base, prepared, ref_events,
                 )?,
-            None => heap
-                .region
-                .owner_mut()
-                .install_prepared_term_build(lease, root_words, base, prepared)?,
+            None => {
+                let flat_merge = roots.take_flat_merge_refresh().or_else(|| {
+                    post_rewrite
+                        .as_mut()
+                        .and_then(|(post, _)| post.take_flat_merge_refresh())
+                });
+                heap.region
+                    .owner_mut()
+                    .install_prepared_term_build_with_flat_merge_refresh(
+                        lease, root_words, base, prepared, flat_merge,
+                    )?
+            }
         };
         if let Some(rewritten) = &commit.rewritten_existing_roots {
             let complete_root_count = roots.len();

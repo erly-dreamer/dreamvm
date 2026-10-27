@@ -91,20 +91,246 @@ fn collect(
         .unwrap();
     let mut inventory = maps.to_vec();
     inventory.extend_from_slice(bank);
+    let end = inventory.len();
+    let refresh = workspace
+        .flat_map_merge_in_progress()
+        .then(|| RegionSetFlatMergeCollectionRefresh::new(GENERATION, workspace, [0, 1], 2..end));
     owner
-        .compact_stopped_roots(&domain.lease, kind, &mut inventory)
-        .unwrap();
-    owner
-        .refresh_map_update_candidate_semantics_after_collection(
+        .compact_stopped_roots_with_flat_merge_refresh(
             &domain.lease,
-            GENERATION,
-            workspace,
-            &inventory[..2],
-            &inventory[2..],
+            kind,
+            &mut inventory,
+            None,
+            &literal_area_scan::NoRetainedFragments,
+            refresh,
+            |_| true,
+            |_| 0,
         )
+        .unwrap()
         .unwrap();
     maps.copy_from_slice(&inventory[..2]);
     *bank = inventory[2..].to_vec();
+}
+
+fn prove_prefix(
+    owner: &mut RegionSetOwner,
+    domain: &Domain,
+    capability: &crate::ActivatedModuleLiteralSemanticCapability<'_>,
+    maps: [ExecutionWord; 2],
+    workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
+    bank: &mut Vec<ExecutionWord>,
+    count: usize,
+) {
+    for _ in 0..20_000 {
+        let RegionSetFlatMapMergeReuseStep::Pending(step) = owner
+            .advance_flat_map_merge_reuse(
+                &domain.lease,
+                GENERATION,
+                workspace,
+                maps,
+                bank,
+                capability,
+                1,
+            )
+            .unwrap()
+        else {
+            panic!("pause at completed subset prefix")
+        };
+        reserve(workspace, step.progress, bank);
+        if workspace.flat_merge.as_ref().unwrap().next_key == count {
+            return;
+        }
+    }
+    panic!("bounded prefix did not complete")
+}
+
+fn refuse_collection(
+    owner: &mut RegionSetOwner,
+    domain: &Domain,
+    maps: [ExecutionWord; 2],
+    bank: &[ExecutionWord],
+    workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
+) {
+    let mut inventory = maps.to_vec();
+    inventory.extend_from_slice(bank);
+    let original = inventory.clone();
+    let before = owner_projection_state(owner);
+    let prefix = workspace.flat_merge.as_ref().unwrap().next_key;
+    let roles = workspace.resident_roles.clone();
+    let end = inventory.len();
+    let refresh = RegionSetFlatMergeCollectionRefresh::new(GENERATION, workspace, [0, 1], 2..end);
+    assert!(
+        owner
+            .compact_stopped_roots_with_flat_merge_refresh_inner(
+                &domain.lease,
+                RegionSetCollectionKind::Full,
+                &mut inventory,
+                None,
+                &literal_area_scan::NoRetainedFragments,
+                Some(refresh),
+                |_| true,
+                |_| 0,
+                RelocationFaultSelector::selected(RelocationFaultPoint::BeforeSwap),
+            )
+            .is_err()
+    );
+    assert_eq!(inventory, original);
+    assert_eq!(owner_projection_state(owner), before);
+    assert_eq!(workspace.flat_merge.as_ref().unwrap().next_key, prefix);
+    assert_eq!(workspace.resident_roles, roles);
+}
+
+#[test]
+fn flat_merge_raw_refresh_restarts_proof_even_after_unrelated_gc() {
+    for after_gc in [false, true] {
+        for lexical in [false, true] {
+            let domain = Domain::new();
+            let literal_terms = [1, 2].map(|key| {
+                EtfTerm::Map(vec![(
+                    EtfTerm::SmallInteger(key),
+                    EtfTerm::SmallInteger(10),
+                )])
+            });
+            let literals = literal_terms.each_ref().map(ModuleLiteralInput::etf);
+            let cohort = domain
+                .lease
+                .activate_module_literal_image(
+                    &literals,
+                    module_literal_activation_identity(),
+                    |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                )
+                .unwrap();
+            cohort
+                .resident_literal_area()
+                .unwrap()
+                .enable_admission()
+                .unwrap();
+            let capability = cohort.lexical_semantic_capability();
+            let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let mut roots = Vec::new();
+            append_canonical_direct_map(&mut owner, &domain, &mut roots, &[(1, 11)]);
+            append_canonical_direct_map(&mut owner, &domain, &mut roots, &[(3, 33)]);
+            let imported = owner
+                .install_prepared_same_vm_module_literal_batch(
+                    &domain.lease,
+                    roots.clone().into_boxed_slice(),
+                    prepare_module_literal_batch(&cohort, &[0, 1], &domain.lease),
+                    RegionSetFragmentInstallVHeapBase::default(),
+                )
+                .unwrap();
+            if let Some(rewritten) = imported.rewritten_existing_roots {
+                roots = rewritten.into_vec();
+            }
+            roots.extend(imported.exported_roots.iter().copied());
+            let mut bank = Vec::new();
+            let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+            prove_prefix(
+                &mut owner,
+                &domain,
+                &capability,
+                [roots[2], roots[0]],
+                &mut workspace,
+                &mut bank,
+                1,
+            );
+            assert!(
+                workspace.semantic.is_clear(),
+                "inner comparator is complete"
+            );
+            assert!(workspace.flat_merge.is_some());
+            if after_gc {
+                // This real collection moves all maps, but supplies no scoped
+                // merge loan. An arbitrary refresh still cannot keep proof.
+                owner
+                    .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+                    .unwrap();
+            }
+            let maps = [roots[3], roots[1]];
+            let original_keys = owner
+                .map_update_direct_flat_shape(maps[1])
+                .unwrap()
+                .unwrap()
+                .keys_tuple;
+            let left_keys = owner
+                .map_update_direct_flat_shape(maps[0])
+                .unwrap()
+                .unwrap()
+                .keys_tuple;
+            let supplied = [left_keys, original_keys, ExecutionWord::nil()];
+            let before = owner_projection_state(&owner);
+            let mut forged = maps.to_vec();
+            forged.extend_from_slice(&supplied);
+            let original_forged = forged.clone();
+            let end = forged.len();
+            assert!(
+                owner
+                    .compact_stopped_roots_with_flat_merge_refresh(
+                        &domain.lease,
+                        RegionSetCollectionKind::Full,
+                        &mut forged,
+                        None,
+                        &literal_area_scan::NoRetainedFragments,
+                        Some(RegionSetFlatMergeCollectionRefresh::new(
+                            GENERATION,
+                            &mut workspace,
+                            [0, 1],
+                            2..end
+                        )),
+                        |_| true,
+                        |_| 0,
+                    )
+                    .is_err(),
+                "a constructed scoped request grants no source substitution authority"
+            );
+            assert_eq!(forged, original_forged);
+            assert_eq!(workspace.flat_merge.as_ref().unwrap().next_key, 1);
+            assert_eq!(owner_projection_state(&owner), before);
+            if lexical {
+                owner
+                    .refresh_lexical_map_update_candidate_semantics_after_collection(
+                        &domain.lease,
+                        &capability,
+                        GENERATION,
+                        &mut workspace,
+                        &maps,
+                        &supplied,
+                    )
+                    .unwrap();
+            } else {
+                owner
+                    .refresh_map_update_candidate_semantics_after_collection(
+                        &domain.lease,
+                        GENERATION,
+                        &mut workspace,
+                        &maps,
+                        &supplied,
+                    )
+                    .unwrap();
+            }
+            assert!(!workspace.flat_map_merge_in_progress());
+            assert_eq!(owner_projection_state(&owner), before);
+            bank = supplied.to_vec();
+            assert!(!finish(
+                &mut owner,
+                &domain,
+                &capability,
+                maps,
+                &mut workspace,
+                &mut bank,
+                1
+            ));
+            assert_eq!(owner_projection_state(&owner), before);
+            assert_eq!(
+                owner
+                    .map_update_direct_flat_shape(maps[1])
+                    .unwrap()
+                    .unwrap()
+                    .keys_tuple,
+                original_keys
+            );
+            owner.close();
+        }
+    }
 }
 
 #[test]
@@ -383,9 +609,55 @@ fn flat_merge_gc_preserves_completed_subset_prefix() {
             break;
         }
     }
+    // Signal-fold construction can interrupt a yielded merge. Both its
+    // moving replacement and subsequent tail append preserve this prefix.
+    for fields in [2048, 1] {
+        let mut inventory = maps.to_vec();
+        inventory.extend_from_slice(&bank);
+        let end = inventory.len();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(42)?;
+            let tuple = builder.tuple(&vec![value; fields])?;
+            builder.select_result(tuple)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(end, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let commit = owner
+            .install_prepared_term_build_with_flat_merge_refresh(
+                &domain.lease,
+                inventory.clone().into_boxed_slice(),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+                Some(RegionSetFlatMergeCollectionRefresh::new(
+                    GENERATION,
+                    &mut workspace,
+                    [0, 1],
+                    2..end,
+                )),
+            )
+            .unwrap();
+        if fields == 2048 {
+            assert!(
+                commit.rewritten_existing_roots.is_some(),
+                "actual moving build"
+            );
+        }
+        if let Some(rewritten) = commit.rewritten_existing_roots {
+            inventory = rewritten.into_vec();
+        }
+        assert_eq!(workspace.flat_merge.as_ref().unwrap().next_key, 1);
+        maps.copy_from_slice(&inventory[..2]);
+        bank = inventory[2..end].to_vec();
+    }
+    refuse_collection(&mut owner, &domain, maps, &bank, &mut workspace);
     for kind in [
         RegionSetCollectionKind::Minor,
         RegionSetCollectionKind::Full,
+        RegionSetCollectionKind::Hibernate,
         RegionSetCollectionKind::Minor,
     ] {
         collect(
@@ -398,6 +670,46 @@ fn flat_merge_gc_preserves_completed_subset_prefix() {
         );
         assert_eq!(workspace.flat_merge.as_ref().unwrap().next_key, 1);
     }
+    let mut inventory = maps.to_vec();
+    inventory.extend_from_slice(&bank);
+    let end = inventory.len();
+    let deferred = owner
+        .compact_stopped_roots_with_flat_merge_refresh(
+            &domain.lease,
+            RegionSetCollectionKind::Full,
+            &mut inventory,
+            None,
+            &literal_area_scan::NoRetainedFragments,
+            Some(RegionSetFlatMergeCollectionRefresh::new(
+                GENERATION,
+                &mut workspace,
+                [0, 1],
+                2..end,
+            )),
+            |_| false,
+            |_| unreachable!("deferred collection has no geometry"),
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(workspace.flat_merge.as_ref().unwrap().next_key, 1);
+    owner
+        .resume_deferred_collection_with_flat_merge_refresh(
+            &domain.lease,
+            &mut inventory,
+            deferred,
+            &literal_area_scan::NoRetainedFragments,
+            Some(RegionSetFlatMergeCollectionRefresh::new(
+                GENERATION,
+                &mut workspace,
+                [0, 1],
+                2..end,
+            )),
+            |_| 0,
+        )
+        .unwrap();
+    assert_eq!(workspace.flat_merge.as_ref().unwrap().next_key, 1);
+    maps.copy_from_slice(&inventory[..2]);
+    bank = inventory[2..].to_vec();
     assert!(finish(
         &mut owner,
         &domain,
@@ -619,16 +931,36 @@ fn flat_merge_retained_fragment_binding_ages_with_heap_alias_and_releases() {
                 .unwrap();
             spans = full.retained_fragment_spans;
             let area = release.area().unwrap();
+            let mut live_bank = Vec::new();
+            let mut live_merge = PreparedMapUpdateCandidateSemanticWorkspace::new();
+            prove_prefix(
+                &mut owner,
+                &domain,
+                &capability,
+                [inventory[0], inventory[1]],
+                &mut live_merge,
+                &mut live_bank,
+                1,
+            );
+            inventory.extend_from_slice(&live_bank);
+            let bank_end = inventory.len();
             let before = owner_projection_state(&owner);
             let failed = owner.copy_retired_literal_area_with_fragments_and_faults(
                 &domain.lease,
                 &mut inventory,
                 area,
                 &spans,
+                Some(RegionSetFlatMergeCollectionRefresh::new(
+                    GENERATION,
+                    &mut live_merge,
+                    [0, 1],
+                    3..bank_end,
+                )),
                 &RelocationFaultSelector::selected(RelocationFaultPoint::BeforeSwap),
             );
             assert!(failed.is_err());
             assert_eq!(owner_projection_state(&owner), before);
+            assert_eq!(live_merge.flat_merge.as_ref().unwrap().next_key, 1);
             literal_area_scan::visit_fragment_allocations(
                 &LiveB5Source::open(&owner).unwrap(),
                 &spans[0],
@@ -637,14 +969,32 @@ fn flat_merge_retained_fragment_binding_ages_with_heap_alias_and_releases() {
             )
             .unwrap();
             let copied = owner
-                .copy_retired_literal_area_with_fragment_source(
+                .copy_retired_literal_area_with_flat_merge_refresh(
                     &domain.lease,
                     &mut inventory,
                     area,
                     &spans,
+                    Some(RegionSetFlatMergeCollectionRefresh::new(
+                        GENERATION,
+                        &mut live_merge,
+                        [0, 1],
+                        3..bank_end,
+                    )),
                 )
                 .unwrap();
             spans = copied.retained_fragment_spans;
+            assert_eq!(live_merge.flat_merge.as_ref().unwrap().next_key, 1);
+            live_bank = inventory[3..].to_vec();
+            assert!(finish(
+                &mut owner,
+                &domain,
+                &capability,
+                [inventory[0], inventory[1]],
+                &mut live_merge,
+                &mut live_bank,
+                1
+            ));
+            inventory.truncate(3);
             assert_eq!(inventory[0], inventory[2]);
             assert!(
                 !owner
@@ -849,6 +1199,42 @@ fn flat_merge_compound_key_query_keeps_its_descendant_roots_through_gc() {
                 assert!(step.work <= 8);
                 reserve(&mut workspace, step.progress, &mut bank);
                 if !collected && bank.len() > 5 {
+                    if let Some(role) = workspace
+                        .resident_roles
+                        .iter()
+                        .copied()
+                        .find(|role| *role >= 5)
+                    {
+                        let mut forged = maps.to_vec();
+                        forged.extend_from_slice(&bank);
+                        forged[role] = maps[0];
+                        let original = forged.clone();
+                        let before = owner_projection_state(&owner);
+                        let end = forged.len();
+                        assert!(
+                            owner
+                                .compact_stopped_roots_with_flat_merge_refresh(
+                                    &domain.lease,
+                                    RegionSetCollectionKind::Full,
+                                    &mut forged,
+                                    None,
+                                    &literal_area_scan::NoRetainedFragments,
+                                    Some(RegionSetFlatMergeCollectionRefresh::new(
+                                        GENERATION,
+                                        &mut workspace,
+                                        [0, 1],
+                                        2..end
+                                    )),
+                                    |_| true,
+                                    |_| 0,
+                                )
+                                .is_err(),
+                            "in-flight descendant substitution must reject before collection"
+                        );
+                        assert_eq!(forged, original);
+                        assert_eq!(owner_projection_state(&owner), before);
+                    }
+                    refuse_collection(&mut owner, &domain, maps, &bank, &mut workspace);
                     collect(
                         &mut owner,
                         &domain,

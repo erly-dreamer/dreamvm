@@ -123,6 +123,12 @@ impl<'a> Rootset<'a> {
         self.post_rewrite = Some(refresh);
     }
 
+    pub(crate) fn take_flat_merge_refresh(
+        &mut self,
+    ) -> Option<dreamvm_term::RegionSetFlatMergeCollectionRefresh<'a>> {
+        self.post_rewrite.as_mut()?.take_flat_merge_refresh()
+    }
+
     pub(crate) fn publish_rewritten(
         &mut self,
         owner: &dreamvm_term::RegionSetOwner,
