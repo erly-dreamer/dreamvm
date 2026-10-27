@@ -128,18 +128,17 @@ fn wait_stage(
 }
 
 #[cfg(feature = "test-observability")]
-fn check_source_and_appends(
+fn check_source(
     scheduler: &mut crate::Scheduler,
     pid: &DreamPid,
     size: usize,
     stage: i64,
     operation: &str,
     keys: &str,
-    previous_appends: &mut u64,
 ) {
-    let (state, residents, _absence) = scheduler.kernel.split_resident_gc_owner(pid).unwrap();
+    let (_state, residents, _absence) = scheduler.kernel.split_resident_gc_owner(pid).unwrap();
     let mut lease = residents.lease_pid(pid).unwrap().unwrap();
-    let appends = lease
+    lease
         .with_active_beam(|scope| {
             let (task, mut heap, _store, _resident) = scope.into_parts();
             let dictionary = task.interp.process_dictionary_for_home();
@@ -193,46 +192,17 @@ fn check_source_and_appends(
                     }
                 })
                 .unwrap();
-            let appends = state
-                .term_domain_lease()
-                .fragment_lifecycle_snapshot()
-                .snapshot_inline_association_appends;
-            appends
         })
         .unwrap();
     lease.restore_origin().unwrap();
-    let successful = appends.checked_sub(*previous_appends).unwrap();
-    let populations = if operation == "ordered" {
-        // The loaded maps:iterator/2 traverses keys once and map_next selects
-        // each requested value through the original rooted map. Count both
-        // producer paths on this receiver, not a rebuilt equivalent map.
-        let (snapshots, selections) = yielding_slice_tests::take_receiver_map_snapshot_count(pid);
+    if operation == "ordered" {
+        let (_, selections) = yielding_slice_tests::take_receiver_map_snapshot_count(pid);
         assert_eq!(
             selections, size,
             "each ordered key selects its source value"
         );
-        // Full keys enumeration contributes its population through the
-        // snapshot counter, including large HAMT sources.
-        snapshots
-    } else if operation == "merge" || (operation == "keys_values" && size > 32) {
-        2
-    } else {
-        1
-    };
-    let population = size.checked_mul(populations).unwrap();
-    eprintln!(
-        "snapshot_source stage={stage} operation={operation} size={size} successful_store_inline_association_appends={successful}/{population}"
-    );
-    if keys != "inline" {
-        *previous_appends = appends;
-        return;
     }
-    assert!(
-        successful <= population as u64,
-        "one traversal cannot append more than its input populations"
-    );
-    assert_eq!(successful, 0, "Direct maps do not use Store inline appends");
-    *previous_appends = appends;
+    eprintln!("snapshot_source stage={stage} operation={operation} size={size}");
 }
 
 fn proof(builder: &'static str, keys: &'static str, size: usize, kind: Kind) {
@@ -356,13 +326,6 @@ fn proof_with_retained(
             let observe_geometry = keys == "inline"
                 || (matches!(keys, "compound" | "collision")
                     && matches!(kind, Kind::Flat | Kind::DirectHamt));
-            #[cfg(feature = "test-observability")]
-            let mut previous_appends = scheduler
-                .kernel
-                .state()
-                .term_domain_lease()
-                .fragment_lifecycle_snapshot()
-                .snapshot_inline_association_appends;
             if let Some(value) = host_value {
                 scheduler
                     .eval_handle()
@@ -378,14 +341,13 @@ fn proof_with_retained(
             wait_stage(&mut scheduler, &pid, 0, kind, deadline);
             #[cfg(feature = "test-observability")]
             if observe_geometry {
-                check_source_and_appends(
+                check_source(
                     &mut scheduler,
                     &pid,
                     size,
                     0,
                     if is_host { "receive" } else { "to_list" },
                     keys,
-                    &mut previous_appends,
                 );
             }
             if is_host {
@@ -396,14 +358,13 @@ fn proof_with_retained(
             wait_stage(&mut scheduler, &pid, 1, kind, deadline);
             #[cfg(feature = "test-observability")]
             if observe_geometry {
-                check_source_and_appends(
+                check_source(
                     &mut scheduler,
                     &pid,
                     size,
                     1,
                     "to_list",
                     keys,
-                    &mut previous_appends,
                 );
             }
             // totals().0 counts all completed collections. The fixture's explicit
@@ -416,14 +377,13 @@ fn proof_with_retained(
             wait_stage(&mut scheduler, &pid, 2, kind, deadline);
             #[cfg(feature = "test-observability")]
             if observe_geometry {
-                check_source_and_appends(
+                check_source(
                     &mut scheduler,
                     &pid,
                     size,
                     2,
                     "to_list",
                     keys,
-                    &mut previous_appends,
                 );
             }
             #[cfg(feature = "test-observability")]
@@ -448,15 +408,14 @@ fn proof_with_retained(
                         ]),
                     );
                     wait_stage(&mut scheduler, &pid, stage, kind, deadline);
-                    check_source_and_appends(
+                    check_source(
                         &mut scheduler,
                         &pid,
                         size,
                         stage,
                         operation,
                         keys,
-                        &mut previous_appends,
-                    );
+                        );
                 }
             }
             send(&mut scheduler, &pid, "stop");

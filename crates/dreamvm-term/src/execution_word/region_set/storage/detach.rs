@@ -11,8 +11,7 @@ impl RegionSetDetachManifestMode {
             | Self::ExternalPort { manifest_id }
             | Self::ExternalPid { manifest_id }
             | Self::Resource { manifest_id }
-            | Self::Magic { manifest_id }
-            | Self::PersistentMap { manifest_id } => manifest_id,
+            | Self::Magic { manifest_id } => manifest_id,
         }
     }
 }

@@ -3561,12 +3561,6 @@ pub(super) fn map_map_update_plan_rejection(
     rejection: PersistentMapRejection,
 ) -> PreparedMapUpdateSemanticPlanRejection {
     match rejection {
-        PersistentMapRejection::SemanticPlanSourceChanged => {
-            PreparedMapUpdateSemanticPlanRejection::SourceChanged
-        }
-        PersistentMapRejection::SemanticPlanRoleMismatch => {
-            PreparedMapUpdateSemanticPlanRejection::RoleMismatch
-        }
         PersistentMapRejection::SemanticPlanIdentityMismatch => {
             PreparedMapUpdateSemanticPlanRejection::PlanIdentityMismatch
         }

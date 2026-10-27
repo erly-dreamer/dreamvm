@@ -1303,7 +1303,6 @@ impl RegionSetDetachSource<'_, '_> {
                     | RegionSetDetachManifestMode::ExternalPid { .. } => 2,
                     RegionSetDetachManifestMode::Resource { .. }
                     | RegionSetDetachManifestMode::Magic { .. } => 1,
-                    RegionSetDetachManifestMode::PersistentMap { .. } => return Err(invalid()),
                 },
             ),
             (None, None)
@@ -1531,7 +1530,6 @@ impl RegionSetDetachSource<'_, '_> {
                     allocation()
                 })
             }
-            RegionSetDetachManifestMode::PersistentMap { .. } => Err(invalid()),
         }
     }
 }

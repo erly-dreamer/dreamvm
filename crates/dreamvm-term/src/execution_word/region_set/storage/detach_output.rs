@@ -1439,7 +1439,6 @@ fn detached_node_manifest(
                     | RegionSetDetachManifestMode::ExternalPid { .. } => 2,
                     RegionSetDetachManifestMode::Resource { .. }
                     | RegionSetDetachManifestMode::Magic { .. } => 1,
-                    RegionSetDetachManifestMode::PersistentMap { .. } => 2,
                 };
                 let lease_word_offset = node
                     .offset

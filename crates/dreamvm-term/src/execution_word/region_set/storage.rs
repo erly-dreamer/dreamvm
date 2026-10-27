@@ -11928,15 +11928,12 @@ impl RegionSetOwner {
     }
 
     /// Append one cons into vacant young capacity qualified for this owner.
-    fn try_append_rooted_snapshot_cons(
+    fn append_cons_in_geometry(
         &mut self,
-        existing_roots: &[ExecutionWord],
-        accumulator_root_ordinal: usize,
+        geometry: &SegmentGeometry,
         item: ExecutionWord,
-        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
-    ) -> Option<RegionSetTermBuildCommit> {
-        let accumulator = *existing_roots.get(accumulator_root_ordinal)?;
-        let geometry = LiveB5Source::open_region_set_detach(self).ok()?.geometry();
+        accumulator: ExecutionWord,
+    ) -> Option<(ExecutionWord, CanonicalDescriptor)> {
         let core = self.core.as_mut()?;
         core.validate_geometry().ok()?;
         let descriptor = core.descriptor;
@@ -11984,6 +11981,19 @@ impl RegionSetOwner {
         )
         .expect("a committed rooted snapshot retains its direct object boundaries");
         core.add_heap_word_stock(stock);
+        Some((result, core.descriptor))
+    }
+
+    fn try_append_rooted_snapshot_cons(
+        &mut self,
+        existing_roots: &[ExecutionWord],
+        accumulator_root_ordinal: usize,
+        item: ExecutionWord,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Option<RegionSetTermBuildCommit> {
+        let accumulator = *existing_roots.get(accumulator_root_ordinal)?;
+        let geometry = LiveB5Source::open_region_set_detach(self).ok()?.geometry();
+        let (result, _) = self.append_cons_in_geometry(&geometry, item, accumulator)?;
         Some(RegionSetTermBuildCommit {
             cohort_outputs: None,
             rewritten_existing_roots: None,
@@ -19181,7 +19191,6 @@ enum RegionSetDetachManifestMode {
     ExternalPid { manifest_id: NonZeroU32 },
     Resource { manifest_id: NonZeroU32 },
     Magic { manifest_id: NonZeroU32 },
-    PersistentMap { manifest_id: NonZeroU32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

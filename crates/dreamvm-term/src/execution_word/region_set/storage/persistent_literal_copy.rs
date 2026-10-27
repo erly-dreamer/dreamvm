@@ -141,9 +141,6 @@ fn reset_manifest(
         RegionSetDetachManifestMode::Magic { .. } => {
             RegionSetDetachManifestMode::Magic { manifest_id: id }
         }
-        RegionSetDetachManifestMode::PersistentMap { .. } => {
-            RegionSetDetachManifestMode::PersistentMap { manifest_id: id }
-        }
     }
 }
 

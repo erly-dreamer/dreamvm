@@ -69,8 +69,6 @@ impl From<PersistentMapRejection> for ResidentPersistentTermRejection {
             | PersistentMapRejection::DuplicateKey
             | PersistentMapRejection::MissingKey
             | PersistentMapRejection::SemanticPlanIdentityMismatch
-            | PersistentMapRejection::SemanticPlanSourceChanged
-            | PersistentMapRejection::SemanticPlanRoleMismatch
             | PersistentMapRejection::SemanticPlanBindingExpired
             | PersistentMapRejection::SemanticContract { .. }
             | PersistentMapRejection::InvalidHamtInvariant { .. } => Self::Invariant,
