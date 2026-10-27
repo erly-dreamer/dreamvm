@@ -253,3 +253,99 @@ fn map_bitmap_trap_retains_exact_entry_debit() {
         assert_eq!(units, 32 - i64::from(size_only));
     }
 }
+
+#[test]
+fn list_scan_keeps_string_limit_and_prefix_debit() {
+    use erly_etf::Term;
+
+    for (length, expected_bytes, expected_debit) in
+        [(65_535, true, 65_535), (65_536, false, 32_768)]
+    {
+        let list = Term::List {
+            elements: vec![Term::SmallInteger(42); length],
+            tail: Box::new(Term::Nil),
+        };
+        let expected = erly_etf::encode_with_prefix(&list);
+        let resident = resident::Resident::new(&[list]);
+        resident
+            .owner
+            .with_term_ref(&resident.lease, resident.words[0], |term| {
+                term.with_etf_encode_reader(|reader, source| {
+                    let mut stream = SelectedEtfEncodeStream::new(
+                        dreamvm_etf::SelectedEtfEncodeOptions::otp_default(),
+                        usize::MAX,
+                    );
+                    let mut frames = vec![Frame::Value(source)];
+                    let mut scattered = Vec::new();
+                    let mut units = 100_000;
+                    for _ in 0..=length {
+                        assert!(matches!(
+                            advance(
+                                reader,
+                                &mut stream,
+                                &mut frames,
+                                &mut scattered,
+                                false,
+                                false,
+                                &mut units
+                            )
+                            .unwrap(),
+                            SelectedEtfEncodeAdvance::Advanced
+                        ));
+                    }
+                    assert!(
+                        matches!(frames.as_slice(), [Frame::ListScan { count, bytes, prefix, .. }]
+                    if *count == length && *bytes == expected_bytes && *prefix == length)
+                    );
+                    assert!(matches!(
+                        advance(
+                            reader,
+                            &mut stream,
+                            &mut frames,
+                            &mut scattered,
+                            false,
+                            false,
+                            &mut units
+                        )
+                        .unwrap(),
+                        SelectedEtfEncodeAdvance::Advanced
+                    ));
+                    assert!(
+                        matches!(frames.as_slice(), [Frame::ListEmit { remaining, bytes, .. }]
+                    if *remaining == length && *bytes == expected_bytes)
+                    );
+                    assert_eq!(units, 100_000 - expected_debit);
+                    loop {
+                        match advance(
+                            reader,
+                            &mut stream,
+                            &mut frames,
+                            &mut scattered,
+                            false,
+                            false,
+                            &mut units,
+                        )
+                        .unwrap()
+                        {
+                            SelectedEtfEncodeAdvance::Advanced => {}
+                            SelectedEtfEncodeAdvance::Complete => break,
+                            _ => panic!("admitted list must complete"),
+                        }
+                    }
+                    let mut finish = stream.finish_in_place().unwrap();
+                    let output = loop {
+                        if let (Some(output), _) = finish.resume_in_place(usize::MAX).unwrap() {
+                            break output;
+                        }
+                    };
+                    let (bytes, _, _) = output.into_buffered_iovec_parts();
+                    let dreamvm_etf::SelectedEtfEncodedBytes::Buffer(bytes) = bytes else {
+                        panic!("ordinary encoding retains its contiguous buffer");
+                    };
+                    assert_eq!(bytes, expected);
+                })
+                .unwrap()
+            })
+            .unwrap();
+    }
+}

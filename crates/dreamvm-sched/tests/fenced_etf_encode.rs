@@ -115,6 +115,64 @@ fn actual_binary_sizing_reads_no_payload_chunks() {
 }
 
 #[test]
+fn actual_string_limit_list_encoding_matches_pinned_otp() {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().unwrap();
+    otp.require_canonical_beam().unwrap();
+    let output = std::process::Command::new("timeout")
+        .arg("20s")
+        .arg(otp.executable("erl").unwrap())
+        .args(["+S", "1:1", "+A", "1", "-noshell", "-eval"])
+        .arg(r#"Bins = [term_to_binary(lists:duplicate(N,42)) || N <- [65535,65536]], ok = file:write_file("/dev/stdout",term_to_binary(Bins)), halt()."#)
+        .output().unwrap();
+    assert!(
+        output.status.success(),
+        "pinned list oracle: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let oracle = erly_etf::decode_with_prefix(&output.stdout).unwrap();
+    let Term::List { elements, tail } = &oracle else {
+        panic!("pinned list oracle must return binaries");
+    };
+    assert_eq!(tail.as_ref(), &Term::Nil);
+    assert_eq!(elements.len(), 2);
+    for (length, expected) in [65_535, 65_536].into_iter().zip(elements) {
+        let list = Term::List {
+            elements: vec![Term::SmallInteger(42); length],
+            tail: Box::new(Term::Nil),
+        };
+        let (actual, _) = run_fixture("encode", &[list]);
+        assert_eq!(&actual, expected, "length={length}");
+    }
+}
+
+#[test]
+fn literal_area_lists_encode_proper_and_improper_values() {
+    let (actual, _) = run_fixture("encode_literal_lists", &[]);
+    let list = |values: &[i32], tail| Term::List {
+        elements: values
+            .iter()
+            .map(|value| match u8::try_from(*value) {
+                Ok(value) => Term::SmallInteger(value),
+                Err(_) => Term::Integer(*value),
+            })
+            .collect(),
+        tail: Box::new(tail),
+    };
+    let expected = Term::Tuple(vec![
+        Term::Binary(erly_etf::encode_with_prefix(&list(&[42, 43], Term::Nil))),
+        Term::Binary(erly_etf::encode_with_prefix(&list(
+            &[42, 256, 99],
+            Term::SmallInteger(7),
+        ))),
+        Term::Binary(erly_etf::encode_with_prefix(&list(
+            &[42, 256, 99],
+            Term::Nil,
+        ))),
+    ]);
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn actual_tuple_encoding_completes_at_host_step_boundaries() {
     // A tuple with scalar children takes two steps per field, plus its begin
     // and end. Arities 127 and 255 end exactly at a 256-step host boundary.

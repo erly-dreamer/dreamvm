@@ -6,7 +6,12 @@
          iovec_subbinary_identity/1, iovec_partial_identity/1,
          iovec_unaligned/1, iovec_map_identity/2,
          iovec_literal_map_identity/0, suspend_then_resume/1,
-         encode_receive_order/2, encode_updated/4, encode_nested_literal/1, encode_updated_nested_literal/1, encode_roundtrip/2, encode_reductions/2]).
+         encode_receive_order/2, encode_updated/4, encode_nested_literal/1, encode_updated_nested_literal/1, encode_roundtrip/2, encode_reductions/2, encode_literal_lists/0]).
+
+encode_literal_lists() ->
+    {term_to_binary([42, 43]),
+     term_to_binary([42, 256, 99 | 7]),
+     term_to_binary([42, 256, 99])}.
 
 size(Term) -> erlang:external_size(Term).
 size(Term, Options) -> erlang:external_size(Term, Options).

@@ -1075,3 +1075,48 @@ fn a_flat_map_with_many_atom_keys_orders_all_of_them() {
         assert_eq!(physical, PAIRS - 1 - canonical, "pair {canonical}");
     }
 }
+
+#[test]
+fn etf_list_reader_projects_literal_area_cells_and_improper_tail() {
+    let domain = Domain::new();
+    let literal = EtfTerm::List {
+        elements: vec![EtfTerm::SmallInteger(42), EtfTerm::Integer(256)],
+        tail: Box::new(EtfTerm::SmallInteger(9)),
+    };
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    cohort.enable_literal_area_admission_for_test();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let commit = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    owner
+        .with_owner_term_ref(commit.exported_roots[0], |term| {
+            term.with_etf_encode_reader(|reader, source| {
+                let (_, tail, byte) = reader.etf_encode_list_cell(&source, true).unwrap().unwrap();
+                assert_eq!(byte, Some(42));
+                let (_, end, byte) = reader.etf_encode_list_cell(&tail, true).unwrap().unwrap();
+                assert_eq!(byte, None);
+                assert!(reader.etf_encode_list_cell(&tail, false).unwrap().is_some());
+                assert!(reader.etf_encode_list_cell(&end, false).unwrap().is_none());
+                assert_eq!(
+                    reader.etf_encode_class(&end).unwrap(),
+                    LexicalTermClass::Integer
+                );
+            })
+            .unwrap()
+        })
+        .unwrap();
+    owner.close();
+}
