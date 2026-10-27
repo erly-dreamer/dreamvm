@@ -229,7 +229,7 @@ pub use region_set::{
     RegionSetCollectionMarkedFacts, RegionSetCollectionRejection, RegionSetCollectionRootRange,
     RegionSetCollectionRootSelection, RegionSetDeferredCollection, RegionSetDetachedMailboxCohort,
     RegionSetDetachedMessageCommit, RegionSetDetachedTermDetachRejection,
-    RegionSetEtfEncodeIdentity, RegionSetEtfEncodeMapCursor, RegionSetEtfEncodeOutputSource,
+    RegionSetEtfEncodeIdentity, RegionSetEtfEncodeMapCursor,
     RegionSetEtfEncodeValue, RegionSetFragmentDetachCancellation,
     RegionSetFragmentDetachPreparationFailure, RegionSetFragmentDetachProgress,
     RegionSetFragmentDetachPublication, RegionSetFragmentDetachRejection,

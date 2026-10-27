@@ -66,7 +66,7 @@ use detach_source::{
 mod etf_read;
 mod exact_equality;
 pub use etf_read::{
-    RegionSetEtfEncodeIdentity, RegionSetEtfEncodeMapCursor, RegionSetEtfEncodeOutputSource,
+    RegionSetEtfEncodeIdentity, RegionSetEtfEncodeMapCursor,
     RegionSetEtfEncodeValue,
 };
 mod inline_exact;

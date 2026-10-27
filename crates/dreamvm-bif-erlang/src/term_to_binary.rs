@@ -90,7 +90,6 @@ impl YieldingBifSeed for SelectedEtfSeed {
             decode: YieldingEtfDecodeOptions::default(),
             iovec_sources: Vec::new(),
             iovec_output_roots: Vec::new(),
-            iovec_output_owned: Vec::new(),
             iovec_segments: Vec::new(),
             encode_finish_retirement: None,
             runtime: SelectedEtfRuntime::New { budget: None },
@@ -173,7 +172,6 @@ struct SelectedEtfIovecSource {
 enum SelectedEtfIovecSourceOrigin {
     Raw(dreamvm_term::RegionSetEtfEncodeValue),
     Existing(usize),
-    Imported(usize),
     Backing,
 }
 
@@ -189,7 +187,6 @@ struct SelectedEtfContinuation {
     decode: YieldingEtfDecodeOptions,
     iovec_sources: Vec<SelectedEtfIovecSource>,
     iovec_output_roots: Vec<YieldingRootId>,
-    iovec_output_owned: Vec<dreamvm_term::OwnedTerm>,
     iovec_segments: Vec<dreamvm_etf::SelectedEtfIovecSegment>,
     // One completed original finalizer keeps only retirement-sensitive owners
     // until this same body reaches scheduler post-lease destruction.
@@ -448,28 +445,17 @@ impl SelectedEtfContinuation {
         words
             .try_reserve_exact(pending)
             .map_err(|_| YieldingResumeFailure::Allocation)?;
-        self.iovec_output_owned
-            .try_reserve(pending)
-            .map_err(|_| YieldingResumeFailure::Allocation)?;
         for source in &mut self.iovec_sources {
             let SelectedEtfIovecSourceOrigin::Raw(raw) = &source.origin else {
                 continue;
             };
-            match reader
-                .etf_encode_output_source(raw)
-                .map_err(|error| match error {
-                    dreamvm_term::RegionSetTermProjectionRejection::Allocation => {
-                        YieldingResumeFailure::Allocation
-                    }
-                    _ => YieldingResumeFailure::Projection,
-                })? {
-                dreamvm_term::RegionSetEtfEncodeOutputSource::Resident(word) => words.push(word),
-                dreamvm_term::RegionSetEtfEncodeOutputSource::Imported(owned) => {
-                    let index = self.iovec_output_owned.len();
-                    self.iovec_output_owned.push(owned);
-                    source.origin = SelectedEtfIovecSourceOrigin::Imported(index);
+            let word = reader.etf_encode_output_source(raw).map_err(|error| match error {
+                dreamvm_term::RegionSetTermProjectionRejection::Allocation => {
+                    YieldingResumeFailure::Allocation
                 }
-            }
+                _ => YieldingResumeFailure::Projection,
+            })?;
+            words.push(word);
         }
         if !words.is_empty() {
             admit(&words, &mut self.iovec_output_roots)?;
@@ -1650,7 +1636,7 @@ impl SelectedEtfContinuation {
                     })
                     .ok_or(YieldingResumeFailure::BackendInvariant)?;
                 let plan = dreamvm_term::PreparedTermBuildPlan::build(
-                    self.iovec_output_roots.len() + self.iovec_output_owned.len(),
+                    self.iovec_output_roots.len(),
                     |builder, roots| {
                         let mut tail = builder.nil()?;
                         let mut copied_end = copied_len;
@@ -1676,9 +1662,6 @@ impl SelectedEtfContinuation {
                                     )?;
                                     match &source.origin {
                                     SelectedEtfIovecSourceOrigin::Existing(index) => builder.existing(roots.get(*index).ok_or(
-                                        dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
-                                    )?)?,
-                                    SelectedEtfIovecSourceOrigin::Imported(index) => builder.existing(roots.get(self.iovec_output_roots.len() + *index).ok_or(
                                         dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
                                     )?)?,
                                     SelectedEtfIovecSourceOrigin::Backing => {
@@ -1710,7 +1693,7 @@ impl SelectedEtfContinuation {
                 match context.return_prepared_term_plan_with_sources(
                     plan,
                     &self.iovec_output_roots,
-                    &self.iovec_output_owned,
+                    &[],
                 ) {
                     Ok(()) => Ok(YieldingBifStep::Complete { reductions: 0 }),
                     Err(

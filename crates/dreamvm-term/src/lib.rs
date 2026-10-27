@@ -154,7 +154,7 @@ pub use execution_word::{
     RegionSetCollectionMarkedFacts, RegionSetCollectionRejection, RegionSetCollectionRootRange,
     RegionSetCollectionRootSelection, RegionSetDeferredCollection, RegionSetDetachedMailboxCohort,
     RegionSetDetachedMessageCommit, RegionSetDetachedTermDetachRejection,
-    RegionSetEtfEncodeIdentity, RegionSetEtfEncodeMapCursor, RegionSetEtfEncodeOutputSource,
+    RegionSetEtfEncodeIdentity, RegionSetEtfEncodeMapCursor,
     RegionSetEtfEncodeValue, RegionSetExactImmediate, RegionSetExactProbe,
     RegionSetFragmentDetachCancellation, RegionSetFragmentDetachPreparationFailure,
     RegionSetFragmentDetachProgress, RegionSetFragmentDetachPublication,

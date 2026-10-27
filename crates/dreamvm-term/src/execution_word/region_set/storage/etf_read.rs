@@ -34,15 +34,6 @@ pub enum RegionSetEtfEncodeIdentity {
     Pid(crate::Pid),
 }
 
-/// Original full-source binary role admitted only after raw encoding completes.
-#[doc(hidden)]
-pub enum RegionSetEtfEncodeOutputSource {
-    /// Original process descriptor, promoted into the existing output root bank.
-    Resident(ExecutionWord),
-    /// Original immutable Fragment provenance for the existing qualified importer.
-    Imported(crate::OwnedTerm),
-}
-
 impl RegionSetEtfEncodeValue {
     fn resident(word: ExecutionWord) -> Self {
         Self { word }
@@ -308,9 +299,8 @@ impl RegionSetTermReadLoan<'_> {
     /// The caller retains no projected source during raw traversal. It may
     /// admit this role only once traversal completes, before clearing raw
     /// coordinates and releasing the original heap's movement exclusion.
-    /// Resident descriptors must enter the original holder's output roots;
-    /// Fragment roles keep their original literal provenance for qualified
-    /// import and must not be replaced by a backing-only binary descriptor.
+    /// The original resident or literal Area word enters the holder's output
+    /// roots and retains its owner through result publication.
     ///
     /// # Errors
     /// Rejects malformed coordinates or a source that is not a whole-byte binary.
@@ -318,7 +308,7 @@ impl RegionSetTermReadLoan<'_> {
     pub fn etf_encode_output_source(
         &self,
         value: &RegionSetEtfEncodeValue,
-    ) -> Result<RegionSetEtfEncodeOutputSource, RegionSetTermProjectionRejection> {
+    ) -> Result<ExecutionWord, RegionSetTermProjectionRejection> {
         self.with_encode_read(value, |read| match read {
             EncodeRead::Resident(term) => {
                 let LexicalTermClass::Binary { bit_len } = term.class()? else {
@@ -327,7 +317,7 @@ impl RegionSetTermReadLoan<'_> {
                 if !bit_len.is_multiple_of(8) {
                     return Err(invalid());
                 }
-                Ok(RegionSetEtfEncodeOutputSource::Resident(term.word))
+                Ok(term.word)
             }
         })
     }
