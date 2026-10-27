@@ -2257,7 +2257,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                         return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
                     }
                     let target = PreparedMapUpdateSemanticTaskTarget::DirectHamtOrder(parent_role);
-                    match self.preflight_rooted_pair_child_in_source(
+                    let preflight = match self.preflight_rooted_pair_child_in_source(
                         owner,
                         roots,
                         update_generation,
@@ -2266,7 +2266,16 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                         false,
                         open_source,
                         wire_identity,
-                    )? {
+                    ) {
+                        Ok(preflight) => preflight,
+                        Err(PreparedMapUpdateSemanticPlanRejection::Allocation) => {
+                            return Ok(PreparedResidentMapSnapshotProgress::NeedResidentIdentityCapacity {
+                                work_charged,
+                            });
+                        }
+                        Err(rejection) => return Err(rejection),
+                    };
+                    match preflight {
                         PreparedRootedSemanticChildPreflight::Ready => {}
                         PreparedRootedSemanticChildPreflight::AdvancedMapSchedule => {
                             work_charged = work_charged

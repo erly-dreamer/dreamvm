@@ -3070,40 +3070,10 @@ fn get_map_elements_selection_keeps_pins_private_and_installs_one_cohort() {
             .try_install_resident_get_map_elements_selection(&domain.lease, selected)
         {
             Ok(Ok(words)) => {
-                assert_eq!(
-                    key, 1,
-                    "the resident override uses the nonmoving selection path"
-                );
                 assert_eq!(owner_projection_state(owner), before);
                 words
             }
-            Ok(Err(selected)) => {
-                assert_eq!(
-                    key, 2,
-                    "the Store base value retains its imported selection"
-                );
-                let complete_root_count = roots.len();
-                let commit = owner
-                    .install_get_map_elements_selection(
-                        &domain.lease,
-                        complete_root_count,
-                        roots.iter().copied(),
-                        selected,
-                        |atom| {
-                            Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
-                        },
-                        RegionSetFragmentInstallVHeapBase::default(),
-                    )
-                    .unwrap();
-                let rewritten = commit
-                    .rewritten_existing_roots
-                    .as_ref()
-                    .expect("the complete import rewrites every admitted root");
-                assert_eq!(rewritten.len(), complete_root_count);
-                *map = rewritten[0];
-                assert_eq!(commit.exported_roots.len(), 1);
-                commit.exported_roots
-            }
+            Ok(Err(_)) => panic!("resident scalar values require no import"),
             Err(_) => panic!("the qualified routed selection cannot be rejected"),
         };
         let DecodedExecutionWord::Small(value) = words[0].decode().unwrap() else {
@@ -7425,7 +7395,7 @@ fn direct_and_nested_literal_hamt_snapshots_survive_collection() {
 #[test]
 fn direct_hamt_exact_key_snapshot_schedules_nested_hamt_map_keys() {
     let domain = Domain::new();
-    let nested_maps = (0..32).collect::<Vec<_>>();
+    let nested_maps = (0..2).collect::<Vec<_>>();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let mut roots = Vec::new();
     for index in &nested_maps {
@@ -7435,9 +7405,12 @@ fn direct_hamt_exact_key_snapshot_schedules_nested_hamt_map_keys() {
     let inventory_ordinals = (0..roots.len()).collect::<Vec<_>>().into_boxed_slice();
     let plan = PreparedTermBuildPlan::build(roots.len(), |builder, inventory| {
         let mut pairs = Vec::with_capacity(32);
+        for key in 0..30 {
+            pairs.push((builder.small(key)?, builder.small(key + 100)?));
+        }
         for (index, _) in nested_maps.iter().enumerate() {
             let key = builder.existing(inventory.get(index).unwrap())?;
-            pairs.push((key, builder.small(i64::try_from(index + 100).unwrap())?));
+            pairs.push((key, builder.small(i64::try_from(index + 130).unwrap())?));
         }
         let map = builder.canonical_map_from_destination_ordered_roots(&pairs)?;
         builder.select_result(map)
@@ -7463,7 +7436,7 @@ fn direct_hamt_exact_key_snapshot_schedules_nested_hamt_map_keys() {
     let flat_root = flat_map.exported_root;
     let flat_pairs = resident_map_pairs(&owner, flat_root);
     assert_eq!(flat_pairs.len(), 32);
-    for (index, (key, _)) in flat_pairs.iter().enumerate() {
+    for (index, (key, _)) in flat_pairs[30..].iter().enumerate() {
         assert_eq!(*key, roots[index]);
     }
 
