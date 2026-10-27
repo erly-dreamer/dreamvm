@@ -1186,6 +1186,8 @@ pub(crate) struct ResidentBodyContents {
     /// Original GC retry purpose retained by this resident across service turns.
     #[cfg(feature = "beam")]
     pub(crate) pending_gc: Option<crate::run_loop::GcRetrySeat>,
+    #[cfg(not(feature = "beam"))]
+    pub(crate) pending_gc: Option<dreamvm_gc::ProcessRegionCollectionAdmission>,
     /// One accepted relationship event retained by the same Service membership.
     #[cfg(feature = "beam")]
     pending_relationship_trace: Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
@@ -1408,7 +1410,6 @@ impl ResidentBody {
             pending_owner_exit,
 
             pending_service,
-            #[cfg(feature = "beam")]
             pending_gc,
             #[cfg(feature = "beam")]
             pending_relationship_trace,
@@ -1432,6 +1433,8 @@ impl ResidentBody {
         let _: &Option<PendingResidentServiceRetry> = pending_service;
         #[cfg(feature = "beam")]
         let _: &Option<crate::run_loop::GcRetrySeat> = pending_gc;
+        #[cfg(not(feature = "beam"))]
+        let _: &Option<dreamvm_gc::ProcessRegionCollectionAdmission> = pending_gc;
         #[cfg(feature = "beam")]
         let _: &Option<crate::process_kernel::PreparedSelectedRelationshipTrace> =
             pending_relationship_trace;
@@ -1509,7 +1512,6 @@ impl ResidentBody {
                     pending_owner_exit: None,
 
                     pending_service: None,
-                    #[cfg(feature = "beam")]
                     pending_gc: None,
                     #[cfg(feature = "beam")]
                     pending_relationship_trace: None,
@@ -9780,7 +9782,6 @@ impl<'store> RunLease<'store> {
             pending_owner_exit: _,
 
             pending_service,
-            #[cfg(feature = "beam")]
             pending_gc,
             #[cfg(feature = "beam")]
             pending_relationship_trace,
@@ -9801,6 +9802,8 @@ impl<'store> RunLease<'store> {
         let _: &Option<PendingResidentServiceRetry> = pending_service;
         #[cfg(feature = "beam")]
         let _: &Option<crate::run_loop::GcRetrySeat> = pending_gc;
+        #[cfg(not(feature = "beam"))]
+        let _: &Option<dreamvm_gc::ProcessRegionCollectionAdmission> = pending_gc;
         #[cfg(feature = "beam")]
         let _: &Option<crate::process_kernel::PreparedSelectedRelationshipTrace> =
             pending_relationship_trace;
@@ -13639,8 +13642,7 @@ fn drop_terminal_resident_body(body: ResidentBodyOwner) -> std::thread::Result<(
         pending_owner_exit,
 
         pending_service,
-        #[cfg(feature = "beam")]
-        mut pending_gc,
+        pending_gc,
         #[cfg(feature = "beam")]
         pending_relationship_trace,
 
@@ -13682,6 +13684,8 @@ fn drop_terminal_resident_body(body: ResidentBodyOwner) -> std::thread::Result<(
         }
     }
     #[cfg(feature = "beam")]
+    let mut pending_gc = pending_gc;
+    #[cfg(feature = "beam")]
     if let Some(pending) = pending_gc.as_mut().and_then(|seat| seat[0].as_mut())
         && let Err(incident) = pending.retire_literal_source()
     {
@@ -13691,7 +13695,6 @@ fn drop_terminal_resident_body(body: ResidentBodyOwner) -> std::thread::Result<(
             crate::host_attachment::retire_panic_contained(incident);
         }
     }
-    #[cfg(feature = "beam")]
     catch_terminal_drop(pending_gc, &mut first);
     catch_terminal_drop(execution, &mut first);
     catch_terminal_drop(startup_cleanup, &mut first);
