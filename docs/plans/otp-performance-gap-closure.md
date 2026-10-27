@@ -152,16 +152,13 @@ independent execution tier and oracle.
 ## Remaining data-operation work
 
 The joined candidate uses safe heap-owned Flat/HAMT nodes, canonical
-node-format Fragment transport and shared immutable literal Areas. Direct,
-Area and Store/Hybrid source roles use the rooted per-role schedule for bounded
-semantic map operations. Direct and Area ETF traversal binds cursors to public
-roots and publication receipts. Ordinary alias-preserving Fragment import
-captures joined Stores into Direct graphs; its fast path rejects cold
-descriptors, and the message fallback materializes them. Point updates and
-relocation require an existing cold descriptor. No admitted production path
-creates the first cold process HAMT. Remove the unreachable cold producer,
-detach manifest and consumer paths while preserving immutable legacy Fragment
-map projections, original source identity, aliases and bounded work.
+node-format Fragment transport and shared immutable literal Areas. Direct and
+Area source roles use the rooted per-role schedule for bounded semantic map
+operations. Direct and Area ETF traversal binds cursors to public roots and
+publication receipts. Ordinary alias-preserving Fragment import materializes
+maps into Direct graphs; immutable legacy Fragment projections retain their
+original source identity, aliases and bounded work. The unreachable cold
+process HAMT descriptor and its resident origin authority are removed.
 Integrated workspace nextest and release qualification remain open.
 
 Direct detach uses one budgeted session through discovery, copying, validation

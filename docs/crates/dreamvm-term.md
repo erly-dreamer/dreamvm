@@ -202,22 +202,20 @@ own dispatch or execution.
 
 ## Maps and native records
 
-Resident Flat maps, immutable Store maps and resident overlays form one
-semantic map. Comparisons, exact hashing, portable hashing and complete
-lookups must include both Store and resident populations, including compound
-keys. Store and overlay roots retain their actual original owners; a decoded
-map path is not a new map authority.
+Resident Flat and HAMT maps, literal Areas and immutable Fragment maps share
+one semantic map contract. Comparisons, exact hashing, portable hashing and
+complete lookups include compound keys and retain each source's actual owner.
+A decoded map path is not a new map authority.
 
 Bounded exact lookup returns `Present`, `Absent` or `Undecided`. A returned
-resident value word remains owner-qualified; a Store value may require import
-and therefore have no resident word. A complete Flat scan can establish
-absence. Unsupported keys, exhausted work and unreadable storage remain
-`Undecided`, leaving the instruction unchanged for its resumable path. An
-optimization cannot certify a miss from an incomplete scan.
+resident value word remains owner-qualified; an immutable Fragment value may
+require import and therefore have no resident word. A complete Flat scan can
+establish absence. Unsupported keys, exhausted work and unreadable storage
+remain `Undecided`, leaving the instruction unchanged for its resumable path.
+An optimization cannot certify a miss from an incomplete scan.
 
-Map iteration preserves canonical route and collision topology across Store
-and overlay populations. Physical Flat order is distinct from canonical term
-order and packed HAMT paths. Exact full-hash collisions retain all remaining
+Map iteration preserves canonical route and collision topology. Physical Flat
+order is distinct from canonical term order and packed HAMT paths. Exact full-hash collisions retain all remaining
 routing levels before the collision tuple. Routing hashes qualified keys with
 the pinned OTP internal stream, including the continuous state through nested
 maps and the actual typed HAMT nodes of each source.
@@ -658,8 +656,7 @@ returning a boolean to ETS.
 Resumable resident-map operations retain one source-role schedule table.
 Direct and literal-area HAMTs keep a source-free physical cursor and its
 current leaf checkpoint; canonical comparison lazily admits a checkpoint/key
-index and sorts only its permutation. Hybrid schedules preserve their physical
-Store/overlay entries and use the same bounded heap sort for canonical order.
+index and sorts only its permutation.
 Each active schedule owns its comparator, so comparing a map-valued key can
 schedule another map without borrowing the outer comparator again. Physical
 and canonical facets coexist when a lookup queries its own outer map.
@@ -673,9 +670,7 @@ The source-free point receipt preserves collision progress, and final value
 selection rederives that route from the current rooted map. Hash completion
 and each rejected candidate release their admitted semantic-root suffix through
 the existing holder bank. The next comparison requires the exact original
-input prefix, including aliases, before reusing descendant roles. Store
-lookups keep
-their immutable plan and overlay-first route. General MapMembership retains
+input prefix, including aliases, before reusing descendant roles. General MapMembership retains
 physical pair ordinals for mutation consumers. Collection refresh requalifies
 the original inventoried source role and publication receipt before projecting
 checkpoints or routes.

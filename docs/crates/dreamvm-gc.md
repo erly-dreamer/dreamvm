@@ -438,7 +438,7 @@ admits complete roots, and prepends their ordinals before the existing moving
 installer. No temporary empty inventory substitutes for complete moving roots.
 
 The scalar snapshot terminal appends bounded immediate Direct/Area key or
-value prefixes and resident overlay key prefixes. Qualified map and accumulator
+value prefixes. Qualified map and accumulator
 pins first try the nonmoving owner writer. A capacity miss retains the original
 source-free batch for complete inventory admission and checked growth. The
 owner validates every selected head and destination cell before writing. The
@@ -997,7 +997,7 @@ preserving the first incident while releasing the remaining sources.
 
 Persistent-term writes select forced literal copying on that same cohort
 session before bounded child work. The original traversal carries the purpose
-through Hybrid child detachment and final sealing, discarding inherited
+through immutable child detachment and final sealing, discarding inherited
 module and global origin sidecars for the new key/value area. Ordinary cohort
 detachment preserves its original immutable origins. No collection policy or
 root inventory changes at this boundary.
