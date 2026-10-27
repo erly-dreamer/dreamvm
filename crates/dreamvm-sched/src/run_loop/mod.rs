@@ -825,6 +825,7 @@ pub(crate) struct PendingSystemTaskGc {
 pub(crate) enum PendingSystemTaskGcPurpose {
     Requests,
     NativeLiteralRelease,
+    NativeHost,
     LiteralRelease {
         request: Option<dreamvm_process::PendingPersistentLiteralRelease>,
         copied: bool,
@@ -854,7 +855,7 @@ impl PendingSystemTaskGcPurpose {
             Self::LiteralRelease { request, .. } => request
                 .take()
                 .map_or(Ok(()), retire_literal_release_request),
-            Self::Requests | Self::NativeLiteralRelease => Ok(()),
+            Self::Requests | Self::NativeLiteralRelease | Self::NativeHost => Ok(()),
         }
     }
 
