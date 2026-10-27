@@ -56,6 +56,12 @@ impl B5Reachability {
         {
             return Ok(());
         }
+        let generation = usize::from(lease.generation == BinaryLeaseGeneration::Old);
+        let credited = self.binary_policy_credit[generation]
+            .checked_add(lease.policy_credited_words)
+            .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow {
+                generation: lease.generation,
+            })?;
         fold_binary_lease_charge(
             lease.generation,
             lease.retained_words,
@@ -70,6 +76,7 @@ impl B5Reachability {
                 &mut self.young_binary_survivors,
             )?;
         }
+        self.binary_policy_credit[generation] = credited;
         Ok(())
     }
 }
@@ -353,7 +360,7 @@ impl RegionSetOwner {
         } else {
             // A genuine failed Minor expands to the required Full graph here.
             // Build all fallible marks first so refusal retains the old trace.
-            let mut reachability = trace_b5_collection_reachability(source, roots, mode, &[])?;
+            let mut reachability = trace_b5_collection_reachability(source, roots, mode)?;
             let (direct, cold) =
                 extend_retained_fragment_reachability(source, &mut reachability, fragments)?;
             trace.reachability = reachability;
@@ -1101,21 +1108,32 @@ impl RegionSetOwner {
         select_layout: impl FnOnce(RegionSetCollectionMarkedFacts) -> usize,
     ) -> Result<PreparedB5CollectionAttempt, B5RelocationRejection> {
         faults.check(RelocationFaultPoint::BeforePlanning)?;
+        let excluded_selection = match excluded_selection {
+            Some(RegionSetCollectionRootSelection::Range(range)) => {
+                range
+                    .checked_end(roots.len())
+                    .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+                (range.len != 0).then_some(RegionSetCollectionRootSelection::Range(range))
+            }
+            Some(RegionSetCollectionRootSelection::Placements(placements)) => {
+                if placements.len() != roots.len() {
+                    return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                }
+                placements
+                    .iter()
+                    .any(|placement| *placement != RegionSetHeapRootPlacement::Ordinary)
+                    .then_some(RegionSetCollectionRootSelection::Placements(placements))
+            }
+            None => None,
+        };
         let source = LiveB5Source::open(self)?;
-        let minor_roots = Vec::new();
-        let minor_private_map_roots = Vec::new();
         let traced_roots = roots;
         let mut existing_literals = None;
         let mut existing_totals = None;
         let (mut reachability, excluded, retained_fragment_starts, retained_fragment_cold) =
             match excluded_selection {
                 None => (
-                    trace_b5_collection_reachability(
-                        &source,
-                        traced_roots,
-                        mode,
-                        &minor_private_map_roots,
-                    )?,
+                    trace_b5_collection_reachability(&source, traced_roots, mode)?,
                     RegionSetCollectionExcludedReachability::default(),
                     Vec::new(),
                     Vec::new(),
@@ -1134,22 +1152,25 @@ impl RegionSetOwner {
                         }
                     }
                     let literal_marks = literal_reachability_marks(&source)?;
-                    let (mut reachability, mut pending, traversal_bound) =
-                        new_b5_reachability_trace(
-                            &source,
-                            traced_roots
-                                .len()
-                                .saturating_add(if mode == B5CollectionMode::Minor {
-                                    source.descriptor.cold_len
-                                } else {
-                                    0
-                                }),
-                        )?;
+                    let (mut reachability, mut pending, traversal_bound) = if mode
+                        == B5CollectionMode::Minor
+                        && has_young_fragment_envelope(&source, roots, selection, fragments)?
+                    {
+                        new_young_reachability_trace(&source, roots.len())?
+                    } else {
+                        new_b5_reachability_trace(&source, roots.len())?
+                    };
                     let mut cursor = 0_usize;
 
-                    // Trace every ordinary root first. A graph shared by an
-                    // ordinary root and the selected subrange is marked here and
-                    // therefore cannot appear in the later exclusive delta.
+                    // Ordinary process roots establish shared binary custody.
+                    // On-heap attachments then join heap attribution before the
+                    // final OffHeap extension. These are different selections.
+                    let attached_root = |index: usize| match selection {
+                        RegionSetCollectionRootSelection::Placements(placements) => {
+                            placements[index] != RegionSetHeapRootPlacement::Ordinary
+                        }
+                        _ => selection.contains(index),
+                    };
                     extend_b5_reachability(
                         &source,
                         &mut reachability,
@@ -1160,15 +1181,35 @@ impl RegionSetOwner {
                             .iter()
                             .copied()
                             .enumerate()
-                            .filter(|(index, _)| !selection.contains(*index))
+                            .filter(|(index, _)| !attached_root(*index))
                             .map(|(index, word)| (word, RelocationWordLocation::Root(index))),
                     )?;
+                    let ordinary_binary_credit = reachability.binary_policy_credit;
+                    if let RegionSetCollectionRootSelection::Placements(placements) = selection {
+                        extend_b5_reachability(
+                            &source,
+                            &mut reachability,
+                            &mut pending,
+                            &mut cursor,
+                            traversal_bound,
+                            roots
+                                .iter()
+                                .copied()
+                                .enumerate()
+                                .filter(|(index, _)| {
+                                    placements[*index] == RegionSetHeapRootPlacement::OnHeapFragment
+                                })
+                                .map(|(index, word)| (word, RelocationWordLocation::Root(index))),
+                        )?;
+                    }
                     let ordinary = b5_reachability_totals(
                         &source,
                         &reachability,
                         literal_marks.as_ref(),
                         mode,
                     )?;
+                    let retained_exclusive =
+                        exclusive_retained_fragment_words(&source, &reachability, fragments)?;
 
                     // Extend the same mark state with the selected roots. The
                     // cumulative difference is exact exclusive reachability,
@@ -1202,17 +1243,26 @@ impl RegionSetOwner {
                         mode,
                     )?;
                     let exclusive = checked_reachability_difference(with_excluded, ordinary)?;
+                    let mut excluded = excluded_reachability_after_collection(exclusive, mode)?;
+                    excluded.young_fragment_words_after = retained_exclusive;
+                    let garbage_credit =
+                        untraced_attached_binary_credit(&source, &reachability, fragments)?;
+                    excluded.young_binary_credited_words_before = reachability.binary_policy_credit
+                        [0]
+                    .checked_sub(ordinary_binary_credit[0])
+                    .and_then(|n| n.checked_add(garbage_credit[0]))
+                    .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+                    excluded.old_binary_credited_words_before = reachability.binary_policy_credit
+                        [1]
+                    .checked_sub(ordinary_binary_credit[1])
+                    .and_then(|n| n.checked_add(garbage_credit[1]))
+                    .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
 
                     if matches!(mode, B5CollectionMode::Full | B5CollectionMode::Hibernate) {
                         existing_totals = Some(with_excluded);
                     }
                     existing_literals = Some(literal_marks);
-                    (
-                        reachability,
-                        excluded_reachability_after_collection(exclusive, mode)?,
-                        retained_direct,
-                        retained_cold,
-                    )
+                    (reachability, excluded, retained_direct, retained_cold)
                 }
             };
         if mode == B5CollectionMode::Minor {
@@ -1227,7 +1277,6 @@ impl RegionSetOwner {
             generation: source.marker().generation(),
             descriptor: source.descriptor,
             mode,
-            minor_roots,
             reachability,
             excluded,
             marked_geometry: existing_totals
@@ -1383,13 +1432,8 @@ impl RegionSetOwner {
             self.marked_collection_facts_with_fragments(&source, trace, fragments)?;
         }
         let reachability = &trace.reachability;
-        let minor_roots = &trace.minor_roots;
         let excluded = trace.excluded;
-        let traced_roots = if mode == B5CollectionMode::Minor {
-            minor_roots.as_slice()
-        } else {
-            roots
-        };
+        let traced_roots = roots;
         let collection = B5CollectionPlan::prepare(
             &source,
             reachability,
@@ -1476,6 +1520,27 @@ impl RegionSetOwner {
             &mut work,
         )?;
 
+        let old_objects = collection
+            .direct_plans()
+            .filter(|plan| plan.destination_space == DirectSpace::Old)
+            .try_fold(0_usize, |count, plan| count.checked_add(plan.live_objects))
+            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+        let literal_old_objects = collection
+            .literal_area_forwarding
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.destination(),
+                    LiteralAreaDestination::Direct {
+                        space: DirectSpace::Old,
+                        ..
+                    }
+                )
+            })
+            .count();
+        draft.core_mut().old_direct_object_count = old_objects
+            .checked_add(literal_old_objects)
+            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
         draft.validate_before_publication(descriptor_for_layout)?;
         faults.check(RelocationFaultPoint::BeforeCandidateValidation)?;
         let candidate_stock = if collection.literal_release.is_none() {
@@ -1499,17 +1564,8 @@ impl RegionSetOwner {
         let retained_fragment_spans =
             prepare_retained_fragment_remaps(&source, &candidate, &collection, fragments)?;
         let candidate_source = LiveB5Source::open(&candidate)?;
-        let candidate_private_map_roots = if mode == B5CollectionMode::Minor {
-            implicit_old_private_map_roots(&candidate_source)?
-        } else {
-            Vec::new()
-        };
-        let mut candidate_reachability = trace_b5_collection_reachability(
-            &candidate_source,
-            &rewritten_all_roots,
-            mode,
-            &candidate_private_map_roots,
-        )?;
+        let mut candidate_reachability =
+            trace_b5_collection_reachability(&candidate_source, &rewritten_all_roots, mode)?;
         let _ = extend_retained_fragment_reachability(
             &candidate_source,
             &mut candidate_reachability,
@@ -1855,6 +1911,9 @@ impl RegionSetOwner {
                     destination_index,
                     draft,
                     |field, destination, work| {
+                        if direct.destination_space == DirectSpace::Old {
+                            validate_minor_promoted_map_field(source, collection, field)?;
+                        }
                         rewrite_collected_direct_map_field(
                             source,
                             field,
@@ -1895,6 +1954,9 @@ impl RegionSetOwner {
                                 location,
                                 error,
                             })?;
+                        if direct.destination_space == DirectSpace::Old {
+                            validate_minor_promoted_value(source, collection, child, location)?;
+                        }
                         let rewritten = source.rewrite_collected_execution_word(
                             child,
                             location,
@@ -1956,6 +2018,19 @@ impl RegionSetOwner {
                             unreachable!("a boxed object is neither immediate nor cons")
                         }
                     };
+                    if direct.destination_space == DirectSpace::Old {
+                        if let Some(CollectionBinaryWindow::Projected(ValidatedBinaryWindow {
+                            lease: Some(lease),
+                            ..
+                        })) = binary
+                        {
+                            if collection.relocated_age(lease.slot_index, lease.age)
+                                != HeapObjectAge::Old
+                            {
+                                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                            }
+                        }
+                    }
                     write(destination_index, stored)?;
                     destination_index += 1;
                     faults.check(match direct.destination_space {
@@ -1995,6 +2070,9 @@ impl RegionSetOwner {
                                     location,
                                     error,
                                 })?;
+                            if direct.destination_space == DirectSpace::Old {
+                                validate_minor_promoted_value(source, collection, child, location)?;
+                            }
                             ObjectStorageWord::execution(source.rewrite_collected_execution_word(
                                 child,
                                 location,
@@ -2087,6 +2165,9 @@ impl RegionSetOwner {
                     one_based_slot,
                     index: child,
                 };
+                if collection.relocated_age(index, slot.age) == HeapObjectAge::Old {
+                    validate_minor_promoted_value(source, collection, word, location)?;
+                }
                 let rewritten = source.rewrite_collected_execution_word(
                     word,
                     location,
@@ -2286,20 +2367,13 @@ pub(super) fn trace_b5_reachability_charging_descriptor_suffix(
     roots: &[ExecutionWord],
     first_charged_descriptor: usize,
 ) -> Result<B5Reachability, B5RelocationRejection> {
-    trace_b5_reachability_inner(
-        source,
-        roots,
-        first_charged_descriptor,
-        B5CollectionMode::Preserve,
-        None,
-    )
+    trace_b5_reachability_inner(source, roots, first_charged_descriptor, None)
 }
 
 fn trace_b5_collection_reachability(
     source: &LiveB5Source<'_>,
     roots: &[ExecutionWord],
     mode: B5CollectionMode,
-    private_map_roots: &[(DirectSpace, usize)],
 ) -> Result<B5Reachability, B5RelocationRejection> {
     if mode == B5CollectionMode::Minor {
         let (mut marks, mut pending, bound) = new_young_reachability_trace(source, roots.len())?;
@@ -2318,7 +2392,7 @@ fn trace_b5_collection_reachability(
         )?;
         return Ok(marks);
     }
-    trace_b5_reachability_inner(source, roots, 0, mode, Some(private_map_roots))
+    trace_b5_reachability_inner(source, roots, 0, None)
 }
 
 // Existing retained-cold marks distinguish the one opaque support record from
@@ -2486,6 +2560,11 @@ fn seed_trace_retained_fragments(
     if fragments.retained_fragment_count() == 0
         || !trace.retained_fragment_starts.is_empty()
         || !trace.retained_fragment_cold.is_empty()
+        || trace
+            .reachability
+            .minor_cold
+            .as_ref()
+            .is_some_and(|young| !young.retained.is_empty())
     {
         return Ok(());
     }
@@ -2524,43 +2603,14 @@ fn prepare_retained_fragment_remaps(
     finish_exact_box(spans, count).map_err(|_| B5RelocationRejection::TraversalAllocationFailure)
 }
 
-fn implicit_old_private_map_roots(
-    source: &LiveB5Source<'_>,
-) -> Result<Vec<(DirectSpace, usize)>, B5RelocationRejection> {
-    let old_objects = direct_object_count(source, DirectSpace::Old)?;
-    let mut roots = Vec::new();
-    roots
-        .try_reserve_exact(old_objects)
-        .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-    let mut index = 0_usize;
-    while index < source.descriptor.old_len {
-        if DirectMapAllocationView::at(source, DirectSpace::Old, index)?
-            .is_some_and(|view| view.is_private())
-        {
-            roots.push((DirectSpace::Old, index));
-        }
-        index = direct_object_end(source, DirectSpace::Old, index)?;
-    }
-    Ok(roots)
-}
-
 fn trace_b5_reachability_inner(
     source: &LiveB5Source<'_>,
     roots: &[ExecutionWord],
     first_charged_descriptor: usize,
-    mode: B5CollectionMode,
     private_map_roots: Option<&[(DirectSpace, usize)]>,
 ) -> Result<B5Reachability, B5RelocationRejection> {
-    let (mut reachability, mut pending, traversal_bound) = new_b5_reachability_trace(
-        source,
-        roots
-            .len()
-            .saturating_add(if mode == B5CollectionMode::Minor {
-                source.descriptor.cold_len
-            } else {
-                0
-            }),
-    )?;
+    let (mut reachability, mut pending, traversal_bound) =
+        new_b5_reachability_trace(source, roots.len())?;
     reachability.binary_charge_descriptor_start = first_charged_descriptor;
     let mut cursor = 0;
     extend_b5_reachability(
@@ -2585,41 +2635,9 @@ fn trace_b5_reachability_inner(
             private_map_roots.iter().copied(),
         )?;
     }
-    if mode == B5CollectionMode::Minor {
-        extend_implicit_old_cold_reachability(
-            source,
-            &mut reachability,
-            &mut pending,
-            &mut cursor,
-            traversal_bound,
-        )?;
-    }
     Ok(reachability)
 }
 
-fn extend_implicit_old_cold_reachability(
-    source: &LiveB5Source<'_>,
-    reachability: &mut B5Reachability,
-    pending: &mut BuildVec<(ExecutionWord, RelocationWordLocation)>,
-    cursor: &mut usize,
-    traversal_bound: usize,
-) -> Result<(), B5RelocationRejection> {
-    extend_cold_collection_roots(
-        source,
-        reachability,
-        pending,
-        cursor,
-        traversal_bound,
-        0..source.descriptor.cold_len,
-        HeapObjectAge::Old,
-        None,
-    )
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one typed cold root walker serves Old and attached Fragment allocations"
-)]
 fn extend_cold_collection_roots(
     source: &LiveB5Source<'_>,
     reachability: &mut B5Reachability,
@@ -4137,12 +4155,13 @@ pub(super) fn initialize_collected_literal_area_descriptors(
         faults.check(RelocationFaultPoint::BeforeDescriptorAllocation(
             carrier.slot + 1,
         ))?;
-        let record = ResidentDescriptorInput::BinaryLease(
-            ResidentBinaryLeaseDescriptor::from_validated_owner(
-                BinaryLeaseGeneration::Old,
-                owner.clone_exact(),
-            ),
+        let mut lease = ResidentBinaryLeaseDescriptor::from_validated_owner(
+            BinaryLeaseGeneration::Old,
+            owner.clone_exact(),
         );
+        // Literal relocation is not another ordinary off-heap sweep.
+        lease.policy_credited_words = 0;
+        let record = ResidentDescriptorInput::BinaryLease(lease);
         faults.check(RelocationFaultPoint::AfterDescriptorPayloadClone(
             carrier.slot + 1,
         ))?;
@@ -4236,6 +4255,25 @@ pub(super) fn direct_object_heap_words(
     index: usize,
     end: usize,
 ) -> Result<usize, B5RelocationRejection> {
+    direct_object_heap_words_with_purpose(source, space, index, end, false)
+}
+
+fn direct_object_heap_words_for_minor(
+    source: &LiveB5Source<'_>,
+    space: DirectSpace,
+    index: usize,
+    end: usize,
+) -> Result<usize, B5RelocationRejection> {
+    direct_object_heap_words_with_purpose(source, space, index, end, true)
+}
+
+fn direct_object_heap_words_with_purpose(
+    source: &LiveB5Source<'_>,
+    space: DirectSpace,
+    index: usize,
+    end: usize,
+    young_only: bool,
+) -> Result<usize, B5RelocationRejection> {
     if let Some(map) = DirectMapAllocationView::at(source, space, index)? {
         return usize::try_from(map.semantic_words())
             .map_err(|_| B5RelocationRejection::TraversalBoundExceeded);
@@ -4247,21 +4285,22 @@ pub(super) fn direct_object_heap_words(
             _ => return Err(B5RelocationRejection::CandidateReachabilityMismatch),
         };
         if matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) {
-            source.validate_collection_binary_window(
-                space,
-                index,
-                header,
-                space == DirectSpace::Young,
-            )?;
+            source.validate_collection_binary_window(space, index, header, young_only)?;
             let mode = source.word(space, index + 1)?.raw();
             if matches!(
                 mode,
-                BINARY_WINDOW_MATCH_BACKING | BINARY_WINDOW_MATCH_INLINE
+                BINARY_WINDOW_MATCH_BACKING
+                    | BINARY_WINDOW_MATCH_INLINE
+                    | BINARY_WINDOW_TEMP_INLINE
             ) {
                 return Ok(0);
             }
             words = words
-                .checked_sub(1)
+                .checked_sub(if mode == BINARY_WINDOW_ACTIVE_WRITABLE {
+                    2
+                } else {
+                    1
+                })
                 .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
         }
     }
@@ -4606,6 +4645,74 @@ fn rewrite_collected_direct_map_field(
     }
 }
 
+fn validate_minor_promoted_value(
+    source: &LiveB5Source<'_>,
+    collection: &B5CollectionPlan,
+    word: ExecutionWord,
+    location: RelocationWordLocation,
+) -> Result<(), B5RelocationRejection> {
+    match word
+        .decode()
+        .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })?
+    {
+        DecodedExecutionWord::Direct(reference) => {
+            let coordinate = source.direct_allocation_coordinate(reference, location)?;
+            if coordinate.space == DirectSpace::Young
+                && collection
+                    .direct(coordinate.space, coordinate.index)
+                    .destination_space
+                    != DirectSpace::Old
+            {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            }
+        }
+        DecodedExecutionWord::External(reference) => {
+            let index = (reference.owner_slot() - 1) as usize;
+            let slot = source.slot(index)?;
+            if collection.relocated_age(index, slot.age) != HeapObjectAge::Old {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_minor_promoted_map_field(
+    source: &LiveB5Source<'_>,
+    collection: &B5CollectionPlan,
+    field: DirectMapAllocationField,
+) -> Result<(), B5RelocationRejection> {
+    match field {
+        DirectMapAllocationField::PublicValue { location, value } => {
+            validate_minor_promoted_value(source, collection, value, location)
+        }
+        DirectMapAllocationField::PrivateMapLink { location, target } => {
+            let old = match target {
+                DirectMapAllocationLink::Process { space, start, .. } => {
+                    space == DirectSpace::Old
+                        || collection.direct(space, start).destination_space == DirectSpace::Old
+                }
+                DirectMapAllocationLink::LiteralArea {
+                    reference,
+                    generation,
+                    kind,
+                } => {
+                    let (slot, _) = source.literal_area_map_binding(reference, kind, location)?;
+                    slot.generation == generation
+                        && collection.relocated_age((reference.owner_slot() - 1) as usize, slot.age)
+                            == HeapObjectAge::Old
+                }
+            };
+            if old {
+                Ok(())
+            } else {
+                Err(B5RelocationRejection::CandidateReachabilityMismatch)
+            }
+        }
+    }
+}
+
 fn direct_kind_for_map_allocation(kind: DirectMapAllocationKind) -> DirectKind {
     match kind {
         DirectMapAllocationKind::Leaf => DirectKind::Cons,
@@ -4708,6 +4815,7 @@ fn b5_reachability_totals(
         native_record_heap_words: cold_words.native_record_heap_words,
         binary_vheap: reachability.binary_vheap,
         young_binary_survivors: reachability.young_binary_survivors,
+        binary_policy_credit: reachability.binary_policy_credit,
         ..B5ReachabilityTotals::default()
     };
     for space in [DirectSpace::Young, DirectSpace::Old] {
@@ -4803,7 +4911,7 @@ fn minor_reachability_totals(
             totals.marked_heap_words.include_cold(
                 age,
                 source.start_metadata(DirectSpace::Young, index)?.placement,
-                direct_object_heap_words(source, DirectSpace::Young, index, end)?,
+                direct_object_heap_words_for_minor(source, DirectSpace::Young, index, end)?,
             )?;
         }
         index = end;
@@ -4822,6 +4930,12 @@ fn minor_reachability_totals(
         }
         if let ColdRecord::BinaryLease(lease) = record {
             if !lease.borrowed_immutable {
+                let generation = usize::from(lease.generation == BinaryLeaseGeneration::Old);
+                totals.binary_policy_credit[generation] = totals.binary_policy_credit[generation]
+                    .checked_add(lease.policy_credited_words)
+                    .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow {
+                        generation: lease.generation,
+                    })?;
                 fold_binary_lease_charge(
                     lease.generation,
                     lease.retained_words(),
@@ -4901,6 +5015,101 @@ fn retained_semantic_fragment_words(
     Ok((marked, marked))
 }
 
+fn exclusive_retained_fragment_words(
+    source: &LiveB5Source<'_>,
+    ordinary: &B5Reachability,
+    fragments: &dyn RegionSetRetainedFragmentSource,
+) -> Result<usize, B5RelocationRejection> {
+    let mut words = 0_usize;
+    for ordinal in 0..fragments.retained_fragment_count() {
+        let span = fragments
+            .retained_fragment_span(ordinal)
+            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+        literal_area_scan::visit_fragment_allocations(
+            source,
+            span,
+            |error| error,
+            |allocation| {
+                let extent = match allocation {
+                    literal_area_scan::FragmentAllocation::Direct { start, end, .. }
+                        if ordinary.young_object_starts[start] == 0 =>
+                    {
+                        direct_object_heap_words_with_purpose(
+                            source,
+                            DirectSpace::Young,
+                            start,
+                            end,
+                            ordinary.is_young_only(),
+                        )?
+                    }
+                    literal_area_scan::FragmentAllocation::Cold { index, record }
+                        if ordinary.cold_mark(index) == 0 =>
+                    {
+                        record.ordinary_heap_words()?
+                    }
+                    _ => 0,
+                };
+                words = words
+                    .checked_add(extent)
+                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+                Ok(())
+            },
+        )?;
+    }
+    Ok(words)
+}
+
+/// Attribute actual attached garbage without adding it to physical live marks.
+/// OffHeap retained allocations are already traced; OnHeap attached garbage
+/// can disappear in this collection while still owning original policy credit.
+fn untraced_attached_binary_credit(
+    source: &LiveB5Source<'_>,
+    traced: &B5Reachability,
+    fragments: &dyn RegionSetRetainedFragmentSource,
+) -> Result<[usize; 2], B5RelocationRejection> {
+    let complete = fragments.attached_fragment_count();
+    let count = complete.unwrap_or_else(|| fragments.retained_fragment_count());
+    let mut seen = HashSet::new();
+    let mut credit = [0_usize; 2];
+    for ordinal in 0..count {
+        let span = if complete.is_some() {
+            fragments.attached_fragment_span(ordinal)
+        } else {
+            fragments.retained_fragment_span(ordinal)
+        }
+        .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+        seen.try_reserve(span.cold_loci().len())
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        literal_area_scan::visit_fragment_allocations(
+            source,
+            span,
+            |error| error,
+            |allocation| {
+                if let literal_area_scan::FragmentAllocation::Cold {
+                    index,
+                    record: ColdRecord::BinaryLease(lease),
+                } = allocation
+                {
+                    if traced.cold_mark(index) == 0
+                        && seen.insert(index)
+                        && !lease.borrowed_immutable
+                    {
+                        let generation =
+                            usize::from(lease.generation == BinaryLeaseGeneration::Old);
+                        credit[generation] = credit[generation]
+                            .checked_add(lease.policy_credited_words)
+                            .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow {
+                                generation: lease.generation,
+                            })?;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+    }
+    Ok(credit)
+}
+
 fn collection_stock_with_retained_fragments(
     source: &LiveB5Source<'_>,
     geometry: B5MarkedCollectionGeometry,
@@ -4946,6 +5155,14 @@ fn checked_reachability_difference(
     before: B5ReachabilityTotals,
 ) -> Result<B5ReachabilityTotals, B5RelocationRejection> {
     Ok(B5ReachabilityTotals {
+        binary_policy_credit: [
+            after.binary_policy_credit[0]
+                .checked_sub(before.binary_policy_credit[0])
+                .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
+            after.binary_policy_credit[1]
+                .checked_sub(before.binary_policy_credit[1])
+                .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
+        ],
         marked_heap_words: after
             .marked_heap_words
             .checked_difference(before.marked_heap_words)?,
@@ -5007,6 +5224,14 @@ fn excluded_reachability_after_collection(
         young_fragment_words_before: before.marked_heap_words.young_fragment_words,
         old_heap_words_before: before.marked_heap_words.old_words,
         young_survivor_words_before: before.marked_heap_words.young_survivor_words,
+        promoted_heap_words: if mode == B5CollectionMode::Minor {
+            before.marked_heap_words.young_survivor_words
+        } else {
+            0
+        },
+        young_fragment_words_after: 0,
+        young_binary_credited_words_before: before.binary_policy_credit[0],
+        old_binary_credited_words_before: before.binary_policy_credit[1],
         young_heap_words_after: before.marked_heap_words.after_collection(mode)?.young_words,
         old_heap_words_after: before.marked_heap_words.after_collection(mode)?.old_words,
         young_direct_words_before: before.young_direct_words,
@@ -5640,14 +5865,7 @@ impl B5CollectionPlan {
             )?)
         };
 
-        let preserve_old = mode == B5CollectionMode::Minor
-            && release.is_none()
-            && (source.descriptor.old_capacity == 0
-                || source
-                    .descriptor
-                    .old_len
-                    .checked_add(source.descriptor.young_len)
-                    .is_some_and(|required| required <= source.descriptor.old_capacity));
+        let preserve_old = false;
         let mut destination_by_source_slot = Vec::new();
         destination_by_source_slot
             .try_reserve_exact(source.descriptor.cold_len)
@@ -5655,80 +5873,42 @@ impl B5CollectionPlan {
         destination_by_source_slot.resize(source.descriptor.cold_len, COLLECTION_UNMAPPED);
         let mut destination_generations = Vec::new();
         let mut record_kinds = Vec::new();
-        if preserve_old {
-            destination_generations
-                .try_reserve_exact(source.descriptor.cold_len)
-                .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-            record_kinds
-                .try_reserve_exact(source.descriptor.cold_len)
-                .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-            for (source_index, destination) in destination_by_source_slot.iter_mut().enumerate() {
-                let slot = source.slot(source_index)?;
-                let (_, source_plan, _) = source.record_pointer(source_index)?;
-                let released = source_plan.kind == DescriptorRecordKind::ResidentLiteralArea
-                    && release
-                        .as_ref()
-                        .is_some_and(|(selection, _, _)| selection.cold[source_index] != 0);
-                let live = !released
-                    && source_plan.kind != DescriptorRecordKind::Vacant
-                    && (slot.age == HeapObjectAge::Old
-                        || reachability.descriptors[source_index] != 0);
-                if live {
-                    *destination = source_index;
-                    destination_generations.push(slot.generation);
-                    record_kinds.push(source_plan.kind);
-                } else if source_plan.kind == DescriptorRecordKind::Vacant {
-                    destination_generations.push(slot.generation);
-                    record_kinds.push(DescriptorRecordKind::Vacant);
-                } else {
-                    destination_generations.push(slot.generation.successor().map_err(|_| {
-                        B5RelocationRejection::DescriptorSlotGenerationExhausted {
-                            source_slot: source_index,
-                            destination_slot: source_index,
-                        }
-                    })?);
-                    record_kinds.push(DescriptorRecordKind::Vacant);
-                }
+
+        let survivor_count = reachability
+            .descriptors
+            .iter()
+            .filter(|mark| **mark != 0)
+            .count();
+        destination_generations
+            .try_reserve_exact(survivor_count)
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        record_kinds
+            .try_reserve_exact(survivor_count)
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        for (source_index, destination_entry) in destination_by_source_slot.iter_mut().enumerate() {
+            let (_, plan, _) = source.record_pointer(source_index)?;
+            // A selected area binding disappears after its objects move.
+            // Selected borrowed binary leases instead become owned Old
+            // leases and must retain a destination for their windows.
+            let released = plan.kind == DescriptorRecordKind::ResidentLiteralArea
+                && release
+                    .as_ref()
+                    .is_some_and(|(selection, _, _)| selection.cold[source_index] != 0);
+            if reachability.descriptors[source_index] == 0 || released {
+                continue;
             }
-        } else {
-            let survivor_count = reachability
-                .descriptors
-                .iter()
-                .filter(|mark| **mark != 0)
-                .count();
-            destination_generations
-                .try_reserve_exact(survivor_count)
-                .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-            record_kinds
-                .try_reserve_exact(survivor_count)
-                .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-            for (source_index, destination_entry) in
-                destination_by_source_slot.iter_mut().enumerate()
-            {
-                let (_, plan, _) = source.record_pointer(source_index)?;
-                // A selected area binding disappears after its objects move.
-                // Selected borrowed binary leases instead become owned Old
-                // leases and must retain a destination for their windows.
-                let released = plan.kind == DescriptorRecordKind::ResidentLiteralArea
-                    && release
-                        .as_ref()
-                        .is_some_and(|(selection, _, _)| selection.cold[source_index] != 0);
-                if reachability.descriptors[source_index] == 0 || released {
-                    continue;
-                }
-                let destination_index = record_kinds.len();
-                *destination_entry = destination_index;
-                let source_generation = source.slot(source_index)?.generation;
-                let destination_generation = source.slot(destination_index)?.generation;
-                let generation = collected_descriptor_generation(
-                    source_index,
-                    destination_index,
-                    source_generation,
-                    destination_generation,
-                )?;
-                destination_generations.push(generation);
-                record_kinds.push(plan.kind);
-            }
+            let destination_index = record_kinds.len();
+            *destination_entry = destination_index;
+            let source_generation = source.slot(source_index)?.generation;
+            let destination_generation = source.slot(destination_index)?.generation;
+            let generation = collected_descriptor_generation(
+                source_index,
+                destination_index,
+                source_generation,
+                destination_generation,
+            )?;
+            destination_generations.push(generation);
+            record_kinds.push(plan.kind);
         }
 
         let mut selected_cold = Vec::new();
