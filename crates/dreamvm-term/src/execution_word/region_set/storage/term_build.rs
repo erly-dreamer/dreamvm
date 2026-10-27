@@ -1123,7 +1123,31 @@ impl<'build> TermBuilder<'build> {
         source_root: TermBuildRoot<'build>,
         source: &PreparedResidentBinaryMatchSource,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        if !source.root_alias_eligible || source.bit_len <= BINARY_INLINE_BITS_LIMIT {
+        if let PreparedResidentBinaryMatchBacking::Inline(payload) = &source.backing {
+            let mut bytes = [0; 64];
+            let destination = bytes
+                .get_mut(..payload.bytes.len())
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            destination.copy_from_slice(&payload.bytes);
+            let original = self.existing(source_root)?;
+            let original = self.validate_value(original)?;
+            self.nodes
+                .try_reserve(1)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            let node = self.nodes.len();
+            self.nodes.push(TermBuildNode::MatchContext {
+                source: original,
+                expected: Some(MatchContextSourceExpectation::Inline {
+                    bytes,
+                    bit_len: source.bit_len,
+                    context_cursor: source.original_context_cursor,
+                }),
+                bit_position: source.bit_position,
+                bit_end: source.bit_end,
+            });
+            return self.push_value(TermBuildValue::Node(node));
+        }
+        if !source.root_alias_eligible {
             return self.binary_match_context(source);
         }
         let (binary, expected) = if source.original_context_cursor.is_some() {
@@ -1137,12 +1161,12 @@ impl<'build> TermBuilder<'build> {
             let original = self.existing(source_root)?;
             (
                 self.validate_value(original)?,
-                Some(BinaryViewSourceExpectation {
+                Some(MatchContextSourceExpectation::Leased(BinaryViewSourceExpectation {
                     owner: descriptor.owner.clone_exact(),
                     bit_start: *bit_start,
                     bit_len: source.bit_len,
                     context_cursor: source.original_context_cursor,
-                }),
+                })),
             )
         } else {
             let binary = self.stage_binary_view(source_root, source, 0, source.bit_len, true)?;

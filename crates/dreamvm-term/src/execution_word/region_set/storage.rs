@@ -3227,6 +3227,15 @@ struct BinaryViewSourceExpectation {
     context_cursor: Option<(u64, u64)>,
 }
 
+enum MatchContextSourceExpectation {
+    Leased(BinaryViewSourceExpectation),
+    Inline {
+        bytes: [u8; 64],
+        bit_len: u64,
+        context_cursor: Option<(u64, u64)>,
+    },
+}
+
 #[derive(Clone, Copy)]
 struct NativeRecordDefinitionField {
     name: usize,
@@ -3323,7 +3332,7 @@ enum TermBuildNode {
     },
     MatchContext {
         source: usize,
-        expected: Option<BinaryViewSourceExpectation>,
+        expected: Option<MatchContextSourceExpectation>,
         bit_position: u64,
         bit_end: u64,
     },
@@ -17104,7 +17113,7 @@ fn resolve_term_build_match_context_source(
     roots: &[ExecutionWord],
     imported: &[ExecutionWord],
     value: usize,
-    expected: Option<&BinaryViewSourceExpectation>,
+    expected: Option<&MatchContextSourceExpectation>,
     source: &LiveB5Source<'_>,
     destination_base: &RegionSetCore,
     first_direct_index: usize,
@@ -17137,7 +17146,7 @@ fn resolve_term_build_match_context_source_with_loan(
     roots: &[ExecutionWord],
     imported: &[ExecutionWord],
     value: usize,
-    expected: Option<&BinaryViewSourceExpectation>,
+    expected: Option<&MatchContextSourceExpectation>,
     source: &LiveB5Source<'_>,
     destination_base: &RegionSetCore,
     first_direct_index: usize,
@@ -17146,7 +17155,77 @@ fn resolve_term_build_match_context_source_with_loan(
     work: &mut B5RelocationWork,
     qualified: Option<&QualifiedBinaryMatchSource<'_, '_>>,
 ) -> Result<ExecutionWord, RegionSetTermBuildRejection> {
-    if let Some(expected) = expected {
+    if let Some(MatchContextSourceExpectation::Inline {
+        bytes,
+        bit_len,
+        context_cursor,
+    }) = expected
+    {
+        let Some(PreparedTermBuildValue::ExistingRoot(ordinal)) = plan.values.get(value) else {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        };
+        let mut word = *roots
+            .get(*ordinal)
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        let location = RelocationWordLocation::Root(*ordinal);
+        let mut cursor = None;
+        if let DecodedExecutionWord::External(reference) = word
+            .decode()
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+        {
+            source
+                .validate_external(reference, location)
+                .map_err(map_term_build_relocation_rejection)?;
+            let context = source
+                .project_match_context((reference.owner_slot() - 1) as usize)
+                .map_err(map_term_build_relocation_rejection)?;
+            source
+                .validate_match_context_source(context, location)
+                .map_err(map_term_build_relocation_rejection)?;
+            cursor = Some((context.bit_position.get(), context.bit_end));
+            word = context.source;
+        }
+        let DecodedExecutionWord::Direct(reference) = word
+            .decode()
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+        else {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        };
+        let (space, index, kind) = source
+            .direct_coordinate(reference, location)
+            .map_err(map_term_build_relocation_rejection)?;
+        if kind != DirectKind::Boxed || cursor != *context_cursor {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let ObjectStorageControl::Header(header) = source
+            .word(space, index)
+            .map_err(map_term_build_relocation_rejection)?
+            .decode_control()
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+        else {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        };
+        let window = source
+            .validate_binary_window(space, index, header)
+            .map_err(map_term_build_relocation_rejection)?;
+        if window.lease.is_some() || window.bit_len != *bit_len {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let byte_len = usize::try_from(bit_len.div_ceil(8))
+            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        for (offset, expected) in bytes.iter().take(byte_len).enumerate() {
+            let raw = source
+                .word(space, index + 3 + offset / BEAM_WORD_BYTES)
+                .map_err(map_term_build_relocation_rejection)?
+                .raw();
+            if (raw >> (56 - (offset % BEAM_WORD_BYTES) * 8)) as u8 != *expected {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+        }
+        source
+            .rewrite_execution_word(word, location, destination_base, work)
+            .map_err(map_term_build_relocation_rejection)
+    } else if let Some(MatchContextSourceExpectation::Leased(expected)) = expected {
         if expected.context_cursor.is_none() {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
@@ -17242,7 +17321,7 @@ fn initialize_term_build_match_context(
     existing_roots: &[ExecutionWord],
     imported_module_literals: &[ExecutionWord],
     context_source: usize,
-    expected: Option<&BinaryViewSourceExpectation>,
+    expected: Option<&MatchContextSourceExpectation>,
     bit_position: u64,
     bit_end: u64,
     first_direct_index: usize,

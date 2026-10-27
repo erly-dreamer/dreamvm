@@ -2094,7 +2094,7 @@ impl RegionSetOwner {
         let [
             TermBuildNode::MatchContext {
                 source: value,
-                expected: Some(expected),
+                expected: Some(MatchContextSourceExpectation::Leased(expected)),
                 bit_position,
                 bit_end,
             },

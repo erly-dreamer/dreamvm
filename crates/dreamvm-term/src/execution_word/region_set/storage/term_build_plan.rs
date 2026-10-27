@@ -201,10 +201,27 @@ fn duplicate_node(source: &TermBuildNode) -> Result<TermBuildNode, ()> {
             source: *source,
             expected: expected
                 .as_ref()
-                .map(BinaryViewSourceExpectation::clone_exact),
+                .map(MatchContextSourceExpectation::clone_exact),
             bit_position: *bit_position,
             bit_end: *bit_end,
         }),
+    }
+}
+
+impl MatchContextSourceExpectation {
+    fn clone_exact(&self) -> Self {
+        match self {
+            Self::Leased(expected) => Self::Leased(expected.clone_exact()),
+            Self::Inline {
+                bytes,
+                bit_len,
+                context_cursor,
+            } => Self::Inline {
+                bytes: *bytes,
+                bit_len: *bit_len,
+                context_cursor: *context_cursor,
+            },
+        }
     }
 }
 
