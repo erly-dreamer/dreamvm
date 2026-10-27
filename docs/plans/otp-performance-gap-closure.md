@@ -193,16 +193,17 @@ admission through the existing receiver before claiming metadata fairness.
   producer and do not close this binding-specific acceptance.
 - Complete selected send's semantic copy debit through its original
   sender/receiver transaction.
-- Complete exact map/cold occupancy, shared-root debit and OTP heap geometry,
-  including shared-map and persistent-value stocks.
+- Complete sharing-aware map and persistent-value occupancy, shared-root debit
+  and OTP heap geometry. Qualify magic/resource backing and binary policy
+  separately from their admitted shell charges.
 - Qualify the selected Young-only Minor across real Old-to-Young writers,
   literal release, binary-vheap escalation and runtime consumer boundaries.
   Preserve the exact generic attribution fallback for arbitrary roots.
 
-Ordinary occupancy already uses the selected-family census, but shared-map and
-cold-family accounting remains incomplete. Exclusive-unread accounting still
-depends on graph reachability and cannot be replaced by message receipts. The
-ordinary Minor stops at qualified Old coordinates; arbitrary exact attribution
+Ordinary occupancy includes the admitted direct and cold shell families.
+Sharing-aware map occupancy and magic/resource backing accounting remain open.
+Exclusive-unread accounting still depends on graph reachability and cannot be
+replaced by message receipts. The ordinary Minor stops at qualified Old coordinates; arbitrary exact attribution
 can still trace Old graphs. Continue qualifying strong Old retention, legal
 mutation, literal release and binary-vheap escalation through real consumers,
 using safe initialized buffers and typed cold records.

@@ -534,11 +534,12 @@ the reply does not add response words to its heap or trigger target collection.
 Query-input source admission remains separate from response construction.
 Snapshots use the original logical stack count, including saved continuations.
 GC-info and trace heap_size exclude original direct Fragment placement and
-mbuf_size reports those words instead. Actual Minor/Full collection converts
-that placement to Heap before publishing the mature prefix; an owning law
-retains complete message roots across both transitions. Subgraphs reachable from
-imported module literals (`literal_origins`) are excluded from semantic `heap_word_observation()`
-and post-collection survivor sizing.
+mbuf_size reports those words instead. Collection incorporates eligible on-heap
+message allocations into Heap before publishing the mature prefix; retained
+attached Fragment allocations remain Fresh. Complete message roots survive
+both transitions. Immutable literal Area allocations are excluded from semantic
+`heap_word_observation()` and post-collection survivor sizing; process-owned
+copies are accounted at their actual allocation and age.
 
 Off-heap mailbox exclusion subtracts semantic occupancy from the same source
 census used by collection admission and settlement. Binary windows use OTP's

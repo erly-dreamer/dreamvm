@@ -603,19 +603,19 @@ exact difference; unread exclusivity is not estimated from per-message
 receipts.
 
 The retired-literal GC-need check derives its maximum semantic scan extent
-from the complete root spans and all eligible owner allocations. The partial
-O(1) stock cannot establish this maximum. If it exceeds OTP's context bound,
-the check selects GC before a first-hit reference scan or exception clear.
+from the complete root spans and all eligible owner allocations. The O(1)
+ordinary stock cannot establish this ordered span maximum. If it exceeds
+OTP's context bound, the check selects GC before a first-hit reference scan
+or exception clear.
 Otherwise the ordered scan reports complete span charges through its first
 non-exception hit.
 
 Fragment copy receipts retain the complete semantic allocation extent,
 including normalized boxed numbers, magic-reference/resource shells and native
 record instances. Mixed graphs that cannot use occurrence expansion still
-charge those original copied allocations. This quantity is separate from the
-partial ordinary occupancy stock above; GC-need validates it against the
-carrier's complete allocation span, including allocations no longer reachable
-from its payload.
+charge those original copied allocations. This span quantity is distinct from
+ordinary occupancy; GC-need validates it against the carrier's complete
+allocation span, including allocations no longer reachable from its payload.
 
 `erts_debug:flat_size/1` counts logical copied words, repeating shared edges and
 including literals. The global empty tuple contributes zero. Map geometry joins
