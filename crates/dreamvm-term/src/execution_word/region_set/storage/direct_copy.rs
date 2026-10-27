@@ -579,8 +579,11 @@ fn expand_literal_area_message_node(
     values: &mut BuildVec<PreparedTermBuildValue>,
     work: &mut BuildVec<(ExecutionWord, usize, bool)>,
     reuse_literal: bool,
+    semantic_shell: &mut Option<usize>,
 ) -> Result<TermBuildNode, RegionSetTermBuildRejection> {
-    use crate::execution_word::fragment_lifecycle::B5ExternalIdentityHandoff;
+    use crate::execution_word::fragment_lifecycle::{
+        B5ExternalIdentityHandoff, JoinedFragmentBinaryProjection,
+    };
     use crate::execution_word::structural_fragment::FragmentNumericProjection;
     use crate::vm_identity::LocalIdentityMaterialization;
 
@@ -704,6 +707,31 @@ fn expand_literal_area_message_node(
             })
         }
         FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => {
+            if let JoinedFragmentBinaryProjection::Leased {
+                owner,
+                bit_start,
+                bit_len,
+                ..
+            } = area.joined_binary_projection(root).map_err(|_| invalid())?
+            {
+                *semantic_shell = Some(ERL_REFC_BITS_WORDS);
+                return Ok(TermBuildNode::Binary {
+                    kind: if bit_len.is_multiple_of(8) {
+                        ObjectKind::Binary
+                    } else {
+                        ObjectKind::BitBinary
+                    },
+                    bit_start,
+                    bit_len,
+                    payload: Some(TermBuildBinaryPayload::Leased(
+                        ResidentBinaryLeaseDescriptor::from_validated_owner(
+                            BinaryLeaseGeneration::Young,
+                            owner.clone_pinned_exact().map_err(|_| invalid())?,
+                        ),
+                    )),
+                    source: TermBuildBinarySource::Refc,
+                });
+            }
             let binary = area
                 .joined_binary_semantic_view(root)
                 .map_err(|_| invalid())?;
@@ -722,6 +750,12 @@ fn expand_literal_area_message_node(
                 bytes.push((bits >> 56) as u8);
             }
             let bit_len = binary.bit_len();
+            *semantic_shell = Some(
+                usize::try_from(bit_len.div_ceil(64))
+                    .ok()
+                    .and_then(|words| words.checked_add(2))
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?,
+            );
             let payload = if bit_len <= BINARY_INLINE_BITS_LIMIT {
                 TermBuildBinaryPayload::Inline(OwnedBinaryBytes::from_vec(bytes))
             } else {
@@ -985,6 +1019,7 @@ fn expand_message_graph(
             values[slot] = PreparedTermBuildValue::ExistingRoot(existing_root);
             continue;
         }
+        let mut semantic_shell = None;
         let node = match word.decode().map_err(|_| invalid())? {
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
@@ -1267,6 +1302,7 @@ fn expand_message_graph(
                         &mut values,
                         &mut work,
                         reuse_literal,
+                        &mut semantic_shell,
                     )?,
                     _ => return Ok(MessageExpansion::Unsupported),
                 }
@@ -1294,11 +1330,16 @@ fn expand_message_graph(
             | TermBuildNode::BigInt { .. }
             | TermBuildNode::MagicRef { .. }
             | TermBuildNode::Resource { .. }
-            | TermBuildNode::Binary { .. }
-            | TermBuildNode::BinaryView { .. }
             | TermBuildNode::FlatMap { .. }
             | TermBuildNode::HamtMap { .. }
             | TermBuildNode::NativeRecord { .. } => constructed_words,
+            // Message expansion normalizes ordinary Direct binaries to Refc:
+            // a retained BinRef view costs eight words even for a small view.
+            // An Area source supplies its qualified original shell explicitly.
+            TermBuildNode::Binary {
+                source: TermBuildBinarySource::Refc,
+                ..
+            } => semantic_shell.unwrap_or(constructed_words),
             TermBuildNode::Fun { .. } => {
                 if global_fun {
                     0

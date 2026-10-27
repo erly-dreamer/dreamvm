@@ -4881,7 +4881,13 @@ fn lexical_peer_message_copy_carries_each_leased_binary_occurrence() {
                 &[root],
                 base,
                 None,
-                |loan| loan.map(|loan| loan.commit().unwrap()),
+                |loan| {
+                    loan.map(|loan| {
+                        assert_eq!(loan.message_copy_words(0), Some(3 + 8 + 8));
+                        assert_eq!(loan.message_copy_words(1), None);
+                        loan.commit().unwrap()
+                    })
+                },
             )
             .unwrap();
         let mut commit = outcome.expect("each leased occurrence copies directly");
@@ -4916,60 +4922,75 @@ fn lexical_peer_message_copy_carries_each_leased_binary_occurrence() {
 #[test]
 fn lexical_peer_message_copy_reads_active_and_once_writable_windows() {
     let domain = Domain::new();
-    let bytes = vec![0x5a; 100];
-    for pinned in [false, true] {
-        let (mut sender, active, leased) = active_writable_fixture(&domain, 128, &bytes, 800);
-        if pinned {
-            sender.pin_active_writable_slots(&[0]);
-        }
-        let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
-        receiver = receiver
-            .grow_stopped_inner(
-                Some(&domain.lease),
-                Box::new([]),
-                B5Growth {
-                    young_capacity: 64,
-                    old_capacity: 0,
-                    cold_capacity: 16,
-                },
-                RelocationFaultSelector::default(),
-            )
-            .unwrap_or_else(|failure| panic!("receiver growth: {:?}", failure.rejection))
-            .owner;
-        let mut commit = receiver
-            .with_prepared_resident_message_copy(
-                &sender,
-                &domain.lease,
-                &[active, leased, active],
-                RegionSetFragmentInstallVHeapBase::default(),
-                None,
-                |loan| loan.map(|loan| loan.commit().unwrap()),
-            )
-            .unwrap()
-            .expect("each writable-history window copies directly");
-        assert_eq!(commit.allocation_words, 3 * 8);
-        let outputs = commit.take_cohort_outputs().unwrap();
-        assert_eq!(outputs.len(), 3);
-        assert_ne!(outputs[0], outputs[1]);
-        assert_ne!(outputs[0], outputs[2]);
-        assert_ne!(outputs[1], outputs[2]);
-        for (index, expected) in [&bytes[..], &bytes[1..], &bytes[..]]
+    for byte_count in [2, 100] {
+        let bytes = vec![0x5a; byte_count];
+        for pinned in [false, true] {
+            let (mut sender, active, leased) =
+                active_writable_fixture(&domain, 128, &bytes, (byte_count * 8) as u64);
+            if pinned {
+                sender.pin_active_writable_slots(&[0]);
+            }
+            let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            receiver = receiver
+                .grow_stopped_inner(
+                    Some(&domain.lease),
+                    Box::new([]),
+                    B5Growth {
+                        young_capacity: 64,
+                        old_capacity: 0,
+                        cold_capacity: 16,
+                    },
+                    RelocationFaultSelector::default(),
+                )
+                .unwrap_or_else(|failure| panic!("receiver growth: {:?}", failure.rejection))
+                .owner;
+            let mut commit = receiver
+                .with_prepared_resident_message_copy(
+                    &sender,
+                    &domain.lease,
+                    &[active, leased, active],
+                    RegionSetFragmentInstallVHeapBase::default(),
+                    None,
+                    |loan| {
+                        loan.map(|loan| {
+                    for role in 0..3 {
+                        assert_eq!(loan.message_copy_words(role), Some(8),
+                            "a BinRef-backed occurrence retains its copy shell even when small");
+                    }
+                    loan.commit().unwrap()
+                })
+                    },
+                )
+                .unwrap()
+                .expect("each writable-history window copies directly");
+            assert_eq!(commit.allocation_words, 3 * 8);
+            let outputs = commit.take_cohort_outputs().unwrap();
+            assert_eq!(outputs.len(), 3);
+            assert_ne!(outputs[0], outputs[1]);
+            assert_ne!(outputs[0], outputs[2]);
+            assert_ne!(outputs[1], outputs[2]);
+            for (index, expected) in [
+                &bytes[..],
+                &bytes[usize::from(byte_count >= 66)..],
+                &bytes[..],
+            ]
             .into_iter()
             .enumerate()
-        {
-            let observed = receiver
-                .with_term_ref(&domain.lease, outputs[index], |term| term.as_binary_bytes())
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            assert_eq!(&observed, expected, "window {index}, pinned {pinned}");
+            {
+                let observed = receiver
+                    .with_term_ref(&domain.lease, outputs[index], |term| term.as_binary_bytes())
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&observed, expected, "window {index}, pinned {pinned}");
+            }
+            assert_eq!(
+                receiver.scan_binary_vheap(&outputs).unwrap().young_words,
+                3 * (bytes.len() / BEAM_WORD_BYTES)
+            );
+            sender.close();
+            receiver.close();
         }
-        assert_eq!(
-            receiver.scan_binary_vheap(&outputs).unwrap().young_words,
-            3 * (bytes.len() / BEAM_WORD_BYTES)
-        );
-        sender.close();
-        receiver.close();
     }
 }
 

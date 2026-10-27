@@ -2011,6 +2011,17 @@ impl RegionSetIncomingMessageAllocation {
         }
     }
 
+    /// Reserve the alternate-send envelope in this admission's original
+    /// semantic free-word budget. Exhaustion forces Fragment placement; the
+    /// strict remaining-free > copied-words test stays unchanged.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn with_reserved_copy_words(self, words: usize) -> Self {
+        Self {
+            contiguous_free_words: self.contiguous_free_words.saturating_sub(words),
+        }
+    }
+
     fn placement(self, copy_words: Option<usize>) -> HeapObjectPlacement {
         match copy_words {
             // erl_message.c uses a strict free > copy-size fit and never GC.
