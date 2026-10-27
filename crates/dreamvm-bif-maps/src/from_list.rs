@@ -3,11 +3,10 @@
 use core::cmp::Ordering;
 use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
 use dreamvm_error::{
-    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
-    YieldingMapSnapshotDirection, YieldingMapSnapshotId, YieldingMapSnapshotOrder,
-    YieldingFlatMergeStep, YieldingMapSnapshotRole, YieldingMapSnapshotStep,
-    YieldingResumeContext, YieldingResumeFailure, YieldingRootId,
-    YieldingRootSeed,
+    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
+    YieldingFlatMergeStep, YieldingListCell, YieldingMapSnapshotDirection, YieldingMapSnapshotId,
+    YieldingMapSnapshotOrder, YieldingMapSnapshotRole, YieldingMapSnapshotStep,
+    YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
 
 /// Build a map from a proper pair list, retaining the last exact duplicate value.

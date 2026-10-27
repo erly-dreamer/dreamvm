@@ -792,8 +792,11 @@ impl ResidentYieldingSemanticPair {
         dreamvm_error::YieldingResumeFailure,
     > {
         use dreamvm_term::{PreparedLexicalSemanticOperandRef, PreparedLexicalSemanticPurpose};
-        if matches!(purpose, dreamvm_error::YieldingSemanticPurpose::ExactHash | dreamvm_error::YieldingSemanticPurpose::FlatMapMerge)
-            || work_budget == 0
+        if matches!(
+            purpose,
+            dreamvm_error::YieldingSemanticPurpose::ExactHash
+                | dreamvm_error::YieldingSemanticPurpose::FlatMapMerge
+        ) || work_budget == 0
             || self.semantic_root_admission.is_some()
         {
             return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);

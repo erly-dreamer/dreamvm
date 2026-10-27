@@ -3172,18 +3172,22 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         let atom_table = self.resident.context.state.arc_atom_table();
         let installed = authority
             .consume(|capability| {
-                let selection = match self.heap_scope.try_install_resident_get_map_elements_selection(
-                    self.resident.context.state.term_domain_lease(),
-                    selection,
-                    &capability,
-                ) {
-                    Ok(Ok(installed)) => return Ok(installed),
+                let selection = match self
+                    .heap_scope
+                    .try_install_resident_get_map_elements_selection(
+                        self.resident.context.state.term_domain_lease(),
+                        selection,
+                        &capability,
+                    ) {
+                    Ok(Ok(installed)) => return Ok(Ok(installed)),
                     Ok(Err(selection)) => selection,
                     Err((selection, failure)) => {
                         let mut retirement_incident = failure.retirement_incident;
-                        if let Err(incident) = std::panic::catch_unwind(
-                            std::panic::AssertUnwindSafe(|| drop(selection)),
-                        ) {
+                        if let Err(incident) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                drop(selection)
+                            }))
+                        {
                             crate::host_attachment::retire_panic_contained(incident);
                             retirement_incident = true;
                         }
@@ -3193,12 +3197,12 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                             }
                             _ => dreamvm_term::RegionSetPersistentMapPairRejection::InvalidSource,
                         };
-                        return Err(dreamvm_gc::ProcessRegionPersistentMapPairFailure::Install(
+                        return Ok(Err(dreamvm_gc::ProcessRegionPersistentMapPairFailure::Install(
                             dreamvm_term::RegionSetPersistentMapPairFailure {
                                 rejection,
                                 retirement_incident,
                             },
-                        ));
+                        )));
                     }
                 };
                 self.resident.with_running_root_inventory(
@@ -3256,12 +3260,17 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         maps: [dreamvm_error::YieldingRootId; 2],
     ) -> Result<dreamvm_error::YieldingFlatMergeStep, dreamvm_error::YieldingResumeFailure> {
         use dreamvm_error::{YieldingFlatMergeStep as Step, YieldingResumeFailure as Failure};
-        use dreamvm_term::{PreparedMapUpdateCandidateSemanticProgress as Progress, RegionSetFlatMapMergeReuseStep as OwnerStep};
+        use dreamvm_term::{
+            PreparedMapUpdateCandidateSemanticProgress as Progress,
+            RegionSetFlatMapMergeReuseStep as OwnerStep,
+        };
 
         let lease = self.resident.context.state.term_domain_lease();
-        let progress = match self.task.interp.start_or_resume_resident_yielding_flat_merge(
-            self.heap_scope, lease, maps, 64,
-        ) {
+        let progress = match self
+            .task
+            .interp
+            .start_or_resume_resident_yielding_flat_merge(self.heap_scope, lease, maps, 64)
+        {
             Ok(progress) => progress,
             Err(Failure::Allocation) => return Ok(Step::Pending),
             Err(failure) => return Err(failure),
@@ -3283,18 +3292,41 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         };
         let reservation = match step.progress {
             Progress::Pending { .. } => return Ok(Step::Pending),
-            Progress::NeedPairCapacity { .. } => dreamvm_interp::YieldingSemanticPairReservation::Pair,
-            Progress::NeedHashCapacity { .. } => dreamvm_interp::YieldingSemanticPairReservation::Hash,
-            Progress::NeedBindingCapacity { .. } => dreamvm_interp::YieldingSemanticPairReservation::Binding,
-            Progress::NeedResidentIdentityCapacity { .. } => dreamvm_interp::YieldingSemanticPairReservation::ResidentIdentity,
-            Progress::NeedHybridScheduleCapacity { .. } => dreamvm_interp::YieldingSemanticPairReservation::Schedule,
-            Progress::RetireDuplicateResidentRoot { duplicate_role, canonical_role, .. } => {
-                self.task.interp.retire_resident_yielding_semantic_pair_duplicate_root(duplicate_role, canonical_role)?;
+            Progress::NeedPairCapacity { .. } => {
+                dreamvm_interp::YieldingSemanticPairReservation::Pair
+            }
+            Progress::NeedHashCapacity { .. } => {
+                dreamvm_interp::YieldingSemanticPairReservation::Hash
+            }
+            Progress::NeedBindingCapacity { .. } => {
+                dreamvm_interp::YieldingSemanticPairReservation::Binding
+            }
+            Progress::NeedResidentIdentityCapacity { .. } => {
+                dreamvm_interp::YieldingSemanticPairReservation::ResidentIdentity
+            }
+            Progress::NeedHybridScheduleCapacity { .. } => {
+                dreamvm_interp::YieldingSemanticPairReservation::Schedule
+            }
+            Progress::RetireDuplicateResidentRoot {
+                duplicate_role,
+                canonical_role,
+                ..
+            } => {
+                self.task
+                    .interp
+                    .retire_resident_yielding_semantic_pair_duplicate_root(
+                        duplicate_role,
+                        canonical_role,
+                    )?;
                 return Ok(Step::Pending);
             }
             _ => return Err(Failure::BackendInvariant),
         };
-        match self.task.interp.reserve_resident_yielding_semantic_pair(reservation) {
+        match self
+            .task
+            .interp
+            .reserve_resident_yielding_semantic_pair(reservation)
+        {
             Ok(()) | Err(Failure::Allocation) => Ok(Step::Pending),
             Err(failure) => Err(failure),
         }

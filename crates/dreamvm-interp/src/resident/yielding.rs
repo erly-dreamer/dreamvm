@@ -3215,7 +3215,8 @@ impl ProcessImpl {
         lease: &SchedulerTermLease,
         maps: [dreamvm_error::YieldingRootId; 2],
         work_budget: usize,
-    ) -> Result<dreamvm_term::RegionSetFlatMapMergeReuseStep, dreamvm_error::YieldingResumeFailure> {
+    ) -> Result<dreamvm_term::RegionSetFlatMapMergeReuseStep, dreamvm_error::YieldingResumeFailure>
+    {
         use dreamvm_error::{YieldingResumeFailure as Failure, YieldingSemanticPurpose};
         if work_budget == 0 {
             return Err(Failure::InvalidRoot);
@@ -3228,17 +3229,19 @@ impl ProcessImpl {
             .ok_or(Failure::Projection)?;
         let capability = module.lexical_semantic_capability();
         let wrapper = self.yielding_bif.as_mut().ok_or(Failure::InvalidRoot)?;
-        if wrapper.continuation.is_some() || wrapper.semantic_pair.semantic_root_admission.is_some() {
+        if wrapper.continuation.is_some() || wrapper.semantic_pair.semantic_root_admission.is_some()
+        {
             return Err(Failure::InvalidRoot);
         }
         let identity = (maps[0], maps[1], YieldingSemanticPurpose::FlatMapMerge);
         match wrapper.semantic_pair.identity {
             None if wrapper.semantic_pair.semantics.is_clear()
-                && wrapper.semantic_pair.semantic_roots.is_empty() => {
-                    wrapper.roots.validate(maps[0])?;
-                    wrapper.roots.validate(maps[1])?;
-                    wrapper.semantic_pair.identity = Some(identity);
-                }
+                && wrapper.semantic_pair.semantic_roots.is_empty() =>
+            {
+                wrapper.roots.validate(maps[0])?;
+                wrapper.roots.validate(maps[1])?;
+                wrapper.semantic_pair.identity = Some(identity);
+            }
             Some(retained) if retained == identity => {}
             _ => return Err(Failure::InvalidRoot),
         }
