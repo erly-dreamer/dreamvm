@@ -53,11 +53,6 @@ enum ExactNode<'a> {
     ResidentWord(ExecutionWord),
     Field(ExactObject<'a>, usize),
     Persistent(&'a PersistentRoot, &'a PersistentSemanticPlan),
-    Origin(
-        &'a HamtDescriptor,
-        ResidentMapOriginToken,
-        ResidentMapOriginRole,
-    ),
 }
 
 pub(super) enum ExactSource<'a> {
@@ -128,17 +123,7 @@ impl<'a> ExactSource<'a> {
             }
             ExactNode::Field(object, index) => self.object_field_value(object, index),
             ExactNode::Persistent(root, plan) => Self::persistent(root, plan),
-            ExactNode::Origin(descriptor, token, role) => {
-                let Self::Resident(source) = self else {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                };
-                Ok(match source.origin_value(descriptor, token, role)? {
-                    SemanticValue::Scalar(value) => SemanticValue::Scalar(value),
-                    SemanticValue::Object(object) => {
-                        SemanticValue::Object(ExactObject::Live(object))
-                    }
-                })
-            }
+
         }
     }
 
@@ -168,20 +153,6 @@ impl<'a> ExactSource<'a> {
         match object {
             ExactObject::Persistent(SocketPersistentObject::Map(store), plan) => {
                 Ok(ExactMap::Store(store, plan))
-            }
-            ExactObject::Live(SocketMessageObject::Live(LiveSemanticObject::Resident(
-                LiveResidentSemanticObject::Descriptor(reference),
-            ))) if reference.kind == DescriptorRecordKind::HamtMap => {
-                let Self::Resident(source) = self else {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                };
-                Ok(ExactMap::Hybrid(
-                    source
-                        .live
-                        .owner
-                        .project_hamt_descriptor_in_source(reference, Some(&source.live.source))
-                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?,
-                ))
             }
             ExactObject::Activated(object) => {
                 let Self::Activated(source) = self else {
@@ -534,7 +505,6 @@ enum ExactMap<'a> {
         pair_count: usize,
     },
     Store(&'a PersistentMapStore, &'a PersistentSemanticPlan),
-    Hybrid(&'a HamtDescriptor),
 }
 
 impl<'a> ExactMap<'a> {
@@ -591,12 +561,6 @@ impl<'a> ExactMap<'a> {
             Self::Store(store, plan) => ExactEntries::Store {
                 entries: store.borrowed_entries(),
                 plan,
-                overlay: None,
-            },
-            Self::Hybrid(descriptor) => ExactEntries::Store {
-                entries: descriptor.store.borrowed_entries(),
-                plan: descriptor.semantic_plan(),
-                overlay: Some(descriptor),
             },
             Self::DirectHamt {
                 source,
@@ -615,20 +579,6 @@ impl<'a> ExactMap<'a> {
             Self::Store(store, plan) => ExactCandidates::Store {
                 base: store.borrowed_candidates(hash)?,
                 plan,
-                overlay: None,
-                next: 0,
-            },
-            Self::Hybrid(descriptor) => ExactCandidates::Store {
-                base: descriptor.store.borrowed_candidates(hash)?,
-                plan: descriptor.semantic_plan(),
-                overlay: Some((
-                    descriptor,
-                    descriptor
-                        .origins
-                        .map
-                        .borrowed_candidates(hash)
-                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?,
-                )),
                 next: 0,
             },
             Self::DirectHamt { source, root, .. } => ExactCandidates::DirectHamt {
@@ -708,11 +658,6 @@ enum ExactEntries<'a> {
     Store {
         entries: OtpHamtIter<'a, PersistentRoot, PersistentRoot>,
         plan: &'a PersistentSemanticPlan,
-        overlay: Option<&'a HamtDescriptor>,
-    },
-    Overlay {
-        descriptor: &'a HamtDescriptor,
-        entries: OtpHamtIter<'a, ResidentMapOriginToken, ResidentMapOriginToken>,
     },
 }
 
@@ -736,34 +681,10 @@ impl<'a> ExactEntries<'a> {
                         )
                     })
                 }),
-            Self::Store {
-                entries,
-                plan,
-                overlay,
-            } => {
-                if let Some(entry) = entries.next() {
-                    return Ok(Some((
-                        ExactNode::Persistent(entry.key(), plan),
-                        ExactNode::Persistent(entry.value(), plan),
-                        Some(entry.hash()),
-                    )));
-                }
-                let Some(descriptor) = *overlay else {
-                    return Ok(None);
-                };
-                *self = Self::Overlay {
-                    descriptor,
-                    entries: descriptor.origins.map.iter(),
-                };
-                self.next()
-            }
-            Self::Overlay {
-                descriptor,
-                entries,
-            } => Ok(entries.next().map(|entry| {
+            Self::Store { entries, plan } => Ok(entries.next().map(|entry| {
                 (
-                    ExactNode::Origin(descriptor, *entry.key(), ResidentMapOriginRole::Key),
-                    ExactNode::Origin(descriptor, *entry.value(), ResidentMapOriginRole::Value),
+                    ExactNode::Persistent(entry.key(), plan),
+                    ExactNode::Persistent(entry.value(), plan),
                     Some(entry.hash()),
                 )
             })),
@@ -779,10 +700,6 @@ enum ExactCandidates<'a> {
     Store {
         base: OtpHamtBorrowedCandidates<'a, PersistentRoot, PersistentRoot>,
         plan: &'a PersistentSemanticPlan,
-        overlay: Option<(
-            &'a HamtDescriptor,
-            OtpHamtBorrowedCandidates<'a, ResidentMapOriginToken, ResidentMapOriginToken>,
-        )>,
         next: usize,
     },
     DirectHamt {
@@ -816,28 +733,10 @@ impl<'a> ExactCandidates<'a> {
                     ExactNode::ResidentWord(value),
                 )))
             }
-            Self::Store {
-                base,
-                plan,
-                overlay,
-                next,
-            } => {
+            Self::Store { base, plan, next } => {
                 let index = *next;
                 *next += 1;
-                let overlay_len = overlay.as_ref().map_or(0, |(_, entries)| entries.len());
-                if index < overlay_len {
-                    let (descriptor, entries) = overlay
-                        .as_ref()
-                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                    let entry = entries
-                        .get(index)
-                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                    return Ok(Some((
-                        ExactNode::Origin(descriptor, *entry.key(), ResidentMapOriginRole::Key),
-                        ExactNode::Origin(descriptor, *entry.value(), ResidentMapOriginRole::Value),
-                    )));
-                }
-                Ok(base.get(index - overlay_len).map(|entry| {
+                Ok(base.get(index).map(|entry| {
                     (
                         ExactNode::Persistent(entry.key(), plan),
                         ExactNode::Persistent(entry.value(), plan),
