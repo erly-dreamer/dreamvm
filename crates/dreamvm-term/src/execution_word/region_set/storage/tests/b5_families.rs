@@ -828,65 +828,37 @@ fn b5_magic_ref_owner_preserves_every_constructible_shell_and_exact_layout() {
 fn b5_magic_ref_foreign_internal_preflight_uses_dense_physical_slot() {
     let domain = Domain::new();
     let foreign = Domain::new();
-    let (payload, saves, drops) = tracked_magic_payload(None);
-    let input = FreshB5Input {
-        young: FreshDirectInput::empty(),
-        old: FreshDirectInput::empty(),
-        resident_descriptors: vec![Some(magic_reference_input(
+    for magic_slot in [0, 1] {
+        let (payload, saves, drops) = tracked_magic_payload(None);
+        let magic = Some(magic_reference_input(
             foreign.vm.mint_ref_words(&[71]).unwrap(),
             payload,
-        ))]
-        .into_boxed_slice(),
-        hamt_descriptors: vec![hamt_descriptor(&domain, 0)].into_boxed_slice(),
-        descriptor_capacity: 2,
-    };
-    reset_test_lifecycle();
-    let rejection = RegionSetOwner::build(&domain.lease, input)
-        .err()
-        .expect("a foreign Internal MagicRef rejects before the B5 clock");
-    assert!(matches!(
-        rejection,
-        B5BuildRejection::ForeignInternalMagicRef { one_based_slot: 2 }
-    ));
-    assert_eq!(saves.load(Ordering::SeqCst), 0);
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
-    assert_eq!(test_lifecycle().allocation_attempts, 0);
-    assert_eq!(test_lifecycle().allocations, 0);
-
-    for (hamt_slot, magic_slot) in [(0, 2), (1, 1)] {
-        let foreign_store = persistent_store(&foreign);
-        let (payload, saves, drops) = tracked_magic_payload(None);
+        ));
+        let integer = Some(big_int(ResidentBigIntSign::Positive, &[7]));
+        let descriptors = if magic_slot == 0 {
+            vec![magic, integer]
+        } else {
+            vec![integer, magic]
+        };
         let input = FreshB5Input {
             young: FreshDirectInput::empty(),
             old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(magic_reference_input(
-                foreign.vm.mint_ref_words(&[72]).unwrap(),
-                payload,
-            ))]
-            .into_boxed_slice(),
-            hamt_descriptors: vec![hamt_descriptor_for_store(&foreign_store, hamt_slot)]
-                .into_boxed_slice(),
+            resident_descriptors: descriptors.into_boxed_slice(),
             descriptor_capacity: 2,
         };
         reset_test_lifecycle();
         let rejection = RegionSetOwner::build(&domain.lease, input)
             .err()
-            .expect("physical descriptor order selects the first foreign identity");
-        if hamt_slot == 0 {
-            assert!(matches!(
-                rejection,
-                B5BuildRejection::ForeignPersistentMapStore { one_based_slot: 1 }
-            ));
-        } else {
-            assert!(matches!(
-                rejection,
-                B5BuildRejection::ForeignInternalMagicRef { one_based_slot }
-                    if one_based_slot == magic_slot
-            ));
-        }
+            .expect("a foreign Internal MagicRef rejects before the B5 clock");
+        assert!(matches!(
+            rejection,
+            B5BuildRejection::ForeignInternalMagicRef { one_based_slot }
+                if one_based_slot == magic_slot + 1
+        ));
         assert_eq!(saves.load(Ordering::SeqCst), 0);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert_eq!(test_lifecycle().allocation_attempts, 0);
+        assert_eq!(test_lifecycle().allocations, 0);
     }
 }
 
