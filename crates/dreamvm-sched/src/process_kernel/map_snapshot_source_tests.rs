@@ -128,34 +128,31 @@ fn wait_stage(
 }
 
 #[cfg(feature = "test-observability")]
-fn check_partition_and_appends(
+fn check_source_and_appends(
     scheduler: &mut crate::Scheduler,
     pid: &DreamPid,
     size: usize,
     stage: i64,
     operation: &str,
-    source: (&str, Option<(usize, usize)>),
+    keys: &str,
     previous_appends: &mut u64,
 ) {
-    let (keys, expected) = source;
     let (state, residents, _absence) = scheduler.kernel.split_resident_gc_owner(pid).unwrap();
     let mut lease = residents.lease_pid(pid).unwrap().unwrap();
-    let partition = lease
+    let appends = lease
         .with_active_beam(|scope| {
             let (task, mut heap, _store, _resident) = scope.into_parts();
             let dictionary = task.interp.process_dictionary_for_home();
             assert_eq!(dictionary.len(), 2);
             let (source, _) = snapshot_dictionary_words(&mut heap, dictionary);
             let terms = dreamvm_process::ProcessTermContext::new(&mut heap);
-            let mut partition = None;
             terms
                 .with_term_ref(source, &mut |map| {
-                    partition = map.snapshot_store_partition().unwrap();
                     let dreamvm_term::RegionSetBoundedMapProjection::Pairs(pairs) =
                         map.bounded_map_pairs(size, 0).unwrap()
                     else {
                         panic!(
-                            "the original map must project its complete Store/overlay population"
+                            "the original map must project its complete population"
                         );
                     };
                     assert_eq!(pairs.len(), size);
@@ -193,11 +190,6 @@ fn check_partition_and_appends(
                                     stored, recomputed,
                                     "the stored route hash matches the actual retained key"
                                 );
-                            } else {
-                                assert!(
-                                    partition.is_none(),
-                                    "a missing stored hash is only valid without a Store partition"
-                                );
                             }
                         }
                     }
@@ -207,11 +199,11 @@ fn check_partition_and_appends(
                 .term_domain_lease()
                 .fragment_lifecycle_snapshot()
                 .snapshot_inline_association_appends;
-            (partition, appends)
+            appends
         })
         .unwrap();
     lease.restore_origin().unwrap();
-    let successful = partition.1.checked_sub(*previous_appends).unwrap();
+    let successful = appends.checked_sub(*previous_appends).unwrap();
     let populations = if operation == "ordered" {
         // The loaded maps:iterator/2 traverses keys once and map_next selects
         // each requested value through the original rooted map. Count both
@@ -231,50 +223,29 @@ fn check_partition_and_appends(
     };
     let population = size.checked_mul(populations).unwrap();
     eprintln!(
-        "snapshot_source stage={stage} operation={operation} size={size} partition={:?} successful_store_inline_association_appends={successful}/{population}",
-        partition.0
-    );
-    assert_eq!(
-        partition.0, expected,
-        "the original root retains its exact Store/overlay partition"
+        "snapshot_source stage={stage} operation={operation} size={size} successful_store_inline_association_appends={successful}/{population}"
     );
     if keys != "inline" {
-        *previous_appends = partition.1;
+        *previous_appends = appends;
         return;
     }
     assert!(
         successful <= population as u64,
         "one traversal cannot append more than its input populations"
     );
-    assert_eq!(
-        successful > 0,
-        operation != "receive"
-            && (operation != "keys_values" || size > 32)
-            && expected.is_some_and(|(base, _)| base > 0)
-    );
-    *previous_appends = partition.1;
+    assert_eq!(successful, 0, "Direct maps do not use Store inline appends");
+    *previous_appends = appends;
 }
 
 fn proof(builder: &'static str, keys: &'static str, size: usize, kind: Kind) {
-    proof_with_partition(builder, keys, size, kind, None);
+    proof_with_retained(builder, keys, size, kind, 0);
 }
 
-fn proof_with_partition(
+fn proof_with_retained(
     builder: &'static str,
     keys: &'static str,
     size: usize,
     kind: Kind,
-    expected_partition: Option<(usize, usize)>,
-) {
-    proof_with_partition_and_retained(builder, keys, size, kind, expected_partition, 0);
-}
-
-fn proof_with_partition_and_retained(
-    builder: &'static str,
-    keys: &'static str,
-    size: usize,
-    kind: Kind,
-    _expected_partition: Option<(usize, usize)>,
     retained_cells: usize,
 ) {
     std::thread::Builder::new()
@@ -386,8 +357,7 @@ fn proof_with_partition_and_retained(
             #[cfg(feature = "test-observability")]
             let observe_geometry = keys == "inline"
                 || (matches!(keys, "compound" | "collision")
-                    && (matches!(kind, Kind::Flat | Kind::DirectHamt)
-                        || _expected_partition.is_some()));
+                    && matches!(kind, Kind::Flat | Kind::DirectHamt));
             #[cfg(feature = "test-observability")]
             let mut previous_appends = scheduler
                 .kernel
@@ -410,13 +380,13 @@ fn proof_with_partition_and_retained(
             wait_stage(&mut scheduler, &pid, 0, kind, deadline);
             #[cfg(feature = "test-observability")]
             if observe_geometry {
-                check_partition_and_appends(
+                check_source_and_appends(
                     &mut scheduler,
                     &pid,
                     size,
                     0,
                     if is_host { "receive" } else { "to_list" },
-                    (keys, _expected_partition),
+                    keys,
                     &mut previous_appends,
                 );
             }
@@ -428,13 +398,13 @@ fn proof_with_partition_and_retained(
             wait_stage(&mut scheduler, &pid, 1, kind, deadline);
             #[cfg(feature = "test-observability")]
             if observe_geometry {
-                check_partition_and_appends(
+                check_source_and_appends(
                     &mut scheduler,
                     &pid,
                     size,
                     1,
                     "to_list",
-                    (keys, _expected_partition),
+                    keys,
                     &mut previous_appends,
                 );
             }
@@ -448,13 +418,13 @@ fn proof_with_partition_and_retained(
             wait_stage(&mut scheduler, &pid, 2, kind, deadline);
             #[cfg(feature = "test-observability")]
             if observe_geometry {
-                check_partition_and_appends(
+                check_source_and_appends(
                     &mut scheduler,
                     &pid,
                     size,
                     2,
                     "to_list",
-                    (keys, _expected_partition),
+                    keys,
                     &mut previous_appends,
                 );
             }
@@ -480,13 +450,13 @@ fn proof_with_partition_and_retained(
                         ]),
                     );
                     wait_stage(&mut scheduler, &pid, stage, kind, deadline);
-                    check_partition_and_appends(
+                    check_source_and_appends(
                         &mut scheduler,
                         &pid,
                         size,
                         stage,
                         operation,
-                        (keys, _expected_partition),
+                        keys,
                         &mut previous_appends,
                     );
                 }
@@ -557,7 +527,7 @@ fn exact_builder_mutated_compound1024_stays_direct_hamt() {
 
 #[cfg(feature = "test-observability")]
 #[test]
-fn snapshot_association_exact_live_source_partition_and_major_gc() {
+fn snapshot_association_exact_live_source_and_major_gc() {
     for keys in ["inline", "compound", "collision"] {
         for size in [3, 32, 33, 256, 1024, 4096] {
             let bulk_kind = if size <= 32 {
@@ -565,15 +535,15 @@ fn snapshot_association_exact_live_source_partition_and_major_gc() {
             } else {
                 Kind::DirectHamt
             };
-            proof_with_partition("bulk", keys, size, bulk_kind, None);
+            proof("bulk", keys, size, bulk_kind);
             if size > 32 {
-                proof_with_partition("mutated", keys, size, Kind::DirectHamt, None);
+                proof("mutated", keys, size, Kind::DirectHamt);
             }
         }
     }
     for size in [33, 256, 1024, 4096] {
-        proof_with_partition("persistent", "inline", size, Kind::DirectHamt, None);
-        proof_with_partition("persistent_updated", "inline", size, Kind::DirectHamt, None);
+        proof("persistent", "inline", size, Kind::DirectHamt);
+        proof("persistent_updated", "inline", size, Kind::DirectHamt);
     }
 }
 
@@ -582,12 +552,11 @@ fn proof_runtime_persistent_native_send_key_family(keys: &'static str) {
     for size in [33, 256, 1024, 4096] {
         for retained_cells in [0, 4096] {
             for builder in ["host_persistent", "host_updated"] {
-                proof_with_partition_and_retained(
+                proof_with_retained(
                     builder,
                     keys,
                     size,
                     Kind::DirectHamt,
-                    None,
                     retained_cells,
                 );
             }

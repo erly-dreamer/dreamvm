@@ -467,34 +467,6 @@ fn visit_internal_refs_in_source(
                                 push_word(&mut stack, child, false)?;
                             }
                         }
-                        DescriptorRecordKind::HamtMap => {
-                            let descriptor = owner
-                                .project_hamt_descriptor_in_source(qualified, Some(source))
-                                .map_err(|_| malformed())?;
-                            descriptor
-                                .validate_vm(source.marker())
-                                .map_err(|_| malformed())?;
-                            for entry in descriptor.origins.entries() {
-                                for (token, role) in [
-                                    (*entry.value(), ResidentMapOriginRole::Value),
-                                    (*entry.key(), ResidentMapOriginRole::Key),
-                                ] {
-                                    let qualified = source
-                                        .qualify_resident_map_origin(
-                                            descriptor,
-                                            token,
-                                            role,
-                                            RelocationWordLocation::Root(0),
-                                        )
-                                        .map_err(|_| malformed())?;
-                                    let child = qualified
-                                        .descriptor
-                                        .child(qualified.offset)
-                                        .ok_or_else(malformed)?;
-                                    push_word(&mut stack, child, false)?;
-                                }
-                            }
-                        }
                         DescriptorRecordKind::ResidentFun => {
                             let projection = owner
                                 .project_fun_descriptor_in_source(qualified, Some(source))
@@ -532,7 +504,6 @@ fn visit_internal_refs_in_source(
                         | DescriptorRecordKind::ResidentResource
                         | DescriptorRecordKind::ResidentPid
                         | DescriptorRecordKind::ResidentBinaryLease
-                        | DescriptorRecordKind::ResidentMapOrigin
                         | DescriptorRecordKind::ResidentLiteralArea => {}
                     }
                 }
@@ -1368,69 +1339,6 @@ impl RegionSetMapValueRef<'_> {
             return self.with_store_route_value(&route, key, limit, read);
         }
         if let SocketMessageObject::Live(LiveSemanticObject::Resident(
-            LiveResidentSemanticObject::Descriptor(reference),
-        )) = map
-            && reference.kind == DescriptorRecordKind::HamtMap
-        {
-            let descriptor = self
-                .source
-                .live
-                .owner
-                .project_hamt_descriptor(*reference)
-                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            let hash = MapKeyHash64::from_raw(
-                otp_internal_hash_scalar(&key.scalar()).map_err(map_live_semantic_rejection)?,
-            );
-            let base = descriptor
-                .store
-                .prepare_map_update_query_route(hash)
-                .map_err(map_live_semantic_rejection)?;
-            let overlay = descriptor
-                .origins
-                .map
-                .prepare_query_route(hash)
-                .map_err(|error| map_live_semantic_rejection(map_overlay_query_rejection(error)))?;
-            let count = overlay
-                .candidate_count()
-                .checked_add(base.candidate_count())
-                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            if count > limit {
-                return Err(RegionSetMapLookupRejection::Limit {
-                    pair_count: count,
-                    limit,
-                });
-            }
-            for index in 0..overlay.candidate_count() {
-                let entry = overlay
-                    .candidate(index)
-                    .map_err(|error| {
-                        map_live_semantic_rejection(map_overlay_query_rejection(error))
-                    })?
-                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                let candidate = self
-                    .source
-                    .origin_value(descriptor, *entry.key(), ResidentMapOriginRole::Key)
-                    .map_err(map_live_semantic_rejection)?;
-                if key.matches(&candidate) {
-                    let value = self
-                        .source
-                        .origin_value(descriptor, *entry.value(), ResidentMapOriginRole::Value)
-                        .map_err(map_live_semantic_rejection)?;
-                    return Ok(Some(read(RegionSetMapValueRef {
-                        source: self.source,
-                        value,
-                        _thread_bound: PhantomData,
-                    })));
-                }
-            }
-            return self.with_store_route_value(
-                &base,
-                key,
-                limit - overlay.candidate_count(),
-                read,
-            );
-        }
-        if let SocketMessageObject::Live(LiveSemanticObject::Resident(
             LiveResidentSemanticObject::Direct { space, start },
         )) = map
         {
@@ -1819,16 +1727,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                         };
                         Ok(saturating_u32(map.pair_count))
                     }
-                    DescriptorRecordKind::HamtMap => {
-                        let descriptor = self
-                            .owner
-                            .project_hamt_descriptor_in_source(qualified, Some(&source))
-                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                        descriptor
-                            .logical_len()
-                            .map(saturating_u32)
-                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)
-                    }
                     _ => Ok(1),
                 }
             }
@@ -1932,7 +1830,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                     LiveRegionSemanticSource::qualified_descriptor(self.owner, source, reference)?;
                 if matches!(
                     qualified.kind,
-                    DescriptorRecordKind::HamtMap | DescriptorRecordKind::ResidentLiteralArea
+                    DescriptorRecordKind::ResidentLiteralArea
                 ) {
                     // Store and area roots retain their selected semantic projection.
                     return Ok(None);
@@ -2146,85 +2044,6 @@ impl<'owner> RegionSetTermRef<'owner> {
         else {
             return Ok(None);
         };
-        if let LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(reference)) = map
-            && reference.kind == DescriptorRecordKind::HamtMap
-        {
-            let descriptor = self
-                .owner
-                .project_hamt_descriptor(reference)
-                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            let mut checkpoint = PersistentMapSnapshotCheckpoint::Initial;
-            loop {
-                match descriptor
-                    .store
-                    .representation_snapshot_borrowed_entry(
-                        checkpoint,
-                        PersistentMapSnapshotDirection::Forward,
-                    )
-                    .map_err(map_live_semantic_rejection)?
-                {
-                    PersistentMapSnapshotBorrowedSelection::End { .. } => break,
-                    PersistentMapSnapshotBorrowedSelection::Selected {
-                        key: candidate,
-                        value,
-                        next_checkpoint,
-                        ..
-                    } => {
-                        if matches!(lexical_bounded_persistent_root(candidate, 0).map_err(map_live_semantic_rejection)?,
-                            LexicalBoundedMapField::Atom(candidate) if candidate == *key)
-                        {
-                            return lexical_visit_persistent_list(value, tuple_limit, &mut visit)
-                                .map(Some)
-                                .map_err(map_live_semantic_rejection);
-                        }
-                        checkpoint = next_checkpoint;
-                    }
-                }
-            }
-            let live = LiveB5Source::open(self.owner)
-                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            for entry in descriptor.origins.entries() {
-                let role_word = |token, role| {
-                    let qualified = live
-                        .qualify_resident_map_origin(
-                            descriptor,
-                            token,
-                            role,
-                            RelocationWordLocation::Root(0),
-                        )
-                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    qualified
-                        .descriptor
-                        .child(qualified.offset)
-                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
-                };
-                let candidate = RegionSetTermRef {
-                    owner: self.owner,
-                    word: role_word(*entry.key(), ResidentMapOriginRole::Key)?,
-                    source: None,
-                    _thread_bound: PhantomData,
-                };
-                if candidate.as_atom()?.as_ref() != Some(key) {
-                    continue;
-                }
-                let value_source = LiveRegionSemanticSource::new(
-                    self.owner,
-                    role_word(*entry.value(), ResidentMapOriginRole::Value)?,
-                )
-                .map_err(map_live_semantic_rejection)?;
-                return lexical_visit_projected_list(
-                    &value_source,
-                    value_source
-                        .root_value()
-                        .map_err(map_live_semantic_rejection)?,
-                    tuple_limit,
-                    &mut visit,
-                )
-                .map(Some)
-                .map_err(map_live_semantic_rejection);
-            }
-            return Ok(None);
-        }
         let mut selected = None;
         source
             .visit_map_pairs(map, pair_count, &mut |_index, candidate, value| {
@@ -2271,81 +2090,6 @@ impl<'owner> RegionSetTermRef<'owner> {
         else {
             return Ok(None);
         };
-        if let LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(reference)) = map
-            && reference.kind == DescriptorRecordKind::HamtMap
-        {
-            let descriptor = self
-                .owner
-                .project_hamt_descriptor(reference)
-                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            let mut checkpoint = PersistentMapSnapshotCheckpoint::Initial;
-            loop {
-                match descriptor
-                    .store
-                    .representation_snapshot_borrowed_entry(
-                        checkpoint,
-                        PersistentMapSnapshotDirection::Forward,
-                    )
-                    .map_err(map_live_semantic_rejection)?
-                {
-                    PersistentMapSnapshotBorrowedSelection::End { .. } => break,
-                    PersistentMapSnapshotBorrowedSelection::Selected {
-                        key: candidate,
-                        value,
-                        next_checkpoint,
-                        ..
-                    } => {
-                        if matches!(lexical_bounded_persistent_root(candidate, 0).map_err(map_live_semantic_rejection)?,
-                            LexicalBoundedMapField::Atom(candidate) if candidate == *key)
-                        {
-                            return lexical_project_persistent_iodata(value)
-                                .map_err(map_live_semantic_rejection);
-                        }
-                        checkpoint = next_checkpoint;
-                    }
-                }
-            }
-            let live = LiveB5Source::open(self.owner)
-                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            for entry in descriptor.origins.entries() {
-                let role_word = |token, role| {
-                    let qualified = live
-                        .qualify_resident_map_origin(
-                            descriptor,
-                            token,
-                            role,
-                            RelocationWordLocation::Root(0),
-                        )
-                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    qualified
-                        .descriptor
-                        .child(qualified.offset)
-                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
-                };
-                let candidate = RegionSetTermRef {
-                    owner: self.owner,
-                    word: role_word(*entry.key(), ResidentMapOriginRole::Key)?,
-                    source: None,
-                    _thread_bound: PhantomData,
-                };
-                if candidate.as_atom()?.as_ref() != Some(key) {
-                    continue;
-                }
-                let value_source = LiveRegionSemanticSource::new(
-                    self.owner,
-                    role_word(*entry.value(), ResidentMapOriginRole::Value)?,
-                )
-                .map_err(map_live_semantic_rejection)?;
-                return lexical_project_iodata(
-                    &value_source,
-                    value_source
-                        .root_value()
-                        .map_err(map_live_semantic_rejection)?,
-                )
-                .map_err(map_live_semantic_rejection);
-            }
-            return Ok(None);
-        }
         let mut selected = None;
         source
             .visit_map_pairs(map, pair_count, &mut |_index, candidate, value| {
@@ -2470,87 +2214,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                 .owner
                 .descriptor_reference_in_source(slot, projection_source)
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            if qualified.kind == DescriptorRecordKind::HamtMap {
-                let descriptor = self
-                    .owner
-                    .project_hamt_descriptor_in_source(qualified, projection_source)
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                descriptor
-                    .validate_vm(live.marker())
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                let pair_count = descriptor
-                    .logical_len()
-                    .map_err(map_live_semantic_rejection)?;
-                if pair_count > pair_limit {
-                    return Ok(RegionSetBoundedMapProjection::Limit { pair_count });
-                }
-                let mut pairs = Vec::new();
-                pairs
-                    .try_reserve_exact(pair_count)
-                    .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
-                let mut checkpoint = PersistentMapSnapshotCheckpoint::Initial;
-                loop {
-                    match descriptor
-                        .store
-                        .representation_snapshot_borrowed_entry(
-                            checkpoint,
-                            PersistentMapSnapshotDirection::Forward,
-                        )
-                        .map_err(map_live_semantic_rejection)?
-                    {
-                        PersistentMapSnapshotBorrowedSelection::End { .. } => break,
-                        PersistentMapSnapshotBorrowedSelection::Selected {
-                            key,
-                            value,
-                            next_checkpoint,
-                            ..
-                        } => {
-                            let key = lexical_bounded_persistent_root(key, tuple_small_limit)
-                                .map_err(map_live_semantic_rejection)?;
-                            let value = lexical_bounded_persistent_root(value, tuple_small_limit)
-                                .map_err(map_live_semantic_rejection)?;
-                            pairs.push((key, value));
-                            checkpoint = next_checkpoint;
-                        }
-                    }
-                }
-                for entry in descriptor.origins.entries() {
-                    let role_word = |token, role| {
-                        let qualified = live
-                            .qualify_resident_map_origin(
-                                descriptor,
-                                token,
-                                role,
-                                RelocationWordLocation::Root(0),
-                            )
-                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                        qualified
-                            .descriptor
-                            .child(qualified.offset)
-                            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
-                    };
-                    let project_resident = |word| {
-                        let source =
-                            LiveRegionSemanticSource::from_open_source(self.owner, live, word)
-                                .map_err(map_live_semantic_rejection)?;
-                        lexical_bounded_map_field(
-                            &source,
-                            source.root_value().map_err(map_live_semantic_rejection)?,
-                            tuple_small_limit,
-                        )
-                        .map_err(map_live_semantic_rejection)
-                    };
-                    let key =
-                        project_resident(role_word(*entry.key(), ResidentMapOriginRole::Key)?)?;
-                    let value =
-                        project_resident(role_word(*entry.value(), ResidentMapOriginRole::Value)?)?;
-                    pairs.push((key, value));
-                }
-                if pairs.len() != pair_count {
-                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
-                }
-                return Ok(RegionSetBoundedMapProjection::Pairs(pairs));
-            }
         }
 
         let source = LiveRegionSemanticSource::new(self.owner, self.word)
@@ -3119,57 +2782,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                     None => {}
                 }
             }
-            if qualified.kind == DescriptorRecordKind::HamtMap {
-                let descriptor = self
-                    .owner
-                    .project_hamt_descriptor(qualified)
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                descriptor
-                    .validate_vm(live.marker())
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                let mut visited = 0;
-                for entry in descriptor.origins.entries() {
-                    let role_word = |token, role| {
-                        let qualified = live
-                            .qualify_resident_map_origin(
-                                descriptor,
-                                token,
-                                role,
-                                RelocationWordLocation::Root(0),
-                            )
-                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                        qualified
-                            .descriptor
-                            .child(qualified.offset)
-                            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
-                    };
-                    let key_word = role_word(*entry.key(), ResidentMapOriginRole::Key)?;
-                    let value_word = role_word(*entry.value(), ResidentMapOriginRole::Value)?;
-                    self.owner
-                        .validate_owner_term_word(key_word)
-                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    self.owner
-                        .validate_owner_term_word(value_word)
-                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    let key_ref = RegionSetTermRef {
-                        owner: self.owner,
-                        word: key_word,
-                        source: None,
-                        _thread_bound: PhantomData,
-                    };
-                    let value_ref = RegionSetTermRef {
-                        owner: self.owner,
-                        word: value_word,
-                        source: None,
-                        _thread_bound: PhantomData,
-                    };
-                    visited += 1;
-                    if !visit(key_ref, value_ref) {
-                        break;
-                    }
-                }
-                return Ok(Some(visited));
-            }
         }
 
         if let Some(ResidentDescriptorView::FlatMap(map)) = self.external_descriptor()? {
@@ -3308,12 +2920,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                 DescriptorRecordKind::ResidentFun => {
                     self.owner
                         .project_fun_descriptor_in_source(qualified, Some(source))
-                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    return Ok(false);
-                }
-                DescriptorRecordKind::HamtMap => {
-                    self.owner
-                        .project_hamt_descriptor_in_source(qualified, Some(source))
                         .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                     return Ok(false);
                 }
@@ -3659,12 +3265,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                 DescriptorRecordKind::ResidentFun => {
                     self.owner
                         .project_fun_descriptor_in_source(qualified, Some(source))
-                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    return Ok(None);
-                }
-                DescriptorRecordKind::HamtMap => {
-                    self.owner
-                        .project_hamt_descriptor_in_source(qualified, Some(source))
                         .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                     return Ok(None);
                 }
@@ -5478,11 +5078,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                     }
                     return Ok(PreparedResidentMapIterationSelection::Flat);
                 }
-                DescriptorRecordKind::HamtMap => {
-                    if reference.word_offset() != 0 {
-                        return Err(malformed());
-                    }
-                }
                 _ => return Err(malformed()),
             }
             let descriptor = self
@@ -6565,62 +6160,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                 }
                 _ => None,
             };
-            if let SocketMessageObject::Live(LiveSemanticObject::Resident(
-                LiveResidentSemanticObject::Descriptor(reference),
-            )) = map
-                && reference.kind == DescriptorRecordKind::HamtMap
-            {
-                let descriptor = socket
-                    .live
-                    .owner
-                    .project_hamt_descriptor(reference)
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                let hash = MapKeyHash64::from_raw(
-                    otp_internal_hash_scalar(&key.scalar()).map_err(map_live_semantic_rejection)?,
-                );
-                let base = descriptor
-                    .store
-                    .borrowed_candidates(hash)
-                    .map_err(map_live_semantic_rejection)?;
-                let overlay = descriptor
-                    .origins
-                    .map
-                    .borrowed_candidates(hash)
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                let count = base
-                    .len()
-                    .checked_add(overlay.len())
-                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                if count > candidate_limit {
-                    return Err(RegionSetMapLookupRejection::Limit {
-                        pair_count: count,
-                        limit: candidate_limit,
-                    });
-                }
-                for index in 0..overlay.len() {
-                    let entry = overlay
-                        .get(index)
-                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    let value = socket
-                        .origin_value(descriptor, *entry.key(), ResidentMapOriginRole::Key)
-                        .map_err(map_live_semantic_rejection)?;
-                    if let Some(binary) = matched(value) {
-                        return Ok(Some((Some(entry.hash().get()), binary)));
-                    }
-                }
-                for index in 0..base.len() {
-                    let entry = base
-                        .get(index)
-                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    let value = socket
-                        .persistent_value(entry.key())
-                        .map_err(map_live_semantic_rejection)?;
-                    if let Some(binary) = matched(value) {
-                        return Ok(Some((Some(entry.hash().get()), binary)));
-                    }
-                }
-                return Ok(None);
-            }
             if pair_count > candidate_limit {
                 return Err(RegionSetMapLookupRejection::Limit {
                     pair_count,
@@ -6656,52 +6195,6 @@ impl<'owner> RegionSetTermRef<'owner> {
             hashes,
             scalar_equal_with(&left, &right, SemanticEquality::Exact),
         )))
-    }
-
-    /// Observe the immutable Store and live overlay population of this root.
-    ///
-    /// Returns a partition only for a Store-backed Hamt root. Flat and
-    /// DirectHamt roots have no Store/overlay partition and return `None`.
-    /// Counts borrow the original checked descriptor; this diagnostic neither
-    /// copies nor retains its map owners.
-    ///
-    /// # Errors
-    /// Returns the ordinary source or descriptor qualification rejection.
-    #[cfg(feature = "test-observability")]
-    #[doc(hidden)]
-    pub fn snapshot_store_partition(
-        &self,
-    ) -> Result<Option<(usize, usize)>, RegionSetTermProjectionRejection> {
-        self.with_published_source(|source| {
-            let malformed = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
-            let DecodedExecutionWord::External(reference) =
-                self.word.decode().map_err(|_| malformed())?
-            else {
-                return Ok(None);
-            };
-            source
-                .validate_external(reference, RelocationWordLocation::Root(0))
-                .map_err(|_| malformed())?;
-            if reference.kind() != ExternalKind::Boxed || reference.word_offset() != 0 {
-                return Ok(None);
-            }
-            let slot = NonZeroU32::new(reference.owner_slot()).ok_or_else(malformed)?;
-            let qualified = self
-                .owner
-                .descriptor_reference_in_source(slot, Some(source))
-                .map_err(|_| malformed())?;
-            if qualified.kind != DescriptorRecordKind::HamtMap {
-                return Ok(None);
-            }
-            let descriptor = self
-                .owner
-                .project_hamt_descriptor_in_source(qualified, Some(source))
-                .map_err(|_| malformed())?;
-            descriptor
-                .validate_vm(source.marker())
-                .map_err(|_| malformed())?;
-            Ok(Some((descriptor.store.len(), descriptor.origins.len())))
-        })
     }
 
     /// Prepare a cons for an immediate Store key or value without importing
