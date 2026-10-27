@@ -18,9 +18,9 @@ implementation stages. Eligible persistent-map bindings also have
 binding-owned literal areas, and point imports admit them. A `Fun` or
 `NativeRecord` anywhere in a persistent binding keeps that complete binding on
 the copied path. Complete persistent-value lifecycle and accounting, full
-semantic-stock family coverage, removal of legacy literal-origin metadata, and
-a later young-only Minor remain unfinished. The raw coallocated kernel is
-retired. Read the current [Term scope](../crates/dreamvm-term.md) and
+semantic-stock family coverage and a later young-only Minor remain unfinished.
+The unreachable resident weak literal-origin authority has been removed. The
+raw coallocated kernel is retired. Read the current [Term scope](../crates/dreamvm-term.md) and
 [recovery plan](../plans/otp-performance-gap-closure.md) before using dated
 profiles or physical sketches below. Proposed formats still need reconciliation
 with current consumers; this document does not select a new representation.
@@ -183,24 +183,18 @@ available Old space, as in OTP `erl_gc.c::minor_collection`.
 
 ### 1.4 Literals
 
-The first use of a module literal copies it into the process heap
-(`RegionSetOwner::try_reuse_activated_module_literals`,
-`storage/owner_import.rs:872-960`; gc `heap/scope_install.rs:143`). Physical
-aliasing of repeated fetches is preserved by a weak origin vector in the B5
-header (`B5Header::literal_origins`, `storage.rs:1940-1956`, ADR 0049
-"Qualified literal identity metadata"). Holding a 20,000-entry literal grows
-`total_heap_size` from 233 to 514,837 words, costs 1.0 to 1.5G instructions
-once, and every full collection then traces it: 128M per forced GC against
-12K historically. Each literal operand use pays the stateless-BIF install path,
-about 12K instructions and 6 allocations (30.7K against 968 per element in the
-literal-operand probe).
+The historical copied-literal path retained weak resident origin rows to
+preserve repeated fetch identity. Current imports instead use a qualified
+immutable Area binding or an owning copy, with detached provenance retained
+only for actual cross-owner sources. In the historical measurement, holding a
+20,000-entry literal grew `total_heap_size` from 233 to 514,837 words and
+cost 1.0 to 1.5G instructions once. Each Full collection then traced the copy,
+costing 128M instructions per forced GC against 12K historically. Literal
+operand use cost about 12K instructions and 6 allocations in that capture.
 
-Purge needs no literal handling today because no process word names literal
-storage: `erts_internal:wait_release_literal_area_switch/1` returns `ok`
-(`crates/dreamvm-bif-erlang/src/erts_internal.rs:1787-1825`), DREAM runs no
-`erts_literal_area_collector`, and `code:purge/1` is intercepted into the
-per-process `check_process_code` orchestrator
-(`crates/dreamvm-interp/src/lib.rs:14735-14770`).
+Current literal release retains Area ownership until the affected process has
+completed its qualified copy and carrier transitions. Owning copies have no
+claim on the original Area identity.
 
 OTP keeps literals outside every process heap (`erts_is_literal` tests
 throughout `erl_gc.c`), shares them in local messages, `enif_send`, alias
@@ -784,9 +778,9 @@ bank. Slab slots, occupancy entries and output IDs are all admitted before the
 first allocation-free insertion. Original Fragment output roles retain their
 literal provenance in the same continuation and use the ordinary qualified
 importer. Existing resident roots precede imported roles in the canonical
-complete-root build map. General nonliteral Store children require the shared
-map import producer's resident-origin conversion; backing equality cannot
-satisfy descriptor identity for those children.
+complete-root build map. General nonliteral Store children use the shared map
+import producer's Direct representation; backing equality alone cannot
+establish their source identity.
 
 Successful output admission clears every raw output coordinate before the
 reader ends and the joined heap/holder claim releases in the same lease.
@@ -925,23 +919,17 @@ independent of semantic Minor/Major policy and heap debits.
 The owner now keeps an O(1) committed stock for the existing ordinary
 heap-word census. Collection publication reuses its exact marked totals;
 other replacement paths without those totals seed the stock from the census.
-Fitting direct and cold appends add their selected shallow charges, and
-literal-origin or unread-graft changes recensus complete literal reachability
-before readers see the new stock. This retains literal descendant sharing and
-the ordinary versus combined unread-root query. Ordinary ProcessHeap
-observations, the old-full gate, contiguous slot pressure and on-heap admission
-now read this stock through their existing APIs. Fresh Fragment words remain
-visible in the message-buffer extent and outside contiguous admission.
-Root-filtered unread observation still performs the exact
-combined-minus-ordinary reachability query. Current census coverage is limited to direct objects, normalized
-BigInts, two-word Floats, ordinary Ref/PID/Port identities, Fun, FlatMap and
-owned BinaryLease shells. Borrowed literal leases and literal-reachable
-descendants contribute zero. MagicRef, Resource, MatchContext and NativeRecord
-cold records remain uncharged here. Direct HAMT allocations contribute to the
-selected current census, but their complete sharing-aware semantic accounting
-remains open. This is not complete OTP heap accounting. The preserved census is its test and replacement-publication
-oracle. These stocks do not remove conservative Old tracing or make the
-replacement Minor collector young-only.
+Fitting direct and cold appends add their shallow charges. Qualified Area
+grafts change edges without changing allocation stock. ProcessHeap observations,
+the old-full gate, contiguous slot pressure and on-heap admission read the stock
+through their existing APIs. Fresh Fragment words remain visible in the
+message-buffer extent and outside contiguous admission. Root-filtered unread
+observation retains the exact combined-minus-ordinary reachability query.
+The stock includes the admitted Direct and cold semantic families, including
+MagicRef, Resource, MatchContext and NativeRecord. Area bindings, borrowed
+literal leases and private match backing do not contribute process semantic
+words. Shared-map attribution and complete OTP heap accounting remain open.
+The census is also the test and replacement-publication oracle.
 
 The physical Minor cut remains conservative: every occupied Old direct object
 and cold record is still an implicit root whose children are traced. It retains
@@ -981,11 +969,11 @@ The selected current core has:
   record, with the existing slot generation and placement; and
 - the ordinary stopped-root contract.
 
-The existing weak `literal_origins` move unchanged into the core while their
-current producers and readers remain active. Physical Old-preserving Minor
-retains those origins, resident Direct map nodes, literal-Area bindings and
-logical work receipts while keeping stable cold ordinals and separately
-enumerating Young slots. Detached and table Stores retain their separate owners. Full and Hibernate retain replacement collection.
+Physical Old-preserving Minor retains resident Direct map nodes, literal-Area
+bindings and logical work receipts while keeping stable cold ordinals and
+separately enumerating Young slots. Resident weak origin rows had no admitted
+producer and are removed. Detached and table Stores retain their separate
+owners. Full and Hibernate retain replacement collection.
 There are no promotion chunks or new per-node custody records.
 
 Young replacement never resizes the existing old buffers. Cold words name a
@@ -996,15 +984,10 @@ pages, a box per record, another owner and a range registry are unnecessary.
 Record packing remains private; an unmeasured density or speed improvement is
 not claimed.
 
-The complete literal-area cut in Part E precedes a later young-only Minor, not
-the physical preservation path. Current
-module and persistent-value origins exclude arbitrary copied bodies from
-semantic occupancy, while those bodies still occupy process direct words.
-They admit no finite physical-old reservation derived from OTP's old block.
-Moving those producers, carriers and release consumers to literal-area slots
-deletes `literal_origins` before Minor can retain any old origin entry. The
-existing replacement Major and subsequent literal-copy transaction already
-provide the release boundary; they do not require preserving Minor.
+Literal Areas retain immutable bodies outside process semantic occupancy.
+Owning copies contribute process heap words. Existing replacement Major and
+the subsequent literal-copy transaction provide the release boundary; they do
+not require preserving Minor.
 Repeated literal fetches and projections must retain one canonical slot cohort
 for the same area, including when it is old or a lookup hint is evicted.
 Ordinary producer lookup may inspect old slots; Minor does not perform that
@@ -1549,15 +1532,13 @@ retire unreferenced sources through the original contained owner.
 Area bodies and literal object words contribute zero process semantic heap
 occupancy. Binding metadata and backing storage retain truthful physical
 allocation attribution and require density qualification. Same-source object
-identity survives admission and moving collection. Flat merge's Old-target
-literal-key graft must co-age the complete binding before publishing its field;
-that producer remains unfinished.
+identity survives admission and moving collection. Flat merge co-ages the original binding before publishing a literal-key field
+into a Survivor or Old target.
 
-The remaining producer/carrier/release cut must delete weak
-`B5Header::literal_origins`, `ResidentLiteralOrigin` and whole-origin rewrite
-paths after every consumer uses Area bindings or purpose-correct copied
-storage. Module and eligible persistent-map Areas already exist. Their focused
-controls do not establish the full lifecycle/accounting or young-only result.
+Resident weak origin rows and their rewrite paths are removed. Module and
+eligible persistent-map Areas retain exact source identity; owning copies do
+not claim it. Focused controls do not establish the full persistent-value
+lifecycle, accounting or young-only result.
 
 #### 3.5.4 Carriers
 
@@ -1659,10 +1640,9 @@ module-qualified aliases use the verified inverse lineage in 3.5.1. Do not use
 a generic Store cache or backing equality as evidence for
 `erts_debug:same/2`.
 
-Before deleting weak resident literal origins, every producer, carrier,
-release path and accounting owner must use the qualified area slots or the
-ordinary copied path. Preserve alias, release and accounting differentials for
-both eligible and copy-only bindings. The eligibility check and shared-size
+Producer, carrier, release and accounting owners use qualified Area slots or
+the ordinary copied path. Preserve alias, release and accounting differentials
+for both eligible and copy-only bindings. The eligibility check and shared-size
 census alone do not qualify the complete lifecycle or establish readiness for
 young-only Minor.
 
@@ -1758,9 +1738,9 @@ section S5:
   continuations.
 - **ADR 0049, amended.** The safe independent-buffer owner is integrated;
   Part D no longer needs to replace the retired raw coallocation. Full and
-  Hibernate replacement collection and weak literal origins remain.
-  Part E deletes those origins before a later young-only Minor. Complete
-  constructor, reader, writer, collector and retirement cutover replaces the
+  Hibernate replacement collection remains. Resident weak literal origins are
+  removed. Complete constructor, reader, writer, collector and retirement
+  cutover replaces the
   selected physical authority without a selector or new unsafe grant. Full and
   Hibernate retain their complete-root replacement and rollback contract.
   Literal areas remain a narrowed immutable attachment; slice 5c stays closed
@@ -1982,10 +1962,6 @@ Remaining outcomes are:
 - Complete persistent-value replacement, erase, carrier, release and
   accounting ownership for area-eligible bindings and the whole-binding copy
   path. Keep source identity and sharing through point imports and snapshots.
-- Retire `literal_origins`, `ResidentLiteralOrigin` and their rewrite paths only
-  after every remaining producer and release consumer uses area slots or
-  ordinary copied storage. Eligibility and area census alone are not a complete
-  lifecycle proof.
 - Bring Direct detachment's graph walk, copy and final allocation preparation
   under its charged session; preserve source refresh, refusal custody and
   charges through success and failure.

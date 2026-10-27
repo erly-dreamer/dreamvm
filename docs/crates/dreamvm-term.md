@@ -447,8 +447,8 @@ tail preparation or complete-root replacement.
 
 The qualified Message path includes cons/tuple graphs, normalized boxed
 integers, finite floats, ordinary Ref/PID/Port leaves, generated recipes and
-Store-map fields. Small maps publish resident Flat children; large copied maps
-use resident-origin HAMT entries. Canonical identity leases remain unchanged.
+Store-map fields. Small maps publish Direct Flat children; large copied maps
+use Direct HAMT nodes. Canonical identity leases remain unchanged.
 Qualified literals share their original backing; ordinary runtime edges keep
 occurrence copies. An admitted Area leaf contributes no copied words and keeps
 its original public root and shared descriptor. An activated literal can reuse
