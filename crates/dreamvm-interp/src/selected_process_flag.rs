@@ -374,10 +374,10 @@ impl super::ProcessImpl {
     }
 }
 
-pub(super) fn into_retirement(mut source: RemoteFlagInputsOwner) -> RemoteFlagInputRetirement {
+pub(super) fn take_retirement(source: &mut RemoteFlagInputs) -> RemoteFlagInputRetirement {
     RemoteFlagInputRetirement {
-        source: source[0].source.take(),
-        detach: source[0]
+        source: source.source.take(),
+        detach: source
             .detach
             .take()
             .map(ProcessOwnedTermCohortDetachSession::into_cancellation),

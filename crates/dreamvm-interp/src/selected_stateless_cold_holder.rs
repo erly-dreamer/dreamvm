@@ -216,7 +216,7 @@ impl ResidentStatelessBifOwner {
             remote_flag: holder
                 .remote_flag
                 .take()
-                .map(selected_process_flag::into_retirement),
+                .map(|mut owner| selected_process_flag::take_retirement(&mut owner[0])),
             system_info_sequential_tracer: holder.system_info_sequential_tracer.take(),
             system_logger_next: holder.system_logger_next.take(),
             net_kernel_result: holder.net_kernel_result.take(),
