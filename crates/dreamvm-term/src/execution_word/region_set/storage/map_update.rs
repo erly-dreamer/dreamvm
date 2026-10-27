@@ -825,8 +825,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             routed_lookup: None,
             receipt_source: None,
             receipt_pair: None,
-            receipt_plan: Weak::new(),
-            receipt_store: Weak::new(),
             route_hash: None,
             route_base_candidate_count: None,
             route_base_depth: None,
@@ -878,8 +876,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         self.receipt_update_generation = None;
         self.receipt_source = None;
         self.receipt_pair = None;
-        self.receipt_plan = Weak::new();
-        self.receipt_store = Weak::new();
         self.route_hash = None;
         self.route_base_candidate_count = None;
         self.route_base_depth = None;
@@ -912,8 +908,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             && self.receipt_update_generation.is_none()
             && self.receipt_source.is_none()
             && self.receipt_pair.is_none()
-            && self.receipt_plan.strong_count() == 0
-            && self.receipt_store.strong_count() == 0
             && self.route_hash.is_none()
             && self.route_base_candidate_count.is_none()
             && self.route_base_depth.is_none()

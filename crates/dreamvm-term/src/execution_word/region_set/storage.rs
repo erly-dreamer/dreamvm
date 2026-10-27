@@ -4482,8 +4482,6 @@ pub struct PreparedMapUpdateCandidateSemanticWorkspaceIn<C: PinCustody> {
         PreparedMapUpdateSemanticReceiptSource,
         PreparedMapUpdateSemanticReceiptSource,
     )>,
-    receipt_plan: Weak<PersistentSemanticPlan>,
-    receipt_store: Weak<PersistentMapStore>,
     route_hash: Option<MapKeyHash64>,
     route_base_candidate_count: Option<usize>,
     route_base_depth: Option<usize>,
