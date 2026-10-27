@@ -3024,6 +3024,11 @@ enum PreparedResidentDeliveryTarget {
 #[doc(hidden)]
 pub struct PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget);
 
+/// Preallocated arrival wake for a mailbox-mode transition. Preparing it
+/// does not install the target's lazily created ingress.
+#[doc(hidden)]
+pub struct PreparedMailboxModeWake(Option<SelectedOwnerExitWake>);
+
 /// Exact off-VM channel completion reserved for one selected monitor exit.
 ///
 /// The reservation blocks replies and competing terminal monitor events while
@@ -7633,6 +7638,19 @@ pub enum PreparedLiteralReleaseRoute {
 }
 
 impl ProcessState {
+    /// Prepare the exact wake that a conversion may need if an ingress exists
+    /// at the final admission boundary. No ingress is installed by this call.
+    #[doc(hidden)]
+    pub fn prepare_mailbox_mode_wake(&self, target: &Pid) -> Result<PreparedMailboxModeWake, ()> {
+        match self.pid_directory.resolve_route(target) {
+            Ok(route) => self
+                .prepare_selected_resolved_wake(route, true)
+                .map(|wake| PreparedMailboxModeWake(Some(wake)))
+                .map_err(|_| ()),
+            Err(crate::PidMigrationError::RoutesDisabled) => Ok(PreparedMailboxModeWake(None)),
+            Err(_) => Err(()),
+        }
+    }
     /// Fail the next selected owner-exit monitor-tag reservation on this
     /// thread before the resident close becomes visible.
     #[cfg(feature = "test-observability")]
@@ -8002,6 +8020,51 @@ impl ProcessState {
         route: ResolvedPidRoute,
         transferable: bool,
     ) -> Result<Option<SelectedOwnerExitPublicationRoute>, SelectedOwnerExitRoutePrepareError> {
+        let wake = self.prepare_selected_resolved_wake(route, transferable)?;
+        let ingress_route = match &wake {
+            SelectedOwnerExitWake::Local { route, .. }
+            | SelectedOwnerExitWake::Routed { route, .. } => route,
+        };
+        let producer = match ingress_route.open_arrival_ingress() {
+            Ok(producer) => producer,
+            Err(crate::PidMigrationError::NotLive | crate::PidMigrationError::StaleGeneration) => {
+                return Ok(None);
+            }
+            Err(crate::PidMigrationError::NotActive) => {
+                let refreshed = match ingress_route.state() {
+                    ResolvedPidRouteState::PendingSpawn { home } => {
+                        match self.pid_directory.re_resolve_route(ingress_route) {
+                            crate::PidRouteRelation::Superseded { current }
+                                if current.key() == ingress_route.key()
+                                    && current.same_arrival_cell(ingress_route)
+                                    && current.state()
+                                        == (ResolvedPidRouteState::Active { home }) =>
+                            {
+                                Some(current)
+                            }
+                            _ => None,
+                        }
+                    }
+                    ResolvedPidRouteState::Active { .. } | ResolvedPidRouteState::Moving { .. } => {
+                        None
+                    }
+                };
+                if let Some(current) = refreshed {
+                    drop(wake);
+                    return self.prepare_selected_resolved_publication_route(current, transferable);
+                }
+                return Err(SelectedOwnerExitRoutePrepareError::Unavailable);
+            }
+            Err(_) => return Err(SelectedOwnerExitRoutePrepareError::Unavailable),
+        };
+        Ok(Some(SelectedOwnerExitPublicationRoute { producer, wake }))
+    }
+
+    fn prepare_selected_resolved_wake(
+        &self,
+        route: ResolvedPidRoute,
+        transferable: bool,
+    ) -> Result<SelectedOwnerExitWake, SelectedOwnerExitRoutePrepareError> {
         let storage = crate::inbox::PreparedArrivalOwnerClaimStorage::try_new()
             .map_err(|_| SelectedOwnerExitRoutePrepareError::Storage)?;
         let action = crate::PreparedArrivalOwnerAction::new(route.clone());
@@ -8041,46 +8104,7 @@ impl ProcessState {
                 storage,
             }
         };
-        let ingress_route = match &wake {
-            SelectedOwnerExitWake::Local { route, .. }
-            | SelectedOwnerExitWake::Routed { route, .. } => route,
-        };
-        let producer = match ingress_route.open_arrival_ingress() {
-            Ok(producer) => producer,
-            Err(crate::PidMigrationError::NotLive | crate::PidMigrationError::StaleGeneration) => {
-                return Ok(None);
-            }
-            Err(crate::PidMigrationError::NotActive) => {
-                let refreshed = match ingress_route.state() {
-                    ResolvedPidRouteState::PendingSpawn { home } => {
-                        match self.pid_directory.re_resolve_route(ingress_route) {
-                            crate::PidRouteRelation::Superseded { current }
-                                if current.key() == ingress_route.key()
-                                    && current.same_arrival_cell(ingress_route)
-                                    && current.state()
-                                        == (ResolvedPidRouteState::Active { home }) =>
-                            {
-                                Some(current)
-                            }
-                            _ => None,
-                        }
-                    }
-                    ResolvedPidRouteState::Active { .. } | ResolvedPidRouteState::Moving { .. } => {
-                        None
-                    }
-                };
-                if let Some(current) = refreshed {
-                    // The failed attempt never acquired ingress authority.
-                    // Drop its wake and reservations before rebuilding the
-                    // complete route from the fresh observation.
-                    drop(wake);
-                    return self.prepare_selected_resolved_publication_route(current, transferable);
-                }
-                return Err(SelectedOwnerExitRoutePrepareError::Unavailable);
-            }
-            Err(_) => return Err(SelectedOwnerExitRoutePrepareError::Unavailable),
-        };
-        Ok(Some(SelectedOwnerExitPublicationRoute { producer, wake }))
+        Ok(wake)
     }
 
     fn prepare_selected_owner_exit_suspend_release(
@@ -8574,6 +8598,27 @@ pub fn commit_prepared_resident_message_delivery_with(
     delivery: PreparedResidentSignalDelivery,
     publish: impl FnOnce() -> bool,
 ) -> std::thread::Result<Result<bool, PreparedResidentSignalDelivery>> {
+    commit_prepared_resident_message_delivery_inner(owner, delivery, publish, None)
+}
+
+/// Commit a selected routed user message and expose its accepted mode before
+/// wake qualification. The output remains empty on prepublication refusal.
+#[doc(hidden)]
+pub fn commit_selected_resident_message_delivery_with(
+    owner: &mut impl ResidentOwner,
+    delivery: PreparedResidentSignalDelivery,
+    publish: impl FnOnce() -> bool,
+    accepted_mode: &mut Option<crate::InboxMessageDataMode>,
+) -> std::thread::Result<Result<bool, PreparedResidentSignalDelivery>> {
+    commit_prepared_resident_message_delivery_inner(owner, delivery, publish, Some(accepted_mode))
+}
+
+fn commit_prepared_resident_message_delivery_inner(
+    owner: &mut impl ResidentOwner,
+    delivery: PreparedResidentSignalDelivery,
+    publish: impl FnOnce() -> bool,
+    accepted_mode: Option<&mut Option<crate::InboxMessageDataMode>>,
+) -> std::thread::Result<Result<bool, PreparedResidentSignalDelivery>> {
     let PreparedResidentSignalDelivery { route, batch } = delivery;
     let PreparedResidentDeliveryBatch::Message(mut message) = batch else {
         panic!("message source coupling requires one prepared user message");
@@ -8584,6 +8629,12 @@ pub fn commit_prepared_resident_message_delivery_with(
     };
     let route = match route {
         PreparedResidentDeliveryTarget::OwnerLocal(target) => {
+            if accepted_mode.is_some() {
+                return Ok(Err(rejected(
+                    PreparedResidentDeliveryTarget::OwnerLocal(target),
+                    message,
+                )));
+            }
             let prepared = match owner.prepare_owner_local_arrival(&target) {
                 Ok(Some(prepared)) => prepared,
                 _ => {
@@ -8663,7 +8714,10 @@ pub fn commit_prepared_resident_message_delivery_with(
                     message,
                 )));
             }
-            let claim = commit.commit();
+            let claim = match accepted_mode {
+                Some(accepted) => commit.commit_routed_fragment(&route, accepted).0,
+                None => commit.commit(),
+            };
             qualify_selected_local_arrival(owner, route, action, storage, claim)?;
             Ok(Ok(true))
         }
@@ -8748,8 +8802,11 @@ pub fn commit_prepared_resident_message_delivery_with(
                     message,
                 )));
             }
-            if let Some(notice_entry) = commit
-                .commit()
+            let claim = match accepted_mode {
+                Some(accepted) => commit.commit_routed_fragment(&route, accepted).0,
+                None => commit.commit(),
+            };
+            if let Some(notice_entry) = claim
                 .and_then(|claim| claim.into_notice(route, action, storage))
             {
                 notice

@@ -2135,8 +2135,7 @@ impl PreparedResidentSignalCommit<'_> {
                         .checked_add(1)
                         .expect("staged system-task work count overflowed");
                 }
-                publish();
-            })
+            }, None, publish)
     }
 }
 
@@ -2162,7 +2161,9 @@ impl PreparedResidentEntryCommit<'_> {
     pub fn commit_routed_fragment(
         mut self,
         route: &crate::ResolvedPidRoute,
+        accepted: &mut Option<InboxMessageDataMode>,
     ) -> (Option<ArrivalWakeClaim>, InboxMessageDataMode) {
+        assert!(accepted.is_none(), "one routed admission settles one receipt");
         assert!(route.same_arrival_ingress(self.producer));
         let mode = InboxMessageDataMode::from_off_heap(route.effective_mailbox_off_heap());
         let batch = self.batch.as_mut().expect("an admission retains its source");
@@ -2171,7 +2172,7 @@ impl PreparedResidentEntryCommit<'_> {
             _ => None,
         }).expect("a routed user message retains its original entry");
         assert!(message.accepted_fragment_mode.replace(mode).is_none());
-        (self.commit(), mode)
+        (self.commit_inner(Some((accepted, mode))), mode)
     }
     /// Recover the original user message before arrival publication.
     /// The ingress guard is released before its source is returned.
@@ -2197,7 +2198,11 @@ impl PreparedResidentEntryCommit<'_> {
     }
 
     #[doc(hidden)]
-    pub fn commit(mut self) -> Option<ArrivalWakeClaim> {
+    pub fn commit(self) -> Option<ArrivalWakeClaim> {
+        self.commit_inner(None)
+    }
+
+    fn commit_inner(mut self, accepted_mode: Option<(&mut Option<InboxMessageDataMode>, InboxMessageDataMode)>) -> Option<ArrivalWakeClaim> {
         let batch = self.batch.take()?;
         let Some(staged) = self.staged.as_mut() else {
             drop(batch);
@@ -2214,7 +2219,7 @@ impl PreparedResidentEntryCommit<'_> {
                     .messages
                     .checked_add(1)
                     .expect("message count overflowed");
-            })
+            }, accepted_mode, || {})
     }
 }
 
@@ -3382,6 +3387,8 @@ impl ArrivalIngress {
         staged: &mut ArrivalIngressState,
         batch: PreparedOwnedBatch<StagedEntry>,
         bump: impl FnOnce(&mut ArrivalIngressState),
+        accepted_mode: Option<(&mut Option<InboxMessageDataMode>, InboxMessageDataMode)>,
+        after_accept: impl FnOnce(),
     ) -> Option<ArrivalWakeClaim> {
         let was_quiet = staged.accepted == staged.observed
             && staged.batch.is_none()
@@ -3400,6 +3407,10 @@ impl ArrivalIngress {
         });
         staged.commit_prepared(batch);
         staged.accepted = accepted;
+        if let Some((receipt, mode)) = accepted_mode {
+            *receipt = Some(mode);
+        }
+        after_accept();
         let claim = self.publish_wake_claim(staged, wake_generation);
         staged.assert_invariants();
         claim
