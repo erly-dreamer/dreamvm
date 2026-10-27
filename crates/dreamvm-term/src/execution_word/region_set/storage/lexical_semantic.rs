@@ -127,8 +127,7 @@ impl PreparedLexicalSemanticWorkspace {
                     matches!(
                         locus,
                         PreparedLexicalSemanticValueLocus::Child {
-                            object: PreparedLexicalSemanticObjectLocus::RootedResident(_)
-                                | PreparedLexicalSemanticObjectLocus::HybridBase { .. },
+                            object: PreparedLexicalSemanticObjectLocus::RootedResident(_),
                             ..
                         }
                     )
@@ -316,54 +315,6 @@ impl PreparedLexicalSemanticWorkspace {
             };
             Some((task, *parent_role, *index))
         })
-    }
-
-    pub(super) fn pending_hybrid_base_child(
-        &self,
-        side: PreparedMapUpdateResidentSemanticTaskSide,
-    ) -> Option<PreparedHybridBaseChild> {
-        let locus = match side {
-            PreparedMapUpdateResidentSemanticTaskSide::PairLeft => match self.pair_tasks.last()? {
-                PreparedLexicalSemanticPairTask::Values { left, .. } => left,
-                _ => return None,
-            },
-            PreparedMapUpdateResidentSemanticTaskSide::PairRight => match self.pair_tasks.last()? {
-                PreparedLexicalSemanticPairTask::Values { right, .. } => right,
-                _ => return None,
-            },
-            PreparedMapUpdateResidentSemanticTaskSide::HashValue => {
-                return self.pending_hash_locus().and_then(|locus| {
-                    let PreparedLexicalSemanticValueLocus::Child {
-                        object:
-                            PreparedLexicalSemanticObjectLocus::HybridBase {
-                                role,
-                                pair,
-                                side,
-                                object,
-                            },
-                        index,
-                    } = locus
-                    else {
-                        return None;
-                    };
-                    Some((role, pair, side, object, index))
-                });
-            }
-        };
-        let PreparedLexicalSemanticValueLocus::Child {
-            object:
-                PreparedLexicalSemanticObjectLocus::HybridBase {
-                    role,
-                    pair,
-                    side,
-                    object,
-                },
-            index,
-        } = locus
-        else {
-            return None;
-        };
-        Some((*role, *pair, *side, *object, *index))
     }
 
     pub(super) fn bind_rooted_resident_child(

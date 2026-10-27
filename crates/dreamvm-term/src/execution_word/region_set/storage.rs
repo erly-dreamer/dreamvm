@@ -5940,16 +5940,6 @@ pub struct PreparedLexicalSemanticWorkspaceFailure {
 enum PreparedLexicalSemanticObjectLocus {
     Resident(LiveSemanticObject),
     RootedResident(usize),
-    RootedStore {
-        role: usize,
-        object: PreparedSemanticObject,
-    },
-    HybridBase {
-        role: usize,
-        pair: usize,
-        side: PreparedMapUpdateHybridEntrySide,
-        object: PreparedSemanticObject,
-    },
     Activated(PreparedSemanticObject),
     Candidate(PreparedSemanticObject),
 }
@@ -5962,11 +5952,6 @@ enum PreparedLexicalSemanticValueLocus {
         parent_role: usize,
         pair_count: usize,
         checkpoint: DirectHamtLeafCheckpoint,
-        side: PreparedMapUpdateHybridEntrySide,
-    },
-    HybridBaseRoot {
-        parent_role: usize,
-        pair: usize,
         side: PreparedMapUpdateHybridEntrySide,
     },
     Child {
@@ -6047,14 +6032,6 @@ enum PreparedLexicalSemanticScalarCursor {
         relation: PreparedLexicalSemanticRelation,
     },
 }
-
-type PreparedHybridBaseChild = (
-    usize,
-    usize,
-    PreparedMapUpdateHybridEntrySide,
-    PreparedSemanticObject,
-    usize,
-);
 
 /// Current physical HAMT leaf admitted by the existing representation
 /// snapshot. The node route and ordinal are source-free across collection.
