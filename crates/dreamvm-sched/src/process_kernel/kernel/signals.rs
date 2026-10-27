@@ -3675,7 +3675,10 @@ impl ProcessKernel {
                     && self.resident_execution_kind(pid) == Some(ResidentExecutionKind::Taskless)
                 {
                     progressed = true;
-                    match self.complete_taskless_selected_system_tasks(pid) {
+                    match self.complete_taskless_selected_system_tasks_with_ports(
+                        pid,
+                        port_table.as_deref_mut(),
+                    ) {
                         SelectedSystemTaskService::Completed => continue,
                         SelectedSystemTaskService::Retry => break,
                         SelectedSystemTaskService::Contained(incident) => {
@@ -3852,7 +3855,10 @@ impl ProcessKernel {
                 }
                 let completion =
                     if self.resident_execution_kind(pid) == Some(ResidentExecutionKind::Taskless) {
-                        self.complete_taskless_selected_system_tasks(pid)
+                        self.complete_taskless_selected_system_tasks_with_ports(
+                            pid,
+                            port_table.as_deref_mut(),
+                        )
                     } else {
                         self.complete_native_internal_code_checks(pid)
                     };
@@ -4641,6 +4647,7 @@ impl ProcessKernel {
                         kind,
                         allow_selected_system_task_service,
                         signal_outer_count_units,
+                        port_table.as_deref_mut(),
                     ) {
                         SelectedSystemTaskService::Completed => {}
                         SelectedSystemTaskService::Retry => break,
