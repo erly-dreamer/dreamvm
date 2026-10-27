@@ -1470,7 +1470,28 @@ impl Scheduler {
         }
 
         if self.kernel.has_pending_gc_purpose(pid)
+            && self.kernel.resident_execution_kind(pid)
+                == Some(crate::resident_store::ResidentExecutionKind::Taskless)
         {
+            let terminal = self.kernel.resident_has_staged_high_priority_signal(pid)
+                || self.kernel.with_resident(pid, |process| {
+                    process.has_high_priority_signal() || process.has_pending_fatal_exit()
+                }).unwrap_or(false);
+            if !terminal {
+                return match self.kernel.complete_taskless_selected_system_tasks_with_ports(
+                    pid, Some(&mut self.io.port_table),
+                ) {
+                    crate::process_kernel::SelectedSystemTaskService::Completed => true,
+                    crate::process_kernel::SelectedSystemTaskService::Retry => false,
+                    crate::process_kernel::SelectedSystemTaskService::Contained(incident) => {
+                        self.terminate_process_immediately_with_incident(pid, ExitReason::SystemLimit, incident);
+                        true
+                    }
+                };
+            }
+        }
+
+        if self.kernel.has_pending_gc_purpose(pid) {
             // This task already owns a GC continuation. Fold the canonical
             // signal prefix, including fatal cancellation,
             // but do not start another collector or introspection transaction.
