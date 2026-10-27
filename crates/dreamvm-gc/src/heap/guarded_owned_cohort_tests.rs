@@ -808,8 +808,27 @@ fn selected_owned_send_preserves_inline_roles_and_transfer_custody() {
         assert_eq!(outputs[1].as_portable_small(), Some(73));
         assert_eq!(copy.paid_copy_words(), Some((0, Some(0))));
         drop(copy.try_admit_literal_areas().unwrap());
-        preparation.retain_previous_observation(copy);
-        preparation.into_cancellation()
+        let original = preparation.into_cancellation();
+        let mut retry_inputs = outputs;
+        let mut retry = scope
+            .start_selected_owned_send_preparation(
+                &lease,
+                &mut retry_inputs,
+                vec![PayloadLitopt, Ordinary],
+            )
+            .unwrap();
+        retry.retain_previous_observation(copy);
+        let (sources, previous, partial) = retry.into_retry();
+        assert!(sources[0].is_portable_nil());
+        assert_eq!(sources[1].as_portable_small(), Some(73));
+        let mut previous = previous.unwrap();
+        assert_eq!(previous.paid_copy_words(), None);
+        assert!(matches!(
+            previous.try_admit_literal_areas(),
+            Err(dreamvm_term::SelectedSendLiteralAdmissionFailure::NeedsReprice)
+        ));
+        (original, partial)
     });
-    cancellation.retire().unwrap();
+    cancellation.0.retire().unwrap();
+    cancellation.1.retire().unwrap();
 }

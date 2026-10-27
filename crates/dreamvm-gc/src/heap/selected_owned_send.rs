@@ -24,6 +24,32 @@ pub(super) struct ProcessSelectedOwnedSendCore {
 }
 
 impl ProcessSelectedOwnedSendPreparation {
+    /// Recover the original paid roles after a failed bounded advance.
+    /// The lower failed continuation must not resume. Its partial output and
+    /// source tables move into the existing postlease cancellation owner.
+    /// The old observation stays invalid until a fresh preparation succeeds.
+    ///
+    /// # Panics
+    /// Panics if called after successful finish or source withdrawal.
+    #[must_use]
+    pub fn into_retry(
+        mut self,
+    ) -> (
+        Vec<OwnedTerm>,
+        Option<ProcessSelectedSendCopyObservation>,
+        ProcessOwnedTermCohortDetachCancellation,
+    ) {
+        let sources = self
+            .detach
+            .take_selected_owned_send_sources()
+            .expect("a failed preparation retains its original paid sources");
+        let previous = self.core[0].previous.take().map(|mut previous| {
+            previous.completed = false;
+            previous
+        });
+        (sources, previous, self.into_cancellation())
+    }
+
     /// Retain the replaced observation after successful source admission.
     /// This consumes no storage and preserves the caller's empty vector seat.
     ///

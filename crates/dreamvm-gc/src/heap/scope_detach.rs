@@ -213,10 +213,11 @@ impl ProcessSelectedSendCopyObservation {
     /// Occurrence-expanded fee words for one original input role.
     #[must_use]
     pub fn role_words(&self, role: usize) -> Option<usize> {
-        if self
-            .observation
-            .as_ref()
-            .is_some_and(|observation| observation.requires_reprice())
+        if !self.completed
+            || self
+                .observation
+                .as_ref()
+                .is_some_and(|observation| observation.requires_reprice())
         {
             return None;
         }
@@ -254,6 +255,9 @@ impl ProcessSelectedSendCopyObservation {
         Option<dreamvm_term::SelectedSendLiteralClaims<'_>>,
         dreamvm_term::SelectedSendLiteralAdmissionFailure,
     > {
+        if !self.completed {
+            return Err(dreamvm_term::SelectedSendLiteralAdmissionFailure::NeedsReprice);
+        }
         self.observation
             .as_mut()
             .map(|observation| observation.try_admit_literal_areas())
