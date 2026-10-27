@@ -2063,15 +2063,14 @@ impl<'source> SocketMessageSource<'source> {
         if let DecodedExecutionWord::External(reference) = word
             .decode()
             .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
+            && let Some(value) = self.live.literal_area_value(reference)?
         {
-            if let Some(value) = self.live.literal_area_value(reference)? {
-                return Ok(match value {
-                    SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
-                    SemanticValue::Object(object) => {
-                        SemanticValue::Object(SocketMessageObject::Live(object))
-                    }
-                });
-            }
+            return Ok(match value {
+                SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+                SemanticValue::Object(object) => {
+                    SemanticValue::Object(SocketMessageObject::Live(object))
+                }
+            });
         }
         Ok(match self.live.word_value(word)? {
             SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),

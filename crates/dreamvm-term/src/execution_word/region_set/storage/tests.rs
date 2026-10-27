@@ -6009,7 +6009,7 @@ fn assert_restored_candidate_workspace(
             PreparedLexicalSemanticValueLocus::Root
         )))
     ));
-    assert_eq!(workspace.map_schedules.iter().count(), 1);
+    assert_eq!(workspace.map_schedules.len(), 1);
     assert_eq!(workspace.map_schedules[0].parent_role, 11);
     assert_eq!(workspace.map_schedule_indices.get(&11), Some(&0));
     assert!(matches!(

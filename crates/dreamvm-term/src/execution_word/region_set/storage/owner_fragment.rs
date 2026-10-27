@@ -3667,9 +3667,7 @@ impl RegionSetOwner {
             })
             && next_direct <= source.descriptor.young_capacity
             && collection::direct_tail_fits(source.descriptor, next_direct)
-            && plans
-                .iter()
-                .all(|plan| Self::is_fused_term_build_fragment_graph(plan))
+            && plans.iter().all(Self::is_fused_term_build_fragment_graph)
             && let Some(cold_slots) = prepare_cold_slot_append(
                 &source,
                 next_descriptor

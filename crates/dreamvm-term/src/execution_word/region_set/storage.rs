@@ -5089,7 +5089,6 @@ enum PreparedLexicalSemanticObjectLocus {
     Resident(LiveSemanticObject),
     RootedResident(usize),
     Activated(PreparedSemanticObject),
-    Candidate(PreparedSemanticObject),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -14994,9 +14993,6 @@ enum PreparedLexicalSemanticSource<'source> {
     Resident(LiveRegionSemanticSource<'source>),
     RootedResident(RootedLiveRegionSemanticSource<'source>),
     Activated(&'source ActivatedModuleLiteralTermRef<'source>),
-    Candidate(
-        &'source crate::execution_word::persistent_map_store::PreparedSemanticSource<'source>,
-    ),
 }
 
 enum PreparedLexicalScalarPairStep {

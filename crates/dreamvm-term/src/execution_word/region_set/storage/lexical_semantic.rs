@@ -1183,7 +1183,6 @@ impl PreparedLexicalSemanticSource<'_> {
             Self::Resident(_) => None,
             Self::RootedResident(_) => None,
             Self::Activated(source) => source.loader_root_atom_registry_index(),
-            Self::Candidate(_) => None,
         }
     }
 
@@ -1205,17 +1204,6 @@ impl PreparedLexicalSemanticSource<'_> {
             SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
             SemanticValue::Object(object) => {
                 SemanticValue::Object(PreparedLexicalSemanticObjectLocus::Activated(object))
-            }
-        }
-    }
-
-    fn wrap_candidate_value(
-        value: SemanticValue<'_, PreparedSemanticObject>,
-    ) -> SemanticValue<'_, PreparedLexicalSemanticObjectLocus> {
-        match value {
-            SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
-            SemanticValue::Object(object) => {
-                SemanticValue::Object(PreparedLexicalSemanticObjectLocus::Candidate(object))
             }
         }
     }
@@ -1250,18 +1238,6 @@ impl PreparedLexicalSemanticSource<'_> {
             ) => source
                 .object_field_value(object, index)
                 .map(Self::wrap_activated_value),
-            (Self::Candidate(source), PreparedLexicalSemanticValueLocus::Root) => {
-                source.root_value().map(Self::wrap_candidate_value)
-            }
-            (
-                Self::Candidate(source),
-                PreparedLexicalSemanticValueLocus::Child {
-                    object: PreparedLexicalSemanticObjectLocus::Candidate(object),
-                    index,
-                },
-            ) => source
-                .object_field_value(object, index)
-                .map(Self::wrap_candidate_value),
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
     }
@@ -1347,9 +1323,6 @@ impl ExactMapKeySemanticSource for PreparedLexicalSemanticSource<'_> {
             (Self::Activated(source), PreparedLexicalSemanticObjectLocus::Activated(object)) => {
                 source.object_header(object)
             }
-            (Self::Candidate(source), PreparedLexicalSemanticObjectLocus::Candidate(object)) => {
-                source.object_header(object)
-            }
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
     }
@@ -1367,9 +1340,6 @@ impl ExactMapKeySemanticSource for PreparedLexicalSemanticSource<'_> {
                 source.native_record_field_name(object, index)
             }
             (Self::Activated(source), PreparedLexicalSemanticObjectLocus::Activated(object)) => {
-                source.native_record_field_name(object, index)
-            }
-            (Self::Candidate(source), PreparedLexicalSemanticObjectLocus::Candidate(object)) => {
                 source.native_record_field_name(object, index)
             }
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
@@ -1417,9 +1387,6 @@ impl ExactMapKeySemanticSource for PreparedLexicalSemanticSource<'_> {
             (Self::Activated(source), PreparedLexicalSemanticObjectLocus::Activated(object)) => {
                 source.map_hash_node(object)
             }
-            (Self::Candidate(source), PreparedLexicalSemanticObjectLocus::Candidate(object)) => {
-                source.map_hash_node(object)
-            }
             _ => Ok(None),
         }
     }
@@ -1436,11 +1403,6 @@ impl ExactMapKeySemanticSource for PreparedLexicalSemanticSource<'_> {
                 source
                     .map_hash_entry_at(object, path, index, role)
                     .map(Self::wrap_activated_value)
-            }
-            (Self::Candidate(source), PreparedLexicalSemanticObjectLocus::Candidate(object)) => {
-                source
-                    .map_hash_entry_at(object, path, index, role)
-                    .map(Self::wrap_candidate_value)
             }
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }

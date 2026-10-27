@@ -561,77 +561,40 @@ impl RegionSetOwner {
         // The owner stays immutable through this invocation. Share only its
         // scoped reader; every role and projection retains its own checks.
         let mut open_source = None;
-        loop {
-            if let Some(pending_role) = workspace.pending_resident_role {
-                match workspace.canonicalize_resident_role_with_open_source(
-                    self,
-                    roots,
-                    pending_role,
-                    &mut open_source,
-                ) {
-                    Ok(PreparedResidentRoleCanonicalization::Canonical(canonical))
-                        if canonical != pending_role =>
-                    {
-                        if !workspace.replace_pending_resident_role(pending_role, canonical) {
-                            workspace.clear();
-                            return Err(fail(
-                                PreparedMapUpdateSemanticPlanRejection::Candidate,
-                                work_charged,
-                            ));
-                        }
-                        workspace.pending_resident_role = None;
-                        workspace.pending_resident_root = None;
-                        return Ok(
-                            PreparedResidentMapSnapshotProgress::RetireDuplicateResidentRoot {
-                                work_charged,
-                                duplicate_role: pending_role,
-                                canonical_role: canonical,
-                            },
-                        );
-                    }
-                    Ok(
-                        PreparedResidentRoleCanonicalization::Scalar
-                        | PreparedResidentRoleCanonicalization::Canonical(_),
-                    ) => {
-                        workspace.pending_resident_role = None;
-                        workspace.pending_resident_root = None;
-                    }
-                    Ok(PreparedResidentRoleCanonicalization::NeedCapacity) => {
-                        return Ok(
-                            PreparedResidentMapSnapshotProgress::NeedResidentIdentityCapacity {
-                                work_charged,
-                            },
-                        );
-                    }
-                    Err(rejection) => {
-                        workspace.clear();
-                        return Err(fail(rejection, work_charged));
-                    }
-                }
-            }
+        if let Some(pending_role) = workspace.pending_resident_role {
             match workspace.canonicalize_resident_role_with_open_source(
                 self,
                 roots,
-                source_role,
+                pending_role,
                 &mut open_source,
             ) {
-                Ok(PreparedResidentRoleCanonicalization::Scalar) => {
-                    workspace.clear();
-                    return Err(fail(
-                        PreparedMapUpdateSemanticPlanRejection::MapRoot,
-                        work_charged,
-                    ));
-                }
                 Ok(PreparedResidentRoleCanonicalization::Canonical(canonical))
-                    if canonical != source_role =>
+                    if canonical != pending_role =>
                 {
-                    workspace.clear();
-                    return Err(fail(
-                        PreparedMapUpdateSemanticPlanRejection::RoleMismatch,
-                        work_charged,
-                    ));
+                    if !workspace.replace_pending_resident_role(pending_role, canonical) {
+                        workspace.clear();
+                        return Err(fail(
+                            PreparedMapUpdateSemanticPlanRejection::Candidate,
+                            work_charged,
+                        ));
+                    }
+                    workspace.pending_resident_role = None;
+                    workspace.pending_resident_root = None;
+                    return Ok(
+                        PreparedResidentMapSnapshotProgress::RetireDuplicateResidentRoot {
+                            work_charged,
+                            duplicate_role: pending_role,
+                            canonical_role: canonical,
+                        },
+                    );
                 }
-                Ok(PreparedResidentRoleCanonicalization::Canonical(_)) => {}
+                Ok(
+                    PreparedResidentRoleCanonicalization::Scalar
+                    | PreparedResidentRoleCanonicalization::Canonical(_),
+                ) => {
+                    workspace.pending_resident_role = None;
+                    workspace.pending_resident_root = None;
+                }
                 Ok(PreparedResidentRoleCanonicalization::NeedCapacity) => {
                     return Ok(
                         PreparedResidentMapSnapshotProgress::NeedResidentIdentityCapacity {
@@ -644,157 +607,192 @@ impl RegionSetOwner {
                     return Err(fail(rejection, work_charged));
                 }
             }
-
-            let source = roots.word(source_role).ok_or_else(|| {
-                workspace.clear();
-                fail(
-                    PreparedMapUpdateSemanticPlanRejection::RoleMismatch,
-                    work_charged,
-                )
-            })?;
-            if open_source.is_none() {
-                open_source = Some(LiveB5Source::open_region_set_detach(self).map_err(|_| {
-                    workspace.clear();
-                    fail(
-                        map_map_update_plan_rejection(
-                            PersistentMapRejection::InvalidFragmentProjection,
-                        ),
-                        work_charged,
-                    )
-                })?);
-            }
-            let semantic = LiveRegionSemanticSource::from_open_source(
-                self,
-                open_source
-                    .as_ref()
-                    .expect("the map snapshot opened its source"),
-                source,
-            )
-            .map_err(|rejection| {
-                workspace.clear();
-                fail(map_map_update_plan_rejection(rejection), work_charged)
-            })?;
-            let pair_count = semantic.flat_map_root_pair_count().map_err(|rejection| {
-                workspace.clear();
-                let rejection =
-                    if matches!(rejection, PersistentMapRejection::SemanticContract { .. }) {
-                        PreparedMapUpdateSemanticPlanRejection::SourceChanged
-                    } else {
-                        map_map_update_plan_rejection(rejection)
-                    };
-                fail(rejection, work_charged)
-            })?;
-            if let Some(pair_count) = pair_count {
-                if position == pair_count {
-                    return Ok(PreparedResidentMapSnapshotProgress::End { work_charged });
-                }
-                if position > pair_count {
-                    workspace.clear();
-                    return Err(fail(
-                        PreparedMapUpdateSemanticPlanRejection::Candidate,
-                        work_charged,
-                    ));
-                }
-                let pair = match direction {
-                    RegionSetPersistentMapSnapshotDirection::Forward => position,
-                    RegionSetPersistentMapSnapshotDirection::Reverse => pair_count - position - 1,
-                };
-                return workspace
-                    .step_flat_snapshot(
-                        snapshot_generation,
-                        source_role,
-                        pair,
-                        pair_count,
-                        role,
-                        order,
-                        position + 1 < pair_count,
-                    )
-                    .map_err(|rejection| {
-                        workspace.clear();
-                        fail(rejection, work_charged)
-                    });
-            }
-            if workspace.flat_snapshot_entry.is_some() {
+        }
+        match workspace.canonicalize_resident_role_with_open_source(
+            self,
+            roots,
+            source_role,
+            &mut open_source,
+        ) {
+            Ok(PreparedResidentRoleCanonicalization::Scalar) => {
                 workspace.clear();
                 return Err(fail(
-                    PreparedMapUpdateSemanticPlanRejection::SourceChanged,
+                    PreparedMapUpdateSemanticPlanRejection::MapRoot,
                     work_charged,
                 ));
             }
-
-            let direct_hamt = match semantic.root_value().map_err(|rejection| {
+            Ok(PreparedResidentRoleCanonicalization::Canonical(canonical))
+                if canonical != source_role =>
+            {
                 workspace.clear();
-                fail(map_map_update_plan_rejection(rejection), work_charged)
-            })? {
-                SemanticValue::Object(object) => {
-                    semantic.direct_hamt_root(object).map_err(|rejection| {
-                        workspace.clear();
-                        fail(map_map_update_plan_rejection(rejection), work_charged)
-                    })?
-                }
-                SemanticValue::Scalar(_) => None,
-            };
-            if let Some((root, pair_count)) = direct_hamt {
-                if workspace
-                    .direct_schedule(source_role)
-                    .is_some_and(|schedule| schedule.selected.is_some())
-                {
-                    if direction != RegionSetPersistentMapSnapshotDirection::Forward
-                        || role != RegionSetPersistentMapSnapshotRole::Association
-                        || order != PreparedResidentMapSnapshotOrder::Representation
-                    {
-                        workspace.clear();
-                        return Err(fail(
-                            PreparedMapUpdateSemanticPlanRejection::RoleMismatch,
-                            work_charged,
-                        ));
-                    }
-                    return workspace
-                        .step_direct_hamt_iteration_entry(
-                            snapshot_generation,
-                            source_role,
-                            pair_count,
-                            position,
-                        )
-                        .map_err(|rejection| {
-                            workspace.clear();
-                            fail(rejection, work_charged)
-                        });
-                }
-                let authority = match capability {
-                    Some(capability) => PreparedLexicalSemanticAuthority::Activated(capability),
-                    None => PreparedLexicalSemanticAuthority::Resident(lease),
-                };
-                let mut wire_identity = None;
-                return workspace
-                    .step_direct_hamt_snapshot(
-                        self,
-                        roots,
-                        snapshot_generation,
-                        authority,
-                        source_role,
-                        root,
-                        pair_count,
-                        position,
-                        direction,
-                        role,
-                        order,
-                        work_budget,
-                        &mut open_source,
-                        &mut wire_identity,
-                    )
-                    .map_err(|rejection| {
-                        workspace.clear();
-                        fail(rejection, work_charged)
-                    });
+                return Err(fail(
+                    PreparedMapUpdateSemanticPlanRejection::RoleMismatch,
+                    work_charged,
+                ));
             }
+            Ok(PreparedResidentRoleCanonicalization::Canonical(_)) => {}
+            Ok(PreparedResidentRoleCanonicalization::NeedCapacity) => {
+                return Ok(
+                    PreparedResidentMapSnapshotProgress::NeedResidentIdentityCapacity {
+                        work_charged,
+                    },
+                );
+            }
+            Err(rejection) => {
+                workspace.clear();
+                return Err(fail(rejection, work_charged));
+            }
+        }
 
+        let source = roots.word(source_role).ok_or_else(|| {
+            workspace.clear();
+            fail(
+                PreparedMapUpdateSemanticPlanRejection::RoleMismatch,
+                work_charged,
+            )
+        })?;
+        if open_source.is_none() {
+            open_source = Some(LiveB5Source::open_region_set_detach(self).map_err(|_| {
+                workspace.clear();
+                fail(
+                    map_map_update_plan_rejection(
+                        PersistentMapRejection::InvalidFragmentProjection,
+                    ),
+                    work_charged,
+                )
+            })?);
+        }
+        let semantic = LiveRegionSemanticSource::from_open_source(
+            self,
+            open_source
+                .as_ref()
+                .expect("the map snapshot opened its source"),
+            source,
+        )
+        .map_err(|rejection| {
+            workspace.clear();
+            fail(map_map_update_plan_rejection(rejection), work_charged)
+        })?;
+        let pair_count = semantic.flat_map_root_pair_count().map_err(|rejection| {
+            workspace.clear();
+            let rejection = if matches!(rejection, PersistentMapRejection::SemanticContract { .. })
+            {
+                PreparedMapUpdateSemanticPlanRejection::SourceChanged
+            } else {
+                map_map_update_plan_rejection(rejection)
+            };
+            fail(rejection, work_charged)
+        })?;
+        if let Some(pair_count) = pair_count {
+            if position == pair_count {
+                return Ok(PreparedResidentMapSnapshotProgress::End { work_charged });
+            }
+            if position > pair_count {
+                workspace.clear();
+                return Err(fail(
+                    PreparedMapUpdateSemanticPlanRejection::Candidate,
+                    work_charged,
+                ));
+            }
+            let pair = match direction {
+                RegionSetPersistentMapSnapshotDirection::Forward => position,
+                RegionSetPersistentMapSnapshotDirection::Reverse => pair_count - position - 1,
+            };
+            return workspace
+                .step_flat_snapshot(
+                    snapshot_generation,
+                    source_role,
+                    pair,
+                    pair_count,
+                    role,
+                    order,
+                    position + 1 < pair_count,
+                )
+                .map_err(|rejection| {
+                    workspace.clear();
+                    fail(rejection, work_charged)
+                });
+        }
+        if workspace.flat_snapshot_entry.is_some() {
             workspace.clear();
             return Err(fail(
                 PreparedMapUpdateSemanticPlanRejection::SourceChanged,
                 work_charged,
             ));
         }
+
+        let direct_hamt = match semantic.root_value().map_err(|rejection| {
+            workspace.clear();
+            fail(map_map_update_plan_rejection(rejection), work_charged)
+        })? {
+            SemanticValue::Object(object) => {
+                semantic.direct_hamt_root(object).map_err(|rejection| {
+                    workspace.clear();
+                    fail(map_map_update_plan_rejection(rejection), work_charged)
+                })?
+            }
+            SemanticValue::Scalar(_) => None,
+        };
+        if let Some((root, pair_count)) = direct_hamt {
+            if workspace
+                .direct_schedule(source_role)
+                .is_some_and(|schedule| schedule.selected.is_some())
+            {
+                if direction != RegionSetPersistentMapSnapshotDirection::Forward
+                    || role != RegionSetPersistentMapSnapshotRole::Association
+                    || order != PreparedResidentMapSnapshotOrder::Representation
+                {
+                    workspace.clear();
+                    return Err(fail(
+                        PreparedMapUpdateSemanticPlanRejection::RoleMismatch,
+                        work_charged,
+                    ));
+                }
+                return workspace
+                    .step_direct_hamt_iteration_entry(
+                        snapshot_generation,
+                        source_role,
+                        pair_count,
+                        position,
+                    )
+                    .map_err(|rejection| {
+                        workspace.clear();
+                        fail(rejection, work_charged)
+                    });
+            }
+            let authority = match capability {
+                Some(capability) => PreparedLexicalSemanticAuthority::Activated(capability),
+                None => PreparedLexicalSemanticAuthority::Resident(lease),
+            };
+            let mut wire_identity = None;
+            return workspace
+                .step_direct_hamt_snapshot(
+                    self,
+                    roots,
+                    snapshot_generation,
+                    authority,
+                    source_role,
+                    root,
+                    pair_count,
+                    position,
+                    direction,
+                    role,
+                    order,
+                    work_budget,
+                    &mut open_source,
+                    &mut wire_identity,
+                )
+                .map_err(|rejection| {
+                    workspace.clear();
+                    fail(rejection, work_charged)
+                });
+        }
+
+        workspace.clear();
+        Err(fail(
+            PreparedMapUpdateSemanticPlanRejection::SourceChanged,
+            work_charged,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]

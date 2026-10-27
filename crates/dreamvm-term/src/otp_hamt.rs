@@ -14,7 +14,7 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::mem::{align_of, size_of, size_of_val};
-use std::collections::{HashMap, TryReserveError};
+use std::collections::TryReserveError;
 use std::sync::Arc;
 
 use smallvec::SmallVec;
@@ -3728,6 +3728,7 @@ impl<K, V> OtpHamtQueryRoute<K, V> {
         self.candidate_count
     }
 
+    #[cfg(test)]
     pub(crate) const fn report(&self) -> OtpHamtPointReport {
         self.report
     }
@@ -6494,6 +6495,7 @@ impl OtpHamtCursorCheckpoint {
     /// Newly entered internal bitmap containers in physical DFS.
     /// The logical head, collisions and replay needed to rejoin a checkpoint
     /// are excluded. This reports this provider's actual topology only.
+    #[cfg(test)]
     pub(crate) fn new_internal_bitmap_containers(
         self,
         previous: Option<Self>,
@@ -6522,26 +6524,6 @@ impl OtpHamtCursorCheckpoint {
             shared += 1;
         }
         Ok(internal - shared)
-    }
-
-    /// Conservative route probes for one borrowed representation selection.
-    pub(crate) const fn snapshot_route_work_bound() -> usize {
-        4 * ITER_STACK_CAPACITY * FANOUT
-    }
-
-    /// Conservative collision child-validation probes for that selection.
-    pub(crate) const fn snapshot_collision_work_bound() -> usize {
-        4 * COLLISION_SEQUENCE_STACK_CAPACITY
-            * COLLISION_SEQUENCE_FANOUT
-            * COLLISION_SEQUENCE_FANOUT
-    }
-
-    /// Decode an inert physical checkpoint without following any source edge.
-    pub(crate) fn snapshot_is_collision(&self) -> Result<bool, OtpHamtResumeError> {
-        Ok(matches!(
-            self.decode()?.kind,
-            CursorCheckpointKind::Collision
-        ))
     }
 
     /// Canonical little-endian number limbs.
@@ -7504,6 +7486,13 @@ pub(crate) enum OtpHamtPhysicalEvent<'a, K, V> {
     },
     CollisionStart {
         identity: OtpHamtAllocationIdentity,
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "physical collision hash is inspected by topology tests"
+            )
+        )]
         hash: MapKeyHash64,
         len: usize,
         node_bytes: usize,

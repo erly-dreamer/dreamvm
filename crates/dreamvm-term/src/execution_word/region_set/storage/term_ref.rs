@@ -3272,17 +3272,12 @@ impl<'owner> RegionSetTermRef<'owner> {
                         })?;
                 return Ok(Some(prepared));
             }
-            // Detached Fun and HAMT descriptors require typed projection,
-            // even for a non-match answer. Keep their payload validation;
-            // private map-origin descriptors still fail external validation.
-            match qualified.kind {
-                DescriptorRecordKind::ResidentFun => {
-                    self.owner
-                        .project_fun_descriptor_in_source(qualified, Some(source))
-                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    return Ok(None);
-                }
-                _ => {}
+            // A resident Fun still requires typed payload validation.
+            if qualified.kind == DescriptorRecordKind::ResidentFun {
+                self.owner
+                    .project_fun_descriptor_in_source(qualified, Some(source))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                return Ok(None);
             }
             let ResidentDescriptorView::MatchContext(context) = self
                 .owner
