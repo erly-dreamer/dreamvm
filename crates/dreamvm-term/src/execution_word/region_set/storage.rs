@@ -1797,6 +1797,8 @@ pub struct RegionSetCollectionReport {
     /// Reachable old-generation binary lease payload words after the selected
     /// generation transition.
     pub old_binary_words: usize,
+    /// Semantic young-survivor heap words promoted by this Minor.
+    pub promoted_heap_words: usize,
     /// Actual charged young-survivor payload words promoted by this Minor.
     /// Older owned leases can retain a separate process-policy credit.
     pub promoted_binary_words: usize,
@@ -2175,6 +2177,10 @@ pub struct RegionSetCollectionExcludedReachability {
     pub young_survivor_words_before: usize,
     /// Qualified semantic young words private to these roots after GC.
     pub young_heap_words_after: usize,
+    /// Semantic words still retained in original attached Fragment spans.
+    pub young_fragment_words_after: usize,
+    /// Exclusive young-survivor heap words promoted by this Minor.
+    pub promoted_heap_words: usize,
     /// Qualified semantic old words private to these roots after GC.
     pub old_heap_words_after: usize,
     /// Young direct words reached only from the selected roots before GC.
@@ -6192,6 +6198,7 @@ struct B5CollectionReport {
     cold_references_rewritten: usize,
     region_set_allocations_live_before_swap: usize,
     binary_vheap: B5BinaryVHeapScan,
+    promoted_heap_words: usize,
     promoted_binary_words: usize,
     excluded: RegionSetCollectionExcludedReachability,
 }
@@ -7764,6 +7771,128 @@ impl<'owner> LiveB5Source<'owner> {
     ) -> Result<ValidatedBinaryWindow, B5RelocationRejection> {
         self.validate_binary_window_with_lease(space, index, header)
             .map(|(window, _)| window)
+    }
+
+    // A Young window can retain an Old support lease. Its admitted window
+    // already owns the payload proof, while Minor keeps the exact slot and
+    // generation unchanged and need not inspect the Old backing again.
+    fn validate_collection_binary_window(
+        &self,
+        space: DirectSpace,
+        index: usize,
+        header: crate::execution_word::ObjectHeader,
+        young_only: bool,
+    ) -> Result<CollectionBinaryWindow, B5RelocationRejection> {
+        if young_only && space == DirectSpace::Young {
+            let payload = usize::try_from(header.payload_words())
+                .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?;
+            let end = index
+                .checked_add(1)
+                .and_then(|n| n.checked_add(payload))
+                .filter(|end| *end <= self.descriptor.young_len)
+                .ok_or(B5RelocationRejection::DirectObjectOutsideLiveExtent { space, index })?;
+            if payload >= 2 {
+                let mode = self.word(space, index + 1)?.raw();
+                let active = mode == BINARY_WINDOW_ACTIVE_WRITABLE;
+                if mode == BINARY_WINDOW_LEASED || active {
+                    if payload != if active { 6 } else { 5 } {
+                        return Err(DescriptorPayloadRejection::BinaryWindow(
+                            BinaryWindowPayloadRejection::WrongPayloadWords,
+                        )
+                        .into());
+                    }
+                    for field_index in index + 1..end {
+                        let observed = self.start(space, field_index)?;
+                        if observed != DirectStartShape::Interior {
+                            return Err(B5RelocationRejection::InvalidDirectStart {
+                                space,
+                                index: field_index,
+                                observed,
+                            });
+                        }
+                    }
+                    let bit_len = self.word(space, index + 2)?.raw();
+                    if !matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary)
+                        || (header.kind() == ObjectKind::Binary) != bit_len.is_multiple_of(8)
+                    {
+                        return Err(DescriptorPayloadRejection::BinaryWindow(
+                            BinaryWindowPayloadRejection::NoncanonicalFamilyLength,
+                        )
+                        .into());
+                    }
+                    if active && self.word(space, index + 4)?.raw() == 0 {
+                        return Err(DescriptorPayloadRejection::BinaryWindow(
+                            BinaryWindowPayloadRejection::LeaseSlotGeneration,
+                        )
+                        .into());
+                    }
+                    let reference_offset = if active { 5 } else { 4 };
+                    let location = RelocationWordLocation::Direct {
+                        space,
+                        index: index + reference_offset,
+                    };
+                    let word = self
+                        .word(space, index + reference_offset)?
+                        .decode_execution()
+                        .map_err(|error| B5RelocationRejection::InvalidExecutionWord {
+                            location,
+                            error,
+                        })?;
+                    let DecodedExecutionWord::External(reference) =
+                        word.decode().map_err(|error| {
+                            B5RelocationRejection::InvalidExecutionWord { location, error }
+                        })?
+                    else {
+                        return Err(DescriptorPayloadRejection::BinaryWindow(
+                            BinaryWindowPayloadRejection::LeaseReferenceShape,
+                        )
+                        .into());
+                    };
+                    if reference.kind() != ExternalKind::Boxed || reference.word_offset() != 0 {
+                        return Err(DescriptorPayloadRejection::BinaryWindow(
+                            BinaryWindowPayloadRejection::LeaseReferenceShape,
+                        )
+                        .into());
+                    }
+                    let slot = usize::try_from(reference.owner_slot() - 1).map_err(|_| {
+                        DescriptorPayloadRejection::BinaryWindow(
+                            BinaryWindowPayloadRejection::LeaseSlotOutOfBounds,
+                        )
+                    })?;
+                    let generation = DescriptorSlotGeneration(
+                        NonZeroU64::new(self.word(space, index + reference_offset + 1)?.raw())
+                            .ok_or(DescriptorPayloadRejection::BinaryWindow(
+                                BinaryWindowPayloadRejection::LeaseSlotGeneration,
+                            ))?,
+                    );
+                    let record = self
+                        .core
+                        .cold
+                        .get(slot)
+                        .filter(|_| slot < self.descriptor.cold_len)
+                        .ok_or(DescriptorPayloadRejection::BinaryWindow(
+                            BinaryWindowPayloadRejection::LeaseSlotOutOfBounds,
+                        ))?;
+                    if record.age == HeapObjectAge::Old {
+                        if record.generation != generation {
+                            return Err(DescriptorPayloadRejection::BinaryWindow(
+                                BinaryWindowPayloadRejection::LeaseSlotGeneration,
+                            )
+                            .into());
+                        }
+                        if record.record.kind() != DescriptorRecordKind::ResidentBinaryLease {
+                            return Err(DescriptorPayloadRejection::BinaryWindow(
+                                BinaryWindowPayloadRejection::LeaseRecordKind(record.record.kind()),
+                            )
+                            .into());
+                        }
+                        return Ok(CollectionBinaryWindow::RetainedOld { slot, generation });
+                    }
+                }
+            }
+        }
+        self.validate_binary_window(space, index, header)
+            .map(CollectionBinaryWindow::Projected)
     }
 
     // Keep the already validated lease inside this immutable source borrow.
@@ -10353,6 +10482,7 @@ impl RegionSetOwner {
                         roots_rewritten: success.report.roots_rewritten,
                         young_binary_words: success.report.binary_vheap.young_words,
                         old_binary_words: success.report.binary_vheap.old_words,
+                        promoted_heap_words: success.report.promoted_heap_words,
                         promoted_binary_words: success.report.promoted_binary_words,
                         young_binary_leases: success.report.binary_vheap.young_leases,
                         old_binary_leases: success.report.binary_vheap.old_leases,
@@ -10617,6 +10747,7 @@ impl RegionSetOwner {
                     roots_rewritten: success.report.roots_rewritten,
                     young_binary_words: success.report.binary_vheap.young_words,
                     old_binary_words: success.report.binary_vheap.old_words,
+                    promoted_heap_words: success.report.promoted_heap_words,
                     promoted_binary_words: success.report.promoted_binary_words,
                     young_binary_leases: success.report.binary_vheap.young_leases,
                     old_binary_leases: success.report.binary_vheap.old_leases,
@@ -14214,6 +14345,15 @@ enum ImplicitOldColdRoot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CollectionBinaryWindow {
+    RetainedOld {
+        slot: usize,
+        generation: DescriptorSlotGeneration,
+    },
+    Projected(ValidatedBinaryWindow),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ValidatedBinaryWindow {
     bit_len: u64,
     bit_start: Option<u64>,
@@ -15121,7 +15261,12 @@ fn initialize_collected_direct_space(
                         return Err(B5RelocationRejection::CandidateReachabilityMismatch);
                     }
                     B5FamilyAdmission::DirectBinaryWindow => {
-                        Some(source.validate_binary_window(space, source_index, header)?)
+                        Some(source.validate_collection_binary_window(
+                            space,
+                            source_index,
+                            header,
+                            collection.preserve_old,
+                        )?)
                     }
                     B5FamilyAdmission::ResidentDescriptor(descriptor) => {
                         return Err(B5RelocationRejection::DirectFamilyRequiresDescriptor {
@@ -15145,14 +15290,21 @@ fn initialize_collected_direct_space(
                 destination_index += 1;
                 for field_index in source_index + 1..end {
                     let destination_word = if let Some(window) = binary {
-                        collected_binary_window_word(
-                            source,
-                            space,
-                            source_index,
-                            field_index,
-                            window,
-                            collection,
-                        )?
+                        match window {
+                            CollectionBinaryWindow::RetainedOld { .. } => {
+                                source.word(space, field_index)?
+                            }
+                            CollectionBinaryWindow::Projected(window) => {
+                                collected_binary_window_word(
+                                    source,
+                                    space,
+                                    source_index,
+                                    field_index,
+                                    window,
+                                    collection,
+                                )?
+                            }
+                        }
                     } else if family == TermFamily::FlatMap && field_index == source_index + 1 {
                         source.word(space, field_index)?
                     } else {
@@ -15188,7 +15340,10 @@ fn initialize_collected_direct_space(
                         .checked_add(1)
                         .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
                 }
-                if binary.and_then(|window| window.lease).is_some() {
+                if binary.is_some_and(|window| match window {
+                    CollectionBinaryWindow::RetainedOld { .. } => true,
+                    CollectionBinaryWindow::Projected(window) => window.lease.is_some(),
+                }) {
                     work.cold_references_validated = work
                         .cold_references_validated
                         .checked_add(1)
@@ -20857,9 +21012,18 @@ fn extend_b5_reachability(
                                 return Err(B5RelocationRejection::CandidateReachabilityMismatch);
                             }
                             B5FamilyAdmission::DirectBinaryWindow => {
-                                let window = source.validate_binary_window(space, index, header)?;
-                                if let Some(lease) = window.lease {
-                                    reachability.mark_binary_lease(lease)?;
+                                match source.validate_collection_binary_window(
+                                    space,
+                                    index,
+                                    header,
+                                    reachability.is_young_only(),
+                                )? {
+                                    CollectionBinaryWindow::RetainedOld { .. } => {}
+                                    CollectionBinaryWindow::Projected(window) => {
+                                        if let Some(lease) = window.lease {
+                                            reachability.mark_binary_lease(lease)?;
+                                        }
+                                    }
                                 }
                             }
                             B5FamilyAdmission::ResidentDescriptor(descriptor) => {
