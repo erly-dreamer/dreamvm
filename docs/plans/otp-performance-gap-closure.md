@@ -195,16 +195,17 @@ admission through the existing receiver before claiming metadata fairness.
   sender/receiver transaction.
 - Complete exact map/cold occupancy, shared-root debit and OTP heap geometry,
   including shared-map and persistent-value stocks.
-- Complete young-only Minor by auditing real Old-to-Young writers, literal
-  release edges and binary-vheap escalation. Minor currently preserves the
-  original Old buffer and owners but conservatively traverses Old.
+- Qualify the selected Young-only Minor across real Old-to-Young writers,
+  literal release, binary-vheap escalation and runtime consumer boundaries.
+  Preserve the exact generic attribution fallback for arbitrary roots.
 
 Ordinary occupancy already uses the selected-family census, but shared-map and
 cold-family accounting remains incomplete. Exclusive-unread accounting still
-depends on graph reachability and cannot be replaced by message receipts. Do
-not remove conservative Old traversal until strong Old retention, legal
-mutation, literal release and binary-vheap escalation are covered by the real
-consumers. Continue using safe initialized buffers and typed cold records.
+depends on graph reachability and cannot be replaced by message receipts. The
+ordinary Minor stops at qualified Old coordinates; arbitrary exact attribution
+can still trace Old graphs. Continue qualifying strong Old retention, legal
+mutation, literal release and binary-vheap escalation through real consumers,
+using safe initialized buffers and typed cold records.
 
 ## Startup and local costs
 

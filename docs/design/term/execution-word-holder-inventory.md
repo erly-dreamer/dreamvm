@@ -26,6 +26,17 @@ owns new work and physical choices; pre-cut tables below are historical
 coverage rationale, not instructions to recreate removed carriers or a gating
 sequence. New prepared holders reuse current owners and visitors where possible.
 
+The resident body owns the single GC retry seat alongside its Process and
+heap. In a BEAM composition, the preadmitted seat retains either the original
+post-dispatch or system-task purpose and its trace phase; an empty seat is
+capacity, not active work. The native-only seat retains the corresponding
+collection admission. Running and parked root inventories use the same resident
+custody. Native owner transfer moves the seat with the resident and uses its
+prepared forward and inverse storage for any retained `InterpError`, preserving
+the error's execution-word roots through withdrawal and restore. A captured
+GC trace start freezes its original source until the collection phase permits
+delivery to resume.
+
 ## Purpose
 
 This inventory is the C0 authority for every durable place that can retain a
@@ -205,15 +216,13 @@ preserves key and value as one ordered lifetime cohort and admits that exact
 shared backing; ordinary Store insertion and replacement keep the
 independent-root law.
 
-The private B5 precursor certifies the RegionSet storage owner as
-`Send + !Sync`. The certification is confined to the canonical storage module
-and exhaustively checks every admitted in-allocation record and direct storage
-word. The raw handle and partial draft do not move independently. Projection
-and mutation require `!Send + !Sync` `TermScope`, `TermRef`, RegionSet
-execution or collection authority, and later `RunLease` values. C3 may move a
-resident only after a consuming quiescence transition publishes all roots and
-continuations and removes or pins thread-affine attachments. This inventory
-records that dependency and does not claim C3 integration.
+The RegionSet storage owner is `Send + !Sync`; its partial draft does not move
+independently. Projection and mutation require the thread-bound `TermScope`,
+`TermRef`, or the resident's exclusive execution or collection authority.
+`RunLease` lends the live resident on its owner thread. Native transfer first
+qualifies the complete root inventory, moves the original owners through their
+typed flight and inverse custody, and restores or retires them at the matching
+terminal. Thread-affine attachments follow their existing transfer contracts.
 
 `RegionSetOwner` replaces the current `ProcessHeap` young and old vectors and
 old `HeapRegions` authority in C1 slice 5b. It is never an additive sidecar, a
