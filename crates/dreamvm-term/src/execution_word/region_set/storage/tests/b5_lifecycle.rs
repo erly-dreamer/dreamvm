@@ -6984,6 +6984,101 @@ fn check_literal_area_binary_projection_and_active_append(alias_bit_len: u64) {
     )
     .unwrap();
     area.enable_admission().unwrap();
+
+    // The context is the only process root. Its source remains the original
+    // literal for inline and leased windows through each collection kind.
+    for (offset, expected_bits) in [(5, alias_bit_len), (10, 512)] {
+        let mut match_owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: direct_input_with_capacity(0, 64, DirectStartShape::Vacant),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(ResidentDescriptorInput::LiteralArea(
+                    area.clone(),
+                ))]
+                .into_boxed_slice(),
+                descriptor_capacity: 4,
+            },
+        )
+        .unwrap();
+        let word = ExecutionWord::external(ExternalKind::Boxed, 1, offset).unwrap();
+        let mut source = match_owner
+            .with_owner_term_ref(word, |term| {
+                term.prepare_binary_match_source().unwrap().unwrap()
+            })
+            .unwrap();
+        assert!(source.skip(3));
+        let recipe = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let context = builder.binary_match_context_from_root(roots.get(0).unwrap(), &source)?;
+            builder.select_result(context)
+        })
+        .unwrap();
+        let plan = recipe
+            .prepare_same_vm_process_term_build(
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+            )
+            .unwrap();
+        let commit = match_owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([word]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        let mut context = commit.exported_root;
+        for mode in [
+            B5CollectionMode::Minor,
+            B5CollectionMode::Minor,
+            B5CollectionMode::Full,
+            B5CollectionMode::Hibernate,
+        ] {
+            let collected = match_owner
+                .collect_stopped_for(&domain.lease, Box::new([context]), mode, None)
+                .ok()
+                .expect("literal-backed context survives collection");
+            match_owner = collected.owner;
+            context = collected.roots[0];
+            let live = LiveB5Source::open_region_set_detach(&match_owner).unwrap();
+            let DecodedExecutionWord::External(reference) = context.decode().unwrap() else {
+                panic!("context descriptor")
+            };
+            let descriptor = live
+                .project_match_context(reference.owner_slot() as usize - 1)
+                .unwrap();
+            assert!(matches!(
+                descriptor.source.decode().unwrap(),
+                DecodedExecutionWord::External(_)
+            ));
+            assert_eq!(
+                match_owner
+                    .scan_binary_vheap(&[context])
+                    .unwrap()
+                    .young_words,
+                0
+            );
+            let observed = match_owner
+                .with_owner_term_ref(context, |term| {
+                    let snapshot = term.prepare_binary_match_source().unwrap().unwrap();
+                    (term.binary_match_position().unwrap(), snapshot.bit_end)
+                })
+                .unwrap();
+            assert_eq!(observed, (Some(3), expected_bits));
+        }
+        match_owner
+            .with_owner_term_ref(context, |term| {
+                term.with_scalar_binary_match_source(|view| {
+                    let view = view.unwrap();
+                    assert_eq!(view.bit_position, 3);
+                    Ok(((), Some(4)))
+                })
+                .unwrap();
+                assert_eq!(term.binary_match_position().unwrap(), Some(4));
+            })
+            .unwrap();
+        match_owner.close();
+    }
     drop(semantic);
     drop((alias_root, inline_root, empty_root, tuple_root, roots));
 

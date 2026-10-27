@@ -983,8 +983,8 @@ struct ResidentBinaryLeaseInputFailure {
 
 /// Exact mutable cursor owner for one admitted B5 match context.
 ///
-/// `source` must resolve to a direct Binary or BitBinary window in the same
-/// owner. The scanner validates that typed edge and rewrites it during stopped
+/// `source` resolves to a direct binary window or a public literal-Area binary
+/// in the same owner. The scanner validates the edge and rewrites it during stopped
 /// relocation. No raw pointer or owning legacy Term survives in this record.
 #[repr(C)]
 struct ResidentMatchContextDescriptor {
@@ -2804,6 +2804,7 @@ fn prepared_resident_binary_match_source_from_fragment_projection(
     Ok(ResidentBinaryMatchSource {
         root_alias_eligible: false,
         match_root_eligible: false,
+        match_area_root: false,
         original_context_cursor: None,
         backing,
         bit_len,
@@ -2963,6 +2964,7 @@ impl RetainedBinaryRange {
                 PreparedResidentBinaryMatchSource {
                     root_alias_eligible: false,
                     match_root_eligible: false,
+                    match_area_root: false,
                     original_context_cursor: None,
                     backing: PreparedResidentBinaryMatchBacking::Inline(
                         OwnedBinaryBytes::from_vec(copied),
@@ -3015,6 +3017,7 @@ impl RetainedBinaryRange {
             PreparedResidentBinaryMatchSource {
                 root_alias_eligible: false,
                 match_root_eligible: false,
+                match_area_root: false,
                 original_context_cursor: None,
                 backing: PreparedResidentBinaryMatchBacking::Leased {
                     descriptor: BinaryMatchLease::Owned(descriptor),
@@ -3233,10 +3236,23 @@ struct BinaryViewSourceExpectation {
 
 enum MatchContextSourceExpectation {
     Leased(BinaryViewSourceExpectation),
+    Area {
+        bit_len: u64,
+        context_cursor: Option<(u64, u64)>,
+        backing: MatchAreaBackingExpectation,
+    },
     Inline {
         bytes: [u8; 64],
         bit_len: u64,
         context_cursor: Option<(u64, u64)>,
+    },
+}
+
+enum MatchAreaBackingExpectation {
+    Inline([u8; 64]),
+    Leased {
+        owner: BinaryOwnerLease,
+        bit_start: u64,
     },
 }
 
@@ -8289,6 +8305,32 @@ impl<'owner> LiveB5Source<'owner> {
         context: &ResidentMatchContextDescriptor,
         location: RelocationWordLocation,
     ) -> Result<(), B5RelocationRejection> {
+        if let DecodedExecutionWord::External(reference) = context
+            .source
+            .decode()
+            .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })?
+        {
+            context
+                .validate_cursor()
+                .map_err(DescriptorPayloadRejection::MatchContext)?;
+            let view = LiteralAreaObjectView::at(self, reference, location)?;
+            let root = view
+                .area()
+                .select_internal_root(view.root())
+                .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+            let projection = root
+                .joined_binary_projection(view.root())
+                .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+            let (_, bits) = validate_fragment_binary_projection(&projection)
+                .map_err(|_| B5RelocationRejection::CandidateReachabilityMismatch)?;
+            if context.bit_end > bits {
+                return Err(DescriptorPayloadRejection::MatchContext(
+                    MatchContextPayloadRejection::EndOutsideSource,
+                )
+                .into());
+            }
+            return Ok(());
+        }
         self.validated_match_context_window(context, location)
             .map(|_| ())
     }
@@ -16103,11 +16145,11 @@ fn initialize_relocated_descriptors(
                     index: 0,
                 };
                 let rewritten = match collection {
-                    Some(collection) => source.rewrite_collected_execution_word(
+                    Some(collection) => collection.rewrite_match_context_source(
+                        source,
                         source_descriptor.source,
                         location,
                         draft.core(),
-                        collection,
                         work,
                     )?,
                     None => source.rewrite_execution_word(
@@ -17235,7 +17277,91 @@ fn resolve_term_build_match_context_source_with_loan(
     work: &mut B5RelocationWork,
     qualified: Option<&QualifiedBinaryMatchSource<'_, '_>>,
 ) -> Result<ExecutionWord, RegionSetTermBuildRejection> {
-    if let Some(MatchContextSourceExpectation::Inline {
+    if let Some(MatchContextSourceExpectation::Area {
+        bit_len,
+        context_cursor,
+        backing,
+    }) = expected
+    {
+        let Some(PreparedTermBuildValue::ExistingRoot(ordinal)) = plan.values.get(value) else {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        };
+        let mut word = *roots
+            .get(*ordinal)
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        let location = RelocationWordLocation::Root(*ordinal);
+        if let Some(cursor) = context_cursor {
+            let DecodedExecutionWord::External(reference) = word
+                .decode()
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+            else {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            };
+            source
+                .validate_external(reference, location)
+                .map_err(map_term_build_relocation_rejection)?;
+            let context = source
+                .project_match_context((reference.owner_slot() - 1) as usize)
+                .map_err(map_term_build_relocation_rejection)?;
+            if (context.bit_position.get(), context.bit_end) != *cursor {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            word = context.source;
+        }
+        let DecodedExecutionWord::External(reference) = word
+            .decode()
+            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+        else {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        };
+        let view = LiteralAreaObjectView::at(source, reference, location)
+            .map_err(map_term_build_relocation_rejection)?;
+        let root = view
+            .area()
+            .select_internal_root(view.root())
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        let projection = root
+            .joined_binary_projection(view.root())
+            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        let (_, actual_bits) = validate_fragment_binary_projection(&projection)?;
+        if actual_bits != *bit_len {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        use crate::execution_word::fragment_lifecycle::JoinedFragmentBinaryProjection;
+        match (backing, projection) {
+            (
+                MatchAreaBackingExpectation::Inline(expected),
+                JoinedFragmentBinaryProjection::Inline { data, .. },
+            ) => {
+                let byte_len = usize::try_from(bit_len.div_ceil(8))
+                    .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                for (index, byte) in expected.iter().take(byte_len).enumerate() {
+                    let word = data
+                        .get(index / BEAM_WORD_BYTES)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    if (word.scalar_payload_bits() >> (56 - (index % BEAM_WORD_BYTES) * 8)) as u8
+                        != *byte
+                    {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                }
+            }
+            (
+                MatchAreaBackingExpectation::Leased {
+                    owner: expected,
+                    bit_start: expected_start,
+                },
+                JoinedFragmentBinaryProjection::Leased {
+                    owner, bit_start, ..
+                },
+            ) if *expected_start == bit_start
+                && expected.root_identity() == owner.root_identity() => {}
+            _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+        }
+        source
+            .rewrite_execution_word(word, location, destination_base, work)
+            .map_err(map_term_build_relocation_rejection)
+    } else if let Some(MatchContextSourceExpectation::Inline {
         bytes,
         bit_len,
         context_cursor,

@@ -395,6 +395,9 @@ Ordinary binaries report position zero and are not contexts. Evaluation and
 fallible output preparation precede cursor commit; failure leaves position
 unchanged. Source-free scalar outputs may leave a callback, but a borrowed
 binary pointer cannot. Escaping recipes retain an immutable source snapshot.
+A context over a literal-area binary retains the original area edge. Literal
+release copies an inline source once and gives a leased source a nonsemantic
+match view sharing the copied binary carrier with ordinary aliases.
 
 Iodata projection rejects invalid grammar and active cycles while accepting
 shared tails. Socket IOV projection accepts a flat proper prefix of whole-byte

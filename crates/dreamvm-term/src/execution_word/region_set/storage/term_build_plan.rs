@@ -212,6 +212,25 @@ impl MatchContextSourceExpectation {
     fn clone_exact(&self) -> Self {
         match self {
             Self::Leased(expected) => Self::Leased(expected.clone_exact()),
+            Self::Area {
+                bit_len,
+                context_cursor,
+                backing,
+            } => Self::Area {
+                bit_len: *bit_len,
+                context_cursor: *context_cursor,
+                backing: match backing {
+                    MatchAreaBackingExpectation::Inline(bytes) => {
+                        MatchAreaBackingExpectation::Inline(*bytes)
+                    }
+                    MatchAreaBackingExpectation::Leased { owner, bit_start } => {
+                        MatchAreaBackingExpectation::Leased {
+                            owner: owner.clone_exact(),
+                            bit_start: *bit_start,
+                        }
+                    }
+                },
+            },
             Self::Inline {
                 bytes,
                 bit_len,

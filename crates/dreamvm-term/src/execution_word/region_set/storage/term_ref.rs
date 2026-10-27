@@ -3240,15 +3240,12 @@ impl<'owner> RegionSetTermRef<'owner> {
             -> Result<(R, Option<u64>), RegionSetTermProjectionRejection>,
     ) -> Result<R, RegionSetTermProjectionRejection> {
         self.with_published_source(|source| {
-            let mut qualification = None;
-            let view = self.prepare_binary_match_source_with_window(source, &mut qualification)?;
+            let view = self.prepare_binary_match_source_with_window(source, &mut None)?;
+            let cursor = view.as_ref().and_then(|view| view.original_context_cursor);
             let (result, position) = prepare(view)?;
             if let Some(position) = position {
-                let (_, _, Some((_, end))) =
-                    qualification.ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-                else {
-                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
-                };
+                let (_, end) =
+                    cursor.ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                 if position > end {
                     return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
                 }
@@ -3316,7 +3313,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                 let projection = root
                     .joined_binary_projection(view.root())
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                let prepared =
+                let mut prepared =
                     prepared_resident_binary_match_source_from_fragment_projection(projection)
                         .map_err(|rejection| match rejection {
                             RegionSetTermBuildRejection::Allocation => {
@@ -3324,6 +3321,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                             }
                             _ => RegionSetTermProjectionRejection::OwnerStorageMalformed,
                         })?;
+                prepared.match_area_root = true;
                 return Ok(Some(prepared));
             }
             // A resident Fun still requires typed payload validation.
@@ -3340,6 +3338,43 @@ impl<'owner> RegionSetTermRef<'owner> {
             else {
                 return Ok(None);
             };
+            if let DecodedExecutionWord::External(area_reference) = context
+                .source
+                .decode()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            {
+                source
+                    .validate_match_context_source(context, RelocationWordLocation::Root(0))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let view = literal_area_object_view(
+                    self.owner,
+                    source,
+                    area_reference,
+                    area_reference.kind(),
+                )?
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let root = view
+                    .area()
+                    .select_internal_root(view.root())
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let projection = root
+                    .joined_binary_projection(view.root())
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let mut prepared =
+                    prepared_resident_binary_match_source_from_fragment_projection(projection)
+                        .map_err(|rejection| match rejection {
+                            RegionSetTermBuildRejection::Allocation => {
+                                RegionSetTermProjectionRejection::Allocation
+                            }
+                            _ => RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                        })?;
+                prepared.match_area_root = true;
+                prepared.original_context_cursor =
+                    Some((context.bit_position.get(), context.bit_end));
+                prepared.bit_position = context.bit_position.get();
+                prepared.bit_end = context.bit_end;
+                return Ok(Some(prepared));
+            }
             context_window = Some(
                 source
                     .validated_match_context_window(context, RelocationWordLocation::Root(0))
@@ -3456,6 +3491,7 @@ impl<'owner> RegionSetTermRef<'owner> {
         Ok(Some(ResidentBinaryMatchSource {
             root_alias_eligible,
             match_root_eligible,
+            match_area_root: false,
             original_context_cursor: cursor,
             backing,
             bit_len: window.bit_len,
@@ -4898,6 +4934,24 @@ impl<'owner> RegionSetTermRef<'owner> {
                 .validate_match_context_source(context, RelocationWordLocation::Root(0))
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             source_word = context.source;
+        }
+        if let DecodedExecutionWord::External(reference) = source_word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            let view = literal_area_object_view(self.owner, source, reference, reference.kind())?
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            return match literal_area_binary_info(&view)? {
+                Some(binary) if binary.inline => Ok(Some(binary.bit_len / 8)),
+                Some(binary) => u64::try_from(
+                    binary
+                        .retained_byte_charge
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?,
+                )
+                .map(Some)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed),
+                None => Ok(None),
+            };
         }
         let DecodedExecutionWord::Direct(reference) = source_word
             .decode()

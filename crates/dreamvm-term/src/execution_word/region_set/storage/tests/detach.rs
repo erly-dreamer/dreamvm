@@ -3113,3 +3113,173 @@ fn writable_cohort_pins_only_at_atomic_publication() {
             .all(|((_, new), (_, old))| new <= old)
     );
 }
+
+#[test]
+fn literal_binary_match_source_survives_release_and_shares_its_carrier() {
+    use crate::ResidentPersistentTermStoreVersion;
+
+    for (keep_alias, leased) in [(false, false), (true, false), (false, true), (true, true)] {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let value = if leased {
+            let bytes: Arc<[u8]> = Arc::from(vec![0xa5; 65]);
+            fragments.sealed_leased_binary(
+                BinaryStorage::ordinary(bytes),
+                ObjectKind::BitBinary,
+                513,
+                7,
+                1,
+            )
+        } else {
+            fragments.sealed_inline_binary(ObjectKind::Binary, 16, &[0xa5a5_0000_0000_0000])
+        }
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+        let key = || OwnedTerm::portable_small(1).unwrap();
+        let version = publish_persistent_term_mutation(
+            ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
+                .put(key(), value)
+                .unwrap(),
+        );
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+            vec![version.lookup(key()).unwrap().unwrap()],
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        )
+        .unwrap();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let mut imported = owner
+            .install_prepared_same_vm_owned_term_import_batch(
+                &domain.lease,
+                Box::new([]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        let binary = imported.exported_roots[0];
+        drop(std::mem::take(&mut imported.literal_area_admissions));
+        let mut source = owner
+            .with_owner_term_ref(binary, |term| {
+                term.prepare_binary_match_source().unwrap().unwrap()
+            })
+            .unwrap();
+        assert!(source.skip(7));
+        let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let context = builder.binary_match_context_from_root(roots.get(0).unwrap(), &source)?;
+            builder.select_result(context)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+        )
+        .unwrap();
+        let built = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([binary]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        let binary = built
+            .rewritten_existing_roots
+            .as_ref()
+            .map_or(binary, |roots| roots[0]);
+        let mut roots = vec![built.exported_root];
+        if keep_alias {
+            roots.push(binary);
+        }
+        owner
+            .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+            .unwrap();
+        assert_eq!(owner.heap_word_observation().young_words, 5);
+        assert_eq!(
+            owner.scan_binary_vheap(&roots).unwrap(),
+            B5BinaryVHeapScan::default()
+        );
+        let (_, release) = version.erase(key()).unwrap().into_parts();
+        let release = release.unwrap();
+        release.retire();
+        let before = owner_projection_state(&owner);
+        let old_roots = roots.clone();
+        assert!(
+            owner
+                .copy_retired_persistent_literals_with_faults(
+                    &domain.lease,
+                    &mut roots,
+                    &release,
+                    &RelocationFaultSelector::selected(RelocationFaultPoint::BeforeSwap),
+                )
+                .is_err()
+        );
+        assert_eq!(roots, old_roots);
+        assert_eq!(owner_projection_state(&owner), before);
+        owner
+            .copy_retired_persistent_literals(&domain.lease, &mut roots, &release)
+            .unwrap();
+        let heap = owner.heap_word_observation();
+        assert_eq!(
+            heap.young_words + heap.old_words,
+            if leased {
+                if keep_alias { 13 } else { 8 }
+            } else {
+                8
+            }
+        );
+        let physical = owner.scan_binary_vheap(&roots).unwrap();
+        assert_eq!(physical.old_leases, usize::from(leased));
+        if leased {
+            let source = LiveB5Source::open(&owner).unwrap();
+            let lease = source
+                .core
+                .cold
+                .iter()
+                .find_map(|slot| match &slot.record {
+                    ColdRecord::BinaryLease(lease) => Some(lease),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(lease.policy_credited_words, 0);
+        }
+        owner
+            .with_owner_term_ref(roots[0], |term| {
+                let source = term.prepare_binary_match_source().unwrap().unwrap();
+                assert_eq!(
+                    (
+                        source.bit_position,
+                        source.bit_end,
+                        source.backing_bit_start()
+                    ),
+                    (7, if leased { 513 } else { 16 }, if leased { 7 } else { 0 })
+                );
+            })
+            .unwrap();
+        owner
+            .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+            .unwrap();
+        owner
+            .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+            .unwrap();
+        assert_eq!(
+            owner.scan_binary_vheap(&roots).unwrap().young_leases,
+            usize::from(leased)
+        );
+        if leased {
+            let source = LiveB5Source::open(&owner).unwrap();
+            let lease = source
+                .core
+                .cold
+                .iter()
+                .find_map(|slot| match &slot.record {
+                    ColdRecord::BinaryLease(lease) => Some(lease),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(lease.policy_credited_words, lease.policy_charge_words());
+        }
+        owner.close();
+    }
+}

@@ -57,6 +57,7 @@ pub(super) enum PreparedResidentBinaryMatchBacking<'source> {
 pub struct ResidentBinaryMatchSource<'source> {
     pub(super) root_alias_eligible: bool,
     pub(super) match_root_eligible: bool,
+    pub(super) match_area_root: bool,
     pub(super) original_context_cursor: Option<(u64, u64)>,
     pub(super) backing: PreparedResidentBinaryMatchBacking<'source>,
     pub(super) bit_len: u64,
@@ -135,6 +136,7 @@ impl ResidentBinaryMatchSource<'_> {
         Ok(ResidentBinaryMatchSource {
             root_alias_eligible: self.root_alias_eligible,
             match_root_eligible: self.match_root_eligible,
+            match_area_root: self.match_area_root,
             original_context_cursor: self.original_context_cursor,
             backing,
             bit_len: self.bit_len,
@@ -199,6 +201,7 @@ impl ResidentBinaryMatchSource<'_> {
         Ok(Self {
             root_alias_eligible: false,
             match_root_eligible: false,
+            match_area_root: false,
             original_context_cursor: None,
             backing: PreparedResidentBinaryMatchBacking::Leased {
                 descriptor: BinaryMatchLease::Owned(

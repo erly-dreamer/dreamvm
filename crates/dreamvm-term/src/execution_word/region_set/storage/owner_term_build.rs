@@ -2315,15 +2315,16 @@ impl RegionSetOwner {
         let prepared_source = term
             .prepare_binary_match_source_with_window(&source, &mut qualification)
             .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm);
+        let cursor = prepared_source
+            .as_ref()
+            .ok()
+            .and_then(|source| source.as_ref())
+            .and_then(|source| source.original_context_cursor);
         let portable = match prepare(prepared_source) {
             Ok(PreparedResidentBinaryMatchCompletion::Build(plan)) => plan.into_transaction_plan(),
             Ok(PreparedResidentBinaryMatchCompletion::NoBuild) => return Ok(Ok(None)),
             Ok(PreparedResidentBinaryMatchCompletion::ScalarCursor(position)) => {
-                let (_, _, Some((_, end))) =
-                    qualification.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
-                else {
-                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-                };
+                let (_, end) = cursor.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                 if position > end {
                     return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                 }

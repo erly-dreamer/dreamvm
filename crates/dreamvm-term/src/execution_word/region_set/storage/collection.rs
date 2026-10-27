@@ -3128,6 +3128,9 @@ struct LiteralAreaBinaryCarrier {
 pub(super) enum LiteralAreaAllocationKind {
     Map(DirectMapAllocationKind),
     Ordinary(FragmentObjectShape),
+    // A leased context retains the original BinRef without an ordinary
+    // SubBits shell. Its private Direct window carries only checked geometry.
+    MatchContextBinary,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3217,11 +3220,24 @@ impl LiteralAreaForwarding {
         if physical_words == 0 {
             return Err(B5RelocationRejection::CandidateReachabilityMismatch);
         }
-        if self
-            .entries
-            .iter()
-            .any(|entry| entry.word_offset == word_offset && entry.kind != kind)
-        {
+        if self.entries.iter().any(|entry| {
+            entry.word_offset == word_offset
+                && entry.kind != kind
+                && !matches!(
+                    (entry.kind, kind),
+                    (
+                        LiteralAreaAllocationKind::MatchContextBinary,
+                        LiteralAreaAllocationKind::Ordinary(
+                            FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+                        )
+                    ) | (
+                        LiteralAreaAllocationKind::Ordinary(
+                            FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+                        ),
+                        LiteralAreaAllocationKind::MatchContextBinary
+                    )
+                )
+        }) {
             return Err(B5RelocationRejection::CandidateReachabilityMismatch);
         }
         if let Some(existing) = self
@@ -3404,6 +3420,80 @@ impl LiteralAreaForwarding {
             )
         })
     }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the actual context edge retains the original selected area and destination plan"
+)]
+fn enqueue_match_context_literal_source(
+    source: &LiveB5Source<'_>,
+    selected: &ResidentLiteralArea,
+    word: ExecutionWord,
+    location: RelocationWordLocation,
+    destination_space: DirectSpace,
+    direct_words: usize,
+    forwarding: &mut LiteralAreaForwarding,
+) -> Result<(), B5RelocationRejection> {
+    let DecodedExecutionWord::External(reference) = word
+        .decode()
+        .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })?
+    else {
+        return Ok(());
+    };
+    let Some((slot, area)) = literal_area_binding_if_present(source, reference, location)? else {
+        return Ok(());
+    };
+    if !area.same_source(selected) {
+        return Ok(());
+    }
+    let root = area
+        .resolve_external_root(reference)
+        .filter(|root| area.contains_public_root(*root))
+        .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+    let fragment = area
+        .select_internal_root(root)
+        .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+    let projection = fragment
+        .joined_binary_projection(root)
+        .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+    if matches!(projection, JoinedFragmentBinaryProjection::Inline { .. }) {
+        // HeapBits is the original object even for a context, and shares its
+        // ordinary forwarding entry with any independently retained alias.
+        return enqueue_public_literal_area_value(
+            source,
+            selected,
+            word,
+            location,
+            true,
+            destination_space,
+            direct_words,
+            forwarding,
+        );
+    }
+    if forwarding
+        .get(
+            reference.owner_slot(),
+            slot.generation,
+            reference.word_offset(),
+            LiteralAreaAllocationKind::MatchContextBinary,
+        )
+        .is_some()
+    {
+        return Ok(());
+    }
+    let destination = direct_words
+        .checked_add(forwarding.words_in(destination_space)?)
+        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+    forwarding.insert_direct(
+        reference.owner_slot(),
+        slot.generation,
+        reference.word_offset(),
+        LiteralAreaAllocationKind::MatchContextBinary,
+        6,
+        destination_space,
+        destination,
+    )
 }
 
 #[allow(
@@ -3707,7 +3797,7 @@ pub(super) fn initialize_collected_literal_area_allocations(
             entry.kind(),
             LiteralAreaAllocationKind::Ordinary(
                 FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
-            )
+            ) | LiteralAreaAllocationKind::MatchContextBinary
         ) {
             write_collected_literal_area_binary(
                 draft,
@@ -3717,6 +3807,7 @@ pub(super) fn initialize_collected_literal_area_allocations(
                 destination_space,
                 destination_start,
                 entry.physical_words(),
+                entry.kind() == LiteralAreaAllocationKind::MatchContextBinary,
                 faults,
                 work,
             )?;
@@ -3727,7 +3818,8 @@ pub(super) fn initialize_collected_literal_area_allocations(
             LiteralAreaAllocationKind::Map(kind) => Some(LiteralAreaMapAllocationView::at(
                 source, reference, kind, location,
             )?),
-            LiteralAreaAllocationKind::Ordinary(_) => None,
+            LiteralAreaAllocationKind::Ordinary(_)
+            | LiteralAreaAllocationKind::MatchContextBinary => None,
         };
         let ordinary = match entry.kind() {
             LiteralAreaAllocationKind::Ordinary(shape) => {
@@ -3738,7 +3830,9 @@ pub(super) fn initialize_collected_literal_area_allocations(
                 }
                 Some(view)
             }
-            LiteralAreaAllocationKind::Map(_) => None,
+            LiteralAreaAllocationKind::Map(_) | LiteralAreaAllocationKind::MatchContextBinary => {
+                None
+            }
         };
         let words = map.as_ref().map_or_else(
             || {
@@ -3844,6 +3938,7 @@ fn write_collected_literal_area_binary(
     destination_space: DirectSpace,
     destination_start: usize,
     physical_words: usize,
+    context_source: bool,
     faults: &RelocationFaultSelector,
     work: &mut B5RelocationWork,
 ) -> Result<(), B5RelocationRejection> {
@@ -3883,6 +3978,9 @@ fn write_collected_literal_area_binary(
             bit_len,
             data,
         } => {
+            if context_source {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            }
             let payload = u64::try_from(
                 data.len()
                     .checked_add(2)
@@ -3923,7 +4021,11 @@ fn write_collected_literal_area_binary(
             words.extend([
                 ObjectStorageWord::header(kind, 5)
                     .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?,
-                ObjectStorageWord::from_raw(BINARY_WINDOW_LEASED),
+                ObjectStorageWord::from_raw(if context_source {
+                    BINARY_WINDOW_MATCH_BACKING
+                } else {
+                    BINARY_WINDOW_LEASED
+                }),
                 ObjectStorageWord::from_raw(bit_len),
                 ObjectStorageWord::from_raw(bit_start),
                 ObjectStorageWord::execution(lease_word),
@@ -5432,6 +5534,58 @@ fn collected_direct_destination(
 }
 
 impl B5CollectionPlan {
+    pub(super) fn rewrite_match_context_source(
+        &self,
+        source: &LiveB5Source<'_>,
+        word: ExecutionWord,
+        location: RelocationWordLocation,
+        destination: &RegionSetCore,
+        work: &mut B5RelocationWork,
+    ) -> Result<ExecutionWord, B5RelocationRejection> {
+        if let Some(release) = &self.literal_release
+            && let DecodedExecutionWord::External(reference) = word
+                .decode()
+                .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })?
+            && let Some((slot, area)) =
+                literal_area_binding_if_present(source, reference, location)?
+            && area.same_source(&release.area)
+        {
+            let root = area
+                .resolve_external_root(reference)
+                .filter(|root| area.contains_public_root(*root))
+                .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+            let fragment = area
+                .select_internal_root(root)
+                .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+            if matches!(
+                fragment
+                    .joined_binary_projection(root)
+                    .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?,
+                JoinedFragmentBinaryProjection::Leased { .. }
+            ) {
+                let (space, start) = self
+                    .literal_area_forwarding
+                    .get(
+                        reference.owner_slot(),
+                        slot.generation,
+                        reference.word_offset(),
+                        LiteralAreaAllocationKind::MatchContextBinary,
+                    )
+                    .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+                work.direct_references_rewritten = work
+                    .direct_references_rewritten
+                    .checked_add(1)
+                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+                return ExecutionWord::direct(
+                    destination_direct_pointer(destination, space, start)?,
+                    DirectKind::Boxed,
+                )
+                .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error });
+            }
+        }
+        source.rewrite_collected_execution_word(word, location, destination, self, work)
+    }
+
     pub(super) fn rewrite_selected_literal_area_value(
         &self,
         source: &LiveB5Source<'_>,
@@ -5473,6 +5627,9 @@ impl B5CollectionPlan {
                         DirectKind::Cons
                     }
                     LiteralAreaAllocationKind::Ordinary(_) => DirectKind::Boxed,
+                    LiteralAreaAllocationKind::MatchContextBinary => {
+                        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                    }
                 };
                 work.direct_references_rewritten = work
                     .direct_references_rewritten
@@ -5595,6 +5752,29 @@ impl B5CollectionPlan {
             if mark == 0 {
                 continue;
             }
+            let (_, plan, record) = source.record_pointer(index)?;
+            if plan.kind == DescriptorRecordKind::ResidentMatchContext {
+                let context = record.match_context();
+                let location = RelocationWordLocation::DescriptorChild {
+                    one_based_slot: NonZeroU32::new(
+                        u32::try_from(index + 1)
+                            .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
+                    )
+                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
+                    index: 0,
+                };
+                source.validate_match_context_source(context, location)?;
+                enqueue_match_context_literal_source(
+                    source,
+                    released,
+                    context.source,
+                    location,
+                    destination_space,
+                    direct_words,
+                    forwarding,
+                )?;
+                continue;
+            }
             RegionSetOwner::visit_unread_descriptor_fields(source, index, |slot, fields| {
                 let one_based_slot = NonZeroU32::new(
                     u32::try_from(slot + 1).map_err(|_| FragmentHeapCopyRejection::Capacity)?,
@@ -5634,6 +5814,27 @@ impl B5CollectionPlan {
             let reference = literal_map_reference(entry)?;
             let location = RelocationWordLocation::Root(0);
             match entry.kind() {
+                LiteralAreaAllocationKind::MatchContextBinary => {
+                    let (slot, area) = source.literal_area_binding(reference, location)?;
+                    let root = area
+                        .resolve_external_root(reference)
+                        .filter(|root| area.contains_public_root(*root))
+                        .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+                    let fragment = area
+                        .select_internal_root(root)
+                        .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+                    if slot.generation != entry.generation()
+                        || entry.physical_words() != 6
+                        || !matches!(
+                            fragment.joined_binary_projection(root).map_err(|_| {
+                                B5RelocationRejection::PrivateDescriptorEscaped { location }
+                            })?,
+                            JoinedFragmentBinaryProjection::Leased { .. }
+                        )
+                    {
+                        return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+                    }
+                }
                 LiteralAreaAllocationKind::Map(kind) => {
                     let view = LiteralAreaMapAllocationView::at(source, reference, kind, location)?;
                     if view.generation() != entry.generation()
@@ -5748,7 +5949,7 @@ impl B5CollectionPlan {
                 entry.kind(),
                 LiteralAreaAllocationKind::Ordinary(
                     FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
-                )
+                ) | LiteralAreaAllocationKind::MatchContextBinary
             ) {
                 continue;
             }

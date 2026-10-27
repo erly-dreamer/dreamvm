@@ -1112,6 +1112,42 @@ impl<'build> TermBuilder<'build> {
         source_root: TermBuildRoot<'build>,
         source: &PreparedResidentBinaryMatchSource,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        if source.match_area_root {
+            let backing = match &source.backing {
+                PreparedResidentBinaryMatchBacking::Inline(payload) => {
+                    let mut bytes = [0; 64];
+                    bytes
+                        .get_mut(..payload.bytes.len())
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                        .copy_from_slice(&payload.bytes);
+                    MatchAreaBackingExpectation::Inline(bytes)
+                }
+                PreparedResidentBinaryMatchBacking::Leased {
+                    descriptor,
+                    bit_start,
+                } => MatchAreaBackingExpectation::Leased {
+                    owner: descriptor.owner.clone_exact(),
+                    bit_start: *bit_start,
+                },
+            };
+            let original = self.existing(source_root)?;
+            let original = self.validate_value(original)?;
+            self.nodes
+                .try_reserve(1)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            let node = self.nodes.len();
+            self.nodes.push(TermBuildNode::MatchContext {
+                source: original,
+                expected: Some(MatchContextSourceExpectation::Area {
+                    bit_len: source.bit_len,
+                    context_cursor: source.original_context_cursor,
+                    backing,
+                }),
+                bit_position: source.bit_position,
+                bit_end: source.bit_end,
+            });
+            return self.push_value(TermBuildValue::Node(node));
+        }
         if let PreparedResidentBinaryMatchBacking::Inline(payload) = &source.backing {
             let mut bytes = [0; 64];
             let destination = bytes
