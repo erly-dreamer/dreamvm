@@ -5165,12 +5165,13 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
     }
 
     /// Prove that a published representation snapshot can release its
-    /// selected scalar child after the result cons commits.
+    /// selected tail child after the result cons commits.
     ///
-    /// A scalar child has no resident identity or backing to keep alive. The
-    /// tail condition ensures retiring it changes no other snapshot role.
+    /// Scalar children need no identity cleanup. An isolated Direct
+    /// representation snapshot can also retire its final compound identity:
+    /// its original map and committed output cons retain the graph.
     #[must_use]
-    pub fn can_retire_snapshot_scalar_root(
+    pub fn can_retire_snapshot_root(
         &self,
         parent_role: usize,
         position: usize,
@@ -5187,10 +5188,10 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         if semantic_root_count == 0
             || self.pending_resident_role.is_some()
             || self.pending_resident_root.is_some()
-            || self.resident_roles.contains(&semantic_root_count)
         {
             return false;
         }
+        let has_identity = self.resident_roles.contains(&semantic_root_count);
         if let Some(schedule) = self
             .map_schedule_indices
             .get(&parent_role)
@@ -5215,15 +5216,65 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     pair
                 }
             };
-            return schedule.entries.get(pair).is_some_and(|selected| {
-                matches!(
-                    selected.checkpoint,
-                    PreparedMapUpdateHybridEntryCheckpoint::Overlay(_)
-                ) && entry.checkpoint == Some(selected.checkpoint)
-                    && child_role == Some(semantic_root_count)
-                    && selected.key_role == entry.key_role
-                    && selected.value_role == entry.value_role
-            });
+            return !has_identity
+                && schedule.entries.get(pair).is_some_and(|selected| {
+                    matches!(
+                        selected.checkpoint,
+                        PreparedMapUpdateHybridEntryCheckpoint::Overlay(_)
+                    ) && entry.checkpoint == Some(selected.checkpoint)
+                        && child_role == Some(semantic_root_count)
+                        && selected.key_role == entry.key_role
+                        && selected.value_role == entry.value_role
+                });
+        }
+        if has_identity {
+            // Representation-only field publication leaves no comparator,
+            // lookup, binding, or earlier role depending on this final child.
+            // The original map and committed cons retain the actual graph.
+            if self.resident_roles.as_slice() != [parent_role, semantic_root_count]
+                || self.resident_identities.len() != 2
+                || !self
+                    .resident_identities
+                    .values()
+                    .any(|role| *role == parent_role)
+                || !self
+                    .resident_identities
+                    .values()
+                    .any(|role| *role == semantic_root_count)
+                || self.receipt_source
+                    != Some(PreparedMapUpdateSemanticReceiptSource::ResidentRole(
+                        parent_role,
+                    ))
+                || self.receipt_pair.is_some()
+                || self.routed_lookup.is_some()
+                || self.candidate.is_some()
+                || !self.semantic.is_clear()
+                || !self.bindings.is_empty()
+                || !self.cancellation_bindings.is_empty()
+                || self.pending_resident_root_after_pair.is_some()
+                || self.pending_resident_role_after_pair.is_some()
+                || self.pending_resident_identity_capacity
+                || self.pending_direct_hamt_snapshot.is_some()
+                || self.pending_hybrid_schedule.is_some()
+                || self.pending_binding_parent_role.is_some()
+                || self.pending_binding_task_target.is_some()
+                || self.pending_root_binding.is_some()
+                || self.pending_binding_need.is_some()
+                || self.map_schedules.len() != 1
+                || self.map_schedule_indices.len() != 1
+                || self.direct_schedule(parent_role).is_none_or(|schedule| {
+                    schedule.selected.is_some()
+                        || schedule.canonical.is_some()
+                        || !schedule.order_semantic.is_clear()
+                })
+                || match role {
+                    RegionSetPersistentMapSnapshotRole::Key => entry.value_role.is_some(),
+                    RegionSetPersistentMapSnapshotRole::Value => entry.key_role.is_some(),
+                    RegionSetPersistentMapSnapshotRole::Association => true,
+                }
+            {
+                return false;
+            }
         }
         self.direct_snapshot(
             parent_role,
@@ -5233,6 +5284,10 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             snapshot.parent_role == parent_role
                 && snapshot.order == PreparedResidentMapSnapshotOrder::Representation
                 && snapshot.direction == direction
+                && (!has_identity
+                    || matches!(snapshot.phase, ResidentMapSchedulePhase::Discover)
+                        && snapshot.entries.is_empty()
+                        && snapshot.permutation.is_empty())
         })
         .and_then(|snapshot| {
             snapshot
@@ -5247,14 +5302,14 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         })
     }
 
-    /// Complete the prevalidated scalar-root retirement after result publication.
+    /// Complete the prevalidated snapshot-root retirement after result publication.
     /// The caller's move-only snapshot step carries the precommit proof.
     ///
     /// # Panics
     ///
     /// Panics if the supplied retirement proof does not match the retained
     /// schedule, selected entry, direction, and semantic-root count.
-    pub fn retire_published_snapshot_scalar_root(
+    pub fn retire_published_snapshot_root(
         &mut self,
         parent_role: usize,
         position: usize,
@@ -5263,7 +5318,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         entry: PreparedResidentMapSnapshotEntry,
         semantic_root_count: usize,
     ) {
-        assert!(self.can_retire_snapshot_scalar_root(
+        assert!(self.can_retire_snapshot_root(
             parent_role,
             position,
             direction,
@@ -5271,6 +5326,11 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             entry,
             semantic_root_count,
         ));
+        if self.resident_roles.last() == Some(&semantic_root_count) {
+            self.resident_identities
+                .retain(|_, role| *role != semantic_root_count);
+            self.resident_roles.pop();
+        }
         if let Some(schedule_index) = self
             .map_schedule_indices
             .get(&parent_role)

@@ -61,7 +61,7 @@ pub struct PreparedYieldingMapSnapshotStep {
     has_more: bool,
     direction: dreamvm_error::YieldingMapSnapshotDirection,
     role: dreamvm_error::YieldingMapSnapshotRole,
-    retire_scalar_root: bool,
+    retire_snapshot_root: bool,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -285,7 +285,7 @@ pub struct YieldingMapSnapshotResultPartition<'slot> {
     entry: dreamvm_term::PreparedResidentMapSnapshotEntry,
     old_position: usize,
     direction: dreamvm_term::RegionSetPersistentMapSnapshotDirection,
-    retire_scalar_root: bool,
+    retire_snapshot_root: bool,
     role: dreamvm_term::RegionSetPersistentMapSnapshotRole,
     next_position: usize,
     published: bool,
@@ -294,8 +294,8 @@ pub struct YieldingMapSnapshotResultPartition<'slot> {
 
 impl YieldingMapSnapshotResultPartition<'_> {
     fn publish_progress(&mut self) {
-        if self.retire_scalar_root {
-            self.semantics.retire_published_snapshot_scalar_root(
+        if self.retire_snapshot_root {
+            self.semantics.retire_published_snapshot_root(
                 0,
                 self.old_position,
                 self.direction,
@@ -5366,10 +5366,10 @@ impl ProcessImpl {
                 dreamvm_term::RegionSetPersistentMapSnapshotDirection::Reverse
             }
         };
-        let retire_scalar_root = slot.order
+        let retire_snapshot_root = slot.order
             == dreamvm_term::PreparedResidentMapSnapshotOrder::Representation
             && slot.role != dreamvm_error::YieldingMapSnapshotRole::Association
-            && slot.semantics.can_retire_snapshot_scalar_root(
+            && slot.semantics.can_retire_snapshot_root(
                 0,
                 slot.position,
                 term_direction,
@@ -5397,7 +5397,7 @@ impl ProcessImpl {
             has_more,
             direction: slot.direction,
             role: slot.role,
-            retire_scalar_root,
+            retire_snapshot_root,
             _thread_bound: core::marker::PhantomData,
         })
     }
@@ -5421,7 +5421,7 @@ impl ProcessImpl {
             || current.has_more != prepared.has_more
             || current.direction != prepared.direction
             || current.role != prepared.role
-            || current.retire_scalar_root != prepared.retire_scalar_root
+            || current.retire_snapshot_root != prepared.retire_snapshot_root
         {
             return Err(Failure::InvalidRoot);
         }
@@ -5505,7 +5505,7 @@ impl ProcessImpl {
             || current.has_more != prepared.has_more
             || current.direction != prepared.direction
             || current.role != prepared.role
-            || current.retire_scalar_root != prepared.retire_scalar_root
+            || current.retire_snapshot_root != prepared.retire_snapshot_root
         {
             return Err(Failure::InvalidRoot);
         }
@@ -5601,7 +5601,7 @@ impl ProcessImpl {
             entry: prepared.entry,
             old_position: prepared.position,
             direction,
-            retire_scalar_root: prepared.retire_scalar_root,
+            retire_snapshot_root: prepared.retire_snapshot_root,
             role: match prepared.role {
                 dreamvm_error::YieldingMapSnapshotRole::Key => {
                     dreamvm_term::RegionSetPersistentMapSnapshotRole::Key

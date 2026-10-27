@@ -270,9 +270,12 @@ Representation snapshots batch immediate Direct and literal-area keys or
 values through a source-free cursor copy. A compound front leaves the original
 cursor unchanged for ordinary semantic-root admission. Fitting prefixes use
 qualified local pins; growth admits the complete inventory. Publication commits
-the resulting cons list and cursor together. Published scalar key and value
-roles retire only at the semantic-root tail, without pending admission or a
-resident identity. These batches do not alter collection policy.
+the resulting cons list and cursor together. Published key and value roles
+retire only at the semantic-root tail without pending admission. Scalar roots
+need no identity cleanup. An isolated Direct representation snapshot also
+retires its final compound identity when no comparator, binding, lookup or
+other schedule retains that role. The original map and committed result cons
+retain the graph. These batches do not alter collection policy.
 
 Flat replacement and removal receipts retain canonical membership ordinals.
 The stopped writer resolves the selected source key to its physical slot

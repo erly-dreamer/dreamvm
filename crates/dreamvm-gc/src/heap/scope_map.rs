@@ -1397,12 +1397,12 @@ impl ProcessTermScope<'_> {
         batch: dreamvm_term::PreparedResidentScalarSnapshotBatch,
     ) -> Result<
         Result<
-            (
+            Option<(
                 ProcessBuiltTerm,
                 usize,
                 bool,
                 dreamvm_term::PreparedResidentScalarSnapshotBatch,
-            ),
+            )>,
             dreamvm_term::PreparedResidentScalarSnapshotBatch,
         >,
         ProcessRegionResidentMapSnapshotFailure<core::convert::Infallible>,
@@ -1430,7 +1430,8 @@ impl ProcessTermScope<'_> {
             .try_install_scalar_snapshot_batch_tail(lease, roots, batch, base)
             .map_err(Failure::Build)?
         {
-            Ok(committed) => committed,
+            Ok(Some(committed)) => committed,
+            Ok(None) => return Ok(Ok(None)),
             Err(batch) => return Ok(Err(batch)),
         };
         let commit = committed.commit;
@@ -1441,7 +1442,7 @@ impl ProcessTermScope<'_> {
             commit.replacement_young_binary_words,
             commit.replacement_old_binary_words,
         );
-        Ok(Ok((
+        Ok(Ok(Some((
             ProcessBuiltTerm {
                 fragment_words: 0,
                 fragment_span: None,
@@ -1453,7 +1454,7 @@ impl ProcessTermScope<'_> {
             committed.associations,
             committed.has_more,
             committed.batch,
-        )))
+        ))))
     }
 
     /// Commit a bounded immediate snapshot prefix under one complete root

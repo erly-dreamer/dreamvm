@@ -10704,7 +10704,7 @@ fn scalar_snapshot_batches_preserve_growth_collection_and_compound_fronts() {
     let mut saw_growth = false;
     let mut saw_compound_front = false;
     let mut saw_partial_prefix = false;
-    for source in 0..3 {
+    for source in 0..4 {
         for role in [
             RegionSetPersistentMapSnapshotRole::Key,
             RegionSetPersistentMapSnapshotRole::Value,
@@ -10713,7 +10713,30 @@ fn scalar_snapshot_batches_preserve_growth_collection_and_compound_fronts() {
                 RegionSetPersistentMapSnapshotDirection::Forward,
                 RegionSetPersistentMapSnapshotDirection::Reverse,
             ] {
-                let (mut owner, map) = if source == 2 {
+                let (mut owner, map) = if source == 3 {
+                    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+                    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                        let scalar = builder.small(77)?;
+                        let shared = builder.tuple(&[scalar])?;
+                        let mut pairs = Vec::new();
+                        for key in 0..40 {
+                            pairs.push((builder.small(key)?, shared));
+                        }
+                        let map = builder.map(&pairs)?;
+                        builder.select_result(map)
+                    })
+                    .unwrap()
+                    .prepare_same_vm_process_term_build(
+                        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let installed = owner
+                        .install_prepared_term_build(&domain.lease, Box::new([]), base, plan)
+                        .unwrap();
+                    (owner, installed.exported_root)
+                } else if source == 2 {
                     point_validation_direct(&domain, &fragments, "small", &bytes, 1)
                 } else {
                     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
@@ -10758,9 +10781,12 @@ fn scalar_snapshot_batches_preserve_growth_collection_and_compound_fronts() {
                 let mut roots = vec![map, ExecutionWord::nil()];
                 let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
                 let mut position = 0;
-                let mut collected = false;
+                let mut collections = 0;
                 while position < pair_count {
-                    if position > 0 && !collected {
+                    if position > 0
+                        && collections < 2
+                        && (collections == 0 || position >= pair_count / 2)
+                    {
                         for kind in [
                             RegionSetCollectionKind::Minor,
                             RegionSetCollectionKind::Full,
@@ -10779,7 +10805,7 @@ fn scalar_snapshot_batches_preserve_growth_collection_and_compound_fronts() {
                                 )
                                 .unwrap();
                         }
-                        collected = true;
+                        collections += 1;
                     }
                     if let Some(batch) = workspace
                         .prepare_scalar_snapshot_batch(901, 0, position, direction, role, 64)
@@ -10834,12 +10860,21 @@ fn scalar_snapshot_batches_preserve_growth_collection_and_compound_fronts() {
                             )
                             .unwrap()
                         {
-                            Ok(committed) => {
+                            Ok(Some(committed)) => {
                                 let count = committed.associations;
                                 roots[1] = committed.commit.exported_root;
                                 workspace.commit_scalar_snapshot_batch(committed.batch, count);
                                 position += count;
                                 continue;
+                            }
+                            Ok(None) => {
+                                assert_eq!(owner_projection_state(&owner), before);
+                                workspace
+                                    .prepare_scalar_snapshot_batch(
+                                        901, 0, position, direction, role, 64,
+                                    )
+                                    .unwrap()
+                                    .unwrap()
                             }
                             Err(batch) => {
                                 assert_eq!(owner_projection_state(&owner), before);
@@ -10901,6 +10936,41 @@ fn scalar_snapshot_batches_preserve_growth_collection_and_compound_fronts() {
                     else {
                         panic!("the ordinary compound fallback retains its entry");
                     };
+                    if source == 3
+                        && role == RegionSetPersistentMapSnapshotRole::Value
+                        && position == 0
+                    {
+                        assert!(!workspace.can_retire_snapshot_root(
+                            0,
+                            position,
+                            direction,
+                            role,
+                            entry,
+                            roots.len()
+                        ));
+                        let physical_entry = workspace
+                            .direct_schedule(0)
+                            .unwrap()
+                            .physical
+                            .as_ref()
+                            .unwrap()
+                            .representation_entry
+                            .unwrap();
+                        workspace.direct_schedule_mut(0).unwrap().selected =
+                            Some(PreparedMapUpdateDirectHamtSelectedEntry {
+                                pair_count,
+                                entry: physical_entry,
+                            });
+                        assert!(!workspace.can_retire_snapshot_root(
+                            0,
+                            position,
+                            direction,
+                            role,
+                            entry,
+                            roots.len() - 1
+                        ));
+                        workspace.direct_schedule_mut(0).unwrap().selected = None;
+                    }
                     let item = match role {
                         RegionSetPersistentMapSnapshotRole::Key => entry.key_role().unwrap(),
                         RegionSetPersistentMapSnapshotRole::Value => entry.value_role().unwrap(),
@@ -10944,7 +11014,7 @@ fn scalar_snapshot_batches_preserve_growth_collection_and_compound_fronts() {
                             .unwrap();
                     }
                     roots[1] = committed.exported_root;
-                    if workspace.can_retire_snapshot_scalar_root(
+                    if workspace.can_retire_snapshot_root(
                         0,
                         position,
                         direction,
@@ -10952,7 +11022,7 @@ fn scalar_snapshot_batches_preserve_growth_collection_and_compound_fronts() {
                         entry,
                         roots.len() - 1,
                     ) {
-                        workspace.retire_published_snapshot_scalar_root(
+                        workspace.retire_published_snapshot_root(
                             0,
                             position,
                             direction,
@@ -10962,6 +11032,11 @@ fn scalar_snapshot_batches_preserve_growth_collection_and_compound_fronts() {
                         );
                         roots.pop();
                     }
+                    assert_eq!(
+                        roots.len(),
+                        2,
+                        "published fields leave only the map and accumulator roots"
+                    );
                     position += 1;
                 }
                 let mut list = roots[1];
@@ -10972,7 +11047,16 @@ fn scalar_snapshot_batches_preserve_growth_collection_and_compound_fronts() {
                         .project_owner_list_cell_into(&mut list, &mut head)
                         .unwrap()
                     {
-                        RegionSetResidentListCell::Cons => actual.push(number(&owner, head)),
+                        RegionSetResidentListCell::Cons => {
+                            if source == 3 && role == RegionSetPersistentMapSnapshotRole::Value {
+                                assert_eq!(
+                                    head,
+                                    resident_map_pairs(&owner, roots[0])[0].1,
+                                    "the original shared tuple remains the result value"
+                                );
+                            }
+                            actual.push(number(&owner, head));
+                        }
                         RegionSetResidentListCell::Nil => break,
                         _ => panic!("the accumulated result is a proper list"),
                     }

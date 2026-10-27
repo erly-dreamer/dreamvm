@@ -2705,7 +2705,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 )
                 .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?
             {
-                Ok((built, associations, has_more, batch)) => {
+                Ok(Some((built, associations, has_more, batch))) => {
                     self.task
                         .interp
                         .resident_yielding_map_snapshot_batch_result_partition(
@@ -2724,84 +2724,87 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                         has_more,
                     });
                 }
-                Err(batch) => batch,
+                Ok(None) => None,
+                Err(batch) => Some(batch),
             };
-            let local = self
-                .task
-                .interp
-                .resident_yielding_root_category_ordinals(&[
-                    prepared.map_root(),
-                    prepared.accumulator_root(),
-                ])?;
-            let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
-            let root_plan = RootCountPlan::running(
-                self.resident.process(),
-                &self.task.interp,
-                x_extent,
-                y_extent,
-                self.task.parked_apply_task(),
-            );
-            let map_ordinal = root_plan
-                .yielding_bif_complete_ordinal(local[0])
-                .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?;
-            let accumulator_ordinal = root_plan
-                .yielding_bif_complete_ordinal(local[1])
-                .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?;
-            let authority = self
-                .task
-                .interp
-                .current_dispatch_literal_semantic_authority()
-                .ok_or(dreamvm_error::YieldingResumeFailure::Projection)?;
-            let committed = authority
-                .consume(|capability| {
-                    self.resident.with_running_root_inventory(
-                        self.task,
-                        x_extent,
-                        y_extent,
-                        root_plan,
-                        |term_lease, inventory| {
-                            let mut retained_zero_roots = None;
-                            let built = self.heap_scope.install_scalar_snapshot_batch(
-                                term_lease,
-                                map_ordinal,
-                                accumulator_ordinal,
-                                owner_batch,
-                                &capability,
-                                |admission| {
-                                    let inventory = inventory.admit(admission)?;
-                                    let (roots, zero_roots, refresh) =
-                                        inventory.into_process_region_collection_parts();
-                                    retained_zero_roots = Some(zero_roots);
-                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
-                                        roots, refresh,
-                                    ))
-                                },
-                            );
-                            drop(retained_zero_roots);
-                            built
-                        },
-                    )
-                })
-                .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?
-                .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
-            if let Some((built, associations, has_more, batch)) = committed {
-                self.task
+            if let Some(owner_batch) = owner_batch {
+                let local = self
+                    .task
                     .interp
-                    .resident_yielding_map_snapshot_batch_result_partition(
-                        prepared,
-                        associations,
-                        batch,
-                    )
-                    .publish(built);
-                if !has_more {
+                    .resident_yielding_root_category_ordinals(&[
+                        prepared.map_root(),
+                        prepared.accumulator_root(),
+                    ])?;
+                let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
+                let root_plan = RootCountPlan::running(
+                    self.resident.process(),
+                    &self.task.interp,
+                    x_extent,
+                    y_extent,
+                    self.task.parked_apply_task(),
+                );
+                let map_ordinal = root_plan
+                    .yielding_bif_complete_ordinal(local[0])
+                    .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?;
+                let accumulator_ordinal = root_plan
+                    .yielding_bif_complete_ordinal(local[1])
+                    .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?;
+                let authority = self
+                    .task
+                    .interp
+                    .current_dispatch_literal_semantic_authority()
+                    .ok_or(dreamvm_error::YieldingResumeFailure::Projection)?;
+                let committed = authority
+                    .consume(|capability| {
+                        self.resident.with_running_root_inventory(
+                            self.task,
+                            x_extent,
+                            y_extent,
+                            root_plan,
+                            |term_lease, inventory| {
+                                let mut retained_zero_roots = None;
+                                let built = self.heap_scope.install_scalar_snapshot_batch(
+                                    term_lease,
+                                    map_ordinal,
+                                    accumulator_ordinal,
+                                    owner_batch,
+                                    &capability,
+                                    |admission| {
+                                        let inventory = inventory.admit(admission)?;
+                                        let (roots, zero_roots, refresh) =
+                                            inventory.into_process_region_collection_parts();
+                                        retained_zero_roots = Some(zero_roots);
+                                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
+                                            (roots, refresh),
+                                        )
+                                    },
+                                );
+                                drop(retained_zero_roots);
+                                built
+                            },
+                        )
+                    })
+                    .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?
+                    .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
+                if let Some((built, associations, has_more, batch)) = committed {
                     self.task
                         .interp
-                        .retire_resident_yielding_map_snapshot(snapshot);
+                        .resident_yielding_map_snapshot_batch_result_partition(
+                            prepared,
+                            associations,
+                            batch,
+                        )
+                        .publish(built);
+                    if !has_more {
+                        self.task
+                            .interp
+                            .retire_resident_yielding_map_snapshot(snapshot);
+                    }
+                    return Ok(dreamvm_error::YieldingMapSnapshotBatchStep::Advanced {
+                        associations,
+                        has_more,
+                    });
                 }
-                return Ok(dreamvm_error::YieldingMapSnapshotBatchStep::Advanced {
-                    associations,
-                    has_more,
-                });
             }
         }
         Ok(

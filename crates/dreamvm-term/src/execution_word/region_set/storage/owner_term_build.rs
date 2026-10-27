@@ -983,7 +983,10 @@ impl RegionSetOwner {
             binary_vheap_base,
             true,
         )
-        .map(Result::ok)
+        .map(|attempt| match attempt {
+            Ok(committed) => committed,
+            Err(_) => unreachable!("complete roots authorize the growth fallback"),
+        })
     }
 
     /// Try a bounded scalar prefix using only qualified local pins.
@@ -997,7 +1000,7 @@ impl RegionSetOwner {
         batch: PreparedResidentScalarSnapshotBatch,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<
-        Result<RegionSetScalarSnapshotBatchCommit, PreparedResidentScalarSnapshotBatch>,
+        Result<Option<RegionSetScalarSnapshotBatchCommit>, PreparedResidentScalarSnapshotBatch>,
         RegionSetTermBuildRejection,
     > {
         self.install_scalar_snapshot_batch_inner(
@@ -1022,7 +1025,7 @@ impl RegionSetOwner {
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         allow_growth: bool,
     ) -> Result<
-        Result<RegionSetScalarSnapshotBatchCommit, PreparedResidentScalarSnapshotBatch>,
+        Result<Option<RegionSetScalarSnapshotBatchCommit>, PreparedResidentScalarSnapshotBatch>,
         RegionSetTermBuildRejection,
     > {
         let identity = self
@@ -1141,7 +1144,7 @@ impl RegionSetOwner {
             }
         }
         if heads.is_empty() {
-            return Ok(Err(batch));
+            return Ok(Ok(None));
         }
         let count = heads.len();
         let words = count
@@ -1255,12 +1258,12 @@ impl RegionSetOwner {
         if grew {
             commit.rewritten_existing_roots = Some(existing_roots);
         }
-        Ok(Ok(RegionSetScalarSnapshotBatchCommit {
+        Ok(Ok(Some(RegionSetScalarSnapshotBatchCommit {
             commit,
             associations: count,
             has_more: batch.position + count < batch.pair_count,
             batch,
-        }))
+        })))
     }
 
     /// Append fitting cons, tuple, flat-map, native-record, binary, context,
