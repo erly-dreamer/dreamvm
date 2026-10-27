@@ -9513,7 +9513,7 @@ fn imported_store_map_reuses_its_original_binary_shell(
                     .try_reserve_pending_resident_identity_capacity()
                     .unwrap(),
                 Progress::NeedHybridScheduleCapacity { .. } => workspace
-                    .try_reserve_pending_hybrid_schedule_capacity()
+                    .try_reserve_pending_map_schedule_capacity()
                     .unwrap(),
                 Progress::NeedResidentSemanticRoot { need, .. } => {
                     let mut child = ExecutionWord::nil();

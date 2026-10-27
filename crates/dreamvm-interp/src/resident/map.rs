@@ -2051,7 +2051,7 @@ impl ProcessImpl {
                     .as_mut()
                     .ok_or(GetMapElementsSettlementFailure::StaleRequest)?
                     .candidate_semantics
-                    .try_reserve_pending_hybrid_schedule_capacity();
+                    .try_reserve_pending_map_schedule_capacity();
                 match reservation {
                     Ok(()) => Ok(GetMapElementsSettlementAction::Service {
                         allocation_retry: false,
@@ -3092,9 +3092,6 @@ impl ProcessImpl {
                 .candidate_semantics
                 .expects_resident_semantic_root(&need)
             || !flat_candidate_matches
-            || need.is_overlay_candidate()
-                && (stage_overlay_source != Some(source_role)
-                    || holder.resident_candidate_root.is_some())
         {
             return Err(MapUpdateSettlementFailure::StaleRequest);
         }
@@ -3332,12 +3329,6 @@ impl ProcessImpl {
             | ResidentMapUpdateStage::Grouping { .. } => None,
             _ => return Err(MapUpdateSettlementFailure::StaleRequest),
         };
-        if admission.need.is_overlay_candidate()
-            && (stage_source != Some(admission.source_role)
-                || holder.resident_candidate_root.is_some())
-        {
-            return Err(MapUpdateSettlementFailure::StaleRequest);
-        }
         if let Some(candidate) = admission.need.flat_point_candidate()
             && (!matches!(holder.stage,
                 ResidentMapUpdateStage::PointFlatInsertion { candidate: active, .. }
@@ -3417,10 +3408,7 @@ impl ProcessImpl {
         {
             return Err(MapUpdateSettlementFailure::StaleRequest);
         }
-        if admission.need.is_overlay_candidate() {
-            let candidate = stage_candidate.ok_or(MapUpdateSettlementFailure::StaleRequest)?;
-            holder.resident_candidate_root = Some((candidate, admission.target_category_ordinal));
-        } else if let Some(candidate) = admission.need.flat_point_candidate() {
+        if let Some(candidate) = admission.need.flat_point_candidate() {
             if stage_candidate != Some(candidate) || holder.resident_candidate_root.is_some() {
                 return Err(MapUpdateSettlementFailure::StaleRequest);
             }
@@ -3774,7 +3762,7 @@ impl ProcessImpl {
                         .as_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                         .candidate_semantics
-                        .try_reserve_pending_hybrid_schedule_capacity();
+                        .try_reserve_pending_map_schedule_capacity();
                     match reserved {
                         Ok(()) => Ok(MapUpdateSettlementAction::Service {
                             allocation_retry: false,
@@ -4020,7 +4008,7 @@ impl ProcessImpl {
                         .as_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                         .candidate_semantics
-                        .try_reserve_pending_hybrid_schedule_capacity();
+                        .try_reserve_pending_map_schedule_capacity();
                     match reserved {
                         Ok(()) => Ok(MapUpdateSettlementAction::Service {
                             allocation_retry: false,
@@ -4374,7 +4362,7 @@ impl ProcessImpl {
                         .as_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                         .candidate_semantics
-                        .try_reserve_pending_hybrid_schedule_capacity();
+                        .try_reserve_pending_map_schedule_capacity();
                     match reserved {
                         Ok(()) => Ok(MapUpdateSettlementAction::Service {
                             allocation_retry: false,
@@ -4718,7 +4706,7 @@ impl ProcessImpl {
                     .as_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .candidate_semantics
-                    .try_reserve_pending_hybrid_schedule_capacity();
+                    .try_reserve_pending_map_schedule_capacity();
                 match reserved {
                     Ok(()) => Ok(MapUpdateSettlementAction::Service {
                         allocation_retry: false,
@@ -4878,7 +4866,7 @@ impl ProcessImpl {
                     self.resident_map_update
                         .as_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?,
-                    PreparedMapUpdateCandidateSemanticWorkspace::try_reserve_pending_hybrid_schedule_capacity,
+                    PreparedMapUpdateCandidateSemanticWorkspace::try_reserve_pending_map_schedule_capacity,
                 )?;
                 Ok(MapUpdateSemanticPairStep::Continue {
                     allocation_retry: retry,
@@ -6191,7 +6179,7 @@ impl ProcessImpl {
                     .as_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .candidate_semantics
-                    .try_reserve_pending_hybrid_schedule_capacity();
+                    .try_reserve_pending_map_schedule_capacity();
                 match reservation {
                     Ok(()) => Ok(MapUpdateSettlementAction::Service {
                         allocation_retry: false,
@@ -6583,7 +6571,7 @@ impl ProcessImpl {
                     .as_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .candidate_semantics
-                    .try_reserve_pending_hybrid_schedule_capacity();
+                    .try_reserve_pending_map_schedule_capacity();
                 match reserved {
                     Ok(()) => Ok(MapUpdateSettlementAction::Service {
                         allocation_retry: false,
@@ -7348,7 +7336,7 @@ impl ProcessImpl {
                     .as_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .candidate_semantics
-                    .try_reserve_pending_hybrid_schedule_capacity();
+                    .try_reserve_pending_map_schedule_capacity();
                 match reserved {
                     Ok(()) => Ok(MapUpdateSettlementAction::Service {
                         allocation_retry: false,
@@ -7605,7 +7593,7 @@ impl ProcessImpl {
                     .as_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .candidate_semantics
-                    .try_reserve_pending_hybrid_schedule_capacity();
+                    .try_reserve_pending_map_schedule_capacity();
                 match reserved {
                     Ok(()) => Ok(MapUpdateSettlementAction::Service {
                         allocation_retry: false,

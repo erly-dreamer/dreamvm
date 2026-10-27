@@ -5089,8 +5089,6 @@ pub struct PreparedMapUpdateCandidateSemanticWorkspaceIn<C: PinCustody> {
     map_schedules: Vec<PreparedMapUpdateResidentMapScheduleIn<C>>,
     cancellation_bindings: Vec<PersistentSemanticPlanBindingSession>,
     map_schedule_indices: HashMap<usize, usize>,
-    pending_hybrid_schedule: Option<PreparedMapUpdatePendingHybridSchedule>,
-    pending_binding_parent_role: Option<usize>,
     pending_binding_task_target: Option<PreparedMapUpdateSemanticTaskTarget>,
     pending_root_binding: Option<ReachableSemanticBindingFamily>,
     pending_binding_need: Option<ReachableSemanticBindingNeed>,
@@ -5363,18 +5361,11 @@ pub enum PreparedResidentMapSnapshotProgress {
     },
 }
 
-type PreparedMapUpdateCandidateRoute<'receipt> = (
-    &'receipt Arc<PersistentSemanticPlan>,
-    PersistentMapUpdateQueryRoute,
-    OtpHamtQueryRoute<ResidentMapOriginToken, ResidentMapOriginToken>,
-);
-
-/// Owner-free logical receipt for one resident overlay candidate key.
+/// Owner-free logical receipt for one resident semantic child.
 ///
 /// The receipt contains no execution word, descriptor reference, origin
-/// token, Store owner, or RegionSet owner. It may cross a collection because
-/// fulfillment rederives the exact current overlay route from the inventoried
-/// source root before publishing a child into an inventoried placeholder.
+/// token, Store owner, or RegionSet owner. Fulfillment revalidates the
+/// inventoried source root before publishing the child into its placeholder.
 #[derive(Clone)]
 #[doc(hidden)]
 pub struct PreparedMapUpdateResidentSemanticRootNeed {
@@ -5393,7 +5384,6 @@ enum PreparedMapUpdateResidentSemanticTaskSide {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreparedMapUpdateSemanticTaskTarget {
     Main,
-    HybridOrder(usize),
     Snapshot,
     DirectHamtOrder(usize),
 }
@@ -5408,32 +5398,6 @@ enum PreparedMapUpdateHybridEntrySide {
 enum PreparedMapUpdateHybridEntryCheckpoint {
     Base(PersistentMapSnapshotCheckpoint),
     Overlay(crate::otp_hamt::OtpHamtEntryCheckpoint),
-}
-
-#[derive(Clone)]
-struct PreparedMapUpdateHybridVersion {
-    store: Weak<PersistentMapStore>,
-    plan: Weak<PersistentSemanticPlan>,
-    overlay: PreparedMapUpdateHybridOverlayVersion,
-    base_len: usize,
-    overlay_len: usize,
-    logical_len: usize,
-}
-
-#[derive(Clone)]
-enum PreparedMapUpdateHybridOverlayVersion {
-    Detached,
-    Hybrid {
-        origins: Weak<ResidentMapOriginOverlay>,
-        lineage: Weak<ResidentMapOriginLineage>,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PreparedMapUpdateHybridScheduleEntry {
-    checkpoint: PreparedMapUpdateHybridEntryCheckpoint,
-    key_role: Option<usize>,
-    value_role: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5477,7 +5441,6 @@ struct PreparedMapUpdateDirectHamtScheduleIn<C: PinCustody> {
     reason = "the enum lives in a fallibly grown schedule Vec; boxing adds an allocation per active map"
 )]
 enum PreparedMapUpdateResidentMapScheduleIn<C: PinCustody> {
-    Hybrid(PreparedMapUpdateHybridScheduleIn<C>),
     Direct(PreparedMapUpdateDirectHamtScheduleIn<C>),
 }
 
@@ -5551,62 +5514,11 @@ enum ResidentMapHeapCompare {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PreparedMapUpdateHybridScheduleState {
-    DiscoverBase(PersistentMapSnapshotCheckpoint),
-    DiscoverOverlay {
-        next: Option<OtpHamtCursorCheckpoint>,
-        visited: usize,
-    },
-    Order,
-    ReadyOrdered,
-    ReadyUnordered,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PreparedMapUpdateHybridScheduleMode {
-    Ordered,
-    UnorderedHash,
-}
-
-struct PreparedMapUpdateHybridScheduleIn<C: PinCustody> {
-    parent_role: usize,
-    requester: PreparedMapUpdateSemanticTaskTarget,
-    version: PreparedMapUpdateHybridVersion,
-    entries: Vec<PreparedMapUpdateHybridScheduleEntry>,
-    permutation: Vec<usize>,
-    order_phase: ResidentMapSchedulePhase,
-    state: PreparedMapUpdateHybridScheduleState,
-    mode: PreparedMapUpdateHybridScheduleMode,
-    bindings: PersistentSemanticPlanBindingSession,
-    order_semantic: PreparedLexicalSemanticWorkspaceIn<C>,
-}
-
-type PreparedMapUpdateHybridSchedule = PreparedMapUpdateHybridScheduleIn<Seated>;
-
-#[derive(Clone)]
-struct PreparedMapUpdatePendingHybridSchedule {
-    parent_role: usize,
-    requester: PreparedMapUpdateSemanticTaskTarget,
-    version: PreparedMapUpdateHybridVersion,
-    mode: PreparedMapUpdateHybridScheduleMode,
-}
-
 #[derive(Clone)]
 enum PreparedMapUpdateResidentSemanticRootLocus {
     DirectHamtCandidate {
         receipt: PreparedDirectHamtPointCandidates,
         candidate: usize,
-    },
-    OverlayCandidate {
-        hash: MapKeyHash64,
-        candidate: usize,
-        base_candidate_count: usize,
-        base_depth: usize,
-        overlay_candidate_count: usize,
-        overlay_depth: usize,
-        plan: Weak<PersistentSemanticPlan>,
-        store: Weak<PersistentMapStore>,
     },
     ObjectField {
         parent_role: usize,
@@ -5615,25 +5527,6 @@ enum PreparedMapUpdateResidentSemanticRootLocus {
         loader_order: bool,
         task: PreparedMapUpdateResidentSemanticTaskSide,
         target: PreparedMapUpdateSemanticTaskTarget,
-    },
-    HybridEntry {
-        parent_role: usize,
-        field: usize,
-        pair: usize,
-        pair_count: usize,
-        side: PreparedMapUpdateHybridEntrySide,
-        checkpoint: PreparedMapUpdateHybridEntryCheckpoint,
-        version: PreparedMapUpdateHybridVersion,
-        task: PreparedMapUpdateResidentSemanticTaskSide,
-        target: PreparedMapUpdateSemanticTaskTarget,
-    },
-    SnapshotEntry {
-        parent_role: usize,
-        pair: usize,
-        pair_count: usize,
-        side: PreparedMapUpdateHybridEntrySide,
-        checkpoint: PreparedMapUpdateHybridEntryCheckpoint,
-        version: PreparedMapUpdateHybridVersion,
     },
     DirectHamtSnapshotEntry {
         parent_role: usize,

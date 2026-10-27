@@ -1260,7 +1260,7 @@ fn lexical_hybrid_snapshot_crosses_same_vm_term_domains_and_collection() {
                 } => workspace.try_reserve_pending_binding_capacity().unwrap(),
                 PreparedResidentMapSnapshotProgress::NeedScheduleCapacity { work_charged: 0 } => {
                     workspace
-                        .try_reserve_pending_hybrid_schedule_capacity()
+                        .try_reserve_pending_map_schedule_capacity()
                         .unwrap()
                 }
                 PreparedResidentMapSnapshotProgress::NeedResidentIdentityCapacity {
@@ -1806,7 +1806,7 @@ fn rooted_hash_for_detach_test(
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity { .. } => {
                 workspace
-                    .try_reserve_pending_hybrid_schedule_capacity()
+                    .try_reserve_pending_map_schedule_capacity()
                     .unwrap();
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
@@ -2227,7 +2227,7 @@ fn map_update_semantic_pair_orders_hybrid_entries_before_comparison() {
             } => {
                 check_work_charged(work_charged, 0);
                 workspace
-                    .try_reserve_pending_hybrid_schedule_capacity()
+                    .try_reserve_pending_map_schedule_capacity()
                     .unwrap()
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
@@ -2933,7 +2933,7 @@ fn map_update_rooted_hash_streams_one_hybrid_overlay_transactionally() {
                     }
                 ));
                 workspace
-                    .try_reserve_pending_hybrid_schedule_capacity()
+                    .try_reserve_pending_map_schedule_capacity()
                     .unwrap();
                 schedule_need_seen = true;
             }
@@ -3182,7 +3182,7 @@ fn map_update_hybrid_schedule_tracks_overlay_finality_once_per_entry() {
         PreparedHybridScheduleStep::NeedCapacity
     ));
     workspace
-        .try_reserve_pending_hybrid_schedule_capacity()
+        .try_reserve_pending_map_schedule_capacity()
         .unwrap();
     assert!(matches!(
         workspace
@@ -4493,7 +4493,7 @@ fn get_map_elements_selection_keeps_pins_private_and_installs_one_cohort() {
                     .try_reserve_pending_resident_identity_capacity()
                     .unwrap(),
                 Progress::NeedHybridScheduleCapacity { .. } => workspace
-                    .try_reserve_pending_hybrid_schedule_capacity()
+                    .try_reserve_pending_map_schedule_capacity()
                     .unwrap(),
                 Progress::NeedResidentSemanticRoot { need, .. } => {
                     if need.is_overlay_candidate() {
@@ -9134,7 +9134,7 @@ fn direct_and_nested_literal_hamt_snapshots_survive_collection() {
     let mut admission_workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
     assert_eq!(admission_workspace.map_schedules.capacity(), 0);
     assert!(matches!(
-        admission_workspace.try_reserve_pending_hybrid_schedule_capacity(),
+        admission_workspace.try_reserve_pending_map_schedule_capacity(),
         Err(PreparedMapUpdateSemanticPlanRejection::Candidate)
     ));
     assert!(admission_workspace.is_clear());
@@ -9239,7 +9239,7 @@ fn direct_and_nested_literal_hamt_snapshots_survive_collection() {
         PreparedResidentMapSnapshotProgress::NeedScheduleCapacity { work_charged: 0 }
     ));
     admission_workspace
-        .try_reserve_pending_hybrid_schedule_capacity()
+        .try_reserve_pending_map_schedule_capacity()
         .unwrap();
     assert!(admission_workspace.map_schedules.capacity() >= 1);
     assert_eq!(
@@ -9247,7 +9247,7 @@ fn direct_and_nested_literal_hamt_snapshots_survive_collection() {
         Some(pending)
     );
     assert!(matches!(
-        admission_workspace.try_reserve_pending_hybrid_schedule_capacity(),
+        admission_workspace.try_reserve_pending_map_schedule_capacity(),
         Err(PreparedMapUpdateSemanticPlanRejection::Candidate)
     ));
     assert_eq!(
@@ -9951,7 +9951,7 @@ fn direct_and_area_map_alias_queries_keep_the_original_candidate_after_collectio
                         assert!(matches!(repeated, PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity { .. }));
                         assert_eq!(owner_projection_state(&owner), unchanged);
                         workspace
-                            .try_reserve_pending_hybrid_schedule_capacity()
+                            .try_reserve_pending_map_schedule_capacity()
                             .unwrap();
                     }
                     PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
@@ -10586,7 +10586,7 @@ fn finish_direct_routed_value_for_test(
                 .try_reserve_pending_resident_identity_capacity()
                 .unwrap(),
             Progress::NeedHybridScheduleCapacity { .. } => workspace
-                .try_reserve_pending_hybrid_schedule_capacity()
+                .try_reserve_pending_map_schedule_capacity()
                 .unwrap(),
             Progress::RetireDuplicateResidentRoot { duplicate_role, .. } => {
                 assert_eq!(duplicate_role + 1, seeds.len() + semantic_roots.len());

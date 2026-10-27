@@ -420,7 +420,7 @@ impl RegionSetPortableHashSession {
                 .get_mut(frame)
                 .ok_or(RegionSetPortableHashRejection::Terminal)?
                 .workspace
-                .try_reserve_pending_hybrid_schedule_capacity()
+                .try_reserve_pending_map_schedule_capacity()
                 .map_err(portable_hash_plan_rejection),
             RegionSetPortableHashCapacityNeed::ImmutableSource { required } => {
                 let Some(RegionSetPortableHashWork::Immutable(cursor)) = self.work.last_mut()

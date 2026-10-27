@@ -485,48 +485,12 @@ impl PreparedGetMapElementsSelectionBatchTransfer {
     }
 }
 
-impl<C: PinCustody> PreparedMapUpdateHybridScheduleIn<C> {
-    pub(super) fn into_custody(
-        self,
-        storage: PreparedLexicalSemanticWorkspaceStorage<C::Other>,
-    ) -> PreparedMapUpdateHybridScheduleIn<C::Other> {
-        let Self {
-            parent_role,
-            requester,
-            version,
-            entries,
-            permutation,
-            order_phase,
-            state,
-            mode,
-            bindings,
-            order_semantic,
-        } = self;
-        let order_semantic = order_semantic.into_custody(storage);
-        PreparedMapUpdateHybridScheduleIn {
-            parent_role,
-            requester,
-            version,
-            entries,
-            permutation,
-            order_phase,
-            state,
-            mode,
-            bindings,
-            order_semantic,
-        }
-    }
-}
-
 impl<C: PinCustody> PreparedMapUpdateResidentMapScheduleIn<C> {
     fn into_custody(
         self,
         storage: PreparedLexicalSemanticWorkspaceStorage<C::Other>,
     ) -> PreparedMapUpdateResidentMapScheduleIn<C::Other> {
         match self {
-            Self::Hybrid(schedule) => {
-                PreparedMapUpdateResidentMapScheduleIn::Hybrid(schedule.into_custody(storage))
-            }
             Self::Direct(schedule) => PreparedMapUpdateResidentMapScheduleIn::Direct(
                 PreparedMapUpdateDirectHamtScheduleIn {
                     parent_role: schedule.parent_role,
@@ -629,8 +593,6 @@ impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
             map_schedules,
             cancellation_bindings,
             map_schedule_indices,
-            pending_hybrid_schedule,
-            pending_binding_parent_role,
             pending_binding_task_target,
             pending_root_binding,
             pending_binding_need,
@@ -668,8 +630,6 @@ impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
             map_schedules,
             cancellation_bindings,
             map_schedule_indices,
-            pending_hybrid_schedule,
-            pending_binding_parent_role,
             pending_binding_task_target,
             pending_root_binding,
             pending_binding_need,

@@ -211,7 +211,7 @@ impl YieldingResumeDestination for MessageTracePrimitiveDestination<'_, '_> {
                 .try_reserve_pending_resident_identity_capacity(),
             Progress::NeedHybridScheduleCapacity { .. } => pair
                 .semantics
-                .try_reserve_pending_hybrid_schedule_capacity(),
+                .try_reserve_pending_map_schedule_capacity(),
             Progress::RetireDuplicateResidentRoot {
                 duplicate_role,
                 canonical_role,

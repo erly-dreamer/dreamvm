@@ -4,51 +4,25 @@
 
 use super::*;
 
-impl PreparedMapUpdateHybridEntryCheckpoint {
-    pub(super) fn is_selected_iteration(self) -> bool {
-        matches!(
-            self,
-            Self::Base(PersistentMapSnapshotCheckpoint::SelectedHamt(_))
-                | Self::Overlay(crate::otp_hamt::OtpHamtEntryCheckpoint::Selected(_))
-        )
-    }
-}
-
 impl<C: PinCustody> PreparedMapUpdateResidentMapScheduleIn<C> {
-    pub(super) fn hybrid(&self) -> Option<&PreparedMapUpdateHybridScheduleIn<C>> {
-        match self {
-            Self::Hybrid(schedule) => Some(schedule),
-            Self::Direct(_) => None,
-        }
-    }
-    pub(super) fn hybrid_mut(&mut self) -> Option<&mut PreparedMapUpdateHybridScheduleIn<C>> {
-        match self {
-            Self::Hybrid(schedule) => Some(schedule),
-            Self::Direct(_) => None,
-        }
-    }
     pub(super) fn order_semantic(&self) -> &PreparedLexicalSemanticWorkspaceIn<C> {
         match self {
-            Self::Hybrid(schedule) => &schedule.order_semantic,
             Self::Direct(schedule) => &schedule.order_semantic,
         }
     }
     pub(super) fn order_semantic_mut(&mut self) -> &mut PreparedLexicalSemanticWorkspaceIn<C> {
         match self {
-            Self::Hybrid(schedule) => &mut schedule.order_semantic,
             Self::Direct(schedule) => &mut schedule.order_semantic,
         }
     }
     pub(super) fn direct(&self) -> Option<&PreparedMapUpdateDirectHamtScheduleIn<C>> {
         match self {
             Self::Direct(schedule) => Some(schedule),
-            Self::Hybrid(_) => None,
         }
     }
     pub(super) fn direct_mut(&mut self) -> Option<&mut PreparedMapUpdateDirectHamtScheduleIn<C>> {
         match self {
             Self::Direct(schedule) => Some(schedule),
-            Self::Hybrid(_) => None,
         }
     }
 }
@@ -142,27 +116,6 @@ impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
         self.map_schedules
             .iter()
             .any(|schedule| schedule.direct().is_some())
-    }
-}
-
-impl PreparedMapUpdateHybridSchedule {
-    fn start_order(&mut self) {
-        self.permutation.clear();
-        assert!(self.permutation.capacity() >= self.entries.len());
-        self.permutation.extend(0..self.entries.len());
-        self.order_phase = ResidentMapSchedulePhase::Sort(ResidentMapHeapSort {
-            phase: ResidentMapHeapSortPhase::Build,
-            next_parent: self.entries.len() / 2,
-            end: self.entries.len(),
-            sift: None,
-            compare: None,
-        });
-        self.state = PreparedMapUpdateHybridScheduleState::Order;
-    }
-    fn is_selected_iteration(&self) -> bool {
-        self.requester == PreparedMapUpdateSemanticTaskTarget::Snapshot
-            && self.entries.len() == 1
-            && self.entries[0].checkpoint.is_selected_iteration()
     }
 }
 
@@ -532,124 +485,6 @@ impl PreparedResidentScalarSnapshotBatch {
     }
 }
 
-impl PreparedMapUpdateHybridVersion {
-    pub(super) fn new(descriptor: &HamtDescriptor) -> Result<Self, PersistentMapRejection> {
-        let base_len = descriptor.store.len();
-        let overlay_len = descriptor.origins.len();
-        let logical_len = base_len
-            .checked_add(overlay_len)
-            .ok_or(PersistentMapRejection::CounterOverflow)?;
-        let overlay = match &descriptor.semantic {
-            HamtSemanticAuthority::Detached { .. } if descriptor.origins.is_empty() => {
-                PreparedMapUpdateHybridOverlayVersion::Detached
-            }
-            HamtSemanticAuthority::Hybrid { .. } if descriptor.origins.lineage.is_some() => {
-                PreparedMapUpdateHybridOverlayVersion::Hybrid {
-                    origins: Arc::downgrade(&descriptor.origins),
-                    lineage: Arc::downgrade(descriptor.origins.lineage.as_ref().ok_or(
-                        PersistentMapRejection::InvalidHamtInvariant {
-                            message: "Hybrid origin overlay lacks a logical lineage",
-                        },
-                    )?),
-                }
-            }
-            _ => {
-                return Err(PersistentMapRejection::InvalidHamtInvariant {
-                    message: "map schedule semantic authority does not match its overlay",
-                });
-            }
-        };
-        Ok(Self {
-            store: Arc::downgrade(&descriptor.store),
-            plan: Arc::downgrade(descriptor.semantic_plan()),
-            overlay,
-            base_len,
-            overlay_len,
-            logical_len,
-        })
-    }
-
-    pub(super) fn matches(&self, descriptor: &HamtDescriptor) -> bool {
-        let Some(logical_len) = descriptor.store.len().checked_add(descriptor.origins.len()) else {
-            return false;
-        };
-        self.matches_logical_descriptor(descriptor, logical_len)
-            && match &self.overlay {
-                PreparedMapUpdateHybridOverlayVersion::Detached => descriptor.origins.is_empty(),
-                PreparedMapUpdateHybridOverlayVersion::Hybrid { origins, .. } => {
-                    std::ptr::eq(origins.as_ptr(), Arc::as_ptr(&descriptor.origins))
-                }
-            }
-    }
-
-    pub(super) fn matches_logical_after_collection(&self, descriptor: &HamtDescriptor) -> bool {
-        let Some(logical_len) = descriptor.store.len().checked_add(descriptor.origins.len()) else {
-            return false;
-        };
-        self.matches_logical_descriptor(descriptor, logical_len)
-    }
-
-    fn matches_logical_descriptor(&self, descriptor: &HamtDescriptor, logical_len: usize) -> bool {
-        let overlay_matches = match (&self.overlay, &descriptor.semantic) {
-            (
-                PreparedMapUpdateHybridOverlayVersion::Detached,
-                HamtSemanticAuthority::Detached { .. },
-            ) => descriptor.origins.is_empty(),
-            (
-                PreparedMapUpdateHybridOverlayVersion::Hybrid { lineage, .. },
-                HamtSemanticAuthority::Hybrid { .. },
-            ) => descriptor
-                .origins
-                .lineage
-                .as_ref()
-                .is_some_and(|current| std::ptr::eq(lineage.as_ptr(), Arc::as_ptr(current))),
-            _ => false,
-        };
-        std::ptr::eq(self.store.as_ptr(), Arc::as_ptr(&descriptor.store))
-            && std::ptr::eq(self.plan.as_ptr(), Arc::as_ptr(descriptor.semantic_plan()))
-            && overlay_matches
-            && self.base_len == descriptor.store.len()
-            && self.overlay_len == descriptor.origins.len()
-            && self.logical_len == logical_len
-    }
-
-    fn same_action_receipt(&self, other: &Self) -> bool {
-        let overlay_matches = match (&self.overlay, &other.overlay) {
-            (
-                PreparedMapUpdateHybridOverlayVersion::Detached,
-                PreparedMapUpdateHybridOverlayVersion::Detached,
-            ) => true,
-            (
-                PreparedMapUpdateHybridOverlayVersion::Hybrid { lineage: left, .. },
-                PreparedMapUpdateHybridOverlayVersion::Hybrid { lineage: right, .. },
-            ) => left.ptr_eq(right),
-            _ => false,
-        };
-        self.store.ptr_eq(&other.store)
-            && self.plan.ptr_eq(&other.plan)
-            && overlay_matches
-            && self.base_len == other.base_len
-            && self.overlay_len == other.overlay_len
-            && self.logical_len == other.logical_len
-    }
-
-    fn rebind_after_collection(
-        &mut self,
-        descriptor: &HamtDescriptor,
-    ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
-        if !self.matches_logical_after_collection(descriptor) {
-            return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
-        }
-        match &mut self.overlay {
-            PreparedMapUpdateHybridOverlayVersion::Detached => {}
-            PreparedMapUpdateHybridOverlayVersion::Hybrid { origins, .. } => {
-                *origins = Arc::downgrade(&descriptor.origins);
-            }
-        }
-        Ok(())
-    }
-}
-
 impl PreparedMapUpdateFlatSnapshotEntry {
     fn role_mut(&mut self, side: PreparedMapUpdateHybridEntrySide) -> &mut Option<usize> {
         match side {
@@ -831,15 +666,6 @@ impl PreparedMapUpdateDirectHamtSnapshot {
     }
 }
 
-impl PreparedMapUpdateHybridScheduleState {
-    pub(super) const fn entries_are_projectable(self) -> bool {
-        matches!(
-            self,
-            Self::Order | Self::ReadyOrdered | Self::ReadyUnordered
-        )
-    }
-}
-
 impl core::fmt::Debug for PreparedMapUpdateResidentSemanticRootNeed {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
@@ -853,25 +679,11 @@ impl core::fmt::Debug for PreparedMapUpdateResidentSemanticRootNeed {
                         candidate,
                         ..
                     } => ("direct-hamt-candidate", candidate),
-                    PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate {
-                        candidate,
-                        ..
-                    } => ("overlay", candidate),
                     PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
                         parent_role,
                         field,
                         ..
                     } => ("object-field", parent_role.saturating_add(field)),
-                    PreparedMapUpdateResidentSemanticRootLocus::HybridEntry {
-                        parent_role,
-                        pair,
-                        ..
-                    } => ("hybrid-entry", parent_role.saturating_add(pair)),
-                    PreparedMapUpdateResidentSemanticRootLocus::SnapshotEntry {
-                        parent_role,
-                        pair,
-                        ..
-                    } => ("snapshot-entry", parent_role.saturating_add(pair)),
                     PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry {
                         parent_role,
                         pair,
@@ -903,15 +715,6 @@ impl PreparedMapUpdateResidentSemanticRootNeed {
         self.source_role
     }
 
-    /// Report whether this need initializes the retained overlay candidate.
-    #[must_use]
-    pub const fn is_overlay_candidate(&self) -> bool {
-        matches!(
-            self.locus,
-            PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate { .. }
-        )
-    }
-
     /// Return the physical Flat key ordinal for a point-order candidate.
     #[must_use]
     pub const fn flat_point_candidate(&self) -> Option<usize> {
@@ -936,37 +739,6 @@ impl PreparedMapUpdateResidentSemanticRootNeed {
                     },
                 ) => left_receipt == right_receipt && left_candidate == right_candidate,
                 (
-                    PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate {
-                        hash: left_hash,
-                        candidate: left_candidate,
-                        base_candidate_count: left_base_count,
-                        base_depth: left_base_depth,
-                        overlay_candidate_count: left_overlay_count,
-                        overlay_depth: left_overlay_depth,
-                        plan: left_plan,
-                        store: left_store,
-                    },
-                    PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate {
-                        hash: right_hash,
-                        candidate: right_candidate,
-                        base_candidate_count: right_base_count,
-                        base_depth: right_base_depth,
-                        overlay_candidate_count: right_overlay_count,
-                        overlay_depth: right_overlay_depth,
-                        plan: right_plan,
-                        store: right_store,
-                    },
-                ) => {
-                    left_hash == right_hash
-                        && left_candidate == right_candidate
-                        && left_base_count == right_base_count
-                        && left_base_depth == right_base_depth
-                        && left_overlay_count == right_overlay_count
-                        && left_overlay_depth == right_overlay_depth
-                        && left_plan.ptr_eq(right_plan)
-                        && left_store.ptr_eq(right_store)
-                }
-                (
                     PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
                         parent_role: left_parent,
                         field: left_field,
@@ -990,67 +762,6 @@ impl PreparedMapUpdateResidentSemanticRootNeed {
                         && left_checkpoint == right_checkpoint
                         && left_task == right_task
                         && left_target == right_target
-                }
-                (
-                    PreparedMapUpdateResidentSemanticRootLocus::HybridEntry {
-                        field: left_field,
-                        parent_role: left_parent,
-                        pair: left_pair,
-                        pair_count: left_count,
-                        side: left_side,
-                        checkpoint: left_checkpoint,
-                        version: left_version,
-                        task: left_task,
-                        target: left_target,
-                    },
-                    PreparedMapUpdateResidentSemanticRootLocus::HybridEntry {
-                        field: right_field,
-                        parent_role: right_parent,
-                        pair: right_pair,
-                        pair_count: right_count,
-                        side: right_side,
-                        checkpoint: right_checkpoint,
-                        version: right_version,
-                        task: right_task,
-                        target: right_target,
-                    },
-                ) => {
-                    left_field == right_field
-                        && left_parent == right_parent
-                        && left_pair == right_pair
-                        && left_count == right_count
-                        && left_side == right_side
-                        && left_checkpoint == right_checkpoint
-                        && left_version.store.ptr_eq(&right_version.store)
-                        && left_version.plan.ptr_eq(&right_version.plan)
-                        && left_version.same_action_receipt(right_version)
-                        && left_task == right_task
-                        && left_target == right_target
-                }
-                (
-                    PreparedMapUpdateResidentSemanticRootLocus::SnapshotEntry {
-                        parent_role: left_parent,
-                        pair: left_pair,
-                        pair_count: left_count,
-                        side: left_side,
-                        checkpoint: left_checkpoint,
-                        version: left_version,
-                    },
-                    PreparedMapUpdateResidentSemanticRootLocus::SnapshotEntry {
-                        parent_role: right_parent,
-                        pair: right_pair,
-                        pair_count: right_count,
-                        side: right_side,
-                        checkpoint: right_checkpoint,
-                        version: right_version,
-                    },
-                ) => {
-                    left_parent == right_parent
-                        && left_pair == right_pair
-                        && left_count == right_count
-                        && left_side == right_side
-                        && left_checkpoint == right_checkpoint
-                        && left_version.same_action_receipt(right_version)
                 }
                 (
                     PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry {
@@ -1149,8 +860,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             map_schedules: Vec::new(),
             cancellation_bindings: Vec::new(),
             map_schedule_indices: HashMap::new(),
-            pending_hybrid_schedule: None,
-            pending_binding_parent_role: None,
             pending_binding_task_target: None,
             pending_root_binding: None,
             pending_binding_need: None,
@@ -1204,8 +913,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         self.pending_direct_hamt_snapshot = None;
         self.map_schedules.clear();
         self.map_schedule_indices.clear();
-        self.pending_hybrid_schedule = None;
-        self.pending_binding_parent_role = None;
         self.pending_binding_task_target = None;
         self.pending_root_binding = None;
         self.pending_binding_need = None;
@@ -1240,8 +947,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             && self.pending_direct_hamt_snapshot.is_none()
             && self.map_schedules.is_empty()
             && self.map_schedule_indices.is_empty()
-            && self.pending_hybrid_schedule.is_none()
-            && self.pending_binding_parent_role.is_none()
             && self.pending_binding_task_target.is_none()
             && self.pending_root_binding.is_none()
             && self.pending_binding_need.is_none()
@@ -1263,8 +968,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         self.pending_direct_hamt_snapshot = None;
         self.map_schedules.clear();
         self.map_schedule_indices.clear();
-        self.pending_hybrid_schedule = None;
-        self.pending_binding_parent_role = None;
         self.pending_binding_task_target = None;
         self.pending_root_binding = None;
         self.pending_binding_need = None;
@@ -1282,16 +985,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             PreparedMapUpdateSemanticTaskTarget::DirectHamtOrder(parent_role) => self
                 .direct_schedule(parent_role)
                 .map(|schedule| &schedule.order_semantic),
-            PreparedMapUpdateSemanticTaskTarget::HybridOrder(parent_role) => self
-                .map_schedule_indices
-                .get(&parent_role)
-                .and_then(|index| self.map_schedules.get(*index))
-                .and_then(PreparedMapUpdateResidentMapScheduleIn::hybrid)
-                .filter(|schedule| {
-                    schedule.parent_role == parent_role
-                        && schedule.mode == PreparedMapUpdateHybridScheduleMode::Ordered
-                })
-                .map(|schedule| &schedule.order_semantic),
+
         }
     }
 
@@ -1305,17 +999,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             PreparedMapUpdateSemanticTaskTarget::DirectHamtOrder(parent_role) => self
                 .direct_schedule_mut(parent_role)
                 .map(|schedule| &mut schedule.order_semantic),
-            PreparedMapUpdateSemanticTaskTarget::HybridOrder(parent_role) => {
-                let index = self.map_schedule_indices.get(&parent_role).copied()?;
-                self.map_schedules
-                    .get_mut(index)
-                    .and_then(PreparedMapUpdateResidentMapScheduleIn::hybrid_mut)
-                    .filter(|schedule| {
-                        schedule.parent_role == parent_role
-                            && schedule.mode == PreparedMapUpdateHybridScheduleMode::Ordered
-                    })
-                    .map(|schedule| &mut schedule.order_semantic)
-            }
+
         }
     }
 
@@ -1328,23 +1012,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
     pub fn try_reserve_pending_binding_capacity(
         &mut self,
     ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
-        let session = match self.pending_binding_parent_role {
-            Some(role) => {
-                let index = self
-                    .map_schedule_indices
-                    .get(&role)
-                    .copied()
-                    .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
-                &mut self
-                    .map_schedules
-                    .get_mut(index)
-                    .and_then(PreparedMapUpdateResidentMapScheduleIn::hybrid_mut)
-                    .filter(|schedule| schedule.parent_role == role)
-                    .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
-                    .bindings
-            }
-            None => &mut self.bindings,
-        };
+        let session = &mut self.bindings;
         match (self.pending_root_binding, self.pending_binding_need) {
             (Some(family), None) => session
                 .try_reserve_family(family)
@@ -1434,13 +1102,10 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
     ///
     /// Returns `Candidate` if no capacity request is pending or its storage is
     /// already bound, or `Allocation` if the requested storage cannot grow.
-    pub fn try_reserve_pending_hybrid_schedule_capacity(
+    pub fn try_reserve_pending_map_schedule_capacity(
         &mut self,
     ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
         if let Some(request) = self.pending_direct_hamt_snapshot {
-            if self.pending_hybrid_schedule.is_some() {
-                return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
-            }
             if self.direct_schedule(request.parent_role).is_none() {
                 self.map_schedules
                     .try_reserve(1)
@@ -1844,7 +1509,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             && self.flat_snapshot_entry.is_none()
             && self.pending_direct_hamt_snapshot.is_none()
             && self.map_schedules.is_empty()
-            && self.pending_hybrid_schedule.is_none()
         {
             self.resident_publication = None;
         }
@@ -2072,7 +1736,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             || self.pending_direct_hamt_snapshot.is_some()
             || !self.map_schedules.is_empty()
             || !self.map_schedule_indices.is_empty()
-            || self.pending_hybrid_schedule.is_some()
         {
             return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
         }
@@ -3771,9 +3434,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 || self.pending_resident_role_after_pair.is_some()
                 || self.pending_resident_identity_capacity
                 || self.pending_direct_hamt_snapshot.is_some()
-                || self.pending_hybrid_schedule.is_some()
-                || self.pending_binding_parent_role.is_some()
-                || self.pending_binding_task_target.is_some()
+                    || self.pending_binding_task_target.is_some()
                 || self.pending_root_binding.is_some()
                 || self.pending_binding_need.is_some()
                 || self.map_schedules.len() != 1

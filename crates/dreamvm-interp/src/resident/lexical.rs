@@ -1197,7 +1197,7 @@ pub(crate) fn shared_selected_semantic_pair(
                     process
                         .resident_lexical_semantic
                         .semantics
-                        .try_reserve_pending_hybrid_schedule_capacity(),
+                        .try_reserve_pending_map_schedule_capacity(),
                     ip,
                 ) {
                     Ok(allocation_retry) => allocation_retry,
@@ -1798,7 +1798,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         process
                             .resident_lexical_semantic
                             .semantics
-                            .try_reserve_pending_hybrid_schedule_capacity(),
+                            .try_reserve_pending_map_schedule_capacity(),
                         ip,
                     ) {
                         Ok(allocation_retry) => allocation_retry,

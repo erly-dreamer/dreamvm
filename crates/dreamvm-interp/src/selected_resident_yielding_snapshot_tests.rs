@@ -388,7 +388,7 @@ fn snapshot_collection_authority_uses_occupied_root_ordinals_across_holes() {
                     .unwrap(),
                 Progress::NeedScheduleCapacity { .. } => slot
                     .semantics
-                    .try_reserve_pending_hybrid_schedule_capacity()
+                    .try_reserve_pending_map_schedule_capacity()
                     .unwrap(),
                 Progress::NeedResidentSemanticRoot { need, .. } => {
                     let mut child = scope.nil();
