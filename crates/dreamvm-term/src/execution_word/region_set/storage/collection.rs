@@ -2093,18 +2093,15 @@ impl RegionSetOwner {
                             unreachable!("a boxed object is neither immediate nor cons")
                         }
                     };
-                    if direct.destination_space == DirectSpace::Old {
-                        if let Some(CollectionBinaryWindow::Projected(ValidatedBinaryWindow {
+                    if direct.destination_space == DirectSpace::Old
+                        && let Some(CollectionBinaryWindow::Projected(ValidatedBinaryWindow {
                             lease: Some(lease),
                             ..
                         })) = binary
-                        {
-                            if collection.relocated_age(lease.slot_index, lease.age)
-                                != HeapObjectAge::Old
-                            {
-                                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
-                            }
-                        }
+                        && collection.relocated_age(lease.slot_index, lease.age)
+                            != HeapObjectAge::Old
+                    {
+                        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
                     }
                     write(destination_index, stored)?;
                     destination_index += 1;
@@ -2713,6 +2710,10 @@ fn trace_b5_reachability_inner(
     Ok(reachability)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the shared traversal state and cold root qualification remain explicit"
+)]
 fn extend_cold_collection_roots(
     source: &LiveB5Source<'_>,
     reachability: &mut B5Reachability,
@@ -2910,11 +2911,7 @@ fn has_young_fragment_envelope(
         return Ok(false);
     };
     let attached = fragments.attached_fragment_count();
-    if attached.is_none()
-        && placements
-            .iter()
-            .any(|placement| *placement == RegionSetHeapRootPlacement::OnHeapFragment)
-    {
+    if attached.is_none() && placements.contains(&RegionSetHeapRootPlacement::OnHeapFragment) {
         return Ok(false);
     }
     let count = attached.unwrap_or_else(|| fragments.retained_fragment_count());
@@ -3012,32 +3009,27 @@ fn has_young_fragment_envelope(
                         end,
                         metadata,
                     } => {
-                        if metadata.shape == DirectStartShape::Boxed {
-                            if let Ok(ObjectStorageControl::Header(header)) =
+                        if metadata.shape == DirectStartShape::Boxed
+                            && let Ok(ObjectStorageControl::Header(header)) =
                                 source.word(DirectSpace::Young, start)?.decode_control()
-                            {
-                                if matches!(
-                                    header.kind(),
-                                    ObjectKind::Binary | ObjectKind::BitBinary
-                                ) {
-                                    match source.validate_collection_binary_window(
-                                        DirectSpace::Young,
-                                        start,
-                                        header,
-                                        true,
-                                    )? {
-                                        CollectionBinaryWindow::RetainedOld { .. } => {
-                                            closed = false;
-                                        }
-                                        CollectionBinaryWindow::Projected(window) => {
-                                            if let Some(lease) = window.lease {
-                                                closed &= cold.contains(&lease.slot_index);
-                                            }
-                                        }
+                            && matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary)
+                        {
+                            match source.validate_collection_binary_window(
+                                DirectSpace::Young,
+                                start,
+                                header,
+                                true,
+                            )? {
+                                CollectionBinaryWindow::RetainedOld { .. } => {
+                                    closed = false;
+                                }
+                                CollectionBinaryWindow::Projected(window) => {
+                                    if let Some(lease) = window.lease {
+                                        closed &= cold.contains(&lease.slot_index);
                                     }
-                                    return Ok(());
                                 }
                             }
+                            return Ok(());
                         }
                         literal_area_scan::visit_direct_allocation_fields(
                             source,
@@ -5015,41 +5007,41 @@ fn minor_reachability_totals(
                 .marked_heap_words
                 .include_cold(slot.age, slot.placement, words)?;
         }
-        if let ColdRecord::BinaryLease(lease) = record {
-            if !lease.borrowed_immutable {
-                let generation = usize::from(lease.generation == BinaryLeaseGeneration::Old);
-                totals.binary_policy_credit[generation] = totals.binary_policy_credit[generation]
-                    .checked_add(lease.policy_credited_words)
-                    .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow {
-                        generation: lease.generation,
-                    })?;
-                totals.binary_policy_charge[generation] = totals.binary_policy_charge[generation]
+        if let ColdRecord::BinaryLease(lease) = record
+            && !lease.borrowed_immutable
+        {
+            let generation = usize::from(lease.generation == BinaryLeaseGeneration::Old);
+            totals.binary_policy_credit[generation] = totals.binary_policy_credit[generation]
+                .checked_add(lease.policy_credited_words)
+                .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow {
+                    generation: lease.generation,
+                })?;
+            totals.binary_policy_charge[generation] = totals.binary_policy_charge[generation]
+                .checked_add(lease.policy_charge_words())
+                .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow {
+                    generation: lease.generation,
+                })?;
+            if slot.age == HeapObjectAge::Survivor {
+                totals.young_binary_policy_survivors = totals
+                    .young_binary_policy_survivors
                     .checked_add(lease.policy_charge_words())
                     .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow {
-                        generation: lease.generation,
+                        generation: BinaryLeaseGeneration::Young,
                     })?;
-                if slot.age == HeapObjectAge::Survivor {
-                    totals.young_binary_policy_survivors = totals
-                        .young_binary_policy_survivors
-                        .checked_add(lease.policy_charge_words())
-                        .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow {
-                            generation: BinaryLeaseGeneration::Young,
-                        })?;
-                }
+            }
+            fold_binary_lease_charge(
+                lease.generation,
+                lease.retained_words(),
+                1,
+                &mut totals.binary_vheap,
+            )?;
+            if slot.age == HeapObjectAge::Survivor {
                 fold_binary_lease_charge(
-                    lease.generation,
+                    BinaryLeaseGeneration::Young,
                     lease.retained_words(),
                     1,
-                    &mut totals.binary_vheap,
+                    &mut totals.young_binary_survivors,
                 )?;
-                if slot.age == HeapObjectAge::Survivor {
-                    fold_binary_lease_charge(
-                        BinaryLeaseGeneration::Young,
-                        lease.retained_words(),
-                        1,
-                        &mut totals.young_binary_survivors,
-                    )?;
-                }
             }
         }
     }
@@ -5189,20 +5181,17 @@ fn untraced_attached_binary_credit(
                     index,
                     record: ColdRecord::BinaryLease(lease),
                 } = allocation
+                    && traced.cold_mark(index) == 0
+                    && seen.insert(index)
+                    && !lease.borrowed_immutable
+                    && lease.purpose != BinaryLeasePurpose::TemporaryInline
                 {
-                    if traced.cold_mark(index) == 0
-                        && seen.insert(index)
-                        && !lease.borrowed_immutable
-                        && lease.purpose != BinaryLeasePurpose::TemporaryInline
-                    {
-                        let generation =
-                            usize::from(lease.generation == BinaryLeaseGeneration::Old);
-                        credit[generation] = credit[generation]
-                            .checked_add(lease.policy_credited_words)
-                            .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow {
-                                generation: lease.generation,
-                            })?;
-                    }
+                    let generation = usize::from(lease.generation == BinaryLeaseGeneration::Old);
+                    credit[generation] = credit[generation]
+                        .checked_add(lease.policy_credited_words)
+                        .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow {
+                            generation: lease.generation,
+                        })?;
                 }
                 Ok(())
             },

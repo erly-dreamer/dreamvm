@@ -16872,6 +16872,10 @@ fn qualify_term_build_binary_view_source_with_loan(
     )
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "source qualification retains the exact root and window facts"
+)]
 fn qualify_term_build_binary_view_source(
     source: &LiveB5Source<'_>,
     plan: &PreparedTermBuild,

@@ -9076,7 +9076,7 @@ fn ordinary_detach_transports_area_provenance_to_a_fresh_binding() {
         };
         let previous_area = {
             let source = LiveB5Source::open(&original).unwrap();
-            let area = match root.decode().unwrap() {
+            match root.decode().unwrap() {
                 DecodedExecutionWord::External(reference) => {
                     let (_, area) = source
                         .literal_area_binding(reference, RelocationWordLocation::Root(0))
@@ -9089,8 +9089,7 @@ fn ordinary_detach_transports_area_provenance_to_a_fresh_binding() {
                 }
                 DecodedExecutionWord::Direct(_) => None,
                 _ => panic!("the selected literal root is direct or area-bound"),
-            };
-            area
+            }
         };
         assert_eq!(
             previous_area.is_some(),
