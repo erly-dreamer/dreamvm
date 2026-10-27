@@ -1503,6 +1503,26 @@ impl Scheduler {
             }
         }
 
+        if self.kernel.has_pending_gc_purpose(pid)
+            && self.kernel.resident_execution_kind(pid)
+                == Some(crate::resident_store::ResidentExecutionKind::RustHost)
+        {
+            let terminal = self.kernel.resident_has_staged_high_priority_signal(pid)
+                || self.kernel.with_resident(pid, |process| {
+                    process.has_high_priority_signal() || process.has_pending_fatal_exit()
+                }).unwrap_or(false);
+            if !terminal {
+                let (progressed, exits, retry) = self.kernel.drive_rust_host_with_ports(
+                    pid, |_, _, _| {}, Some(&mut self.io.port_table),
+                );
+                for (pid, reason) in exits {
+                    self.terminate_process_immediately(&pid, reason);
+                }
+                *service_progress |= progressed;
+                return !retry && !self.kernel.has_pending_gc_purpose(pid);
+            }
+        }
+
         if self.kernel.has_pending_gc_purpose(pid) {
             // This task already owns a GC continuation. Fold the canonical
             // signal prefix, including fatal cancellation,
@@ -2494,7 +2514,7 @@ impl Scheduler {
                     == Some(crate::resident_store::ResidentExecutionKind::RustHost)
                 {
                     self.kernel
-                        .complete_rust_host_persistent_literal_release(pid)
+                        .complete_rust_host_persistent_literal_release_with_ports(pid, Some(&mut self.io.port_table))
                         .unwrap_or(false)
                 } else if self.kernel.resident_execution_kind(pid)
                     == Some(crate::resident_store::ResidentExecutionKind::Taskless)
@@ -2648,9 +2668,9 @@ impl Scheduler {
                 let ledger = &mut self.drive_ledger;
                 let (progressed, fatal_exits, retry) = self
                     .kernel
-                    .drive_rust_host_with(pid, |kind, messages, elapsed| {
+                    .drive_rust_host_with_ports(pid, |kind, messages, elapsed| {
                         ledger.record_driver(kind, messages, elapsed)
-                    });
+                    }, Some(&mut self.io.port_table));
                 ledger.record_pass(started.elapsed());
                 for (pid, reason) in fatal_exits {
                     self.terminate_process_immediately(&pid, reason);
@@ -2863,7 +2883,7 @@ impl Scheduler {
                 == Some(crate::resident_store::ResidentExecutionKind::RustHost)
             {
                 self.kernel
-                    .complete_rust_host_persistent_literal_release(pid)
+                    .complete_rust_host_persistent_literal_release_with_ports(pid, Some(&mut self.io.port_table))
                     .unwrap_or(false)
             } else if self.kernel.resident_execution_kind(pid)
                 == Some(crate::resident_store::ResidentExecutionKind::Taskless)

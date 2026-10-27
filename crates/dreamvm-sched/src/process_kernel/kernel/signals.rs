@@ -825,7 +825,7 @@ impl ProcessKernel {
         if self.resident_execution_kind(pid) == Some(ResidentExecutionKind::RustHost)
             && self.host_attachments.active_identity(pid).is_some()
         {
-            return self.complete_rust_host_persistent_literal_release(pid);
+            return self.complete_rust_host_persistent_literal_release_with_ports(pid, ports);
         }
         debug_assert_ne!(
             self.resident_execution_kind(pid),

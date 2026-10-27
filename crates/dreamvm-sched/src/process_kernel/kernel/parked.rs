@@ -2003,6 +2003,19 @@ impl ProcessKernel {
         let Some((directory, key)) = self.host_attachments.active_identity(pid) else {
             return Err(SelectedSystemTaskService::Retry);
         };
+        if self.has_pending_gc_purpose(pid) {
+            let same_purpose = self
+                .with_gc_seat(pid, |seat| {
+                    matches!(seat.as_ref().and_then(|seat| seat[0].as_ref()),
+                    Some(PendingGc::SystemTask(pending)) if
+                        matches!((&pending.purpose, literal_release),
+                            (Purpose::NativeLiteralRelease, true) | (Purpose::NativeHost, false)))
+                })
+                .unwrap_or(false);
+            if !same_purpose {
+                return Err(SelectedSystemTaskService::Retry);
+            }
+        }
         if !self.has_pending_gc_purpose(pid) {
             let vm_present = self.vm_registries.is_some();
             let Ok((state, residents, _native_owner)) = self.split_rust_host_gc_owner(
@@ -2019,8 +2032,27 @@ impl ProcessKernel {
             let initialize = |process: &mut dreamvm_process::Process,
                               heap: dreamvm_gc::ProcessTermScope<'_>,
                               _store| {
+                if process.has_deferred_message_builders()
+                    || matches!(
+                        process.status,
+                        ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                    )
+                    || (!literal_release
+                        && (process.inbox.message_len() != 0
+                            || process.ready_persistent_literal_release().is_some()))
+                {
+                    return Some(None);
+                }
                 let mode = process.flags.gc_request?;
-                let kind = dreamvm_term::RegionSetCollectionKind::Full;
+                let observation = heap.observation();
+                let kind = if !literal_release
+                    && mode == dreamvm_process::GcRequest::Minor
+                    && observation.minor_gcs < observation.max_minor_gcs
+                {
+                    dreamvm_term::RegionSetCollectionKind::Minor
+                } else {
+                    dreamvm_term::RegionSetCollectionKind::Full
+                };
                 let request = dreamvm_gc::ProcessRegionCollectionRequest {
                     kind,
                     min_heap_size: process.flags.min_heap_size,
