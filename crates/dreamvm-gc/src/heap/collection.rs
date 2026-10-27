@@ -1013,6 +1013,62 @@ impl ProcessTermScope<'_> {
             ProcessRegionCollectionFailure<InventoryError>,
         ),
     > {
+        self.collect_region_roots_with_admission_inner(lease, Some(capability), phase, build)
+    }
+
+    /// Prepare or resume a collection for a taskless root inventory.
+    ///
+    /// # Errors
+    /// Returns the unchanged phase with its inventory or collection refusal.
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity, clippy::result_large_err)]
+    pub fn collect_region_roots_with_admission<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        phase: ProcessRegionCollectionAdmission,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (
+                Rootset<'roots>,
+                ProcessRegionPostCollection<'roots>,
+                Option<RegionSetCollectionRootRange>,
+            ),
+            InventoryError,
+        >,
+    ) -> Result<
+        ProcessRegionCollectionOutcome,
+        (
+            ProcessRegionCollectionAdmission,
+            ProcessRegionCollectionFailure<InventoryError>,
+        ),
+    > {
+        self.collect_region_roots_with_admission_inner(lease, None, phase, build)
+    }
+
+    #[allow(clippy::type_complexity, clippy::result_large_err)]
+    fn collect_region_roots_with_admission_inner<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        capability: Option<&dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>>,
+        phase: ProcessRegionCollectionAdmission,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (
+                Rootset<'roots>,
+                ProcessRegionPostCollection<'roots>,
+                Option<RegionSetCollectionRootRange>,
+            ),
+            InventoryError,
+        >,
+    ) -> Result<
+        ProcessRegionCollectionOutcome,
+        (
+            ProcessRegionCollectionAdmission,
+            ProcessRegionCollectionFailure<InventoryError>,
+        ),
+    > {
         if self.is_encode_fenced() {
             return Err((
                 phase,
@@ -1039,7 +1095,7 @@ impl ProcessTermScope<'_> {
                 &mut roots,
                 post_collection,
                 excluded_roots,
-                Some(capability),
+                capability,
             )
         })
         .map_err(|(phase, error)| (phase, ProcessRegionCollectionFailure::Collection(error)))

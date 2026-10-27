@@ -1820,47 +1820,52 @@ impl ProcessKernel {
             return SelectedSystemTaskService::Retry;
         };
         let gc_count = pending_gc.len();
-        let prepared = lease.with_taskless_gc_scope(|process, mut heap_scope, store_roots| {
+        let prepared = lease.with_taskless_gc_scope(|process, mut heap_scope, mut store_roots| {
             let collection = if pending_gc.is_empty() {
                 Some((None, false))
             } else {
                 let mode = process.take_gc_request()?;
                 let min_heap_size = process.flags.min_heap_size;
                 let message_queue_data_off_heap = process.flags.message_queue_data_off_heap;
-                let kind = match mode {
-                    dreamvm_process::GcRequest::Minor
-                        if !heap_scope.observation().minor_escalates
-                            && !dreamvm_gc::minor_collection_exceeds_old_space(
-                                heap_scope.collection_heap_words(),
-                                heap_scope.observation().max_heap_old_limit,
-                            ) =>
-                    {
-                        dreamvm_term::RegionSetCollectionKind::Minor
-                    }
-                    dreamvm_process::GcRequest::Minor | dreamvm_process::GcRequest::Major => {
-                        dreamvm_term::RegionSetCollectionKind::Full
-                    }
+                let observation = heap_scope.observation();
+                let kind = if mode == dreamvm_process::GcRequest::Minor
+                    && observation.minor_gcs < observation.max_minor_gcs
+                {
+                    dreamvm_term::RegionSetCollectionKind::Minor
+                } else {
+                    dreamvm_term::RegionSetCollectionKind::Full
                 };
-                let plan = RootCountPlan::taskless(process);
-                let authorities = TasklessResidentRootAuthorities {
-                    state: state.gc_root_authorities(),
-                    store: store_roots,
-                };
-                let scope = RootScope::split_taskless(
-                    process,
-                    authorities,
-                    TasklessNativeOwnerAuthority {
-                        absence: absence.reborrow(),
+                let request = dreamvm_gc::ProcessRegionCollectionRequest {
+                    kind,
+                    min_heap_size,
+                    capacity: dreamvm_gc::ProcessRegionCollectionCapacity::default(),
+                    max_heap: dreamvm_gc::ProcessRegionMaxHeapPolicy {
+                        limit: None,
+                        kill: false,
+                        include_shared_binaries: false,
+                        off_heap_mailbox: message_queue_data_off_heap,
+                        check_minor_before_full: false,
                     },
-                );
-                let inventory = RunningRootInventory::new(scope, plan);
-                let mut retained_zero_roots = None;
-                let commit = match heap_scope
-                    .collect_with_region_root_inventory_and_max_heap_semantics(
+                };
+                let mut phase = dreamvm_gc::ProcessRegionCollectionAdmission::Prepare(request);
+                let commit = loop {
+                    let plan = RootCountPlan::taskless(process);
+                    let authorities = TasklessResidentRootAuthorities {
+                        state: state.gc_root_authorities(),
+                        store: store_roots.reborrow(),
+                    };
+                    let scope = RootScope::split_taskless(
+                        process,
+                        authorities,
+                        TasklessNativeOwnerAuthority {
+                            absence: absence.reborrow(),
+                        },
+                    );
+                    let inventory = RunningRootInventory::new(scope, plan);
+                    let mut retained_zero_roots = None;
+                    let outcome = heap_scope.collect_region_roots_with_admission(
                         term_lease,
-                        kind,
-                        min_heap_size,
-                        dreamvm_gc::ProcessRegionCollectionCapacity::default(),
+                        phase,
                         |admission| {
                             let inventory = inventory.admit(admission)?;
                             let excluded_roots = message_queue_data_off_heap
@@ -1874,14 +1879,21 @@ impl ProcessKernel {
                                 excluded_roots,
                             ))
                         },
-                    ) {
-                    Ok(commit) => commit,
-                    Err(_) => {
-                        process.request_gc(mode);
-                        return None;
+                    );
+                    drop(retained_zero_roots);
+                    match outcome {
+                        Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Completed(commit)) => {
+                            break commit;
+                        }
+                        Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Deferred(deferred)) => {
+                            phase = dreamvm_gc::ProcessRegionCollectionAdmission::Resume(deferred);
+                        }
+                        Err(_) => {
+                            process.request_gc(mode);
+                            return None;
+                        }
                     }
                 };
-                drop(retained_zero_roots);
                 let scaled = (commit.reduction_cost as u64).saturating_mul(
                     dreamvm_interp::LatencyPolicy::COST_MULTIPLIER_NUMERATOR as u64,
                 ) / dreamvm_interp::LatencyPolicy::COST_MULTIPLIER_DENOMINATOR as u64;
