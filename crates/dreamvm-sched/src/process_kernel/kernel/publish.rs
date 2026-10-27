@@ -1752,11 +1752,16 @@ impl ProcessKernel {
                             .inbox
                             .publish_reserved_messages(reservation, output);
                         let target = resident.process().pid.clone();
+                        let pending_gc = resident
+                            .pending_gc
+                            .as_ref()
+                            .is_some_and(|seat| seat[0].is_some());
                         let (wake, disposition) = ResidentCallbackContext::classify_delivery_wake(
                             kind,
                             resident.process_mut(),
                             true,
                             Some(task),
+                            pending_gc,
                         );
                         Transaction::Published {
                             outcome: ResidentMailboxPublicationOutcome {
@@ -1855,7 +1860,7 @@ impl ProcessKernel {
                         process.inbox.publish_reserved_messages(reservation, output);
                         let target = process.pid.clone();
                         let (wake, disposition) = ResidentCallbackContext::classify_delivery_wake(
-                            kind, process, true, None,
+                            kind, process, true, None, false,
                         );
                         Transaction::Published {
                             outcome: ResidentMailboxPublicationOutcome {
@@ -2560,11 +2565,16 @@ impl ProcessKernel {
                     .publish_reserved_messages(reservation, output);
                 drop(literal_area_admissions);
                 let target = resident.process().pid.clone();
+                let pending_gc = resident
+                    .pending_gc
+                    .as_ref()
+                    .is_some_and(|seat| seat[0].is_some());
                 let (wake, disposition) = ResidentCallbackContext::classify_delivery_wake(
                     kind,
                     resident.process_mut(),
                     true,
                     Some(task),
+                    pending_gc,
                 );
                 Transaction::Installed {
                     target,
@@ -2904,11 +2914,16 @@ impl ProcessKernel {
                                 .process_mut()
                                 .install_selected_receive_trace_holder(receive_trace);
                         }
+                        let pending_gc = resident
+                            .pending_gc
+                            .as_ref()
+                            .is_some_and(|seat| seat[0].is_some());
                         let (wake, disposition) = ResidentCallbackContext::classify_delivery_wake(
                             kind,
                             resident.process_mut(),
                             wake_target,
                             Some(task),
+                            pending_gc,
                         );
                         Ok((
                             ResidentMailboxPublicationOutcome {
@@ -3085,6 +3100,7 @@ impl ProcessKernel {
                             process,
                             wake_target,
                             None,
+                            false,
                         );
                         Ok((
                             ResidentMailboxPublicationOutcome {

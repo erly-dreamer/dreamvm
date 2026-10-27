@@ -3347,12 +3347,8 @@ impl ProcessKernel {
             if !terminal {
                 return false;
             }
-            self.with_beam_task_mut(resident_pid, |task| {
-                if let Some(pending) = task
-                    .pending_post_dispatch_gc
-                    .as_mut()
-                    .and_then(|seat| seat[0].as_mut())
-                {
+            self.with_gc_seat_mut(resident_pid, |seat| {
+                if let Some(pending) = seat.as_mut().and_then(|seat| seat[0].as_mut()) {
                     pending.cancel_source_for_terminal();
                 }
             });

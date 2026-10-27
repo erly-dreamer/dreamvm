@@ -6687,7 +6687,7 @@ impl Scheduler {
                             slot.pending_profile_events.restore_gc_retry_seat(seat);
                         }
                         selected_gc_start_trace.set(
-                            task.pending_post_dispatch_gc
+                            active_kernel.gc_seat()
                                 .as_ref()
                                 .and_then(|seat| seat[0].as_ref())
                                 .is_some_and(PendingGc::has_trace),
@@ -6966,8 +6966,7 @@ impl Scheduler {
                             || process.has_pending_fatal_exit()
                     };
                     if terminal_signal_pending
-                        && let Some(pending) = task
-                            .pending_post_dispatch_gc
+                        && let Some(pending) = active_kernel.gc_seat_mut()
                             .as_mut()
                             .and_then(|seat| seat[0].as_mut())
                     {
@@ -6975,15 +6974,13 @@ impl Scheduler {
                     }
                     running_slot.drain_high_priority_signals_before_dispatch =
                         terminal_signal_pending;
-                    let gc_source_frozen = task
-                        .pending_post_dispatch_gc
+                    let gc_source_frozen = active_kernel.gc_seat()
                         .as_ref()
                         .and_then(|seat| seat[0].as_ref())
                         .is_some_and(PendingGc::freezes_source);
                     if gc_source_frozen
                         && !terminal_signal_pending
-                        && task
-                            .pending_post_dispatch_gc
+                        && active_kernel.gc_seat()
                             .as_ref()
                             .and_then(|seat| seat[0].as_ref())
                             .is_some_and(|pending| matches!(pending, PendingGc::SystemTask(_)))
@@ -7054,7 +7051,7 @@ impl Scheduler {
                         selected_signal_service.replace(Some(erl_pid.clone()));
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
-                    let gc_purpose_live = task.has_pending_gc_purpose();
+                    let gc_purpose_live = active_kernel.gc_seat().as_ref().is_some_and(|seat| seat[0].is_some());
                     if gc_purpose_live && terminal_signal_pending {
                         let process = active_kernel.process_mut();
                         process.status = ProcessStatus::Waiting;
@@ -7262,8 +7259,7 @@ impl Scheduler {
                     // Service resumes the original logical allowance. A retained
                     // post-dispatch GC finishes that original outcome before any
                     // later executable entry can open another turn.
-                    let completing_gc = task
-                        .pending_post_dispatch_gc
+                    let completing_gc = active_kernel.gc_seat()
                         .as_ref()
                         .and_then(|seat| seat[0].as_ref())
                         .and_then(PendingGc::post_dispatch)
@@ -7454,7 +7450,7 @@ impl Scheduler {
                 // Consecutive yielded BIF slices that charged no reduction.
                 let mut uncharged_yielded_slices = 0_u32;
 
-                gc_retry_seat = Some(match task.pending_post_dispatch_gc.take() {
+                gc_retry_seat = Some(match active_kernel.gc_seat_mut().take() {
                     Some(seat) => seat,
                     None => match slot.pending_profile_events.take_gc_retry_seat() {
                         Ok(seat) => seat,
@@ -11565,7 +11561,7 @@ impl Scheduler {
                                 start_info,
                                 gc_phase,
                             );
-                            task.pending_post_dispatch_gc = gc_retry_seat.take();
+                            *active_kernel.gc_seat_mut() = gc_retry_seat.take();
                             task.pending_schedule_in =
                                 Some(active_kernel.schedule_directory_generation());
                             schedule_trace_armed = false;
@@ -12585,7 +12581,7 @@ impl Scheduler {
                     on_load_terminal_effect.replace(Some(effect));
                 }
                 selected_gc_start_trace.set(
-                    task.pending_post_dispatch_gc
+                    active_kernel.gc_seat()
                         .as_ref()
                         .and_then(|seat| seat[0].as_ref())
                         .is_some_and(PendingGc::has_trace),
@@ -15564,7 +15560,7 @@ mod suspended_signal_service_tests {
                         resident.process_mut().request_gc(GcRequest::Major);
                         // Resume the real post-dispatch collection owner without
                         // executing another instruction from the loaded fixture.
-                        task.pending_post_dispatch_gc = Some(Box::new([Some(
+                        *resident.pending_gc = Some(Box::new([Some(
                             PendingGc::PostDispatch(PendingPostDispatchGc {
                                 generation: resident.directory_generation(),
                                 result: Some(Err(InterpError::InstructionService {
@@ -15758,12 +15754,9 @@ mod suspended_signal_service_tests {
                                 .current_spent(task.interp.current_slot_reductions()),
                             0
                         );
-                        assert!(
-                            !task.has_pending_gc_purpose(),
-                            "the system collector retires its original purpose"
-                        );
                     })
                     .unwrap();
+                assert!(!sched.kernel.has_pending_gc_purpose(&target));
                 assert_eq!(
                     sched
                         .kernel
@@ -15932,7 +15925,7 @@ mod suspended_signal_service_tests {
             lease.prevalidate_gc_root_scope().unwrap();
             lease
                 .with_active_beam(|scope| {
-                    let (task, heap, _store, resident) = scope.into_parts();
+                    let (task, heap, _store, mut resident) = scope.into_parts();
                     let before = heap.gc_info_observation();
                     let process = resident.process();
                     let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
@@ -15976,9 +15969,8 @@ mod suspended_signal_service_tests {
                             check_minor_before_full: true,
                         },
                     };
-                    assert!(!task.has_pending_gc_purpose());
-                    let mut seat = task
-                        .pending_post_dispatch_gc
+                    assert!(!resident.pending_gc.as_ref().is_some_and(|seat| seat[0].is_some()));
+                    let mut seat = resident.pending_gc
                         .take()
                         .unwrap_or_else(|| Box::new([None]));
                     assert!(seat[0].is_none(), "the test starts with an empty GC seat");
@@ -16001,7 +15993,7 @@ mod suspended_signal_service_tests {
                         start_info,
                         Some(PendingSelectedGcPhase::CaptureStart(request)),
                     );
-                    task.pending_post_dispatch_gc = Some(seat);
+                    *resident.pending_gc = Some(seat);
                 })
                 .unwrap();
             lease.restore_origin().unwrap();
@@ -16043,10 +16035,9 @@ mod suspended_signal_service_tests {
             // Empty storage is pre-admitted capacity, not an active GC purpose.
             assert!(sched
                 .kernel
-                .with_beam_task_mut(&target, |task| {
-                    assert!(!task.has_pending_gc_purpose());
-                    assert!(task.pending_post_dispatch_gc.is_none());
-                    task.pending_post_dispatch_gc = Some(Box::new([None]));
+                .with_gc_seat_mut(&target, |seat| {
+                    assert!(seat.is_none());
+                    *seat = Some(Box::new([None]));
                 })
                 .is_some());
             let _ = sched.kernel.drain_selected_signals_with_progress(
@@ -16077,8 +16068,8 @@ mod suspended_signal_service_tests {
             }
             held = sched
                 .kernel
-                .with_beam_task(&target, |task| {
-                    let pending = task.pending_post_dispatch_gc.as_ref()?.first()?.as_ref()?;
+                .with_gc_seat(&target, |seat| {
+                    let pending = seat.as_ref()?.first()?.as_ref()?;
                     let (phase, trace) = match pending {
                         PendingGc::SystemTask(pending) => (&pending.phase, &pending.trace),
                         PendingGc::PostDispatch(pending) => match pending.state.as_ref()? {
@@ -16107,9 +16098,8 @@ mod suspended_signal_service_tests {
                 break;
             }
         }
-        let position = sched.kernel.with_beam_task(&target, |task| {
-            match task
-                .pending_post_dispatch_gc
+        let position = sched.kernel.with_gc_seat(&target, |seat| {
+            match seat
                 .as_ref()
                 .and_then(|seat| seat[0].as_ref())
             {

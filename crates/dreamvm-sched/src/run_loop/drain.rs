@@ -1469,10 +1469,7 @@ impl Scheduler {
             return !self.kernel.has_required_inbox_prefix(pid);
         }
 
-        if self
-            .kernel
-            .with_beam_task(pid, |task| task.has_pending_gc_purpose())
-            .unwrap_or(false)
+        if self.kernel.has_pending_gc_purpose(pid)
         {
             // This task already owns a GC continuation. Fold the canonical
             // signal prefix, including fatal cancellation,
@@ -2102,9 +2099,9 @@ impl Scheduler {
         }
         if self
             .kernel
-            .with_beam_task(pid, |task| {
+            .with_gc_seat(pid, |seat| {
                 matches!(
-                    task.pending_post_dispatch_gc
+                    seat
                         .as_ref()
                         .and_then(|seat| seat[0].as_ref()),
                     Some(crate::run_loop::PendingGc::PostDispatch(_))
@@ -2120,8 +2117,8 @@ impl Scheduler {
             .unwrap_or(false);
         let literal_gc = self
             .kernel
-            .with_beam_task(pid, |task| {
-                task.pending_post_dispatch_gc
+            .with_gc_seat(pid, |seat| {
+                seat
                     .as_ref()
                     .and_then(|seat| seat[0].as_ref())
                     .is_some_and(crate::run_loop::PendingGc::is_literal_release)
@@ -2130,9 +2127,8 @@ impl Scheduler {
         if pending_gc || literal_gc {
             let requested = self
                 .kernel
-                .with_beam_task(pid, |task| {
-                    match task
-                        .pending_post_dispatch_gc
+                .with_gc_seat(pid, |seat| {
+                    match seat
                         .as_ref()
                         .and_then(|seat| seat[0].as_ref())
                     {

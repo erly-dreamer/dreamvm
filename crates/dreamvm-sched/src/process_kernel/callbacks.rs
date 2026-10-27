@@ -1577,6 +1577,7 @@ impl ResidentCallbackContext<'_, '_> {
         process: &mut dreamvm_process::Process,
         wake_target: bool,
         task: Option<&crate::Task>,
+        pending_gc: bool,
     ) -> (ResidentDeliveryWake, PeerDisposition) {
         if !wake_target {
             return (ResidentDeliveryWake::None, PeerDisposition::Restore);
@@ -1587,7 +1588,7 @@ impl ResidentCallbackContext<'_, '_> {
         if kind == ResidentExecutionKind::Beam
             && process.flags.is_fiber
             && process.status == ProcessStatus::Runnable
-            && task.is_some_and(crate::Task::has_pending_fiber_slot_work)
+            && (pending_gc || task.is_some_and(crate::Task::has_pending_fiber_slot_work))
         {
             return (ResidentDeliveryWake::Owner, PeerDisposition::Restore);
         }

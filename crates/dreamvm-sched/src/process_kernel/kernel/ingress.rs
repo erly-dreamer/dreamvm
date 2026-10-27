@@ -366,12 +366,8 @@ impl ProcessKernel {
             // The staged high-priority scalar certifies a direct kill without
             // importing its prefix. Discard only marks now; the original
             // terminal owner retires the same trace after its heap loan ends.
-            self.with_beam_task_mut(target, |task| {
-                if let Some(pending) = task
-                    .pending_post_dispatch_gc
-                    .as_mut()
-                    .and_then(|seat| seat[0].as_mut())
-                {
+            self.with_gc_seat_mut(target, |seat| {
+                if let Some(pending) = seat.as_mut().and_then(|seat| seat[0].as_mut()) {
                     pending.cancel_source_for_terminal();
                 }
             });

@@ -940,8 +940,8 @@ impl ProcessKernel {
         port_table: &mut dreamvm_port::PortTable,
     ) -> Option<Result<(usize, std::thread::Result<()>), ()>> {
         let capture = self
-            .with_beam_task(pid, |task| {
-                let pending = task.pending_post_dispatch_gc.as_ref()?[0].as_ref()?;
+            .with_gc_seat(pid, |seat| {
+                let pending = seat.as_ref()?[0].as_ref()?;
                 pending
                     .trace_capture()
                     .map(|(request, info)| (pending.generation(), request, info))
@@ -963,9 +963,8 @@ impl ProcessKernel {
                 Ok(trace) => trace,
                 Err(()) => return Some(Err(())),
             };
-            self.with_beam_task_mut(pid, |task| {
-                let pending = task
-                    .pending_post_dispatch_gc
+            self.with_gc_seat_mut(pid, |seat| {
+                let pending = seat
                     .as_mut()
                     .and_then(|seat| seat[0].as_mut())
                     .expect("original trace capture retains its GC purpose");
@@ -986,15 +985,14 @@ impl ProcessKernel {
             })
             .expect("original trace capture returns to its exact task");
         }
-        let (generation, mut event) = self.with_beam_task_mut(pid, |task| {
-            let pending = task.pending_post_dispatch_gc.as_mut()?[0].as_mut()?;
+        let (generation, mut event) = self.with_gc_seat_mut(pid, |seat| {
+            let pending = seat.as_mut()?[0].as_mut()?;
             let generation = pending.generation();
             Some((generation, pending.trace_mut()?.take()?))
         })??;
         let outcome = self.publish_gc_trace(port_table, &mut event);
-        let restored = self.with_beam_task_mut(pid, |task| {
-            let pending = task
-                .pending_post_dispatch_gc
+        let restored = self.with_gc_seat_mut(pid, |seat| {
+            let pending = seat
                 .as_mut()
                 .and_then(|seat| seat[0].as_mut())
                 .expect("postlease callbacks retain the precollection task purpose");

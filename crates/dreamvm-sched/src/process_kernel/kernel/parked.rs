@@ -1635,9 +1635,7 @@ impl ProcessKernel {
         // Fold later GC signals without changing the collection already
         // retained by this exact task. Continue folding so fatal signals behind
         // the request can still retire the same owner and its pending replies.
-        let gc_purpose_live = self
-            .with_beam_task(pid, |task| task.has_pending_gc_purpose())
-            .unwrap_or(false);
+        let gc_purpose_live = self.has_pending_gc_purpose(pid);
         let defer_collection =
             gc_purpose_live && matches!(kind, SystemTaskKind::GarbageCollect { .. });
         let accepted = self
@@ -2780,11 +2778,9 @@ impl ProcessKernel {
             PendingSystemTaskGcPurpose as Purpose,
         };
         if self
-            .with_beam_task(pid, |task| {
+            .with_gc_seat(pid, |seat| {
                 matches!(
-                    task.pending_post_dispatch_gc
-                        .as_ref()
-                        .and_then(|seat| seat[0].as_ref()),
+                    seat.as_ref().and_then(|seat| seat[0].as_ref()),
                     Some(PendingGc::PostDispatch(_))
                 )
             })
@@ -2795,18 +2791,15 @@ impl ProcessKernel {
             return Ok(None);
         }
         let vm = self.vm_registries.clone();
-        if !self
-            .with_beam_task(pid, |task| task.has_pending_gc_purpose())
-            .unwrap_or(false)
-        {
+        if !self.has_pending_gc_purpose(pid) {
             // Keep an empty seat attached across service retries. Run-loop
             // admission may already have supplied it.
             let seat_ready = self
-                .with_beam_task_mut(pid, |task| {
-                    if task.has_pending_gc_purpose() {
+                .with_gc_seat_mut(pid, |original| {
+                    if original.as_ref().is_some_and(|seat| seat[0].is_some()) {
                         return false;
                     }
-                    if task.pending_post_dispatch_gc.is_some() {
+                    if original.is_some() {
                         return true;
                     }
                     let mut values = Vec::new();
@@ -2818,7 +2811,7 @@ impl ProcessKernel {
                         .into_boxed_slice()
                         .try_into()
                         .unwrap_or_else(|_| panic!("one admitted GC seat"));
-                    task.pending_post_dispatch_gc = Some(seat);
+                    *original = Some(seat);
                     true
                 })
                 .unwrap_or(false);
@@ -3129,13 +3122,12 @@ impl ProcessKernel {
                             },
                         ),
                     };
-                    let mut seat = task
-                        .pending_post_dispatch_gc
+                    let mut seat = resident.pending_gc
                         .take()
                         .expect("parked GC keeps its admitted seat through initialization");
                     assert!(seat[0].is_none(), "the admitted GC seat stays empty until commit");
                     seat[0] = Some(PendingGc::SystemTask(pending));
-                    task.pending_post_dispatch_gc = Some(seat);
+                    *resident.pending_gc = Some(seat);
                     Some(None)
                 })
                 .map_err(|_| TasklessGcBlock::NotBeam)?;
@@ -3171,8 +3163,8 @@ impl ProcessKernel {
                 }
             }
             let terminal = self
-                .with_beam_task(pid, |task| {
-                    let pending = task.pending_post_dispatch_gc.as_ref()?[0].as_ref()?;
+                .with_gc_seat(pid, |seat| {
+                    let pending = seat.as_ref()?[0].as_ref()?;
                     let PendingGc::SystemTask(pending) = pending else {
                         return None;
                     };
@@ -3240,9 +3232,7 @@ impl ProcessKernel {
                 };
                 // The move-only seat leaves the lexical BEAM loan before any
                 // frozen tracer State or callback source can retire.
-                let mut seat = self
-                    .with_beam_task_mut(pid, |task| task.pending_post_dispatch_gc.take())
-                    .flatten();
+                let mut seat = self.with_gc_seat_mut(pid, |seat| seat.take()).flatten();
                 if let Some(trace) = seat
                     .as_mut()
                     .and_then(|seat| seat[0].as_mut())
@@ -3286,8 +3276,7 @@ impl ProcessKernel {
             let progress = lease
                 .with_active_beam(|scope| {
                     let (task, mut heap, store, mut resident) = scope.into_parts();
-                    let mut seat = task
-                        .pending_post_dispatch_gc
+                    let mut seat = resident.pending_gc
                         .take()
                         .expect("original GC purpose");
                     let Some(PendingGc::SystemTask(pending)) = seat[0].as_mut() else {
@@ -3307,7 +3296,7 @@ impl ProcessKernel {
                                 dreamvm_process::ExitStatusReason { is_normal: false },
                             );
                             pending.phase = Some(Phase::Refused);
-                            task.pending_post_dispatch_gc = Some(seat);
+                            *resident.pending_gc = Some(seat);
                             return Some(None);
                         }
                         Phase::Max(deferred) if deferred.stage == dreamvm_gc::ProcessRegionCollectionAdmissionStage::MinorBeforeFull => {
@@ -3316,7 +3305,7 @@ impl ProcessKernel {
                             info.values[1] = info.values[1].saturating_add(deferred.admission.extra_old_words);
                             if let Some(trace) = &mut pending.trace { trace.finish_collection(info); }
                             pending.phase = Some(Phase::MinorEnd(deferred));
-                            task.pending_post_dispatch_gc = Some(seat);
+                            *resident.pending_gc = Some(seat);
                             return Some(None);
                         }
                         Phase::MinorEnd(deferred) => {
@@ -3326,7 +3315,7 @@ impl ProcessKernel {
                                 trace.start_major_collection(info);
                             }
                             pending.phase = Some(Phase::MajorStart(deferred));
-                            task.pending_post_dispatch_gc = Some(seat);
+                            *resident.pending_gc = Some(seat);
                             return Some(None);
                         }
                         Phase::MajorStart(deferred) | Phase::Max(deferred) => dreamvm_gc::ProcessRegionCollectionAdmission::Resume(deferred),
@@ -3343,7 +3332,7 @@ impl ProcessKernel {
                     let Some(authority) = task.interp.current_dispatch_literal_semantic_authority()
                     else {
                         pending.phase = Some(Phase::Admission(admission));
-                        task.pending_post_dispatch_gc = Some(seat);
+                        *resident.pending_gc = Some(seat);
                         return None;
                     };
                     let off_heap = resident.process().flags.message_queue_data_off_heap;
@@ -3387,7 +3376,7 @@ impl ProcessKernel {
                     let stats = match outcome {
                         Err((admission, _)) => {
                             pending.phase = Some(Phase::Admission(admission));
-                            task.pending_post_dispatch_gc = Some(seat);
+                            *resident.pending_gc = Some(seat);
                             return None;
                         }
                         Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Deferred(deferred)) => {
@@ -3427,7 +3416,7 @@ impl ProcessKernel {
                             Some(commit.stats)
                         }
                     };
-                    task.pending_post_dispatch_gc = Some(seat);
+                    *resident.pending_gc = Some(seat);
                     Some(stats)
                 })
                 .map_err(|_| TasklessGcBlock::NotBeam)?;
@@ -3463,8 +3452,7 @@ impl ProcessKernel {
         let copied = lease
             .with_active_beam(|scope| {
                 let (task, mut heap, store, mut resident) = scope.into_parts();
-                let mut seat = task
-                    .pending_post_dispatch_gc
+                let mut seat = resident.pending_gc
                     .take()
                     .expect("the retained Major purpose");
                 let Some(PendingGc::SystemTask(pending)) = seat[0].as_mut() else {
@@ -3484,7 +3472,7 @@ impl ProcessKernel {
                         .as_ref()
                         .and_then(|request| request.release_gc_reductions())
                         .expect("a completed literal copy retains its original debit");
-                    task.pending_post_dispatch_gc = Some(seat);
+                    *resident.pending_gc = Some(seat);
                     return Some(ParkedLiteralCopyOutcome::Copied {
                         retirement_incident: false,
                         release_reductions,
@@ -3507,7 +3495,7 @@ impl ProcessKernel {
                         let Ok(admitted) =
                             heap.prepare_retired_literal_area_allocation(&source.source, policy)
                         else {
-                            task.pending_post_dispatch_gc = Some(seat);
+                            *resident.pending_gc = Some(seat);
                             return None;
                         };
                         *allocation = Some(admitted);
@@ -3532,7 +3520,7 @@ impl ProcessKernel {
                                     "max_heap_size limit reached"
                                 );
                             }
-                            task.pending_post_dispatch_gc = Some(seat);
+                            *resident.pending_gc = Some(seat);
                             return None;
                         }
                         admitted
@@ -3543,7 +3531,7 @@ impl ProcessKernel {
                         dreamvm_process::ExitStatusReason { is_normal: false },
                     );
                     pending.phase = Some(crate::run_loop::PendingSelectedGcPhase::Refused);
-                    task.pending_post_dispatch_gc = Some(seat);
+                    *resident.pending_gc = Some(seat);
                     return Some(ParkedLiteralCopyOutcome::Refused);
                 }
                 let root_plan = RootCountPlan::running(
@@ -3556,7 +3544,7 @@ impl ProcessKernel {
                 task.interp.seed_activated_dispatch_module(&task.module);
                 let Some(authority) = task.interp.current_dispatch_literal_semantic_authority()
                 else {
-                    task.pending_post_dispatch_gc = Some(seat);
+                    *resident.pending_gc = Some(seat);
                     return None;
                 };
                 let mut task_roots = task.split_gc_roots();
@@ -3621,7 +3609,7 @@ impl ProcessKernel {
                         "literal copy preserves the completed Major's mature source and complete roots: {failure:?}"
                     ),
                 };
-                task.pending_post_dispatch_gc = Some(seat);
+                *resident.pending_gc = Some(seat);
                 result
             })
             .map_err(|_| TasklessGcBlock::NotBeam)?;
@@ -3653,8 +3641,8 @@ impl ProcessKernel {
         let attempted = lease
             .with_active_beam(|scope| {
                 let (task, mut heap, store, mut resident) = scope.into_parts();
-                let mut seat = task
-                    .pending_post_dispatch_gc
+                let mut seat = resident
+                    .pending_gc
                     .take()
                     .expect("the retained literal system task owns its GC seat");
                 let Some(PendingGc::SystemTask(pending)) = seat[0].as_mut() else {
@@ -3674,7 +3662,7 @@ impl ProcessKernel {
                     "hibernate follows the committed literal relocation"
                 );
                 if let Some(reductions) = *hibernate_reductions {
-                    task.pending_post_dispatch_gc = Some(seat);
+                    *resident.pending_gc = Some(seat);
                     return Some((
                         None,
                         ParkedHibernateOutcome::Completed {
@@ -3721,7 +3709,7 @@ impl ProcessKernel {
                         resident.process_mut().status = ProcessStatus::Runnable;
                     }
                     *hibernate_reductions = Some(0);
-                    task.pending_post_dispatch_gc = Some(seat);
+                    *resident.pending_gc = Some(seat);
                     return Some((
                         None,
                         ParkedHibernateOutcome::Completed {
@@ -3789,7 +3777,7 @@ impl ProcessKernel {
                             crate::root_inventory::RootInventoryAdmissionError::Allocation,
                         ),
                     ) => {
-                        task.pending_post_dispatch_gc = Some(seat);
+                        *resident.pending_gc = Some(seat);
                         return None;
                     }
                     Err(failure) => {
@@ -3816,7 +3804,7 @@ impl ProcessKernel {
                     retirement_incident: commit.retirement_incident,
                 };
                 let stats = commit.stats;
-                task.pending_post_dispatch_gc = Some(seat);
+                *resident.pending_gc = Some(seat);
                 let woken_by_message = !resident.process().inbox.message_is_empty()
                     || resident.process().has_staged_message_arrival();
                 if process_status != ProcessStatus::Suspended {
