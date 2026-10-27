@@ -242,15 +242,7 @@ pub(crate) enum ResidentMapUpdateStage {
     PointQuery {
         selection: usize,
         candidate: usize,
-        overlay_candidates: usize,
-        base_candidates: usize,
-    },
-    PointInsertion {
-        selection: usize,
-        candidate: usize,
-        insertion: usize,
-        overlay_candidates: usize,
-        selected_base_candidate: Option<usize>,
+        candidate_count: usize,
     },
     DirectHamtLeafHash {
         selection: usize,
@@ -851,7 +843,7 @@ pub struct MapUpdateSettlementRequest {
 pub enum MapUpdateSettlementAction {
     /// Semantic work or source-free capacity admission requires another slice.
     Service { allocation_retry: bool },
-    /// One overlay candidate needs an inventoried resident key root.
+    /// One resident candidate needs an inventoried resident key root.
     NeedResidentSemanticRoot {
         admission: MapUpdateSemanticRootAdmission,
     },
@@ -3012,7 +3004,7 @@ impl ProcessImpl {
         {
             return Err(MapUpdateSettlementFailure::StaleRequest);
         }
-        let stage_overlay_source = match holder.stage {
+        let stage_source = match holder.stage {
             ResidentMapUpdateStage::Query { .. } => {
                 let ResidentMapUpdateOperandLocus::Resident(source_role) = holder.source else {
                     return Err(MapUpdateSettlementFailure::InvalidInstruction);
@@ -3020,7 +3012,6 @@ impl ProcessImpl {
                 Some(source_role)
             }
             ResidentMapUpdateStage::PointQuery { .. }
-            | ResidentMapUpdateStage::PointInsertion { .. }
             | ResidentMapUpdateStage::PointFlatQuery { .. }
             | ResidentMapUpdateStage::PointFlatInsertion { .. }
             | ResidentMapUpdateStage::PointFlatPromotionHash { .. }
@@ -3051,7 +3042,7 @@ impl ProcessImpl {
                         pair: active_candidate,
                         ..
                     } if active_candidate == candidate
-                ) && stage_overlay_source == Some(source_role)
+                ) && stage_source == Some(source_role)
                     && holder.resident_candidate_root.is_none()
             }
             None => true,
@@ -3284,7 +3275,6 @@ impl ProcessImpl {
                 Some(role)
             }
             ResidentMapUpdateStage::PointQuery { .. }
-            | ResidentMapUpdateStage::PointInsertion { .. }
             | ResidentMapUpdateStage::PointFlatQuery { .. }
             | ResidentMapUpdateStage::PointFlatInsertion { .. }
             | ResidentMapUpdateStage::PointFlatPromotionHash { .. }
@@ -3347,7 +3337,6 @@ impl ProcessImpl {
         let stage_candidate = match holder.stage {
             ResidentMapUpdateStage::Query { candidate, .. } => Some(candidate),
             ResidentMapUpdateStage::PointQuery { candidate, .. }
-            | ResidentMapUpdateStage::PointInsertion { candidate, .. }
             | ResidentMapUpdateStage::PointFlatInsertion { candidate, .. }
             | ResidentMapUpdateStage::DirectHamtCollisionOrder { candidate, .. }
             | ResidentMapUpdateStage::PointFlatPromotionHash {
@@ -5198,8 +5187,7 @@ impl ProcessImpl {
             holder.stage = ResidentMapUpdateStage::PointQuery {
                 selection,
                 candidate: 0,
-                overlay_candidates: 0,
-                base_candidates: receipt.candidate_count(),
+                candidate_count: receipt.candidate_count(),
             };
             return Ok(MapUpdateSettlementAction::Service {
                 allocation_retry: false,
@@ -5209,8 +5197,7 @@ impl ProcessImpl {
         if let ResidentMapUpdateStage::PointQuery {
             selection,
             candidate,
-            overlay_candidates: 0,
-            base_candidates,
+            candidate_count,
         } = stage
         {
             let (current_role, current, key_role, operation, receipt, base_semantic_len) = {
@@ -5226,7 +5213,7 @@ impl ProcessImpl {
                 if receipt.update_generation() != request.generation.get()
                     || receipt.source_role() != current_role
                     || receipt.hash() != hash
-                    || receipt.candidate_count() != base_candidates
+                    || receipt.candidate_count() != candidate_count
                 {
                     return Err(MapUpdateSettlementFailure::StaleRequest);
                 }
@@ -5245,10 +5232,10 @@ impl ProcessImpl {
                     base_semantic_len,
                 )
             };
-            if candidate > base_candidates {
+            if candidate > candidate_count {
                 return Err(MapUpdateSettlementFailure::InvalidInstruction);
             }
-            if candidate == base_candidates {
+            if candidate == candidate_count {
                 let holder = self
                     .resident_map_update
                     .as_mut()
@@ -5377,8 +5364,7 @@ impl ProcessImpl {
                         holder.stage = ResidentMapUpdateStage::PointQuery {
                             selection,
                             candidate: candidate + 1,
-                            overlay_candidates: 0,
-                            base_candidates,
+                            candidate_count,
                         };
                     }
                     Ok(MapUpdateSettlementAction::Service {
@@ -6442,7 +6428,7 @@ impl ProcessImpl {
     ///
     /// The interpreter owns plan, route, candidate, binding, and reduction
     /// progress. The scheduler receives only a fused semantic-root admission
-    /// when an overlay candidate must join the complete running inventory.
+    /// when a resident candidate must join the complete running inventory.
     #[doc(hidden)]
     pub fn start_or_resume_map_update_settlement(
         &mut self,
@@ -6762,8 +6748,7 @@ impl ProcessImpl {
                     self.map_update_point_ready()
                 };
             }
-            ResidentMapUpdateStage::PointInsertion { .. }
-            | ResidentMapUpdateStage::PointReady { .. } => {
+            ResidentMapUpdateStage::PointReady { .. } => {
                 return self.map_update_point_ready();
             }
             ResidentMapUpdateStage::DirectHamtLeafHash { .. }
@@ -7414,7 +7399,6 @@ impl ProcessImpl {
                 | ResidentMapUpdateStage::Grouping { .. }
                 | ResidentMapUpdateStage::Query { .. }
                 | ResidentMapUpdateStage::PointQuery { .. }
-                | ResidentMapUpdateStage::PointInsertion { .. }
                 | ResidentMapUpdateStage::PointFlatQuery { .. }
                 | ResidentMapUpdateStage::PointFlatInsertion { .. }
                 | ResidentMapUpdateStage::PointFlatPromotionHash { .. }
@@ -8138,7 +8122,6 @@ impl ProcessImpl {
                 | ResidentMapUpdateStage::DirectHamtLeafHash { .. }
                 | ResidentMapUpdateStage::DirectHamtCollisionOrder { .. }
                 | ResidentMapUpdateStage::PointQuery { .. }
-                | ResidentMapUpdateStage::PointInsertion { .. }
                 | ResidentMapUpdateStage::PointReady { .. }
         );
         let complete_stage = matches!(holder.stage, ResidentMapUpdateStage::PointsComplete);

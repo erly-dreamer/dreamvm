@@ -3990,7 +3990,7 @@ use dreamvm_process::yielding_roots::ResidentYieldingSemanticPair;
 /// semantic operation that includes a resident operand.
 ///
 /// The exact operand words and every descendant admitted by the existing
-/// rooted Hybrid protocol remain in this holder. The lower workspace retains
+/// rooted resident semantic protocol remain in this holder. The lower workspace retains
 /// only role ordinals and immutable semantic receipts. Collection rewrites the
 /// words through the interpreter root inventory, then refreshes every
 /// publication-relative identity without replaying completed semantic work.
