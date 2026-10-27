@@ -25,6 +25,8 @@ struct Probe {
     root_map_next_hash_calls: usize,
     root_route_calls: usize,
     root_equality_calls: usize,
+    #[cfg(feature = "test-observability")]
+    root_flat_merge_pending: usize,
     root_refuse_route_once: bool,
     root_semantic_calls: usize,
     root_snapshots: usize,
@@ -32,8 +34,6 @@ struct Probe {
     root_map_value_calls: usize,
     #[cfg(feature = "test-observability")]
     root_map_value_selections: usize,
-    #[cfg(feature = "test-observability")]
-    #[cfg(feature = "test-observability")]
     root_ordered_snapshots: usize,
     root_refuse_order_once: bool,
     subtract: Option<SubtractProbe>,
@@ -124,6 +124,16 @@ pub(super) fn observe_iterator_equality(destination: &RunningYieldingResumeDesti
         let mut probe = probe.borrow_mut();
         if probe.root_order_pid.as_ref() == Some(&destination.task.interp.pid) {
             probe.root_equality_calls += 1;
+        }
+    });
+}
+
+#[cfg(feature = "test-observability")]
+pub(super) fn observe_flat_merge_pending(destination: &RunningYieldingResumeDestination<'_, '_>) {
+    PROBE.with(|probe| {
+        let mut probe = probe.borrow_mut();
+        if probe.root_order_pid.as_ref() == Some(&destination.task.interp.pid) {
+            probe.root_flat_merge_pending += 1;
         }
     });
 }
@@ -877,6 +887,12 @@ fn real_ordered_map_point_query_survives_gc() {
 }
 
 #[cfg(feature = "test-observability")]
+#[test]
+fn real_flat_map_merge_reuse_survives_live_collection() {
+    check_map_root_operations(Some("flat_merge_gc"), false);
+}
+
+#[cfg(feature = "test-observability")]
 fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_once: bool) {
     let iterator = iterator_entry.is_some();
     let binary_pair = iterator_entry == Some("iterator_binary_pair");
@@ -887,6 +903,7 @@ fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_
         Some("iterator_routed_hybrid" | "iterator_nested_hybrid")
     );
     let ordered_point = iterator_entry == Some("iterator_ordered_point");
+    let flat_merge = iterator_entry == Some("flat_merge_gc");
     use erly_etf::Term;
     std::thread::Builder::new()
         .stack_size(crate::BEAM_INTERP_STACK_SIZE)
@@ -982,7 +999,9 @@ fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_
                     crate::RunResult::Yielded(pid) if pid == caller => {
                         let in_order = PROBE.with(|probe| {
                             let probe = probe.borrow();
-                            if ordered_point {
+                            if flat_merge {
+                                probe.root_flat_merge_pending > 1
+                            } else if ordered_point {
                                 probe.root_map_value_calls > probe.root_map_value_selections
                             } else if routed {
                                 probe.root_route_calls > 0
@@ -1095,7 +1114,9 @@ fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_
             PROBE.with(|probe| {
                 let probe = probe.borrow();
                 if iterator {
-                    if ordered_point {
+                    if flat_merge {
+                        assert!(probe.root_flat_merge_pending > 1);
+                    } else if ordered_point {
                         assert!(probe.root_map_value_calls > probe.root_map_value_selections);
                         assert_eq!(probe.root_map_value_selections, 4);
                     } else if routed {
@@ -1116,7 +1137,7 @@ fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_
                     if binary_pair {
                         assert!(probe.root_order_calls > 0);
                     }
-                    if !refuse_order_once && !ordered_point {
+                    if !refuse_order_once && !ordered_point && !flat_merge {
                         assert!(probe.root_order_calls > 0);
                     }
                 } else {

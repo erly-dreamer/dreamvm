@@ -8,7 +8,8 @@
 -export([run/0, compound_hash_iteration/0, iterator_nested_hybrid/0,
          iterator_binary_pair/0, iterator_routed_hybrid/0,
          iterator_receipts/0, enumeration_receipts/0, ordinary_receipts/0,
-         ordered_prefix_validation/0, iterator_ordered_point/0]).
+         ordered_prefix_validation/0, iterator_ordered_point/0,
+         flat_merge_gc/0]).
 
 run() ->
     %% Larger than DREAM's one-turn snapshot bound so the same fixture also
@@ -107,6 +108,19 @@ iterator_ordered_point() ->
     ExpectedReversed = lists:reverse(Expected),
     ExpectedReversed =
         receipt_drain_iterator(erts_internal:map_next(Wanted, Map, iterator), []),
+    true.
+
+%% The independently allocated compound keys keep merge comparison live
+%% across a scheduler collection while preserving the original right map.
+flat_merge_gc() ->
+    Key1 = lists:seq(1, 1000),
+    Key2 = lists:reverse(lists:reverse(Key1)),
+    Left = maps:from_list([{Key1, old}]),
+    Right = maps:from_list([{Key2, right}, {other, extra}]),
+    Result = maps:merge(Left, Right),
+    true = erts_debug:same(Result, Right),
+    right = maps:get(Key1, Result),
+    extra = maps:get(other, Result),
     true.
 
 ordered_point_key(I) ->

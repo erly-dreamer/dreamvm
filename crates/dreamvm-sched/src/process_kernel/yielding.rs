@@ -3275,7 +3275,11 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 self.task.interp.finish_resident_yielding_semantic_pair()?;
                 return Ok(Step::Reused);
             }
-            OwnerStep::Pending(step) => step,
+            OwnerStep::Pending(step) => {
+                #[cfg(all(test, feature = "beam", feature = "test-observability"))]
+                yielding_slice_tests::observe_flat_merge_pending(self);
+                step
+            }
         };
         let reservation = match step.progress {
             Progress::Pending { .. } => return Ok(Step::Pending),
