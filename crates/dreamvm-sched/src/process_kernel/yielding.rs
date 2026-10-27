@@ -3287,12 +3287,11 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         &mut self,
         map: dreamvm_error::YieldingRootId,
         run: &dreamvm_term::PreparedResidentMapIterationRun,
-        overlay: bool,
         member: usize,
     ) -> Result<dreamvm_error::YieldingMapSnapshotId, dreamvm_error::YieldingResumeFailure> {
         self.task
             .interp
-            .open_resident_yielding_map_iteration_entry(map, run, overlay, member)
+            .open_resident_yielding_map_iteration_entry(map, run, member)
     }
 
     fn install_canonical_map(

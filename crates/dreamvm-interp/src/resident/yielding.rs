@@ -4138,7 +4138,6 @@ impl ProcessImpl {
         &mut self,
         map: dreamvm_error::YieldingRootId,
         run: &dreamvm_term::PreparedResidentMapIterationRun,
-        overlay: bool,
         member: usize,
     ) -> Result<dreamvm_error::YieldingMapSnapshotId, dreamvm_error::YieldingResumeFailure> {
         use dreamvm_error::YieldingResumeFailure as Failure;
@@ -4156,7 +4155,6 @@ impl ProcessImpl {
             slot.generation.get(),
             0,
             run,
-            overlay,
             member,
         );
         if let Err(rejection) = configured {

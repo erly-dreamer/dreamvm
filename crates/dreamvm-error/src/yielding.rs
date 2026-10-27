@@ -1340,10 +1340,9 @@ pub trait YieldingResumeDestination {
         &mut self,
         map: YieldingRootId,
         run: &dreamvm_term::PreparedResidentMapIterationRun,
-        overlay: bool,
         member: usize,
     ) -> Result<YieldingMapSnapshotId, YieldingResumeFailure> {
-        let _ = (map, run, overlay, member);
+        let _ = (map, run, member);
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
@@ -2512,7 +2511,7 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.destination.select_map_value(map, key, target)
     }
 
-    /// Select one physical terminal of the retained map's base/overlay union.
+    /// Select one physical terminal of the retained map.
     ///
     /// The result distinguishes Flat storage, an invalid packed path and one
     /// checked run. No association has been imported or consumed.
@@ -2543,12 +2542,11 @@ impl<'resume> YieldingResumeContext<'resume> {
         &mut self,
         map: YieldingRootId,
         run: &dreamvm_term::PreparedResidentMapIterationRun,
-        overlay: bool,
         member: usize,
     ) -> Result<YieldingMapSnapshotId, YieldingResumeFailure> {
         self.require_active()?;
         self.destination
-            .open_map_iteration_entry(map, run, overlay, member)
+            .open_map_iteration_entry(map, run, member)
     }
 
     /// Replace one retained target with a canonical map.

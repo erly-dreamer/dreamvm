@@ -119,7 +119,7 @@ impl YieldingBifSeed for Seed {
             run_admit: 0,
             snapshot_map: None,
             batch: Vec::new(),
-            union_more: false,
+            run_more: false,
         }))
     }
 }
@@ -147,11 +147,11 @@ enum Phase {
     Tail,
     Emit,
     Finish,
-    UnionSelect,
-    UnionOpen,
-    UnionSnapshot,
-    UnionCollect,
-    UnionAdmit,
+    RunSelect,
+    RunOpen,
+    RunSnapshot,
+    RunCollect,
+    RunAdmit,
 }
 #[derive(Clone, Copy)]
 struct Row {
@@ -203,13 +203,13 @@ struct Next {
     run_admit: usize,
     snapshot_map: Option<YieldingRootId>,
     batch: Vec<Row>,
-    union_more: bool,
+    run_more: bool,
 }
 
 impl Next {
     fn has_more(&self) -> bool {
         if self.physical {
-            self.union_more
+            self.run_more
         } else {
             self.next_ordinal.is_some()
         }
@@ -341,8 +341,7 @@ impl YieldingBifContinuation for Next {
                         // Flat and retain the reconstruction below.
                         self.physical = matches!(
                             context.select_map_iteration_run(self.map, [0; 2], true)?,
-                            dreamvm_term::PreparedResidentMapIterationSelection::Run(run)
-                                if run.stored_hash().is_none()
+                            dreamvm_term::PreparedResidentMapIterationSelection::Run(_)
                         );
                     }
                     let allowance = self.allowance.expect("the original invocation has a grant");
@@ -421,10 +420,10 @@ impl YieldingBifContinuation for Next {
                     self.phase = if self.ordered {
                         Phase::ReverseKeys
                     } else if self.large && self.enumeration.is_none() {
-                        // Incremental map_next selects bounded union terminals.
+                        // Incremental map_next selects bounded collision terminals.
                         // Full keys/values enumeration uses its snapshot walk.
                         self.remaining = self.quota;
-                        Phase::UnionSelect
+                        Phase::RunSelect
                     } else {
                         Phase::Open
                     };
@@ -480,7 +479,7 @@ impl YieldingBifContinuation for Next {
                     self.path = self.reversed;
                     self.phase = Phase::NextKey;
                 }
-                Phase::UnionSelect => {
+                Phase::RunSelect => {
                     use dreamvm_term::PreparedResidentMapIterationSelection as Selection;
                     match context.select_map_iteration_run(self.map, self.path_digits, self.list)? {
                         Selection::Flat if !self.physical => {
@@ -490,10 +489,7 @@ impl YieldingBifContinuation for Next {
                         Selection::Flat => return Err(YieldingResumeFailure::BackendInvariant),
                         Selection::InvalidPath => return self.badarg(context),
                         Selection::Run(run) => {
-                            let count = run
-                                .base_len()
-                                .checked_add(run.overlay_len())
-                                .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                            let count = run.entry_count();
                             if count == 0 || run.member() >= count {
                                 return Err(YieldingResumeFailure::BackendInvariant);
                             }
@@ -504,13 +500,13 @@ impl YieldingBifContinuation for Next {
                             self.run = Some(run);
                             self.run_position = 0;
                             self.run_admit = 0;
-                            self.phase = Phase::UnionOpen;
+                            self.phase = Phase::RunOpen;
                         }
                     }
                 }
-                Phase::UnionOpen => {
+                Phase::RunOpen => {
                     let run = self.run.as_ref().unwrap();
-                    if self.run_position == run.base_len() + run.overlay_len() {
+                    if self.run_position == run.entry_count() {
                         if self.rows.len() > 1 {
                             // Physical insertion order can predate the exact
                             // retained-root comparator. Sort only this one
@@ -519,32 +515,25 @@ impl YieldingBifContinuation for Next {
                             self.heap_end = self.rows.len();
                             self.phase = Phase::Sort;
                         } else {
-                            self.phase = Phase::UnionAdmit;
+                            self.phase = Phase::RunAdmit;
                         }
                         continue;
                     }
                     if self.snapshot_map.is_none() {
                         self.snapshot_map = Some(context.retain_root(self.map)?);
                     }
-                    let overlay = self.run_position >= run.base_len();
-                    let member = if overlay {
-                        self.run_position - run.base_len()
-                    } else {
-                        self.run_position
-                    };
                     let snapshot = context.open_map_iteration_entry(
                         self.snapshot_map.unwrap(),
                         run,
-                        overlay,
-                        member,
+                        self.run_position,
                     )?;
                     // Opening transfers this separate seat. A refused open
                     // keeps it here, rather than retaining another on retry.
                     self.snapshot_map = None;
                     self.snapshot = Some(snapshot);
-                    self.phase = Phase::UnionSnapshot;
+                    self.phase = Phase::RunSnapshot;
                 }
-                Phase::UnionSnapshot => {
+                Phase::RunSnapshot => {
                     match context.advance_map_snapshot_batch(
                         self.snapshot.unwrap(),
                         self.entries,
@@ -558,12 +547,12 @@ impl YieldingBifContinuation for Next {
                             has_more: false,
                         } => {
                             self.snapshot = None;
-                            self.phase = Phase::UnionCollect;
+                            self.phase = Phase::RunCollect;
                         }
                         _ => return Err(YieldingResumeFailure::BackendInvariant),
                     }
                 }
-                Phase::UnionCollect => {
+                Phase::RunCollect => {
                     if self.item.is_none() {
                         match context.pop_list_root(self.entries)? {
                             YieldingListCell::Cons { head } => self.item = Some(head),
@@ -581,9 +570,9 @@ impl YieldingBifContinuation for Next {
                         hash: 0,
                     });
                     self.run_position += 1;
-                    self.phase = Phase::UnionOpen;
+                    self.phase = Phase::RunOpen;
                 }
-                Phase::UnionAdmit => {
+                Phase::RunAdmit => {
                     let run = self.run.as_ref().unwrap();
                     if self.run_admit < self.rows.len() {
                         let index = if self.list {
@@ -609,14 +598,14 @@ impl YieldingBifContinuation for Next {
                         self.run_admit += 1;
                         continue;
                     }
-                    self.union_more = run.next_path().is_some();
+                    self.run_more = run.next_path().is_some();
                     if let Some(next) = run.next_path() {
                         self.path_digits = next;
                     }
                     self.run = None;
                     self.rows.clear();
-                    self.phase = if self.union_more && self.remaining != 0 {
-                        Phase::UnionSelect
+                    self.phase = if self.run_more && self.remaining != 0 {
+                        Phase::RunSelect
                     } else {
                         Phase::Tail
                     };
@@ -811,7 +800,7 @@ impl YieldingBifContinuation for Next {
                         self.sift = 0;
                     } else {
                         if self.physical {
-                            self.phase = Phase::UnionAdmit;
+                            self.phase = Phase::RunAdmit;
                         } else {
                             self.path_scan = Some(dreamvm_term::SelectedMapIterationPath::new(
                                 self.path_digits,
@@ -944,7 +933,7 @@ impl YieldingBifContinuation for Next {
                             builder.select_result(tail)
                         })?;
                     }
-                    // A union batch is retained in traversal order. List
+                    // A collision run batch is retained in traversal order. List
                     // traversal runs backward and prepends each association;
                     // iterator tuples instead build their forward tail first.
                     (self.emit, self.emit_end) = if self.physical {

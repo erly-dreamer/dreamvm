@@ -57,8 +57,7 @@ scheduler. Applications use the loaded OTP `maps` module.
 The lexical inventory is unconditional; the crate exposes no migration selector.
 
 Large unordered incremental `erts_internal:map_next/3` walks actual Direct and
-literal-area HAMT nodes by packed child rank. Store-backed roots retain their
-original Store/resident union routing. Each selected association enters
+literal-area HAMT nodes by packed child rank. Each selected association enters
 through the existing snapshot transaction. Only a full-hash collision terminal
 needs retained-root exact-key sorting. Physical runs need no leaf rehash or
 cached routing hash. Full `maps:keys/1` and `maps:values/1` enumeration of
@@ -66,8 +65,8 @@ Direct and literal-area HAMTs walks a reverse representation snapshot and
 conses the requested field directly. Admitted private node producers establish
 canonical routes and exact-key collision order; copies preserve that topology.
 Public raw construction cannot mint private HAMT starts. This consumer needs no
-whole-map association list, leaf rehash, or sorting buffer. Store/overlay and
-valid raw large Flat maps retain their existing reconstruction. Small
+whole-map association list, leaf rehash, or sorting buffer. Valid raw large
+Flat maps retain their existing reconstruction. Small
 enumeration retains exact-key snapshots.
 Ordered/custom-key iteration uses the existing resident exact-key point
 transaction for each admitted key. Direct and literal-area HAMTs rederive the
@@ -146,9 +145,8 @@ map paths decode packed child indices against the same map's canonical
 DREAM trie geometry. Integer digits beyond the selected leaf are ignored;
 negative small paths use OTP's unsigned immediate payload, while negative
 bignum paths raise `badarg`. Stored HAMT routes use the term owner's checked
-base/overlay union projection. Its source-free envelope retains a weak logical
-version, selected terminal coordinates and the next packed path, rather than a
-whole-map schedule. Collection requalifies those coordinates under the original
+Direct or Area projection. Its source-free envelope retains selected terminal
+coordinates and the next packed path, rather than a whole-map schedule. Collection requalifies those coordinates under the original
 retained root. The selected collision member is applied after exact-key sorting
 of the complete terminal, including keys from both sides. Key/value association
 roots move together, and list traversal reverses both node and member order.

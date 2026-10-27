@@ -652,11 +652,9 @@ pub(super) fn select_direct_hamt_iteration(
                 }
             }
             return Ok(Some(PreparedResidentMapIterationRun {
-                source: PreparedResidentMapIterationSource::Direct {
-                    pair_count,
-                    checkpoint,
-                    entry_count,
-                },
+                pair_count,
+                checkpoint,
+                entry_count,
                 member,
                 next_path,
             }));

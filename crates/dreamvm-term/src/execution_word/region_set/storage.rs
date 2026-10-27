@@ -4571,7 +4571,7 @@ pub enum PreparedMapUpdateCandidateSemanticRootBankFailure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum PreparedResidentMapSnapshotOrder {
-    /// Preserve the immutable Store order followed by the Hybrid overlay.
+    /// Preserve the map's physical representation order.
     Representation,
     /// Produce the stable exact BEAM key order used by deterministic encoders.
     ExactKey,
@@ -4584,7 +4584,7 @@ pub enum PreparedResidentMapIterationSelection {
     Flat,
     /// The packed child rank lies outside the map's actual physical node.
     InvalidPath,
-    /// One terminal of the actual Direct/Area HAMT or Store/overlay union.
+    /// One terminal of the actual Direct or Area HAMT.
     Run(PreparedResidentMapIterationRun),
 }
 
@@ -4594,41 +4594,22 @@ pub enum PreparedResidentMapIterationSelection {
 /// original map root; each selected entry requalifies it before projection.
 #[doc(hidden)]
 pub struct PreparedResidentMapIterationRun {
-    source: PreparedResidentMapIterationSource,
+    pair_count: usize,
+    checkpoint: DirectHamtLeafCheckpoint,
+    entry_count: usize,
     member: usize,
     next_path: Option<[u64; 2]>,
 }
 
-enum PreparedResidentMapIterationSource {
-    Direct {
-        pair_count: usize,
-        checkpoint: DirectHamtLeafCheckpoint,
-        entry_count: usize,
-    },
-}
-
 impl PreparedResidentMapIterationRun {
-    pub const fn base_len(&self) -> usize {
-        match &self.source {
-            PreparedResidentMapIterationSource::Direct { entry_count, .. } => *entry_count,
-        }
-    }
-    pub const fn overlay_len(&self) -> usize {
-        match &self.source {
-            PreparedResidentMapIterationSource::Direct { .. } => 0,
-        }
+    pub const fn entry_count(&self) -> usize {
+        self.entry_count
     }
     pub const fn member(&self) -> usize {
         self.member
     }
     pub const fn next_path(&self) -> Option<[u64; 2]> {
         self.next_path
-    }
-    /// Direct HAMT leaves retain no cached hash.
-    pub const fn stored_hash(&self) -> Option<u64> {
-        match &self.source {
-            PreparedResidentMapIterationSource::Direct { .. } => None,
-        }
     }
 }
 
@@ -6522,8 +6503,8 @@ enum PendingPersistentMapSnapshotRole {
     Root(PendingPersistentMapPairRoot),
 }
 
-// One cons head either already exists or is an inline Store association
-// constructed in the same atomic tail publication as its cons cell.
+// One cons head either already exists or is an association constructed
+// in the same atomic tail publication as its cons cell.
 #[derive(Clone, Copy)]
 enum SnapshotConsHead {
     Word(ExecutionWord),

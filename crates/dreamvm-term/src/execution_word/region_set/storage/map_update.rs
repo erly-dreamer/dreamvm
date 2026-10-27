@@ -190,56 +190,48 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         generation: u64,
         source_role: usize,
         run: &PreparedResidentMapIterationRun,
-        overlay: bool,
         member: usize,
     ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
         if !self.is_clear() {
             return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
         }
-        let PreparedResidentMapIterationSource::Direct {
-            pair_count,
-            checkpoint,
-            entry_count,
-        } = &run.source;
-        {
-            if overlay || member >= *entry_count {
-                return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
-            }
-            let checkpoint = if *entry_count > 1 {
-                checkpoint.with_member(member)
-            } else {
-                *checkpoint
-            };
-            self.map_schedules
-                .try_reserve(1)
-                .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Allocation)?;
-            self.map_schedule_indices
-                .try_reserve(1)
-                .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Allocation)?;
-            self.map_schedules
-                .push(PreparedMapUpdateResidentMapScheduleIn::Direct(
-                    PreparedMapUpdateDirectHamtScheduleIn {
-                        parent_role: source_role,
-                        selected: Some(PreparedMapUpdateDirectHamtSelectedEntry {
-                            pair_count: *pair_count,
-                            entry: PreparedMapUpdateDirectHamtSnapshotEntry {
-                                checkpoint,
-                                key_role: None,
-                                value_role: None,
-                            },
-                        }),
-                        physical: None,
-                        canonical: None,
-                        order_semantic: PreparedLexicalSemanticWorkspace::new(),
-                    },
-                ));
-            self.map_schedule_indices.insert(source_role, 0);
-            self.receipt_update_generation = Some(generation);
-            self.receipt_source = Some(PreparedMapUpdateSemanticReceiptSource::ResidentRole(
-                source_role,
-            ));
-            Ok(())
+        if member >= run.entry_count {
+            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
         }
+        let checkpoint = if run.entry_count > 1 {
+            run.checkpoint.with_member(member)
+        } else {
+            run.checkpoint
+        };
+        self.map_schedules
+            .try_reserve(1)
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Allocation)?;
+        self.map_schedule_indices
+            .try_reserve(1)
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Allocation)?;
+        self.map_schedules
+            .push(PreparedMapUpdateResidentMapScheduleIn::Direct(
+                PreparedMapUpdateDirectHamtScheduleIn {
+                    parent_role: source_role,
+                    selected: Some(PreparedMapUpdateDirectHamtSelectedEntry {
+                        pair_count: run.pair_count,
+                        entry: PreparedMapUpdateDirectHamtSnapshotEntry {
+                            checkpoint,
+                            key_role: None,
+                            value_role: None,
+                        },
+                    }),
+                    physical: None,
+                    canonical: None,
+                    order_semantic: PreparedLexicalSemanticWorkspace::new(),
+                },
+            ));
+        self.map_schedule_indices.insert(source_role, 0);
+        self.receipt_update_generation = Some(generation);
+        self.receipt_source = Some(PreparedMapUpdateSemanticReceiptSource::ResidentRole(
+            source_role,
+        ));
+        Ok(())
     }
 }
 

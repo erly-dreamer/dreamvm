@@ -6804,24 +6804,22 @@ fn assert_direct_hamt_iteration_routes(
                     run
                 })
                 .unwrap();
-            assert_eq!(run.overlay_len(), 0);
-            assert_eq!(run.stored_hash(), None);
             assert_eq!(run.member(), 0);
-            for ordinal in 0..run.base_len() {
+            for ordinal in 0..run.entry_count() {
                 let member = if reverse {
-                    run.base_len() - ordinal - 1
+                    run.entry_count() - ordinal - 1
                 } else {
                     ordinal
                 };
                 let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
                 assert_eq!(
                     workspace
-                        .configure_resident_map_iteration_entry(generation, 0, &run, true, member),
+                        .configure_resident_map_iteration_entry(generation, 0, &run, run.entry_count()),
                     Err(PreparedMapUpdateSemanticPlanRejection::Candidate)
                 );
                 assert!(workspace.is_clear());
                 workspace
-                    .configure_resident_map_iteration_entry(generation, 0, &run, false, member)
+                    .configure_resident_map_iteration_entry(generation, 0, &run, member)
                     .unwrap();
                 let mut rejected_bind = false;
                 let PreparedResidentMapSnapshotProgress::Ready {
@@ -6971,7 +6969,7 @@ fn direct_hamt_packed_paths_validate_ranks_and_collision_members() {
                     else {
                         panic!("the member names the collision terminal");
                     };
-                    assert_eq!(run.base_len(), 33);
+                    assert_eq!(run.entry_count(), 33);
                     assert_eq!(run.member(), member as usize);
                     assert_eq!(run.next_path(), None);
                 }
@@ -7063,7 +7061,7 @@ fn ordered_hamt_bulk_build_keeps_local_refusal_and_complete_growth_atomic() {
             else {
                 panic!("ordinary leaf ignores the unused high path digit");
             };
-            assert_eq!(run.base_len(), 1);
+            assert_eq!(run.entry_count(), 1);
             assert_eq!(run.member(), 0);
         })
         .unwrap();
