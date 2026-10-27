@@ -2352,17 +2352,6 @@ enum PreparedRegionSetMapUpdatePoint {
         binary_vheap_words: (usize, usize),
         allocation_words: usize,
     },
-    Append {
-        result: HamtDescriptor,
-        origin: Option<ResidentMapOriginDescriptor>,
-        result_plan: DescriptorRecordPlan,
-        origin_plan: Option<DescriptorRecordPlan>,
-        result_word: ExecutionWord,
-        result_root_ordinal: usize,
-        new_cold_len: usize,
-        binary_vheap_words: (usize, usize),
-        allocation_words: usize,
-    },
     Changed {
         candidate: RegionSetOwner,
         rewritten_roots: Box<[ExecutionWord]>,
@@ -13836,39 +13825,6 @@ impl RegionSetOwner {
             .map_err(|_| TermDomainClockRejection::DomainMismatch)?
             .fragment_heap_copy_destination(lease)
             .map(|_| ())
-    }
-
-    fn commit_map_update_point_append(
-        &mut self,
-        result: HamtDescriptor,
-        origin: Option<ResidentMapOriginDescriptor>,
-        result_plan: DescriptorRecordPlan,
-        origin_plan: Option<DescriptorRecordPlan>,
-        new_cold_len: usize,
-    ) {
-        let core = self
-            .core
-            .as_mut()
-            .expect("a stopped map append retains its original core");
-        let descriptor = core.descriptor;
-        assert_eq!(result_plan.kind, DescriptorRecordKind::HamtMap);
-        assert_eq!(origin.is_some(), origin_plan.is_some());
-        assert_eq!(
-            new_cold_len,
-            descriptor.cold_len + 1 + usize::from(origin.is_some())
-        );
-        assert!(new_cold_len <= descriptor.cold_capacity);
-        write_hamt_descriptor_record(core, result_plan, result)
-            .expect("the prepared HAMT retains its checked slot and kind");
-        if let (Some(origin), Some(plan)) = (origin, origin_plan) {
-            write_resident_descriptor_record_at(core, plan, ColdRecord::MapOrigin(origin))
-                .expect("the prepared origin retains its checked slot and kind");
-        }
-        core.descriptor.cold_len = new_cold_len;
-        let stock =
-            collection::appended_cold_heap_word_stock(core, descriptor.cold_len, new_cold_len)
-                .expect("a committed map append retains its checked cold extent");
-        core.add_heap_word_stock(stock);
     }
 
     fn map_update_hamt_descriptor_with_open_source<'owner>(
