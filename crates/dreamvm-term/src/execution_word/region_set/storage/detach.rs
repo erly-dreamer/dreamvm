@@ -247,6 +247,19 @@ impl RegionSetFragmentDetachCancellation {
 }
 
 impl RegionSetFragmentDetachSession {
+    /// Recover the original paid inputs before cancelling immutable preparation.
+    ///
+    /// A refused advance can have withdrawn its source frontier. Retry by
+    /// moving these unchanged owners back to their send seat, retiring this
+    /// session through `into_cancellation`, and admitting a fresh preparation.
+    /// This operation allocates nothing and leaves all partial tables, output
+    /// and retained source clones in their existing postlease cancellation.
+    /// Returns `None` for resident sessions or after result/source extraction.
+    #[doc(hidden)]
+    pub fn take_selected_owned_send_sources(&mut self) -> Option<Vec<OwnedTerm>> {
+        self.core[0].original.as_mut()?.take_sources()
+    }
+
     /// Withdraw immutable partial outputs before dropping execution seats.
     /// This consumes the transaction without resolving a source or allocating.
     ///

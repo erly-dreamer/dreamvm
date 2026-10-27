@@ -3920,3 +3920,83 @@ fn selected_owned_send_prices_local_reference_shells_at_send_cutoff() {
     session.into_cancellation().retire().unwrap();
     owner.close();
 }
+
+#[test]
+fn selected_owned_send_recovers_original_inputs_after_failed_advance() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let (fragment, _) = fragments.sealed_tuple(&[7; 80]);
+    let input = fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let identity = input
+        .clone_persistent_root_for_semantics()
+        .fragment_root()
+        .unwrap()
+        .fragment_identity();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let purposes = vec![SelectedSendCopyRole::PayloadLitopt];
+    let mut inputs = vec![input];
+    let mut session = owner
+        .start_selected_owned_send_preparation(&domain.lease, &mut inputs, purposes.clone())
+        .unwrap();
+    while session.core[0].traversal.is_none() {
+        assert_eq!(
+            owner
+                .advance_fragment_root_batch_detach(&domain.lease, &mut session)
+                .result
+                .unwrap(),
+            RegionSetFragmentDetachProgress::Pending
+        );
+    }
+    let failed = owner.advance_fragment_root_batch_detach_with_faults(
+        &domain.lease,
+        &mut session,
+        RegionSetFragmentDetachFaultSelector::selected(
+            RegionSetFragmentDetachFaultPoint::ReachableNodeAllocation,
+        ),
+    );
+    assert_eq!(
+        failed.result,
+        Err(RegionSetFragmentDetachRejection::AllocationFailure)
+    );
+    assert_eq!(session.core[0].traversal.as_ref().unwrap().root_cursor, 1);
+    assert!(
+        owner
+            .advance_fragment_root_batch_detach(&domain.lease, &mut session)
+            .result
+            .is_err(),
+        "a withdrawn frontier cannot certify a default zero fee"
+    );
+    let mut inputs = session.take_selected_owned_send_sources().unwrap();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(
+        inputs[0]
+            .clone_persistent_root_for_semantics()
+            .fragment_root()
+            .unwrap()
+            .fragment_identity(),
+        identity
+    );
+    assert!(session.take_selected_owned_send_sources().is_none());
+    session.into_cancellation().retire().unwrap();
+    let mut restarted = owner
+        .start_selected_owned_send_preparation(&domain.lease, &mut inputs, purposes)
+        .unwrap();
+    let (output, copy) = finish_selected_owned_for_test(&mut owner, &domain.lease, &mut restarted);
+    assert_eq!(copy.role_words(0), Some(81));
+    assert_eq!(
+        output[0]
+            .clone_persistent_root_for_semantics()
+            .fragment_root()
+            .unwrap()
+            .fragment_identity(),
+        identity
+    );
+    assert!(restarted.take_selected_owned_send_sources().is_none());
+    restarted.into_cancellation().retire().unwrap();
+    owner.close();
+}

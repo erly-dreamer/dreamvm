@@ -773,6 +773,19 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         session: &mut RegionSetFragmentDetachSession,
     ) -> RegionSetFragmentDetachStep {
+        self.advance_fragment_root_batch_detach_with_faults(
+            lease,
+            session,
+            RegionSetFragmentDetachFaultSelector::default(),
+        )
+    }
+
+    pub(super) fn advance_fragment_root_batch_detach_with_faults(
+        &self,
+        lease: &SchedulerTermLease,
+        session: &mut RegionSetFragmentDetachSession,
+        faults: RegionSetFragmentDetachFaultSelector,
+    ) -> RegionSetFragmentDetachStep {
         let mut work_performed = 0usize;
         let result = (|| {
             lease
@@ -796,9 +809,11 @@ impl RegionSetOwner {
             if let Some(original) = &mut session.original {
                 if !original.is_copying() {
                     work_performed = work_performed.saturating_add(1);
-                    match original
-                        .advance_one(&lease.vm_identity_domain(), &mut session.traversal)?
-                    {
+                    match original.advance_one(
+                        &lease.vm_identity_domain(),
+                        &mut session.traversal,
+                        faults,
+                    )? {
                         SelectedOwnedAdvance::Pending => {
                             return Ok(RegionSetFragmentDetachProgress::Pending);
                         }
@@ -813,7 +828,7 @@ impl RegionSetOwner {
                             session.output = Some(RegionSetDetachOutputPreparation::new(
                                 traversal,
                                 original.output_roots().len(),
-                                RegionSetFragmentDetachFaultSelector::default(),
+                                faults,
                             ));
                             return Ok(RegionSetFragmentDetachProgress::Pending);
                         }
@@ -1143,10 +1158,7 @@ impl RegionSetOwner {
                             segments,
                             fragment_roots,
                         );
-                        let seal = start_region_set_detach_seal(
-                            candidate,
-                            RegionSetFragmentDetachFaultSelector::default(),
-                        );
+                        let seal = start_region_set_detach_seal(candidate, faults);
                         session.prepared_output = Some(RegionSetDetachPreparedSource {
                             traversal,
                             manifest_entries: Some(manifest_entries),
@@ -1172,7 +1184,7 @@ impl RegionSetOwner {
                 session.output = Some(RegionSetDetachOutputPreparation::new(
                     traversal,
                     session.roots.len(),
-                    RegionSetFragmentDetachFaultSelector::default(),
+                    faults,
                 ));
                 return Ok(RegionSetFragmentDetachProgress::Pending);
             }
@@ -1199,10 +1211,20 @@ impl RegionSetOwner {
                 RegionSetDetachSource::Resident(&source),
                 RegionSetDetachRootSet::Resident(&session.roots),
                 traversal,
-                RegionSetFragmentDetachFaultSelector::default(),
+                faults,
             )?;
             Ok(RegionSetFragmentDetachProgress::Pending)
         })();
+        if matches!(
+            result,
+            Err(RegionSetFragmentDetachRejection::AllocationFailure)
+        ) && let Some(original) = &mut session.core[0].original
+        {
+            // Common detach failures retain cancellation custody, not an
+            // allocation-transactional frontier. Recover the actual paid
+            // sources and restart instead of resuming a partial observation.
+            original.fail_allocation();
+        }
         RegionSetFragmentDetachStep {
             work_performed,
             result,

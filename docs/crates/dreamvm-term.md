@@ -471,6 +471,11 @@ preserves the paid role order, including immediate payloads and labels, while
 only compound roots enter the physical output root group. An unrelated
 collection updates the session publication identity without restarting its
 immutable source, fee or output work. No Area admission spans a pending step.
+A refused allocation does not promise a resumable discovery frontier. The
+immutable session instead withdraws its unchanged original paid inputs without
+allocation, retains all partial tables and output for postlease cancellation,
+and starts a fresh bounded preparation on retry. A failed continuation cannot
+publish a partial fee observation.
 
 Ordinary graph copy preserves aliases. Incoming Message copy is a distinct
 purpose: within qualified nonliteral graphs, repeated roots and child edges

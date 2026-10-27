@@ -1051,6 +1051,7 @@ enum OwnedPhase {
     Copying,
     Assemble { next: usize, copied: bool },
     Ready,
+    Failed,
     Finished,
 }
 
@@ -1136,6 +1137,7 @@ impl SelectedOwnedSendState {
         &mut self,
         vm: &VmIdentityDomain,
         traversal: &mut Option<RegionSetDetachTraversal>,
+        faults: RegionSetFragmentDetachFaultSelector,
     ) -> Result<SelectedOwnedAdvance, RegionSetFragmentDetachRejection> {
         let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
         match self.phase {
@@ -1197,7 +1199,7 @@ impl SelectedOwnedSendState {
                         self.source(),
                         RegionSetDetachRootSet::Selected(&self.all_roots),
                         prepared,
-                        RegionSetFragmentDetachFaultSelector::default(),
+                        faults,
                     )?;
                 }
             }
@@ -1251,7 +1253,7 @@ impl SelectedOwnedSendState {
             }
             OwnedPhase::Copying => return Ok(SelectedOwnedAdvance::StartOutput),
             OwnedPhase::Ready => return Ok(SelectedOwnedAdvance::Ready),
-            OwnedPhase::Finished => return Err(invalid()),
+            OwnedPhase::Failed | OwnedPhase::Finished => return Err(invalid()),
         }
         Ok(SelectedOwnedAdvance::Pending)
     }
@@ -1278,6 +1280,22 @@ impl SelectedOwnedSendState {
 
     pub(in crate::execution_word::region_set::storage) fn is_copying(&self) -> bool {
         self.phase == OwnedPhase::Copying
+    }
+
+    pub(in crate::execution_word::region_set::storage) fn fail_allocation(&mut self) {
+        if self.phase != OwnedPhase::Finished {
+            self.phase = OwnedPhase::Failed;
+        }
+    }
+
+    pub(in crate::execution_word::region_set::storage) fn take_sources(
+        &mut self,
+    ) -> Option<Vec<OwnedTerm>> {
+        if self.phase == OwnedPhase::Finished {
+            return None;
+        }
+        self.phase = OwnedPhase::Finished;
+        Some(core::mem::take(&mut self.inputs))
     }
 
     pub(in crate::execution_word::region_set::storage) fn take_ready(
