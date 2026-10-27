@@ -2386,3 +2386,106 @@ fn shared_binary_window_keeps_large_backing_and_copies_inline_head() {
     assert!(binary_info.is_empty());
     owner.close();
 }
+
+#[test]
+fn visible_match_slice_does_not_reuse_a_zero_shell_support_lease() {
+    let domain = Domain::new();
+    let bytes = vec![0xa5; 65];
+    let (mut owner, active, _) = active_writable_fixture(&domain, 256, &bytes, 520);
+    let source = owner
+        .with_owner_term_ref(active, |term| {
+            term.prepare_binary_match_source().unwrap().unwrap()
+        })
+        .unwrap();
+    assert!(!source.root_alias_eligible);
+    let context_plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+        let context = builder.binary_match_context_from_root(roots.get(0).unwrap(), &source)?;
+        builder.select_result(context)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+    )
+    .unwrap();
+    let base = owner.scan_binary_vheap(&[active]).unwrap();
+    let context = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([active]),
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: base.young_words,
+                old_binary_words: base.old_words,
+            },
+            context_plan,
+        )
+        .unwrap();
+    let context_word = context.exported_root;
+    let source = owner
+        .with_owner_term_ref(context_word, |term| {
+            term.prepare_binary_match_source().unwrap().unwrap()
+        })
+        .unwrap();
+    assert!(
+        !source.root_alias_eligible,
+        "private zero-shell support must not qualify a visible view"
+    );
+    let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+        let value = builder.binary_match_value_from_root(
+            roots.get(0).unwrap(),
+            &source,
+            &PreparedResidentBinaryMatchValue::Binary {
+                bit_start: 0,
+                bit_len: 520,
+            },
+        )?;
+        builder.select_result(value)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+    )
+    .unwrap();
+    let base = owner.scan_binary_vheap(&[context_word]).unwrap();
+    let output = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([context_word]),
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: base.young_words,
+                old_binary_words: base.old_words,
+            },
+            plan,
+        )
+        .unwrap();
+    let source = LiveB5Source::open(&owner).unwrap();
+    let DecodedExecutionWord::Direct(reference) = output.exported_root.decode().unwrap() else {
+        panic!("the extracted binary is a Direct window");
+    };
+    let (space, index, _) = source
+        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    let header = match source.word(space, index).unwrap().decode_control().unwrap() {
+        ObjectStorageControl::Header(header) => header,
+        _ => panic!("the extracted binary has a header"),
+    };
+    let window = source.validate_binary_window(space, index, header).unwrap();
+    let lease = window.lease.unwrap();
+    assert!(
+        !source
+            .record_pointer(lease.slot_index)
+            .unwrap()
+            .2
+            .binary_lease()
+            .zero_semantic_shell
+    );
+    assert_eq!(
+        owner
+            .with_owner_term_ref(output.exported_root, |term| term.as_binary_bytes().unwrap())
+            .unwrap(),
+        Some(bytes)
+    );
+    assert_heap_stock_matches_census(&owner);
+    owner.close();
+}

@@ -3416,8 +3416,11 @@ impl<'owner> RegionSetTermRef<'owner> {
                 {
                     return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
                 }
-                root_alias_eligible =
-                    !descriptor.writable_active && window.active_writable_epoch.is_none();
+                // A visible result must not inherit a zero-semantic private
+                // support shell. Its ordinary producer owns a fresh lease.
+                root_alias_eligible = !descriptor.writable_active
+                    && !descriptor.zero_semantic_shell
+                    && window.active_writable_epoch.is_none();
                 PreparedResidentBinaryMatchBacking::Leased {
                     descriptor: BinaryMatchLease::Borrowed(descriptor),
                     bit_start,
