@@ -5030,13 +5030,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if let Err(incident) =
                     self.commit_prepared_selected_send_traces(Default::default(), seq_trace.take())
                 {
-                    crate::host_attachment::retire_panic_contained(incident);
-                    let failure = self.abort_selected_send_completion(
-                        task,
-                        &mut completion,
-                        Failure::Publication,
+                    retain_first_panic(
+                        Err(incident),
+                        &mut postpublication_containment.terminal.holder_drop_panic,
                     );
-                    return RunningResidentSendSettlement::Fatal(failure);
                 }
             }
         } else if let Err(incident) = self.commit_prepared_selected_send_traces(ordinary, seq_trace)

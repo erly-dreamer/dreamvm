@@ -1170,6 +1170,9 @@ pub(crate) enum ResidentStagedSeqTrace {
 }
 
 impl ResidentStagedMessage {
+    pub(super) fn selected_send_has_token(&self) -> bool {
+        matches!(self.token, ResidentStagedSeqTrace::Live(_))
+    }
     pub(super) fn take_selected_send_roles(&mut self) -> Vec<OwnedTerm> {
         let ResidentStagedMessageSource::Owned(roles) = &mut self.source else {
             unreachable!("a selected send retains its detached roles");

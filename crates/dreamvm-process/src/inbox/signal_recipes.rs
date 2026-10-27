@@ -559,6 +559,12 @@ impl PreparedTwoRootSignal {
 }
 
 impl ResidentSignalPublicationRecipe {
+    pub(crate) fn selected_send_has_token(&self) -> bool {
+        let ResidentSignalRecipeKind::AliasMessage { token, .. } = &self.kind else {
+            unreachable!("selected signal delivery retains its alias recipe");
+        };
+        matches!(token, ResidentStagedSeqTrace::Live(_))
+    }
     pub(crate) fn take_selected_send_roles(&mut self) -> Vec<OwnedTerm> {
         let Some(ResidentSignalOwnedRoots::Batch(roles)) = &mut self.roots else {
             unreachable!("a selected alias retains its detached roles");

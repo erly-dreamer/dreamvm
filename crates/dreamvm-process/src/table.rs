@@ -3448,6 +3448,19 @@ impl<Local> PreparedResidentDeliveryCommit<Local> {
 }
 
 impl PreparedResidentSignalDelivery {
+    /// Whether this selected delivery still carries its captured token.
+    #[doc(hidden)]
+    pub fn selected_send_has_token(&mut self) -> bool {
+        match &mut self.batch {
+            PreparedResidentDeliveryBatch::Message(batch) => {
+                batch.selected_send_message_mut().selected_send_has_token()
+            }
+            PreparedResidentDeliveryBatch::Signal(batch) => {
+                batch.selected_send_recipe_mut().selected_send_has_token()
+            }
+            _ => unreachable!("selected send retains its original delivery"),
+        }
+    }
     /// Withdraw the exact selected-send sources for bounded preparation.
     #[doc(hidden)]
     pub fn take_selected_send_roles(&mut self) -> Vec<dreamvm_term::OwnedTerm> {
