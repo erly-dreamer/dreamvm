@@ -1232,7 +1232,7 @@ fn lexical_direct_snapshot_crosses_same_vm_term_domains_and_collection() {
                     assert_eq!(has_more, position < 32);
                     break entry;
                 }
-                progress => panic!("hybrid snapshot returned {progress:?}"),
+                progress => panic!("Direct snapshot returned {progress:?}"),
             }
         };
         let key = key_number(&owner, roots[entry.key_role().unwrap()]);
@@ -2842,7 +2842,7 @@ fn get_map_elements_selection_keeps_pins_private_and_installs_one_cohort() {
         let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
         let mut collected = false;
         let mut found = None;
-        let mut overlay_admitted = false;
+        let mut compound_admitted = false;
         let mut duplicate_retired = false;
         for _ in 0..4096 {
             use PreparedMapUpdateCandidateSemanticProgress as Progress;
@@ -2939,8 +2939,8 @@ fn get_map_elements_selection_keeps_pins_private_and_installs_one_cohort() {
                     .try_reserve_pending_map_schedule_capacity()
                     .unwrap(),
                 Progress::NeedResidentSemanticRoot { need, .. } => {
-                    if need.is_overlay_candidate() {
-                        overlay_admitted = true;
+                    if matches!(need.locus, PreparedMapUpdateResidentSemanticRootLocus::DirectHamtCandidate { .. }) {
+                        compound_admitted = true;
                     }
                     let mut child = ExecutionWord::nil();
                     owner
@@ -2977,8 +2977,8 @@ fn get_map_elements_selection_keeps_pins_private_and_installs_one_cohort() {
         let found = found.expect("one routed lookup remains bounded");
         if compound_key.is_some() {
             assert!(
-                overlay_admitted,
-                "a compound overlay key admits its exact resident root"
+                compound_admitted,
+                "a compound Direct key admits its exact resident root"
             );
             assert!(
                 duplicate_retired,
@@ -3259,171 +3259,54 @@ fn get_map_elements_selection_keeps_pins_private_and_installs_one_cohort() {
     assert_eq!(owner_projection_state(&owner), after);
     owner.close();
 
-    // Build the Hybrid through the same stopped point-update and removal
-    // transactions as production, preserving a base hit, an override and
-    // a removed base key rather than fabricating overlay route hashes.
-    let store = Arc::new(
-        PersistentMapStore::from_hamt_pairs_last_wins(
-            domain.vm.clone(),
-            (1..=3)
-                .map(|key| (persistent_small(key), persistent_small(key * 10)))
-                .collect(),
-        )
-        .unwrap(),
-    );
-    let mut hybrid = RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
-    let map = external_word(1);
-    let key_word = ExecutionWord::small(1).unwrap();
-    let value_word = ExecutionWord::small(99).unwrap();
-    let hash = store
-        .map_update_hash_for_test(&persistent_small(1))
-        .unwrap();
-    let receipt = hybrid
-        .prepare_map_update_point_receipt(
-            &domain.lease,
-            71,
-            1,
-            map,
-            2,
-            key_word,
-            3,
-            value_word,
-            hash,
-            PreparedMapUpdatePointRoute::Base {
-                candidate: 0,
-                insertion: 0,
-            },
-        )
-        .unwrap();
-    let RegionSetMapUpdatePointCommit::Changed {
-        rewritten_existing_roots: roots,
-        result_root_ordinal,
-        ..
-    } = hybrid
-        .install_prepared_map_update_point(
-            &domain.lease,
-            71,
-            Box::new([map, map, key_word, value_word]),
-            receipt,
-        )
+    // Exercise immediate and compound candidates on an actual Direct HAMT.
+    // The compound query uses the same tuple root as the map key so duplicate
+    // role retirement and collection refresh remain observable.
+    fn make_map(domain: &Domain) -> (RegionSetOwner, ExecutionWord, ExecutionWord) {
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let key_value = builder.small(77)?;
+            let compound_key = builder.tuple(&[key_value])?;
+            let mut pairs = Vec::new();
+            for key in 1..=40 {
+                if key == 3 || key == 4 { continue; }
+                pairs.push((builder.small(key)?, builder.small(if key == 1 { 99 } else { key * 10 })?));
+            }
+            pairs.push((compound_key, builder.small(99)?));
+            let map = builder.canonical_map(
+                &pairs,
+                CanonicalMapBuildBudget::new(40, 40 * 40, 1_000_000, 1 << 20),
+            )?;
+            let result = builder.tuple(&[map, compound_key])?;
+            builder.select_result(result)
+        })
         .unwrap()
-    else {
-        panic!("a base override must publish a Hybrid");
-    };
-    let map = roots[result_root_ordinal];
-    assert!(
-        !hybrid
-            .map_update_hamt_descriptor(map)
-            .unwrap()
-            .origins
-            .is_empty()
-    );
-    let removed_key = ExecutionWord::small(3).unwrap();
-    let hash = store
-        .map_update_hash_for_test(&persistent_small(3))
-        .unwrap();
-    let receipt = hybrid
-        .prepare_map_remove_point_receipt(
-            &domain.lease,
-            72,
-            1,
-            map,
-            2,
-            removed_key,
-            hash,
-            PreparedMapUpdatePointRoute::BaseRemove { candidate: 0 },
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
         )
         .unwrap();
-    let RegionSetMapUpdatePointCommit::Changed {
-        rewritten_existing_roots: roots,
-        result_root_ordinal,
-        ..
-    } = hybrid
-        .install_prepared_map_update_point(
-            &domain.lease,
-            72,
-            Box::new([map, map, removed_key]),
-            receipt,
-        )
-        .unwrap()
-    else {
-        panic!("the present base key must be removed");
-    };
-    let mut roots = [roots[result_root_ordinal]];
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let root = owner.install_prepared_term_build(
+            &domain.lease, Box::new([]), RegionSetFragmentInstallVHeapBase::default(), plan,
+        ).unwrap().exported_root;
+        let mut map = ExecutionWord::nil();
+        let mut compound = ExecutionWord::nil();
+        assert!(owner.project_owner_tuple_element_into(root, 0, &mut map).unwrap());
+        assert!(owner.project_owner_tuple_element_into(root, 1, &mut compound).unwrap());
+        (owner, map, compound)
+    }
+
+    let (mut direct, mut map, _) = make_map(&domain);
     for collect in [false, true] {
         for (key, expected) in [(1, Some(99)), (2, Some(20)), (3, None), (4, None)] {
-            assert_eq!(
-                routed_lookup(&mut hybrid, &domain, &mut roots[0], key, collect, None),
-                expected
-            );
+            assert_eq!(routed_lookup(&mut direct, &domain, &mut map, key, collect, None), expected);
         }
     }
-    hybrid.close();
+    direct.close();
 
-    // A compound overlay candidate cannot use the immediate-key shortcut.
-    // Use the ordinary point producer and query the exact same tuple root,
-    // forcing admission, duplicate canonicalization and retained-route GC.
-    let fragments = HamtFragmentDomain::new(&domain.vm);
-    let (tuple_key, _probe) = fragments.tuple_root(&[77]);
-    let hash = store.map_update_hash_for_test(&tuple_key).unwrap();
-    let mut compound = RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
-    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
-        let element = builder.small(77)?;
-        let tuple = builder.tuple(&[element])?;
-        builder.select_result(tuple)
-    })
-    .unwrap()
-    .prepare_same_vm_process_term_build(
-        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-        TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([])).unwrap(),
-    )
-    .unwrap();
-    let built = compound
-        .install_prepared_term_build(
-            &domain.lease,
-            Box::new([external_word(1)]),
-            RegionSetFragmentInstallVHeapBase::default(),
-            plan,
-        )
-        .unwrap();
-    let map = built.rewritten_existing_roots.as_ref().unwrap()[0];
-    let tuple = built.exported_root;
-    let value = ExecutionWord::small(99).unwrap();
-    let receipt = compound
-        .prepare_map_update_point_receipt(
-            &domain.lease,
-            73,
-            1,
-            map,
-            2,
-            tuple,
-            3,
-            value,
-            hash,
-            PreparedMapUpdatePointRoute::Missing { insertion: 0 },
-        )
-        .unwrap();
-    let RegionSetMapUpdatePointCommit::Changed {
-        rewritten_existing_roots: roots,
-        result_root_ordinal,
-        ..
-    } = compound
-        .install_prepared_map_update_point(
-            &domain.lease,
-            73,
-            Box::new([map, map, tuple, value]),
-            receipt,
-        )
-        .unwrap()
-    else {
-        panic!("the compound missing key publishes a resident overlay");
-    };
-    let mut map = roots[result_root_ordinal];
-    assert_eq!(
-        routed_lookup(&mut compound, &domain, &mut map, 1, true, Some(roots[2])),
-        Some(99)
-    );
-    compound.close();
+    let (mut direct, mut map, compound) = make_map(&domain);
+    assert_eq!(routed_lookup(&mut direct, &domain, &mut map, 1, true, Some(compound)), Some(99));
+    direct.close();
 }
 
 #[test]
