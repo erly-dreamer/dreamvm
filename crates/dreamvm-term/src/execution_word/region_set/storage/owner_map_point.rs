@@ -959,8 +959,7 @@ impl RegionSetOwner {
 
     /// Install one logical point through a single stopped owner transaction.
     ///
-    /// Query routes, origin tokens, Store path copies, and overlay path copies
-    /// are all function-local. Every fallible preparation completes before
+    /// Query routes and path copies are function-local. Every fallible preparation completes before
     /// the owner swap, and rejection returns the exact move-only receipt and
     /// unchanged root box for retry or terminal retirement.
     #[doc(hidden)]

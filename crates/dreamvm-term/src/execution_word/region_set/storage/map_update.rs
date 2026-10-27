@@ -1,4 +1,4 @@
-//! The map-update candidate workspace, hybrid schedules and receipts.
+//! The map-update candidate workspace, map schedules and receipts.
 
 #![forbid(unsafe_code)]
 
@@ -1075,7 +1075,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         Ok(())
     }
 
-    /// Reserve pending source-free storage for a map snapshot or Hybrid.
+    /// Reserve pending source-free storage for a map snapshot.
     ///
     /// # Errors
     ///
@@ -1546,8 +1546,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         }
         // Direct cursors are admitted only after this canonical role is
         // registered. A different graph cannot reuse their checkpoints.
-        // Hybrid schedules retain their separate exact version receipt and
-        // can be configured before the first canonical role registration.
         if direct_source {
             return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
         }

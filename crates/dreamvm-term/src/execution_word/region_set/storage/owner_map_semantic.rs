@@ -423,8 +423,8 @@ impl RegionSetOwner {
     /// Advance one source-free resident map snapshot schedule.
     ///
     /// The retained workspace owns only logical checkpoints and inventoried
-    /// role ordinals. Store roots and resident overlay tokens are rederived
-    /// under the current source role on every call. Capacity is requested
+    /// role ordinals. Entries are rederived under the current source role on
+    /// every call. Capacity is requested
     /// before any corresponding schedule or semantic mutation.
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
@@ -3288,14 +3288,13 @@ impl RegionSetOwner {
         Ok(())
     }
 
-    /// Resolve one current overlay key into an opaque inventoried root.
+    /// Resolve one current map field into an opaque inventoried root.
     ///
     /// The caller must lend `source` and its purpose-qualified nil placeholder
     /// from the same stopped holder or exact running root inventory. Only the
     /// placeholder changes; no resident storage or other root can move. The
     /// logical need is safe to retain across collection because this method
-    /// rebuilds both routes and qualifies the rewritten origin
-    /// token under the current RegionSet owner.
+    /// requalifies the current map and its field under the RegionSet owner.
     #[doc(hidden)]
     pub fn fulfill_map_update_resident_semantic_root(
         &self,
@@ -3441,7 +3440,7 @@ impl RegionSetOwner {
     ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
         // The HAMT branches qualify their exact boxed source below. Check
         // the publication identity through an immediate here, so resolving
-        // each overlay key does not rebuild the entire cold directory.
+        // each map field does not rebuild the entire cold directory.
         let validation_word = if matches!(
             &need.locus,
             PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry { .. }
