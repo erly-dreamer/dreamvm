@@ -346,38 +346,29 @@ fn resident_portable_hash_direct_hamt_survives_collection_and_reuses_snapshot_st
 #[test]
 fn resident_portable_hash_nested_occurrences_keep_root_roles_across_collection_and_transfer() {
     let domain = Domain::new();
-    let child_base = Arc::new(PersistentMapStore::new_hamt_dynamic(domain.vm.clone()));
-    let child_hash = child_base
-        .map_update_hash_for_test(&persistent_small(3))
-        .unwrap();
-    let parent_base = Arc::new(PersistentMapStore::new_hamt_dynamic(domain.vm.clone()));
-    let mut owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![
-                Some(ResidentDescriptorInput::MapOrigin(
-                    ResidentMapOriginDescriptor::new([
-                        ExecutionWord::small(3).unwrap(),
-                        ExecutionWord::small(30).unwrap(),
-                    ]),
-                )),
-                Some(ResidentDescriptorInput::MapOrigin(
-                    ResidentMapOriginDescriptor::new([external_word(3), external_word(3)]),
-                )),
-            ]
-            .into_boxed_slice(),
-            hamt_descriptors: vec![
-                hybrid_hamt_descriptor_for_store_origin_hash(child_base, 2, 1, child_hash),
-                hybrid_hamt_descriptor_for_store_origin_hash(parent_base, 3, 2, 17),
-            ]
-            .into_boxed_slice(),
-            descriptor_capacity: 4,
-        },
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let key = builder.small(3)?;
+        let value = builder.small(30)?;
+        let child = builder.canonical_map(
+            &[(key, value)],
+            CanonicalMapBuildBudget::new(1, 8, 1_000_000, 1 << 20),
+        )?;
+        let parent = builder.canonical_map(
+            &[(child, child)],
+            CanonicalMapBuildBudget::new(1, 8, 1_000_000, 1 << 20),
+        )?;
+        builder.select_result(parent)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
     )
     .unwrap();
-    let source = external_word(4);
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let source = owner.install_prepared_term_build(
+        &domain.lease, Box::new([]), RegionSetFragmentInstallVHeapBase::default(), plan,
+    ).unwrap().exported_root;
     let mut session = owner
         .start_portable_hash_session(&domain.lease, source, RegionSetPortableHashAlgorithm::Hash2)
         .unwrap();
