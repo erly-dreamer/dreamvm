@@ -1328,8 +1328,7 @@ impl RegionSetMapValueRef<'_> {
         else {
             return Ok(None);
         };
-        // Both immutable base and resident overlay follow the same exact-key
-        // hash route. Admit their combined collision bucket before key reads.
+        // Admit the immutable map collision bucket before key reads.
         if let SocketMessageObject::Persistent(SocketPersistentObject::Map(store)) = map {
             let hash =
                 otp_internal_hash_scalar(&key.scalar()).map_err(map_live_semantic_rejection)?;
@@ -2065,8 +2064,7 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// Copy one named map value's iodata into initialized bytes.
     ///
     /// Missing keys, non-map roots, invalid iodata and cyclic list paths return
-    /// `None`. Shared list tails remain valid. Immutable Store values and
-    /// resident overlays are read under this exact owner without exporting a
+    /// `None`. Shared list tails remain valid. Resident and immutable values are read under this exact owner without exporting a
     /// child word or nested owner.
     ///
     /// # Errors
@@ -2170,8 +2168,6 @@ impl<'owner> RegionSetTermRef<'owner> {
 
     /// Project at most `pair_limit` map pairs into source-free scalar roles.
     ///
-    /// Hybrid maps are read from their immutable Store base and their
-    /// owner-qualified resident overlay under the same borrowed RegionSet.
     /// Tuple fields are retained only when every element is a small integer
     /// and the arity fits `tuple_small_limit`. All other values become `Other`.
     /// External HAMT maps reuse a loan-backed reference's checked geometry
@@ -6074,13 +6070,11 @@ impl<'owner> RegionSetTermRef<'owner> {
 
     /// Observe exact binary-key collision facts from this original map.
     ///
-    /// Store-backed Hamt roots report their stored Store/overlay hashes;
-    /// Flat and DirectHamt roots report `None`. All roots report recomputed
+    /// Roots report recomputed
     /// semantic hashes and exact equality of the actual borrowed keys. No key,
     /// backing owner, or source coordinate leaves this read.
     ///
-    /// `candidate_limit` bounds each combined Store and overlay collision
-    /// bucket, or the complete Flat or DirectHamt map scan, before inspecting
+    /// `candidate_limit` bounds the complete map scan before inspecting
     /// candidates.
     ///
     /// # Errors

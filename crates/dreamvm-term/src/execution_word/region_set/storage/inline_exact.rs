@@ -83,7 +83,7 @@ impl RegionSetTermRef<'_> {
     ///
     /// Flat maps are scanned completely, as OTP does, so absence is certified.
     /// A HAMT map hashes the key with the engine's own hash and walks the
-    /// overlay-first collision route. Everything the bound or the
+    /// checked collision route. Everything the bound or the
     /// representation does not settle is `Undecided`; the call allocates
     /// nothing and changes nothing, so the resumable query can start fresh.
     #[must_use]

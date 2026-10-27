@@ -29,14 +29,13 @@ pub enum RegionSetPortableHashCapacityNeed {
     MapFrames { required: usize },
     /// Total logical entries required by one map frame.
     MapEntries { frame: usize, required: usize },
-    /// Total semantic-root placeholders required by one Hybrid frame.
+    /// Total semantic-root placeholders required by one resident-map frame.
     MapSemanticRoots { frame: usize, required: usize },
     /// One exact semantic pair-work request.
     MapPair { frame: usize },
-    /// One exact semantic binding request.
     /// One exact resident-identity request.
     MapResidentIdentity { frame: usize },
-    /// One exact Hybrid schedule request.
+    /// One exact resident-map schedule request.
     MapSchedule { frame: usize },
     /// Total immutable-source visitor stack capacity required by the current
     /// top traversal task.
@@ -56,7 +55,7 @@ pub enum RegionSetPortableHashProgress {
         work_charged: usize,
         need: RegionSetPortableHashCapacityNeed,
     },
-    /// One Hybrid overlay child needs an inventoried placeholder and lexical
+    /// One resident-map child needs an inventoried placeholder and lexical
     /// fulfillment.
     NeedResidentSemanticRoot {
         work_charged: usize,
@@ -448,7 +447,7 @@ impl RegionSetPortableHashSession {
         }
     }
 
-    /// Prepare scalar root-inventory coordinates for the exact pending Hybrid
+    /// Prepare scalar root-inventory coordinates for the exact pending resident-map
     /// child. The placeholder already belongs to this session's root visitor.
     ///
     /// # Errors
@@ -668,7 +667,7 @@ impl RegionSetOwner {
         Ok(session.root_count())
     }
 
-    /// Fill and bind one already-inventoried Hybrid semantic root.
+    /// Fill and bind one already-inventoried resident semantic root.
     ///
     /// # Errors
     ///

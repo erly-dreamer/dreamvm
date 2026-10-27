@@ -20159,7 +20159,7 @@ fn detach_descriptor_plan(
     }
 }
 
-fn trace_region_set_detach_cohort_with_hybrid_replacements(
+fn trace_resident_detach_cohort(
     allocator: OriginAllocator,
     source: &LiveB5Source<'_>,
     roots: &[ExecutionWord],

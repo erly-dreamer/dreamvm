@@ -3101,11 +3101,11 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
     /// # Errors
     ///
     /// Returns a rejection if the pending need or child role cannot be joined
-    /// to the exact snapshot, Hybrid entry, or active semantic task.
+    /// to the exact snapshot entry or active semantic task.
     ///
     /// # Panics
     ///
-    /// Panics if a prevalidated Hybrid binding loses its retained schedule
+    /// Panics if a prevalidated resident binding loses its retained schedule
     /// entry before the final binding update.
     pub fn bind_resident_semantic_root(
         &mut self,
