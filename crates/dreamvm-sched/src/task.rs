@@ -164,7 +164,9 @@ impl PendingResidentMaterialization {
                 | PendingResidentSend::NativePreparing { ordinary, .. } => ordinary
                     .iter()
                     .any(|event| !matches!(event, PendingResidentOrdinarySendTrace::Dropped)),
-                PendingResidentSend::SourcesPrepared { preflight, .. } => preflight
+                PendingResidentSend::NativeDetaching { preflight }
+                | PendingResidentSend::NativePaidProgress { preflight, .. }
+                | PendingResidentSend::SourcesPrepared { preflight, .. } => preflight
                     .ordinary
                     .iter()
                     .any(|event| !matches!(event, PendingResidentOrdinarySendTrace::Dropped)),
@@ -1223,6 +1225,17 @@ pub(crate) enum PendingResidentSend {
         source: PendingNativeResidentSendSource,
         completion: PendingResidentSendCompletion,
     },
+    // The completion retains the original scalar request while Process owns the session.
+    NativeDetaching {
+        preflight: PendingResidentSendPreflight,
+    },
+    // Retain the preflight, nonpaid roles and incident receipt while Process
+    // owns the paid source roles.
+    NativePaidProgress {
+        preflight: PendingResidentSendPreflight,
+        sources: dreamvm_process::ResidentNativeSendPaidSources,
+        retirement_incident: bool,
+    },
     SourcesPrepared {
         preflight: PendingResidentSendPreflight,
         sources: dreamvm_process::ResidentSendSources,
@@ -1253,7 +1266,9 @@ impl PendingResidentSend {
                 completion: PendingResidentSendCompletion::RustHost(request, ..),
                 ..
             } => *request,
-            Self::SourcesPrepared { preflight, .. } => match &preflight.completion {
+            Self::NativeDetaching { preflight }
+            | Self::NativePaidProgress { preflight, .. }
+            | Self::SourcesPrepared { preflight, .. } => match &preflight.completion {
                 PendingResidentSendCompletion::RustHost(request, ..) => *request,
                 _ => None,
             },
@@ -1810,7 +1825,10 @@ pub(crate) use crate::selected_timer_arm::PendingNativeResidentSendSource;
 pub(crate) enum PendingResidentSendCompletion {
     Beam(SelectedSendRequest),
     RuntimeDebugger(RuntimeDebuggerSendRequest),
-    NativeFiber(PendingNativeFiberSendContinuation, Option<dreamvm_process::ResidentSendSourceDetachRequest>),
+    NativeFiber(
+        PendingNativeFiberSendContinuation,
+        Option<dreamvm_process::ResidentSendSourceDetachRequest>,
+    ),
     NativeRequest {
         reference: dreamvm_term::Ref,
         source_detach: Option<dreamvm_process::ResidentSendSourceDetachRequest>,
@@ -1829,25 +1847,49 @@ pub(crate) enum PendingResidentSendCompletion {
         code_server: std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
     },
     InetControl(Box<[PendingResidentInetControl; 1]>),
-    MailboxAwait(PendingResidentMailboxAwaitStartBox, Option<dreamvm_process::ResidentSendSourceDetachRequest>),
+    MailboxAwait(
+        PendingResidentMailboxAwaitStartBox,
+        Option<dreamvm_process::ResidentSendSourceDetachRequest>,
+    ),
 }
 
 impl PendingResidentSendCompletion {
-    pub(crate) fn native_source_detach(&self) -> Option<dreamvm_process::ResidentSendSourceDetachRequest> {
+    pub(crate) fn native_source_detach(
+        &self,
+    ) -> Option<dreamvm_process::ResidentSendSourceDetachRequest> {
         match self {
-            Self::NativeFiber(_, request) | Self::MailboxAwait(_, request) | Self::RustHost(request, ..) => *request,
+            Self::NativeFiber(_, request)
+            | Self::MailboxAwait(_, request)
+            | Self::RustHost(request, ..) => *request,
             Self::NativeRequest { source_detach, .. } => *source_detach,
             _ => None,
         }
     }
 
-    pub(crate) fn set_native_source_detach(&mut self, request: dreamvm_process::ResidentSendSourceDetachRequest) {
+    pub(crate) fn set_native_source_detach(
+        &mut self,
+        request: dreamvm_process::ResidentSendSourceDetachRequest,
+    ) {
         let seat = match self {
-            Self::NativeFiber(_, seat) | Self::MailboxAwait(_, seat) | Self::RustHost(seat, ..) => seat,
+            Self::NativeFiber(_, seat) | Self::MailboxAwait(_, seat) | Self::RustHost(seat, ..) => {
+                seat
+            }
             Self::NativeRequest { source_detach, .. } => source_detach,
             _ => unreachable!("only a native send retains its source request"),
         };
         assert!(seat.replace(request).is_none());
+    }
+
+    pub(crate) fn take_native_source_detach(
+        &mut self,
+    ) -> Option<dreamvm_process::ResidentSendSourceDetachRequest> {
+        match self {
+            Self::NativeFiber(_, request)
+            | Self::MailboxAwait(_, request)
+            | Self::RustHost(request, ..) => request.take(),
+            Self::NativeRequest { source_detach, .. } => source_detach.take(),
+            _ => None,
+        }
     }
 
     pub(crate) fn take_nif_init(
@@ -6725,7 +6767,10 @@ impl PendingResidentSendPreflightFlight {
 pub(crate) enum PendingResidentSendCompletionFlight {
     Beam(SelectedSendRequest),
     RuntimeDebugger(RuntimeDebuggerSendRequest),
-    NativeFiber(PendingNativeFiberSendContinuationFlight, Option<dreamvm_process::ResidentSendSourceDetachRequest>),
+    NativeFiber(
+        PendingNativeFiberSendContinuationFlight,
+        Option<dreamvm_process::ResidentSendSourceDetachRequest>,
+    ),
     NativeRequest {
         reference: dreamvm_term::Ref,
         source_detach: Option<dreamvm_process::ResidentSendSourceDetachRequest>,
@@ -6744,7 +6789,10 @@ pub(crate) enum PendingResidentSendCompletionFlight {
         code_server: std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
     },
     InetControl(PendingResidentInetControlBoxFlight),
-    MailboxAwait(PendingResidentMailboxAwaitStartFlight, Option<dreamvm_process::ResidentSendSourceDetachRequest>),
+    MailboxAwait(
+        PendingResidentMailboxAwaitStartFlight,
+        Option<dreamvm_process::ResidentSendSourceDetachRequest>,
+    ),
 }
 impl PendingResidentSendCompletion {
     fn into_owner_transfer(
@@ -6769,14 +6817,23 @@ impl PendingResidentSendCompletion {
             Self::NativeFiber(value, source_detach) => {
                 let inverse = None;
                 (
-                    PendingResidentSendCompletionFlight::NativeFiber(value.into_owner_transfer(), source_detach),
+                    PendingResidentSendCompletionFlight::NativeFiber(
+                        value.into_owner_transfer(),
+                        source_detach,
+                    ),
                     inverse,
                 )
             }
-            Self::NativeRequest { reference, source_detach } => {
+            Self::NativeRequest {
+                reference,
+                source_detach,
+            } => {
                 let inverse = None;
                 (
-                    PendingResidentSendCompletionFlight::NativeRequest { reference, source_detach },
+                    PendingResidentSendCompletionFlight::NativeRequest {
+                        reference,
+                        source_detach,
+                    },
                     inverse,
                 )
             }
@@ -6846,9 +6903,15 @@ impl PendingResidentSendCompletionFlight {
                 assert!(inverse.is_none());
                 PendingResidentSendCompletion::NativeFiber(value.restore(), source_detach)
             }
-            Self::NativeRequest { reference, source_detach } => {
+            Self::NativeRequest {
+                reference,
+                source_detach,
+            } => {
                 assert!(inverse.is_none());
-                PendingResidentSendCompletion::NativeRequest { reference, source_detach }
+                PendingResidentSendCompletion::NativeRequest {
+                    reference,
+                    source_detach,
+                }
             }
             Self::RustHost(request, incident, debit) => {
                 assert!(inverse.is_none());
@@ -6936,6 +6999,14 @@ pub(crate) enum PendingResidentSendFlight {
         ordinary: Vec<PendingResidentOrdinarySendTrace>,
         source: crate::selected_timer_arm::PendingNativeResidentSendSourceFlight,
         completion: PendingResidentSendCompletionFlight,
+    },
+    NativeDetaching {
+        preflight: PendingResidentSendPreflightFlight,
+    },
+    NativePaidProgress {
+        preflight: PendingResidentSendPreflightFlight,
+        sources: dreamvm_process::ResidentNativeSendPaidSources,
+        retirement_incident: bool,
     },
     SourcesPrepared {
         preflight: PendingResidentSendPreflightFlight,
@@ -7062,6 +7133,28 @@ impl PendingResidentSend {
                         ordinary,
                         source,
                         completion,
+                    },
+                    inverse,
+                )
+            }
+            Self::NativeDetaching { preflight } => {
+                let (preflight, inverse) = preflight.into_owner_transfer(receive);
+                (
+                    PendingResidentSendFlight::NativeDetaching { preflight },
+                    inverse,
+                )
+            }
+            Self::NativePaidProgress {
+                preflight,
+                sources,
+                retirement_incident,
+            } => {
+                let (preflight, inverse) = preflight.into_owner_transfer(receive);
+                (
+                    PendingResidentSendFlight::NativePaidProgress {
+                        preflight,
+                        sources,
+                        retirement_incident,
                     },
                     inverse,
                 )
@@ -7208,6 +7301,22 @@ impl PendingResidentSendFlight {
                     completion,
                 }
             }
+            Self::NativeDetaching { preflight } => {
+                let preflight = preflight.restore(inverse, receive);
+                PendingResidentSend::NativeDetaching { preflight }
+            }
+            Self::NativePaidProgress {
+                preflight,
+                sources,
+                retirement_incident,
+            } => {
+                let preflight = preflight.restore(inverse, receive);
+                PendingResidentSend::NativePaidProgress {
+                    preflight,
+                    sources,
+                    retirement_incident,
+                }
+            }
             Self::SourcesPrepared {
                 preflight,
                 sources,
@@ -7252,7 +7361,9 @@ impl PendingResidentSendFlight {
         match self {
             Self::NativeUnprepared { completion, .. } => completion.prepare_owner_restore_storage(),
             Self::NativePreparing { completion, .. } => completion.prepare_owner_restore_storage(),
-            Self::SourcesPrepared { preflight, .. } => preflight.prepare_owner_restore_storage(),
+            Self::NativeDetaching { preflight }
+            | Self::NativePaidProgress { preflight, .. }
+            | Self::SourcesPrepared { preflight, .. } => preflight.prepare_owner_restore_storage(),
             Self::Prepared { completion, .. } => completion.prepare_owner_restore_storage(),
             _ => Ok(None),
         }
@@ -8236,7 +8347,9 @@ impl PendingResidentSendFlight {
             Self::NativeUnprepared { completion, .. }
             | Self::NativePreparing { completion, .. }
             | Self::Prepared { completion, .. } => completion.prepare_receive_inverse(),
-            Self::SourcesPrepared { preflight, .. } => preflight.prepare_receive_inverse(),
+            Self::NativeDetaching { preflight }
+            | Self::NativePaidProgress { preflight, .. }
+            | Self::SourcesPrepared { preflight, .. } => preflight.prepare_receive_inverse(),
             _ => Ok(ReceiveRemovalCustodyInverse::default()),
         }
     }
