@@ -7650,15 +7650,16 @@ impl Process {
     pub fn commit_resident_seq_trace_for_bounded_send(
         &mut self,
         prepared: PreparedResidentSeqTraceSend,
-    ) {
+    ) -> bool {
         if !prepared.token.is_current() {
             self.retire_stale_seq_trace_state();
-            return;
+            return false;
         }
 
         self.rare_mut().seq_trace_counter_generation = prepared.token.metadata.generation_stamp();
         self.rare_mut().seq_trace_clock = prepared.clock;
         self.flags.seq_trace_token = Some(prepared.token);
+        true
     }
 
     /// Prepare the local spawn's canonical send hop without advancing the parent.

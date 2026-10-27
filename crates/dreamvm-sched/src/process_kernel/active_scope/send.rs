@@ -5059,10 +5059,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .expect("selected lookup state")
                 .is_none()
             {
-                let token_current = task
-                    .interp
-                    .selected_send_deferred_token_current(request)
-                    .expect("selected token state");
                 let receipt = match self
                     .context
                     .state
@@ -5123,20 +5119,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         );
                     }
                 };
-                task.interp.install_selected_send_copy_acceptance(
-                    request,
-                    receipt,
-                    token_current == Some(true),
-                );
-                if token_current != Some(false) {
-                    if let Some(token) = task
-                        .interp
-                        .take_selected_send_deferred_token(request)
-                        .expect("selected rooted token")
-                    {
+                let token_accepted = task
+                    .interp
+                    .take_selected_send_deferred_token(request)
+                    .expect("selected rooted token")
+                    .is_some_and(|token| {
                         self.process_mut()
-                            .commit_resident_seq_trace_for_bounded_send(token);
-                    }
+                            .commit_resident_seq_trace_for_bounded_send(token)
+                    });
+                task.interp
+                    .install_selected_send_copy_acceptance(request, receipt, token_accepted);
+                if token_accepted {
                     if let Err(incident) = self
                         .commit_prepared_selected_send_traces(Default::default(), seq_trace.take())
                     {
