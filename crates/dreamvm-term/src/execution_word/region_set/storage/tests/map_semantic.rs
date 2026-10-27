@@ -7003,7 +7003,7 @@ fn measure_fragment_head_memo() {
         "heads={heads} repetitions={repetitions} shared={shared} nested={nested} bindings={bindings} digest={digest}"
     );
 }
-fn canonical_binary_collision_bytes() -> [Vec<u8>; 5] {
+pub(super) fn canonical_binary_collision_bytes() -> [Vec<u8>; 5] {
     // With the 256-bit binary tag and length fixed, invert the third alpha
     // and fourth beta mixers so each body reaches the all-zero body's final
     // state. These are distinct complete 64-bit OTP stream collisions.

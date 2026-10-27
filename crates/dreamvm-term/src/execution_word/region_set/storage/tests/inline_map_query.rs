@@ -1,8 +1,7 @@
 //! Bounded inline map queries against structural truth and the Store's hash.
 //!
-//! Flat maps and Hybrid HAMT maps (a Store base plus a resident overlay) are
-//! built from abstract key shapes. The oracle is membership by structure, so a
-//! wrong inline answer cannot hide behind a shared comparator.
+//! Canonical resident maps are built from abstract key shapes. The oracle is
+//! membership by structure, so a wrong answer cannot hide behind a comparator.
 
 use super::inline_exact::properties::{shape, structurally_equal, twin};
 use super::inline_exact::{Shape, float, stage};
@@ -223,180 +222,45 @@ fn flat_map_scan_over_the_work_bound_is_undecided() {
 mod hamt {
     use super::*;
 
-    struct TokenSemantics;
-
-    impl KeySemantics<ResidentMapOriginToken> for TokenSemantics {
-        type Error = core::convert::Infallible;
-        type Workspace = ();
-
-        fn strict_eq(
-            &self,
-            left: &ResidentMapOriginToken,
-            right: &ResidentMapOriginToken,
-            (): &mut (),
-        ) -> Result<bool, Self::Error> {
-            Ok(left == right)
-        }
-
-        fn compare(
-            &self,
-            left: &ResidentMapOriginToken,
-            right: &ResidentMapOriginToken,
-            (): &mut (),
-        ) -> Result<core::cmp::Ordering, Self::Error> {
-            Ok(left.word.raw().cmp(&right.word.raw()))
-        }
-    }
-
-    struct TokenIdentity;
-
-    impl ValueIdentity<ResidentMapOriginToken> for TokenIdentity {
-        fn identical(
-            &self,
-            stored: &ResidentMapOriginToken,
-            incoming: &ResidentMapOriginToken,
-        ) -> bool {
-            stored == incoming
-        }
-    }
-
-    /// One overlay entry: its routing hash, and its origin descriptor slot.
-    struct OverlayEntry {
-        hash: u64,
+    struct AddedEntry {
         key: Shape,
         value: i64,
     }
 
-    /// Build a Hybrid HAMT owner: a Store base plus one overlay entry per
-    /// `overlay`, then lend the probes. Returns `(owner, map, probe words)`.
     fn fixture(
         domain: &Domain,
         base: &[(Shape, i64)],
-        overlay: &[OverlayEntry],
+        added: &[AddedEntry],
         probes: &[Shape],
     ) -> (RegionSetOwner, ExecutionWord, Vec<ExecutionWord>) {
-        fixture_with_numeric_values(domain, base, overlay, probes, false)
+        fixture_with_numeric_values(domain, base, added, probes, false)
     }
 
     fn fixture_with_numeric_values(
         domain: &Domain,
         base: &[(Shape, i64)],
-        overlay: &[OverlayEntry],
+        added: &[AddedEntry],
         probes: &[Shape],
         float_values: bool,
     ) -> (RegionSetOwner, ExecutionWord, Vec<ExecutionWord>) {
-        let store = Arc::new(
-            PersistentMapStore::from_hamt_pairs_last_wins(
-                domain.vm.clone(),
-                base.iter()
-                    .map(|(key, value)| {
-                        (
-                            persistent_root(domain, key),
-                            if float_values {
-                                persistent_root(
-                                    domain,
-                                    &super::super::inline_exact::float(*value as f64),
-                                )
-                            } else {
-                                persistent_small(*value)
-                            },
-                        )
-                    })
-                    .collect(),
-            )
-            .unwrap(),
-        );
-        let token = |slot: u32, offset| ResidentMapOriginToken {
-            word: ExecutionWord::external(ExternalKind::Boxed, slot, offset).unwrap(),
-            generation: DescriptorSlotGeneration::INITIAL,
+        let value = |value: i64| {
+            if float_values {
+                super::super::inline_exact::float(value as f64)
+            } else {
+                Shape::Small(value)
+            }
         };
-        let mut map = ResidentMapOriginOverlay::empty().map.clone();
-        for (index, entry) in overlay.iter().enumerate() {
-            let slot = u32::try_from(index + 1).unwrap();
-            map = match map.insert(
-                MapKeyHash64::from_raw(entry.hash),
-                token(slot, ResidentMapOriginDescriptor::KEY_OFFSET),
-                token(slot, ResidentMapOriginDescriptor::VALUE_OFFSET),
-                InsertPolicy::Put,
-                &TokenSemantics,
-                &mut (),
-                &TokenIdentity,
-            ) {
-                Ok(mutation) => mutation.map,
-                Err(_) => panic!("the overlay entry must insert"),
-            };
-        }
-        let origins = Arc::new(ResidentMapOriginOverlay::hybrid_for_test(map));
-        let forest = Arc::new(PersistentSemanticForest::from_store(Arc::clone(&store)).unwrap());
-        let descriptor = FreshHamtDescriptorInput {
-            slot_index: overlay.len(),
-            descriptor: Some(HamtDescriptor::relocated(
-                store,
-                HamtSemanticAuthority::Hybrid {
-                    plan: Arc::clone(forest.semantic_plan()),
-                },
-                origins,
-                BinaryLeaseGeneration::Young,
-            )),
-        };
-        let mut owner = RegionSetOwner::build(
-            &domain.lease,
-            FreshB5Input {
-                young: FreshDirectInput::empty(),
-                old: FreshDirectInput::empty(),
-                resident_descriptors: overlay
-                    .iter()
-                    .map(|_| {
-                        Some(ResidentDescriptorInput::MapOrigin(
-                            ResidentMapOriginDescriptor::new([
-                                ExecutionWord::nil(),
-                                ExecutionWord::nil(),
-                            ]),
-                        ))
-                    })
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice(),
-                hamt_descriptors: vec![descriptor].into_boxed_slice(),
-                descriptor_capacity: overlay.len()
-                    + 1
-                    + 64
-                    + if float_values { overlay.len() } else { 0 },
-            },
-        )
-        .unwrap();
-        let mut shapes = overlay
+        let pairs = base
             .iter()
-            .map(|entry| entry.key.clone())
-            .collect::<Vec<_>>();
-        if float_values {
-            shapes.extend(
-                overlay
-                    .iter()
-                    .map(|entry| super::super::inline_exact::float(entry.value as f64)),
-            );
-        }
-        let probe_start = shapes.len();
+            .map(|(key, item)| (key.clone(), value(*item)))
+            .chain(added.iter().map(|entry| (entry.key.clone(), value(entry.value))))
+            .collect();
+        let mut shapes = vec![Shape::Map(pairs)];
         shapes.extend(probes.iter().cloned());
-        let words = install(domain, &mut owner, &shapes);
-        for (index, entry) in overlay.iter().enumerate() {
-            let slot = NonZeroU32::new(u32::try_from(index + 1).unwrap()).unwrap();
-            owner
-                .overwrite_descriptor_child_for_test(slot, 0, words[index])
-                .unwrap();
-            owner
-                .overwrite_descriptor_child_for_test(
-                    slot,
-                    1,
-                    if float_values {
-                        words[overlay.len() + index]
-                    } else {
-                        ExecutionWord::small(entry.value).unwrap()
-                    },
-                )
-                .unwrap();
-        }
-        let map = external_word(u32::try_from(overlay.len() + 1).unwrap());
-        (owner, map, words[probe_start..].to_vec())
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let mut words = install(domain, &mut owner, &shapes);
+        let map = words.remove(0);
+        (owner, map, words)
     }
 
     fn hash_of(domain: &Domain, key: &Shape) -> u64 {
@@ -421,7 +285,7 @@ mod hamt {
     }
 
     #[test]
-    fn synchronous_exact_reconciles_hybrid_partitions_and_mixed_nested_map_keys() {
+    fn synchronous_exact_reconciles_direct_partitions_and_mixed_nested_map_keys() {
         let domain = Domain::new();
         let pairs = (0..40)
             .map(|index| {
@@ -431,11 +295,10 @@ mod hamt {
                 )
             })
             .collect::<Vec<_>>();
-        let overlay = |start: usize| {
+        let added = |start: usize| {
             pairs[start..]
                 .iter()
-                .map(|(key, value)| OverlayEntry {
-                    hash: hash_of(&domain, key),
+                .map(|(key, value)| AddedEntry {
                     key: key.clone(),
                     value: *value,
                 })
@@ -447,13 +310,13 @@ mod hamt {
                 .map(|(key, value)| (key.clone(), Shape::Small(*value)))
                 .collect(),
         );
-        let (left, left_word, probes) = fixture(&domain, &pairs[..32], &overlay(32), &[flat]);
-        let (right, right_word, _) = fixture(&domain, &pairs[..20], &overlay(20), &[]);
+        let (left, left_word, probes) = fixture(&domain, &pairs[..32], &added(32), &[flat]);
+        let (right, right_word, _) = fixture(&domain, &pairs[..20], &added(20), &[]);
         assert!(exact_pair(&left, left_word, &right, right_word));
         assert!(exact_pair(&right, right_word, &left, left_word));
         assert!(exact_pair(&left, probes[0], &right, right_word));
         assert!(exact_pair(&right, right_word, &left, probes[0]));
-        let mut changed = overlay(20);
+        let mut changed = added(20);
         changed.last_mut().unwrap().value = -1;
         let (unequal, unequal_word, _) = fixture(&domain, &pairs[..20], &changed, &[]);
         assert!(!exact_pair(&left, left_word, &unequal, unequal_word));
@@ -466,25 +329,25 @@ mod hamt {
     #[test]
     fn synchronous_exact_retries_colliding_candidate_keys_before_comparing_values() {
         let domain = Domain::new();
+        let keys = super::super::map_semantic::canonical_binary_collision_bytes().map(Shape::Bin);
+        let expected_hash = hash_of(&domain, &keys[0]);
+        assert!(keys.iter().all(|key| hash_of(&domain, key) == expected_hash));
+        let fillers = (0..33).map(|key| (Shape::Small(key), key)).collect::<Vec<_>>();
         let entries = |reversed: bool| {
-            (0..4)
-                .map(|ordinal| {
-                    let key = if reversed { 3 - ordinal } else { ordinal };
-                    OverlayEntry {
-                        hash: 7,
-                        key: Shape::Small(key),
-                        value: key + 100,
-                    }
-                })
-                .collect::<Vec<_>>()
+            let mut entries = keys.iter().enumerate().map(|(index, key)| AddedEntry {
+                key: key.clone(),
+                value: index as i64 + 100,
+            }).collect::<Vec<_>>();
+            if reversed { entries.reverse(); }
+            entries
         };
-        let (left, left_word, _) = fixture(&domain, &[], &entries(false), &[]);
-        let (right, right_word, _) = fixture(&domain, &[], &entries(true), &[]);
+        let (left, left_word, _) = fixture(&domain, &fillers, &entries(false), &[]);
+        let (right, right_word, _) = fixture(&domain, &fillers, &entries(true), &[]);
         assert!(exact_pair(&left, left_word, &right, right_word));
         assert!(exact_pair(&right, right_word, &left, left_word));
         let mut changed = entries(true);
         changed.last_mut().unwrap().value = -1;
-        let (unequal, unequal_word, _) = fixture(&domain, &[], &changed, &[]);
+        let (unequal, unequal_word, _) = fixture(&domain, &fillers, &changed, &[]);
         assert!(!exact_pair(&left, left_word, &unequal, unequal_word));
         left.close();
         right.close();
@@ -507,7 +370,7 @@ mod hamt {
     }
 
     #[test]
-    fn synchronous_equivalent_reconciles_hybrid_partitions_and_mixed_maps() {
+    fn synchronous_equivalent_reconciles_direct_partitions_and_mixed_maps() {
         let domain = Domain::new();
         for width in [8, 40] {
             let pairs = (0..width)
@@ -518,11 +381,10 @@ mod hamt {
                     )
                 })
                 .collect::<Vec<_>>();
-            let overlay = |start: usize| {
+            let added = |start: usize| {
                 pairs[start..]
                     .iter()
-                    .map(|(key, value)| OverlayEntry {
-                        hash: hash_of(&domain, key),
+                    .map(|(key, value)| AddedEntry {
                         key: key.clone(),
                         value: *value,
                     })
@@ -536,15 +398,15 @@ mod hamt {
             );
             let left_split = if width > 32 { 32 } else { 4 };
             let (left, left_word, probes) =
-                fixture(&domain, &pairs[..left_split], &overlay(left_split), &[flat]);
+                fixture(&domain, &pairs[..left_split], &added(left_split), &[flat]);
             let (right, right_word, _) =
-                fixture_with_numeric_values(&domain, &pairs[..2], &overlay(2), &[], true);
+                fixture_with_numeric_values(&domain, &pairs[..2], &added(2), &[], true);
             assert!(equivalent_pair(&left, left_word, &right, right_word));
             assert!(equivalent_pair(&right, right_word, &left, left_word));
             assert!(equivalent_pair(&left, probes[0], &right, right_word));
             assert!(equivalent_pair(&right, right_word, &left, probes[0]));
             assert!(!exact_pair(&left, left_word, &right, right_word));
-            let mut changed = overlay(2);
+            let mut changed = added(2);
             changed.last_mut().unwrap().value = -1;
             let (unequal, unequal_word, _) =
                 fixture_with_numeric_values(&domain, &pairs[..2], &changed, &[], true);
@@ -558,32 +420,26 @@ mod hamt {
     #[test]
     fn synchronous_equivalent_retries_exact_collision_keys_then_restores_value_mode() {
         let domain = Domain::new();
+        let keys = super::super::map_semantic::canonical_binary_collision_bytes().map(Shape::Bin);
+        let expected_hash = hash_of(&domain, &keys[0]);
+        assert!(keys.iter().all(|key| hash_of(&domain, key) == expected_hash));
+        let fillers = (0..33).map(|key| (Shape::Small(key), key)).collect::<Vec<_>>();
         let entries = |reversed: bool| {
-            (0..4)
-                .map(|ordinal| {
-                    let key = if reversed { 3 - ordinal } else { ordinal };
-                    OverlayEntry {
-                        hash: 7,
-                        key: match key {
-                            2 => super::super::inline_exact::float(1.0),
-                            3 => Shape::Small(2),
-                            _ => Shape::Small(key),
-                        },
-                        value: key + 100,
-                    }
-                })
-                .collect::<Vec<_>>()
+            let mut entries = keys.iter().enumerate().map(|(index, key)| AddedEntry {
+                key: key.clone(),
+                value: index as i64 + 100,
+            }).collect::<Vec<_>>();
+            if reversed { entries.reverse(); }
+            entries
         };
-        let (left, left_word, _) = fixture(&domain, &[], &entries(false), &[]);
-        let (right, right_word, _) =
-            fixture_with_numeric_values(&domain, &[], &entries(true), &[], true);
+        let (left, left_word, _) = fixture(&domain, &fillers, &entries(false), &[]);
+        let (right, right_word, _) = fixture_with_numeric_values(&domain, &fillers, &entries(true), &[], true);
         assert!(equivalent_pair(&left, left_word, &right, right_word));
         assert!(equivalent_pair(&right, right_word, &left, left_word));
         assert!(!exact_pair(&left, left_word, &right, right_word));
         let mut changed = entries(true);
         changed.last_mut().unwrap().value = -1;
-        let (unequal, unequal_word, _) =
-            fixture_with_numeric_values(&domain, &[], &changed, &[], true);
+        let (unequal, unequal_word, _) = fixture_with_numeric_values(&domain, &fillers, &changed, &[], true);
         assert!(!equivalent_pair(&left, left_word, &unequal, unequal_word));
         left.close();
         right.close();
@@ -611,22 +467,11 @@ mod hamt {
         .unwrap();
     }
 
-    fn assert_hybrid(owner: &RegionSetOwner, word: ExecutionWord, base: usize, overlay: usize) {
-        let descriptor = owner.map_update_hamt_descriptor(word).unwrap();
-        assert!(matches!(
-            descriptor.semantic,
-            HamtSemanticAuthority::Hybrid { .. }
-        ));
-        assert_eq!(descriptor.store.len(), base);
-        assert_eq!(descriptor.origins.len(), overlay);
-    }
-
     #[test]
-    fn borrowed_order_hybrid_compares_all_base_and_overlay_keys_before_values() {
+    fn borrowed_order_direct_compares_all_base_and_added_keys_before_values() {
         use core::cmp::Ordering::Less;
         let domain = Domain::new();
-        let entry = |key, value| OverlayEntry {
-            hash: hash_of(&domain, &Shape::Small(key)),
+        let entry = |key, value| AddedEntry {
             key: Shape::Small(key),
             value,
         };
@@ -640,21 +485,20 @@ mod hamt {
                 &[],
             );
             let right_base = if change_base { 5 } else { 4 };
-            let right_overlay = if change_base { 3 } else { 5 };
+            let right_added = if change_base { 3 } else { 5 };
             let flat = Shape::Map(vec![
                 (Shape::Small(1), Shape::Small(-900)),
                 (Shape::Small(2), Shape::Small(0)),
                 (Shape::Small(right_base), Shape::Small(0)),
-                (Shape::Small(right_overlay), Shape::Small(0)),
+                (Shape::Small(right_added), Shape::Small(0)),
             ]);
             let (right, right_word, probes) = fixture(
                 &domain,
                 &[(Shape::Small(2), 0), (Shape::Small(right_base), 0)],
-                &[entry(1, -900), entry(right_overlay, 0)],
+                &[entry(1, -900), entry(right_added, 0)],
                 &[flat],
             );
-            assert_hybrid(&left, left_word, 2, 2);
-            assert_hybrid(&right, right_word, 2, 2);
+
             assert_order_pair(&left, left_word, &right, right_word, Less, Less);
             assert_order_pair(&left, left_word, &right, probes[0], Less, Less);
             left.close();
@@ -663,32 +507,30 @@ mod hamt {
     }
 
     #[test]
-    fn borrowed_order_hybrid_sorts_values_and_restores_arithmetic_mode() {
+    fn borrowed_order_direct_sorts_values_and_restores_arithmetic_mode() {
         use core::cmp::Ordering::{Equal, Less};
         let domain = Domain::new();
         let pairs = (0..8)
             .map(|key| (Shape::Small(key), key))
             .collect::<Vec<_>>();
-        let overlay = |start: usize| {
+        let added = |start: usize| {
             pairs[start..]
                 .iter()
                 .rev()
-                .map(|(key, value)| OverlayEntry {
-                    hash: hash_of(&domain, key),
+                .map(|(key, value)| AddedEntry {
                     key: key.clone(),
                     value: *value,
                 })
                 .collect::<Vec<_>>()
         };
-        let (left, left_word, _) = fixture(&domain, &pairs[..4], &overlay(4), &[]);
+        let (left, left_word, _) = fixture(&domain, &pairs[..4], &added(4), &[]);
         let (right, right_word, _) =
-            fixture_with_numeric_values(&domain, &pairs[..2], &overlay(2), &[], true);
-        assert_hybrid(&left, left_word, 4, 4);
-        assert_hybrid(&right, right_word, 2, 6);
+            fixture_with_numeric_values(&domain, &pairs[..2], &added(2), &[], true);
+
         assert_order_pair(&left, left_word, &right, right_word, Less, Equal);
-        // The least differing value is in the base on the left and overlay
+        // The least differing value is in the base on the left and added
         // on the right. A later value differs in the opposite direction.
-        let mut changed = overlay(2);
+        let mut changed = added(2);
         changed
             .iter_mut()
             .find(|entry| structurally_equal(&entry.key, &Shape::Small(2)))
@@ -707,33 +549,30 @@ mod hamt {
     }
 
     #[test]
-    fn borrowed_order_hybrid_keeps_numeric_keys_exact_in_arithmetic_mode() {
+    fn borrowed_order_direct_keeps_numeric_keys_exact_in_arithmetic_mode() {
         use core::cmp::Ordering::Less;
         let domain = Domain::new();
-        let entry = |key: Shape, value| OverlayEntry {
-            hash: hash_of(&domain, &key),
+        let entry = |key: Shape, value| AddedEntry {
             key,
             value,
         };
         let base = [(Shape::Small(0), 100)];
         let (left, left_word, _) = fixture(&domain, &base, &[entry(Shape::Small(1), 900)], &[]);
         let (right, right_word, _) = fixture(&domain, &base, &[entry(float(1.0), -900)], &[]);
-        assert_hybrid(&left, left_word, 1, 1);
-        assert_hybrid(&right, right_word, 1, 1);
+
         assert_order_pair(&left, left_word, &right, right_word, Less, Less);
         left.close();
         right.close();
     }
 
     #[test]
-    fn borrowed_order_hybrid_base_replacement_does_not_duplicate_the_key() {
+    fn borrowed_order_direct_base_replacement_does_not_duplicate_the_key() {
         use core::cmp::Ordering::Equal;
         let domain = Domain::new();
         let (mut owner, source, probes) = fixture(
             &domain,
             &[(Shape::Small(1), -100)],
-            &[OverlayEntry {
-                hash: hash_of(&domain, &Shape::Small(3)),
+            &[AddedEntry {
                 key: Shape::Small(3),
                 value: 30,
             }],
@@ -742,7 +581,7 @@ mod hamt {
                 (Shape::Small(3), Shape::Small(30)),
             ])],
         );
-        assert_hybrid(&owner, source, 1, 1);
+
         let key = ExecutionWord::small(1).unwrap();
         let value = ExecutionWord::small(7).unwrap();
         let receipt = owner
@@ -756,9 +595,9 @@ mod hamt {
                 3,
                 value,
                 hash_of(&domain, &Shape::Small(1)),
-                PreparedMapUpdatePointRoute::Base {
-                    candidate: 0,
-                    insertion: 0,
+                PreparedMapUpdatePointRoute::FlatReplace {
+                    pair: 0,
+                    pair_count: 2,
                 },
             )
             .unwrap();
@@ -777,35 +616,27 @@ mod hamt {
         else {
             panic!("the base value must change");
         };
-        assert_hybrid(&owner, roots[1], 0, 2);
+
         assert_order_pair(&owner, roots[1], &owner, roots[0], Equal, Equal);
         owner.close();
     }
 
     #[derive(Debug, PartialEq)]
     enum Truth {
-        Overlay(i64),
-        Base,
+        Added(i64),
+        Base(i64),
         Absent,
     }
 
-    fn check(base: Vec<Shape>, overlay: Vec<Shape>, collide: bool) {
+    fn check(base: Vec<Shape>, added: Vec<Shape>) {
         let base = distinct(base);
-        let overlay = distinct(overlay);
-        let probes = probes(&[base.clone(), overlay.clone()].concat());
+        let added = distinct(added);
+        let probes = probes(&[base.clone(), added.clone()].concat());
         let domain = Domain::new();
-        let shared_hash = overlay.first().map(|key| hash_of(&domain, key));
-        let entries = overlay
+        let entries = added
             .iter()
             .enumerate()
-            .map(|(index, key)| OverlayEntry {
-                // Overlay keys that really collide share one routing hash,
-                // so the collision node holds several distinct keys.
-                hash: if collide {
-                    shared_hash.unwrap()
-                } else {
-                    hash_of(&domain, key)
-                },
+            .map(|(index, key)| AddedEntry {
                 key: key.clone(),
                 value: 1_000 + index as i64,
             })
@@ -817,28 +648,22 @@ mod hamt {
             .collect::<Vec<_>>();
         let (owner, map, words) = fixture(&domain, &base_pairs, &entries, &probes);
         for (probe, word) in probes.iter().zip(&words) {
-            // With a forced shared hash, only the first overlay key routes
-            // by its own hash; a colliding stranger is reachable solely
-            // through its own (different) hash and must be Absent.
-            let routed = |key: &Shape| {
-                !collide || overlay.first().is_some_and(|f| structurally_equal(f, key))
-            };
-            let truth = if let Some(index) = position(&overlay, probe)
-                && routed(probe)
-            {
-                Truth::Overlay(1_000 + index as i64)
-            } else if position(&base, probe).is_some() {
-                Truth::Base
+            let truth = if let Some(index) = position(&added, probe) {
+                Truth::Added(1_000 + index as i64)
+            } else if let Some(index) = position(&base, probe) {
+                Truth::Base(index as i64)
             } else {
                 Truth::Absent
             };
             let observed = query(&owner, map, *word);
             let ok = match (&observed, &truth) {
-                (RegionSetInlineMapQuery::Present(Some(value)), Truth::Overlay(v)) => {
+                (RegionSetInlineMapQuery::Present(Some(value)), Truth::Added(v)) => {
                     *value == ExecutionWord::small(*v).unwrap()
                 }
-                (RegionSetInlineMapQuery::Present(None), Truth::Base)
-                | (RegionSetInlineMapQuery::Absent, Truth::Absent) => true,
+                (RegionSetInlineMapQuery::Present(Some(value)), Truth::Base(v)) => {
+                    *value == ExecutionWord::small(*v).unwrap()
+                }
+                (RegionSetInlineMapQuery::Absent, Truth::Absent) => true,
                 _ => false,
             };
             assert!(ok, "{observed:?} but truth is {truth:?} for {probe:?}");
@@ -847,78 +672,25 @@ mod hamt {
     }
 
     #[test]
-    fn detached_store_maps_decide_without_an_overlay() {
+    fn direct_hamt_maps_decide_mixed_keys() {
         use Shape::*;
-        let domain = Domain::new();
-        let base = vec![
-            Small(1),
-            Atom(1),
-            Tuple(vec![Small(3), Atom(2)]),
-            Bin(vec![7; 70]),
-            float(-0.0),
+        let mut base = vec![
+            Small(1), Atom(1), Tuple(vec![Small(3), Atom(2)]),
+            Bin(vec![7; 70]), float(-0.0),
         ];
-        let store = Arc::new(
-            PersistentMapStore::from_hamt_pairs_last_wins(
-                domain.vm.clone(),
-                base.iter()
-                    .enumerate()
-                    .map(|(index, key)| {
-                        (
-                            persistent_root(&domain, key),
-                            persistent_small(index as i64),
-                        )
-                    })
-                    .collect(),
-            )
-            .unwrap(),
-        );
-        let mut owner =
-            RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1 + 64)).unwrap();
-        let probes = probes(&base);
-        let words = install(&domain, &mut owner, &probes);
-        for (probe, word) in probes.iter().zip(&words) {
-            let expected = position(&base, probe).is_some();
-            let observed = query(&owner, external_word(1), *word);
-            match (observed, expected) {
-                (RegionSetInlineMapQuery::Present(None), true)
-                | (RegionSetInlineMapQuery::Absent, false) => {}
-                (observed, expected) => {
-                    panic!("{observed:?} but membership is {expected} for {probe:?}")
-                }
-            }
-        }
-        owner.close();
+        base.extend((100..133).map(Small));
+        check(base, vec![]);
     }
 
     #[test]
-    fn hash_array_map_words_compare_by_word_without_projecting_their_descriptor() {
-        use Shape::*;
+    fn direct_hamt_words_compare_by_word_without_projecting_children() {
         let domain = Domain::new();
-        let base = vec![Small(1), Atom(1)];
-        let store = Arc::new(
-            PersistentMapStore::from_hamt_pairs_last_wins(
-                domain.vm.clone(),
-                base.iter()
-                    .enumerate()
-                    .map(|(index, key)| {
-                        (
-                            persistent_root(&domain, key),
-                            persistent_small(index as i64),
-                        )
-                    })
-                    .collect(),
-            )
-            .unwrap(),
-        );
-        let mut owner =
-            RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1 + 64)).unwrap();
-        let words = install(&domain, &mut owner, &probes(&base));
-        let map = external_word(1);
-        // `erts_debug:same/2` on a hash-array map and any other value: the
-        // words differ, and only a PID or Port descriptor is ever projected.
-        for other in &words {
+        let base = (0..33).map(|key| (Shape::Small(key), key)).collect::<Vec<_>>();
+        let probes = vec![Shape::Small(-1), Shape::Atom(1), Shape::Nil];
+        let (owner, map, words) = fixture(&domain, &base, &[], &probes);
+        for other in words {
             let same = owner
-                .with_owner_term_ref_pair(map, *other, |left, right| left.same_tagged_word(&right))
+                .with_owner_term_ref_pair(map, other, |left, right| left.same_tagged_word(&right))
                 .unwrap();
             assert_eq!(same, Ok(false));
         }
@@ -926,7 +698,7 @@ mod hamt {
     }
 
     #[test]
-    fn base_overlay_and_absent_keys_are_decided_exactly() {
+    fn base_added_and_absent_keys_are_decided_exactly() {
         use Shape::*;
         check(
             vec![
@@ -939,28 +711,25 @@ mod hamt {
                 List(vec![Small(7), float(7.0)]),
             ],
             vec![Small(2), Tuple(vec![Small(9)]), Bin(vec![9, 9])],
-            false,
         );
     }
 
     #[test]
-    fn overlay_shadows_an_equal_base_key() {
+    fn added_shadows_an_equal_base_key() {
         use Shape::*;
         check(
             vec![Small(1), Tuple(vec![Atom(1)])],
             vec![Small(1), Tuple(vec![Atom(1)])],
-            false,
         );
     }
 
     #[test]
-    fn overlay_collision_node_walks_distinct_keys_in_order() {
-        use Shape::*;
-        check(
-            vec![Small(5)],
-            vec![Small(1), Tuple(vec![Small(1)]), float(1.0), Bin(vec![1])],
-            true,
-        );
+    fn direct_collision_node_walks_distinct_keys_in_order() {
+        let domain = Domain::new();
+        let keys = super::super::map_semantic::canonical_binary_collision_bytes().map(Shape::Bin);
+        let hash = hash_of(&domain, &keys[0]);
+        assert!(keys.iter().all(|key| hash_of(&domain, key) == hash));
+        check((0..33).map(Shape::Small).collect(), keys.into_iter().collect());
     }
 
     #[test]
@@ -1094,9 +863,9 @@ mod hamt {
         });
     }
 
-    /// A literal key finds, or proves absent, entries of a Detached Store map.
+    /// A literal key finds, or proves absent, entries of a Direct map.
     #[test]
-    fn literal_keys_query_a_store_map_exactly() {
+    fn literal_keys_query_a_direct_map_exactly() {
         use Shape::*;
         let domain = Domain::new();
         let base = vec![
@@ -1111,23 +880,11 @@ mod hamt {
                 Tuple(vec![Atom(3), List(vec![Small(1), Atom(4)])]),
             ]),
         ];
-        let store = Arc::new(
-            PersistentMapStore::from_hamt_pairs_last_wins(
-                domain.vm.clone(),
-                base.iter()
-                    .enumerate()
-                    .map(|(index, key)| {
-                        (
-                            persistent_root(&domain, key),
-                            persistent_small(index as i64),
-                        )
-                    })
-                    .collect(),
-            )
-            .unwrap(),
-        );
-        let owner =
-            RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1 + 64)).unwrap();
+        let mut pairs = base.iter().enumerate()
+            .map(|(index, key)| (key.clone(), index as i64))
+            .collect::<Vec<_>>();
+        pairs.extend((100..133).map(|key| (Small(key), key)));
+        let (owner, map, _) = fixture(&domain, &pairs, &[], &[]);
         let probes = probes(&base);
         let inputs = probes.iter().map(to_etf).collect::<Vec<_>>();
         let inputs = inputs
@@ -1147,7 +904,7 @@ mod hamt {
                 .and_then(|role| cohort.select_role(role))
                 .unwrap();
             let observed = owner
-                .with_owner_term_ref(external_word(1), |map| {
+                .with_owner_term_ref(map, |map| {
                     selection
                         .with_term_ref(|literal| {
                             map.exact_map_query_bounded(RegionSetInlineMapKey::Activated(&literal))
@@ -1155,11 +912,13 @@ mod hamt {
                         .unwrap()
                 })
                 .unwrap();
-            match (observed, position(&base, probe).is_some()) {
-                (RegionSetInlineMapQuery::Present(None), true)
-                | (RegionSetInlineMapQuery::Absent, false) => {}
+            match (observed, position(&base, probe)) {
+                (RegionSetInlineMapQuery::Present(Some(value)), Some(index)) => {
+                    assert_eq!(value, ExecutionWord::small(index as i64).unwrap());
+                }
+                (RegionSetInlineMapQuery::Absent, None) => {}
                 (observed, expected) => {
-                    panic!("{observed:?} but membership is {expected} for literal {probe:?}")
+                    panic!("{observed:?} but membership is {expected:?} for literal {probe:?}")
                 }
             }
         }
@@ -1170,13 +929,13 @@ mod hamt {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(120))]
 
         #[test]
-        fn generated_hybrid_maps_agree_with_structural_membership(
+        fn generated_direct_maps_agree_with_structural_membership(
             base in proptest::collection::vec(shape(), 0..5),
-            overlay in proptest::collection::vec(shape(), 0..4),
+            added in proptest::collection::vec(shape(), 0..4),
         ) {
             let base: Vec<_> = base.into_iter().filter(|s| !has_map(s)).collect();
-            let overlay: Vec<_> = overlay.into_iter().filter(|s| !has_map(s)).collect();
-            check(base, overlay, false);
+            let added: Vec<_> = added.into_iter().filter(|s| !has_map(s)).collect();
+            check(base, added);
         }
     }
 }
