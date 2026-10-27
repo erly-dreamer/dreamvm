@@ -213,14 +213,15 @@ pub(super) fn begin_node(
     let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
     if let RegionSetDetachSource::Original(source) = source_view {
         let (shell, global_fun, origin) = source.selected_copy_facts(node)?;
-        let literal = if global_fun {
-            true
-        } else if let Some(origin) = origin.filter(|origin| origin.borrowable) {
+        // Permanent fun semantics do not remove the original carrier's
+        // physical Area dependency while unchanged owned input is retained.
+        let area_literal = if let Some(origin) = origin.filter(|origin| origin.borrowable) {
             let area = origin.origin.resident_area().ok_or_else(invalid)?;
             observation.retain_area(&area)?
         } else {
             false
         };
+        let literal = global_fun || area_literal;
         let shell = shell.min(COPY_FEE_WORD_LIMIT);
         return Ok(CopyNode {
             plain: shell,

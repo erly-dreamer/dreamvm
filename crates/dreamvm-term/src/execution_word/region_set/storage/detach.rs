@@ -186,6 +186,7 @@ impl RegionSetFragmentDetachCancellation {
             RegionSetFragmentDetachCore {
                 identity,
                 roots,
+                original,
                 traversal,
                 output,
                 prepared_output,
@@ -223,6 +224,7 @@ impl RegionSetFragmentDetachCancellation {
             };
         }
         retire_field!(roots);
+        retire_field!(original);
         retire_field!(traversal);
         retire_field!(output);
         retire_field!(prepared_output);

@@ -69,7 +69,8 @@ use detach_output::{
 };
 use detach_source::{
     OriginalMapAllocation, RegionSetDetachPublication, RegionSetDetachSelection,
-    RegionSetDetachSource, RegionSetOriginalDetachSource,
+    RegionSetDetachSource, RegionSetOriginalDetachSource, SelectedOwnedAdvance,
+    SelectedOwnedSendState,
 };
 mod etf_read;
 mod exact_equality;
@@ -19923,6 +19924,7 @@ pub struct RegionSetFragmentDetachSessionIn<C: PinCustody> {
 
 /// Private operation storage shared by seated, transferred and cancelled custody.
 struct RegionSetFragmentDetachCore {
+    original: Option<SelectedOwnedSendState>,
     identity: RegionRootScanIdentity,
     roots: Vec<ExecutionWord>,
     completion: RegionSetFragmentDetachCompletion,
@@ -19949,6 +19951,7 @@ struct RegionSetFragmentDetachCore {
 enum RegionSetFragmentDetachCompletion {
     UniqueFragment,
     OwnedRootGroup,
+    SelectedOwned,
 }
 
 struct RegionSetDetachPreparedSource {
@@ -20933,12 +20936,24 @@ fn advance_region_set_detach_traversal(
 
 // The table is invocation-local and leaves discovery order and the trace index intact.
 fn detached_literal_origin_candidate(
-    source: &LiveB5Source<'_>,
+    source_view: RegionSetDetachSource<'_, '_>,
     node: &RegionSetDetachNode,
 ) -> Result<
     Option<(ImmutableLiteralSourceOrigin, ResolvedFragmentRoot)>,
     RegionSetFragmentDetachRejection,
 > {
+    let source = match source_view {
+        RegionSetDetachSource::Original(original) => {
+            if source_view.is_private_map_allocation(node)? {
+                return Ok(None);
+            }
+            return Ok(original
+                .selected_origin(node)
+                .filter(|origin| origin.borrowable)
+                .map(|origin| (origin.origin.clone(), origin.source_root)));
+        }
+        RegionSetDetachSource::Resident(source) => source,
+    };
     let RegionSetDetachSelection::Resident(word) = node.selection else {
         return Ok(None);
     };

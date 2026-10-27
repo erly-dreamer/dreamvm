@@ -24,7 +24,8 @@ pub(super) struct RegionSetOriginalDetachSource<'forest> {
 
 #[path = "selected_send_source.rs"]
 mod selected_send_source;
-use selected_send_source::{OriginalDetachOwners, SelectedOriginalOwners};
+use selected_send_source::OriginalDetachOwners;
+pub(super) use selected_send_source::{SelectedOwnedAdvance, SelectedOwnedSendState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum OriginalMapAllocation {

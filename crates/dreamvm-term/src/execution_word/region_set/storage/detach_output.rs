@@ -296,10 +296,7 @@ impl RegionSetDetachOutputPreparation {
                 if traversal.copy_literals {
                     self.phase = OutputPhase::ReserveLiteralOrigins;
                 } else if let Some(node) = traversal.nodes.get(index) {
-                    let RegionSetDetachSource::Resident(resident) = source else {
-                        return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
-                    };
-                    if detached_literal_origin_candidate(resident, node)?.is_some() {
+                    if detached_literal_origin_candidate(source, node)?.is_some() {
                         self.origin_count = self
                             .origin_count
                             .checked_add(1)
@@ -328,11 +325,8 @@ impl RegionSetDetachOutputPreparation {
                 if traversal.copy_literals {
                     self.phase = OutputPhase::ReserveWords;
                 } else if let Some(node) = traversal.nodes.get(index) {
-                    let RegionSetDetachSource::Resident(resident) = source else {
-                        return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
-                    };
                     if let Some((origin, source_root)) =
-                        detached_literal_origin_candidate(resident, node)?
+                        detached_literal_origin_candidate(source, node)?
                     {
                         if !origin.belongs_to_vm(vm) {
                             return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);

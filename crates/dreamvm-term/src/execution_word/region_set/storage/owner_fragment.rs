@@ -265,6 +265,15 @@ fn refresh_detach_session_one(
     observed: RegionRootScanIdentity,
     work_performed: &mut usize,
 ) -> Result<bool, RegionSetFragmentDetachRejection> {
+    if session.original.is_some() {
+        session.identity = observed.clone();
+        if let Some(publication) = &mut session.publication {
+            publication.identity = observed;
+            publication.refresh_identity = None;
+            publication.refresh_cursor = publication.traversal.nodes.len();
+        }
+        return Ok(true);
+    }
     if let Some(traversal) = &mut session.traversal {
         if session.identity.same_publication(&observed) && traversal.refresh.is_none() {
             return Ok(true);
@@ -535,6 +544,39 @@ fn prepare_copied_map_graph_words(
     Ok(prepared)
 }
 
+fn new_fragment_detach_core(
+    identity: RegionRootScanIdentity,
+    roots: Vec<ExecutionWord>,
+    completion: RegionSetFragmentDetachCompletion,
+    traversal: Option<RegionSetDetachTraversal>,
+    original: Option<SelectedOwnedSendState>,
+) -> RegionSetFragmentDetachCore {
+    RegionSetFragmentDetachCore {
+        original,
+
+        identity,
+        roots,
+        completion,
+        traversal,
+        output: None,
+        prepared_output: None,
+        seal_storage: None,
+        backing_preparation: None,
+        proof_parts: None,
+        manifest_preparation: None,
+        manifest: None,
+        local_preparation: None,
+        pending_building_retirement: None,
+        origin_install_storage: None,
+        pending_unique_fragment: None,
+        structural_report: None,
+        retained_structural: None,
+        publication_report: None,
+        publication: None,
+        output_refresh: None,
+    }
+}
+
 impl RegionSetOwner {
     /// Start detaching one complete same-owner root cohort into a VM-local Fragment.
     ///
@@ -601,6 +643,54 @@ impl RegionSetOwner {
         Ok(session)
     }
 
+    /// Start bounded pricing and conditional owning replacement of paid owned
+    /// send roles: payload zero and an optional ordinary label at one.
+    /// No input owner moves until every initial allocation has been admitted.
+    ///
+    /// # Errors
+    /// Returns role mismatch, lease refusal or allocation failure. On refusal
+    /// the original input vector remains unchanged.
+    #[doc(hidden)]
+    pub fn start_selected_owned_send_preparation(
+        &self,
+        lease: &SchedulerTermLease,
+        roots: &mut Vec<OwnedTerm>,
+        purposes: Vec<SelectedSendCopyRole>,
+    ) -> Result<RegionSetFragmentDetachSession, RegionSetFragmentDetachRejection> {
+        lease
+            .validate_region_set_detach_open()
+            .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
+        let identity = self
+            .root_scan_identity(lease)
+            .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
+        let original = SelectedOwnedSendState::new(roots.len(), purposes)?;
+        #[cfg(test)]
+        if REJECT_DETACH_CORE_ADMISSION.with(|reject| reject.replace(false)) {
+            return Err(RegionSetFragmentDetachRejection::AllocationFailure);
+        }
+        let core = ControlBox::try_new_in(
+            [new_fragment_detach_core(
+                identity,
+                Vec::new(),
+                RegionSetFragmentDetachCompletion::SelectedOwned,
+                None,
+                Some(original),
+            )],
+            capture_allocator(),
+        )
+        .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+        let mut session = RegionSetFragmentDetachSession {
+            core,
+            _custody: PhantomData,
+        };
+        let original = session.core[0]
+            .original
+            .as_mut()
+            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+        original.inputs = core::mem::take(roots);
+        Ok(session)
+    }
+
     fn start_fragment_root_batch_detach_for_purpose(
         &self,
         lease: &SchedulerTermLease,
@@ -624,28 +714,13 @@ impl RegionSetOwner {
         let traversal =
             new_region_set_detach_traversal(capture_allocator(), roots.len(), copy_literals);
         let core = ControlBox::try_new_in(
-            [RegionSetFragmentDetachCore {
+            [new_fragment_detach_core(
                 identity,
                 roots,
                 completion,
-                traversal: Some(traversal),
-                output: None,
-                prepared_output: None,
-                seal_storage: None,
-                backing_preparation: None,
-                proof_parts: None,
-                manifest_preparation: None,
-                manifest: None,
-                local_preparation: None,
-                pending_building_retirement: None,
-                origin_install_storage: None,
-                pending_unique_fragment: None,
-                structural_report: None,
-                retained_structural: None,
-                publication_report: None,
-                publication: None,
-                output_refresh: None,
-            }],
+                Some(traversal),
+                None,
+            )],
             capture_allocator(),
         )
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
@@ -718,6 +793,34 @@ impl RegionSetOwner {
             }
             let session = &mut session.core[0];
 
+            if let Some(original) = &mut session.original {
+                if !original.is_copying() {
+                    work_performed = work_performed.saturating_add(1);
+                    match original
+                        .advance_one(&lease.vm_identity_domain(), &mut session.traversal)?
+                    {
+                        SelectedOwnedAdvance::Pending => {
+                            return Ok(RegionSetFragmentDetachProgress::Pending);
+                        }
+                        SelectedOwnedAdvance::Ready => {
+                            return Ok(RegionSetFragmentDetachProgress::Ready);
+                        }
+                        SelectedOwnedAdvance::StartOutput => {
+                            let traversal = session
+                                .traversal
+                                .take()
+                                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                            session.output = Some(RegionSetDetachOutputPreparation::new(
+                                traversal,
+                                original.output_roots().len(),
+                                RegionSetFragmentDetachFaultSelector::default(),
+                            ));
+                            return Ok(RegionSetFragmentDetachProgress::Pending);
+                        }
+                    }
+                }
+            }
+
             if let Some(publication) = &mut session.publication {
                 if publication.active_slots.capacity() != publication.active_carriers.len() {
                     publication
@@ -734,7 +837,7 @@ impl RegionSetOwner {
                     publication.advance_writable_carrier_preparation(self)?;
                     return Ok(RegionSetFragmentDetachProgress::Pending);
                 }
-                if session.completion == RegionSetFragmentDetachCompletion::OwnedRootGroup
+                if session.completion != RegionSetFragmentDetachCompletion::UniqueFragment
                     && !publication.root_group_prepared
                 {
                     work_performed = work_performed.saturating_add(1);
@@ -745,6 +848,11 @@ impl RegionSetOwner {
                 }
                 if publication.unique_fragment.is_none() && !publication.root_group_prepared {
                     return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                }
+                if let Some(original) = &mut session.original {
+                    work_performed = work_performed.saturating_add(1);
+                    original.start_assembly(publication)?;
+                    return Ok(RegionSetFragmentDetachProgress::Pending);
                 }
                 return Ok(RegionSetFragmentDetachProgress::Ready);
             }
@@ -1003,12 +1111,21 @@ impl RegionSetOwner {
             if let Some(output) = &mut session.output {
                 let source = LiveB5Source::open_region_set_detach(self)
                     .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-                let output_step = output.advance(
-                    RegionSetDetachSource::Resident(&source),
-                    |index| RegionSetDetachSelection::Resident(session.roots[index]),
-                    &lease.vm_identity_domain(),
-                    1,
-                );
+                let output_step = if let Some(original) = &session.original {
+                    output.advance(
+                        original.source(),
+                        |index| original.output_roots()[index],
+                        &lease.vm_identity_domain(),
+                        1,
+                    )
+                } else {
+                    output.advance(
+                        RegionSetDetachSource::Resident(&source),
+                        |index| RegionSetDetachSelection::Resident(session.roots[index]),
+                        &lease.vm_identity_domain(),
+                        1,
+                    )
+                };
                 work_performed = work_performed.saturating_add(output_step.work_performed);
                 match output_step.result? {
                     RegionSetDetachOutputProgress::Pending => {}
@@ -1125,6 +1242,48 @@ impl RegionSetOwner {
                 work_performed,
                 result: Err(error),
             },
+        }
+    }
+
+    /// Extract complete paid owners and their observation without retiring the
+    /// original sources. Retire the same session through `into_cancellation`
+    /// outside the resident lease after successful extraction or cancellation.
+    ///
+    /// # Errors
+    /// Returns lease/publication refusal or an incomplete operation, preserving
+    /// both the source seat and any prepared output for the caller.
+    #[doc(hidden)]
+    pub fn finish_selected_owned_send_preparation(
+        &mut self,
+        lease: &SchedulerTermLease,
+        session: &mut RegionSetFragmentDetachSession,
+    ) -> RegionSetFragmentDetachStep<(Vec<OwnedTerm>, SelectedSendCopyObservation)> {
+        let mut work_performed = 1usize;
+        let result = (|| {
+            lease
+                .validate_region_set_detach_open()
+                .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
+            let observed = self
+                .root_scan_identity(lease)
+                .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
+            let core = &mut session.core[0];
+            if core.completion != RegionSetFragmentDetachCompletion::SelectedOwned {
+                return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+            }
+            refresh_detach_session_one(self, lease, core, observed, &mut work_performed)?;
+            if let Some(publication) = &core.publication {
+                let pin = self.pin_fragment_root_batch_detach_publication(lease, publication);
+                work_performed = work_performed.saturating_add(pin.work_performed);
+                pin.result?;
+            }
+            core.original
+                .as_mut()
+                .and_then(SelectedOwnedSendState::take_ready)
+                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)
+        })();
+        RegionSetFragmentDetachStep {
+            work_performed,
+            result,
         }
     }
 

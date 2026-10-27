@@ -1033,3 +1033,251 @@ impl RegionSetOriginalDetachSource<'_> {
         Ok((shell, global_fun, self.selected_origin(node)))
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnedPhase {
+    Owners(usize),
+    Selections(usize),
+    Pricing,
+    Copying,
+    Assemble { next: usize, copied: bool },
+    Ready,
+    Finished,
+}
+
+pub(in crate::execution_word::region_set::storage) enum SelectedOwnedAdvance {
+    Pending,
+    StartOutput,
+    Ready,
+}
+
+/// The actual immutable input seat of the common detach operation.
+/// Original inputs and source tables remain here after result extraction,
+/// so existing cancellation custody retires them outside the resident loan.
+pub(in crate::execution_word::region_set::storage) struct SelectedOwnedSendState {
+    pub(in crate::execution_word::region_set::storage) inputs: Vec<OwnedTerm>,
+    preparation: SelectedOriginalPreparation,
+    all_roots: Vec<RegionSetDetachSelection>,
+    compound_roots: Vec<RegionSetDetachSelection>,
+    compound: Vec<bool>,
+    outputs: Vec<OwnedTerm>,
+    observation: Option<SelectedSendCopyObservation>,
+    root_iter: Option<OwnedTermIter>,
+    phase: OwnedPhase,
+}
+
+impl SelectedOwnedSendState {
+    pub(in crate::execution_word::region_set::storage) fn new(
+        count: usize,
+        purposes: Vec<SelectedSendCopyRole>,
+    ) -> Result<Self, RegionSetFragmentDetachRejection> {
+        if !matches!(
+            purposes.as_slice(),
+            [SelectedSendCopyRole::PayloadLitopt]
+                | [
+                    SelectedSendCopyRole::PayloadLitopt,
+                    SelectedSendCopyRole::Ordinary
+                ]
+        ) || count != purposes.len()
+        {
+            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+        }
+        let mut all_roots = Vec::new();
+        let mut compound_roots = Vec::new();
+        let mut compound = Vec::new();
+        let mut outputs = Vec::new();
+        all_roots
+            .try_reserve_exact(count)
+            .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+        compound_roots
+            .try_reserve_exact(count)
+            .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+        compound
+            .try_reserve_exact(count)
+            .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+        outputs
+            .try_reserve_exact(count)
+            .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+        Ok(Self {
+            inputs: Vec::new(),
+            preparation: SelectedOriginalPreparation::new(),
+            all_roots,
+            compound_roots,
+            compound,
+            outputs,
+            observation: Some(SelectedSendCopyObservation::new(purposes)?),
+            root_iter: None,
+            phase: OwnedPhase::Owners(0),
+        })
+    }
+
+    pub(in crate::execution_word::region_set::storage) fn source(
+        &self,
+    ) -> RegionSetDetachSource<'_, 'static> {
+        RegionSetDetachSource::Original(&self.preparation.source)
+    }
+
+    pub(in crate::execution_word::region_set::storage) fn output_roots(
+        &self,
+    ) -> &[RegionSetDetachSelection] {
+        &self.compound_roots
+    }
+
+    pub(in crate::execution_word::region_set::storage) fn advance_one(
+        &mut self,
+        vm: &VmIdentityDomain,
+        traversal: &mut Option<RegionSetDetachTraversal>,
+    ) -> Result<SelectedOwnedAdvance, RegionSetFragmentDetachRejection> {
+        let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
+        match self.phase {
+            OwnedPhase::Owners(next) => {
+                if !self.preparation.work.is_empty() {
+                    self.preparation.advance_one()?;
+                } else if let Some(input) = self.inputs.get(next) {
+                    if !input.can_import_into(vm) {
+                        return Err(invalid());
+                    }
+                    self.preparation
+                        .push_root(input.clone_persistent_root_for_semantics())?;
+                    self.phase = OwnedPhase::Owners(next + 1);
+                } else {
+                    self.phase = OwnedPhase::Selections(0);
+                }
+            }
+            OwnedPhase::Selections(next) => {
+                if let Some(input) = self.inputs.get(next) {
+                    let root = input.clone_persistent_root_for_semantics();
+                    let source = &self.preparation.source;
+                    let selection = RegionSetDetachSource::Original(source).original_projection(
+                        source
+                            .literal_persistent_root_projection(&root)
+                            .map_err(map_original_semantic_rejection)?,
+                    )?;
+                    let compound = !matches!(selection, RegionSetDetachSelection::Immediate(_));
+                    self.all_roots.push(selection);
+                    self.compound.push(compound);
+                    if compound {
+                        self.compound_roots.push(selection);
+                    }
+                    self.phase = OwnedPhase::Selections(next + 1);
+                } else {
+                    let mut prepared = new_region_set_detach_traversal(
+                        capture_allocator(),
+                        self.inputs.len(),
+                        false,
+                    );
+                    prepared.copy = self.observation.take();
+                    *traversal = Some(prepared);
+                    self.phase = OwnedPhase::Pricing;
+                }
+            }
+            OwnedPhase::Pricing => {
+                let prepared = traversal.as_mut().ok_or_else(invalid)?;
+                if region_set_detach_traversal_complete(prepared) {
+                    if self.preparation.requires_copy && !self.compound_roots.is_empty() {
+                        self.phase = OwnedPhase::Copying;
+                        return Ok(SelectedOwnedAdvance::StartOutput);
+                    }
+                    self.observation = prepared.copy.take();
+                    self.phase = OwnedPhase::Assemble {
+                        next: 0,
+                        copied: false,
+                    };
+                } else {
+                    advance_region_set_detach_traversal(
+                        self.source(),
+                        RegionSetDetachRootSet::Selected(&self.all_roots),
+                        prepared,
+                        RegionSetFragmentDetachFaultSelector::default(),
+                    )?;
+                }
+            }
+            OwnedPhase::Assemble { next, copied } => {
+                if next == self.inputs.len() {
+                    if copied
+                        && self
+                            .root_iter
+                            .as_mut()
+                            .is_some_and(|roots| roots.next().is_some())
+                    {
+                        return Err(invalid());
+                    }
+                    self.phase = OwnedPhase::Ready;
+                    return Ok(SelectedOwnedAdvance::Ready);
+                }
+                let output = if self.compound[next] {
+                    if copied {
+                        self.root_iter
+                            .as_mut()
+                            .and_then(Iterator::next)
+                            .ok_or_else(invalid)?
+                    } else {
+                        self.inputs[next].clone()
+                    }
+                } else {
+                    let RegionSetDetachSelection::Immediate(word) = self.all_roots[next] else {
+                        return Err(invalid());
+                    };
+                    match word.decode().map_err(|_| invalid())? {
+                        DecodedFragmentStorageWord::Small(value) => {
+                            OwnedTerm::portable_small(value).map_err(|_| invalid())?
+                        }
+                        DecodedFragmentStorageWord::Atom(index) => OwnedTerm::portable_atom(
+                            crate::atom_registry::resolve(index)
+                                .ok_or_else(invalid)?
+                                .atom_index()
+                                .atom()
+                                .clone(),
+                        ),
+                        DecodedFragmentStorageWord::EmptyTuple => OwnedTerm::portable_empty_tuple(),
+                        DecodedFragmentStorageWord::Nil => OwnedTerm::portable_nil(),
+                        _ => return Err(invalid()),
+                    }
+                };
+                self.outputs.push(output);
+                self.phase = OwnedPhase::Assemble {
+                    next: next + 1,
+                    copied,
+                };
+            }
+            OwnedPhase::Copying => return Ok(SelectedOwnedAdvance::StartOutput),
+            OwnedPhase::Ready => return Ok(SelectedOwnedAdvance::Ready),
+            OwnedPhase::Finished => return Err(invalid()),
+        }
+        Ok(SelectedOwnedAdvance::Pending)
+    }
+
+    pub(in crate::execution_word::region_set::storage) fn start_assembly(
+        &mut self,
+        publication: &mut RegionSetFragmentDetachPublication,
+    ) -> Result<(), RegionSetFragmentDetachRejection> {
+        if self.phase != OwnedPhase::Copying {
+            return Ok(());
+        }
+        self.root_iter = Some(
+            publication
+                .take_owned_roots()
+                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?,
+        );
+        self.observation = publication.take_selected_send_copy_observation();
+        self.phase = OwnedPhase::Assemble {
+            next: 0,
+            copied: true,
+        };
+        Ok(())
+    }
+
+    pub(in crate::execution_word::region_set::storage) fn is_copying(&self) -> bool {
+        self.phase == OwnedPhase::Copying
+    }
+
+    pub(in crate::execution_word::region_set::storage) fn take_ready(
+        &mut self,
+    ) -> Option<(Vec<OwnedTerm>, SelectedSendCopyObservation)> {
+        if self.phase != OwnedPhase::Ready {
+            return None;
+        }
+        self.phase = OwnedPhase::Finished;
+        Some((core::mem::take(&mut self.outputs), self.observation.take()?))
+    }
+}
