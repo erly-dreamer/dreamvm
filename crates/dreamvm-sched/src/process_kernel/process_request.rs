@@ -1102,9 +1102,14 @@ impl ProcessKernel {
                     .take_selected_send()
                     .expect("same exact send head");
                 if let Some(detach) = pending.detach_request() {
-                    self.with_resident_mut(caller, |process| {
-                        process.cancel_resident_send_source_detach(detach)
-                    });
+                    let session = self.with_resident_mut(caller, |process| {
+                        process.take_resident_send_source_detach(detach).ok()
+                    }).flatten();
+                    if let Some(session) = session
+                        && let Some(incident) = retire_selected_send_values(session)
+                    {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
                 }
                 if let Some(incident) = pending.retire_with_incident() {
                     crate::host_attachment::retire_panic_contained(incident);

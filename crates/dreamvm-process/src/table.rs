@@ -3448,6 +3448,18 @@ impl<Local> PreparedResidentDeliveryCommit<Local> {
 }
 
 impl PreparedResidentSignalDelivery {
+    /// Inspect the original alias and priority purpose of a selected send.
+    #[doc(hidden)]
+    pub fn selected_send_copy_shape(&self) -> (Option<&DreamRef>, bool) {
+        match &self.batch {
+            PreparedResidentDeliveryBatch::Message(batch) => (None, batch.selected_send_message().selected_send_priority()),
+            PreparedResidentDeliveryBatch::Signal(batch) => {
+                let (alias, priority) = batch.selected_send_recipe().selected_send_alias_shape();
+                (Some(alias), priority)
+            }
+            _ => unreachable!("selected send retains its original delivery"),
+        }
+    }
     /// Whether this selected delivery still carries its captured token.
     #[doc(hidden)]
     pub fn selected_send_has_token(&self) -> bool {

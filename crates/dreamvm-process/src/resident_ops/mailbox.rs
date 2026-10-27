@@ -545,6 +545,7 @@ pub struct ResidentSendSourceDetachSession {
     pub(super) native_local_copy: bool,
     pub(super) native_acceptance: Option<crate::PreparedResidentSendCopyAcceptance>,
     pub(super) native_token_accepted: bool,
+    pub(super) native_copy_settled: bool,
     pub(super) native_owned: Option<dreamvm_gc::ProcessSelectedOwnedSendPreparation>,
     pub(super) ordinary_trace_messages: Vec<OwnedTerm>,
     pub(super) ordinary_trace_count: usize,
@@ -565,6 +566,7 @@ pub struct ResidentSendSourceDetachSessionTransfer {
     pub(super) native_local_copy: bool,
     pub(super) native_acceptance: Option<crate::PreparedResidentSendCopyAcceptance>,
     pub(super) native_token_accepted: bool,
+    pub(super) native_copy_settled: bool,
     pub(super) native_owned: Option<dreamvm_gc::ProcessSelectedOwnedSendPreparationTransfer>,
     pub(super) ordinary_trace_messages: Vec<OwnedTerm>,
     pub(super) ordinary_trace_count: usize,
@@ -599,6 +601,13 @@ impl ResidentSendSourceDetachSession {
         assert!(self.native_acceptance.is_none());
         self.native_acceptance = Some(receipt);
         self.native_token_accepted = token_accepted;
+    }
+
+    /// Settle the one accepted native copy receipt before send completion.
+    #[doc(hidden)]
+    pub fn settle_native_copy_once(&mut self) {
+        assert!(!self.native_copy_settled, "one native send settles once");
+        self.native_copy_settled = true;
     }
 
     /// Install the immutable child in this original Process-owned session.
@@ -2065,6 +2074,7 @@ impl ProcessTermContext<'_> {
             native_local_copy: false,
             native_acceptance: None,
             native_token_accepted: false,
+            native_copy_settled: false,
             native_owned: None,
             ordinary_trace_messages,
             ordinary_trace_count,
@@ -2160,6 +2170,7 @@ impl ProcessTermContext<'_> {
             native_local_copy: false,
             native_acceptance: None,
             native_token_accepted: false,
+            native_copy_settled: false,
             native_owned: None,
             ordinary_trace_messages,
             ordinary_trace_count,
@@ -2263,6 +2274,7 @@ impl ProcessTermContext<'_> {
             native_local_copy,
             native_acceptance: None,
             native_token_accepted: false,
+            native_copy_settled: false,
             native_owned: None,
             ordinary_trace_messages,
             ordinary_trace_count,

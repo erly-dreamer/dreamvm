@@ -284,9 +284,12 @@ impl ProcessKernel {
             Ok(parts) => parts,
             Err(_) => {
                 if let Some(request) = installed_detach {
-                    let _ = self.with_resident_mut(pid, |process| {
-                        process.cancel_resident_send_source_detach(request)
-                    });
+                    let session = self.with_resident_mut(pid, |process| {
+                        process.take_resident_send_source_detach(request).ok()
+                    }).flatten();
+                    if let Some(session) = session && let Some(incident) = retire_selected_send_values(session) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
                 }
                 let pending = PendingSelectedRustHostSend::from_state_for(
                     purpose,
@@ -323,9 +326,12 @@ impl ProcessKernel {
         let Some(mut lease) = admitted.take() else {
             drop(admitted);
             if let Some(request) = installed_detach {
-                let _ = residents.with_resident_mut(pid, |process| {
-                    process.cancel_resident_send_source_detach(request)
-                });
+                let session = residents.with_resident_mut(pid, |process| {
+                    process.take_resident_send_source_detach(request).ok()
+                }).ok().flatten().flatten();
+                if let Some(session) = session && let Some(incident) = retire_selected_send_values(session) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
             }
             let pending = PendingSelectedRustHostSend::from_state_for(
                 purpose,
@@ -344,8 +350,28 @@ impl ProcessKernel {
         let mut detach_started = false;
         let mut detach_retirement = None;
         let mut paid_source_retirement = None;
+        let mut paid_session_retirement = None;
         let prepared = lease.with_gc_scope(key, |process, mut heap_scope, mut store| {
             let start = match source_state {
+                EitherRustHostSource::PaidFailed { request, sources, error, retirement_incident } => {
+                    let preparation = process.with_resident_send_source_detach_mut(request, |session| session.take_native_owned_preparation())
+                        .expect("the native source retains its Process slot")
+                        .expect("the failed native child remains installed");
+                    let (roles, previous, cancellation) = preparation.into_retry();
+                    assert!(previous.is_none(), "initial native preparation has no prior observation");
+                    assert!(detach_retirement.is_none());
+                    detach_retirement = Some(cancellation);
+                    let sources = sources.restore(roles);
+                    if crate::root_inventory::cohort_detach_allocation_failure(&error) {
+                        detach_started = true;
+                        return RustHostSourceBuildPass::Retry(PendingSelectedRustHostSendState::PaidStart {
+                            preflight, request, sources, retirement_incident,
+                        });
+                    }
+                    paid_source_retirement = Some(sources);
+                    paid_session_retirement = process.take_resident_send_source_detach(request).ok();
+                    return RustHostSourceBuildPass::Fatal { failure: Failure::Detach, retirement_incident, incident: None };
+                }
                 EitherRustHostSource::PaidProgress {
                     request,
                     mut sources,
@@ -504,6 +530,7 @@ impl ProcessKernel {
                                 );
                             }
                             paid_source_retirement = Some(sources);
+                            paid_session_retirement = process.take_resident_send_source_detach(request).ok();
                             return RustHostSourceBuildPass::Fatal {
                                 failure: Failure::Detach,
                                 retirement_incident,
@@ -638,9 +665,11 @@ impl ProcessKernel {
                                     | crate::task::PendingResidentSendDestination::LocalAlias { .. }
                             ) {
                                 preflight.completion =
-                                    crate::task::PendingResidentSendCompletion::RustHost(Some(
-                                        request,
-                                    ));
+                                    crate::task::PendingResidentSendCompletion::RustHost(
+                                        Some(request),
+                                        None,
+                                        None,
+                                    );
                                 return RustHostSourceBuildPass::Retry(
                                     PendingSelectedRustHostSendState::PaidStart {
                                         preflight,
@@ -671,7 +700,7 @@ impl ProcessKernel {
                             )
                         }
                         Err(_) => {
-                            let _ = process.cancel_resident_send_source_detach(request);
+                            paid_session_retirement = process.take_resident_send_source_detach(request).ok();
                             RustHostSourceBuildPass::Fatal {
                                 failure: Failure::Detach,
                                 retirement_incident,
@@ -727,6 +756,13 @@ impl ProcessKernel {
             }
         });
         lease.finish();
+        if let Some(session) = paid_session_retirement.take()
+            && let Some(incident) = retire_selected_send_values(session)
+        {
+            return RustHostSendSourceSettlement::Fatal {
+                failure: Failure::Detach, retirement_incident: true, incident: Some(incident),
+            };
+        }
         if let Some(source) = paid_source_retirement.take()
             && let Some(incident) = retire_selected_send_values(source)
         {
@@ -769,9 +805,12 @@ impl ProcessKernel {
             },
             Err(_) => {
                 if let Some(request) = installed_detach {
-                    let _ = residents.with_resident_mut(pid, |process| {
-                        process.cancel_resident_send_source_detach(request)
-                    });
+                    let session = residents.with_resident_mut(pid, |process| {
+                        process.take_resident_send_source_detach(request).ok()
+                    }).ok().flatten().flatten();
+                    if let Some(session) = session && let Some(incident) = retire_selected_send_values(session) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
                 }
                 RustHostSendSourceSettlement::Fatal {
                     failure: Failure::StaleRequest,
@@ -1769,7 +1808,7 @@ impl ProcessKernel {
             _ => prepared.destination,
         };
         RustHostResidentSendPreflightOutcome::Ready(PendingResidentSendPreflight {
-            completion: PendingResidentSendCompletion::RustHost(None),
+            completion: PendingResidentSendCompletion::RustHost(None, None, None),
             destination,
             trace_target: prepared.trace_target,
             seq_trace_receiver: prepared.seq_trace_receiver,
@@ -2225,18 +2264,23 @@ impl ProcessKernel {
                     }
                 }
             }
+            PendingSelectedRustHostSendState::Repricing { request, pending, phase } => {
+                return self.drive_rust_host_send_reprice(pid, directory, key, purpose, request, pending, phase);
+            }
             PendingSelectedRustHostSendState::Prepared(pending) => {
+                let detach_request = pending.rust_host_detach_request();
                 if purpose == RustHostEffectPurpose::TerminalCallback
                     && !self.hosted_callback_close_matches(&pid, directory)
                 {
+                    let incident = detach_request.and_then(|request| self.retire_rust_host_send_session(&pid, purpose, request));
                     return Self::fatal_rust_host_selected_send(
                         PendingSelectedRustHostSend::from_state_for(
                             purpose,
                             PendingSelectedRustHostSendState::Prepared(pending),
                         ),
                         Failure::StaleRequest,
-                        false,
-                        None,
+                        incident.is_some(),
+                        incident,
                     );
                 }
 
@@ -2277,14 +2321,15 @@ impl ProcessKernel {
                                 );
                             }
                             Err(failure) => {
+                                let incident = detach_request.and_then(|request| self.retire_rust_host_send_session(&pid, purpose, request));
                                 return Self::fatal_rust_host_selected_send(
                                     PendingSelectedRustHostSend::from_state_for(
                                         purpose,
                                         PendingSelectedRustHostSendState::Prepared(pending),
                                     ),
                                     failure,
-                                    false,
-                                    None,
+                                    incident.is_some(),
+                                    incident,
                                 );
                             }
                         }
@@ -2301,6 +2346,7 @@ impl ProcessKernel {
                                 port_table.as_deref_mut(),
                                 self.vm_registries.as_deref(),
                                 &pid,
+                                purpose,
                                 pending,
                                 request.as_mut().map(|request| &mut request[0]),
                             );
@@ -2317,7 +2363,25 @@ impl ProcessKernel {
                     RustHostResidentSendSettlement::Installed => {
                         return RustHostSelectedSendDrive::Installed;
                     }
+                    RustHostResidentSendSettlement::Reprice(pending) => {
+                        let request = pending.rust_host_detach_request()
+                            .expect("native repricing retains its Process request");
+                        return self.restore_rust_host_selected_send(
+                            pid, directory, key,
+                            PendingSelectedRustHostSend::from_state_for(
+                                purpose, PendingSelectedRustHostSendState::Repricing {
+                                    request, pending,
+                                    phase: crate::host_attachment::RustHostSendRepricePhase::Start,
+                                },
+                            ),
+                        );
+                    }
                     RustHostResidentSendSettlement::Cancelled(pending) => {
+                        if let Some(request) = detach_request
+                            && let Some(incident) = self.retire_rust_host_send_session(&pid, purpose, request)
+                        {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
                         if let Some(incident) = pending.retire_with_incident() {
                             crate::host_attachment::retire_panic_contained(incident);
                         }
@@ -2332,12 +2396,22 @@ impl ProcessKernel {
                             Ok(RustHostSendTraceAdvance::Pending) => false,
                             Ok(RustHostSendTraceAdvance::ChannelCommitted) => true,
                             Ok(RustHostSendTraceAdvance::Cancelled) => {
+                                if let Some(request) = detach_request
+                                    && let Some(incident) = self.retire_rust_host_send_session(&pid, purpose, request)
+                                {
+                                    crate::host_attachment::retire_panic_contained(incident);
+                                }
                                 if let Some(incident) = pending.retire_with_incident() {
                                     crate::host_attachment::retire_panic_contained(incident);
                                 }
                                 return RustHostSelectedSendDrive::Installed;
                             }
-                            Err(incident) => {
+                            Err(mut incident) => {
+                                if let Some(request) = detach_request
+                                    && let Some(later) = self.retire_rust_host_send_session(&pid, purpose, request)
+                                {
+                                    retain_first_panic(Err(later), &mut incident);
+                                }
                                 return Self::fatal_rust_host_selected_send(
                                     PendingSelectedRustHostSend::from_state_for(
                                         purpose,
@@ -2366,11 +2440,17 @@ impl ProcessKernel {
                         };
                     }
                     RustHostResidentSendSettlement::FatalRetiring {
-                        retirement_incident,
+                        mut retirement_incident,
                         pending,
                         failure,
-                        incident,
+                        mut incident,
                     } => {
+                        if let Some(request) = detach_request
+                            && let Some(later) = self.retire_rust_host_send_session(&pid, purpose, request)
+                        {
+                            retirement_incident = true;
+                            retain_first_panic(Err(later), &mut incident);
+                        }
                         return Self::fatal_rust_host_selected_send(
                             PendingSelectedRustHostSend::from_state_for(
                                 purpose,
@@ -2383,9 +2463,15 @@ impl ProcessKernel {
                     }
                     RustHostResidentSendSettlement::Fatal {
                         failure,
-                        retirement_incident,
-                        incident,
+                        mut retirement_incident,
+                        mut incident,
                     } => {
+                        if let Some(request) = detach_request
+                            && let Some(later) = self.retire_rust_host_send_session(&pid, purpose, request)
+                        {
+                            retirement_incident = true;
+                            retain_first_panic(Err(later), &mut incident);
+                        }
                         return RustHostSelectedSendDrive::Fatal {
                             failure,
                             retirement_incident,
@@ -2503,6 +2589,153 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
+    fn retire_rust_host_send_session(
+        &mut self,
+        pid: &DreamPid,
+        purpose: crate::host_attachment::RustHostEffectPurpose,
+        request: dreamvm_process::ResidentSendSourceDetachRequest,
+    ) -> Option<crate::host_attachment::HostPanic> {
+        let session = match purpose {
+            crate::host_attachment::RustHostEffectPurpose::Live => self.with_resident_mut(pid, |process| process.take_resident_send_source_detach(request).ok()).flatten(),
+            crate::host_attachment::RustHostEffectPurpose::TerminalCallback => {
+                let mut claim = claim_deferred_selected_owner_exit(&mut self.residents, pid).ok().flatten()?;
+                let session = claim.lease.as_mut().expect("callback retains its resident").process_mut().take_resident_send_source_detach(request).ok();
+                drop(claim);
+                session
+            }
+        };
+        session.and_then(retire_selected_send_values)
+    }
+
+    #[cfg(feature = "beam")]
+    fn drive_rust_host_send_reprice(
+        &mut self,
+        pid: DreamPid,
+        directory: dreamvm_process::DirectoryGeneration,
+        key: HostAttachmentKey,
+        purpose: crate::host_attachment::RustHostEffectPurpose,
+        request: dreamvm_process::ResidentSendSourceDetachRequest,
+        mut pending: crate::task::PendingResidentSend,
+        phase: crate::host_attachment::RustHostSendRepricePhase,
+    ) -> RustHostSelectedSendDrive {
+        use crate::host_attachment::{PendingSelectedRustHostSend, PendingSelectedRustHostSendState, RustHostSendRepricePhase as Phase};
+        use crate::task::{PendingResidentSend, PendingResidentSendPayload};
+        use dreamvm_interp::SelectedSendFailure as Failure;
+        let vm = self.vm_registries.clone();
+        let (state, residents, native_owner) = match self.split_rust_host_gc_owner_for_source(&pid, directory, purpose, Some(key), None) {
+            Ok(parts) => parts,
+            Err(_) => return self.restore_rust_host_selected_send(pid, directory, key, PendingSelectedRustHostSend::from_state_for(purpose, PendingSelectedRustHostSendState::Repricing { request, pending, phase })),
+        };
+        if native_owner.attachment_key() != key || native_owner.receive_trace_pending() {
+            return self.restore_rust_host_selected_send(pid, directory, key, PendingSelectedRustHostSend::from_state_for(purpose, PendingSelectedRustHostSendState::Repricing { request, pending, phase }));
+        }
+        let mut admitted = match purpose {
+            crate::host_attachment::RustHostEffectPurpose::Live => residents.lease_pid(&pid).ok().flatten().map(RustHostSendLease::Live),
+            crate::host_attachment::RustHostEffectPurpose::TerminalCallback => claim_deferred_selected_owner_exit(residents, &pid).ok().flatten().map(RustHostSendLease::Callback),
+        };
+        let Some(mut lease) = admitted.take() else {
+            drop(admitted);
+            return self.restore_rust_host_selected_send(pid, directory, key, PendingSelectedRustHostSend::from_state_for(purpose, PendingSelectedRustHostSendState::Repricing { request, pending, phase }));
+        };
+        drop(admitted);
+        let term_lease = state.term_domain_lease();
+        let mut cancellation = None;
+        let mut retired_label = None;
+        let mut retired_event = None;
+        let result = lease.with_gc_scope(key, |process, mut heap, _store| {
+            let PendingResidentSend::Prepared { seq_trace, payload: PendingResidentSendPayload::Ready(delivery, observation), .. } = &mut pending else {
+                return Err(Failure::StaleRequest);
+            };
+            let context = dreamvm_process::ProcessTermContext::new(&mut heap);
+            match phase {
+                Phase::Start => {
+                    let token = process.with_resident_send_source_detach_mut(request, |session| session.native_send_acceptance().map(|(_, token)| token))
+                        .map_err(|_| Failure::StaleRequest)?.ok_or(Failure::StaleRequest)?;
+                    let stale = !token && delivery.selected_send_has_token();
+                    let mut purposes = Vec::new();
+                    let has_token = delivery.selected_send_has_token() && !stale;
+                    if purposes.try_reserve_exact(1 + usize::from(has_token)).is_err() { return Ok(Some(Phase::Start)); }
+                    purposes.push(dreamvm_term::SelectedSendCopyRole::PayloadLitopt);
+                    if has_token { purposes.push(dreamvm_term::SelectedSendCopyRole::Ordinary); }
+                    let mut roles = delivery.take_selected_send_roles();
+                    let label = stale.then(|| roles.pop().expect("a stale native token retains its label"));
+                    match context.start_selected_owned_send_preparation(term_lease, &mut roles, purposes) {
+                        Ok(mut preparation) => {
+                            preparation.retain_previous_observation(observation.pop().expect("the original native observation remains selected"));
+                            process.with_resident_send_source_detach_mut(request, |session| session.install_native_owned_preparation(preparation))
+                                .map_err(|_| Failure::StaleRequest)?;
+                            if let Some(label) = label {
+                                delivery.reset_selected_send_token();
+                                retired_label = Some(label);
+                                retired_event = seq_trace.take();
+                            }
+                            Ok(Some(Phase::Running))
+                        }
+                        Err(error) => {
+                            if let Some(label) = label { roles.push(label); }
+                            delivery.restore_selected_send_roles(roles);
+                            if crate::root_inventory::cohort_detach_allocation_failure(&error) { Ok(Some(Phase::Start)) } else { Err(Failure::Detach) }
+                        }
+                    }
+                }
+                Phase::Running => {
+                    let step = process.with_resident_send_source_detach_mut(request, |session| context.advance_selected_owned_send_preparation_with_budget(term_lease, session.native_owned_preparation_mut().expect("the native reprice child remains installed"), crate::process_kernel::REQUEST_SERVICE_WORK))
+                        .map_err(|_| Failure::StaleRequest)?;
+                    let reductions = u64::try_from(step.work_performed).unwrap_or(u64::MAX);
+                    process.reductions = process.reductions.saturating_add(reductions);
+                    if let Some(vm) = &vm { vm.runtime_metrics.add_reductions(reductions); }
+                    match step.result {
+                        Ok(dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending) => Ok(Some(Phase::Running)),
+                        Err(error) => Ok(Some(Phase::Failed(error))),
+                        Ok(dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready) => {
+                            let finish = process.with_resident_send_source_detach_mut(request, |session| context.finish_selected_owned_send_preparation(term_lease, session.native_owned_preparation_mut().expect("the native reprice child remains installed"))).map_err(|_| Failure::StaleRequest)?;
+                            let reductions = u64::try_from(finish.work_performed).unwrap_or(u64::MAX);
+                            process.reductions = process.reductions.saturating_add(reductions);
+                            if let Some(vm) = &vm { vm.runtime_metrics.add_reductions(reductions); }
+                            match finish.result {
+                                Err(error) => Ok(Some(Phase::Failed(error))),
+                                Ok((roles, replacement)) => {
+                                    delivery.restore_selected_send_roles(roles);
+                                    observation.push(replacement);
+                                    let child = process.with_resident_send_source_detach_mut(request, |session| session.take_native_owned_preparation()).map_err(|_| Failure::StaleRequest)?.expect("the completed native reprice child remains installed");
+                                    cancellation = Some(child.into_cancellation());
+                                    Ok(None)
+                                }
+                            }
+                        }
+                    }
+                }
+                Phase::Failed(error) => {
+                    let child = process.with_resident_send_source_detach_mut(request, |session| session.take_native_owned_preparation()).map_err(|_| Failure::StaleRequest)?.expect("the failed native reprice child remains installed");
+                    let (roles, previous, retired) = child.into_retry();
+                    delivery.restore_selected_send_roles(roles);
+                    observation.push(previous.expect("the failed native reprice retains its old observation"));
+                    cancellation = Some(retired);
+                    if crate::root_inventory::cohort_detach_allocation_failure(&error) { Ok(Some(Phase::Start)) } else { Err(Failure::Detach) }
+                }
+            }
+        });
+        lease.finish();
+        let mut incident = retire_selected_send_values((retired_label, retired_event));
+        if let Some(cancellation) = cancellation && let Err(later) = cancellation.retire() {
+            retain_first_panic(Err(later), &mut incident);
+        }
+        let result = match result { Ok(result) => result, Err(_) => Err(Failure::StaleRequest) };
+        if result.is_err() && let Some(later) = self.retire_rust_host_send_session(&pid, purpose, request) {
+            retain_first_panic(Err(later), &mut incident);
+        }
+        let next = match result {
+            Ok(Some(phase)) => PendingSelectedRustHostSendState::Repricing { request, pending, phase },
+            Ok(None) => PendingSelectedRustHostSendState::Prepared(pending),
+            Err(failure) => return Self::fatal_rust_host_selected_send(PendingSelectedRustHostSend::from_state_for(purpose, PendingSelectedRustHostSendState::Repricing { request, pending, phase: Phase::Start }), failure, incident.is_some(), incident),
+        };
+        if let Some(incident) = incident {
+            return Self::fatal_rust_host_selected_send(PendingSelectedRustHostSend::from_state_for(purpose, next), Failure::Publication, true, Some(incident));
+        }
+        self.restore_rust_host_selected_send(pid, directory, key, PendingSelectedRustHostSend::from_state_for(purpose, next))
+    }
+
+    #[cfg(feature = "beam")]
     fn restore_rust_host_selected_send(
         &mut self,
         pid: DreamPid,
@@ -2518,9 +2751,12 @@ impl ProcessKernel {
             Ok(()) => RustHostSelectedSendDrive::Retry,
             Err(pending) => {
                 if let Some(request) = detach_request {
-                    let _ = self.with_resident_mut(&pid, |process| {
-                        process.cancel_resident_send_source_detach(request)
-                    });
+                    let session = self.with_resident_mut(&pid, |process| {
+                        process.take_resident_send_source_detach(request).ok()
+                    }).flatten();
+                    if let Some(session) = session && let Some(incident) = retire_selected_send_values(session) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
                 }
                 Self::fatal_rust_host_selected_send(
                     pending,

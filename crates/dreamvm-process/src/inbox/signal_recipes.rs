@@ -559,6 +559,12 @@ impl PreparedTwoRootSignal {
 }
 
 impl ResidentSignalPublicationRecipe {
+    pub(crate) fn selected_send_alias_shape(&self) -> (&Ref, bool) {
+        let ResidentSignalRecipeKind::AliasMessage { alias, priority, .. } = &self.kind else {
+            unreachable!("selected signal delivery retains its alias recipe");
+        };
+        (alias, *priority)
+    }
     pub(crate) fn selected_send_has_token(&self) -> bool {
         let ResidentSignalRecipeKind::AliasMessage { token, .. } = &self.kind else {
             unreachable!("selected signal delivery retains its alias recipe");

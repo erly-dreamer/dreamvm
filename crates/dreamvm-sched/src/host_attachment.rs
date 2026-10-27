@@ -105,7 +105,19 @@ pub(crate) enum PendingSelectedRustHostSendState {
         error: dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
         retirement_incident: bool,
     },
+    Repricing {
+        request: dreamvm_process::ResidentSendSourceDetachRequest,
+        pending: crate::task::PendingResidentSend,
+        phase: RustHostSendRepricePhase,
+    },
     Prepared(crate::task::PendingResidentSend),
+}
+
+#[cfg(feature = "beam")]
+pub(crate) enum RustHostSendRepricePhase {
+    Start,
+    Running,
+    Failed(dreamvm_gc::ProcessOwnedTermCohortDetachFailure),
 }
 
 /// Admission purpose retained through hosted effect retries.
@@ -275,18 +287,19 @@ impl PendingSelectedRustHostSend {
                 PendingSelectedRustHostSendState::Detaching { request, .. }
                 | PendingSelectedRustHostSendState::PaidStart { request, .. }
                 | PendingSelectedRustHostSendState::PaidProgress { request, .. }
-                | PendingSelectedRustHostSendState::PaidFailed { request, .. },
+                | PendingSelectedRustHostSendState::PaidFailed { request, .. }
+                | PendingSelectedRustHostSendState::Repricing { request, .. },
             ) => Some(*request),
             Some(PendingSelectedRustHostSendState::Prepared(
                 crate::task::PendingResidentSend::SourcesPrepared { preflight, .. },
             )) => match &preflight.completion {
-                crate::task::PendingResidentSendCompletion::RustHost(request) => *request,
+                crate::task::PendingResidentSendCompletion::RustHost(request, _, _) => *request,
                 _ => None,
             },
             Some(PendingSelectedRustHostSendState::Prepared(
                 crate::task::PendingResidentSend::Prepared { completion, .. },
             )) => match completion {
-                crate::task::PendingResidentSendCompletion::RustHost(request) => *request,
+                crate::task::PendingResidentSendCompletion::RustHost(request, _, _) => *request,
                 _ => None,
             },
             Some(
@@ -313,7 +326,8 @@ impl PendingSelectedRustHostSend {
                     std::panic::resume_unwind(incident);
                 }
             }
-            Some(PendingSelectedRustHostSendState::Prepared(pending)) => {
+            Some(PendingSelectedRustHostSendState::Prepared(pending)
+                | PendingSelectedRustHostSendState::Repricing { pending, .. }) => {
                 if let Some(incident) = pending.retire_with_incident() {
                     std::panic::resume_unwind(incident);
                 }
@@ -339,7 +353,8 @@ impl Drop for PendingSelectedRustHostSend {
                     std::panic::resume_unwind(incident);
                 }
             }
-            Some(PendingSelectedRustHostSendState::Prepared(pending)) => {
+            Some(PendingSelectedRustHostSendState::Prepared(pending)
+                | PendingSelectedRustHostSendState::Repricing { pending, .. }) => {
                 if let Some(incident) = pending.retire_with_incident() {
                     std::panic::resume_unwind(incident);
                 }

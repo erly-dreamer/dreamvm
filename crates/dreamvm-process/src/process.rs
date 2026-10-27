@@ -7858,6 +7858,40 @@ impl Process {
         Ok(use_detach(detach))
     }
 
+    /// Accept one native selected local copy in its original Process session.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn accept_native_send_copy(
+        &mut self,
+        request: crate::ResidentSendSourceDetachRequest,
+        receipt: crate::PreparedResidentSendCopyAcceptance,
+    ) -> Result<bool, ()> {
+        let token = self.with_resident_send_source_detach_mut(request, |session| {
+            assert!(session.native_send_acceptance().is_none());
+            session.take_deferred_send_token()
+        })?;
+        let token_accepted = token.is_some_and(|token| {
+            self.commit_resident_seq_trace_for_bounded_send(token)
+        });
+        self.with_resident_send_source_detach_mut(request, |session| {
+            session.install_native_send_acceptance(receipt, token_accepted);
+        })?;
+        Ok(token_accepted)
+    }
+
+    /// Charge the exact native copy receipt once to the original process.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn settle_native_send_copy(
+        &mut self,
+        request: crate::ResidentSendSourceDetachRequest,
+        debit: u32,
+    ) -> Result<(), ()> {
+        self.with_resident_send_source_detach_mut(request, |session| session.settle_native_copy_once())?;
+        self.reductions = self.reductions.saturating_add(u64::from(debit));
+        Ok(())
+    }
+
     /// Take the exact process-owned bounded send detach for one terminal.
     #[doc(hidden)]
     #[allow(

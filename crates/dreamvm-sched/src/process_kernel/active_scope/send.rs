@@ -2742,7 +2742,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if retirement_incident
                     || !matches!(
                         preflight.completion,
-                        PendingResidentSendCompletion::RustHost(_)
+                        PendingResidentSendCompletion::RustHost(..)
                     )
                 {
                     let failure = if retirement_incident {
@@ -2887,11 +2887,31 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         })
     }
 
+    fn with_rust_host_send_process<R>(
+        context: &mut ResidentCallbackContext<'_, '_>,
+        sender: &DreamPid,
+        purpose: crate::host_attachment::RustHostEffectPurpose,
+        use_process: impl FnOnce(&mut dreamvm_process::Process) -> R,
+    ) -> Option<R> {
+        let ResidentAccess::Unleased(residents) = &mut context.residents else { return None; };
+        match purpose {
+            crate::host_attachment::RustHostEffectPurpose::Live => residents
+                .with_resident_mut(sender, use_process).ok().flatten(),
+            crate::host_attachment::RustHostEffectPurpose::TerminalCallback => {
+                let mut claim = claim_deferred_selected_owner_exit(residents, sender).ok().flatten()?;
+                let result = use_process(claim.lease.as_mut().expect("callback retains its resident").process_mut());
+                drop(claim);
+                Some(result)
+            }
+        }
+    }
+
     pub(crate) fn settle_rust_host_selected_send_in(
         context: &mut ResidentCallbackContext<'_, '_>,
         port_table: Option<&mut dreamvm_port::PortTable>,
         vm_registries: Option<&dreamvm_bif_erlang::VmRegistries>,
         sender: &DreamPid,
+        purpose: crate::host_attachment::RustHostEffectPurpose,
         pending: crate::task::PendingResidentSend,
         mut request: Option<&mut crate::process_kernel::ResidentRequest>,
     ) -> RustHostResidentSendSettlement {
@@ -2918,7 +2938,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let PendingResidentSend::Prepared {
             admission,
-            completion,
+            mut completion,
             mut ordinary,
             mut seq_trace,
             mut payload,
@@ -2927,7 +2947,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             unreachable!("one RustHost send normalizes to prepared publication")
         };
         let first_ordinary = ordinary.next_to_advance();
-        if !matches!(completion, PendingResidentSendCompletion::RustHost(_)) {
+        if !matches!(completion, PendingResidentSendCompletion::RustHost(..)) {
             return RustHostResidentSendSettlement::FatalRetiring {
                 retirement_incident: false,
                 pending: PendingResidentSend::Prepared {
@@ -2940,6 +2960,28 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 failure: Failure::StaleRequest,
                 incident: None,
             };
+        }
+
+        if let PendingResidentSendCompletion::RustHost(Some(detach), _, Some(debit)) = &completion {
+            assert!(matches!(payload, PendingResidentSendPayload::Dropped));
+            let detach = *detach;
+            let debit = *debit;
+            let session = Self::with_rust_host_send_process(context, sender, purpose, |process| {
+                process.settle_native_send_copy(detach, debit).expect("the accepted native copy retains its Process slot");
+                process.take_resident_send_source_detach(detach).expect("the settled native source remains installed")
+            });
+            let Some(session) = session else {
+                return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared {
+                    admission, completion, ordinary, seq_trace, payload,
+                });
+            };
+            if let Some(vm) = vm_registries { vm.runtime_metrics.add_reductions(u64::from(debit)); }
+            let session_incident = retire_selected_send_values(session);
+            let PendingResidentSendCompletion::RustHost(_, incident, _) = completion else { unreachable!() };
+            let mut incident = incident;
+            if let Some(later) = session_incident { retain_first_panic(Err(later), &mut incident); }
+            if let Some(incident) = incident { return fatal(Failure::Publication, true, Some(incident)); }
+            return RustHostResidentSendSettlement::Installed;
         }
 
         for index in first_ordinary..ordinary.len() {
@@ -3276,15 +3318,142 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 payload,
             });
         }
-        if let Err(incident) =
-            Self::commit_prepared_selected_send_traces_in(context, ordinary, seq_trace)
-        {
+        let native_detach = match &completion {
+            PendingResidentSendCompletion::RustHost(request, _, _) => *request,
+            _ => None,
+        };
+        if let Err(incident) = Self::commit_prepared_selected_send_traces_in(
+            context, ordinary, if native_detach.is_some() { None } else { seq_trace.take() },
+        ) {
             if let Some(later) = retire_selected_send_values(payload) {
                 crate::host_attachment::retire_panic_contained(later);
             }
             return fatal(Failure::Publication, true, Some(incident));
         }
+        let mut native_token_accepted = None;
+        if let Some(detach) = native_detach {
+            let PendingResidentSendPayload::Ready(delivery, _) = &payload else {
+                unreachable!("a native local send retains its prepared delivery");
+            };
+            let target = delivery.destination_pid().clone();
+            let directory = context.state.pid_directory_handle();
+            let accepted = Self::with_rust_host_send_process(context, sender, purpose, |process| {
+                let previous = process.with_resident_send_source_detach_mut(detach, |session| {
+                    session.native_send_acceptance().map(|(_, token)| token)
+                }).map_err(|_| ())?;
+                if let Some(token) = previous { return Ok(Some(token)); }
+                let receipt = directory.prepare_send_copy_acceptance(&target).map_err(|_| ())?;
+                match receipt {
+                    Some(receipt) => process.accept_native_send_copy(detach, receipt).map(Some),
+                    None => Ok(None),
+                }
+            });
+            let token_accepted = match accepted {
+                Some(Ok(Some(token))) => token,
+                Some(Ok(None)) => {
+                    let session = Self::with_rust_host_send_process(context, sender, purpose, |process| {
+                        process.take_resident_send_source_detach(detach).ok()
+                    }).flatten();
+                    let incident = retire_selected_send_values((payload, seq_trace, session));
+                    if let Some(incident) = incident { return fatal(Failure::Publication, true, Some(incident)); }
+                    return RustHostResidentSendSettlement::Installed;
+                }
+                _ => return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared {
+                    admission, completion, ordinary: Default::default(), seq_trace, payload,
+                }),
+            };
+            native_token_accepted = Some(token_accepted);
+            if token_accepted && let Err(incident) = Self::commit_prepared_selected_send_traces_in(
+                context, Default::default(), seq_trace.take(),
+            ) {
+                let PendingResidentSendCompletion::RustHost(_, retained, _) = &mut completion else {
+                    unreachable!("native acceptance retains its RustHost completion");
+                };
+                retain_first_panic(Err(incident), retained);
+            }
+        }
         match payload {
+            PendingResidentSendPayload::Ready(delivery, mut copy_observation) if native_detach.is_some() => {
+                let detach = native_detach.expect("the local native source retains its request");
+                let token_accepted = native_token_accepted.expect("native lookup precedes delivery");
+                if (!token_accepted && delivery.selected_send_has_token())
+                    || copy_observation.first().and_then(|observation| observation.paid_copy_words()).is_none()
+                {
+                    return RustHostResidentSendSettlement::Reprice(PendingResidentSend::Prepared {
+                        admission, completion, ordinary: Default::default(), seq_trace,
+                        payload: PendingResidentSendPayload::Ready(delivery, copy_observation),
+                    });
+                }
+                let observation = &mut copy_observation[0];
+                let (mut words, label) = observation.paid_copy_words().expect("all paid roles are qualified");
+                let (alias, priority) = delivery.selected_send_copy_shape();
+                let alias = alias.cloned();
+                if (alias.is_some() || priority) && token_accepted {
+                    words = words.saturating_add(7).saturating_add(label.expect("the accepted token has a paid label"));
+                }
+                let mut accepted = None;
+                let mut claim_failure = None;
+                let committed = context.commit_selected_message_with_pending_monitor(
+                    delivery, None,
+                    || match observation.try_admit_literal_areas() {
+                        Ok(claims) => Some(claims),
+                        Err(error) => { claim_failure = Some(error); None }
+                    }, &mut accepted,
+                );
+                if let Some(mode) = accepted {
+                    let debit = crate::process_kernel::send::selected_message_copy_debit(
+                        words, alias.as_ref(), priority,
+                        mode == dreamvm_process::InboxMessageDataMode::OffHeap, true,
+                    );
+                    let PendingResidentSendCompletion::RustHost(_, incident, pending_debit) = &mut completion else { unreachable!() };
+                    *pending_debit = Some(debit);
+                    if let Err(later) = committed { retain_first_panic(Err(later), incident); }
+                    if let Some(later) = retire_selected_send_values(copy_observation) { retain_first_panic(Err(later), incident); }
+                    return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared {
+                        admission, completion, ordinary: Default::default(), seq_trace: None,
+                        payload: PendingResidentSendPayload::Dropped,
+                    });
+                }
+                let delivery = match committed {
+                    Ok(Err(delivery)) => delivery,
+                    Ok(Ok(_)) => unreachable!("an accepted native delivery records its mode"),
+                    Err(incident) => return fatal(Failure::Publication, true, Some(incident)),
+                };
+                if matches!(claim_failure, Some(dreamvm_term::SelectedSendLiteralAdmissionFailure::CounterOverflow)) {
+                    return RustHostResidentSendSettlement::FatalRetiring {
+                        retirement_incident: false,
+                        pending: PendingResidentSend::Prepared { admission, completion, ordinary: Default::default(), seq_trace, payload: PendingResidentSendPayload::Ready(delivery, copy_observation) },
+                        failure: Failure::Detach, incident: None,
+                    };
+                }
+                if context.monitor_target_is_live(delivery.destination_pid()) {
+                    let pending = PendingResidentSend::Prepared { admission, completion, ordinary: Default::default(), seq_trace, payload: PendingResidentSendPayload::Ready(delivery, copy_observation) };
+                    return if claim_failure.is_some() { RustHostResidentSendSettlement::Reprice(pending) } else { RustHostResidentSendSettlement::Retry(pending) };
+                }
+                let off_heap = Self::with_rust_host_send_process(context, sender, purpose, |process| {
+                    process.with_resident_send_source_detach_mut(detach, |session| session.native_send_acceptance().map(|(receipt, _)| receipt.effective_off_heap())).ok().flatten()
+                }).flatten();
+                let Some(off_heap) = off_heap else {
+                    return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared { admission, completion, ordinary: Default::default(), seq_trace, payload: PendingResidentSendPayload::Ready(delivery, copy_observation) });
+                };
+                let qualified = match observation.try_admit_literal_areas() {
+                    Ok(_claims) => Ok(crate::process_kernel::send::selected_message_copy_debit(words, alias.as_ref(), priority, off_heap, true)),
+                    Err(error) => Err(error),
+                };
+                let debit = match qualified {
+                    Ok(debit) => debit,
+                    Err(dreamvm_term::SelectedSendLiteralAdmissionFailure::NeedsReprice) => {
+                        return RustHostResidentSendSettlement::Reprice(PendingResidentSend::Prepared { admission, completion, ordinary: Default::default(), seq_trace, payload: PendingResidentSendPayload::Ready(delivery, copy_observation) });
+                    }
+                    Err(dreamvm_term::SelectedSendLiteralAdmissionFailure::CounterOverflow) => {
+                        return RustHostResidentSendSettlement::FatalRetiring { retirement_incident: false, pending: PendingResidentSend::Prepared { admission, completion, ordinary: Default::default(), seq_trace, payload: PendingResidentSendPayload::Ready(delivery, copy_observation) }, failure: Failure::Detach, incident: None };
+                    }
+                };
+                let PendingResidentSendCompletion::RustHost(_, incident, pending_debit) = &mut completion else { unreachable!() };
+                *pending_debit = Some(debit);
+                if let Some(later) = retire_selected_send_values((delivery, copy_observation)) { retain_first_panic(Err(later), incident); }
+                return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared { admission, completion, ordinary: Default::default(), seq_trace: None, payload: PendingResidentSendPayload::Dropped });
+            }
             PendingResidentSendPayload::Ready(delivery, copy_observation) => {
                 assert!(
                     copy_observation.is_empty(),
@@ -3360,6 +3529,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             | PendingResidentSendPayload::Port { .. } => {
                 unreachable!("the RustHost local payload prepares before commit")
             }
+        }
+        if let PendingResidentSendCompletion::RustHost(_, Some(incident), _) = completion {
+            return fatal(Failure::Publication, true, Some(incident));
         }
         RustHostResidentSendSettlement::Installed
     }
@@ -4477,8 +4649,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             })
             .expect("the selected preparation remains installed");
         task.interp.charge_resident_detach_work(step.work_performed);
-        if matches!(step.result?, ProcessOwnedTermCohortDetachProgress::Pending) {
-            return Ok(false);
+        match step.result {
+            Ok(ProcessOwnedTermCohortDetachProgress::Pending) => return Ok(false),
+            Ok(ProcessOwnedTermCohortDetachProgress::Ready) => {}
+            Err(error) => {
+                Self::recover_selected_owned_send_preparation(task, request, delivery, observation);
+                return Err(error);
+            }
         }
         let finish = task
             .interp
@@ -4488,11 +4665,33 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .expect("the selected preparation remains installed");
         task.interp
             .charge_resident_detach_work(finish.work_performed);
-        let (roles, replacement) = finish.result?;
+        let (roles, replacement) = match finish.result {
+            Ok(output) => output,
+            Err(error) => {
+                Self::recover_selected_owned_send_preparation(task, request, delivery, observation);
+                return Err(error);
+            }
+        };
         delivery.restore_selected_send_roles(roles);
         observation.push(replacement);
         task.interp.retire_selected_owned_send_preparation();
         Ok(true)
+    }
+
+    fn recover_selected_owned_send_preparation(
+        task: &mut crate::Task,
+        request: &dreamvm_interp::SelectedSendRequest,
+        delivery: &mut dreamvm_process::PreparedResidentSignalDelivery,
+        observation: &mut Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>,
+    ) {
+        let preparation = task.interp.take_selected_owned_send_preparation(request)
+            .expect("the failed selected preparation remains installed");
+        let (roles, previous, cancellation) = preparation.into_retry();
+        delivery.restore_selected_send_roles(roles);
+        observation.push(previous.expect("the selected preparation retains its old observation"));
+        task.interp.retain_resident_code_mutation_retirement(
+            dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(cancellation),
+        );
     }
 
     #[allow(
@@ -5758,7 +5957,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     crate::task::PendingResidentSendOutcome::MailboxAwaitStarted,
                 )
             }
-            crate::task::PendingResidentSendCompletion::RustHost(_) => {
+            crate::task::PendingResidentSendCompletion::RustHost(..) => {
                 drop(postpublication_containment);
                 RunningResidentSendSettlement::Installed(
                     crate::task::PendingResidentSendOutcome::RustHostComplete,
@@ -5882,7 +6081,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 failure
             }
             crate::task::PendingResidentSendCompletion::NativeRequest { .. }
-            | crate::task::PendingResidentSendCompletion::RustHost(_)
+            | crate::task::PendingResidentSendCompletion::RustHost(..)
             | crate::task::PendingResidentSendCompletion::InetControl(_) => failure,
             crate::task::PendingResidentSendCompletion::RustlerNif { .. } => {
                 completion.reject_rustler_nif();

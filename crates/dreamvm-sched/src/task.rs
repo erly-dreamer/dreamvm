@@ -1245,6 +1245,16 @@ pub(crate) struct SelectedSendTraceEventDisposition {
 }
 
 impl PendingResidentSend {
+    pub(crate) fn rust_host_detach_request(&self) -> Option<dreamvm_process::ResidentSendSourceDetachRequest> {
+        match self {
+            Self::Prepared { completion: PendingResidentSendCompletion::RustHost(request, ..), .. } => *request,
+            Self::SourcesPrepared { preflight, .. } => match &preflight.completion {
+                PendingResidentSendCompletion::RustHost(request, ..) => *request,
+                _ => None,
+            },
+            _ => None,
+        }
+    }
     /// Take an exact custom slot for argument preparation before any trace effect.
     pub(crate) fn take_custom_trace_event_at(
         &mut self,
@@ -1795,7 +1805,7 @@ pub(crate) enum PendingResidentSendCompletion {
     NativeRequest {
         reference: dreamvm_term::Ref,
     },
-    RustHost(Option<dreamvm_process::ResidentSendSourceDetachRequest>),
+    RustHost(Option<dreamvm_process::ResidentSendSourceDetachRequest>, Option<crate::host_attachment::HostPanic>, Option<u32>),
     RustlerNif {
         reply: PendingRustlerNifReply,
         admitted: bool,
@@ -6688,7 +6698,7 @@ pub(crate) enum PendingResidentSendCompletionFlight {
     NativeRequest {
         reference: dreamvm_term::Ref,
     },
-    RustHost(Option<dreamvm_process::ResidentSendSourceDetachRequest>),
+    RustHost(Option<dreamvm_process::ResidentSendSourceDetachRequest>, Option<crate::host_attachment::HostPanic>, Option<u32>),
     RustlerNif {
         reply: PendingRustlerNifReply,
         admitted: bool,
@@ -6734,10 +6744,10 @@ impl PendingResidentSendCompletion {
                     inverse,
                 )
             }
-            Self::RustHost(request) => {
+            Self::RustHost(request, incident, debit) => {
                 let inverse = None;
                 (
-                    PendingResidentSendCompletionFlight::RustHost(request),
+                    PendingResidentSendCompletionFlight::RustHost(request, incident, debit),
                     inverse,
                 )
             }
@@ -6804,9 +6814,9 @@ impl PendingResidentSendCompletionFlight {
                 assert!(inverse.is_none());
                 PendingResidentSendCompletion::NativeRequest { reference }
             }
-            Self::RustHost(request) => {
+            Self::RustHost(request, incident, debit) => {
                 assert!(inverse.is_none());
-                PendingResidentSendCompletion::RustHost(request)
+                PendingResidentSendCompletion::RustHost(request, incident, debit)
             }
             Self::RustlerNif { reply, admitted } => {
                 assert!(inverse.is_none());

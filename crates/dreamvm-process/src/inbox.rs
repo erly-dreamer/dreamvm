@@ -1199,6 +1199,7 @@ pub(crate) enum ResidentStagedSeqTrace {
 }
 
 impl ResidentStagedMessage {
+    pub(crate) fn selected_send_priority(&self) -> bool { self.priority }
     pub(super) fn selected_send_has_token(&self) -> bool {
         matches!(self.token, ResidentStagedSeqTrace::Live(_))
     }

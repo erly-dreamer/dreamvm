@@ -331,6 +331,7 @@ pub(crate) enum RustHostResidentSendSettlement {
     Installed,
     Cancelled(crate::task::PendingResidentSend),
     Retry(crate::task::PendingResidentSend),
+    Reprice(crate::task::PendingResidentSend),
     FatalRetiring {
         retirement_incident: bool,
         pending: crate::task::PendingResidentSend,

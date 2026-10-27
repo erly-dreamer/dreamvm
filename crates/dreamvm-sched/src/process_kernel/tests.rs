@@ -407,6 +407,7 @@ fn prepared_send_trace_cursor_survives_later_port_retry_and_owner_transfer() {
                 Some(&mut scheduler.io.port_table),
                 Some(vm),
                 sender,
+                crate::host_attachment::RustHostEffectPurpose::Live,
                 pending,
                 None,
             )
@@ -526,7 +527,7 @@ fn prepared_send_trace_cursor_survives_later_port_retry_and_owner_transfer() {
     .into_selected_port_parts();
     let pending = PendingResidentSend::Prepared {
         admission: None,
-        completion: PendingResidentSendCompletion::RustHost(None),
+        completion: PendingResidentSendCompletion::RustHost(None, None, None),
         ordinary: vec![
             Trace::Recipe {
                 tracer: dreamvm_trace::registry::SelectedTraceDestination::Process(tracer.clone()),
