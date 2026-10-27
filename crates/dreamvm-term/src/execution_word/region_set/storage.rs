@@ -4724,20 +4724,12 @@ struct PreparedMapUpdateDirectHamtSnapshotRequest {
 
 // The role root and the enclosing publication receipt qualify both facets.
 // Cursors and entries retain logical ordinals, never resident coordinates.
-struct PreparedMapUpdateDirectHamtScheduleIn<C: PinCustody> {
+struct PreparedMapUpdateResidentMapScheduleIn<C: PinCustody> {
     parent_role: usize,
     selected: Option<PreparedMapUpdateDirectHamtSelectedEntry>,
     physical: Option<PreparedMapUpdateDirectHamtSnapshot>,
     canonical: Option<PreparedMapUpdateDirectHamtSnapshot>,
     order_semantic: PreparedLexicalSemanticWorkspaceIn<C>,
-}
-
-#[allow(
-    clippy::large_enum_variant,
-    reason = "the enum lives in a fallibly grown schedule Vec; boxing adds an allocation per active map"
-)]
-enum PreparedMapUpdateResidentMapScheduleIn<C: PinCustody> {
-    Direct(PreparedMapUpdateDirectHamtScheduleIn<C>),
 }
 
 type PreparedMapUpdateResidentMapSchedule = PreparedMapUpdateResidentMapScheduleIn<Seated>;

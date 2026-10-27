@@ -490,16 +490,12 @@ impl<C: PinCustody> PreparedMapUpdateResidentMapScheduleIn<C> {
         self,
         storage: PreparedLexicalSemanticWorkspaceStorage<C::Other>,
     ) -> PreparedMapUpdateResidentMapScheduleIn<C::Other> {
-        match self {
-            Self::Direct(schedule) => PreparedMapUpdateResidentMapScheduleIn::Direct(
-                PreparedMapUpdateDirectHamtScheduleIn {
-                    parent_role: schedule.parent_role,
-                    selected: schedule.selected,
-                    physical: schedule.physical,
-                    canonical: schedule.canonical,
-                    order_semantic: schedule.order_semantic.into_custody(storage),
-                },
-            ),
+        PreparedMapUpdateResidentMapScheduleIn {
+            parent_role: self.parent_role,
+            selected: self.selected,
+            physical: self.physical,
+            canonical: self.canonical,
+            order_semantic: self.order_semantic.into_custody(storage),
         }
     }
 }

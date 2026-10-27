@@ -2754,7 +2754,6 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                         .map_schedule_indices
                         .get(&role)
                         .and_then(|index| self.map_schedules.get(*index))
-                        .and_then(PreparedMapUpdateResidentMapScheduleIn::direct)
                         .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
                     let entry = schedule
                         .physical

@@ -8174,7 +8174,6 @@ fn direct_and_area_map_alias_queries_keep_the_original_candidate_after_collectio
                 let both = workspace
                     .map_schedules
                     .iter()
-                    .filter_map(PreparedMapUpdateResidentMapScheduleIn::direct)
                     .any(|schedule| {
                         schedule.parent_role == 0
                             && schedule.physical.is_some()
@@ -9237,11 +9236,7 @@ fn scalar_snapshot_batches_preserve_growth_collection_and_compound_fronts() {
                             .unwrap()
                             .representation_entry
                             .unwrap();
-                        let PreparedMapUpdateResidentMapScheduleIn::Direct(schedule) =
-                            &mut workspace.map_schedules[0]
-                        else {
-                            panic!("the original snapshot uses a Direct schedule");
-                        };
+                        let schedule = &mut workspace.map_schedules[0];
                         schedule.selected = Some(PreparedMapUpdateDirectHamtSelectedEntry {
                             pair_count,
                             entry: physical_entry,
@@ -9254,11 +9249,7 @@ fn scalar_snapshot_batches_preserve_growth_collection_and_compound_fronts() {
                             entry,
                             roots.len() - 1
                         ));
-                        let PreparedMapUpdateResidentMapScheduleIn::Direct(schedule) =
-                            &mut workspace.map_schedules[0]
-                        else {
-                            unreachable!();
-                        };
+                        let schedule = &mut workspace.map_schedules[0];
                         schedule.selected = None;
                     }
                     let item = match role {

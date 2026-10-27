@@ -6096,8 +6096,8 @@ fn custody_selection(
     }
 }
 
-fn custody_direct_schedule(parent_role: usize) -> PreparedMapUpdateDirectHamtScheduleIn<Seated> {
-    PreparedMapUpdateDirectHamtScheduleIn {
+fn custody_direct_schedule(parent_role: usize) -> PreparedMapUpdateResidentMapScheduleIn<Seated> {
+    PreparedMapUpdateResidentMapScheduleIn {
         parent_role,
         selected: None,
         physical: None,
@@ -6138,7 +6138,7 @@ fn custody_candidate_workspace(
             Some(custody_selection(owner, lease, word, qualification));
         workspace
             .map_schedules
-            .push(PreparedMapUpdateResidentMapScheduleIn::Direct(schedule));
+            .push(schedule);
         workspace.map_schedule_indices.insert(11 + index, index);
     }
     workspace
@@ -6170,16 +6170,13 @@ fn assert_restored_candidate_workspace(
         workspace
             .map_schedules
             .iter()
-            .filter_map(PreparedMapUpdateResidentMapScheduleIn::direct)
             .count(),
         1
     );
-    assert_eq!(workspace.map_schedules[0].direct().unwrap().parent_role, 11);
+    assert_eq!(workspace.map_schedules[0].parent_role, 11);
     assert_eq!(workspace.map_schedule_indices.get(&11), Some(&0));
     assert!(matches!(
         workspace.map_schedules[0]
-            .direct()
-            .unwrap()
             .order_semantic
             .hash_tasks
             .last(),
@@ -6190,8 +6187,6 @@ fn assert_restored_candidate_workspace(
     for selection in [
         workspace.semantic.get_map_elements.as_ref().unwrap(),
         workspace.map_schedules[0]
-            .direct()
-            .unwrap()
             .order_semantic
             .get_map_elements
             .as_ref()

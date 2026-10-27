@@ -6,24 +6,10 @@ use super::*;
 
 impl<C: PinCustody> PreparedMapUpdateResidentMapScheduleIn<C> {
     pub(super) fn order_semantic(&self) -> &PreparedLexicalSemanticWorkspaceIn<C> {
-        match self {
-            Self::Direct(schedule) => &schedule.order_semantic,
-        }
+        &self.order_semantic
     }
     pub(super) fn order_semantic_mut(&mut self) -> &mut PreparedLexicalSemanticWorkspaceIn<C> {
-        match self {
-            Self::Direct(schedule) => &mut schedule.order_semantic,
-        }
-    }
-    pub(super) fn direct(&self) -> Option<&PreparedMapUpdateDirectHamtScheduleIn<C>> {
-        match self {
-            Self::Direct(schedule) => Some(schedule),
-        }
-    }
-    pub(super) fn direct_mut(&mut self) -> Option<&mut PreparedMapUpdateDirectHamtScheduleIn<C>> {
-        match self {
-            Self::Direct(schedule) => Some(schedule),
-        }
+        &mut self.order_semantic
     }
 }
 
@@ -31,18 +17,14 @@ impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
     pub(super) fn direct_schedule(
         &self,
         role: usize,
-    ) -> Option<&PreparedMapUpdateDirectHamtScheduleIn<C>> {
-        self.map_schedules
-            .get(*self.map_schedule_indices.get(&role)?)?
-            .direct()
+    ) -> Option<&PreparedMapUpdateResidentMapScheduleIn<C>> {
+        self.map_schedules.get(*self.map_schedule_indices.get(&role)?)
     }
     fn direct_schedule_mut(
         &mut self,
         role: usize,
-    ) -> Option<&mut PreparedMapUpdateDirectHamtScheduleIn<C>> {
-        self.map_schedules
-            .get_mut(*self.map_schedule_indices.get(&role)?)?
-            .direct_mut()
+    ) -> Option<&mut PreparedMapUpdateResidentMapScheduleIn<C>> {
+        self.map_schedules.get_mut(*self.map_schedule_indices.get(&role)?)
     }
     fn direct_snapshot(
         &self,
@@ -108,14 +90,11 @@ impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
     ) -> impl Iterator<Item = &PreparedMapUpdateDirectHamtSnapshot> {
         self.map_schedules
             .iter()
-            .filter_map(PreparedMapUpdateResidentMapScheduleIn::direct)
             .flat_map(|schedule| schedule.physical.iter().chain(schedule.canonical.iter()))
     }
 
     pub(super) fn has_direct_schedules(&self) -> bool {
-        self.map_schedules
-            .iter()
-            .any(|schedule| schedule.direct().is_some())
+        !self.map_schedules.is_empty()
     }
 }
 
@@ -133,15 +112,13 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         if !self.map_schedule_indices.contains_key(&request.parent_role) {
             let index = self.map_schedules.len();
             self.map_schedules
-                .push(PreparedMapUpdateResidentMapScheduleIn::Direct(
-                    PreparedMapUpdateDirectHamtScheduleIn {
+                .push(PreparedMapUpdateResidentMapScheduleIn {
                         parent_role: request.parent_role,
                         selected: None,
                         physical: None,
                         canonical: None,
                         order_semantic: PreparedLexicalSemanticWorkspace::new(),
-                    },
-                ));
+                    });
             self.map_schedule_indices.insert(request.parent_role, index);
         }
         let schedule = self
@@ -210,8 +187,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             .try_reserve(1)
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Allocation)?;
         self.map_schedules
-            .push(PreparedMapUpdateResidentMapScheduleIn::Direct(
-                PreparedMapUpdateDirectHamtScheduleIn {
+            .push(PreparedMapUpdateResidentMapScheduleIn {
                     parent_role: source_role,
                     selected: Some(PreparedMapUpdateDirectHamtSelectedEntry {
                         pair_count: run.pair_count,
@@ -224,8 +200,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     physical: None,
                     canonical: None,
                     order_semantic: PreparedLexicalSemanticWorkspace::new(),
-                },
-            ));
+                });
         self.map_schedule_indices.insert(source_role, 0);
         self.receipt_update_generation = Some(generation);
         self.receipt_source = Some(PreparedMapUpdateSemanticReceiptSource::ResidentRole(
@@ -1214,7 +1189,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         for schedule in self
             .map_schedules
             .iter()
-            .filter_map(PreparedMapUpdateResidentMapScheduleIn::direct)
         {
             if let Some(selected) = &schedule.selected {
                 let valid = roots
@@ -1271,7 +1245,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         for snapshot in self
             .map_schedules
             .iter()
-            .filter_map(PreparedMapUpdateResidentMapScheduleIn::direct)
             .flat_map(|schedule| schedule.physical.iter().chain(schedule.canonical.iter()))
         {
             let valid = roots
