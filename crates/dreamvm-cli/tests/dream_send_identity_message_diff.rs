@@ -112,8 +112,7 @@ fn dream_identity_messages_match_otp_size_and_placement() {
     }
 }
 
-#[test]
-fn send_copy_reductions_match_otp_at_word_boundary() {
+fn assert_send_copy_reductions(function: &str, expected: &str) {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
@@ -124,7 +123,9 @@ fn send_copy_reductions_match_otp_at_word_boundary() {
         .args(["+S", "1:1", "-noshell", "-boot", "no_dot_erlang", "-pz"])
         .arg(fixture_dir)
         .arg("-eval")
-        .arg(r#"io:format("~0p~n", [send_identity_message_sizes:send_copy_boundary()]), halt(0)."#);
+        .arg(format!(
+            r#"io:format("~0p~n", [send_identity_message_sizes:{function}()]), halt(0)."#
+        ));
     let oracle = support::run_bounded(oracle, WALL);
     assert!(
         !oracle.timed_out && oracle.status.success(),
@@ -135,7 +136,7 @@ fn send_copy_reductions_match_otp_at_word_boundary() {
     dream
         .arg("run")
         .arg(fixture)
-        .arg("send_identity_message_sizes:send_copy_boundary/0")
+        .arg(format!("send_identity_message_sizes:{function}/0"))
         .env("DREAM_OTP_ROOT", otp.root())
         .env("DREAM_SCHEDULERS", "1")
         .env("DREAM_LOG", "off")
@@ -146,9 +147,19 @@ fn send_copy_reductions_match_otp_at_word_boundary() {
         "DREAM: {}",
         dream.stderr
     );
-    let expected = compact_term(&oracle.stdout);
-    assert_eq!(expected, "[0,0,1]", "pinned OTP threshold");
-    assert_eq!(compact_term(&dream.stdout), expected, "sender copy debit");
+    let actual_otp = compact_term(&oracle.stdout);
+    assert_eq!(actual_otp, expected, "pinned OTP control");
+    assert_eq!(compact_term(&dream.stdout), actual_otp, "sender copy debit");
+}
+
+#[test]
+fn send_copy_reductions_match_otp_at_word_boundary() {
+    assert_send_copy_reductions("send_copy_boundary", "[0,0,1]");
+}
+
+#[test]
+fn send_copy_reductions_expand_sharing_and_exclude_literals() {
+    assert_send_copy_reductions("send_copy_shapes", "[2,0,1]");
 }
 
 /// Probe rows (shape order, `on_heap` before `off_heap`) whose placement still

@@ -6,7 +6,7 @@
 %% total_heap_size after taking the first copy, and a second copy sent after
 %% that report must compare equal to the first.
 -module(send_identity_message_sizes).
--export([run/0, receiver/1, send_copy_boundary/0]).
+-export([run/0, receiver/1, send_copy_boundary/0, send_copy_shapes/0]).
 
 run() ->
     P = self(),
@@ -85,11 +85,26 @@ receiver(Parent) ->
 
 %% Construct before the measured sends so only copied message words vary.
 send_copy_boundary() ->
+    Payloads = [list_to_tuple(lists:duplicate(N, 42)) || N <- [62, 63, 64]],
+    send_copy_rows(Payloads).
+
+send_copy_shapes() ->
+    Shared = lists:duplicate(40, 42),
+    Literal = copy_literal(),
+    Mixed = list_to_tuple([Literal | lists:duplicate(63, 42)]),
+    send_copy_rows([{Shared, Shared}, Literal, Mixed]).
+
+copy_literal() ->
+    {42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,
+     42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,
+     42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,
+     42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42}.
+
+send_copy_rows(Payloads) ->
     Parent = self(),
     Pid = spawn_opt(fun() -> Parent ! ready, copy_boundary_receiver() end,
                     [{message_queue_data, off_heap}]),
     receive ready -> ok end,
-    Payloads = [list_to_tuple(lists:duplicate(N, 42)) || N <- [62, 63, 64]],
     Deltas = [begin
                   Scalar = send_copy_measure(Pid, 42),
                   Compound = send_copy_measure(Pid, Payload),
