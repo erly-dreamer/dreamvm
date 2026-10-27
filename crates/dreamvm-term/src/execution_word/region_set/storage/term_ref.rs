@@ -1738,6 +1738,24 @@ impl<'owner> RegionSetTermRef<'owner> {
                     .descriptor_reference_in_source(one_based_slot, Some(&source))
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                 match qualified.kind {
+                    DescriptorRecordKind::ResidentLiteralArea => {
+                        let kind = LiteralAreaMapAllocationView::public_value_kind(
+                            &source,
+                            reference,
+                            RelocationWordLocation::Root(0),
+                        )
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                        match kind {
+                            Some(DirectMapAllocationKind::FlatMap { pair_count }) => {
+                                Ok(saturating_u32(pair_count))
+                            }
+                            Some(DirectMapAllocationKind::HamtHead { map_size, .. }) => {
+                                Ok(saturating_u32(map_size))
+                            }
+                            Some(_) => Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
+                            None => Ok(1),
+                        }
+                    }
                     DescriptorRecordKind::ResidentFlatMap => {
                         let ResidentDescriptorView::FlatMap(map) = self
                             .owner

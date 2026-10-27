@@ -7634,6 +7634,14 @@ fn literal_area_flat_snapshot_separates_representation_and_exact_key_order() {
             RegionSetFragmentInstallVHeapBase::default(),
         )
         .unwrap();
+    assert_eq!(
+        owner
+            .with_owner_term_ref(installed.exported_roots[0], |map| map
+                .bounded_structural_len(0))
+            .unwrap()
+            .unwrap(),
+        2,
+    );
     // The ETF keeps the authored physical order. ExactKey follows the
     // module area's qualified canonical lineage instead.
     for (order, expected) in [
@@ -7787,6 +7795,14 @@ fn literal_area_hamt_streams_named_fields_and_flat_copy_children() {
             Some(DirectMapAllocationKind::HamtHead { map_size: 40, .. })
         ));
     }
+
+    assert_eq!(
+        owner
+            .with_owner_term_ref(root, |map| map.bounded_structural_len(0))
+            .unwrap()
+            .unwrap(),
+        40
+    );
 
     let copied_words = owner
         .with_owner_term_ref(root, |term| {
