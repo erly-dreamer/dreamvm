@@ -1715,6 +1715,11 @@ impl ProcessKernel {
         pid: &DreamPid,
     ) -> SelectedSystemTaskService {
         let gc_accounting = Arc::clone(&self.gc_accounting);
+        let runtime_metrics = self
+            .vm_registries
+            .as_ref()
+            .map(|vm| Arc::clone(&vm.runtime_metrics));
+        let gc_reductions = Cell::new(0_u64);
         let Ok((state, residents, absence)) = self.split_resident_gc_owner(pid) else {
             return SelectedSystemTaskService::Retry;
         };
@@ -1877,6 +1882,11 @@ impl ProcessKernel {
                     }
                 };
                 drop(retained_zero_roots);
+                let scaled = (commit.reduction_cost as u64).saturating_mul(
+                    dreamvm_interp::LatencyPolicy::COST_MULTIPLIER_NUMERATOR as u64,
+                ) / dreamvm_interp::LatencyPolicy::COST_MULTIPLIER_DENOMINATOR as u64;
+                process.reductions = process.reductions.saturating_add(scaled);
+                gc_reductions.set(scaled);
                 process
                     .inbox
                     .collection_completed(message_queue_data_off_heap);
@@ -1904,6 +1914,9 @@ impl ProcessKernel {
         };
         if let Some(stats) = stats {
             gc_accounting.record(&stats);
+        }
+        if let Some(metrics) = runtime_metrics {
+            metrics.add_reductions(gc_reductions.get());
         }
         let mut context = ResidentCallbackContext {
             state,

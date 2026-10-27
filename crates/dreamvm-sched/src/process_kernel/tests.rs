@@ -3423,10 +3423,19 @@ fn selected_service_retry_redrives_taskless_reply_exactly_once() {
     let due = kernel
         .pending_resident_service_due(20)
         .expect("the renewed Service observation becomes due");
+    let reductions_before = kernel
+        .with_resident(&target, |process| process.reductions)
+        .unwrap();
     assert!(matches!(
         kernel.complete_taskless_selected_system_tasks(&target),
         SelectedSystemTaskService::Completed
     ));
+    let gc_cost = (dreamvm_interp::LatencyPolicy::COST_MULTIPLIER_NUMERATOR as u64)
+        / dreamvm_interp::LatencyPolicy::COST_MULTIPLIER_DENOMINATOR as u64;
+    assert_eq!(
+        kernel.with_resident(&target, |process| process.reductions),
+        Some(reductions_before + gc_cost)
+    );
     assert!(matches!(
         kernel.complete_pending_resident_service(&due),
         Ok(true)
@@ -3451,6 +3460,10 @@ fn selected_service_retry_redrives_taskless_reply_exactly_once() {
         kernel.complete_taskless_selected_system_tasks(&target),
         SelectedSystemTaskService::Completed
     ));
+    assert_eq!(
+        kernel.with_resident(&target, |process| process.reductions),
+        Some(reductions_before + gc_cost)
+    );
     assert!(!kernel.resident_has_staged_ingress(&requester));
     assert_eq!(
         kernel.with_resident(&requester, dreamvm_process::Process::pending_message_len),
