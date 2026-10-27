@@ -15966,6 +15966,11 @@ mod suspended_signal_service_tests {
                 }
             })
             .unwrap();
+        if start_edge {
+            sched.test_with_resident_mut_rescheduled(&target, |process| {
+                process.status = ProcessStatus::Suspended;
+            }).unwrap();
+        }
         if first_minor {
             // Supply the actual selected Full/check-Minor boundary explicitly.
             // This owns phase ordering, not cross-engine capacity geometry.
@@ -16245,12 +16250,9 @@ mod suspended_signal_service_tests {
                 pending.start_info
             }).flatten().expect("captured start keeps its qualified observation");
             for _ in 0..OBSERVATION_BUDGET {
-                let _ = sched.kernel.collect_parked_beam_process(
-                    &target, GcRequest::Major, &mut sched.io.port_table,
-                ).unwrap();
-                if !sched.kernel.has_pending_gc_purpose(&target) {
-                    break;
-                }
+                sched.wake_for_signal(target.clone());
+                sched.drain_resident_signal_wakeups();
+                let _ = sched.run_one();
                 sched.kernel.with_gc_seat(&target, |seat| {
                     if let Some(PendingGc::SystemTask(pending)) = seat.as_ref().and_then(|seat| seat[0].as_ref())
                         && matches!(pending.phase, Some(PendingSelectedGcPhase::Start(_)))
@@ -16258,20 +16260,15 @@ mod suspended_signal_service_tests {
                         assert_eq!(pending.start_info.map(|info| info.values), Some(start_info.values));
                     }
                 });
-            }
-            assert!(!sched.kernel.has_pending_gc_purpose(&target));
-            for _ in 0..OBSERVATION_BUDGET {
-                let staged = sched.kernel.drain_selected_resident_staging(&target, None);
-                if matches!(staged, crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }) {
+                if !sched.kernel.has_pending_gc_purpose(&target)
+                    && !sched.kernel.has_required_inbox_prefix(&target)
+                    && !sched.kernel.resident_has_staged_ingress(&target)
+                {
                     break;
                 }
-                let _ = sched.kernel.drain_selected_signals_with_progress(
-                    &target,
-                    &mut sched.io.port_table,
-                    &sched.env.socket_delivery_registry,
-                    &mut false,
-                );
             }
+            assert!(!sched.kernel.has_pending_gc_purpose(&target));
+            assert!(!sched.kernel.has_required_inbox_prefix(&target));
             assert!(!sched.kernel.resident_has_staged_ingress(&target));
             assert_eq!(sched.kernel.with_resident(&target, |process| process.inbox.message_len()), Some(1));
             let message = take_mailbox(&mut sched, &target).expect("the staged message is delivered after GC");

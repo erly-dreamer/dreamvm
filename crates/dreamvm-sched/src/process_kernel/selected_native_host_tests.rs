@@ -454,7 +454,34 @@ fn native_full_collection_retains_attached_alias_signal_without_mailbox_messages
             .request_gc(dreamvm_process::GcRequest::Major);
         lease.restore_origin().unwrap();
     }
+    let accounting_before = kernel.gc_accounting.totals();
+    let reductions_before = kernel
+        .with_resident(&pid, |process| process.reductions)
+        .unwrap();
     kernel.collect_drained_rust_host_heaps();
+    let accounting_after = kernel.gc_accounting.totals();
+    let reductions_after = kernel
+        .with_resident(&pid, |process| process.reductions)
+        .unwrap();
+    assert_eq!(accounting_after.0, accounting_before.0 + 1);
+    assert!(
+        accounting_after.1 > accounting_before.1,
+        "dead filler is reclaimed"
+    );
+    assert!(
+        reductions_after > reductions_before,
+        "live carrier incurs GC work"
+    );
+    kernel.collect_drained_rust_host_heaps();
+    assert_eq!(
+        kernel.gc_accounting.totals(),
+        accounting_after,
+        "completion settles once"
+    );
+    assert_eq!(
+        kernel.with_resident(&pid, |process| process.reductions),
+        Some(reductions_after)
+    );
     let heap_after = native_host_heap_observation(&mut kernel, &pid);
     assert!(
         heap_after.has_collected,

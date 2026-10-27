@@ -3806,6 +3806,7 @@ impl ProcessKernel {
         let Some((directory, _)) = self.host_attachments.active_identity(pid) else {
             return;
         };
+        let accounting = Arc::clone(&self.gc_accounting);
         let Self {
             state,
             residents,
@@ -3956,7 +3957,13 @@ impl ProcessKernel {
                                 .inbox
                                 .collection_completed(process.flags.message_queue_data_off_heap);
                             process.take_gc_request();
-                            return Some((Some(commit.retirement_incident), false));
+                            process.reductions = process
+                                .reductions
+                                .saturating_add(commit.reduction_cost as u64);
+                            return Some((
+                                Some((commit.retirement_incident, commit.reclaimed_words)),
+                                false,
+                            ));
                         }
                     }
                 }
@@ -3971,8 +3978,11 @@ impl ProcessKernel {
             .expect("native host collection restores exact membership");
         let collected = collected.expect("native host collection retains its execution authority");
         if let Some((incident, kill)) = collected {
-            if incident == Some(true) {
-                tracing::error!(target: "dreamvm_sched::rust_host", "native host collection committed after contained owner retirement panic");
+            if let Some((retirement_incident, reclaimed_words)) = incident {
+                accounting.record(reclaimed_words);
+                if retirement_incident {
+                    tracing::error!(target: "dreamvm_sched::rust_host", "native host collection committed after contained owner retirement panic");
+                }
             }
             if kill {
                 self.exit_process(pid, ExitReason::Killed);

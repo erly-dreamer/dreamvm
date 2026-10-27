@@ -2135,6 +2135,42 @@ impl Scheduler {
         }
     }
 
+    // Resume the actual resident GC purpose while its source stays frozen.
+    fn resume_frozen_gc_service(&mut self, pid: &DreamPid, progress: &mut bool) -> bool {
+        use crate::resident_store::ResidentExecutionKind;
+        let native_literal = self.kernel.with_gc_seat(pid, |seat| {
+            seat.as_ref().and_then(|seat| seat[0].as_ref())
+                .map(crate::run_loop::PendingGc::is_native_literal_release)
+        }).flatten().unwrap_or_else(|| {
+            self.kernel.with_resident(pid, |process| process.has_pending_persistent_literal_release()).unwrap_or(false)
+        });
+        match self.kernel.resident_execution_kind(pid) {
+            Some(ResidentExecutionKind::Taskless) if native_literal => self.kernel
+                .complete_native_persistent_literal_release_with_ports(pid, Some(&mut self.io.port_table))
+                .unwrap_or(false),
+            Some(ResidentExecutionKind::RustHost) if native_literal => self.kernel
+                .complete_rust_host_persistent_literal_release_with_ports(pid, Some(&mut self.io.port_table))
+                .unwrap_or(false),
+            Some(ResidentExecutionKind::Taskless) => match self.kernel
+                .complete_taskless_selected_system_tasks_with_ports(pid, Some(&mut self.io.port_table)) {
+                crate::process_kernel::SelectedSystemTaskService::Completed => !self.kernel
+                    .with_resident(pid, dreamvm_process::Process::has_pending_system_gc).unwrap_or(false),
+                crate::process_kernel::SelectedSystemTaskService::Retry => false,
+                crate::process_kernel::SelectedSystemTaskService::Contained(incident) => {
+                    self.terminate_process_immediately_with_incident(pid, ExitReason::SystemLimit, incident);
+                    true
+                }
+            },
+            Some(ResidentExecutionKind::RustHost) => {
+                let (advanced, exits, retry) = self.kernel.drive_rust_host_with_ports(pid, |_, _, _| {}, Some(&mut self.io.port_table));
+                for (pid, reason) in exits { self.terminate_process_immediately(&pid, reason); }
+                *progress |= advanced;
+                !retry && !self.kernel.has_pending_gc_purpose(pid)
+            }
+            _ => self.service_selected_parked_system_tasks(pid, progress),
+        }
+    }
+
     fn service_selected_parked_system_tasks(
         &mut self,
         pid: &DreamPid,
@@ -2510,21 +2546,12 @@ impl Scheduler {
                     })
                     .unwrap_or(false)
             {
-                if self.kernel.resident_execution_kind(pid)
-                    == Some(crate::resident_store::ResidentExecutionKind::RustHost)
-                {
-                    self.kernel
-                        .complete_rust_host_persistent_literal_release_with_ports(pid, Some(&mut self.io.port_table))
-                        .unwrap_or(false)
-                } else if self.kernel.resident_execution_kind(pid)
-                    == Some(crate::resident_store::ResidentExecutionKind::Taskless)
-                {
-                    self.kernel
-                        .complete_native_persistent_literal_release_with_ports(pid, Some(&mut self.io.port_table))
-                        .unwrap_or(false)
-                } else {
-                    self.service_selected_parked_system_tasks(pid, &mut service_progress)
-                }
+                let completed = self.resume_frozen_gc_service(pid, &mut service_progress);
+                // A thawed source still belongs to this Service until its
+                // captured prefix and later staged arrivals are drained.
+                completed
+                    && !self.kernel.has_required_inbox_prefix(pid)
+                    && !self.kernel.resident_has_staged_ingress(pid)
             } else {
                 match self.kernel.drain_selected_resident_staging_with_intent(
                     pid,
@@ -2879,21 +2906,7 @@ impl Scheduler {
                 })
                 .unwrap_or(false)
         {
-            let completed = if self.kernel.resident_execution_kind(pid)
-                == Some(crate::resident_store::ResidentExecutionKind::RustHost)
-            {
-                self.kernel
-                    .complete_rust_host_persistent_literal_release_with_ports(pid, Some(&mut self.io.port_table))
-                    .unwrap_or(false)
-            } else if self.kernel.resident_execution_kind(pid)
-                == Some(crate::resident_store::ResidentExecutionKind::Taskless)
-            {
-                self.kernel
-                    .complete_native_persistent_literal_release_with_ports(pid, Some(&mut self.io.port_table))
-                    .unwrap_or(false)
-            } else {
-                self.service_selected_parked_system_tasks(pid, progress)
-            };
+            let completed = self.resume_frozen_gc_service(pid, progress);
             if !completed {
                 if self
                     .kernel

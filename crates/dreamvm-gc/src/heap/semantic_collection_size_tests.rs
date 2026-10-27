@@ -37,17 +37,25 @@ fn build_with_ordinary_root(
 ) -> ExecutionWord {
     let mut result = heap.with_term_scope(|scope| scope.nil());
     heap.with_term_scope(|mut scope| {
-        scope.prepare_term_build(
-            lease, plan,
-            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
-            |_| -> Result<AtomIndex, Infallible> { unreachable!() },
-            |admission| {
-                admission.admit(*ordinary).unwrap();
-                let mut roots = Rootset::with_capacity(1);
-                roots.push(ordinary);
-                Ok::<_, Infallible>(roots)
-            },
-        ).unwrap().build().unwrap().into_parts().0.publish_into(&mut result);
+        scope
+            .prepare_term_build(
+                lease,
+                plan,
+                TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+                |admission| {
+                    admission.admit(*ordinary).unwrap();
+                    let mut roots = Rootset::with_capacity(1);
+                    roots.push(ordinary);
+                    Ok::<_, Infallible>(roots)
+                },
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .into_parts()
+            .0
+            .publish_into(&mut result);
     });
     result
 }
@@ -1069,9 +1077,15 @@ fn off_heap_binary_collection_excludes_semantic_words_through_generations() {
             let item = builder.small(9)?;
             let tuple = builder.tuple(&[item])?;
             builder.select_result(tuple)
-        }).unwrap();
+        })
+        .unwrap();
         let mut ordinary = build(&mut heap, &lease, ordinary_plan);
-        collect(&mut heap, &lease, RegionSetCollectionKind::Full, Some(&mut ordinary));
+        collect(
+            &mut heap,
+            &lease,
+            RegionSetCollectionKind::Full,
+            Some(&mut ordinary),
+        );
         let plan = PreparedTermBuildPlan::build(0, |builder, _| {
             let binary =
                 builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(vec![7; bytes]))?;
@@ -1194,11 +1208,21 @@ fn off_heap_binary_collection_excludes_semantic_words_through_generations() {
             );
             assert_eq!(
                 commit.excluded.young_heap_words_after,
-                commit.heap_after.young_words - if kind == RegionSetCollectionKind::Full { 2 } else { 0 },
+                commit.heap_after.young_words
+                    - if kind == RegionSetCollectionKind::Full {
+                        2
+                    } else {
+                        0
+                    },
             );
             assert_eq!(
                 commit.excluded.old_heap_words_after,
-                commit.heap_after.old_words - if kind == RegionSetCollectionKind::Minor { 2 } else { 0 },
+                commit.heap_after.old_words
+                    - if kind == RegionSetCollectionKind::Minor {
+                        2
+                    } else {
+                        0
+                    },
             );
         }
     }

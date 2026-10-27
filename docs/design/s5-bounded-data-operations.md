@@ -1958,10 +1958,9 @@ Remaining outcomes are:
   shared map and cold-family semantic stock across constructors, imports,
   updates, collection and retirement. The current selected-family census does
   not establish complete geometry or sharing-aware HAMT stock.
-- Replace physical direct-survivor words as the GC reduction input with the
-  selected semantic OTP quantities, including the collection-specific resize
-  term. Preserve the separate hibernate charge and pinned-OTP reduction
-  oracle.
+- Qualify ordinary semantic GC reduction and resize charges against the
+  pinned-OTP oracle across runtime homes. Preserve the separate hibernate
+  charge and physical diagnostics.
 - Complete persistent-value replacement, erase, carrier, release and
   accounting ownership for area-eligible bindings and the whole-binding copy
   path. Keep source identity and sharing through point imports and snapshots.

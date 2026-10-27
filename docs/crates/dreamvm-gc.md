@@ -197,9 +197,9 @@ directory during Minor. A zero-capacity Old direct buffer may still accompany
 Old cold owners; if promotion needs direct reserve, preparation allocates it
 before the same core commits. The physical reserve tracks `old_len + young_len`
 when an Old buffer has capacity, independently of the semantic size policy.
-Minor still traces occupied Old objects as implicit roots, retaining Old
-garbage until Full or Hibernate. This removes Old storage relocation from the
-Minor commit, but does not establish young-only tracing.
+Ordinary Minor traces Young roots and promotions while retaining Old storage
+and garbage until Full or Hibernate. Exact arbitrary Old exclusion queries
+may still require Old reachability attribution.
 
 ## Process heap contract
 
@@ -658,19 +658,17 @@ update the stock from exact producer extents. Collection publication reuses
 its exact marked totals; literal release and root-sensitive literal grafts
 use the current census. The stock counts direct objects, normalized BigInts,
 Float at two words, ordinary Ref/PID/Port identities, Fun, FlatMap and owned
-BinaryLease shells. Literal-reachable direct and cold descendants and borrowed
-literal leases contribute zero. MagicRef, Resource, MatchContext and
-NativeRecord remain outside this census, so it is not complete
-OTP heap accounting. Root-range observations still trace ordinary and combined
+BinaryLease shells, MagicRef, Resource, MatchContext and NativeRecord.
+Literal-reachable direct and cold descendants and borrowed literal leases
+contribute zero. Root-range observations still trace ordinary and combined
 reachability and subtract their exact difference; unread mailbox receipts
 cannot replace that query.
 
 Unread retired-literal copies retain Message placement and use a zero-free
-admission, so the copy can remain Fragment. Minor conservatively retains and
-traces Old cold records. Young-only Minor remains open pending age audits of
-actual direct-field, NativeRecord, Fun and MatchContext grafts, plus literal-
-release and binary-vheap placement rules. Manually aged legacy descriptor
-fixtures do not establish a production Old-to-Young writer.
+admission, so the copy can remain Fragment. Minor retains Old cold records
+without tracing them as ordinary roots. Production age, literal-release,
+binary-vheap and queue-placement paths require combined runtime qualification;
+exact arbitrary Old exclusion queries retain their reachability semantics.
 
 Stopped collection receives the sealed per-root placement projection and the
 original selected carrier receipts separately. Exclusive attribution uses the
