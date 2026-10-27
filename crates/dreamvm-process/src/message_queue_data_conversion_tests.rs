@@ -162,10 +162,13 @@ fn owner_exit_retires_queued_conversion_before_its_fifo_fold() {
     process
         .try_commit_direct_message_queue_data_conversion(prepared, &mut || true)
         .unwrap_or_else(|_| panic!("the empty private arrival frontier admits conversion"));
+    assert!(process.commit_message_queue_data_requested_with(false, || true));
+    assert!(process.effective_message_queue_data_off_heap());
     assert!(process.next_signal_is_selected_internal_system_task(false));
     assert!(process.cancel_message_queue_data_conversion_for_owner_exit());
     assert!(!process.next_signal_is_selected_internal_system_task(false));
     assert!(!process.has_pending_message_queue_data_conversion());
+    assert!(process.effective_message_queue_data_off_heap());
     assert!(!process.cancel_message_queue_data_conversion_for_owner_exit());
 }
 

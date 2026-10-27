@@ -752,6 +752,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return Err(Failure::Source(error));
                         }
                     };
+                    if detach.has_deferred_send_token() {
+                        interp
+                            .restore_selected_send_detach(request, detach)
+                            .map_err(Failure::Request)?;
+                    }
                     RunningResidentSendDetachOutcome::Ready { sources }
                 }
             };

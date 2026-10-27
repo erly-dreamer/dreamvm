@@ -379,6 +379,19 @@ struct ArrivalCell {
 #[derive(Clone)]
 pub(crate) struct MailboxModeCell(Arc<ArrivalCell>);
 
+/// Copy acceptance from one exact live directory lookup. This retains only
+/// the original mailbox-mode cell, not queue or resident authority.
+#[doc(hidden)]
+#[must_use]
+pub struct PreparedResidentSendCopyAcceptance(MailboxModeCell);
+
+impl PreparedResidentSendCopyAcceptance {
+    /// Effective mode of the same cell, including after terminal closure.
+    pub fn effective_off_heap(&self) -> bool {
+        self.0.effective_off_heap()
+    }
+}
+
 impl MailboxModeCell {
     /// Serialize a mode publication with lazy ingress installation.
     pub(crate) fn with_publication<R>(
@@ -420,6 +433,21 @@ impl MailboxModeCell {
         } else {
             update();
         }
+    }
+
+    /// Owner exit cancels the marker without reverting its effective mode.
+    pub(crate) fn cancel_conversion_for_exit(&self) {
+        self.with_publication(|ingress, mode| {
+            let cancel = || {
+                let current = mode.load(Ordering::Relaxed);
+                mode.store(if current >= 2 { 1 } else { current }, Ordering::Release);
+            };
+            if let Some(ingress) = ingress {
+                ingress.with_admission_lock(cancel);
+            } else {
+                cancel();
+            }
+        });
     }
 
     pub(crate) fn finish_conversion(&self) {
@@ -965,6 +993,38 @@ impl ProcessPublication {
             }
         }
         Ok(PreparedPendingSpawnActivation { guard, key, cell })
+    }
+
+    fn prepare_send_copy_acceptance(
+        &self,
+        pid: &Pid,
+    ) -> Result<Option<PreparedResidentSendCopyAcceptance>, PidMigrationError> {
+        let key = self.local_key(pid).ok_or(PidMigrationError::ForeignPid)?;
+        let guard = self.shards[shard_of_key(key)]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(cell) = guard
+            .entries
+            .get(&key)
+            .and_then(PublicationEntry::live)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let state = cell
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let decoded = cell
+            .decode(&state)
+            .map_err(|_| PidMigrationError::CorruptState)?;
+        if !decoded.phase.is_live() {
+            return Ok(None);
+        }
+        drop(state);
+        Ok(Some(PreparedResidentSendCopyAcceptance(MailboxModeCell(
+            cell,
+        ))))
     }
 
     fn resolve_route(&self, pid: &Pid) -> Result<ResolvedRoute, PidMigrationError> {
@@ -2423,6 +2483,13 @@ impl LiveSet {
         owner: &dreamvm_term::VmIdentityRuntimeOwner,
     ) -> Result<ResolvedRoute, PidMigrationError> {
         self.publication.resolve_route_in_runtime(pid, owner)
+    }
+
+    pub(crate) fn prepare_send_copy_acceptance(
+        &self,
+        pid: &Pid,
+    ) -> Result<Option<PreparedResidentSendCopyAcceptance>, PidMigrationError> {
+        self.publication.prepare_send_copy_acceptance(pid)
     }
 
     pub(crate) fn resolve_route(&self, pid: &Pid) -> Result<ResolvedRoute, PidMigrationError> {

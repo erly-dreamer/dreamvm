@@ -6167,6 +6167,16 @@ pub struct PreparedResidentSeqTraceSend {
 }
 
 impl PreparedResidentSeqTraceSend {
+    pub(crate) fn visit_label_mut<'a>(&'a mut self, visit: &mut impl FnMut(&'a mut ExecutionWord)) {
+        visit(&mut self.token.label);
+    }
+
+    /// Whether this exact captured token belongs to the current reset generation.
+    #[doc(hidden)]
+    pub fn is_current(&self) -> bool {
+        self.token.is_current()
+    }
+
     pub(crate) fn fanout_parts(&self) -> (ExecutionWord, crate::inbox::ResidentSeqTraceMetadata) {
         self.token.fanout_parts()
     }
@@ -7636,7 +7646,8 @@ impl Process {
     }
 
     /// Commit a bounded send token after every immutable source role exists.
-    pub(crate) fn commit_resident_seq_trace_for_bounded_send(
+    #[doc(hidden)]
+    pub fn commit_resident_seq_trace_for_bounded_send(
         &mut self,
         prepared: PreparedResidentSeqTraceSend,
     ) {
@@ -12742,8 +12753,12 @@ impl Process {
                 .remove(position);
         }
         match &mut self.mailbox_mode {
-            ProcessMailboxMode::Private(mode) => *mode &= 1,
-            ProcessMailboxMode::Published(cell) => cell.finish_conversion(),
+            ProcessMailboxMode::Private(mode) => {
+                if *mode >= 2 {
+                    *mode = 1;
+                }
+            }
+            ProcessMailboxMode::Published(cell) => cell.cancel_conversion_for_exit(),
         }
         true
     }

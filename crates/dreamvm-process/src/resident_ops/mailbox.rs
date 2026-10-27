@@ -541,6 +541,7 @@ pub struct ResidentSendSourceDetachSession {
     pub(super) copy_seat: Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>,
     pub(super) payload: ResidentSendDetachPayload,
     pub(super) prepared_token: Option<crate::process::PreparedResidentSeqTraceSend>,
+    pub(super) defer_token_commit: bool,
     pub(super) ordinary_trace_messages: Vec<OwnedTerm>,
     pub(super) ordinary_trace_count: usize,
     pub(super) authored_trace_target_count: usize,
@@ -556,6 +557,7 @@ pub struct ResidentSendSourceDetachSessionTransfer {
     pub(super) copy_seat: Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>,
     pub(super) payload: ResidentSendDetachPayload,
     pub(super) prepared_token: Option<crate::process::PreparedResidentSeqTraceSend>,
+    pub(super) defer_token_commit: bool,
     pub(super) ordinary_trace_messages: Vec<OwnedTerm>,
     pub(super) ordinary_trace_count: usize,
     pub(super) authored_trace_target_count: usize,
@@ -632,9 +634,31 @@ pub(super) enum ResidentSendDetachPayload {
 impl ResidentSendSourceDetachSession {
     /// Visit every resident root retained by the lower transaction.
     pub fn visit_roots_mut<'roots>(&'roots mut self, visit: impl FnMut(&'roots mut ExecutionWord)) {
+        let mut visit = visit;
         if let Some(detach) = &mut self.detach {
-            detach.visit_roots_mut(visit);
+            detach.visit_roots_mut(&mut visit);
         }
+        if let Some(token) = &mut self.prepared_token {
+            token.visit_label_mut(&mut visit);
+        }
+    }
+
+    /// Consume the exact rooted token only in the nonyielding send terminal.
+    #[doc(hidden)]
+    pub fn take_deferred_send_token(
+        &mut self,
+    ) -> Option<crate::process::PreparedResidentSeqTraceSend> {
+        if self.defer_token_commit {
+            self.prepared_token.take()
+        } else {
+            None
+        }
+    }
+
+    /// Whether the completed selected source still owns its original token.
+    #[doc(hidden)]
+    pub fn has_deferred_send_token(&self) -> bool {
+        self.defer_token_commit && self.prepared_token.is_some()
     }
 
     /// Exact number of roots exposed by [`Self::visit_roots_mut`].
@@ -643,7 +667,7 @@ impl ResidentSendSourceDetachSession {
         self.detach.as_ref().map_or(
             0,
             dreamvm_gc::ProcessOwnedTermCohortDetachSession::root_count,
-        )
+        ) + usize::from(self.prepared_token.is_some())
     }
 }
 
@@ -1871,6 +1895,7 @@ impl ProcessTermContext<'_> {
             copy_seat,
             payload: ResidentSendDetachPayload::Resident,
             prepared_token,
+            defer_token_commit: observe_local_copy,
             ordinary_trace_messages,
             ordinary_trace_count,
             authored_trace_target_count,
@@ -1961,6 +1986,7 @@ impl ProcessTermContext<'_> {
                 include_message_return,
             },
             prepared_token,
+            defer_token_commit: false,
             ordinary_trace_messages,
             ordinary_trace_count,
             authored_trace_target_count: 0,
@@ -2016,6 +2042,7 @@ impl ProcessTermContext<'_> {
             copy_seat: Vec::new(),
             payload: ResidentSendDetachPayload::Owned(source),
             prepared_token,
+            defer_token_commit: false,
             ordinary_trace_messages,
             ordinary_trace_count,
             authored_trace_target_count: 0,
@@ -2091,7 +2118,11 @@ impl ProcessTermContext<'_> {
         }
         drop(session.detach.take());
         let payload = std::mem::replace(&mut session.payload, ResidentSendDetachPayload::Resident);
-        let prepared_token = session.prepared_token.take();
+        let prepared_token = if session.defer_token_commit {
+            None
+        } else {
+            session.prepared_token.take()
+        };
         let mut ordinary_trace_messages = std::mem::take(&mut session.ordinary_trace_messages);
         let ordinary_trace_count = std::mem::replace(&mut session.ordinary_trace_count, 0);
         let authored_trace_target_count =
@@ -2099,6 +2130,7 @@ impl ProcessTermContext<'_> {
         let mut authored_trace_targets = std::mem::take(&mut session.authored_trace_targets);
         let token_parts = prepared_token
             .as_ref()
+            .or(session.prepared_token.as_ref())
             .map(crate::process::PreparedResidentSeqTraceSend::fanout_parts);
         let result = (|| {
             let mut roles = cohort.map(OwnedTermCohort::into_terms);

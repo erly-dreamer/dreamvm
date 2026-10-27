@@ -432,6 +432,17 @@ impl PidDirectory {
     /// visible key and state can become stale immediately after this method
     /// returns.
     #[doc(hidden)]
+    /// Capture the original live target's mailbox mode for a selected copy.
+    /// A missing target returns None; corrupt or foreign identities remain typed.
+    #[doc(hidden)]
+    pub fn prepare_send_copy_acceptance(
+        &self,
+        pid: &Pid,
+    ) -> Result<Option<crate::live_set::PreparedResidentSendCopyAcceptance>, PidMigrationError>
+    {
+        self.live_set.prepare_send_copy_acceptance(pid)
+    }
+
     pub fn resolve_route(&self, pid: &Pid) -> Result<ResolvedPidRoute, PidMigrationError> {
         let result = self
             .live_set

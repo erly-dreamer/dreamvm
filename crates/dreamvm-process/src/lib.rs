@@ -247,10 +247,10 @@ pub use literal_release::{
     RuntimeLiteralReleaseKind, RuntimeLiteralReleaseQueue, RuntimeLiteralReleaseReservation,
 };
 #[doc(hidden)]
-pub use live_set::DirectoryGeneration;
-#[doc(hidden)]
 pub use live_set::RouteEpoch;
 pub use live_set::{CapturedPidTarget, LiveSet, SharedLiveSet};
+#[doc(hidden)]
+pub use live_set::{DirectoryGeneration, PreparedResidentSendCopyAcceptance};
 pub use name_registry::{NameRegistry, SharedNameRegistry};
 #[doc(hidden)]
 pub use pending::{PendingMessage, PendingMessageTracker};
