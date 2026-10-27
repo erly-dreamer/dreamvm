@@ -98,6 +98,13 @@ pub(crate) enum PendingSelectedRustHostSendState {
         sources: dreamvm_process::ResidentNativeSendPaidSources,
         retirement_incident: bool,
     },
+    PaidFailed {
+        preflight: crate::task::PendingResidentSendPreflight,
+        request: dreamvm_process::ResidentSendSourceDetachRequest,
+        sources: dreamvm_process::ResidentNativeSendPaidSources,
+        error: dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+        retirement_incident: bool,
+    },
     Prepared(crate::task::PendingResidentSend),
 }
 
@@ -267,8 +274,21 @@ impl PendingSelectedRustHostSend {
             Some(
                 PendingSelectedRustHostSendState::Detaching { request, .. }
                 | PendingSelectedRustHostSendState::PaidStart { request, .. }
-                | PendingSelectedRustHostSendState::PaidProgress { request, .. },
+                | PendingSelectedRustHostSendState::PaidProgress { request, .. }
+                | PendingSelectedRustHostSendState::PaidFailed { request, .. },
             ) => Some(*request),
+            Some(PendingSelectedRustHostSendState::Prepared(
+                crate::task::PendingResidentSend::SourcesPrepared { preflight, .. },
+            )) => match &preflight.completion {
+                crate::task::PendingResidentSendCompletion::RustHost(request) => *request,
+                _ => None,
+            },
+            Some(PendingSelectedRustHostSendState::Prepared(
+                crate::task::PendingResidentSend::Prepared { completion, .. },
+            )) => match completion {
+                crate::task::PendingResidentSendCompletion::RustHost(request) => *request,
+                _ => None,
+            },
             Some(
                 PendingSelectedRustHostSendState::Unprepared { .. }
                 | PendingSelectedRustHostSendState::Preflight { .. }

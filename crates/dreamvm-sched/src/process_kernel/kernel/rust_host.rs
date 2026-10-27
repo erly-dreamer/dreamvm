@@ -246,6 +246,22 @@ impl ProcessKernel {
                 },
                 self.vm_registries.clone(),
             ),
+            PendingSelectedRustHostSendState::PaidFailed {
+                preflight,
+                request,
+                sources,
+                error,
+                retirement_incident,
+            } => (
+                preflight,
+                EitherRustHostSource::PaidFailed {
+                    request,
+                    sources,
+                    error,
+                    retirement_incident,
+                },
+                self.vm_registries.clone(),
+            ),
             other => {
                 let pending = PendingSelectedRustHostSend::from_state_for(purpose, other);
                 let incident = pending.retire_with_incident();
@@ -330,6 +346,98 @@ impl ProcessKernel {
         let mut paid_source_retirement = None;
         let prepared = lease.with_gc_scope(key, |process, mut heap_scope, mut store| {
             let start = match source_state {
+                EitherRustHostSource::PaidProgress {
+                    request,
+                    mut sources,
+                    retirement_incident,
+                } => {
+                    let term_context = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
+                    let step = process
+                        .with_resident_send_source_detach_mut(request, |session| {
+                            term_context.advance_selected_owned_send_preparation_with_budget(
+                                term_lease,
+                                session
+                                    .native_owned_preparation_mut()
+                                    .expect("the native paid child remains installed"),
+                                crate::process_kernel::REQUEST_SERVICE_WORK,
+                            )
+                        })
+                        .expect("the native source retains its Process slot");
+                    let reductions = u64::try_from(step.work_performed).unwrap_or(u64::MAX);
+                    process.reductions = process.reductions.saturating_add(reductions);
+                    if let Some(vm) = &vm_registries {
+                        vm.runtime_metrics.add_reductions(reductions);
+                    }
+                    match step.result {
+                        Ok(dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending) => {
+                            return RustHostSourceBuildPass::Retry(
+                                PendingSelectedRustHostSendState::PaidProgress {
+                                    preflight,
+                                    request,
+                                    sources,
+                                    retirement_incident,
+                                },
+                            );
+                        }
+                        Err(error) => {
+                            return RustHostSourceBuildPass::Retry(
+                                PendingSelectedRustHostSendState::PaidFailed {
+                                    preflight,
+                                    request,
+                                    sources,
+                                    error,
+                                    retirement_incident,
+                                },
+                            );
+                        }
+                        Ok(dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready) => {}
+                    }
+                    let finish = process
+                        .with_resident_send_source_detach_mut(request, |session| {
+                            term_context.finish_selected_owned_send_preparation(
+                                term_lease,
+                                session
+                                    .native_owned_preparation_mut()
+                                    .expect("the native paid child remains installed"),
+                            )
+                        })
+                        .expect("the native source retains its Process slot");
+                    let reductions = u64::try_from(finish.work_performed).unwrap_or(u64::MAX);
+                    process.reductions = process.reductions.saturating_add(reductions);
+                    if let Some(vm) = &vm_registries {
+                        vm.runtime_metrics.add_reductions(reductions);
+                    }
+                    let (roles, observation) = match finish.result {
+                        Ok(output) => output,
+                        Err(error) => {
+                            return RustHostSourceBuildPass::Retry(
+                                PendingSelectedRustHostSendState::PaidFailed {
+                                    preflight,
+                                    request,
+                                    sources,
+                                    error,
+                                    retirement_incident,
+                                },
+                            );
+                        }
+                    };
+                    let preparation = process
+                        .with_resident_send_source_detach_mut(request, |session| {
+                            session.take_native_owned_preparation()
+                        })
+                        .expect("the native source retains its Process slot")
+                        .expect("the completed native child remains installed");
+                    assert!(detach_retirement.is_none());
+                    detach_retirement = Some(preparation.into_cancellation());
+                    sources.set_observation(observation);
+                    return RustHostSourceBuildPass::Ready(
+                        crate::task::PendingResidentSend::rust_host_prepared(
+                            preflight,
+                            sources.restore(roles),
+                            retirement_incident,
+                        ),
+                    );
+                }
                 EitherRustHostSource::PaidStart {
                     request,
                     sources,
@@ -2078,7 +2186,8 @@ impl ProcessKernel {
             | PendingSelectedRustHostSendState::Owned { .. }
             | PendingSelectedRustHostSendState::Detaching { .. }
             | PendingSelectedRustHostSendState::PaidStart { .. }
-            | PendingSelectedRustHostSendState::PaidProgress { .. }) => {
+            | PendingSelectedRustHostSendState::PaidProgress { .. }
+            | PendingSelectedRustHostSendState::PaidFailed { .. }) => {
                 let pending = PendingSelectedRustHostSend::from_state_for(purpose, build);
                 match self.prepare_rust_host_selected_send_source(&pid, directory, key, pending) {
                     RustHostSendSourceSettlement::SystemLimit => {

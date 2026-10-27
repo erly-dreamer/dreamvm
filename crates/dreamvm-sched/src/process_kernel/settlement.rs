@@ -417,6 +417,12 @@ pub(crate) enum EitherRustHostSource {
         sources: dreamvm_process::ResidentNativeSendPaidSources,
         retirement_incident: bool,
     },
+    PaidFailed {
+        request: dreamvm_process::ResidentSendSourceDetachRequest,
+        sources: dreamvm_process::ResidentNativeSendPaidSources,
+        error: dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+        retirement_incident: bool,
+    },
 }
 
 #[cfg(feature = "beam")]
@@ -472,6 +478,18 @@ impl EitherRustHostSource {
                 sources,
                 retirement_incident,
             },
+            Self::PaidFailed {
+                request,
+                sources,
+                error,
+                retirement_incident,
+            } => crate::host_attachment::PendingSelectedRustHostSendState::PaidFailed {
+                preflight,
+                request,
+                sources,
+                error,
+                retirement_incident,
+            },
         }
     }
 
@@ -482,6 +500,7 @@ impl EitherRustHostSource {
             Self::Detaching { request, .. }
             | Self::PaidStart { request, .. }
             | Self::PaidProgress { request, .. } => Some(*request),
+            Self::PaidFailed { request, .. } => Some(*request),
             Self::Build { .. } | Self::Owned { .. } => None,
         }
     }
