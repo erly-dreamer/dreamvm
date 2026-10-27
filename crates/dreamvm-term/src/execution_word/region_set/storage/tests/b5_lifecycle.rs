@@ -7328,89 +7328,100 @@ fn active_binary_append_rejects_match_context_without_mutating_owner() {
 
 #[test]
 fn match_context_backing_keeps_zero_semantic_words_through_full_collection() {
-    let domain = Domain::new();
-    let fixture = binary_graph_fixture_with_cold_capacity(&domain, 6);
-    let mut owner = fixture.owner;
-    let binary = owner
-        .direct_execution_word_for_test(
-            DirectSpace::Young,
-            fixture.young_binary_index,
-            DirectKind::Boxed,
-        )
-        .unwrap();
-    let mut roots = fixture.roots.into_vec();
-    roots.push(binary);
-    let ordinal = roots.len() - 1;
-    let source = owner
-        .with_owner_term_ref(binary, |term| {
-            term.prepare_binary_match_source().unwrap().unwrap()
+    for inline in [false, true] {
+        let domain = Domain::new();
+        let fixture = binary_graph_fixture_with_cold_capacity(&domain, 6);
+        let mut owner = fixture.owner;
+        let binary = owner
+            .direct_execution_word_for_test(
+                DirectSpace::Young,
+                if inline {
+                    fixture.young_inline_index
+                } else {
+                    fixture.young_binary_index
+                },
+                DirectKind::Boxed,
+            )
+            .unwrap();
+        let mut roots = fixture.roots.into_vec();
+        roots.push(binary);
+        let ordinal = roots.len() - 1;
+        let source = owner
+            .with_owner_term_ref(binary, |term| {
+                term.prepare_binary_match_source().unwrap().unwrap()
+            })
+            .unwrap();
+        let plan = PreparedTermBuildPlan::build(1, |builder, local| {
+            let context = builder.binary_match_context_from_root(local.get(0).unwrap(), &source)?;
+            builder.select_result(context)
         })
-        .unwrap();
-    let plan = PreparedTermBuildPlan::build(1, |builder, local| {
-        let context = builder.binary_match_context_from_root(local.get(0).unwrap(), &source)?;
-        builder.select_result(context)
-    })
-    .unwrap()
-    .prepare_same_vm_process_term_build(
-        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-        TermBuildRootMap::from_complete_inventory_ordinals(roots.len(), Box::new([ordinal]))
-            .unwrap(),
-    )
-    .unwrap();
-    let before = owner.heap_word_observation();
-    let binary_base = owner.scan_binary_vheap(&roots).unwrap();
-    let original_roots = roots.clone();
-    let commit = owner
-        .install_prepared_term_build(
-            &domain.lease,
-            roots.into_boxed_slice(),
-            RegionSetFragmentInstallVHeapBase {
-                young_binary_words: binary_base.young_words,
-                old_binary_words: binary_base.old_words,
-            },
-            plan,
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(roots.len(), Box::new([ordinal]))
+                .unwrap(),
         )
         .unwrap();
-    roots = commit
-        .rewritten_existing_roots
-        .as_ref()
-        .map_or(original_roots, |rewritten| rewritten.to_vec());
-    roots.push(commit.exported_root);
-    assert_eq!(commit.constructed_words, ERL_SUB_BITS_WORDS);
-    assert_eq!(
-        owner.heap_word_observation().young_words,
-        before.young_words + ERL_SUB_BITS_WORDS
-    );
+        let before = owner.heap_word_observation();
+        let binary_base = owner.scan_binary_vheap(&roots).unwrap();
+        let original_roots = roots.clone();
+        let commit = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                roots.into_boxed_slice(),
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: binary_base.young_words,
+                    old_binary_words: binary_base.old_words,
+                },
+                plan,
+            )
+            .unwrap();
+        roots = commit
+            .rewritten_existing_roots
+            .as_ref()
+            .map_or(original_roots, |rewritten| rewritten.to_vec());
+        roots.push(commit.exported_root);
+        assert_eq!(commit.constructed_words, ERL_SUB_BITS_WORDS);
+        assert_eq!(
+            owner.heap_word_observation().young_words,
+            before.young_words + ERL_SUB_BITS_WORDS
+        );
 
-    for _ in 0..2 {
-        owner
-            .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
-            .unwrap();
-        let DecodedExecutionWord::External(reference) = roots.last().unwrap().decode().unwrap()
-        else {
-            panic!("a match context remains a cold descriptor");
-        };
-        let source = LiveB5Source::open(&owner).unwrap();
-        let (_, _, record) = source
-            .record_pointer(reference.owner_slot() as usize - 1)
-            .unwrap();
-        let DecodedExecutionWord::Direct(backing) = record.match_context().source.decode().unwrap()
-        else {
-            panic!("the context retains its synthetic direct backing");
-        };
-        let (space, index, _) = source
-            .direct_coordinate(backing, RelocationWordLocation::Root(0))
-            .unwrap();
-        assert_eq!(
-            source.word(space, index + 1).unwrap().raw(),
-            BINARY_WINDOW_MATCH_BACKING
-        );
-        let end = direct_object_end(&source, space, index).unwrap();
-        assert_eq!(
-            collection::direct_object_heap_words(&source, space, index, end).unwrap(),
-            0
-        );
-        assert_heap_stock_matches_census(&owner);
+        for _ in 0..2 {
+            owner
+                .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+                .unwrap();
+            let DecodedExecutionWord::External(reference) = roots.last().unwrap().decode().unwrap()
+            else {
+                panic!("a match context remains a cold descriptor");
+            };
+            let source = LiveB5Source::open(&owner).unwrap();
+            let (_, _, record) = source
+                .record_pointer(reference.owner_slot() as usize - 1)
+                .unwrap();
+            let DecodedExecutionWord::Direct(backing) =
+                record.match_context().source.decode().unwrap()
+            else {
+                panic!("the context retains its synthetic direct backing");
+            };
+            let (space, index, _) = source
+                .direct_coordinate(backing, RelocationWordLocation::Root(0))
+                .unwrap();
+            assert_eq!(
+                source.word(space, index + 1).unwrap().raw(),
+                if inline {
+                    BINARY_WINDOW_MATCH_INLINE
+                } else {
+                    BINARY_WINDOW_MATCH_BACKING
+                }
+            );
+            let end = direct_object_end(&source, space, index).unwrap();
+            assert_eq!(
+                collection::direct_object_heap_words(&source, space, index, end).unwrap(),
+                0
+            );
+            assert_heap_stock_matches_census(&owner);
+        }
+        owner.close();
     }
-    owner.close();
 }

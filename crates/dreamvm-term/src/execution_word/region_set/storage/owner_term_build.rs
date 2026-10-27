@@ -1165,8 +1165,9 @@ impl RegionSetOwner {
                     bit_start,
                     bit_len,
                     payload,
-                    ..
+                    source: provenance,
                 } => {
+                    let match_backing = *provenance == TermBuildBinarySource::MatchContextBacking;
                     let TermBuildNodePlacement::Binary {
                         offset,
                         lease_ordinal,
@@ -1210,7 +1211,9 @@ impl RegionSetOwner {
                                 )
                                 .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
                             );
-                            words.push(ObjectStorageWord::from_raw(if active_epoch == 0 {
+                            words.push(ObjectStorageWord::from_raw(if match_backing {
+                                BINARY_WINDOW_MATCH_BACKING
+                            } else if active_epoch == 0 {
                                 BINARY_WINDOW_LEASED
                             } else {
                                 BINARY_WINDOW_ACTIVE_WRITABLE
@@ -1232,6 +1235,7 @@ impl RegionSetOwner {
                                     writable_active: binary.writable_active,
                                     borrowed_immutable: binary.borrowed_immutable,
                                     policy_credited_words: binary.policy_credited_words,
+                                    synthetic_match_backing: binary.synthetic_match_backing,
                                 },
                             ))
                         }
@@ -1247,7 +1251,11 @@ impl RegionSetOwner {
                                         .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
                                 )
                                 .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
-                                ObjectStorageWord::from_raw(BINARY_WINDOW_INLINE),
+                                ObjectStorageWord::from_raw(if match_backing {
+                                    BINARY_WINDOW_MATCH_INLINE
+                                } else {
+                                    BINARY_WINDOW_INLINE
+                                }),
                                 ObjectStorageWord::from_raw(*bit_len),
                             ]);
                             for chunk in binary.bytes.chunks(BEAM_WORD_BYTES) {

@@ -117,7 +117,11 @@ impl ColdRecord {
                         .ok_or(B5RelocationRejection::TraversalBoundExceeded)?
                 }
             }
-            Self::BinaryLease(record) if !record.borrowed_immutable => 3,
+            Self::BinaryLease(record)
+                if !record.borrowed_immutable && !record.synthetic_match_backing =>
+            {
+                3
+            }
             Self::MagicRef(_) | Self::Resource(_) => ERTS_MAGIC_REF_WORDS,
             Self::MatchContext(_) => ERL_SUB_BITS_WORDS,
             Self::NativeRecord(record) => record

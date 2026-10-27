@@ -934,10 +934,12 @@ impl<'build> TermBuilder<'build> {
         let PreparedResidentBinaryMatchBacking::Leased { descriptor, .. } = &source.backing else {
             return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
         };
-        let descriptor = ResidentBinaryLeaseDescriptor::from_validated_owner(
+        let mut descriptor = ResidentBinaryLeaseDescriptor::from_validated_owner(
             BinaryLeaseGeneration::Young,
             descriptor.owner.clone_exact(),
         );
+        descriptor.synthetic_match_backing =
+            source_provenance == TermBuildBinarySource::MatchContextBacking;
         self.nodes
             .try_reserve(1)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
