@@ -12163,11 +12163,20 @@ impl RegionSetOwner {
                 .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
             for &slot_index in slots {
                 work_performed = work_performed.saturating_add(1);
-                let record = core
+                let descriptor = core
                     .cold
                     .get_mut(slot_index)
-                    .expect("all pin targets passed complete prevalidation");
-                record.record.binary_lease_mut().pin_after_detach();
+                    .expect("all pin targets passed complete prevalidation")
+                    .record
+                    .binary_lease_mut();
+                if descriptor.writable_active {
+                    assert!(!descriptor.borrowed_immutable);
+                    let before = descriptor.retained_words();
+                    let generation = descriptor.generation;
+                    descriptor.pin_after_detach();
+                    let after = descriptor.retained_words();
+                    core.update_binary_backing_stock(generation, before, after);
+                }
             }
             Ok(())
         })();
