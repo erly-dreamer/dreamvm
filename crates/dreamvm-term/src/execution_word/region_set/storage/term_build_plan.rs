@@ -44,6 +44,7 @@ fn duplicate_payload(source: &TermBuildBinaryPayload) -> Result<TermBuildBinaryP
                 owner: descriptor.owner.clone_exact(),
                 generation: descriptor.generation,
                 borrowed_immutable: descriptor.borrowed_immutable,
+                policy_credited_words: descriptor.policy_credited_words,
                 writable_epoch: descriptor.writable_epoch,
                 writable_active: descriptor.writable_active,
             },

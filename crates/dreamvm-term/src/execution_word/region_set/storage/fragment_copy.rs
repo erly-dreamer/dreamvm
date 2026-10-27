@@ -3755,10 +3755,13 @@ impl FragmentCopyPlan {
                     // carrier share its role within this source plan.
                     let borrowed =
                         LiveB5Source::literal_origin_for_fragment(source, frame.root).is_some();
-                    binary_lease_by_carrier
+                    let descriptor = binary_lease_by_carrier
                         .get_mut(&carrier)
-                        .ok_or(FragmentHeapCopyRejection::InvalidBinary)?
-                        .borrowed_immutable |= borrowed;
+                        .ok_or(FragmentHeapCopyRejection::InvalidBinary)?;
+                    descriptor.borrowed_immutable |= borrowed;
+                    if descriptor.borrowed_immutable {
+                        descriptor.policy_credited_words = 0;
+                    }
                     UnplacedFragmentBinary::Leased {
                         kind,
                         bit_len,
@@ -5020,6 +5023,9 @@ impl FragmentCopyPlan {
                             lease.owner.clone_exact(),
                         );
                         descriptor.borrowed_immutable = literal && lease.borrowed_immutable;
+                        if descriptor.borrowed_immutable {
+                            descriptor.policy_credited_words = 0;
+                        }
                         let slot = first_descriptor
                             .checked_add(descriptors.len())
                             .ok_or(FragmentHeapCopyRejection::Capacity)?;

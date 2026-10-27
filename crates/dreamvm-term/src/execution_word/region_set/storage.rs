@@ -799,12 +799,16 @@ struct ResidentBinaryLeaseDescriptor {
     /// physical lease stays live, but ordinary GC does not charge it to the
     /// process. Literal release must create an owned OLD lease explicitly.
     borrowed_immutable: bool,
+    /// Policy words settled for this lease; physical pinning does not settle.
+    policy_credited_words: usize,
 }
 
 impl ResidentBinaryLeaseDescriptor {
     fn from_validated_owner(generation: BinaryLeaseGeneration, owner: BinaryOwnerLease) -> Self {
+        let policy_credited_words = owner.retained_byte_charge() / BEAM_WORD_BYTES;
         Self {
             owner,
+            policy_credited_words,
             generation,
             writable_epoch: 0,
             writable_active: false,
@@ -813,8 +817,11 @@ impl ResidentBinaryLeaseDescriptor {
     }
 
     fn try_active_writable(capacity: usize) -> Result<Self, ()> {
+        let owner = BinaryOwnerLease::try_active_writable(capacity)?;
+        let policy_credited_words = owner.retained_byte_charge() / BEAM_WORD_BYTES;
         Ok(Self {
-            owner: BinaryOwnerLease::try_active_writable(capacity)?,
+            owner,
+            policy_credited_words,
             generation: BinaryLeaseGeneration::Young,
             writable_epoch: 1,
             writable_active: true,
@@ -824,8 +831,10 @@ impl ResidentBinaryLeaseDescriptor {
 
     fn from_seeded_active_writable(owner: BinaryOwnerLease) -> Result<Self, ()> {
         owner.validate_active_writable().map_err(|_| ())?;
+        let policy_credited_words = owner.retained_byte_charge() / BEAM_WORD_BYTES;
         Ok(Self {
             owner,
+            policy_credited_words,
             generation: BinaryLeaseGeneration::Young,
             writable_epoch: 1,
             writable_active: true,
@@ -846,8 +855,10 @@ impl ResidentBinaryLeaseDescriptor {
                 });
             }
         };
+        let policy_credited_words = owner.retained_byte_charge() / BEAM_WORD_BYTES;
         Ok(Self {
             owner,
+            policy_credited_words,
             generation,
             writable_epoch: 0,
             writable_active: false,
@@ -2193,6 +2204,10 @@ pub struct RegionSetCollectionExcludedReachability {
     /// Old binary payload words reached only from the selected roots before
     /// GC.
     pub old_binary_words_before: usize,
+    /// Credited Young binary words exclusive to attached mailbox roots.
+    pub young_binary_credited_words_before: usize,
+    /// Credited Old binary words exclusive to attached mailbox roots.
+    pub old_binary_credited_words_before: usize,
     /// Young direct words reached only from the selected roots after GC.
     pub young_direct_words_after: usize,
     /// Old direct words reached only from the selected roots after GC.
@@ -6300,6 +6315,7 @@ struct B5Reachability {
     old_object_starts: BuildVec<u8>,
     descriptors: BuildVec<u8>,
     minor_cold: Option<collection::YoungColdMarks>,
+    binary_policy_credit: [usize; 2],
     binary_charge_descriptor_start: usize,
     binary_vheap: B5BinaryVHeapScan,
     young_binary_survivors: B5BinaryVHeapScan,
@@ -7312,6 +7328,7 @@ impl<'owner> LiveB5Source<'owner> {
                     slot_index: index,
                     slot_generation: slot.generation,
                     retained_words: descriptor.retained_words(),
+                    policy_credited_words: descriptor.policy_credited_words,
                     generation: descriptor.generation,
                     age: slot.age,
                 })
@@ -8149,6 +8166,7 @@ impl<'owner> LiveB5Source<'owner> {
                             slot_index,
                             slot_generation: expected_generation,
                             retained_words: lease.retained_words(),
+                            policy_credited_words: lease.policy_credited_words,
                             generation: lease.generation,
                             age: slot.age,
                         }),
@@ -10840,6 +10858,11 @@ impl RegionSetOwner {
             .validate()
             .expect("the committed writable descriptor remains coherent");
         let replacement_words = descriptor.retained_words();
+        descriptor.policy_credited_words = descriptor
+            .policy_credited_words
+            .checked_sub(original_words)
+            .and_then(|words| words.checked_add(replacement_words))
+            .expect("writable growth retains its original policy charge");
         core.update_binary_backing_stock(generation, original_words, replacement_words);
         core.young.words[result_index] = result_header;
         core.young.words[result_index + 2] = ObjectStorageWord::from_raw(alias.result_bit_len);
@@ -14383,6 +14406,7 @@ struct ValidatedBinaryLease {
     slot_index: usize,
     slot_generation: DescriptorSlotGeneration,
     retained_words: usize,
+    policy_credited_words: usize,
     generation: BinaryLeaseGeneration,
     age: HeapObjectAge,
 }
@@ -15839,6 +15863,7 @@ fn initialize_relocated_descriptors(
                     writable_active: source_descriptor.writable_active,
                     borrowed_immutable: source_descriptor.borrowed_immutable
                         && !collection.is_some_and(|plan| plan.releases_cold(source_index)),
+                    policy_credited_words: source_descriptor.policy_credited_words,
                 })
             }
             DescriptorRecordKind::ResidentMatchContext => {
@@ -21554,6 +21579,7 @@ struct B5ReachabilityTotals {
     destination_young_words: usize,
     binary_vheap: B5BinaryVHeapScan,
     young_binary_survivors: B5BinaryVHeapScan,
+    binary_policy_credit: [usize; 2],
     marked_heap_words: RegionSetHeapWordObservation,
     native_record_heap_words: RegionSetHeapWordObservation,
 }
