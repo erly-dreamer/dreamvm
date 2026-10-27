@@ -1036,36 +1036,40 @@ impl ProcessKernel {
                     return None;
                 }
                 let term_lease = state.term_domain_lease();
-                let observe = crate::resident_store::taskless_gc_callback(|process: &mut dreamvm_process::Process,
-                               mut heap: dreamvm_gc::ProcessTermScope<'_>,
-                               store| {
-                    let off_heap = process.flags.message_queue_data_off_heap;
-                    let plan = RootCountPlan::taskless(process);
-                    let scope = RootScope::split_taskless(
-                        process,
-                        TasklessResidentRootAuthorities {
-                            state: state.gc_root_authorities(),
-                            store,
-                        },
-                        TasklessNativeOwnerAuthority {
-                            absence: absence.reborrow(),
-                        },
-                    );
-                    let inventory = RunningRootInventory::new(scope, plan);
-                    let mut zero = None;
-                    let observed = heap.observe_heap_with_root_inventory(term_lease, |admission| {
-                        let inventory = inventory.admit(admission)?;
-                        let excluded = Some((inventory.selected_mailbox_root_range(), off_heap));
-                        let (roots, retained, post) =
-                            inventory.into_process_region_collection_parts();
-                        zero = Some(retained);
-                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
-                            roots, post, excluded,
-                        ))
-                    });
-                    drop(zero);
-                    observed.ok().map(|heap| (heap, 0))
-                });
+                let observe = crate::resident_store::taskless_gc_callback(
+                    |process: &mut dreamvm_process::Process,
+                     mut heap: dreamvm_gc::ProcessTermScope<'_>,
+                     store| {
+                        let off_heap = process.flags.message_queue_data_off_heap;
+                        let plan = RootCountPlan::taskless(process);
+                        let scope = RootScope::split_taskless(
+                            process,
+                            TasklessResidentRootAuthorities {
+                                state: state.gc_root_authorities(),
+                                store,
+                            },
+                            TasklessNativeOwnerAuthority {
+                                absence: absence.reborrow(),
+                            },
+                        );
+                        let inventory = RunningRootInventory::new(scope, plan);
+                        let mut zero = None;
+                        let observed =
+                            heap.observe_heap_with_root_inventory(term_lease, |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let excluded =
+                                    Some((inventory.selected_mailbox_root_range(), off_heap));
+                                let (roots, retained, post) =
+                                    inventory.into_process_region_collection_parts();
+                                zero = Some(retained);
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                    roots, post, excluded,
+                                ))
+                            });
+                        drop(zero);
+                        observed.ok().map(|heap| (heap, 0))
+                    },
+                );
                 let result = if literal_release {
                     lease.with_taskless_literal_release_scope(observe)
                 } else {
@@ -1090,34 +1094,38 @@ impl ProcessKernel {
                     .ok()?;
                 let mut lease = residents.lease_pid(pid).ok()??;
                 let term_lease = state.term_domain_lease();
-                let observe = crate::resident_store::rust_host_gc_callback(|process: &mut dreamvm_process::Process,
-                               mut heap: dreamvm_gc::ProcessTermScope<'_>,
-                               store| {
-                    let off_heap = process.flags.message_queue_data_off_heap;
-                    let plan = RootCountPlan::rust_host(process);
-                    let scope = RootScope::split_rust_host(
-                        process,
-                        RustHostResidentRootAuthorities {
-                            state: state.gc_root_authorities(),
-                            store,
-                        },
-                        native_owner.reborrow(),
-                    );
-                    let inventory = RustHostRootInventory::new(scope, plan);
-                    let mut zero = None;
-                    let observed = heap.observe_heap_with_root_inventory(term_lease, |admission| {
-                        let inventory = inventory.admit(admission)?;
-                        let excluded = Some((inventory.selected_mailbox_root_range(), off_heap));
-                        let (roots, retained, post) =
-                            inventory.into_process_region_collection_parts();
-                        zero = Some(retained);
-                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
-                            roots, post, excluded,
-                        ))
-                    });
-                    drop(zero);
-                    observed.ok().map(|heap| (heap, 0))
-                });
+                let observe = crate::resident_store::rust_host_gc_callback(
+                    |process: &mut dreamvm_process::Process,
+                     mut heap: dreamvm_gc::ProcessTermScope<'_>,
+                     store| {
+                        let off_heap = process.flags.message_queue_data_off_heap;
+                        let plan = RootCountPlan::rust_host(process);
+                        let scope = RootScope::split_rust_host(
+                            process,
+                            RustHostResidentRootAuthorities {
+                                state: state.gc_root_authorities(),
+                                store,
+                            },
+                            native_owner.reborrow(),
+                        );
+                        let inventory = RustHostRootInventory::new(scope, plan);
+                        let mut zero = None;
+                        let observed =
+                            heap.observe_heap_with_root_inventory(term_lease, |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let excluded =
+                                    Some((inventory.selected_mailbox_root_range(), off_heap));
+                                let (roots, retained, post) =
+                                    inventory.into_process_region_collection_parts();
+                                zero = Some(retained);
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                    roots, post, excluded,
+                                ))
+                            });
+                        drop(zero);
+                        observed.ok().map(|heap| (heap, 0))
+                    },
+                );
                 let result = if literal_release {
                     lease.with_rust_host_literal_release_scope(key, observe)
                 } else {

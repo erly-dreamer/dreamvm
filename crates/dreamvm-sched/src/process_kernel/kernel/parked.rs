@@ -2035,71 +2035,74 @@ impl ProcessKernel {
                 return Ok(());
             };
             let generation = lease.address().directory_generation();
-            let initialize = crate::resident_store::rust_host_gc_callback(|process: &mut dreamvm_process::Process,
-                              heap: dreamvm_gc::ProcessTermScope<'_>,
-                              _store| {
-                if process.has_deferred_message_builders()
-                    || matches!(
-                        process.status,
-                        ProcessStatus::Exiting(_) | ProcessStatus::Exited
-                    )
-                    || (!literal_release
-                        && (process.inbox.message_len() != 0
-                            || process.ready_persistent_literal_release().is_some()))
-                {
-                    return Some(None);
-                }
-                let mode = process.flags.gc_request?;
-                let observation = heap.observation();
-                let kind = if !literal_release
-                    && mode == dreamvm_process::GcRequest::Minor
-                    && observation.minor_gcs < observation.max_minor_gcs
-                {
-                    dreamvm_term::RegionSetCollectionKind::Minor
-                } else {
-                    dreamvm_term::RegionSetCollectionKind::Full
-                };
-                let request = dreamvm_gc::ProcessRegionCollectionRequest {
-                    kind,
-                    min_heap_size: process.flags.min_heap_size,
-                    capacity: dreamvm_gc::ProcessRegionCollectionCapacity::new(
-                        super::rust_host::RUST_HOST_GC_RESERVED_WORDS,
-                        super::rust_host::RUST_HOST_GC_RESERVED_WORDS,
-                        0,
-                    ),
-                    max_heap: dreamvm_gc::ProcessRegionMaxHeapPolicy {
-                        limit: process.flags.max_heap_size,
-                        kill: process.flags.max_heap_size_kill,
-                        include_shared_binaries: process
-                            .flags
-                            .max_heap_size_include_shared_binaries,
-                        off_heap_mailbox: process.flags.message_queue_data_off_heap,
-                        check_minor_before_full: false,
-                    },
-                };
-                let info =
-                    crate::run_loop::selected_gc_trace_info(heap.gc_info_observation(), 0, 0);
-                let traced = vm_present
-                    && process.flags.effective_trace_flags() & dreamvm_trace::flags::TRACE_GC != 0;
-                Some(Some(PendingSystemTaskGc {
-                    purpose: if literal_release {
-                        Purpose::NativeLiteralRelease
+            let initialize = crate::resident_store::rust_host_gc_callback(
+                |process: &mut dreamvm_process::Process,
+                 heap: dreamvm_gc::ProcessTermScope<'_>,
+                 _store| {
+                    if process.has_deferred_message_builders()
+                        || matches!(
+                            process.status,
+                            ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                        )
+                        || (!literal_release
+                            && (process.inbox.message_len() != 0
+                                || process.ready_persistent_literal_release().is_some()))
+                    {
+                        return Some(None);
+                    }
+                    let mode = process.flags.gc_request?;
+                    let observation = heap.observation();
+                    let kind = if !literal_release
+                        && mode == dreamvm_process::GcRequest::Minor
+                        && observation.minor_gcs < observation.max_minor_gcs
+                    {
+                        dreamvm_term::RegionSetCollectionKind::Minor
                     } else {
-                        Purpose::NativeHost
-                    },
-                    requested_mode: mode,
-                    start_info: (!traced).then_some(info),
-                    generation,
-                    x_extent: 0,
-                    y_extent: 0,
-                    trace: None,
-                    phase: Some(if traced {
-                        Phase::CaptureStart(request)
-                    } else {
-                        Phase::Start(request)
-                    }),
-                }))
-            });
+                        dreamvm_term::RegionSetCollectionKind::Full
+                    };
+                    let request = dreamvm_gc::ProcessRegionCollectionRequest {
+                        kind,
+                        min_heap_size: process.flags.min_heap_size,
+                        capacity: dreamvm_gc::ProcessRegionCollectionCapacity::new(
+                            super::rust_host::RUST_HOST_GC_RESERVED_WORDS,
+                            super::rust_host::RUST_HOST_GC_RESERVED_WORDS,
+                            0,
+                        ),
+                        max_heap: dreamvm_gc::ProcessRegionMaxHeapPolicy {
+                            limit: process.flags.max_heap_size,
+                            kill: process.flags.max_heap_size_kill,
+                            include_shared_binaries: process
+                                .flags
+                                .max_heap_size_include_shared_binaries,
+                            off_heap_mailbox: process.flags.message_queue_data_off_heap,
+                            check_minor_before_full: false,
+                        },
+                    };
+                    let info =
+                        crate::run_loop::selected_gc_trace_info(heap.gc_info_observation(), 0, 0);
+                    let traced = vm_present
+                        && process.flags.effective_trace_flags() & dreamvm_trace::flags::TRACE_GC
+                            != 0;
+                    Some(Some(PendingSystemTaskGc {
+                        purpose: if literal_release {
+                            Purpose::NativeLiteralRelease
+                        } else {
+                            Purpose::NativeHost
+                        },
+                        requested_mode: mode,
+                        start_info: (!traced).then_some(info),
+                        generation,
+                        x_extent: 0,
+                        y_extent: 0,
+                        trace: None,
+                        phase: Some(if traced {
+                            Phase::CaptureStart(request)
+                        } else {
+                            Phase::Start(request)
+                        }),
+                    }))
+                },
+            );
             let initial = if literal_release {
                 lease.with_rust_host_literal_release_scope(key, initialize)
             } else {
@@ -2221,17 +2224,18 @@ impl ProcessKernel {
                 .take()
                 .expect("Rust host GC retains its resident seat");
             let term_lease = state.term_domain_lease();
-            let advance = crate::resident_store::rust_host_gc_callback(|process: &mut dreamvm_process::Process,
-                           mut heap: dreamvm_gc::ProcessTermScope<'_>,
-                           store| {
-                let Some(PendingGc::SystemTask(pending)) = seat[0].as_mut() else {
-                    return false;
-                };
-                let phase = pending
-                    .phase
-                    .take()
-                    .expect("Rust host GC retains its phase");
-                let admission = match phase {
+            let advance = crate::resident_store::rust_host_gc_callback(
+                |process: &mut dreamvm_process::Process,
+                 mut heap: dreamvm_gc::ProcessTermScope<'_>,
+                 store| {
+                    let Some(PendingGc::SystemTask(pending)) = seat[0].as_mut() else {
+                        return false;
+                    };
+                    let phase = pending
+                        .phase
+                        .take()
+                        .expect("Rust host GC retains its phase");
+                    let admission = match phase {
                     Phase::Start(request) => dreamvm_gc::ProcessRegionCollectionAdmission::Prepare(request),
                     Phase::Admission(admission) => admission,
                     Phase::Max(deferred) if deferred.stage == dreamvm_gc::ProcessRegionCollectionAdmissionStage::MinorBeforeFull => {
@@ -2252,101 +2256,106 @@ impl ProcessKernel {
                     Phase::Max(deferred) | Phase::MajorStart(deferred) => dreamvm_gc::ProcessRegionCollectionAdmission::Resume(deferred),
                     other => { pending.phase = Some(other); return false; }
                 };
-                let off_heap = process.flags.message_queue_data_off_heap;
-                let plan = RootCountPlan::rust_host(process);
-                let scope = RootScope::split_rust_host(
-                    process,
-                    RustHostResidentRootAuthorities {
-                        state: state.gc_root_authorities(),
-                        store,
-                    },
-                    native_owner.reborrow(),
-                );
-                let inventory = RustHostRootInventory::new(scope, plan);
-                let mut zero = None;
-                let outcome =
-                    heap.collect_region_roots_with_admission(term_lease, admission, |admission| {
-                        let inventory = inventory.admit(admission)?;
-                        let excluded = off_heap.then(|| inventory.selected_mailbox_root_range());
-                        let (roots, zero_roots, post) =
-                            inventory.into_process_region_collection_parts();
-                        zero = Some(zero_roots);
-                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
-                            roots, post, excluded,
-                        ))
-                    });
-                drop(zero);
-                match outcome {
-                    Err((admission, _)) => {
-                        pending.phase = Some(Phase::Admission(admission));
-                        false
-                    }
-                    Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Deferred(deferred)) => {
-                        if deferred.admission.total_words > deferred.admission.limit {
-                            let mut info =
-                                pending.start_info.expect("admitted GC retains start info");
-                            info.values[1] =
-                                info.values[1].saturating_add(deferred.admission.extra_old_words);
-                            info.values[2] =
-                                info.values[2].saturating_add(deferred.admission.extra_young_words);
-                            if let Some(trace) = &mut pending.trace {
-                                trace.max_heap_size(info);
+                    let off_heap = process.flags.message_queue_data_off_heap;
+                    let plan = RootCountPlan::rust_host(process);
+                    let scope = RootScope::split_rust_host(
+                        process,
+                        RustHostResidentRootAuthorities {
+                            state: state.gc_root_authorities(),
+                            store,
+                        },
+                        native_owner.reborrow(),
+                    );
+                    let inventory = RustHostRootInventory::new(scope, plan);
+                    let mut zero = None;
+                    let outcome = heap.collect_region_roots_with_admission(
+                        term_lease,
+                        admission,
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            let excluded =
+                                off_heap.then(|| inventory.selected_mailbox_root_range());
+                            let (roots, zero_roots, post) =
+                                inventory.into_process_region_collection_parts();
+                            zero = Some(zero_roots);
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                roots, post, excluded,
+                            ))
+                        },
+                    );
+                    drop(zero);
+                    match outcome {
+                        Err((admission, _)) => {
+                            pending.phase = Some(Phase::Admission(admission));
+                            false
+                        }
+                        Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Deferred(deferred)) => {
+                            if deferred.admission.total_words > deferred.admission.limit {
+                                let mut info =
+                                    pending.start_info.expect("admitted GC retains start info");
+                                info.values[1] = info.values[1]
+                                    .saturating_add(deferred.admission.extra_old_words);
+                                info.values[2] = info.values[2]
+                                    .saturating_add(deferred.admission.extra_young_words);
+                                if let Some(trace) = &mut pending.trace {
+                                    trace.max_heap_size(info);
+                                }
+                                if process.flags.max_heap_size_error_logger {
+                                    tracing::error!(
+                                        total_heap_words = deferred.admission.total_words,
+                                        limit_words = deferred.admission.limit,
+                                        kill = deferred.admission.kill,
+                                        "max_heap_size limit reached"
+                                    );
+                                }
+                                if deferred.admission.kill {
+                                    process.transition_to_exiting(
+                                        dreamvm_process::ExitStatusReason { is_normal: false },
+                                    );
+                                    process.pending_trap = None;
+                                    pending.phase = Some(Phase::Refused);
+                                    return true;
+                                }
                             }
-                            if process.flags.max_heap_size_error_logger {
-                                tracing::error!(
-                                    total_heap_words = deferred.admission.total_words,
-                                    limit_words = deferred.admission.limit,
-                                    kill = deferred.admission.kill,
-                                    "max_heap_size limit reached"
+                            pending.phase = Some(Phase::Max(deferred));
+                            true
+                        }
+                        Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Completed(commit)) => {
+                            process.take_gc_request();
+                            process.inbox.collection_completed(off_heap);
+                            if literal_release {
+                                process.set_persistent_literal_release_native_phase(
+                                    dreamvm_process::PersistentLiteralReleaseNativePhase::Copy {
+                                        max_heap_reported: false,
+                                    },
                                 );
                             }
-                            if deferred.admission.kill {
-                                process.transition_to_exiting(dreamvm_process::ExitStatusReason {
-                                    is_normal: false,
-                                });
-                                process.pending_trap = None;
-                                pending.phase = Some(Phase::Refused);
-                                return true;
+                            let reductions = (commit.reduction_cost as u64).saturating_mul(
+                                dreamvm_interp::LatencyPolicy::COST_MULTIPLIER_NUMERATOR as u64,
+                            )
+                                / dreamvm_interp::LatencyPolicy::COST_MULTIPLIER_DENOMINATOR as u64;
+                            process.reductions = process.reductions.saturating_add(reductions);
+                            if let Some(metrics) = &metrics {
+                                metrics.add_reductions(reductions);
                             }
+                            accounting.record(commit.reclaimed_words);
+                            if let Some(trace) = &mut pending.trace {
+                                let after = commit.gc_trace_observation(heap.gc_info_observation());
+                                trace.finish_collection(crate::run_loop::selected_gc_trace_info(
+                                    after,
+                                    0,
+                                    commit.reclaimed_words,
+                                ));
+                            }
+                            pending.phase = Some(Phase::Completed {
+                                reductions: u32::try_from(reductions).unwrap_or(u32::MAX),
+                                retirement_incident: commit.retirement_incident,
+                            });
+                            true
                         }
-                        pending.phase = Some(Phase::Max(deferred));
-                        true
                     }
-                    Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Completed(commit)) => {
-                        process.take_gc_request();
-                        process.inbox.collection_completed(off_heap);
-                        if literal_release {
-                            process.set_persistent_literal_release_native_phase(
-                                dreamvm_process::PersistentLiteralReleaseNativePhase::Copy {
-                                    max_heap_reported: false,
-                                },
-                            );
-                        }
-                        let reductions = (commit.reduction_cost as u64).saturating_mul(
-                            dreamvm_interp::LatencyPolicy::COST_MULTIPLIER_NUMERATOR as u64,
-                        )
-                            / dreamvm_interp::LatencyPolicy::COST_MULTIPLIER_DENOMINATOR as u64;
-                        process.reductions = process.reductions.saturating_add(reductions);
-                        if let Some(metrics) = &metrics {
-                            metrics.add_reductions(reductions);
-                        }
-                        accounting.record(commit.reclaimed_words);
-                        if let Some(trace) = &mut pending.trace {
-                            let after = commit.gc_trace_observation(heap.gc_info_observation());
-                            trace.finish_collection(crate::run_loop::selected_gc_trace_info(
-                                after,
-                                0,
-                                commit.reclaimed_words,
-                            ));
-                        }
-                        pending.phase = Some(Phase::Completed {
-                            reductions: u32::try_from(reductions).unwrap_or(u32::MAX),
-                            retirement_incident: commit.retirement_incident,
-                        });
-                        true
-                    }
-                }
-            });
+                },
+            );
             let advanced = if literal_release {
                 lease.with_rust_host_literal_release_scope(key, advance)
             } else {

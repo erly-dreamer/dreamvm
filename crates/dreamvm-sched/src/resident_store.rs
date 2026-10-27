@@ -622,7 +622,11 @@ impl TasklessResidentStoreRootAuthority<'_> {
 #[cfg(feature = "beam")]
 pub(crate) fn taskless_gc_callback<R, F>(callback: F) -> F
 where
-    F: for<'scope> FnOnce(&'scope mut Process, ProcessTermScope<'scope>, TasklessResidentStoreRootAuthority<'scope>) -> R,
+    F: for<'scope> FnOnce(
+        &'scope mut Process,
+        ProcessTermScope<'scope>,
+        TasklessResidentStoreRootAuthority<'scope>,
+    ) -> R,
 {
     callback
 }
@@ -630,7 +634,11 @@ where
 #[cfg(feature = "beam")]
 pub(crate) fn rust_host_gc_callback<R, F>(callback: F) -> F
 where
-    F: for<'scope> FnOnce(&'scope mut Process, ProcessTermScope<'scope>, RustHostResidentStoreRootAuthority<'scope>) -> R,
+    F: for<'scope> FnOnce(
+        &'scope mut Process,
+        ProcessTermScope<'scope>,
+        RustHostResidentStoreRootAuthority<'scope>,
+    ) -> R,
 {
     callback
 }
@@ -10538,7 +10546,7 @@ impl<'store> RunLease<'store> {
             #[cfg(feature = "beam")]
             pending_gc,
             #[cfg(not(feature = "beam"))]
-            pending_gc: _,
+                pending_gc: _,
             deferred_owner_exit: _,
             process,
             heap,

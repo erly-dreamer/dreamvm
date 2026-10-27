@@ -11574,7 +11574,7 @@ fn binary_match_start_holder_retries_moving_install_without_early_pin() {
                     Vec::new(),
                     |_| -> Result<AtomIndex, Infallible> { unreachable!() },
                 )
-                .unwrap()
+                .unwrap_or_else(|_| panic!("tail build unexpectedly failed"))
             {
                 ProcessRegionTermTailBuildAttempt::Appended(built) => drop(built),
                 ProcessRegionTermTailBuildAttempt::NeedsInventory(pending) => {
@@ -11645,7 +11645,7 @@ fn binary_match_start_holder_retries_moving_install_without_early_pin() {
                     vec![pin],
                     |_| -> Result<AtomIndex, Infallible> { unreachable!() },
                 )
-                .unwrap()
+                .unwrap_or_else(|_| panic!("tail build unexpectedly failed"))
             {
                 ProcessRegionTermTailBuildAttempt::NeedsInventory(pending) => pending,
                 ProcessRegionTermTailBuildAttempt::Appended(_) => panic!("the context must move"),
