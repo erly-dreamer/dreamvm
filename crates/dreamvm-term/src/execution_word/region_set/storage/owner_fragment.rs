@@ -2668,11 +2668,8 @@ impl RegionSetOwner {
                     ..prepared.tail
                 };
                 let heap_observation_workspace = match self
-                    .commit_prepared_term_tail_with_literal_origins(
-                        tail,
-                        prepared.literal_origins,
-                        retain_workspace,
-                    ) {
+                    .commit_prepared_term_tail_with_workspace(tail, retain_workspace)
+                {
                     Ok(workspace) => workspace,
                     Err((rejection, retirement_incident)) => {
                         return Err((
@@ -3744,8 +3741,6 @@ impl RegionSetOwner {
             .map_err(map_term_build_fragment_rejection)?
             {
                 Self::assign_fragment_tail_record_layout(&source, &mut plans, &record_plans)?;
-                let literal_origins =
-                    source.prepare_nonmoving_literal_origins(lease, fragments, &plans)?;
                 let generated_records = stage.records;
                 let records = Self::prepare_fragment_tail_records(
                     &source,
@@ -3814,7 +3809,6 @@ impl RegionSetOwner {
                     .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
                 return Ok((
                     PreparedFragmentCopy::DirectGraphAppend(PreparedDirectFragmentAppend {
-                        literal_origins,
                         tail,
                         starts,
                         private_map_starts,
@@ -3853,8 +3847,6 @@ impl RegionSetOwner {
             return Ok((
                 PreparedFragmentCopy::DirectGraphAppend(PreparedDirectFragmentAppend {
                     imported_allocation_words,
-                    literal_origins: source
-                        .prepare_nonmoving_literal_origins(lease, fragments, &plans)?,
                     tail,
                     starts,
                     private_map_starts,
@@ -3882,8 +3874,6 @@ impl RegionSetOwner {
             Self::assign_fragment_tail_record_layout(&source, &mut plans, &record_plans)?;
             let cold_end = Self::prepared_fragment_cold_len(&source, &record_plans)?;
             import_faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
-            let literal_origins =
-                source.prepare_nonmoving_literal_origins(lease, fragments, &plans)?;
             let records = Self::prepare_fragment_tail_records(
                 &source,
                 &mut plans,
@@ -3906,7 +3896,6 @@ impl RegionSetOwner {
             return Ok((
                 PreparedFragmentCopy::DirectGraphAppend(PreparedDirectFragmentAppend {
                     imported_allocation_words,
-                    literal_origins,
                     tail,
                     starts,
                     private_map_starts,
@@ -3969,8 +3958,6 @@ impl RegionSetOwner {
             }
             let exported_roots = finish_exact_box(exported_roots, selected.roots.len())
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            let literal_origins =
-                source.prepare_nonmoving_literal_origins(lease, fragments, &plans)?;
             let records = Self::prepare_fragment_tail_records(
                 &source,
                 &mut plans,
@@ -3993,7 +3980,6 @@ impl RegionSetOwner {
             return Ok((
                 PreparedFragmentCopy::DirectGraphAppend(PreparedDirectFragmentAppend {
                     imported_allocation_words,
-                    literal_origins,
                     tail,
                     starts,
                     private_map_starts,

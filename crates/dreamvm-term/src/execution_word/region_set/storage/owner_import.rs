@@ -1452,12 +1452,6 @@ impl RegionSetOwner {
                         .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
                 }
             }
-            let literal_origins = source.prepare_selected_literal_origin_append(
-                lease,
-                &sources,
-                &plans,
-                &mut charge,
-            )?;
             tail.records = Self::prepare_fragment_tail_records(
                 &source,
                 &mut plans,
@@ -1476,18 +1470,17 @@ impl RegionSetOwner {
                 })?;
             copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap)?;
             let literal_area_admissions = Self::reserve_literal_area_admissions(&sources)?;
-            self.reserve_selected_literal_origin_append(literal_origins.len(), &mut charge)?;
             Ok(Some((
-                Some((tail, starts, private_map_starts, literal_origins)),
+                Some((tail, starts, private_map_starts)),
                 outputs,
                 literal_area_admissions,
             )))
         })();
         match attempt {
             Ok(Some((publication, outputs, mut literal_area_admissions))) => {
-                if let Some((tail, starts, private_map_starts, literal_origins)) = publication
+                if let Some((tail, starts, private_map_starts)) = publication
                     && let Err((rejection, retirement_incident)) = self
-                        .commit_prepared_term_tail_with_origin_append(
+                        .commit_prepared_term_tail_with_workspace(
                             PreparedTermBuildTail {
                                 placement: HeapObjectPlacement::Heap,
                                 starts: PreparedTermTailStarts::Fragment {
@@ -1496,8 +1489,6 @@ impl RegionSetOwner {
                                 },
                                 ..tail
                             },
-                            None,
-                            literal_origins,
                             false,
                         )
                 {
@@ -2156,7 +2147,7 @@ impl RegionSetOwner {
                 let heap_observation_workspace = if incoming_message_copy
                     .is_some_and(|message| message.observe_heap_after_commit)
                 {
-                    match self.commit_prepared_term_tail_with_literal_origins(tail, None, true) {
+                    match self.commit_prepared_term_tail_with_workspace(tail, true) {
                         Ok(workspace) => workspace,
                         Err((rejection, staged_retirement_incident)) => {
                             let mut source_retirement_incident = false;
@@ -3482,12 +3473,6 @@ impl RegionSetOwner {
                 .map_err(|rejection| map_fragment_relocation_rejection(rejection.into()))?;
             let exported_root = ExecutionWord::direct(pointer, DirectKind::Boxed)
                 .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
-            let literal_origins = source.prepare_selected_literal_origin_append(
-                lease,
-                &sources,
-                &plans,
-                &mut charge,
-            )?;
             tail.records = Self::prepare_fragment_tail_records(
                 &source,
                 &mut plans,
@@ -3514,13 +3499,11 @@ impl RegionSetOwner {
                 })?;
             copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap)?;
             tail.young_end = young_end;
-            self.reserve_selected_literal_origin_append(literal_origins.len(), &mut charge)?;
             Ok(Some((
                 tail,
                 starts,
                 private_map_starts,
                 exported_root,
-                literal_origins,
                 constructed_objects,
                 added_words,
             )))
@@ -3531,12 +3514,11 @@ impl RegionSetOwner {
                 starts,
                 private_map_starts,
                 exported_root,
-                literal_origins,
                 constructed_objects,
                 constructed_words,
             ))) => {
                 if let Err((rejection, retirement_incident)) = self
-                    .commit_prepared_term_tail_with_origin_append(
+                    .commit_prepared_term_tail_with_workspace(
                         PreparedTermBuildTail {
                             placement: HeapObjectPlacement::Heap,
                             starts: PreparedTermTailStarts::Fragment {
@@ -3545,8 +3527,6 @@ impl RegionSetOwner {
                             },
                             ..tail
                         },
-                        None,
-                        literal_origins,
                         false,
                     )
                 {
