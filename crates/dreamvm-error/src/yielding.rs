@@ -385,13 +385,15 @@ pub enum YieldingMapValueStep {
     Found,
 }
 
-/// Settlement of a proven Flat-map subset merge.
+/// Progress of a bounded Flat-map reuse operation.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum YieldingFlatMergeSettlement {
-    /// Admission must be retried with the same rooted operands.
+pub enum YieldingFlatMergeStep {
+    /// More work remains on the same rooted operands.
     Pending,
-    /// The right operand retains the result, including any admitted key graft.
+    /// The operands cannot use this Flat-map reuse path.
+    NotReusable,
+    /// The right operand retains the result, including any committed key graft.
     Reused,
 }
 
@@ -1343,13 +1345,12 @@ pub trait YieldingResumeDestination {
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
-    /// Settle a proven subset against the same rooted map and key tuples.
-    fn settle_flat_merge_reuse(
+    /// Advance the owner-bound Flat-map reuse decision and optional graft.
+    fn flat_map_merge_reuse(
         &mut self,
         maps: [YieldingRootId; 2],
-        keys: [YieldingRootId; 2],
-    ) -> Result<YieldingFlatMergeSettlement, YieldingResumeFailure> {
-        let _ = (maps, keys);
+    ) -> Result<YieldingFlatMergeStep, YieldingResumeFailure> {
+        let _ = maps;
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
@@ -2552,17 +2553,16 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.destination.retain_flat_map_keys(map)
     }
 
-    /// Settle a proven subset without losing the original map or key roots.
+    /// Advance a bounded Flat-map reuse decision over the original map roots.
     ///
     /// # Errors
     /// Returns a refusal before publishing any graft.
-    pub fn settle_flat_merge_reuse(
+    pub fn flat_map_merge_reuse(
         &mut self,
         maps: [YieldingRootId; 2],
-        keys: [YieldingRootId; 2],
-    ) -> Result<YieldingFlatMergeSettlement, YieldingResumeFailure> {
+    ) -> Result<YieldingFlatMergeStep, YieldingResumeFailure> {
         self.require_active()?;
-        self.destination.settle_flat_merge_reuse(maps, keys)
+        self.destination.flat_map_merge_reuse(maps)
     }
 
     /// Select one physical terminal of the retained map.
