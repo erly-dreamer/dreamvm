@@ -3113,3 +3113,80 @@ fn cancellation_keeps_the_final_unique_backing_until_post_loan_retirement() {
         before_retirement.retirements + 1,
     );
 }
+
+#[test]
+fn writable_cohort_pins_only_at_atomic_publication() {
+    let domain = Domain::new();
+    let foreign = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let mut writers = Vec::new();
+        for size in 64..76 {
+            writers.push(builder.active_writable_binary(size)?);
+        }
+        let tuple = builder.tuple(&writers)?;
+        builder.select_result(tuple)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let root = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
+    let snapshot = |owner: &RegionSetOwner| {
+        owner
+            .core
+            .as_ref()
+            .unwrap()
+            .cold
+            .iter()
+            .filter_map(|slot| match &slot.record {
+                ColdRecord::BinaryLease(lease) => {
+                    Some((lease.writable_active, lease.owner.retained_byte_charge()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = snapshot(&owner);
+    assert_eq!(before.len(), 12);
+    assert!(before.iter().all(|(active, _)| *active));
+    let mut session = owner
+        .start_fragment_root_batch_detach(&domain.lease, vec![root])
+        .unwrap();
+    loop {
+        let step = owner.advance_fragment_root_batch_detach(&domain.lease, &mut session);
+        assert!(step.work_performed <= 1);
+        assert_eq!(snapshot(&owner), before);
+        if matches!(step.result.unwrap(), RegionSetFragmentDetachProgress::Ready) {
+            break;
+        }
+    }
+    let rejected = owner.finish_fragment_root_batch_detach(&foreign.lease, &mut session);
+    assert!(rejected.result.is_err());
+    assert_eq!(snapshot(&owner), before);
+    let finished = owner.finish_fragment_root_batch_detach(&domain.lease, &mut session);
+    assert!(
+        finished.work_performed > 1,
+        "the atomic pin reports its actual work"
+    );
+    let _commit = finished.result.unwrap();
+    let after = snapshot(&owner);
+    assert_eq!(after.len(), before.len());
+    assert!(after.iter().all(|(active, _)| !*active));
+    assert!(
+        after
+            .iter()
+            .zip(&before)
+            .all(|((_, new), (_, old))| new <= old)
+    );
+}

@@ -6094,6 +6094,11 @@ fn detach_exhaustion_renews_the_same_pid_allowance_without_otp_debit() {
     child.reset_slot_reductions();
     assert!(!child.resident_detach_needs_schedule_out());
     assert!(child.resident_detach_work_allowance() > 0);
+    child.charge_reductions(u32::try_from(child.fcalls).unwrap());
+    assert_eq!(child.resident_detach_work_allowance(), 0);
+    assert!(child.resident_detach_needs_schedule_out());
+    child.reset_slot_reductions();
+    assert!(child.resident_detach_work_allowance() > 0);
 }
 
 #[test]

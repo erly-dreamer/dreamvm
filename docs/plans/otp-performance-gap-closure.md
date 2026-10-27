@@ -163,6 +163,12 @@ synchronous drains preserve cancellation custody until source and resident
 loans end. The [GC scope](../crates/dreamvm-gc.md) owns that contract. Physical
 detach work does not supply selected send's separate OTP copy debit.
 
+The final writable-carrier pin remains one indivisible publication tail after
+bounded preparation. Qualify its fairness and resource cost on large cohorts,
+preserving all-or-nothing source pins and exact refusal. Its actual work may
+exceed the remaining turn allowance; current list recovery does not close this
+writable-carrier obligation.
+
 [S5](../design/s5-bounded-data-operations.md) and proposed
 [ADR 0063](../decisions/0063-bounded-data-operations.md) retain these outcomes:
 
