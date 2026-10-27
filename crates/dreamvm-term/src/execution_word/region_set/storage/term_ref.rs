@@ -645,23 +645,6 @@ impl<'owner> RegionSetTermReadLoan<'owner> {
         .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
     }
 
-    /// Capture one cons's raw children under the fenced encoder's reader.
-    ///
-    /// No source owner, root admission or Rust borrow escapes this operation.
-    ///
-    /// # Errors
-    /// Rejects malformed source storage. Other term families return `None`.
-    #[doc(hidden)]
-    pub fn etf_encode_cons(
-        &self,
-        word: ExecutionWord,
-    ) -> Result<Option<(ExecutionWord, ExecutionWord)>, RegionSetTermProjectionRejection> {
-        self.with_term_ref(word, |term| {
-            term.with_cons(|head, tail| (head.word, tail.word))
-        })
-        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-    }
-
     /// Capture a definition-order record value for retained ETF traversal.
     ///
     /// # Errors

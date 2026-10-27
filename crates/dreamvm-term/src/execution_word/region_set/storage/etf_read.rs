@@ -563,10 +563,10 @@ impl RegionSetTermReadLoan<'_> {
         })
     }
 
-    /// Capture a tuple, cons, fun or record child as inert encode progress.
+    /// Capture a tuple, fun or record child as inert encode progress.
     ///
-    /// Cons children use head/tail ordinals zero and one; record children keep
-    /// definition order. Map fields use the physical map provider separately.
+    /// Record children keep definition order. Map fields use the physical
+    /// map provider separately.
     ///
     /// # Errors
     /// Rejects malformed storage, an invalid child ordinal or scratch refusal.
@@ -581,14 +581,6 @@ impl RegionSetTermReadLoan<'_> {
                 let word = match term.class()? {
                     LexicalTermClass::Tuple { .. } => {
                         self.etf_encode_tuple_child(term.word, index)?
-                    }
-                    LexicalTermClass::ListCell => {
-                        let (head, tail) = self.etf_encode_cons(term.word)?.ok_or_else(invalid)?;
-                        match index {
-                            0 => Some(head),
-                            1 => Some(tail),
-                            _ => None,
-                        }
                     }
                     LexicalTermClass::Function => self.etf_encode_fun_child(term.word, index)?,
                     LexicalTermClass::NativeRecord { .. } => {
