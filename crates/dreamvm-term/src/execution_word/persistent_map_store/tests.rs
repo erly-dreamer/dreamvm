@@ -3480,9 +3480,13 @@ fn duplicate_policies_and_update_existing_are_atomic() {
         vec![(small(1), small(10)), (small(1), small(20))],
     )
     .unwrap();
+    let leases = store.observe().unwrap();
     assert_eq!(
-        store.external_lease_observation(),
-        Ok(PersistentMapExternalLeaseObservation::default())
+        (
+            leases.binary_lease_retained_words,
+            leases.binary_lease_count
+        ),
+        (0, 0)
     );
     assert_eq!(store.len(), 1);
     let found = store.scope(&vm).unwrap().get(&small(1)).unwrap().0.unwrap();
@@ -5014,9 +5018,13 @@ fn persistent_map_local_magic_shells_order_nested_and_accounting_are_exact() {
         observation.fragment_requested_allocations,
         expected_allocations
     );
+    let leases = store.observe().unwrap();
     assert_eq!(
-        store.external_lease_observation(),
-        Ok(PersistentMapExternalLeaseObservation::default())
+        (
+            leases.binary_lease_retained_words,
+            leases.binary_lease_count
+        ),
+        (0, 0)
     );
     let (tuple_query, tuple_query_probe) =
         domains.tuple_with_magic_ref(identity.clone(), MagicPayload::new(Arc::new(9_u8)));
@@ -6390,22 +6398,6 @@ fn persistent_semantic_forest_reuses_one_preparation_and_kernel_budget() {
         prepared_live,
         operation.prepared.retained_known_payload_bytes()
     );
-    let retained_plan = Arc::clone(operation.prepared.semantic_plan());
-    let plan_observation = retained_plan.observation();
-    assert!(plan_observation.fragment_bindings > 0);
-    assert!(plan_observation.nested_store_bindings > 0);
-    assert_eq!(
-        plan_observation.weak_control_blocks,
-        plan_observation
-            .fragment_bindings
-            .checked_mul(2)
-            .and_then(|blocks| blocks.checked_add(plan_observation.nested_store_bindings))
-            .unwrap()
-    );
-    assert!(plan_observation.retained_known_payload_bytes > size_of::<PersistentSemanticPlan>());
-    assert!(plan_observation.control_block_header_bytes_unavailable);
-    assert!(plan_observation.hash_table_bucket_bytes_unavailable);
-    assert!(plan_observation.allocator_header_bytes_unavailable);
     let store_probe = Arc::downgrade(&store);
 
     let first = operation.prepared.root(0).unwrap();
@@ -6440,11 +6432,10 @@ fn persistent_semantic_forest_reuses_one_preparation_and_kernel_budget() {
     assert!(store_probe.upgrade().is_none());
     assert!(fragment_probe.upgrade().is_none());
     assert_eq!(resource_drops.load(AtomicOrdering::Relaxed), 1);
-    assert_eq!(retained_plan.observation(), plan_observation);
 }
 
 #[test]
-fn semantic_plan_weak_binding_and_arc_faults_are_retryable() {
+fn semantic_forest_allocation_faults_are_retryable() {
     let domains = TestDomains::new();
     let (fragment_key, fragment_probe) = domains.tuple_of_smalls(&[1, 2, 3]);
     let nested = PersistentMapStore::from_hamt_pairs_last_wins(
@@ -6474,8 +6465,6 @@ fn semantic_plan_weak_binding_and_arc_faults_are_retryable() {
     drop(baseline);
     assert_eq!(Arc::strong_count(&store), store_strong);
 
-    let mut saw_fragment_weak = false;
-    let mut saw_nested_weak = false;
     let mut saw_plan_arc = false;
     for ordinal in 0..attempts {
         arm_semantic_reserve_fault(ordinal);
@@ -6487,29 +6476,17 @@ fn semantic_plan_weak_binding_and_arc_faults_are_retryable() {
         let PersistentMapRejection::Storage { stage } = failure else {
             panic!("semantic plan fault must be classified as storage")
         };
-        saw_fragment_weak |= stage == "semantic-plan Fragment weak bindings";
-        saw_nested_weak |= stage == "semantic-plan nested Store weak bindings";
         saw_plan_arc |= stage == "semantic-plan Arc payload";
         assert!(!clear_semantic_reserve_fault().0);
         assert_eq!(Arc::strong_count(&store), store_strong);
         assert!(fragment_probe.upgrade().is_some());
     }
-    assert!(saw_fragment_weak);
-    assert!(saw_nested_weak);
     assert!(saw_plan_arc);
 
     let retry = PreparedSemanticOperation::try_prepare(|budget| {
         PersistentSemanticForest::from_stores(vec![Arc::clone(&store)], budget)
     })
     .unwrap();
-    assert!(
-        retry
-            .prepared
-            .semantic_plan()
-            .observation()
-            .weak_control_blocks
-            > 0
-    );
     drop((retry, store));
     assert!(fragment_probe.upgrade().is_none());
 }
@@ -6541,10 +6518,7 @@ fn semantic_plan_reachability_reserves_repeated_shared_dependencies() {
         &SemanticWorkspaceBudget::new(usize::MAX),
     )
     .unwrap();
-    assert_eq!(
-        baseline.semantic_plan().observation().nested_store_bindings,
-        1
-    );
+    assert_eq!(baseline.nested_stores.len(), 1);
     let (armed, attempts) = clear_semantic_reserve_fault();
     assert!(armed);
     assert!(attempts > 0);
@@ -6574,7 +6548,7 @@ fn semantic_plan_reachability_reserves_repeated_shared_dependencies() {
         &SemanticWorkspaceBudget::new(usize::MAX),
     )
     .unwrap();
-    assert_eq!(retry.semantic_plan().observation().nested_store_bindings, 1);
+    assert_eq!(retry.nested_stores.len(), 1);
 }
 
 #[test]
@@ -8344,7 +8318,7 @@ fn persistent_map_binary_miri_fault_and_retirement_matrix() {
         &PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
     );
     let (_, replacement, value) = failure.into_parts();
-    assert_eq!(store.external_lease_observation().unwrap().lease_count, 1);
+    assert_eq!(store.observe().unwrap().binary_lease_count, 1);
     assert!(replacement_probe.upgrade().is_some());
     drop((replacement, value));
     assert!(replacement_probe.upgrade().is_none());
@@ -9131,50 +9105,41 @@ fn persistent_map_nested_store_census_dedupes_aliases_and_shared_hamt_allocation
     )
     .unwrap();
     let outer_physical_event_visits = outer.map.physical_events().count();
-    let census = outer.external_lease_census().unwrap();
-    assert_eq!(census.physical.store_count, 3);
-    assert_eq!(census.physical.nested_store_arc_edges, 2);
-    assert_eq!(census.physical.unique_fragment_backings, 2);
-    assert_eq!(census.physical.entries, 131);
-    assert_eq!(census.physical.entry_allocations, 67);
-    assert!(census.physical.skipped_hamt_containers > 0);
-    assert_eq!(
-        census.physical.physical_event_visits,
-        census.scratch.physical_event_visits
-    );
-    assert_eq!(
-        census.physical.skipped_hamt_containers,
-        census.scratch.skipped_hamt_containers
-    );
+    let census = outer.observe().unwrap();
+    assert_eq!(census.store_count, 3);
+    assert_eq!(census.nested_store_arc_edges, 2);
+    assert_eq!(census.unique_fragment_backings, 2);
+    assert_eq!(census.entries, 131);
+    assert_eq!(census.entry_allocations, 67);
+    assert!(census.skipped_hamt_containers > 0);
     assert!(
-        census.physical.physical_event_visits
+        census.physical_event_visits
             < base_physical_event_visits
                 + changed_physical_event_visits
                 + outer_physical_event_visits,
         "shared HAMT containers must be skipped rather than retraversed"
     );
-    assert_eq!(census.observation.lease_count, 2);
+    assert_eq!(census.binary_lease_count, 2);
     assert_eq!(
-        census.observation.retained_words,
+        census.binary_lease_retained_words,
         (65 / size_of::<u64>()) * 2
     );
-    assert_eq!(census.scratch, census.physical.census_scratch_report());
-    assert_eq!(census.scratch.physical_event_walker_inline_bytes, 2_448);
+    assert_eq!(census.physical_event_walker_inline_bytes, 2_448);
     assert_eq!(
-        census.scratch.census_control_inline_bytes,
+        census.census_control_inline_bytes,
         size_of::<HashSet<PersistentNestedStoreIdentity>>()
             + size_of::<HashSet<super::super::UniqueFragmentIdentity>>()
             + size_of::<HashSet<OtpHamtAllocationIdentity>>()
             + size_of::<Vec<&'static PersistentMapStore>>()
     );
     let expected_payload = payload_bytes(
-        census.scratch.store_identity_capacity,
+        census.transient_store_identity_capacity,
         size_of::<PersistentNestedStoreIdentity>(),
     )
     .unwrap()
     .checked_add(
         payload_bytes(
-            census.scratch.fragment_identity_capacity,
+            census.transient_fragment_identity_capacity,
             size_of::<super::super::UniqueFragmentIdentity>(),
         )
         .unwrap(),
@@ -9182,7 +9147,7 @@ fn persistent_map_nested_store_census_dedupes_aliases_and_shared_hamt_allocation
     .and_then(|bytes| {
         bytes.checked_add(
             payload_bytes(
-                census.scratch.hamt_identity_capacity,
+                census.transient_hamt_identity_capacity,
                 size_of::<OtpHamtAllocationIdentity>(),
             )
             .ok()?,
@@ -9191,17 +9156,16 @@ fn persistent_map_nested_store_census_dedupes_aliases_and_shared_hamt_allocation
     .and_then(|bytes| {
         bytes.checked_add(
             payload_bytes(
-                census.scratch.store_worklist_capacity,
+                census.transient_store_worklist_capacity,
                 size_of::<&PersistentMapStore>(),
             )
             .ok()?,
         )
     })
     .unwrap();
-    assert_eq!(census.scratch.known_payload_bytes, expected_payload);
-    assert_eq!(census.scratch.hash_table_bucket_bytes, None);
-    assert_eq!(census.scratch.allocator_header_bytes, None);
-    assert_eq!(census.scratch.rss_bytes, None);
+    assert_eq!(census.transient_known_payload_bytes, expected_payload);
+    assert_eq!(census.hash_table_bucket_bytes, None);
+    assert_eq!(census.allocator_header_bytes, None);
     drop(outer);
     assert!(first_probe.upgrade().is_none());
     assert!(second_probe.upgrade().is_none());
@@ -9366,19 +9330,16 @@ fn persistent_map_census_dedupes_shared_collision_sequence_nodes() {
     assert!(saw_collision_branch);
     assert!(expected_skips > 0);
 
-    let census = outer.external_lease_census().unwrap();
-    assert_eq!(census.physical.node_allocations, expected_nodes);
-    assert_eq!(census.physical.node_slice_allocations, expected_slices);
-    assert_eq!(census.physical.entry_allocations, expected_entries);
-    assert_eq!(census.physical.node_inline_bytes, expected_node_bytes);
-    assert_eq!(census.physical.child_slice_bytes, expected_child_bytes);
-    assert_eq!(
-        census.physical.collision_slice_bytes,
-        expected_collision_bytes
-    );
-    assert_eq!(census.physical.hamt_arc_edges, expected_edges);
-    assert_eq!(census.physical.physical_event_visits, expected_visits);
-    assert_eq!(census.physical.skipped_hamt_containers, expected_skips);
+    let census = outer.observe().unwrap();
+    assert_eq!(census.node_allocations, expected_nodes);
+    assert_eq!(census.node_slice_allocations, expected_slices);
+    assert_eq!(census.entry_allocations, expected_entries);
+    assert_eq!(census.node_inline_bytes, expected_node_bytes);
+    assert_eq!(census.child_slice_bytes, expected_child_bytes);
+    assert_eq!(census.collision_slice_bytes, expected_collision_bytes);
+    assert_eq!(census.hamt_arc_edges, expected_edges);
+    assert_eq!(census.physical_event_visits, expected_visits);
+    assert_eq!(census.skipped_hamt_containers, expected_skips);
 }
 
 #[test]
@@ -9433,14 +9394,14 @@ fn persistent_map_nested_store_miri_fault_census_and_retirement_matrix() {
         .identity();
     drop(resource);
     let before = store.observe().unwrap();
-    let baseline_census = store.external_lease_census().unwrap();
-    assert!(baseline_census.scratch.reserve_attempts > 0);
+    let baseline_census = store.observe().unwrap();
+    assert!(baseline_census.transient_reserve_attempts > 0);
 
-    for ordinal in 0..baseline_census.scratch.reserve_attempts {
+    for ordinal in 0..baseline_census.transient_reserve_attempts {
         let fault = PersistentMapFault::BeforeTransitiveCensusReserve { ordinal };
         arm_fault(fault);
         assert_eq!(
-            store.external_lease_census().unwrap_err(),
+            store.observe().unwrap_err(),
             PersistentMapRejection::FaultInjected(fault)
         );
         assert_eq!(store.observe().unwrap(), before);
@@ -10125,10 +10086,7 @@ fn run_fragment_forest_totals_consumer(roles: usize, shared: bool) -> u64 {
     let forest =
         PersistentSemanticForest::finish_roots(roots, None, false, &budget, budget.scratch())
             .unwrap();
-    assert_eq!(
-        forest.semantic_plan().observation().fragment_bindings,
-        if shared { 1 } else { roles }
-    );
+    assert_eq!(forest.fragment_edges.len(), if shared { 1 } else { roles });
     let first = forest.root(0).unwrap();
     let second = forest.root(roles - 1).unwrap();
     let mut digest = None;
@@ -11020,7 +10978,15 @@ fn module_literal_hamt_store_census_deduplicates_multi_root_graphs() {
     for root in 0..stores.len() {
         forest.validate_root(root).unwrap();
     }
-    assert_eq!(forest.retained_store_arc_edges(), 7);
+    assert_eq!(
+        forest
+            .roots
+            .iter()
+            .filter(|root| root.is_nested_map())
+            .count()
+            + forest.nested_stores.len(),
+        7
+    );
 }
 
 #[test]

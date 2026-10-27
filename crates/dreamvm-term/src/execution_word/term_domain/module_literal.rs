@@ -61,8 +61,7 @@ use super::SchedulerTermLease;
 use super::super::persistent_map::PersistentMapPairRoot;
 #[cfg(test)]
 use super::super::persistent_map_store::{
-    PersistentSemanticPlanBindingSession, exact_semantic_compare_for_test, exact_semantic_equal,
-    semantic_hash_with,
+    exact_semantic_compare_for_test, exact_semantic_equal, semantic_hash_with,
 };
 
 const FRAGMENT_SEGMENT: u32 = 1;
@@ -4354,12 +4353,6 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert!(!roots[0].same_storage(&roots[1]));
-        let plan = Arc::clone(cohort.state.semantic.semantic_plan());
-        let plan_observation = plan.observation();
-        assert_eq!(plan_observation.nested_store_bindings, 0);
-        assert_eq!(plan_observation.nested_order_count, 0);
-        assert_eq!(plan_observation.nested_entry_checkpoint_count, 0);
-        assert_eq!(plan_observation.nested_order_index_count, 0);
         let dense_left = cohort.state.semantic.root(0).unwrap();
         let dense_right = cohort.state.semantic.root(1).unwrap();
         let dense_left_hash = semantic_hash_with(&dense_left).unwrap().0;
@@ -4374,13 +4367,13 @@ mod tests {
             .map(Arc::downgrade)
             .collect::<Vec<_>>();
 
-        let mut bindings = PersistentSemanticPlanBindingSession::new();
-        for root in &roots {
-            bindings.try_reserve_for_root(root).unwrap();
-            bindings.bind_root_no_growth(&plan, root).unwrap();
-        }
+        let forest = PersistentSemanticForest::from_persistent_binding_roots(
+            roots[0].clone(),
+            roots[1].clone(),
+        )
+        .unwrap();
         {
-            let raw = bindings.prepared_source(&plan, &roots[0]).unwrap();
+            let raw = forest.root(0).unwrap();
             assert_eq!(semantic_hash_with(&raw).unwrap().0, dense_left_hash);
             assert!(exact_semantic_equal(&dense_left, &raw).unwrap().0);
             assert_eq!(
@@ -4390,11 +4383,10 @@ mod tests {
                 core::cmp::Ordering::Equal
             );
         }
-
         drop(cohort);
         assert!(stores.into_iter().all(|store| store.upgrade().is_none()));
-        let left = bindings.prepared_source(&plan, &roots[0]).unwrap();
-        let right = bindings.prepared_source(&plan, &roots[1]).unwrap();
+        let left = forest.root(0).unwrap();
+        let right = forest.root(1).unwrap();
         assert_eq!(semantic_hash_with(&left).unwrap().0, dense_left_hash);
         assert_eq!(semantic_hash_with(&right).unwrap().0, dense_right_hash);
         assert!(!exact_semantic_equal(&left, &right).unwrap().0);
@@ -4506,12 +4498,6 @@ mod tests {
                 PersistentRoot::from_module_literal_fragment(cohort.state.roots[root].clone())
             })
             .unwrap();
-        let plan = Arc::clone(cohort.state.semantic.semantic_plan());
-        let observation = plan.observation();
-        assert_eq!(observation.nested_store_bindings, 0);
-        assert_eq!(observation.nested_order_count, 0);
-        assert_eq!(observation.nested_entry_checkpoint_count, 0);
-        assert_eq!(observation.nested_order_index_count, 0);
         let stores = cohort
             .state
             .hamts
@@ -4521,13 +4507,11 @@ mod tests {
             .iter()
             .map(Arc::downgrade)
             .collect::<Vec<_>>();
-        let mut bindings = PersistentSemanticPlanBindingSession::new();
-        bindings.try_reserve_for_root(&root).unwrap();
-        bindings.bind_root_no_growth(&plan, &root).unwrap();
-
+        let forest =
+            PersistentSemanticForest::from_persistent_binding_roots(root.clone(), root).unwrap();
         drop(cohort);
         assert!(stores.into_iter().all(|store| store.upgrade().is_none()));
-        let source = bindings.prepared_source(&plan, &root).unwrap();
+        let source = forest.root(0).unwrap();
         {
             let SemanticValue::Object(tuple) = source.root_value().unwrap() else {
                 panic!("nested literal root must remain a tuple");
@@ -4551,11 +4535,11 @@ mod tests {
                 SemanticValue::Scalar(SemanticScalar::Small(value)) if value.value() == 1
             ));
             assert!(matches!(
-                source.object_loader_field_value_borrowed(flat, 0).unwrap(),
+                source.object_loader_field_value(flat, 0).unwrap(),
                 SemanticValue::Scalar(SemanticScalar::Atom(name)) if name == z_atom.as_str()
             ));
             assert!(matches!(
-                source.object_loader_field_value_borrowed(flat, 2).unwrap(),
+                source.object_loader_field_value(flat, 2).unwrap(),
                 SemanticValue::Scalar(SemanticScalar::Small(value)) if value.value() == 9
             ));
 
