@@ -243,11 +243,11 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         if !self.is_clear() {
             return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
         }
-        if let PreparedResidentMapIterationSource::Direct {
+        let PreparedResidentMapIterationSource::Direct {
             pair_count,
             checkpoint,
             entry_count,
-        } = &run.source
+        } = &run.source;
         {
             if overlay || member >= *entry_count {
                 return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
@@ -288,74 +288,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             self.receipt_source = Some(PreparedMapUpdateSemanticReceiptSource::ResidentRole(
                 source_role,
             ));
-            return Ok(());
+            Ok(())
         }
-        let PreparedResidentMapIterationSource::Hybrid {
-            version,
-            base,
-            overlay: overlay_entry,
-            base_len,
-            overlay_len,
-            ..
-        } = &run.source
-        else {
-            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
-        };
-        let (selected, len) = if overlay {
-            (*overlay_entry, *overlay_len)
-        } else {
-            (*base, *base_len)
-        };
-        let checkpoint = selected
-            .filter(|_| member < len)
-            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
-            .with_member(member);
-        let checkpoint = if overlay {
-            PreparedMapUpdateHybridEntryCheckpoint::Overlay(checkpoint.into())
-        } else {
-            PreparedMapUpdateHybridEntryCheckpoint::Base(
-                PersistentMapSnapshotCheckpoint::SelectedHamt(checkpoint),
-            )
-        };
-        let mut entries = Vec::new();
-        entries
-            .try_reserve_exact(1)
-            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Allocation)?;
-        self.map_schedules
-            .try_reserve(1)
-            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Allocation)?;
-        self.map_schedule_indices
-            .try_reserve(1)
-            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Allocation)?;
-        self.cancellation_bindings
-            .try_reserve(1)
-            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Allocation)?;
-        entries.push(PreparedMapUpdateHybridScheduleEntry {
-            checkpoint,
-            key_role: None,
-            value_role: None,
-        });
-        self.map_schedules
-            .push(PreparedMapUpdateResidentMapScheduleIn::Hybrid(
-                PreparedMapUpdateHybridSchedule {
-                    parent_role: source_role,
-                    requester: PreparedMapUpdateSemanticTaskTarget::Snapshot,
-                    version: version.clone(),
-                    permutation: Vec::new(),
-                    order_phase: ResidentMapSchedulePhase::Discover,
-                    entries,
-                    state: PreparedMapUpdateHybridScheduleState::ReadyUnordered,
-                    mode: PreparedMapUpdateHybridScheduleMode::UnorderedHash,
-                    bindings: PersistentSemanticPlanBindingSession::new(),
-                    order_semantic: PreparedLexicalSemanticWorkspace::new(),
-                },
-            ));
-        self.map_schedule_indices.insert(source_role, 0);
-        self.receipt_update_generation = Some(generation);
-        self.receipt_source = Some(PreparedMapUpdateSemanticReceiptSource::ResidentRole(
-            source_role,
-        ));
-        Ok(())
     }
 }
 

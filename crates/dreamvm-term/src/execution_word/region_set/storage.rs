@@ -5248,14 +5248,6 @@ pub struct PreparedResidentMapIterationRun {
 }
 
 enum PreparedResidentMapIterationSource {
-    Hybrid {
-        version: PreparedMapUpdateHybridVersion,
-        base: Option<crate::otp_hamt::OtpHamtIterationEntryCheckpoint>,
-        overlay: Option<crate::otp_hamt::OtpHamtIterationEntryCheckpoint>,
-        base_len: usize,
-        overlay_len: usize,
-        stored_hash: u64,
-    },
     Direct {
         pair_count: usize,
         checkpoint: DirectHamtLeafCheckpoint,
@@ -5266,13 +5258,11 @@ enum PreparedResidentMapIterationSource {
 impl PreparedResidentMapIterationRun {
     pub const fn base_len(&self) -> usize {
         match &self.source {
-            PreparedResidentMapIterationSource::Hybrid { base_len, .. } => *base_len,
             PreparedResidentMapIterationSource::Direct { entry_count, .. } => *entry_count,
         }
     }
     pub const fn overlay_len(&self) -> usize {
         match &self.source {
-            PreparedResidentMapIterationSource::Hybrid { overlay_len, .. } => *overlay_len,
             PreparedResidentMapIterationSource::Direct { .. } => 0,
         }
     }
@@ -5282,11 +5272,9 @@ impl PreparedResidentMapIterationRun {
     pub const fn next_path(&self) -> Option<[u64; 2]> {
         self.next_path
     }
-    /// The immutable Store/overlay hash, when that representation stores one.
     /// Direct HAMT leaves retain no cached hash.
     pub const fn stored_hash(&self) -> Option<u64> {
         match &self.source {
-            PreparedResidentMapIterationSource::Hybrid { stored_hash, .. } => Some(*stored_hash),
             PreparedResidentMapIterationSource::Direct { .. } => None,
         }
     }
