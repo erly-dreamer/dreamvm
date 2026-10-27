@@ -1987,9 +1987,10 @@ impl RegionSetIncomingMessageAllocation {
 
 /// Original process-owned words whose semantic shallow size is qualified.
 ///
-/// Direct objects and selected cold families contribute once per object.
-/// Other cold families remain outside this census. This is an observation of
-/// the published owner, not cumulative construction work or physical backing.
+/// Admitted direct objects and cold semantic shells contribute once per
+/// allocation. Immutable Area bindings and borrowed literal binary support
+/// contribute no process-owned heap words. This observes the published owner,
+/// not cumulative construction work or physical backing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct RegionSetHeapWordObservation {

@@ -650,7 +650,8 @@ impl RegionSetOwner {
                     )?
                 }
                 FragmentAllocation::Cold { index, record } => {
-                    let words = cold_allocation_semantic_words(record)
+                    let words = record
+                        .ordinary_heap_words()
                         .map_err(map_production_collection_rejection)?;
                     let contains_reference = check_references
                         && !result.references_area
@@ -1132,8 +1133,9 @@ fn inspect_owner_heap_span(
             }
             continue;
         }
-        let words =
-            cold_allocation_semantic_words(record).map_err(map_production_collection_rejection)?;
+        let words = record
+            .ordinary_heap_words()
+            .map_err(map_production_collection_rejection)?;
         semantic_words = semantic_words
             .checked_add(
                 u64::try_from(words)
@@ -1233,23 +1235,6 @@ pub(super) fn direct_allocation_contains_area_reference(
     })
     .map_err(map_production_collection_rejection)?;
     Ok(found)
-}
-
-fn cold_allocation_semantic_words(record: &ColdRecord) -> Result<usize, B5RelocationRejection> {
-    match record.kind() {
-        DescriptorRecordKind::ResidentLiteralArea => Ok(0),
-        DescriptorRecordKind::ResidentMagicRef | DescriptorRecordKind::ResidentResource => {
-            Ok(ERTS_MAGIC_REF_WORDS)
-        }
-        DescriptorRecordKind::ResidentMatchContext => Ok(ERL_SUB_BITS_WORDS),
-        DescriptorRecordKind::ResidentNativeRecord => record
-            .native_record()
-            .children
-            .len()
-            .checked_add(RECORD_INST_HEADER_WORDS)
-            .ok_or(B5RelocationRejection::TraversalBoundExceeded),
-        _ => record.ordinary_heap_words(),
-    }
 }
 
 fn cold_allocation_contains_area_reference(
