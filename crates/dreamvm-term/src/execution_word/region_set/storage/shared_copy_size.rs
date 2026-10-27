@@ -77,21 +77,6 @@ fn collect_literal_coords(
         }
     }
 
-    let mut work_stack = Vec::new();
-    for entry in source.literal_origins {
-        work_stack.push(Work::Word(entry.word));
-    }
-
-    let mut dummy_words = 0_u64;
-    traverse(
-        source,
-        &HashSet::new(),
-        &mut literal_coords,
-        &mut work_stack,
-        false,
-        &mut dummy_words,
-    )?;
-
     Ok(literal_coords)
 }
 
