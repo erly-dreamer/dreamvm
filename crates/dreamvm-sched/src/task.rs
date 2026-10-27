@@ -1388,6 +1388,7 @@ impl PendingResidentSend {
             source: PendingNativeResidentSendSource::Encode(recipe),
             completion: PendingResidentSendCompletion::NativeFiber(
                 PendingNativeFiberSendContinuation::EffectDone,
+                None,
             ),
         }
     }
@@ -1423,6 +1424,7 @@ impl PendingResidentSend {
             source: PendingNativeResidentSendSource::Encode(recipe),
             completion: PendingResidentSendCompletion::MailboxAwait(
                 PendingResidentMailboxAwaitStartBox::new(completion),
+                None,
             ),
         }
     }
@@ -1437,6 +1439,7 @@ impl PendingResidentSend {
             source: PendingNativeResidentSendSource::Encode(recipe),
             completion: PendingResidentSendCompletion::NativeFiber(
                 PendingNativeFiberSendContinuation::EffectDone,
+                None,
             ),
         }
     }
@@ -1454,6 +1457,7 @@ impl PendingResidentSend {
             source: PendingNativeResidentSendSource::Encode(recipe),
             completion: PendingResidentSendCompletion::NativeFiber(
                 PendingNativeFiberSendContinuation::EffectDone,
+                None,
             ),
         }
     }
@@ -1806,9 +1810,10 @@ pub(crate) use crate::selected_timer_arm::PendingNativeResidentSendSource;
 pub(crate) enum PendingResidentSendCompletion {
     Beam(SelectedSendRequest),
     RuntimeDebugger(RuntimeDebuggerSendRequest),
-    NativeFiber(PendingNativeFiberSendContinuation),
+    NativeFiber(PendingNativeFiberSendContinuation, Option<dreamvm_process::ResidentSendSourceDetachRequest>),
     NativeRequest {
         reference: dreamvm_term::Ref,
+        source_detach: Option<dreamvm_process::ResidentSendSourceDetachRequest>,
     },
     RustHost(
         Option<dreamvm_process::ResidentSendSourceDetachRequest>,
@@ -1824,10 +1829,27 @@ pub(crate) enum PendingResidentSendCompletion {
         code_server: std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
     },
     InetControl(Box<[PendingResidentInetControl; 1]>),
-    MailboxAwait(PendingResidentMailboxAwaitStartBox),
+    MailboxAwait(PendingResidentMailboxAwaitStartBox, Option<dreamvm_process::ResidentSendSourceDetachRequest>),
 }
 
 impl PendingResidentSendCompletion {
+    pub(crate) fn native_source_detach(&self) -> Option<dreamvm_process::ResidentSendSourceDetachRequest> {
+        match self {
+            Self::NativeFiber(_, request) | Self::MailboxAwait(_, request) | Self::RustHost(request, ..) => *request,
+            Self::NativeRequest { source_detach, .. } => *source_detach,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_native_source_detach(&mut self, request: dreamvm_process::ResidentSendSourceDetachRequest) {
+        let seat = match self {
+            Self::NativeFiber(_, seat) | Self::MailboxAwait(_, seat) | Self::RustHost(seat, ..) => seat,
+            Self::NativeRequest { source_detach, .. } => source_detach,
+            _ => unreachable!("only a native send retains its source request"),
+        };
+        assert!(seat.replace(request).is_none());
+    }
+
     pub(crate) fn take_nif_init(
         &mut self,
     ) -> Option<(
@@ -6703,9 +6725,10 @@ impl PendingResidentSendPreflightFlight {
 pub(crate) enum PendingResidentSendCompletionFlight {
     Beam(SelectedSendRequest),
     RuntimeDebugger(RuntimeDebuggerSendRequest),
-    NativeFiber(PendingNativeFiberSendContinuationFlight),
+    NativeFiber(PendingNativeFiberSendContinuationFlight, Option<dreamvm_process::ResidentSendSourceDetachRequest>),
     NativeRequest {
         reference: dreamvm_term::Ref,
+        source_detach: Option<dreamvm_process::ResidentSendSourceDetachRequest>,
     },
     RustHost(
         Option<dreamvm_process::ResidentSendSourceDetachRequest>,
@@ -6721,7 +6744,7 @@ pub(crate) enum PendingResidentSendCompletionFlight {
         code_server: std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
     },
     InetControl(PendingResidentInetControlBoxFlight),
-    MailboxAwait(PendingResidentMailboxAwaitStartFlight),
+    MailboxAwait(PendingResidentMailboxAwaitStartFlight, Option<dreamvm_process::ResidentSendSourceDetachRequest>),
 }
 impl PendingResidentSendCompletion {
     fn into_owner_transfer(
@@ -6743,17 +6766,17 @@ impl PendingResidentSendCompletion {
                     inverse,
                 )
             }
-            Self::NativeFiber(value) => {
+            Self::NativeFiber(value, source_detach) => {
                 let inverse = None;
                 (
-                    PendingResidentSendCompletionFlight::NativeFiber(value.into_owner_transfer()),
+                    PendingResidentSendCompletionFlight::NativeFiber(value.into_owner_transfer(), source_detach),
                     inverse,
                 )
             }
-            Self::NativeRequest { reference } => {
+            Self::NativeRequest { reference, source_detach } => {
                 let inverse = None;
                 (
-                    PendingResidentSendCompletionFlight::NativeRequest { reference },
+                    PendingResidentSendCompletionFlight::NativeRequest { reference, source_detach },
                     inverse,
                 )
             }
@@ -6793,11 +6816,11 @@ impl PendingResidentSendCompletion {
                     inverse,
                 )
             }
-            Self::MailboxAwait(value) => {
+            Self::MailboxAwait(value, source_detach) => {
                 let (value, inverse) = value.into_owner_transfer(receive);
                 let inverse = Some(inverse);
                 (
-                    PendingResidentSendCompletionFlight::MailboxAwait(value),
+                    PendingResidentSendCompletionFlight::MailboxAwait(value, source_detach),
                     inverse,
                 )
             }
@@ -6819,13 +6842,13 @@ impl PendingResidentSendCompletionFlight {
                 assert!(inverse.is_none());
                 PendingResidentSendCompletion::RuntimeDebugger(value)
             }
-            Self::NativeFiber(value) => {
+            Self::NativeFiber(value, source_detach) => {
                 assert!(inverse.is_none());
-                PendingResidentSendCompletion::NativeFiber(value.restore())
+                PendingResidentSendCompletion::NativeFiber(value.restore(), source_detach)
             }
-            Self::NativeRequest { reference } => {
+            Self::NativeRequest { reference, source_detach } => {
                 assert!(inverse.is_none());
-                PendingResidentSendCompletion::NativeRequest { reference }
+                PendingResidentSendCompletion::NativeRequest { reference, source_detach }
             }
             Self::RustHost(request, incident, debit) => {
                 assert!(inverse.is_none());
@@ -6849,11 +6872,11 @@ impl PendingResidentSendCompletionFlight {
                 assert!(inverse.is_none());
                 PendingResidentSendCompletion::InetControl(value.restore(receive))
             }
-            Self::MailboxAwait(value) => {
+            Self::MailboxAwait(value, source_detach) => {
                 let value = inverse
                     .expect("original mailbox allocation inverse")
                     .restore(value, receive);
-                PendingResidentSendCompletion::MailboxAwait(value)
+                PendingResidentSendCompletion::MailboxAwait(value, source_detach)
             }
         }
     }
@@ -6863,7 +6886,7 @@ impl PendingResidentSendCompletionFlight {
         &self,
     ) -> Result<Option<MailboxAwaitBoxInverse>, TaskHolderRefusal> {
         match self {
-            Self::MailboxAwait(_) => MailboxAwaitBoxInverse::try_new().map(Some),
+            Self::MailboxAwait(..) => MailboxAwaitBoxInverse::try_new().map(Some),
             _ => Ok(None),
         }
     }
@@ -8195,9 +8218,9 @@ impl PendingNativeFiberSendContinuationFlight {
 impl PendingResidentSendCompletionFlight {
     fn prepare_receive_inverse(&self) -> Result<ReceiveRemovalCustodyInverse, TaskHolderRefusal> {
         match self {
-            Self::NativeFiber(value) => value.prepare_receive_inverse(),
+            Self::NativeFiber(value, _) => value.prepare_receive_inverse(),
             Self::InetControl(value) => value.prepare_receive_inverse(),
-            Self::MailboxAwait(value) => value.prepare_receive_inverse(),
+            Self::MailboxAwait(value, _) => value.prepare_receive_inverse(),
             _ => Ok(ReceiveRemovalCustodyInverse::default()),
         }
     }
