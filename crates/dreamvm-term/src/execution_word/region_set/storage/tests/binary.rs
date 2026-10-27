@@ -2395,7 +2395,7 @@ fn shared_binary_window_keeps_large_backing_and_copies_inline_head() {
 }
 
 #[test]
-fn visible_match_slice_does_not_reuse_a_zero_shell_support_lease() {
+fn visible_match_slice_reuses_the_pinned_original_lease() {
     let domain = Domain::new();
     let bytes = vec![0xa5; 65];
     let (mut owner, active, _) = active_writable_fixture(&domain, 256, &bytes, 520);
@@ -2416,6 +2416,21 @@ fn visible_match_slice_does_not_reuse_a_zero_shell_support_lease() {
     )
     .unwrap();
     let base = owner.scan_binary_vheap(&[active]).unwrap();
+    let context_plan = match owner.try_install_prepared_term_tail_build(
+            &domain.lease,
+            &[active],
+            context_plan,
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: base.young_words,
+                old_binary_words: base.old_words,
+            },
+        ) {
+        Ok(Err(plan)) => plan,
+        Ok(Ok(_)) => panic!("the full cold tail must request the moving installer"),
+        Err((_, rejection)) => panic!("unexpected match preparation refusal: {rejection:?}"),
+    };
+    let (_, writer) = owner.active_writable_descriptor(active).unwrap();
+    assert!(writer.writable_active, "a fitting-tail miss must not pin the writer");
     let context = owner
         .install_prepared_term_build(
             &domain.lease,
@@ -2433,10 +2448,7 @@ fn visible_match_slice_does_not_reuse_a_zero_shell_support_lease() {
             term.prepare_binary_match_source().unwrap().unwrap()
         })
         .unwrap();
-    assert!(
-        !source.root_alias_eligible,
-        "private zero-shell support must not qualify a visible view"
-    );
+    assert!(source.root_alias_eligible, "match start pins the original lease");
     let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
         let value = builder.binary_match_value_from_root(
             roots.get(0).unwrap(),
@@ -2479,6 +2491,22 @@ fn visible_match_slice_does_not_reuse_a_zero_shell_support_lease() {
     };
     let window = source.validate_binary_window(space, index, header).unwrap();
     let lease = window.lease.unwrap();
+    let rewritten_context = output
+        .rewritten_existing_roots
+        .as_ref()
+        .map_or(context_word, |roots| roots[0]);
+    let DecodedExecutionWord::External(context) = rewritten_context.decode().unwrap() else {
+        panic!("the original context remains a resident descriptor");
+    };
+    let (_, _, context) = source
+        .record_pointer(context.owner_slot() as usize - 1)
+        .unwrap();
+    let (_, _, context_window) = source
+        .validated_match_context_window(context.match_context(), RelocationWordLocation::Root(0))
+        .unwrap();
+    let context_lease = context_window.lease.unwrap();
+    assert_eq!(lease.slot_index, context_lease.slot_index);
+    assert_eq!(lease.slot_generation, context_lease.slot_generation);
     assert_eq!(
         source
             .record_pointer(lease.slot_index)
