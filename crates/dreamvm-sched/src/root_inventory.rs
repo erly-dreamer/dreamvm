@@ -2376,7 +2376,6 @@ pub(crate) struct RootInventory<'roots> {
     additional_argument_register: Option<usize>,
     stack_semantic_words: usize,
     literal_area_fragment_roots: LiteralAreaFragmentRoots<'roots>,
-    retain_off_heap_messages: bool,
     heap_root_placements:
         Option<AllocatorVec<dreamvm_term::RegionSetHeapRootPlacement, OriginAllocator>>,
     literal_message_carriers: Option<
@@ -5791,7 +5790,6 @@ impl<'roots> RootInventory<'roots> {
             additional_argument_register,
             stack_semantic_words,
             literal_area_fragment_roots,
-            retain_off_heap_messages,
             heap_root_placements,
             literal_message_carriers,
             #[cfg(feature = "test-observability")]
@@ -5998,7 +5996,6 @@ impl<'roots> RootInventory<'roots> {
             additional_argument_register: _,
             stack_semantic_words: _,
             literal_area_fragment_roots,
-            retain_off_heap_messages,
             heap_root_placements,
             literal_message_carriers,
             #[cfg(feature = "test-observability")]
@@ -6083,12 +6080,10 @@ impl<'roots> RootInventory<'roots> {
                 .map(|pair| (receive_range.start, receive_range.len, pair)),
         );
         let payload_range = ranges.ranges[RootCategory::InboxMessage.index()];
-        let mut fragments = literal_area_fragment_roots.mbuf;
-        fragments.retain(|fragment| {
-            (retain_off_heap_messages && fragment.off_heap)
-                || fragment.kind != dreamvm_gc::ProcessRegionQueuedFragmentKind::Message
-        });
-        post_collection = post_collection.with_queued_fragments(fragments, heap_root_placements);
+        post_collection = post_collection.with_queued_fragments(
+            literal_area_fragment_roots.mbuf,
+            heap_root_placements,
+        );
         if let Some(carriers) = literal_message_carriers
             && !carriers.is_empty()
         {

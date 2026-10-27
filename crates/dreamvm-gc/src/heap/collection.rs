@@ -958,7 +958,7 @@ impl ProcessTermScope<'_> {
             )
         })?;
         words.extend(roots.iter().copied());
-        let observed = if post.queued_fragments.is_some() {
+        let observed = if post.heap_root_placements.is_some() {
             self.region
                 .owner()
                 .heap_word_observation_for_roots_with_placements(
@@ -1285,6 +1285,9 @@ pub struct ProcessRegionPostCollection<'roots> {
     message_send_semantic_pair: Option<ProcessRegionYieldingSemanticPairPostCollection<'roots>>,
     message_receive_semantic_pair: Option<ProcessRegionYieldingSemanticPairPostCollection<'roots>>,
     queued_fragments: Option<AllocatorVec<ProcessRegionQueuedFragment<'roots>, OriginAllocator>>,
+    retained_fragment_count: usize,
+    attached_fragment_count: usize,
+    retained_attached_count: usize,
     heap_root_placements:
         Option<AllocatorVec<dreamvm_term::RegionSetHeapRootPlacement, OriginAllocator>>,
     literal_message_carriers:
@@ -1295,9 +1298,7 @@ pub struct ProcessRegionPostCollection<'roots> {
 
 impl dreamvm_term::RegionSetRetainedFragmentSource for ProcessRegionPostCollection<'_> {
     fn retained_fragment_count(&self) -> usize {
-        self.queued_fragments
-            .as_ref()
-            .map_or(0, |fragments| fragments.len())
+        self.retained_fragment_count
     }
 
     fn retained_fragment_span(
@@ -1309,6 +1310,26 @@ impl dreamvm_term::RegionSetRetainedFragmentSource for ProcessRegionPostCollecti
             .get(index)?
             .source
             .as_deref()
+    }
+
+    fn attached_fragment_count(&self) -> Option<usize> {
+        self.queued_fragments
+            .as_ref()
+            .map(|_| self.attached_fragment_count)
+    }
+
+    fn attached_fragment_span(
+        &self,
+        index: usize,
+    ) -> Option<&dreamvm_term::RegionSetLiteralAreaFragmentSpan> {
+        let fragments = self.queued_fragments.as_ref()?;
+        let position = if index < self.retained_attached_count {
+            index
+        } else {
+            self.retained_fragment_count
+                .checked_add(index.checked_sub(self.retained_attached_count)?)?
+        };
+        fragments.get(position)?.source.as_deref()
     }
 }
 
@@ -1558,6 +1579,9 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
             message_send_semantic_pair: None,
             message_receive_semantic_pair: None,
             queued_fragments: None,
+            retained_fragment_count: 0,
+            attached_fragment_count: 0,
+            retained_attached_count: 0,
             heap_root_placements: None,
             literal_message_carriers: None,
             literal_message_fragment_accounting: None,
@@ -1579,10 +1603,39 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
     ) -> Self {
         assert!(self.queued_fragments.is_none());
         assert!(self.heap_root_placements.is_none());
+        // Keep the original carrier loans in one vector. The retained prefix
+        // alone is remapped after collection; attached on-heap carriers remain
+        // available for the pre-collection binary-credit attribution.
+        let retained = |fragment: &ProcessRegionQueuedFragment<'_>| {
+            placements.as_ref().is_none_or(|placements| {
+                placements
+                    .get(fragment.payload_root_ordinal)
+                    .is_none_or(|placement| {
+                        *placement == dreamvm_term::RegionSetHeapRootPlacement::OffHeap
+                    })
+            })
+        };
+        fragments.sort_unstable_by_key(|fragment| {
+            (
+                !retained(fragment),
+                fragment.source.is_none(),
+                fragment.payload_root_ordinal,
+            )
+        });
+        self.retained_fragment_count = fragments
+            .iter()
+            .take_while(|fragment| retained(fragment))
+            .count();
+        self.attached_fragment_count = fragments
+            .iter()
+            .filter(|fragment| fragment.source.is_some())
+            .count();
+        self.retained_attached_count = fragments
+            .iter()
+            .take(self.retained_fragment_count)
+            .filter(|fragment| fragment.source.is_some())
+            .count();
         self.heap_root_placements = placements;
-        // Literal scans already used message order. Collection and its remap
-        // use the same loan vector in root order, without a second index.
-        fragments.sort_unstable_by_key(|fragment| fragment.payload_root_ordinal);
         self.queued_fragments = Some(fragments);
         self
     }
@@ -1616,12 +1669,10 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
         &self,
         direct_range: Option<RegionSetCollectionRootRange>,
     ) -> Option<dreamvm_term::RegionSetCollectionRootSelection<'_>> {
-        if self.queued_fragments.is_some() {
-            // A sealed inventory proves its selection, including no unread
-            // roots. Direct callers instead supply their original range.
-            self.heap_root_placements.as_ref().map(|placements| {
-                dreamvm_term::RegionSetCollectionRootSelection::Placements(placements.as_slice())
-            })
+        if let Some(placements) = &self.heap_root_placements {
+            Some(dreamvm_term::RegionSetCollectionRootSelection::Placements(
+                placements.as_slice(),
+            ))
         } else {
             direct_range.map(dreamvm_term::RegionSetCollectionRootSelection::Range)
         }
@@ -1631,10 +1682,7 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
         &mut self,
         spans: Box<[dreamvm_term::RegionSetLiteralAreaFragmentSpan]>,
     ) {
-        let expected = self
-            .queued_fragments
-            .as_ref()
-            .map_or(0, |roots| roots.len());
+        let expected = self.retained_fragment_count;
         assert_eq!(spans.len(), expected);
         if expected == 0 {
             return;
@@ -1644,6 +1692,7 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
             .as_mut()
             .expect("retained fragments keep their original carrier loans")
             .iter_mut()
+            .take(expected)
             .zip(spans)
         {
             *fragment
@@ -1700,6 +1749,9 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
             message_send_semantic_pair: None,
             message_receive_semantic_pair: None,
             queued_fragments: None,
+            retained_fragment_count: 0,
+            attached_fragment_count: 0,
+            retained_attached_count: 0,
             heap_root_placements: None,
             literal_message_carriers: None,
             literal_message_fragment_accounting: None,
