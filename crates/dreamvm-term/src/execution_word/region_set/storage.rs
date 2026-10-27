@@ -1949,6 +1949,7 @@ enum B5FamilyAdmission {
     DirectCons,
     DirectTuple,
     DirectFlatMap,
+    DirectHamt,
     DirectBinaryWindow,
     ResidentDescriptor(DescriptorRecordKind),
 }
@@ -1977,7 +1978,7 @@ const fn b5_family_admission(family: TermFamily) -> B5FamilyAdmission {
         TermFamily::Pid => B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentPid),
         TermFamily::Tuple => B5FamilyAdmission::DirectTuple,
         TermFamily::FlatMap => B5FamilyAdmission::DirectFlatMap,
-        TermFamily::HamtMap => B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::HamtMap),
+        TermFamily::HamtMap => B5FamilyAdmission::DirectHamt,
         TermFamily::Binary | TermFamily::BitBinary => B5FamilyAdmission::DirectBinaryWindow,
         TermFamily::MatchContext => {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentMatchContext)
@@ -16391,6 +16392,9 @@ fn initialize_relocated_direct_space(
                 let family = object_family(header.kind());
                 let binary_window = match b5_family_admission(family) {
                     B5FamilyAdmission::DirectTuple | B5FamilyAdmission::DirectFlatMap => None,
+                    B5FamilyAdmission::DirectHamt => {
+                        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                    }
                     B5FamilyAdmission::DirectBinaryWindow => {
                         Some(source.validate_binary_window(space, index, header)?)
                     }
@@ -16673,6 +16677,9 @@ fn initialize_collected_direct_space(
                 let family = object_family(header.kind());
                 let binary = match b5_family_admission(family) {
                     B5FamilyAdmission::DirectTuple | B5FamilyAdmission::DirectFlatMap => None,
+                    B5FamilyAdmission::DirectHamt => {
+                        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                    }
                     B5FamilyAdmission::DirectBinaryWindow => {
                         Some(source.validate_binary_window(space, source_index, header)?)
                     }
@@ -22436,6 +22443,9 @@ fn extend_b5_reachability(
                                         (child, field_location),
                                     )?;
                                 }
+                            }
+                            B5FamilyAdmission::DirectHamt => {
+                                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
                             }
                             B5FamilyAdmission::DirectBinaryWindow => {
                                 let window = source.validate_binary_window(space, index, header)?;
