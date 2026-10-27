@@ -2160,7 +2160,6 @@ fn stopped_map_update_point_faults_restore_the_logical_transaction() {
 #[test]
 fn stopped_map_update_point_preserves_compound_active_writable_aliases() {
     let domain = Domain::new();
-    let store = persistent_store(&domain);
     let bytes = (0_u8..65).collect::<Vec<_>>();
     let unrelated_bytes = vec![0xa5; 65];
     let active_descriptor = |payload: &[u8]| {
@@ -2214,8 +2213,7 @@ fn stopped_map_update_point_preserves_compound_active_writable_aliases() {
                 Some(ResidentDescriptorInput::BinaryLease(unrelated_descriptor)),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: vec![hamt_descriptor_for_store(&store, 2)].into_boxed_slice(),
-            descriptor_capacity: 3,
+            descriptor_capacity: 2,
         },
     )
     .unwrap();
@@ -2231,17 +2229,40 @@ fn stopped_map_update_point_preserves_compound_active_writable_aliases() {
     owner
         .overwrite_direct_execution_for_test(DirectSpace::Young, tuple_index + 1, active)
         .unwrap();
-    let source = external_word(3);
+    let plan = PreparedTermBuildPlan::build(3, |builder, _| {
+        let map = builder.canonical_map(
+            &[],
+            CanonicalMapBuildBudget::new(1, 8, 1_000_000, 1 << 20),
+        )?;
+        builder.select_result(map)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(3, Box::new([0, 1, 2])).unwrap(),
+    )
+    .unwrap();
+    let original_roots: Box<[ExecutionWord]> = Box::new([tuple, active, unrelated]);
+    let scan = owner.scan_binary_vheap(original_roots.as_ref()).unwrap();
+    let installed = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            original_roots.clone(),
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: scan.young_words,
+                old_binary_words: scan.old_words,
+            },
+            plan,
+        )
+        .unwrap();
+    let rewritten = installed.rewritten_existing_roots.unwrap_or(original_roots);
+    let tuple = rewritten[0];
+    let active = rewritten[1];
+    let unrelated = rewritten[2];
+    let source = installed.exported_root;
     let hash = owner
         .with_owner_term_ref(tuple, |term| term.exact_hash().unwrap())
         .unwrap();
-    assert_eq!(
-        store
-            .prepare_map_update_query_route(MapKeyHash64::from_raw(hash))
-            .unwrap()
-            .candidate_count(),
-        0
-    );
     let receipt = owner
         .prepare_map_update_point_receipt(
             &domain.lease,
@@ -2253,7 +2274,7 @@ fn stopped_map_update_point_preserves_compound_active_writable_aliases() {
             2,
             tuple,
             hash,
-            PreparedMapUpdatePointRoute::Missing { insertion: 0 },
+            PreparedMapUpdatePointRoute::FlatInsert { insertion: 0, pair_count: 0 },
         )
         .unwrap();
     let point = owner
@@ -2279,31 +2300,7 @@ fn stopped_map_update_point_preserves_compound_active_writable_aliases() {
         active_writable_state(&owner, point_roots[4]),
         (Some(1), 1, true, true, 256, unrelated_bytes.clone())
     );
-    let result_descriptor = owner.map_update_hamt_descriptor(point_roots[1]).unwrap();
-    let route = result_descriptor
-        .origins
-        .map
-        .prepare_query_route(MapKeyHash64::from_raw(hash))
-        .unwrap();
-    let candidate = route.candidate(0).unwrap().unwrap();
-    let live = LiveB5Source::open(&owner).unwrap();
-    for (token, role) in [
-        (*candidate.key(), ResidentMapOriginRole::Key),
-        (*candidate.value(), ResidentMapOriginRole::Value),
-    ] {
-        let qualified = live
-            .qualify_resident_map_origin(
-                result_descriptor,
-                token,
-                role,
-                RelocationWordLocation::Root(1),
-            )
-            .unwrap();
-        assert_eq!(
-            qualified.descriptor.child(qualified.offset),
-            Some(point_roots[2])
-        );
-    }
+    assert_eq!(resident_map_pairs(&owner, point_roots[1]), vec![(point_roots[2], point_roots[2])]);
 
     let append = owner
         .install_active_writable_append(
@@ -2345,31 +2342,7 @@ fn stopped_map_update_point_preserves_compound_active_writable_aliases() {
         .project_owner_tuple_element_into(rewritten[2], 0, &mut tuple_child)
         .unwrap();
     assert_eq!(tuple_child.raw(), rewritten[3].raw());
-    let result_descriptor = owner.map_update_hamt_descriptor(rewritten[1]).unwrap();
-    let route = result_descriptor
-        .origins
-        .map
-        .prepare_query_route(MapKeyHash64::from_raw(hash))
-        .unwrap();
-    let candidate = route.candidate(0).unwrap().unwrap();
-    let live = LiveB5Source::open(&owner).unwrap();
-    for (token, role) in [
-        (*candidate.key(), ResidentMapOriginRole::Key),
-        (*candidate.value(), ResidentMapOriginRole::Value),
-    ] {
-        let qualified = live
-            .qualify_resident_map_origin(
-                result_descriptor,
-                token,
-                role,
-                RelocationWordLocation::Root(1),
-            )
-            .unwrap();
-        assert_eq!(
-            qualified.descriptor.child(qualified.offset),
-            Some(rewritten[2])
-        );
-    }
+    assert_eq!(resident_map_pairs(&owner, rewritten[1]), vec![(rewritten[2], rewritten[2])]);
     assert_eq!(
         active_writable_state(&owner, append.exported_root),
         (Some(2), 2, true, true, 256, appended_bytes)
