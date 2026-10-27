@@ -8187,7 +8187,10 @@ impl ProcessImpl {
             &mut self.virtual_reduction_adjustment,
             &mut other.virtual_reduction_adjustment,
         );
-        std::mem::swap(&mut self.resident_detach_yield, &mut other.resident_detach_yield);
+        std::mem::swap(
+            &mut self.resident_detach_yield,
+            &mut other.resident_detach_yield,
+        );
     }
 
     /// Completed ordinary work in the running slot, excluding virtual work.
