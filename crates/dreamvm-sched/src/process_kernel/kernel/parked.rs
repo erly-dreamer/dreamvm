@@ -3276,13 +3276,18 @@ impl ProcessKernel {
                         Phase::Max(deferred) if deferred.stage == dreamvm_gc::ProcessRegionCollectionAdmissionStage::MinorBeforeFull => {
                             let mut info = pending.start_info;
                             info.values[0] = 0;
+                            info.values[1] = info.values[1].saturating_add(deferred.admission.extra_old_words);
                             if let Some(trace) = &mut pending.trace { trace.finish_collection(info); }
                             pending.phase = Some(Phase::MinorEnd(deferred));
                             task.pending_post_dispatch_gc = Some(seat);
                             return Some(None);
                         }
                         Phase::MinorEnd(deferred) => {
-                            if let Some(trace) = &mut pending.trace { trace.start_major_collection(pending.start_info); }
+                            if let Some(trace) = &mut pending.trace {
+                                let mut info = pending.start_info;
+                                info.values[1] = info.values[1].saturating_add(deferred.admission.extra_old_words);
+                                trace.start_major_collection(info);
+                            }
                             pending.phase = Some(Phase::MajorStart(deferred));
                             task.pending_post_dispatch_gc = Some(seat);
                             return Some(None);

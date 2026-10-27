@@ -2460,11 +2460,16 @@ impl HeapParts<'_> {
                     // The same marks belong to the eventual Full collection.
                     // Its original caller publishes Minor-end and Major-start
                     // before requesting this next admission phase.
+                    let mut full_admission = collection_max_heap_admission(before, excluded);
+                    full_admission.total_words = full_admission
+                        .total_words
+                        .saturating_add(admission.extra_old_words);
+                    full_admission.extra_old_words = admission.extra_old_words;
                     return Ok(ProcessRegionCollectionOutcome::Deferred(
                         ProcessRegionDeferredCollection {
                             term,
                             before,
-                            admission: collection_max_heap_admission(before, excluded),
+                            admission: full_admission,
                             stage: ProcessRegionCollectionAdmissionStage::Collection,
                             excluded,
                         },

@@ -11699,6 +11699,8 @@ impl Scheduler {
                                         if let Some(trace) = &mut gc_trace {
                                             let mut minor_end = start_info;
                                             minor_end.values[0] = 0;
+                                            minor_end.values[1] = minor_end.values[1]
+                                                .saturating_add(deferred.admission.extra_old_words);
                                             trace.finish_collection(minor_end);
                                         }
                                         gc_phase = Some(Phase::MinorEnd(deferred));
@@ -11708,7 +11710,10 @@ impl Scheduler {
                                 }
                                 Phase::MinorEnd(deferred) => {
                                     if let Some(trace) = &mut gc_trace {
-                                        trace.start_major_collection(start_info);
+                                        let mut major_start = start_info;
+                                        major_start.values[1] = major_start.values[1]
+                                            .saturating_add(deferred.admission.extra_old_words);
+                                        trace.start_major_collection(major_start);
                                     }
                                     gc_phase = Some(Phase::MajorStart(deferred));
                                     continue;
