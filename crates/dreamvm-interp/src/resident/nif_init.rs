@@ -150,11 +150,13 @@ pub enum ResidentCodeMutationRetirement {
     SendDelivery(
         Vec<(
             dreamvm_process::PreparedResidentSignalDelivery,
-            Option<dreamvm_gc::ProcessSelectedSendCopyObservation>,
+            Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>,
         )>,
     ),
     /// Dead-send source, released only after the resident lease.
     SendPayload(Vec<dreamvm_process::ResidentOwnedSendPayload>),
+    /// Selected copy observation, retired after the resident lease.
+    SendObservation(Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>),
     /// Partial Fragment owners from a refused synchronous detach.
     DetachCancellation(dreamvm_gc::ProcessOwnedTermCohortDetachCancellation),
     TraceAdmission(Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>),
@@ -183,10 +185,11 @@ pub struct ResidentTraceRetirement {
     pub(crate) send_delivery: Option<
         Vec<(
             dreamvm_process::PreparedResidentSignalDelivery,
-            Option<dreamvm_gc::ProcessSelectedSendCopyObservation>,
+            Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>,
         )>,
     >,
     pub(crate) send_payload: Option<Vec<dreamvm_process::ResidentOwnedSendPayload>>,
+    pub(crate) send_observation: Option<Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>>,
     /// One partial synchronous detach owner retained across the lease boundary.
     pub(crate) detach_cancellation: Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     pub(crate) deferred_monitor_messages: Option<dreamvm_process::DeferredMonitorFlushRetirement>,
@@ -230,6 +233,7 @@ impl ResidentTraceRetirement {
             port_sources: None,
             send_delivery: None,
             send_payload: None,
+            send_observation: None,
             detach_cancellation: None,
             deferred_monitor_messages: None,
             admissions: [None, None],
@@ -257,6 +261,13 @@ impl ResidentTraceRetirement {
                     "postlease barrier retires one stateless owner before another"
                 );
                 self.stateless = Some(owner);
+            }
+            ResidentCodeMutationRetirement::SendObservation(observation) => {
+                assert!(
+                    self.send_observation.is_none(),
+                    "one selected send retires per slice"
+                );
+                self.send_observation = Some(observation);
             }
             ResidentCodeMutationRetirement::SendPayload(payload) => {
                 assert!(
@@ -384,6 +395,9 @@ impl ResidentTraceRetirement {
                     );
                     self.deferred_monitor_messages = Some(messages);
                 }
+                if let Some(observation) = other.send_observation {
+                    self.absorb(ResidentCodeMutationRetirement::SendObservation(observation));
+                }
                 if let Some(payload) = other.send_payload {
                     self.absorb(ResidentCodeMutationRetirement::SendPayload(payload));
                 }
@@ -475,6 +489,11 @@ impl ResidentTraceRetirement {
             .map(|admission| admission.map_or(Ok(()), |admission| admission.retire()))
             .chain(std::iter::once_with(|| {
                 self.stateless.map_or(Ok(()), |owner| owner.retire())
+            }))
+            .chain(std::iter::once_with(|| {
+                self.send_observation.map_or(Ok(()), |observation| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(observation)))
+                })
             }))
             .chain(std::iter::once_with(|| {
                 self.send_payload.map_or(Ok(()), |payload| {
@@ -573,6 +592,9 @@ impl ResidentCodeMutationRetirement {
             Self::CallTraceHolder(holder) => holder.retire(),
             Self::Stateless(owner) => owner.retire(),
             Self::PortSources(sources) => sources.retire(),
+            Self::SendObservation(observation) => {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(observation)))
+            }
             Self::SendPayload(payload) => {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
             }

@@ -46,6 +46,7 @@ impl ResidentSendSourceDetachSession {
     ) -> ResidentSendSourceDetachSessionTransfer {
         let Self {
             detach,
+            copy_seat,
             payload,
             prepared_token,
             ordinary_trace_messages,
@@ -60,6 +61,7 @@ impl ResidentSendSourceDetachSession {
         };
         ResidentSendSourceDetachSessionTransfer {
             detach,
+            copy_seat,
             payload,
             prepared_token,
             ordinary_trace_messages,
@@ -102,6 +104,7 @@ impl ResidentSendSourceDetachSessionTransfer {
     ) -> ResidentSendSourceDetachSession {
         let Self {
             detach,
+            copy_seat,
             payload,
             prepared_token,
             ordinary_trace_messages,
@@ -116,6 +119,7 @@ impl ResidentSendSourceDetachSessionTransfer {
         };
         ResidentSendSourceDetachSession {
             detach,
+            copy_seat,
             payload,
             prepared_token,
             ordinary_trace_messages,

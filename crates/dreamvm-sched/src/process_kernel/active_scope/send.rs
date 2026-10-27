@@ -3282,7 +3282,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         match payload {
             PendingResidentSendPayload::Ready(delivery, copy_observation) => {
                 assert!(
-                    copy_observation.is_none(),
+                    copy_observation.is_empty(),
                     "RustHost has no BEAM copy invoice"
                 );
                 if let Err(incident) =
@@ -4944,33 +4944,131 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         let mut remote_fiber_receipt = None;
         match payload {
-            PendingResidentSendPayload::Ready(delivery, copy_observation) => {
-                let committed = self
-                    .context
-                    .commit_message_with_pending_monitor(delivery, pending_monitor);
-                if let Ok(Err(delivery)) = committed {
-                    // Trace publication already committed. The retained Ready
-                    // payload retries destination admission, with empty trace
-                    // receipts so neither events nor source work repeat.
-                    drop(postpublication_containment);
-                    return RunningResidentSendSettlement::Retry(
-                        crate::task::PendingResidentSend::Prepared {
-                            admission: None,
-                            completion,
-                            ordinary: Default::default(),
-                            seq_trace: None,
-                            payload: PendingResidentSendPayload::Ready(delivery, copy_observation),
-                        },
+            PendingResidentSendPayload::Ready(delivery, mut copy_observation) => {
+                if let crate::task::PendingResidentSendCompletion::Beam(request) = &completion
+                    && !copy_observation.is_empty()
+                {
+                    let observation = &mut copy_observation[0];
+                    let Some(words) = observation.role_words(0) else {
+                        drop(postpublication_containment);
+                        return RunningResidentSendSettlement::Retry(
+                            crate::task::PendingResidentSend::Prepared {
+                                admission: None,
+                                completion,
+                                ordinary: Default::default(),
+                                seq_trace: None,
+                                payload: PendingResidentSendPayload::Ready(
+                                    delivery,
+                                    copy_observation,
+                                ),
+                            },
+                        );
+                    };
+                    let words = words.saturating_add(observation.role_words(1).unwrap_or(0));
+                    let (alias, priority) = task
+                        .interp
+                        .selected_send_copy_shape(request)
+                        .expect("the selected send retains its original target");
+                    let alternate = priority || self.process().has_selected_seq_trace_token();
+                    let mut accepted = None;
+                    let committed = self.context.commit_selected_message_with_pending_monitor(
+                        delivery,
+                        pending_monitor,
+                        || observation.try_admit_literal_areas().ok(),
+                        &mut accepted,
                     );
-                }
-                if let Err(incident) = committed {
-                    crate::host_attachment::retire_panic_contained(incident);
-                    let failure = self.abort_selected_send_completion(
-                        task,
-                        &mut completion,
-                        Failure::Publication,
-                    );
-                    return RunningResidentSendSettlement::Fatal(failure);
+                    if let Some(mode) = accepted {
+                        let debit = crate::process_kernel::send::selected_message_copy_debit(
+                            words,
+                            alias.as_ref(),
+                            alternate,
+                            mode == dreamvm_process::InboxMessageDataMode::OffHeap,
+                            true,
+                        );
+                        task.interp.settle_selected_send_copy(request, debit);
+                    }
+                    match committed {
+                        Ok(Err(delivery)) => {
+                            let mut retirement = Vec::new();
+                            let dead = !self
+                                .context
+                                .monitor_target_is_live(delivery.destination_pid());
+                            if !dead || retirement.try_reserve_exact(1).is_err() {
+                                // The exact source and receipt survive a refusal.
+                                drop(postpublication_containment);
+                                return RunningResidentSendSettlement::Retry(
+                                    crate::task::PendingResidentSend::Prepared {
+                                        admission: None,
+                                        completion,
+                                        ordinary: Default::default(),
+                                        seq_trace: None,
+                                        payload: PendingResidentSendPayload::Ready(
+                                            delivery,
+                                            copy_observation,
+                                        ),
+                                    },
+                                );
+                            }
+                            retirement.push((delivery, copy_observation));
+                            task.interp.retain_resident_code_mutation_retirement(
+                                dreamvm_interp::ResidentCodeMutationRetirement::SendDelivery(
+                                    retirement,
+                                ),
+                            );
+                            task.interp.settle_selected_send_copy(request, 0);
+                        }
+                        Ok(Ok(_)) => {
+                            task.interp.retain_resident_code_mutation_retirement(
+                                dreamvm_interp::ResidentCodeMutationRetirement::SendObservation(
+                                    copy_observation,
+                                ),
+                            );
+                        }
+                        Err(incident) => {
+                            task.interp.retain_resident_code_mutation_retirement(
+                                dreamvm_interp::ResidentCodeMutationRetirement::SendObservation(
+                                    copy_observation,
+                                ),
+                            );
+                            retain_first_panic(
+                                Err(incident),
+                                &mut postpublication_containment.terminal.holder_drop_panic,
+                            );
+                            return self.finish_selected_beam_send_postpublication(
+                                task,
+                                heap_scope,
+                                postpublication_containment,
+                            );
+                        }
+                    }
+                } else {
+                    let committed = self
+                        .context
+                        .commit_message_with_pending_monitor(delivery, pending_monitor);
+                    if let Ok(Err(delivery)) = committed {
+                        drop(postpublication_containment);
+                        return RunningResidentSendSettlement::Retry(
+                            crate::task::PendingResidentSend::Prepared {
+                                admission: None,
+                                completion,
+                                ordinary: Default::default(),
+                                seq_trace: None,
+                                payload: PendingResidentSendPayload::Ready(
+                                    delivery,
+                                    copy_observation,
+                                ),
+                            },
+                        );
+                    }
+                    if let Err(incident) = committed {
+                        crate::host_attachment::retire_panic_contained(incident);
+                        let failure = self.abort_selected_send_completion(
+                            task,
+                            &mut completion,
+                            Failure::Publication,
+                        );
+                        return RunningResidentSendSettlement::Fatal(failure);
+                    }
                 }
             }
             PendingResidentSendPayload::ChannelAlias { .. }

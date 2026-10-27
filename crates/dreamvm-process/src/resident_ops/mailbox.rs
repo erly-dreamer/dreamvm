@@ -538,6 +538,7 @@ impl ResidentSendSeqTraceEffect {
 #[doc(hidden)]
 pub struct ResidentSendSourceDetachSession {
     pub(super) detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession>,
+    pub(super) copy_seat: Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>,
     pub(super) payload: ResidentSendDetachPayload,
     pub(super) prepared_token: Option<crate::process::PreparedResidentSeqTraceSend>,
     pub(super) ordinary_trace_messages: Vec<OwnedTerm>,
@@ -552,6 +553,7 @@ pub struct ResidentSendSourceDetachSession {
 #[must_use = "source transaction custody must restore or retire"]
 pub struct ResidentSendSourceDetachSessionTransfer {
     pub(super) detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachSessionTransfer>,
+    pub(super) copy_seat: Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>,
     pub(super) payload: ResidentSendDetachPayload,
     pub(super) prepared_token: Option<crate::process::PreparedResidentSeqTraceSend>,
     pub(super) ordinary_trace_messages: Vec<OwnedTerm>,
@@ -667,7 +669,7 @@ impl ResidentOwnedSendSourcePreparationFailure {
 #[doc(hidden)]
 #[must_use = "a selected send source must publish or retire"]
 pub struct ResidentSendSources {
-    copy_observation: Option<dreamvm_gc::ProcessSelectedSendCopyObservation>,
+    copy_observation: Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>,
     payload: ResidentSendFinishedPayload,
     port_return_message: Option<OwnedTerm>,
     pub(crate) ordinary_trace_messages: Vec<OwnedTerm>,
@@ -686,8 +688,8 @@ impl ResidentSendSources {
     #[doc(hidden)]
     pub fn take_selected_send_copy_observation(
         &mut self,
-    ) -> Option<dreamvm_gc::ProcessSelectedSendCopyObservation> {
-        self.copy_observation.take()
+    ) -> Vec<dreamvm_gc::ProcessSelectedSendCopyObservation> {
+        std::mem::take(&mut self.copy_observation)
     }
 
     /// Borrow the original event while its immutable roles are retained by
@@ -716,7 +718,7 @@ impl ResidentSendSources {
         Vec<OwnedTerm>,
         Option<(OwnedTerm, crate::OwnedSeqTraceToken)>,
         Vec<OwnedTerm>,
-        Option<dreamvm_gc::ProcessSelectedSendCopyObservation>,
+        Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>,
     ) {
         let Self {
             copy_observation,
@@ -769,7 +771,7 @@ impl ResidentSendSources {
             authored_trace_targets,
         } = self;
         assert!(
-            copy_observation.is_none(),
+            copy_observation.is_empty(),
             "port sends do not price selected message copies"
         );
         let ResidentSendFinishedPayload::Port(command) = payload else {
@@ -1843,6 +1845,12 @@ impl ProcessTermContext<'_> {
                 authored_trace_target_count,
             ));
         }
+        let mut copy_seat = Vec::new();
+        if observe_local_copy {
+            copy_seat
+                .try_reserve_exact(1)
+                .map_err(|_| ResidentSendSourcePreparationFailure::Storage)?;
+        }
         let detach = if observe_local_copy {
             let mut copy_roles = Vec::new();
             copy_roles
@@ -1860,6 +1868,7 @@ impl ProcessTermContext<'_> {
         .map_err(ResidentSendSourcePreparationFailure::Detach)?;
         Ok(ResidentSendSourceDetachSession {
             detach: Some(detach),
+            copy_seat,
             payload: ResidentSendDetachPayload::Resident,
             prepared_token,
             ordinary_trace_messages,
@@ -1946,6 +1955,7 @@ impl ProcessTermContext<'_> {
             .map_err(ResidentSendSourcePreparationFailure::Detach)?;
         Ok(ResidentSendSourceDetachSession {
             detach: Some(detach),
+            copy_seat: Vec::new(),
             payload: ResidentSendDetachPayload::Port {
                 project_command_data,
                 include_message_return,
@@ -2003,6 +2013,7 @@ impl ProcessTermContext<'_> {
         };
         Ok(ResidentSendSourceDetachSession {
             detach,
+            copy_seat: Vec::new(),
             payload: ResidentSendDetachPayload::Owned(source),
             prepared_token,
             ordinary_trace_messages,
@@ -2072,9 +2083,12 @@ impl ProcessTermContext<'_> {
         // Pin refusal leaves the original transaction untouched. Once pinning
         // succeeds, the lower session has no remaining publication owner and
         // the already prepared role vectors can move into the terminal result.
-        let copy_observation = session.detach.as_mut().and_then(
+        let mut copy_observation = std::mem::take(&mut session.copy_seat);
+        if let Some(observation) = session.detach.as_mut().and_then(
             dreamvm_gc::ProcessOwnedTermCohortDetachSession::take_selected_send_copy_observation,
-        );
+        ) {
+            copy_observation.push(observation);
+        }
         drop(session.detach.take());
         let payload = std::mem::replace(&mut session.payload, ResidentSendDetachPayload::Resident);
         let prepared_token = session.prepared_token.take();
@@ -2140,7 +2154,7 @@ impl ProcessTermContext<'_> {
                     process.commit_resident_seq_trace_for_bounded_send(prepared_token);
                 }
                 return Ok(ResidentSendSources {
-                    copy_observation: None,
+                    copy_observation: Vec::new(),
                     payload: ResidentSendFinishedPayload::Port(command_data),
                     port_return_message,
                     ordinary_trace_messages,
@@ -2278,7 +2292,7 @@ impl ProcessTermContext<'_> {
                 "one runtime NIF send consumes every declared ordinary trace role"
             );
             Ok(ResidentSendSources {
-                copy_observation: None,
+                copy_observation: Vec::new(),
                 payload: ResidentSendFinishedPayload::Process(ResidentOwnedSendPayload::new(
                     payload, None,
                 )),
@@ -2368,7 +2382,7 @@ impl ProcessTermContext<'_> {
                 _ => unreachable!("one live send token detaches exactly two label roles"),
             };
             Ok(ResidentSendSources {
-                copy_observation: None,
+                copy_observation: Vec::new(),
                 payload: ResidentSendFinishedPayload::Process(ResidentOwnedSendPayload::new(
                     source,
                     delivery_token,
@@ -2409,7 +2423,7 @@ impl ProcessTermContext<'_> {
         }
         ordinary_trace_messages.extend(std::iter::repeat_n(&source, ordinary_trace_count).cloned());
         Ok(ResidentSendSources {
-            copy_observation: None,
+            copy_observation: Vec::new(),
             payload: ResidentSendFinishedPayload::Process(ResidentOwnedSendPayload::new(
                 source, None,
             )),

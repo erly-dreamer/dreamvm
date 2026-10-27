@@ -2560,7 +2560,7 @@ impl ResidentCallbackContext<'_, '_> {
         }
     }
 
-    fn monitor_target_is_live(&self, target: &DreamPid) -> bool {
+    pub(crate) fn monitor_target_is_live(&self, target: &DreamPid) -> bool {
         self.read_process(target, |process| {
             process.map(|process| {
                 !matches!(

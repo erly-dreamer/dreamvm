@@ -1701,7 +1701,7 @@ impl PendingResidentSendDestination {
         self,
         sender: Pid,
         payload: dreamvm_process::ResidentOwnedSendPayload,
-        copy_observation: Option<dreamvm_gc::ProcessSelectedSendCopyObservation>,
+        copy_observation: Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>,
     ) -> PendingResidentSendPayload {
         match self {
             Self::LocalPid {
@@ -3624,12 +3624,12 @@ pub(crate) enum PendingResidentSeqTraceSend {
 pub(crate) enum PendingResidentSendPayload {
     LocalMessage {
         route: dreamvm_process::PreparedResidentDeliveryRoute,
-        copy_observation: Option<dreamvm_gc::ProcessSelectedSendCopyObservation>,
+        copy_observation: Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>,
         message: dreamvm_process::ResidentStagedMessage,
     },
     AliasSignal {
         route: dreamvm_process::PreparedResidentDeliveryRoute,
-        copy_observation: Option<dreamvm_gc::ProcessSelectedSendCopyObservation>,
+        copy_observation: Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>,
         recipe: dreamvm_process::ResidentSignalPublicationRecipe,
     },
     ChannelAlias {
@@ -3661,12 +3661,12 @@ pub(crate) enum PendingResidentSendPayload {
     },
     Ready(
         dreamvm_process::PreparedResidentSignalDelivery,
-        Option<dreamvm_gc::ProcessSelectedSendCopyObservation>,
+        Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>,
     ),
     SelfReady(
         Vec<(
             dreamvm_process::PreparedResidentSignalDelivery,
-            Option<dreamvm_gc::ProcessSelectedSendCopyObservation>,
+            Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>,
         )>,
     ),
     DeadSource(dreamvm_process::ResidentOwnedSendPayload),

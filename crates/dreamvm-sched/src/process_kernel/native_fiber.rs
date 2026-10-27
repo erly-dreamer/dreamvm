@@ -2013,7 +2013,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let (payload, ordinary, seq_source, authored_trace_target, copy_observation) =
                     sources.into_parts();
                 assert!(
-                    copy_observation.is_none(),
+                    copy_observation.is_empty(),
                     "native fiber exits do not price selected copies"
                 );
                 assert!(
