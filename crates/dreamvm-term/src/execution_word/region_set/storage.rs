@@ -6218,6 +6218,23 @@ struct B5BinaryVHeapScan {
 }
 
 impl B5BinaryVHeapScan {
+    fn checked_add(self, delta: Self) -> Result<Self, B5RelocationRejection> {
+        let mut sum = self;
+        fold_binary_lease_charge(
+            BinaryLeaseGeneration::Young,
+            delta.young_words,
+            delta.young_leases,
+            &mut sum,
+        )?;
+        fold_binary_lease_charge(
+            BinaryLeaseGeneration::Old,
+            delta.old_words,
+            delta.old_leases,
+            &mut sum,
+        )?;
+        Ok(sum)
+    }
+
     fn checked_difference(self, before: Self) -> Result<Self, B5RelocationRejection> {
         let subtract = |after: usize, before: usize| {
             after
@@ -10644,6 +10661,9 @@ impl RegionSetOwner {
         let descriptor = slot.record.binary_lease_mut();
         assert!(descriptor.admits_writer_epoch(alias.source_epoch));
         assert!(prepared_growth.is_some() || descriptor.owner.active_writable_is_uniquely_owned());
+        assert!(!descriptor.borrowed_immutable);
+        let original_words = descriptor.retained_words();
+        let generation = descriptor.generation;
         let copied_bits = descriptor
             .owner
             .append_active_writable(&tail.bytes, tail.bit_len, prepared_growth)
@@ -10653,6 +10673,8 @@ impl RegionSetOwner {
         descriptor
             .validate()
             .expect("the committed writable descriptor remains coherent");
+        let replacement_words = descriptor.retained_words();
+        core.update_binary_backing_stock(generation, original_words, replacement_words);
         core.young.words[result_index] = result_header;
         core.young.words[result_index + 2] = ObjectStorageWord::from_raw(alias.result_bit_len);
         core.young.words[result_index + 4] = ObjectStorageWord::from_raw(alias.result_epoch);
@@ -14227,6 +14249,7 @@ fn begin_stopped_replacement(
     update_test_lifecycle(|snapshot| snapshot.allocation_attempts += 1);
     let mut draft = B5Draft::new(plan, marker, source.core.young.words.allocator().clone())?;
     draft.core_mut().young_cold_order_revision = source.core.young_cold_order_revision;
+    draft.core_mut().old_direct_object_count = source.core.old_direct_object_count;
     draft.core_mut().layout_generation = if collection.is_some() {
         source
             .core

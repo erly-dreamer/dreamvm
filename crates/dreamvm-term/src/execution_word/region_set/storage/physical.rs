@@ -343,8 +343,7 @@ impl DirectBuffer {
 }
 
 /// Moving this box transfers the complete authority. No record retains an
-/// edge back to this core. Current literal origins remain weak provenance,
-/// with their existing construction, lookup and release consumers.
+/// edge back to this core.
 pub(super) struct RegionSetCore {
     pub(super) marker: PublicationTargetMarker,
     /// Changes only when existing allocation coordinates are relocated.
@@ -367,6 +366,9 @@ pub(super) struct RegionSetCore {
     // The ordinary heap-word census, maintained at committed publication
     // boundaries and read by admission/reporting consumers in constant time.
     pub(super) heap_word_stock: RegionSetHeapWordObservation,
+    pub(super) native_record_word_stock: RegionSetHeapWordObservation,
+    pub(super) physical_binary_stock: B5BinaryVHeapScan,
+    pub(super) old_direct_object_count: usize,
     pub(super) literal_origins: Vec<ResidentLiteralOrigin>,
 }
 
@@ -413,6 +415,9 @@ impl RegionSetCore {
                 free_cold_slots,
                 boxed_record_bytes: 0,
                 heap_word_stock: RegionSetHeapWordObservation::default(),
+                native_record_word_stock: RegionSetHeapWordObservation::default(),
+                physical_binary_stock: B5BinaryVHeapScan::default(),
+                old_direct_object_count: 0,
                 literal_origins: Vec::new(),
             },
             allocator,
@@ -468,10 +473,83 @@ impl RegionSetCore {
             .expect("prepared heap occupancy fits the admitted owner extents");
     }
 
+    fn native_record_stock(slot: &ColdSlot) -> RegionSetHeapWordObservation {
+        let mut stock = RegionSetHeapWordObservation::default();
+        if let ColdRecord::NativeRecord(record) = &slot.record {
+            let words = record
+                .children
+                .len()
+                .checked_add(RECORD_INST_HEADER_WORDS)
+                .expect("an admitted native record has representable size");
+            stock
+                .include_cold(slot.age, slot.placement, words)
+                .expect("an admitted native record has a valid placement");
+        }
+        stock
+    }
+
+    fn binary_stock(slot: &ColdSlot) -> B5BinaryVHeapScan {
+        let mut stock = B5BinaryVHeapScan::default();
+        if let ColdRecord::BinaryLease(record) = &slot.record
+            && !record.borrowed_immutable
+        {
+            fold_binary_lease_charge(record.generation, record.retained_words(), 1, &mut stock)
+                .expect("an admitted binary lease has representable size");
+        }
+        stock
+    }
+
+    fn add_cold_stocks(&mut self, native: RegionSetHeapWordObservation, binary: B5BinaryVHeapScan) {
+        self.native_record_word_stock = self
+            .native_record_word_stock
+            .checked_add(native)
+            .expect("admitted native records fit their stock");
+        self.physical_binary_stock = self
+            .physical_binary_stock
+            .checked_add(binary)
+            .expect("admitted binary leases fit their stock");
+    }
+
+    fn remove_cold_stocks(
+        &mut self,
+        native: RegionSetHeapWordObservation,
+        binary: B5BinaryVHeapScan,
+    ) {
+        self.native_record_word_stock = self
+            .native_record_word_stock
+            .checked_difference(native)
+            .expect("the removed native record is in the stock");
+        self.physical_binary_stock = self
+            .physical_binary_stock
+            .checked_difference(binary)
+            .expect("the removed binary lease is in the stock");
+    }
+
+    pub(super) fn update_binary_backing_stock(
+        &mut self,
+        generation: BinaryLeaseGeneration,
+        before_words: usize,
+        after_words: usize,
+    ) {
+        let mut before = B5BinaryVHeapScan::default();
+        let mut after = B5BinaryVHeapScan::default();
+        fold_binary_lease_charge(generation, before_words, 1, &mut before)
+            .expect("the original lease has representable size");
+        fold_binary_lease_charge(generation, after_words, 1, &mut after)
+            .expect("the admitted replacement lease has representable size");
+        self.physical_binary_stock = self
+            .physical_binary_stock
+            .checked_difference(before)
+            .and_then(|stock| stock.checked_add(after))
+            .expect("the replacement lease retains its original stock seat");
+    }
+
     pub(super) fn append_record(&mut self, slot: ColdSlot) {
         assert!(self.cold.len() < self.descriptor.cold_capacity);
         assert!(!slot.record.is_vacant());
         let index = self.cold.len();
+        let native = Self::native_record_stock(&slot);
+        let binary = Self::binary_stock(&slot);
         let boxed_record_bytes = self
             .boxed_record_bytes
             .checked_add(slot.record.boxed_requested_bytes())
@@ -483,6 +561,7 @@ impl RegionSetCore {
                 .push(u32::try_from(index).expect("cold indices fit their wire slot"));
         }
         self.boxed_record_bytes = boxed_record_bytes;
+        self.add_cold_stocks(native, binary);
     }
 
     pub(super) fn append_vacant(&mut self, generation: DescriptorSlotGeneration) {
@@ -523,6 +602,9 @@ impl RegionSetCore {
             .push(u32::try_from(index).expect("cold indices fit their wire slot"));
         self.cold_occupied = cold_occupied;
         self.boxed_record_bytes = boxed_record_bytes;
+        let native = Self::native_record_stock(&self.cold[index]);
+        let binary = Self::binary_stock(&self.cold[index]);
+        self.add_cold_stocks(native, binary);
         true
     }
 
@@ -543,11 +625,17 @@ impl RegionSetCore {
         age: HeapObjectAge,
         placement: HeapObjectPlacement,
     ) {
+        let old_native = Self::native_record_stock(&self.cold[index]);
+        let old_binary = Self::binary_stock(&self.cold[index]);
         let slot = &mut self.cold[index];
         assert!(!slot.record.is_vacant());
         slot.generation = generation;
         slot.age = age;
         slot.placement = placement;
+        let new_native = Self::native_record_stock(&self.cold[index]);
+        let new_binary = Self::binary_stock(&self.cold[index]);
+        self.remove_cold_stocks(old_native, old_binary);
+        self.add_cold_stocks(new_native, new_binary);
     }
 
     /// Withdraw one dead Minor record; the caller rebuilds its indices once.
@@ -564,6 +652,9 @@ impl RegionSetCore {
             assert!(!slot.record.is_vacant());
             slot.record.boxed_requested_bytes()
         };
+        let native = Self::native_record_stock(&self.cold[index]);
+        let binary = Self::binary_stock(&self.cold[index]);
+        self.remove_cold_stocks(native, binary);
         let record = std::mem::replace(&mut self.cold[index].record, ColdRecord::Vacant);
         self.cold[index].generation = generation;
         self.cold[index].age = HeapObjectAge::Old;
@@ -596,6 +687,9 @@ impl RegionSetCore {
             slot.age != HeapObjectAge::Old
         };
         let boxed_record_bytes = self.cold[index].record.boxed_requested_bytes();
+        let native = Self::native_record_stock(&self.cold[index]);
+        let binary = Self::binary_stock(&self.cold[index]);
+        self.remove_cold_stocks(native, binary);
         let record = std::mem::replace(&mut self.cold[index].record, ColdRecord::Vacant);
         if was_young {
             let index_u32 = u32::try_from(index).expect("cold indices fit their wire slot");
@@ -638,6 +732,9 @@ impl RegionSetCore {
     pub(super) fn pop_record(&mut self) -> Option<ColdRecord> {
         let slot = self.cold.pop()?;
         assert!(!slot.record.is_vacant());
+        let native = Self::native_record_stock(&slot);
+        let binary = Self::binary_stock(&slot);
+        self.remove_cold_stocks(native, binary);
         self.boxed_record_bytes = self
             .boxed_record_bytes
             .checked_sub(slot.record.boxed_requested_bytes())
