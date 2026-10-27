@@ -210,27 +210,15 @@ fn resident_portable_hash_preserves_repeated_native_record_occurrences() {
 }
 
 #[test]
-fn resident_portable_hash_hybrid_survives_collection_and_reuses_snapshot_state() {
+fn resident_portable_hash_direct_hamt_survives_collection_and_reuses_snapshot_state() {
     let domain = Domain::new();
-    let mut owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
-                ResidentMapOriginDescriptor::new([
-                    ExecutionWord::small(8).unwrap(),
-                    ExecutionWord::small(80).unwrap(),
-                ]),
-            ))]
-            .into_boxed_slice(),
-            hamt_descriptors: vec![hybrid_hamt_descriptor_for_origin(&domain, 1, 1)]
-                .into_boxed_slice(),
-            descriptor_capacity: 2,
-        },
-    )
-    .unwrap();
-    let source = external_word(2);
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let pairs = (0..40).map(|key| (key, key + 100)).collect::<Vec<_>>();
+    let mut roots = Vec::new();
+    let index = super::map_semantic::append_canonical_direct_map(
+        &mut owner, &domain, &mut roots, &pairs,
+    );
+    let source = roots[index];
     let mut session = owner
         .start_portable_hash_session(&domain.lease, source, RegionSetPortableHashAlgorithm::Hash2)
         .unwrap();
@@ -341,20 +329,16 @@ fn resident_portable_hash_hybrid_survives_collection_and_reuses_snapshot_state()
                     RegionSetPortableHashCapacityNeed::MapSchedule { .. }
                 )
             )),
-            "Hybrid progression must expose the {expected} capacity boundary"
+            "Direct progression must expose the {expected} capacity boundary"
         );
     }
-    let expected = expected_portable_hash(
-        PortableHashAlgorithm::Hash2,
-        [
-            PortableHashEvent::BeginMap { pair_count: 2 },
-            PortableHashEvent::Integer(1),
-            PortableHashEvent::Integer(10),
-            PortableHashEvent::Integer(8),
-            PortableHashEvent::Integer(80),
-            PortableHashEvent::End,
-        ],
-    );
+    let mut events = vec![PortableHashEvent::BeginMap { pair_count: pairs.len() }];
+    for (key, value) in &pairs {
+        events.push(PortableHashEvent::Integer(*key));
+        events.push(PortableHashEvent::Integer(*value));
+    }
+    events.push(PortableHashEvent::End);
+    let expected = expected_portable_hash(PortableHashAlgorithm::Hash2, events);
     assert_eq!(actual, expected);
     owner.close();
 }
