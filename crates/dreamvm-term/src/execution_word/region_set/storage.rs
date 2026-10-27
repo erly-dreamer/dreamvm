@@ -2345,8 +2345,6 @@ pub struct RegionSetOwnedTermCohortInstallCommit {
     pub fragment_span: Option<RegionSetLiteralAreaFragmentSpan>,
     /// A contained owner panicked while retiring after publication.
     pub retirement_incident: bool,
-    /// Pre-admitted census storage for one immediately following unread graft.
-    heap_observation_workspace: Option<collection::B5HeapObservationWorkspace>,
 }
 
 /// Irreversible installation of one opaque mailbox payload and optional
@@ -6467,7 +6465,6 @@ struct MultiFragmentHeapCopySuccess {
     literal_area_admissions: Vec<ResidentLiteralAreaAdmission>,
     placed_in_fragment: bool,
     fragment_span: Option<RegionSetLiteralAreaFragmentSpan>,
-    heap_observation_workspace: Option<collection::B5HeapObservationWorkspace>,
 }
 
 struct MultiFragmentHeapCopyFailure {
@@ -12016,11 +12013,10 @@ impl RegionSetOwner {
         core.direct_mut(space).words[index] = ObjectStorageWord::execution(copied);
     }
 
-    fn commit_prepared_term_tail_with_workspace<Words: AsRef<[ObjectStorageWord]>>(
+    fn try_commit_prepared_term_tail<Words: AsRef<[ObjectStorageWord]>>(
         &mut self,
         tail: PreparedTermBuildTail<'_, Words>,
-        retain_workspace: bool,
-    ) -> Result<Option<collection::B5HeapObservationWorkspace>, (B5RelocationRejection, bool)> {
+    ) -> Result<(), (B5RelocationRejection, bool)> {
         let PreparedTermBuildTail {
             placement,
             publication,
@@ -12036,19 +12032,7 @@ impl RegionSetOwner {
         if words.as_ref().is_empty() && starts.is_empty() && records.is_empty() {
             assert_eq!(young_end, descriptor.young_len);
             assert_eq!(cold_end, descriptor.cold_len);
-            if retain_workspace {
-                let mut workspace = collection::prepare_heap_observation_workspace(self)
-                    .map_err(|rejection| (rejection, false))?;
-                let stock =
-                    collection::semantic_heap_word_stock_with_workspace(self, &mut workspace)
-                        .map_err(|rejection| (rejection, false))?;
-                self.core
-                    .as_deref_mut()
-                    .expect("a live RegionSet owner retains one core")
-                    .heap_word_stock = stock;
-                return Ok(Some(workspace));
-            }
-            return Ok(None);
+            return Ok(());
         }
         let core = self
             .core
@@ -12130,106 +12114,25 @@ impl RegionSetOwner {
                 ..descriptor
             };
         }
-        if !retain_workspace {
-            let core = self
-                .core
-                .as_deref_mut()
-                .expect("a live RegionSet owner retains one core");
-            let direct_delta = collection::appended_direct_heap_word_stock(
-                core,
-                DirectSpace::Young,
-                descriptor.young_len,
-                young_end,
-            )
-            .expect("a prepared direct tail retains exact object boundaries");
-            let cold_delta = collection::appended_cold_heap_word_stock_for_slots(
-                core,
-                records.iter().map(|(plan, _, _)| plan.index),
-            )
-            .expect("a prepared cold tail retains its checked semantic extents");
-            core.add_heap_word_stock(direct_delta);
-            core.add_heap_word_stock(cold_delta);
-        }
-        if retain_workspace {
-            let mut workspace = match collection::prepare_heap_observation_workspace(self) {
-                Ok(workspace) => workspace,
-                Err(rejection) => {
-                    let retirement_incident = self.rollback_prepared_term_tail(
-                        descriptor,
-                        young_end,
-                        records.iter().map(|(plan, _, _)| plan.index),
-                    );
-                    return Err((rejection, retirement_incident));
-                }
-            };
-            let candidate_stock =
-                match collection::semantic_heap_word_stock_with_workspace(self, &mut workspace) {
-                    Ok(stock) => stock,
-                    Err(rejection) => {
-                        let retirement_incident = self.rollback_prepared_term_tail(
-                            descriptor,
-                            young_end,
-                            records.iter().map(|(plan, _, _)| plan.index),
-                        );
-                        return Err((rejection, retirement_incident));
-                    }
-                };
-            self.core
-                .as_deref_mut()
-                .expect("a live RegionSet owner retains one core")
-                .heap_word_stock = candidate_stock;
-            return Ok(retain_workspace.then_some(workspace));
-        }
-        Ok(None)
-    }
-
-    fn rollback_prepared_term_tail(
-        &mut self,
-        descriptor: CanonicalDescriptor,
-        young_end: usize,
-        cold_slots: impl DoubleEndedIterator<Item = usize>,
-    ) -> bool {
-        let mut retirement_incident = false;
         let core = self
             .core
             .as_deref_mut()
             .expect("a live RegionSet owner retains one core");
-        for index in descriptor.young_len..young_end {
-            core.young.words[index] = ObjectStorageWord::uninitialized();
-            core.young
-                .set_start(index, DirectStartMetadata::heap(DirectStartShape::Vacant))
-                .expect("the prepared tail retains its admitted start range");
-        }
-        for index in cold_slots.rev() {
-            let record = if index >= descriptor.cold_len {
-                assert_eq!(index + 1, core.cold.len());
-                core.pop_record()
-                    .expect("the appended descriptor remains initialized")
-            } else {
-                let generation = core.cold[index].generation;
-                core.restore_reused_slot_after_rollback(index, generation)
-            };
-            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drop_cold_record(record);
-            })) {
-                retirement_incident = true;
-                core::mem::forget(payload);
-            }
-        }
-        core.descriptor = descriptor;
-        retirement_incident
-    }
-
-    fn refresh_heap_word_stock_with_workspace(
-        &mut self,
-        workspace: &mut collection::B5HeapObservationWorkspace,
-    ) {
-        let stock = collection::semantic_heap_word_stock_with_workspace(self, workspace)
-            .expect("a validated unread graft fits its pre-admitted census workspace");
-        self.core
-            .as_deref_mut()
-            .expect("a live RegionSet owner retains one core")
-            .heap_word_stock = stock;
+        let direct_delta = collection::appended_direct_heap_word_stock(
+            core,
+            DirectSpace::Young,
+            descriptor.young_len,
+            young_end,
+        )
+        .expect("a prepared direct tail retains exact object boundaries");
+        let cold_delta = collection::appended_cold_heap_word_stock_for_slots(
+            core,
+            records.iter().map(|(plan, _, _)| plan.index),
+        )
+        .expect("a prepared cold tail retains its checked semantic extents");
+        core.add_heap_word_stock(direct_delta);
+        core.add_heap_word_stock(cold_delta);
+        Ok(())
     }
 
     fn pin_active_writable_slots(&mut self, slots: &[usize]) {

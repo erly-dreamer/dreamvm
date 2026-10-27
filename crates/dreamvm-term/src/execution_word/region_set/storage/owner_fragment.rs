@@ -2130,8 +2130,7 @@ impl RegionSetOwner {
             replacement_old_binary_words,
             retirement_incident,
             placed_in_fragment,
-            _,
-        ) = match self.commit_prepared_fragment_copy(prepared, existing_roots, false) {
+        ) = match self.commit_prepared_fragment_copy(prepared, existing_roots) {
             Ok(commit) => commit,
             Err((existing_roots, rejection, staged_incident)) => {
                 let source_incident = Self::retire_fragment_copy_sources(sources)
@@ -2447,18 +2446,7 @@ impl RegionSetOwner {
             replacement_old_binary_words,
             retirement_incident,
             placed_in_fragment,
-            heap_observation_workspace,
-        ) = match self.commit_prepared_fragment_copy(
-            prepared,
-            existing_roots,
-            matches!(
-                &output_plan,
-                MultiFragmentOutputPlan::ExportSelectedRoots {
-                    incoming_message_copy: Some(message),
-                    ..
-                } if message.observe_heap_after_commit
-            ),
-        ) {
+        ) = match self.commit_prepared_fragment_copy(prepared, existing_roots) {
             Ok(commit) => commit,
             Err((_, rejection, staged_incident)) => {
                 let source_incident = Self::retire_fragment_copy_sources(sources)
@@ -2494,7 +2482,6 @@ impl RegionSetOwner {
             retirement_incident: retirement_incident.or(source_incident),
             placed_in_fragment,
             fragment_span,
-            heap_observation_workspace,
             literal_area_admissions,
         })
     }
@@ -2583,7 +2570,6 @@ impl RegionSetOwner {
         &mut self,
         prepared: PreparedFragmentCopy,
         original_roots: Box<[ExecutionWord]>,
-        retain_workspace: bool,
     ) -> Result<
         (
             Box<[ExecutionWord]>,
@@ -2594,7 +2580,6 @@ impl RegionSetOwner {
             usize,
             Option<B5RetirementIncident>,
             bool,
-            Option<collection::B5HeapObservationWorkspace>,
         ),
         (
             Box<[ExecutionWord]>,
@@ -2608,40 +2593,6 @@ impl RegionSetOwner {
                 let placed_in_fragment =
                     matches!(prepared.placement, HeapObjectPlacement::Fragment)
                         && prepared.imported_allocation_words > 0;
-                let heap_observation_workspace = if retain_workspace {
-                    let mut workspace =
-                        match collection::prepare_heap_observation_workspace(&candidate) {
-                            Ok(workspace) => workspace,
-                            Err(rejection) => {
-                                return Err((
-                                    original_roots,
-                                    map_fragment_relocation_rejection(rejection),
-                                    None,
-                                ));
-                            }
-                        };
-                    let stock = match collection::semantic_heap_word_stock_with_workspace(
-                        &candidate,
-                        &mut workspace,
-                    ) {
-                        Ok(stock) => stock,
-                        Err(rejection) => {
-                            return Err((
-                                original_roots,
-                                map_fragment_relocation_rejection(rejection),
-                                None,
-                            ));
-                        }
-                    };
-                    candidate
-                        .core
-                        .as_deref_mut()
-                        .expect("the replacement candidate retains one core")
-                        .heap_word_stock = stock;
-                    Some(workspace)
-                } else {
-                    None
-                };
                 let incident = self.commit_stopped_replacement(
                     &mut candidate,
                     prepared.retirement,
@@ -2656,7 +2607,6 @@ impl RegionSetOwner {
                     prepared.replacement_old_binary_words,
                     incident,
                     placed_in_fragment,
-                    heap_observation_workspace,
                 ))
             }
             PreparedFragmentCopy::DirectGraphAppend(prepared) => {
@@ -2667,18 +2617,15 @@ impl RegionSetOwner {
                     },
                     ..prepared.tail
                 };
-                let heap_observation_workspace = match self
-                    .commit_prepared_term_tail_with_workspace(tail, retain_workspace)
+                if let Err((rejection, retirement_incident)) =
+                    self.try_commit_prepared_term_tail(tail)
                 {
-                    Ok(workspace) => workspace,
-                    Err((rejection, retirement_incident)) => {
-                        return Err((
-                            original_roots,
-                            map_fragment_relocation_rejection(rejection),
-                            retirement_incident.then_some(B5RetirementIncident::StagedDestination),
-                        ));
-                    }
-                };
+                    return Err((
+                        original_roots,
+                        map_fragment_relocation_rejection(rejection),
+                        retirement_incident.then_some(B5RetirementIncident::StagedDestination),
+                    ));
+                }
                 let placed_in_fragment =
                     matches!(prepared.tail.placement, HeapObjectPlacement::Fragment)
                         && prepared.imported_allocation_words > 0;
@@ -2691,7 +2638,6 @@ impl RegionSetOwner {
                     prepared.binary_vheap_base.old_binary_words,
                     None,
                     placed_in_fragment,
-                    heap_observation_workspace,
                 ))
             }
         }
@@ -3327,7 +3273,6 @@ impl RegionSetOwner {
                 Some(IncomingOwnedMessageCopy {
                     allocation: plan.message_purpose.allocation(),
                     payload: None,
-                    observe_heap_after_commit: false,
                     retiring_fragment: None,
                 })
             }

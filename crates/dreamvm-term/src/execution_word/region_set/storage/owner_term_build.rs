@@ -2051,10 +2051,8 @@ impl RegionSetOwner {
         &mut self,
         tail: PreparedTermBuildTail<'_, Words>,
     ) {
-        let workspace = self
-            .commit_prepared_term_tail_with_workspace(tail, false)
-            .expect("an origin-free tail has no fallible census after preparation");
-        debug_assert!(workspace.is_none());
+        self.try_commit_prepared_term_tail(tail)
+            .expect("a prepared tail retains its admitted geometry");
     }
 
     // Prototype a direct physical discharge of an already sealed cursor-only

@@ -416,7 +416,6 @@ impl RegionSetOwner {
                         fragment_span: None,
                         literal_area_admissions: success.literal_area_admissions,
                         retirement_incident: success.retirement_incident.is_some(),
-                        heap_observation_workspace: success.heap_observation_workspace,
                     });
                     (success.owner, result)
                 }
@@ -1480,17 +1479,14 @@ impl RegionSetOwner {
             Ok(Some((publication, outputs, mut literal_area_admissions))) => {
                 if let Some((tail, starts, private_map_starts)) = publication
                     && let Err((rejection, retirement_incident)) = self
-                        .commit_prepared_term_tail_with_workspace(
-                            PreparedTermBuildTail {
-                                placement: HeapObjectPlacement::Heap,
-                                starts: PreparedTermTailStarts::Fragment {
-                                    shapes: &starts,
-                                    private_map_starts: &private_map_starts,
-                                },
-                                ..tail
+                        .try_commit_prepared_term_tail(PreparedTermBuildTail {
+                            placement: HeapObjectPlacement::Heap,
+                            starts: PreparedTermTailStarts::Fragment {
+                                shapes: &starts,
+                                private_map_starts: &private_map_starts,
                             },
-                            false,
-                        )
+                            ..tail
+                        })
                 {
                     shared.extend(
                         sources
@@ -1536,7 +1532,6 @@ impl RegionSetOwner {
                     fragment_span: None,
                     literal_area_admissions,
                     retirement_incident,
-                    heap_observation_workspace: None,
                 }))
             }
             other => {
@@ -2144,29 +2139,7 @@ impl RegionSetOwner {
                     ..tail
                 };
                 let placement = tail.placement;
-                let heap_observation_workspace = if incoming_message_copy
-                    .is_some_and(|message| message.observe_heap_after_commit)
-                {
-                    match self.commit_prepared_term_tail_with_workspace(tail, true) {
-                        Ok(workspace) => workspace,
-                        Err((rejection, staged_retirement_incident)) => {
-                            let mut source_retirement_incident = false;
-                            for source in sources {
-                                source_retirement_incident |= source.retire_contained();
-                            }
-                            return Err(RegionSetFragmentInstallFailure {
-                                rejection: map_fragment_install_rejection(
-                                    map_fragment_relocation_rejection(rejection),
-                                ),
-                                retirement_incident: staged_retirement_incident
-                                    || source_retirement_incident,
-                            });
-                        }
-                    }
-                } else {
-                    self.commit_prepared_term_tail(tail);
-                    None
-                };
+                self.commit_prepared_term_tail(tail);
                 // Keep original roles live until publication succeeds. Their
                 // drops remain contained with the prepared source retirement.
                 let mut retirement_incident = false;
@@ -2199,7 +2172,6 @@ impl RegionSetOwner {
                     fragment_span,
                     literal_area_admissions,
                     retirement_incident,
-                    heap_observation_workspace,
                 }))
             }
             Ok(None) => Ok(None),
@@ -2331,7 +2303,6 @@ impl RegionSetOwner {
                 fragment_span: None,
                 literal_area_admissions: Vec::new(),
                 retirement_incident: false,
-                heap_observation_workspace: None,
             });
         }
 
@@ -2490,7 +2461,6 @@ impl RegionSetOwner {
                         fragment_span: None,
                         literal_area_admissions: success.literal_area_admissions,
                         retirement_incident: success.retirement_incident.is_some(),
-                        heap_observation_workspace: success.heap_observation_workspace,
                     });
                     (success.owner, result)
                 }
@@ -3517,18 +3487,15 @@ impl RegionSetOwner {
                 constructed_objects,
                 constructed_words,
             ))) => {
-                if let Err((rejection, retirement_incident)) = self
-                    .commit_prepared_term_tail_with_workspace(
-                        PreparedTermBuildTail {
-                            placement: HeapObjectPlacement::Heap,
-                            starts: PreparedTermTailStarts::Fragment {
-                                shapes: &starts,
-                                private_map_starts: &private_map_starts,
-                            },
-                            ..tail
+                if let Err((rejection, retirement_incident)) =
+                    self.try_commit_prepared_term_tail(PreparedTermBuildTail {
+                        placement: HeapObjectPlacement::Heap,
+                        starts: PreparedTermTailStarts::Fragment {
+                            shapes: &starts,
+                            private_map_starts: &private_map_starts,
                         },
-                        false,
-                    )
+                        ..tail
+                    })
                 {
                     shared.extend(sources.into_iter().map(|source| {
                         PreparedImportedTermBuildSource::ModuleLiteral(
@@ -4293,7 +4260,6 @@ impl RegionSetOwner {
                 fragment_span: None,
                 literal_area_admissions: Vec::new(),
                 retirement_incident: false,
-                heap_observation_workspace: None,
             });
         }
 
@@ -4452,7 +4418,6 @@ impl RegionSetOwner {
                         fragment_span: success.fragment_span,
                         literal_area_admissions: success.literal_area_admissions,
                         retirement_incident: success.retirement_incident.is_some(),
-                        heap_observation_workspace: success.heap_observation_workspace,
                     });
                     (success.owner, result)
                 }

@@ -4009,7 +4009,6 @@ pub struct PreparedOwnedTermImportBatch {
 pub(super) struct IncomingOwnedMessageCopy {
     pub(super) allocation: Option<super::RegionSetIncomingMessageAllocation>,
     pub(super) payload: Option<(usize, usize)>,
-    pub(super) observe_heap_after_commit: bool,
     /// A retiring literal source must be copied at every selected locus.
     /// Equality here is the exact immutable backing identity, never payload.
     pub(super) retiring_fragment: Option<UniqueFragmentIdentity>,
@@ -5128,17 +5127,8 @@ impl PreparedOwnedTermImportBatch {
         self.incoming_message_copy = Some(IncomingOwnedMessageCopy {
             allocation,
             payload,
-            observe_heap_after_commit: false,
             retiring_fragment: None,
         });
-        self
-    }
-
-    pub(super) fn with_post_import_heap_observation(mut self) -> Self {
-        self.incoming_message_copy
-            .as_mut()
-            .expect("an incoming message copy is selected before its observation")
-            .observe_heap_after_commit = true;
         self
     }
 
@@ -7374,7 +7364,6 @@ impl ResidentLiteralArea {
             incoming_message_copy: Some(IncomingOwnedMessageCopy {
                 allocation: Some(super::RegionSetIncomingMessageAllocation::new(0)),
                 payload: None,
-                observe_heap_after_commit: false,
                 retiring_fragment: Some(self.fragment_identity()),
             }),
             roles: roles.into_boxed_slice(),

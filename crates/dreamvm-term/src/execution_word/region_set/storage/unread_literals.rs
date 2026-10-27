@@ -287,16 +287,6 @@ impl RegionSetOwner {
                     });
                 }
             };
-            let prepared = if grafts.iter().any(|graft| {
-                matches!(
-                    graft.slot,
-                    MessageLiteralSlot::Descriptor { .. } | MessageLiteralSlot::Direct { .. }
-                )
-            }) {
-                prepared.with_post_import_heap_observation()
-            } else {
-                prepared
-            };
             let had_original_span = original_span.is_some();
             let mut combined_span = None;
             let mut total_fragment_words = None;
@@ -345,7 +335,6 @@ impl RegionSetOwner {
             if let Some(rewritten) = &commit.rewritten_existing_roots {
                 roots.copy_from_slice(rewritten);
             }
-            let mut heap_observation_workspace = commit.heap_observation_workspace;
             assert_eq!(
                 commit.exported_roots.len(),
                 grafts.len(),
@@ -361,18 +350,6 @@ impl RegionSetOwner {
                         self.graft_unread_literal_field(space, index, copied);
                     }
                 }
-            }
-            if grafts.iter().any(|graft| {
-                matches!(
-                    graft.slot,
-                    MessageLiteralSlot::Descriptor { .. } | MessageLiteralSlot::Direct { .. }
-                )
-            }) {
-                self.refresh_heap_word_stock_with_workspace(
-                    heap_observation_workspace
-                        .as_mut()
-                        .expect("unread field grafts pre-admit their exact census workspace"),
-                );
             }
             progress.copy_committed = true;
             message_progress.push(progress);
