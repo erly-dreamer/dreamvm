@@ -10,6 +10,26 @@ use dreamvm_term::{
 
 mod sort;
 
+type MapCursor = Box<[RegionSetEtfEncodeMapCursor; 1]>;
+
+#[cfg(test)]
+thread_local! {
+    static REFUSE_MAP_CURSOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn try_map_cursor() -> Option<MapCursor> {
+    #[cfg(test)]
+    if REFUSE_MAP_CURSOR.with(|refuse| refuse.replace(false)) {
+        return None;
+    }
+    let mut storage = Vec::new();
+    if storage.try_reserve_exact(1).is_err() || storage.capacity() != 1 {
+        return None;
+    }
+    storage.push(RegionSetEtfEncodeMapCursor::default());
+    storage.into_boxed_slice().try_into().ok()
+}
+
 pub(super) enum Frame {
     Value(Value),
     Tuple {
@@ -47,13 +67,13 @@ pub(super) enum Frame {
     },
     MapStream {
         source: Value,
-        cursor: RegionSetEtfEncodeMapCursor,
+        cursor: MapCursor,
         remaining: usize,
         pending: Option<((Value, Value), usize)>,
     },
     MapCollect {
         source: Value,
-        cursor: RegionSetEtfEncodeMapCursor,
+        cursor: MapCursor,
         pairs: Vec<(Value, Value)>,
         count: usize,
         pending: Option<((Value, Value), usize)>,
@@ -309,6 +329,11 @@ pub(super) fn advance(
                     return Ok(SelectedEtfEncodeAdvance::Advanced);
                 }
                 Class::Map { pairs: count } => {
+                    // Admit the cursor before the map header changes the stream.
+                    let Some(cursor) = try_map_cursor() else {
+                        frames.push(Frame::Value(source));
+                        return Ok(SelectedEtfEncodeAdvance::Retry);
+                    };
                     let result = push(stream, Event::BeginMap { pair_count: count });
                     if retry(&result) {
                         frames.push(Frame::Value(source));
@@ -316,7 +341,7 @@ pub(super) fn advance(
                         frames.push(if deterministic && !size_only {
                             Frame::MapCollect {
                                 source,
-                                cursor: RegionSetEtfEncodeMapCursor::default(),
+                                cursor,
                                 pairs: Vec::new(),
                                 count,
                                 pending: None,
@@ -324,7 +349,7 @@ pub(super) fn advance(
                         } else {
                             Frame::MapStream {
                                 source,
-                                cursor: RegionSetEtfEncodeMapCursor::default(),
+                                cursor,
                                 remaining: count,
                                 pending: None,
                             }
@@ -622,8 +647,8 @@ pub(super) fn advance(
         } => {
             let selected = match pending {
                 Some(selected) => Some(selected),
-                None => project(reader.etf_encode_map_next(&source, &mut cursor))?
-                    .map(|pair| (pair, cursor.take_internal_bitmap_work())),
+                None => project(reader.etf_encode_map_next(&source, &mut cursor[0]))?
+                    .map(|pair| (pair, cursor[0].take_internal_bitmap_work())),
             };
             if let Some((pair, mut internal)) = selected {
                 if remaining == 0 {
@@ -678,8 +703,8 @@ pub(super) fn advance(
                 .map_err(|_| YieldingResumeFailure::Allocation)?;
             let selected = match pending {
                 Some(selected) => Some(selected),
-                None => project(reader.etf_encode_map_next(&source, &mut cursor))?
-                    .map(|pair| (pair, cursor.take_internal_bitmap_work())),
+                None => project(reader.etf_encode_map_next(&source, &mut cursor[0]))?
+                    .map(|pair| (pair, cursor[0].take_internal_bitmap_work())),
             };
             if let Some((pair, mut internal)) = selected {
                 if !pay_map_internal(&mut internal, size_only, units) {

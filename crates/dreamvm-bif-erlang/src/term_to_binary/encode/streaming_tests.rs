@@ -127,6 +127,77 @@ fn ordinary_and_size_map_coordinates_do_not_scale_with_cardinality() {
 }
 
 #[test]
+fn refused_map_cursor_retries_without_consuming_source_or_header() {
+    use erly_etf::Term;
+
+    let value = Term::Map(vec![(Term::SmallInteger(1), Term::SmallInteger(2))]);
+    let expected = erly_etf::encode_with_prefix(&value);
+    for deterministic in [false, true] {
+        let resident = resident::Resident::new(std::slice::from_ref(&value));
+        resident
+            .owner
+            .with_term_ref(&resident.lease, resident.words[0], |term| {
+                term.with_etf_encode_reader(|reader, source| {
+                    let mut stream = SelectedEtfEncodeStream::new(
+                        dreamvm_etf::SelectedEtfEncodeOptions::otp_default(),
+                        usize::MAX,
+                    );
+                    let mut frames = vec![Frame::Value(source)];
+                    let mut scattered = Vec::new();
+                    let mut units = i64::MAX;
+                    REFUSE_MAP_CURSOR.with(|refuse| refuse.set(true));
+                    assert!(matches!(
+                        advance(
+                            reader,
+                            &mut stream,
+                            &mut frames,
+                            &mut scattered,
+                            false,
+                            deterministic,
+                            &mut units
+                        )
+                        .unwrap(),
+                        SelectedEtfEncodeAdvance::Retry
+                    ));
+                    assert!(matches!(frames.as_slice(), [Frame::Value(_)]));
+                    assert_eq!(units, i64::MAX);
+                    loop {
+                        match advance(
+                            reader,
+                            &mut stream,
+                            &mut frames,
+                            &mut scattered,
+                            false,
+                            deterministic,
+                            &mut units,
+                        )
+                        .unwrap()
+                        {
+                            SelectedEtfEncodeAdvance::Advanced => {}
+                            SelectedEtfEncodeAdvance::Complete => break,
+                            _ => panic!("the retained map completes after admission"),
+                        }
+                    }
+                    assert!(scattered.is_empty());
+                    let mut finish = stream.finish_in_place().unwrap();
+                    let output = loop {
+                        if let (Some(output), _) = finish.resume_in_place(usize::MAX).unwrap() {
+                            break output;
+                        }
+                    };
+                    let (bytes, _, _) = output.into_buffered_iovec_parts();
+                    let dreamvm_etf::SelectedEtfEncodedBytes::Buffer(bytes) = bytes else {
+                        panic!("ordinary encoding retains its contiguous buffer");
+                    };
+                    assert_eq!(bytes, expected);
+                })
+                .unwrap()
+            })
+            .unwrap();
+    }
+}
+
+#[test]
 fn streamed_map_rejects_missing_and_extra_provider_pairs() {
     let resident = resident::Resident::new(&[map(2)]);
     resident
@@ -141,7 +212,7 @@ fn streamed_map_rejects_missing_and_extra_provider_pairs() {
                     stream.push(Event::BeginMap { pair_count: 2 }).unwrap();
                     let mut frames = vec![Frame::MapStream {
                         source: source.try_clone().unwrap(),
-                        cursor: RegionSetEtfEncodeMapCursor::default(),
+                        cursor: try_map_cursor().unwrap(),
                         remaining,
                         pending: None,
                     }];

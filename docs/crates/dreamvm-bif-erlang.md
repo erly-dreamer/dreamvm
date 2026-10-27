@@ -1098,7 +1098,9 @@ that original array order, without reconstructing a retired HAMT. The
 `deterministic` option alone sorts map keys, including
 flat maps, and retains the pinned OTP sort work across real yields.
 Ordinary encoding and size traversal retain one active map pair and the
-original physical cursor per nesting level. Literal-area Flat and HAMT maps
+original physical cursor per nesting level. Each map cursor is fallibly
+admitted before its header is written and remains with that map frame across
+retries and yields. Literal-area Flat and HAMT maps
 rejoin their exact public root, including a nonzero area offset, and bind the
 cursor to that root and publication before selecting another pair. They do
 not collect the complete pair bank required by deterministic sorting.
