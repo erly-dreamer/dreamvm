@@ -56,6 +56,7 @@ impl ProcessKernel {
             let result = FileDeviceServiceContext {
                 state: &mut self.state,
                 residents: &mut self.residents,
+                work_performed: 0,
                 _scope: std::marker::PhantomData,
             }
             .take_mailbox_message_with_disposition(pid, true);

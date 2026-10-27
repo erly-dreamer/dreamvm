@@ -4380,16 +4380,19 @@ impl ProcessKernel {
             self.file_device_service = Some(service);
             return false;
         }
-        let messages = service.drive(&mut FileDeviceServiceContext {
+        let mut context = FileDeviceServiceContext {
             state: &mut self.state,
             residents: &mut self.residents,
+            work_performed: 0,
             _scope: std::marker::PhantomData,
-        });
+        };
+        let messages = service.drive(&mut context);
+        let detach_work = context.work_performed;
         observe(service.type_name(), messages, started.elapsed());
         if service.is_closed() {
-            return messages > 0;
+            return messages > 0 || detach_work != 0;
         }
-        let mut progressed = messages > 0;
+        let mut progressed = messages > 0 || detach_work != 0;
         if let Some(pending) = service.take_pending_receive_settlement() {
             progressed |= match self.settle_selected_file_device_receive(pending) {
                 Ok(()) => {

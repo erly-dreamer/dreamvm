@@ -23,6 +23,8 @@ pub struct FileDeviceServiceContext<'a, 'scope> {
 
     pub(crate) residents: &'a mut ResidentStore,
 
+    pub(crate) work_performed: usize,
+
     pub(crate) _scope: std::marker::PhantomData<&'scope mut ()>,
 }
 
@@ -183,6 +185,7 @@ impl FileDeviceServiceContext<'_, '_> {
         {
             crate::host_attachment::retire_panic_contained(payload);
         }
+        self.work_performed = self.work_performed.saturating_add(result.work_performed);
         result
             .result
             .map_err(SelectedFileDeviceMailboxTakeFailure::Source)
