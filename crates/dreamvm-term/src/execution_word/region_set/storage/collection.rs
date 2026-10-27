@@ -9,6 +9,276 @@ use crate::execution_word::fragment_lifecycle::{
 use crate::execution_word::structural_fragment::FragmentNumericProjection;
 use crate::vm_identity::LocalIdentityMaterialization;
 
+/// Marks for the actual Young cold index and original retained carrier loci.
+/// Old objects never acquire forwarding or retirement entries in this state.
+#[derive(Clone, Default)]
+pub(super) struct YoungColdMarks {
+    marks: HashMap<usize, u8>,
+    retained: HashMap<usize, u8>,
+}
+
+pub(super) struct YoungColdDestination {
+    destination: usize,
+    generation: DescriptorSlotGeneration,
+    retained: u8,
+}
+
+impl B5Reachability {
+    pub(super) fn is_young_only(&self) -> bool {
+        self.minor_cold.is_some()
+    }
+
+    pub(super) fn cold_mark(&self, index: usize) -> u8 {
+        self.minor_cold.as_ref().map_or_else(
+            || self.descriptors.get(index).copied().unwrap_or(0),
+            |young| young.marks.get(&index).copied().unwrap_or(0),
+        )
+    }
+
+    pub(super) fn cold_mark_mut(&mut self, index: usize) -> Result<&mut u8, B5RelocationRejection> {
+        match self.minor_cold.as_mut() {
+            Some(young) => young.marks.get_mut(&index),
+            None => self.descriptors.get_mut(index),
+        }
+        .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)
+    }
+
+    pub(super) fn mark_binary_lease(
+        &mut self,
+        lease: ValidatedBinaryLease,
+    ) -> Result<(), B5RelocationRejection> {
+        if self.is_young_only() && lease.age == HeapObjectAge::Old {
+            return Ok(());
+        }
+        if core::mem::replace(self.cold_mark_mut(lease.slot_index)?, 1) != 0
+            || lease.slot_index < self.binary_charge_descriptor_start
+            || lease.borrowed_immutable
+        {
+            return Ok(());
+        }
+        fold_binary_lease_charge(
+            lease.generation,
+            lease.retained_words,
+            1,
+            &mut self.binary_vheap,
+        )?;
+        if lease.age == HeapObjectAge::Survivor {
+            fold_binary_lease_charge(
+                BinaryLeaseGeneration::Young,
+                lease.retained_words,
+                1,
+                &mut self.young_binary_survivors,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl B5CollectionPlan {
+    fn prepare_minor(
+        source: &LiveB5Source<'_>,
+        marks: &B5Reachability,
+        retained_direct: &[u8],
+    ) -> Result<Self, B5RelocationRejection> {
+        if source.descriptor.old_capacity != 0
+            && source
+                .descriptor
+                .old_len
+                .checked_add(source.descriptor.young_len)
+                .is_none_or(|required| required > source.descriptor.old_capacity)
+        {
+            return Err(B5BuildRejection::InvalidAllocationLayout.into());
+        }
+        let young = marks
+            .minor_cold
+            .as_ref()
+            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+        let old = DirectCollectionPlan {
+            source_space: DirectSpace::Old,
+            source_start: 0,
+            source_end: 0,
+            destination_by_source_start: Vec::new(),
+            destination_starts: Vec::new(),
+            destination_space: DirectSpace::Old,
+            destination_offset: 0,
+            live_words: source.descriptor.old_len,
+            fragment_words: 0,
+            live_objects: source.core.old_direct_object_count,
+        };
+        let boundary = source.descriptor.young_survivor_words;
+        let young_survivors = DirectCollectionPlan::prepare(
+            source,
+            DirectSpace::Young,
+            0..boundary,
+            &marks.young_object_starts,
+            DirectSpace::Old,
+            source.descriptor.old_len,
+            B5CollectionMode::Minor,
+            false,
+        )?;
+        let mut ordinary = Vec::new();
+        ordinary
+            .try_reserve_exact(marks.young_object_starts.len())
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        ordinary.extend_from_slice(&marks.young_object_starts);
+        for (index, mark) in retained_direct.iter().copied().enumerate() {
+            if mark != 0 {
+                ordinary[index] = 0;
+            }
+        }
+        let young_allocations = DirectCollectionPlan::prepare(
+            source,
+            DirectSpace::Young,
+            boundary..source.descriptor.young_len,
+            &ordinary,
+            DirectSpace::Young,
+            0,
+            B5CollectionMode::Minor,
+            false,
+        )?;
+        let retained_fragments = if retained_direct.is_empty() {
+            None
+        } else {
+            Some(DirectCollectionPlan::prepare(
+                source,
+                DirectSpace::Young,
+                boundary..source.descriptor.young_len,
+                retained_direct,
+                DirectSpace::Young,
+                young_allocations.live_words,
+                B5CollectionMode::Minor,
+                true,
+            )?)
+        };
+        let mut cold = HashMap::new();
+        cold.try_reserve(
+            source
+                .core
+                .young_cold_slots
+                .len()
+                .saturating_add(young.retained.len()),
+        )
+        .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        for &raw_index in &source.core.young_cold_slots {
+            let index = raw_index as usize;
+            let slot = source.slot(index)?;
+            let live = marks.cold_mark(index) != 0;
+            let generation = if live {
+                slot.generation
+            } else {
+                slot.generation.successor().map_err(|_| {
+                    B5RelocationRejection::DescriptorSlotGenerationExhausted {
+                        source_slot: index,
+                        destination_slot: index,
+                    }
+                })?
+            };
+            cold.insert(
+                index,
+                YoungColdDestination {
+                    destination: if live { index } else { COLLECTION_UNMAPPED },
+                    generation,
+                    retained: young.retained.get(&index).copied().unwrap_or(0),
+                },
+            );
+        }
+        for (&index, &retained) in &young.retained {
+            if let std::collections::hash_map::Entry::Vacant(entry) = cold.entry(index) {
+                let slot = source.slot(index)?;
+                if retained != RETAINED_LITERAL_AREA_BINDING
+                    || slot.age != HeapObjectAge::Old
+                    || !matches!(source.core.cold[index].record, ColdRecord::LiteralArea(_))
+                {
+                    return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                }
+                entry.insert(YoungColdDestination {
+                    destination: index,
+                    generation: slot.generation,
+                    retained,
+                });
+            }
+        }
+        Ok(Self {
+            young_survivors,
+            young_allocations,
+            retained_fragments,
+            old,
+            cold: ColdCollectionPlan {
+                minor: Some(cold),
+                destination_by_source_slot: Vec::new(),
+                destination_generations: Vec::new(),
+                record_kinds: Vec::new(),
+            },
+            mode: B5CollectionMode::Minor,
+            literal_release: None,
+            literal_area_forwarding: LiteralAreaForwarding::default(),
+            preserve_old: true,
+            retained_fragment_cold: Vec::new(),
+        })
+    }
+
+    pub(super) fn cold_destination(
+        &self,
+        source: &LiveB5Source<'_>,
+        index: usize,
+    ) -> Result<usize, B5RelocationRejection> {
+        if let Some(young) = &self.cold.minor {
+            if let Some(entry) = young.get(&index) {
+                return (entry.destination != COLLECTION_UNMAPPED)
+                    .then_some(entry.destination)
+                    .ok_or(
+                        B5RelocationRejection::ReachableDescriptorMissingFromCollection {
+                            source_slot: index,
+                        },
+                    );
+            }
+            let slot = source.slot(index)?;
+            return if slot.age == HeapObjectAge::Old && !source.core.cold[index].record.is_vacant()
+            {
+                Ok(index)
+            } else {
+                Err(
+                    B5RelocationRejection::ReachableDescriptorMissingFromCollection {
+                        source_slot: index,
+                    },
+                )
+            };
+        }
+        self.cold
+            .destination_by_source_slot
+            .get(index)
+            .copied()
+            .filter(|mapped| *mapped != COLLECTION_UNMAPPED)
+            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)
+    }
+
+    pub(super) fn cold_generation(
+        &self,
+        source: &LiveB5Source<'_>,
+        index: usize,
+    ) -> Result<DescriptorSlotGeneration, B5RelocationRejection> {
+        if let Some(young) = &self.cold.minor {
+            return young.get(&index).map_or_else(
+                || Ok(source.slot(index)?.generation),
+                |entry| Ok(entry.generation),
+            );
+        }
+        let destination = self.cold_destination(source, index)?;
+        self.cold
+            .destination_generations
+            .get(destination)
+            .copied()
+            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)
+    }
+
+    pub(super) fn retained_cold_mark(&self, index: usize) -> u8 {
+        self.cold.minor.as_ref().map_or_else(
+            || self.retained_fragment_cold.get(index).copied().unwrap_or(0),
+            |young| young.get(&index).map_or(0, |entry| entry.retained),
+        )
+    }
+}
+
 /// Reserve OLD for the selected Young tail at moving allocation boundaries.
 /// In-place Minor callers pass the retained Young extent when Old already
 /// exists, or the selected Young capacity when Minor creates Old for the first
@@ -43,6 +313,59 @@ pub(super) fn direct_tail_fits(descriptor: CanonicalDescriptor, young_end: usize
 }
 
 impl RegionSetOwner {
+    pub(super) fn retarget_collection_trace(
+        &self,
+        source: &LiveB5Source<'_>,
+        roots: &[ExecutionWord],
+        trace: &mut PreparedB5CollectionTrace,
+        mode: B5CollectionMode,
+        fragments: &dyn RegionSetRetainedFragmentSource,
+    ) -> Result<(), B5RelocationRejection> {
+        if trace.mode == mode {
+            return Ok(());
+        }
+        if trace.mode != B5CollectionMode::Minor || mode != B5CollectionMode::Full {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+        let mut excluded = trace.excluded;
+        excluded.young_heap_words_after = excluded
+            .young_heap_words_before
+            .checked_add(excluded.old_heap_words_before)
+            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+        excluded.old_heap_words_after = 0;
+        excluded.young_direct_words_after = excluded
+            .young_direct_words_before
+            .checked_add(excluded.old_direct_words_before)
+            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+        excluded.old_direct_words_after = 0;
+        excluded.young_binary_words_after = excluded
+            .young_binary_words_before
+            .checked_add(excluded.old_binary_words_before)
+            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+        excluded.old_binary_words_after = 0;
+        excluded.promoted_heap_words = 0;
+        let dense_query = trace.reachability.old_object_starts.len() == source.descriptor.old_len
+            && trace.reachability.descriptors.len() == source.descriptor.cold_len;
+        if dense_query {
+            // Demanded exact attribution already visited the complete caller
+            // graph. Removing its sparse Minor facet exposes those same marks.
+            trace.reachability.minor_cold = None;
+        } else {
+            // A genuine failed Minor expands to the required Full graph here.
+            // Build all fallible marks first so refusal retains the old trace.
+            let mut reachability = trace_b5_collection_reachability(source, roots, mode, &[])?;
+            let (direct, cold) =
+                extend_retained_fragment_reachability(source, &mut reachability, fragments)?;
+            trace.reachability = reachability;
+            trace.retained_fragment_starts = direct;
+            trace.retained_fragment_cold = cold;
+        }
+        trace.mode = mode;
+        trace.excluded = excluded;
+        trace.marked_geometry = None;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(super) fn build(
         lease: &SchedulerTermLease,
@@ -408,25 +731,11 @@ impl RegionSetOwner {
                 .set_start(source.descriptor.old_len + offset, start)
                 .expect("the prepared promotion retains its Old reservation");
         }
-        for (index, start) in minor.old_start_updates {
-            source
-                .old
-                .set_start(index, start)
-                .expect("the existing Old object retains its physical start");
-        }
-
         // The candidate Young allocation is already fully initialized. Moving
         // its Vec owner preserves the exact addresses used in staged words.
         core::mem::swap(&mut source.young, &mut replacement.young);
         core::mem::swap(&mut source.marker, &mut replacement.marker);
-        core::mem::swap(
-            &mut source.literal_origins,
-            &mut replacement.literal_origins,
-        );
 
-        for (index, word) in minor.old_word_patches {
-            source.old.words[index] = word;
-        }
         for patch in minor.cold_word_patches {
             let record = &mut source.cold[patch.slot].record;
             match record {
@@ -450,7 +759,14 @@ impl RegionSetOwner {
             );
             if let Some(generation) = update.binary_generation {
                 match &mut source.cold[update.slot].record {
-                    ColdRecord::BinaryLease(record) => record.generation = generation,
+                    ColdRecord::BinaryLease(record) => {
+                        record.generation = generation;
+                        record.policy_credited_words = if record.borrowed_immutable {
+                            0
+                        } else {
+                            record.retained_words()
+                        };
+                    }
                     _ => panic!("binary generation updates retain a binary-bearing record"),
                 }
             }
@@ -484,6 +800,8 @@ impl RegionSetOwner {
         }
         source.descriptor = minor.descriptor;
         source.heap_word_stock = replacement.heap_word_stock;
+        source.physical_binary_stock = replacement.physical_binary_stock;
+        source.old_direct_object_count = replacement.old_direct_object_count;
         source.layout_generation = replacement.layout_generation;
         #[cfg(feature = "test-observability")]
         if let Some(kind) = crate::collection_allocation_observation::active_kind() {
@@ -784,36 +1102,12 @@ impl RegionSetOwner {
     ) -> Result<PreparedB5CollectionAttempt, B5RelocationRejection> {
         faults.check(RelocationFaultPoint::BeforePlanning)?;
         let source = LiveB5Source::open(self)?;
-        let mut minor_roots = Vec::new();
-        let mut minor_private_map_roots = Vec::new();
-        let traced_roots = if mode == B5CollectionMode::Minor {
-            let old_objects = direct_object_count(&source, DirectSpace::Old)?;
-            minor_roots
-                .try_reserve_exact(roots.len().saturating_add(old_objects))
-                .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-            minor_private_map_roots
-                .try_reserve_exact(old_objects)
-                .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-            minor_roots.extend_from_slice(roots);
-            let mut source_index = 0_usize;
-            while source_index < source.descriptor.old_len {
-                let private_map =
-                    DirectMapAllocationView::at(&source, DirectSpace::Old, source_index)?
-                        .is_some_and(|view| view.is_private());
-                if private_map {
-                    minor_private_map_roots.push((DirectSpace::Old, source_index));
-                } else {
-                    minor_roots.push(source.direct_root_word(DirectSpace::Old, source_index)?);
-                }
-                source_index = direct_object_end(&source, DirectSpace::Old, source_index)?;
-            }
-            minor_roots.as_slice()
-        } else {
-            roots
-        };
+        let minor_roots = Vec::new();
+        let minor_private_map_roots = Vec::new();
+        let traced_roots = roots;
         let mut existing_literals = None;
         let mut existing_totals = None;
-        let (reachability, excluded, retained_fragment_starts, retained_fragment_cold) =
+        let (mut reachability, excluded, retained_fragment_starts, retained_fragment_cold) =
             match excluded_selection {
                 None => (
                     trace_b5_collection_reachability(
@@ -909,38 +1203,6 @@ impl RegionSetOwner {
                     )?;
                     let exclusive = checked_reachability_difference(with_excluded, ordinary)?;
 
-                    // Minor collection keeps every old object alive implicitly.
-                    // Add those roots only after attribution so an implicit old
-                    // root cannot erase old-space exclusivity.
-                    if mode == B5CollectionMode::Minor {
-                        extend_b5_reachability(
-                            &source,
-                            &mut reachability,
-                            &mut pending,
-                            &mut cursor,
-                            traversal_bound,
-                            traced_roots[roots.len()..].iter().copied().enumerate().map(
-                                |(index, word)| {
-                                    (word, RelocationWordLocation::Root(roots.len() + index))
-                                },
-                            ),
-                        )?;
-                        extend_b5_private_map_roots(
-                            &source,
-                            &mut reachability,
-                            &mut pending,
-                            &mut cursor,
-                            traversal_bound,
-                            minor_private_map_roots.iter().copied(),
-                        )?;
-                        extend_implicit_old_cold_reachability(
-                            &source,
-                            &mut reachability,
-                            &mut pending,
-                            &mut cursor,
-                            traversal_bound,
-                        )?;
-                    }
                     if matches!(mode, B5CollectionMode::Full | B5CollectionMode::Hibernate) {
                         existing_totals = Some(with_excluded);
                     }
@@ -953,6 +1215,14 @@ impl RegionSetOwner {
                     )
                 }
             };
+        if mode == B5CollectionMode::Minor {
+            enable_minor_cold_marks(
+                &source,
+                &mut reachability,
+                &retained_fragment_cold,
+                fragments,
+            )?;
+        }
         let mut trace = PreparedB5CollectionTrace {
             generation: source.marker().generation(),
             descriptor: source.descriptor,
@@ -980,6 +1250,9 @@ impl RegionSetOwner {
         };
         let totals = match existing_totals.filter(|_| fragments.retained_fragment_count() == 0) {
             Some(totals) => totals,
+            None if mode == B5CollectionMode::Minor => {
+                minor_reachability_totals(&source, &trace.reachability, true)?
+            }
             None => b5_reachability_totals(&source, &trace.reachability, literals.as_ref(), mode)?,
         };
         let geometry = totals.marked_geometry()?;
@@ -992,6 +1265,7 @@ impl RegionSetOwner {
                 mode,
                 &trace.retained_fragment_starts,
                 &trace.retained_fragment_cold,
+                trace.reachability.minor_cold.as_ref(),
             )?,
             destination_young_words: geometry.destination_young_words,
         });
@@ -1025,12 +1299,16 @@ impl RegionSetOwner {
             Some(geometry) => geometry,
             None => {
                 let literals = literal_reachability_marks(source)?;
-                let totals = b5_reachability_totals(
-                    source,
-                    &trace.reachability,
-                    literals.as_ref(),
-                    trace.mode,
-                )?;
+                let totals = if trace.mode == B5CollectionMode::Minor {
+                    minor_reachability_totals(source, &trace.reachability, true)?
+                } else {
+                    b5_reachability_totals(
+                        source,
+                        &trace.reachability,
+                        literals.as_ref(),
+                        trace.mode,
+                    )?
+                };
                 let geometry = totals.marked_geometry()?;
                 trace.marked_geometry = Some(geometry);
                 geometry
@@ -1044,6 +1322,7 @@ impl RegionSetOwner {
                 trace.mode,
                 &trace.retained_fragment_starts,
                 &trace.retained_fragment_cold,
+                trace.reachability.minor_cold.as_ref(),
             )?,
             destination_young_words: geometry.destination_young_words,
         })
@@ -1135,7 +1414,7 @@ impl RegionSetOwner {
                 faults,
             );
         }
-        let expected_binary_vheap = collection.expected_binary_vheap(reachability)?;
+        let expected_binary_vheap = collection.expected_binary_vheap(&source, reachability)?;
         let descriptor_for_layout = (replacement_descriptor != CanonicalDescriptor::default())
             .then_some(replacement_descriptor);
         let plan =
@@ -1208,6 +1487,7 @@ impl RegionSetOwner {
                 mode,
                 &trace.retained_fragment_starts,
                 &trace.retained_fragment_cold,
+                trace.reachability.minor_cold.as_ref(),
             )?)
         } else {
             None
@@ -1295,6 +1575,15 @@ impl RegionSetOwner {
                 cold_references_rewritten: work.cold_references_validated,
                 region_set_allocations_live_before_swap: 2,
                 binary_vheap: expected_binary_vheap,
+                promoted_heap_words: if mode == B5CollectionMode::Minor {
+                    trace
+                        .marked_geometry
+                        .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?
+                        .ordinary_heap_words
+                        .young_survivor_words
+                } else {
+                    0
+                },
                 promoted_binary_words: if mode == B5CollectionMode::Minor {
                     reachability.young_binary_survivors.young_words
                 } else {
@@ -1329,7 +1618,8 @@ impl RegionSetOwner {
             replacement.old_capacity == source.descriptor.old_capacity
                 || source.descriptor.old_capacity == 0
         );
-        let expected_binary_vheap = collection.expected_binary_vheap(&trace.reachability)?;
+        let expected_binary_vheap =
+            collection.expected_binary_vheap(source, &trace.reachability)?;
 
         let young_len = collection.destination_live_words(DirectSpace::Young)?;
         let promoted_words_len = collection.young_survivors.live_words;
@@ -1423,41 +1713,6 @@ impl RegionSetOwner {
             .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
         promoted_starts.extend_from_slice(&collection.young_survivors.destination_starts);
 
-        let mut old_start_updates = Vec::new();
-        for (index, start) in collection
-            .old
-            .destination_starts
-            .iter()
-            .copied()
-            .enumerate()
-        {
-            if start != source.start_metadata(DirectSpace::Old, index)? {
-                old_start_updates
-                    .try_reserve(1)
-                    .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-                old_start_updates.push((index, start));
-            }
-        }
-
-        let mut old_word_patches = Vec::new();
-        Self::rewrite_collected_direct_words(
-            source,
-            &collection.old,
-            collection,
-            &mut draft,
-            faults,
-            &mut work,
-            |index, word| {
-                if word.raw() != source.word(DirectSpace::Old, index)?.raw() {
-                    old_word_patches
-                        .try_reserve(1)
-                        .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-                    old_word_patches.push((index, word));
-                }
-                Ok(())
-            },
-        )?;
-
         let PreparedB5MinorColdPatches {
             word_patches: cold_word_patches,
             slot_updates,
@@ -1501,7 +1756,14 @@ impl RegionSetOwner {
             B5CollectionMode::Minor,
             &trace.retained_fragment_starts,
             &trace.retained_fragment_cold,
+            trace.reachability.minor_cold.as_ref(),
         )?;
+        draft.core_mut().physical_binary_stock = expected_binary_vheap;
+        draft.core_mut().old_direct_object_count = source
+            .core
+            .old_direct_object_count
+            .checked_add(collection.young_survivors.live_objects)
+            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
         let candidate = draft.publish_with_heap_word_stock(candidate_stock);
         let retained_fragment_spans =
             prepare_retained_fragment_remaps(source, &candidate, collection, fragments)?;
@@ -1527,18 +1789,22 @@ impl RegionSetOwner {
                         .map_or(0, |plan| plan.live_words),
                 reachable_old_objects: collection.old.live_objects,
                 reachable_old_words: collection.old.live_words,
-                reachable_descriptors: collection
-                    .cold
-                    .record_kinds
-                    .iter()
-                    .filter(|kind| **kind != DescriptorRecordKind::Vacant)
-                    .count(),
+                reachable_descriptors: source
+                    .core
+                    .cold_occupied
+                    .checked_sub(dead_slots.len())
+                    .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
                 roots_rewritten: roots.len(),
                 interior_words_rewritten: work.interior_words_rewritten,
                 direct_references_rewritten: work.direct_references_rewritten,
                 cold_references_rewritten: work.cold_references_validated,
                 region_set_allocations_live_before_swap: 2,
                 binary_vheap: expected_binary_vheap,
+                promoted_heap_words: trace
+                    .marked_geometry
+                    .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?
+                    .ordinary_heap_words
+                    .young_survivor_words,
                 promoted_binary_words: trace.reachability.young_binary_survivors.young_words,
                 excluded: trace.excluded,
             },
@@ -1547,8 +1813,6 @@ impl RegionSetOwner {
                 descriptor: replacement,
                 promoted_words,
                 promoted_starts,
-                old_start_updates,
-                old_word_patches,
                 cold_word_patches,
                 slot_updates,
                 dead_slots,
@@ -1673,7 +1937,12 @@ impl RegionSetOwner {
                         | B5FamilyAdmission::DirectFlatMap
                         | B5FamilyAdmission::DirectHamt => None,
                         B5FamilyAdmission::DirectBinaryWindow => {
-                            Some(source.validate_binary_window(space, source_index, header)?)
+                            Some(source.validate_collection_binary_window(
+                                space,
+                                source_index,
+                                header,
+                                collection.mode == B5CollectionMode::Minor,
+                            )?)
                         }
                         B5FamilyAdmission::ResidentDescriptor(descriptor) => {
                             return Err(B5RelocationRejection::DirectFamilyRequiresDescriptor {
@@ -1697,14 +1966,21 @@ impl RegionSetOwner {
                     })?;
                     for field_index in source_index + 1..end {
                         let rewritten_word = if let Some(window) = binary {
-                            collected_binary_window_word(
-                                source,
-                                space,
-                                source_index,
-                                field_index,
-                                window,
-                                collection,
-                            )?
+                            match window {
+                                CollectionBinaryWindow::RetainedOld { .. } => {
+                                    source.word(space, field_index)?
+                                }
+                                CollectionBinaryWindow::Projected(window) => {
+                                    collected_binary_window_word(
+                                        source,
+                                        space,
+                                        source_index,
+                                        field_index,
+                                        window,
+                                        collection,
+                                    )?
+                                }
+                            }
                         } else if family == TermFamily::FlatMap && field_index == source_index + 1 {
                             source.word(space, field_index)?
                         } else {
@@ -1742,7 +2018,13 @@ impl RegionSetOwner {
                             }
                         })?;
                     }
-                    if binary.and_then(|window| window.lease).is_some() {
+                    if matches!(
+                        binary,
+                        Some(CollectionBinaryWindow::Projected(ValidatedBinaryWindow {
+                            lease: Some(_),
+                            ..
+                        }))
+                    ) {
                         work.cold_references_validated = work
                             .cold_references_validated
                             .checked_add(1)
@@ -1780,20 +2062,16 @@ impl RegionSetOwner {
             .try_reserve_exact(source.core.young_cold_slots.len())
             .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
         let mut prepare_slot = |index: usize| -> Result<(), B5RelocationRejection> {
-            let mapped = collection
+            let entry = collection
                 .cold
-                .destination_by_source_slot
-                .get(index)
-                .copied()
+                .minor
+                .as_ref()
+                .and_then(|entries| entries.get(&index))
                 .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+            let mapped = entry.destination;
             let (slot, plan, record) = source.record_pointer(index)?;
             if mapped == COLLECTION_UNMAPPED {
-                let generation = collection
-                    .cold
-                    .destination_generations
-                    .get(index)
-                    .copied()
-                    .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+                let generation = entry.generation;
                 dead_slots.push((index, generation));
                 return Ok(());
             }
@@ -1909,6 +2187,12 @@ impl RegionSetOwner {
             let binary_generation_changed = match (record, binary_generation) {
                 (ColdRecord::BinaryLease(record), Some(generation)) => {
                     record.generation != generation
+                        || record.policy_credited_words
+                            != if record.borrowed_immutable {
+                                0
+                            } else {
+                                record.retained_words()
+                            }
                 }
                 (_, None) => false,
                 _ => unreachable!("binary generation updates retain a binary-bearing record"),
@@ -1927,16 +2211,8 @@ impl RegionSetOwner {
             Ok(())
         };
 
-        // A real young index makes the young promotion/death pass independent of
-        // the Old directory extent. Old records are then visited for conservative
-        // tracing and the field patches required by unread-literal grafts.
         for &raw_index in &source.core.young_cold_slots {
             prepare_slot(raw_index as usize)?;
-        }
-        for (index, slot) in source.core.cold.iter().enumerate() {
-            if slot.age == HeapObjectAge::Old && !slot.record.is_vacant() {
-                prepare_slot(index)?;
-            }
         }
         Ok(PreparedB5MinorColdPatches {
             word_patches: cold_word_patches,
@@ -2025,6 +2301,23 @@ fn trace_b5_collection_reachability(
     mode: B5CollectionMode,
     private_map_roots: &[(DirectSpace, usize)],
 ) -> Result<B5Reachability, B5RelocationRejection> {
+    if mode == B5CollectionMode::Minor {
+        let (mut marks, mut pending, bound) = new_young_reachability_trace(source, roots.len())?;
+        let mut cursor = 0;
+        extend_b5_reachability(
+            source,
+            &mut marks,
+            &mut pending,
+            &mut cursor,
+            bound,
+            roots
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(index, word)| (word, RelocationWordLocation::Root(index))),
+        )?;
+        return Ok(marks);
+    }
     trace_b5_reachability_inner(source, roots, 0, mode, Some(private_map_roots))
 }
 
@@ -2051,10 +2344,12 @@ fn extend_retained_fragment_reachability(
         .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
     direct_marks.resize(source.descriptor.young_len, 0);
     let mut cold_marks = Vec::new();
-    cold_marks
-        .try_reserve_exact(source.descriptor.cold_len)
-        .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-    cold_marks.resize(source.descriptor.cold_len, 0);
+    if !reachability.is_young_only() {
+        cold_marks
+            .try_reserve_exact(source.descriptor.cold_len)
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        cold_marks.resize(source.descriptor.cold_len, 0);
+    }
     let mut public_roots = Vec::new();
     let mut private_roots = Vec::new();
     let mut cold_roots = Vec::new();
@@ -2095,7 +2390,21 @@ fn extend_retained_fragment_reachability(
                         }
                     }
                     literal_area_scan::FragmentAllocation::Cold { index, record } => {
-                        if core::mem::replace(&mut cold_marks[index], 1) != 0 {
+                        let retained_mark = if matches!(record, ColdRecord::LiteralArea(_)) {
+                            RETAINED_LITERAL_AREA_BINDING
+                        } else {
+                            1
+                        };
+                        let duplicate = if let Some(young) = reachability.minor_cold.as_mut() {
+                            young
+                                .retained
+                                .try_reserve(1)
+                                .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+                            young.retained.insert(index, retained_mark).is_some()
+                        } else {
+                            core::mem::replace(&mut cold_marks[index], retained_mark) != 0
+                        };
+                        if duplicate {
                             return Err(B5RelocationRejection::CandidateReachabilityMismatch);
                         }
                         if matches!(record, ColdRecord::LiteralArea(_)) {
@@ -2104,8 +2413,11 @@ fn extend_retained_fragment_reachability(
                             // Age this opaque support record like ordinary heap
                             // storage, without entering its immutable payload or
                             // reclassifying the original Fragment placement.
-                            cold_marks[index] = RETAINED_LITERAL_AREA_BINDING;
-                            reachability.descriptors[index] = 1;
+                            if !reachability.is_young_only()
+                                || source.slot(index)?.age != HeapObjectAge::Old
+                            {
+                                *reachability.cold_mark_mut(index)? = 1;
+                            }
                             return Ok(());
                         }
                         if source.slot(index)?.age != HeapObjectAge::Fresh {
@@ -2126,7 +2438,11 @@ fn extend_retained_fragment_reachability(
         .checked_add(private_roots.len())
         .and_then(|count| count.checked_add(cold_roots.len()))
         .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-    let traversal_bound = b5_trace_traversal_bound(source, root_bound)?;
+    let traversal_bound = if reachability.is_young_only() {
+        young_trace_traversal_bound(source, root_bound)?
+    } else {
+        b5_trace_traversal_bound(source, root_bound)?
+    };
     let allocator = capture_allocator();
     let mut pending = BuildVec::new_in(allocator.clone());
     pending
@@ -2315,7 +2631,7 @@ fn extend_cold_collection_roots(
     placement: Option<HeapObjectPlacement>,
 ) -> Result<(), B5RelocationRejection> {
     for index in roots {
-        if reachability.descriptors[index] != 0 {
+        if reachability.cold_mark(index) != 0 {
             continue;
         }
         let Some(root) = source.cold_collection_root(index, age, placement)? else {
@@ -2330,14 +2646,9 @@ fn extend_cold_collection_roots(
                 traversal_bound,
                 [(word, RelocationWordLocation::Root(0))],
             )?,
-            ImplicitOldColdRoot::BinaryLease(lease) => mark_reachable_binary_lease(
-                lease,
-                &mut reachability.descriptors,
-                &mut reachability.binary_vheap,
-                &mut reachability.young_binary_survivors,
-            )?,
+            ImplicitOldColdRoot::BinaryLease(lease) => reachability.mark_binary_lease(lease)?,
             ImplicitOldColdRoot::LiteralArea => {
-                reachability.descriptors[index] = 1;
+                *reachability.cold_mark_mut(index)? = 1;
             }
         }
     }
@@ -2358,11 +2669,349 @@ fn new_b5_reachability_trace(
         young_object_starts: zeroed_trace_marks(source.descriptor.young_len, allocator.clone())?,
         old_object_starts: zeroed_trace_marks(source.descriptor.old_len, allocator.clone())?,
         descriptors: zeroed_trace_marks(source.descriptor.cold_len, allocator.clone())?,
+        minor_cold: None,
         binary_charge_descriptor_start: 0,
         binary_vheap: B5BinaryVHeapScan::default(),
         young_binary_survivors: B5BinaryVHeapScan::default(),
+        binary_policy_credit: [0; 2],
     };
     Ok((reachability, pending, traversal_bound))
+}
+
+fn new_young_reachability_trace(
+    source: &LiveB5Source<'_>,
+    root_bound: usize,
+) -> Result<PreparedB5ReachabilityTrace, B5RelocationRejection> {
+    let mut cold = YoungColdMarks::default();
+    cold.marks
+        .try_reserve(source.core.young_cold_slots.len())
+        .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+    let mut traversal_bound = root_bound
+        .checked_add(source.descriptor.young_len)
+        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+    for &raw_index in &source.core.young_cold_slots {
+        let index = raw_index as usize;
+        let (slot, _, record) = source.record_pointer(index)?;
+        if slot.age == HeapObjectAge::Old
+            || record.is_vacant()
+            || cold.marks.insert(index, 0).is_some()
+        {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+        let children = match record {
+            ColdRecord::Fun(value) => value.children.len(),
+            ColdRecord::FlatMap(value) => value.children.len(),
+            ColdRecord::NativeRecord(value) => value.children.len(),
+            ColdRecord::MatchContext(_) => 1,
+            _ => 0,
+        };
+        traversal_bound = traversal_bound
+            .checked_add(children)
+            .and_then(|n| n.checked_add(1))
+            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+    }
+    let allocator = capture_allocator();
+    let mut pending = BuildVec::new_in(allocator.clone());
+    pending
+        .try_reserve_exact(traversal_bound)
+        .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+    Ok((
+        B5Reachability {
+            young_object_starts: zeroed_trace_marks(
+                source.descriptor.young_len,
+                allocator.clone(),
+            )?,
+            old_object_starts: BuildVec::new_in(allocator.clone()),
+            descriptors: BuildVec::new_in(allocator),
+            minor_cold: Some(cold),
+            binary_charge_descriptor_start: 0,
+            binary_vheap: B5BinaryVHeapScan::default(),
+            young_binary_survivors: B5BinaryVHeapScan::default(),
+            binary_policy_credit: [0; 2],
+        },
+        pending,
+        traversal_bound,
+    ))
+}
+
+fn enable_minor_cold_marks(
+    source: &LiveB5Source<'_>,
+    marks: &mut B5Reachability,
+    retained: &[u8],
+    fragments: &dyn RegionSetRetainedFragmentSource,
+) -> Result<(), B5RelocationRejection> {
+    if marks.minor_cold.is_some() {
+        return Ok(());
+    }
+    let mut young = YoungColdMarks::default();
+    young
+        .marks
+        .try_reserve(source.core.young_cold_slots.len())
+        .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+    for &index in &source.core.young_cold_slots {
+        young
+            .marks
+            .insert(index as usize, marks.descriptors[index as usize]);
+    }
+    for ordinal in 0..fragments.retained_fragment_count() {
+        let span = fragments
+            .retained_fragment_span(ordinal)
+            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+        young
+            .retained
+            .try_reserve(span.cold_loci().len())
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        for &(index, generation) in span.cold_loci() {
+            if source.slot(index)?.generation != generation {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            }
+            let mark = retained
+                .get(index)
+                .copied()
+                .filter(|mark| *mark != 0)
+                .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+            young.retained.insert(index, mark);
+        }
+    }
+    marks.minor_cold = Some(young);
+    Ok(())
+}
+
+fn young_trace_traversal_bound(
+    source: &LiveB5Source<'_>,
+    root_count: usize,
+) -> Result<usize, B5RelocationRejection> {
+    let mut bound = root_count
+        .checked_add(source.descriptor.young_len)
+        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+    for &index in &source.core.young_cold_slots {
+        let (_, _, record) = source.record_pointer(index as usize)?;
+        let children = match record {
+            ColdRecord::Fun(value) => value.children.len(),
+            ColdRecord::FlatMap(value) => value.children.len(),
+            ColdRecord::NativeRecord(value) => value.children.len(),
+            ColdRecord::MatchContext(_) => 1,
+            _ => 0,
+        };
+        bound = bound
+            .checked_add(children)
+            .and_then(|n| n.checked_add(1))
+            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+    }
+    Ok(bound)
+}
+
+/// Qualify the fast attribution domain from this unchanged owner and actual
+/// carrier receipts. Placement tags and an attached count alone prove nothing.
+fn has_young_fragment_envelope(
+    source: &LiveB5Source<'_>,
+    roots: &[ExecutionWord],
+    selection: RegionSetCollectionRootSelection<'_>,
+    fragments: &dyn RegionSetRetainedFragmentSource,
+) -> Result<bool, B5RelocationRejection> {
+    let RegionSetCollectionRootSelection::Placements(placements) = selection else {
+        return Ok(false);
+    };
+    let attached = fragments.attached_fragment_count();
+    if attached.is_none()
+        && placements
+            .iter()
+            .any(|placement| *placement == RegionSetHeapRootPlacement::OnHeapFragment)
+    {
+        return Ok(false);
+    }
+    let count = attached.unwrap_or_else(|| fragments.retained_fragment_count());
+    let span_at = |index| {
+        if attached.is_some() {
+            fragments.attached_fragment_span(index)
+        } else {
+            fragments.retained_fragment_span(index)
+        }
+    };
+    let mut direct = Vec::new();
+    direct
+        .try_reserve_exact(source.descriptor.young_len)
+        .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+    direct.resize(source.descriptor.young_len, 0_u8);
+    let mut cold = HashSet::new();
+    for ordinal in 0..count {
+        let span = span_at(ordinal).ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+        cold.try_reserve(span.cold_loci().len())
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        literal_area_scan::visit_fragment_allocations(
+            source,
+            span,
+            |error| error,
+            |allocation| {
+                match allocation {
+                    literal_area_scan::FragmentAllocation::Direct { start, .. } => {
+                        direct[start] = 1;
+                    }
+                    literal_area_scan::FragmentAllocation::Cold { index, record } => {
+                        let slot = source.slot(index)?;
+                        if !matches!(record, ColdRecord::LiteralArea(_))
+                            && slot.age != HeapObjectAge::Fresh
+                        {
+                            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                        }
+                        cold.insert(index);
+                    }
+                }
+                Ok(())
+            },
+        )?;
+    }
+    let member = |word, location| -> Result<bool, B5RelocationRejection> {
+        match word
+            .decode()
+            .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })?
+        {
+            DecodedExecutionWord::Direct(reference) => {
+                let coordinate = source.direct_allocation_coordinate(reference, location)?;
+                Ok(coordinate.space == DirectSpace::Young
+                    && direct[coordinate.index] != 0
+                    && !coordinate.metadata.private_map_allocation)
+            }
+            DecodedExecutionWord::External(reference) => {
+                let index = (reference.owner_slot() - 1) as usize;
+                let (slot, plan, _) = source.record_pointer(index)?;
+                if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
+                    source.literal_area_binding(reference, location)?;
+                    return Ok(true);
+                }
+                Ok(reference.kind() == ExternalKind::Boxed
+                    && reference.word_offset() == 0
+                    && slot.age == HeapObjectAge::Fresh
+                    && slot.placement == HeapObjectPlacement::Fragment
+                    && cold.contains(&index)
+                    && !matches!(
+                        plan.kind,
+                        DescriptorRecordKind::Vacant | DescriptorRecordKind::ResidentBinaryLease
+                    ))
+            }
+            _ => Ok(true),
+        }
+    };
+    for (index, word) in roots.iter().copied().enumerate() {
+        if placements[index] != RegionSetHeapRootPlacement::Ordinary
+            && !member(word, RelocationWordLocation::Root(index))?
+        {
+            return Ok(false);
+        }
+    }
+    let mut closed = true;
+    for ordinal in 0..count {
+        let span = span_at(ordinal).ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+        literal_area_scan::visit_fragment_allocations(
+            source,
+            span,
+            |error| error,
+            |allocation| {
+                match allocation {
+                    literal_area_scan::FragmentAllocation::Direct {
+                        start,
+                        end,
+                        metadata,
+                    } => {
+                        if metadata.shape == DirectStartShape::Boxed {
+                            if let Ok(ObjectStorageControl::Header(header)) =
+                                source.word(DirectSpace::Young, start)?.decode_control()
+                            {
+                                if matches!(
+                                    header.kind(),
+                                    ObjectKind::Binary | ObjectKind::BitBinary
+                                ) {
+                                    match source.validate_collection_binary_window(
+                                        DirectSpace::Young,
+                                        start,
+                                        header,
+                                        true,
+                                    )? {
+                                        CollectionBinaryWindow::RetainedOld { .. } => {
+                                            closed = false;
+                                        }
+                                        CollectionBinaryWindow::Projected(window) => {
+                                            if let Some(lease) = window.lease {
+                                                closed &= cold.contains(&lease.slot_index);
+                                            }
+                                        }
+                                    }
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        literal_area_scan::visit_direct_allocation_fields(
+                            source,
+                            DirectSpace::Young,
+                            start,
+                            end,
+                            |field| {
+                                match field {
+                                    DirectMapAllocationField::PublicValue { location, value } => {
+                                        closed &= member(value, location)?;
+                                    }
+                                    DirectMapAllocationField::PrivateMapLink {
+                                        location,
+                                        target,
+                                    } => match target {
+                                        DirectMapAllocationLink::Process {
+                                            space, start, ..
+                                        } => {
+                                            closed &= space == DirectSpace::Young
+                                                && direct.get(start).is_some_and(|mark| *mark != 0);
+                                        }
+                                        DirectMapAllocationLink::LiteralArea {
+                                            reference,
+                                            generation,
+                                            kind,
+                                        } => {
+                                            let (slot, _) = source.literal_area_map_binding(
+                                                reference, kind, location,
+                                            )?;
+                                            if slot.generation != generation {
+                                                return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+                                            }
+                                        }
+                                    },
+                                }
+                                Ok(())
+                            },
+                        )?;
+                    }
+                    literal_area_scan::FragmentAllocation::Cold { index, record } => {
+                        if matches!(record, ColdRecord::LiteralArea(_)) {
+                            return Ok(());
+                        }
+                        RegionSetOwner::visit_unread_descriptor_fields(
+                            source,
+                            index,
+                            |_, fields| {
+                                for (child, &word) in fields.iter().enumerate() {
+                                    let one_based_slot =
+                                        NonZeroU32::new(u32::try_from(index + 1).map_err(
+                                            |_| FragmentHeapCopyRejection::InvalidReference,
+                                        )?)
+                                        .unwrap();
+                                    closed &= member(
+                                        word,
+                                        RelocationWordLocation::DescriptorChild {
+                                            one_based_slot,
+                                            index: child,
+                                        },
+                                    )
+                                    .map_err(map_fragment_relocation_rejection)?;
+                                }
+                                Ok(())
+                            },
+                        )
+                        .map_err(|_| B5RelocationRejection::CandidateReachabilityMismatch)?;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+    }
+    Ok(closed)
 }
 
 #[derive(Default)]
@@ -3598,7 +4247,19 @@ pub(super) fn direct_object_heap_words(
             _ => return Err(B5RelocationRejection::CandidateReachabilityMismatch),
         };
         if matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) {
-            source.validate_binary_window(space, index, header)?;
+            source.validate_collection_binary_window(
+                space,
+                index,
+                header,
+                space == DirectSpace::Young,
+            )?;
+            let mode = source.word(space, index + 1)?.raw();
+            if matches!(
+                mode,
+                BINARY_WINDOW_MATCH_BACKING | BINARY_WINDOW_MATCH_INLINE
+            ) {
+                return Ok(0);
+            }
             words = words
                 .checked_sub(1)
                 .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
@@ -3720,6 +4381,26 @@ pub(super) fn rewrite_relocated_direct_map_field(
         DirectMapAllocationField::PrivateMapLink { location, target } => {
             let (pointer, kind) = match target {
                 DirectMapAllocationLink::Process { space, start, kind } => {
+                    if collection.mode == B5CollectionMode::Minor && space == DirectSpace::Old {
+                        let metadata = source.start_metadata(space, start)?;
+                        let expected = match kind {
+                            DirectMapAllocationKind::Leaf => DirectStartShape::Cons,
+                            _ => DirectStartShape::Boxed,
+                        };
+                        if !metadata.private_map_allocation || metadata.shape != expected {
+                            return Err(B5RelocationRejection::PrivateDescriptorEscaped {
+                                location,
+                            });
+                        }
+                        return ExecutionWord::direct(
+                            destination_direct_pointer(source.core, space, start)?,
+                            direct_kind_for_map_allocation(kind),
+                        )
+                        .map(ObjectStorageWord::execution)
+                        .map_err(|error| {
+                            B5RelocationRejection::InvalidExecutionWord { location, error }
+                        });
+                    }
                     let target_view = DirectMapAllocationView::at(source, space, start)?
                         .filter(|view| view.is_private() && view.kind() == kind)
                         .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
@@ -3891,17 +4572,7 @@ fn rewrite_collected_direct_map_field(
                             direct_kind_for_map_allocation(kind),
                         )
                     } else {
-                        let destination_index = collection
-                            .cold
-                            .destination_by_source_slot
-                            .get(source_slot)
-                            .copied()
-                            .filter(|index| *index != COLLECTION_UNMAPPED)
-                            .ok_or(
-                                B5RelocationRejection::ReachableDescriptorMissingFromCollection {
-                                    source_slot,
-                                },
-                            )?;
+                        let destination_index = collection.cold_destination(source, source_slot)?;
                         let one_based = u32::try_from(
                             destination_index
                                 .checked_add(1)
@@ -4025,6 +4696,9 @@ fn b5_reachability_totals(
     literal_marks: Option<&B5Reachability>,
     mode: B5CollectionMode,
 ) -> Result<B5ReachabilityTotals, B5RelocationRejection> {
+    if reachability.is_young_only() {
+        return minor_reachability_totals(source, reachability, false);
+    }
     if source.descriptor.young_survivor_words > source.descriptor.young_len {
         return Err(B5RelocationRejection::CandidateReachabilityMismatch);
     }
@@ -4089,12 +4763,95 @@ fn b5_reachability_totals(
     Ok(totals)
 }
 
+fn minor_reachability_totals(
+    source: &LiveB5Source<'_>,
+    marks: &B5Reachability,
+    retain_old: bool,
+) -> Result<B5ReachabilityTotals, B5RelocationRejection> {
+    let mut totals = B5ReachabilityTotals::default();
+    if retain_old {
+        totals.old_direct_words = source.descriptor.old_len;
+        totals.marked_heap_words.old_words = source.core.heap_word_stock.old_words;
+        totals.binary_vheap.old_words = source.core.physical_binary_stock.old_words;
+        totals.binary_vheap.old_leases = source.core.physical_binary_stock.old_leases;
+    }
+    let mut index = 0;
+    while index < source.descriptor.young_len {
+        let end = direct_object_end(source, DirectSpace::Young, index)?;
+        if marks.young_object_starts[index] != 0 {
+            let survivor = index < source.descriptor.young_survivor_words;
+            let age = if survivor {
+                HeapObjectAge::Survivor
+            } else {
+                HeapObjectAge::Fresh
+            };
+            totals.young_direct_words = totals
+                .young_direct_words
+                .checked_add(end - index)
+                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+            if survivor {
+                totals.young_survivor_direct_words = totals
+                    .young_survivor_direct_words
+                    .checked_add(end - index)
+                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+            } else {
+                totals.destination_young_words = totals
+                    .destination_young_words
+                    .checked_add(end - index)
+                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+            }
+            totals.marked_heap_words.include_cold(
+                age,
+                source.start_metadata(DirectSpace::Young, index)?.placement,
+                direct_object_heap_words(source, DirectSpace::Young, index, end)?,
+            )?;
+        }
+        index = end;
+    }
+    for &raw_index in &source.core.young_cold_slots {
+        let index = raw_index as usize;
+        if marks.cold_mark(index) == 0 {
+            continue;
+        }
+        let (slot, _, record) = source.record_pointer(index)?;
+        let words = record.ordinary_heap_words()?;
+        if words != 0 {
+            totals
+                .marked_heap_words
+                .include_cold(slot.age, slot.placement, words)?;
+        }
+        if let ColdRecord::BinaryLease(lease) = record {
+            if !lease.borrowed_immutable {
+                fold_binary_lease_charge(
+                    lease.generation,
+                    lease.retained_words(),
+                    1,
+                    &mut totals.binary_vheap,
+                )?;
+                if slot.age == HeapObjectAge::Survivor {
+                    fold_binary_lease_charge(
+                        BinaryLeaseGeneration::Young,
+                        lease.retained_words(),
+                        1,
+                        &mut totals.young_binary_survivors,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(totals)
+}
+
 fn retained_semantic_fragment_words(
     source: &LiveB5Source<'_>,
     direct_marks: &[u8],
     cold_marks: &[u8],
+    minor: Option<&YoungColdMarks>,
 ) -> Result<(usize, usize), B5RelocationRejection> {
-    if direct_marks.is_empty() && cold_marks.is_empty() {
+    if direct_marks.is_empty()
+        && cold_marks.is_empty()
+        && minor.is_none_or(|marks| marks.retained.is_empty())
+    {
         return Ok((0, 0));
     }
     let literals = literal_reachability_marks(source)?;
@@ -4118,14 +4875,30 @@ fn retained_semantic_fragment_words(
         }
         index = end;
     }
-    let cold = reachable_cold_heap_words(source, cold_marks, literals.as_ref())?;
+    let cold_words = if let Some(minor) = minor {
+        let mut words = 0_usize;
+        for (&index, &mark) in &minor.retained {
+            if mark == RETAINED_LITERAL_AREA_BINDING {
+                continue;
+            }
+            let (slot, _, record) = source.record_pointer(index)?;
+            if slot.age != HeapObjectAge::Fresh || slot.placement != HeapObjectPlacement::Fragment {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            }
+            words = words
+                .checked_add(record.ordinary_heap_words()?)
+                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+        }
+        words
+    } else {
+        reachable_cold_heap_words(source, cold_marks, literals.as_ref())?
+            .marked_heap_words
+            .young_fragment_words
+    };
     let marked = direct_words
-        .checked_add(cold.marked_heap_words.young_fragment_words)
+        .checked_add(cold_words)
         .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-    let ordinary = marked
-        .checked_sub(cold.native_record_heap_words.young_fragment_words)
-        .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
-    Ok((marked, ordinary))
+    Ok((marked, marked))
 }
 
 fn collection_stock_with_retained_fragments(
@@ -4134,9 +4907,10 @@ fn collection_stock_with_retained_fragments(
     mode: B5CollectionMode,
     direct_marks: &[u8],
     cold_marks: &[u8],
+    minor: Option<&YoungColdMarks>,
 ) -> Result<RegionSetHeapWordObservation, B5RelocationRejection> {
     let mut stock = geometry.ordinary_heap_words.after_collection(mode)?;
-    let (_, retained) = retained_semantic_fragment_words(source, direct_marks, cold_marks)?;
+    let (_, retained) = retained_semantic_fragment_words(source, direct_marks, cold_marks, minor)?;
     stock.young_fragment_words = retained;
     if mode != B5CollectionMode::Preserve {
         stock.young_survivor_words = stock
@@ -4153,9 +4927,10 @@ fn marked_words_after_with_retained(
     mode: B5CollectionMode,
     direct_marks: &[u8],
     cold_marks: &[u8],
+    minor: Option<&YoungColdMarks>,
 ) -> Result<RegionSetHeapWordObservation, B5RelocationRejection> {
     let mut words = geometry.marked_heap_words.after_collection(mode)?;
-    let (retained, _) = retained_semantic_fragment_words(source, direct_marks, cold_marks)?;
+    let (retained, _) = retained_semantic_fragment_words(source, direct_marks, cold_marks, minor)?;
     words.young_fragment_words = retained;
     if mode != B5CollectionMode::Preserve {
         words.young_survivor_words = words
@@ -4694,8 +5469,15 @@ impl B5CollectionPlan {
 
     fn expected_binary_vheap(
         &self,
+        source: &LiveB5Source<'_>,
         reachability: &B5Reachability,
     ) -> Result<B5BinaryVHeapScan, B5RelocationRejection> {
+        if self.mode == B5CollectionMode::Minor {
+            let totals = minor_reachability_totals(source, reachability, true)?;
+            return totals
+                .binary_vheap
+                .after_collection(self.mode, totals.young_binary_survivors);
+        }
         match &self.literal_release {
             Some(release) => Ok(release.binary_vheap),
             None => reachability
@@ -4719,6 +5501,12 @@ impl B5CollectionPlan {
         faults: &RelocationFaultSelector,
     ) -> Result<Self, B5RelocationRejection> {
         faults.check(RelocationFaultPoint::BeforeCollectionPlan)?;
+        if mode == B5CollectionMode::Minor {
+            if released_area.is_some() {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            }
+            return Self::prepare_minor(source, reachability, retained_fragment_starts);
+        }
         let release = released_area
             .map(|released| LiteralReleaseSelection::prepare(source, reachability, released))
             .transpose()?;
@@ -4954,6 +5742,7 @@ impl B5CollectionPlan {
             retained_fragments,
             old,
             cold: ColdCollectionPlan {
+                minor: None,
                 destination_by_source_slot,
                 destination_generations,
                 record_kinds,
@@ -5049,7 +5838,11 @@ impl B5CollectionPlan {
     ) -> Result<CanonicalDescriptor, B5RelocationRejection> {
         let young_len = self.destination_live_words(DirectSpace::Young)?;
         let old_len = self.destination_live_words(DirectSpace::Old)?;
-        let cold_len = self.cold.record_kinds.len();
+        let cold_len = if self.mode == B5CollectionMode::Minor {
+            source.descriptor.cold_len
+        } else {
+            self.cold.record_kinds.len()
+        };
         let empty = young_len == 0 && old_len == 0 && cold_len == 0;
         if self.mode != B5CollectionMode::Preserve
             && empty
@@ -5155,9 +5948,7 @@ impl B5CollectionPlan {
         source_index: usize,
         source: HeapObjectAge,
     ) -> HeapObjectAge {
-        if self.retained_fragment_cold.get(source_index).copied()
-            == Some(RETAINED_LITERAL_AREA_BINDING)
-        {
+        if self.retained_cold_mark(source_index) == RETAINED_LITERAL_AREA_BINDING {
             // Only the typed literal binding gate can admit this mark. Its
             // immutable external graph has no Young process children. Follow
             // ordinary heap aging so a grafted head and binding stay co-aged.
@@ -5166,11 +5957,7 @@ impl B5CollectionPlan {
             } else {
                 source.after_collection(self.mode)
             }
-        } else if self
-            .retained_fragment_cold
-            .get(source_index)
-            .is_some_and(|mark| *mark != 0)
-        {
+        } else if self.retained_cold_mark(source_index) != 0 {
             HeapObjectAge::Fresh
         } else if self.releases_cold(source_index) {
             HeapObjectAge::Old
@@ -5184,11 +5971,7 @@ impl B5CollectionPlan {
         source_index: usize,
         source: HeapObjectPlacement,
     ) -> HeapObjectPlacement {
-        if self
-            .retained_fragment_cold
-            .get(source_index)
-            .is_some_and(|mark| *mark != 0)
-        {
+        if self.retained_cold_mark(source_index) != 0 {
             HeapObjectPlacement::Fragment
         } else {
             source.after_collection(self.mode)
@@ -5232,63 +6015,7 @@ impl LiteralReleaseSelection {
             }
         }
         let mut binary_vheap = reachability.binary_vheap;
-        for entry in source.literal_origins {
-            if !entry.origin.matches_literal_area(released) {
-                continue;
-            }
-            let location = RelocationWordLocation::Root(0);
-            match entry
-                .word
-                .decode()
-                .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })?
-            {
-                DecodedExecutionWord::Direct(reference) => {
-                    let (space, index, kind) = source.direct_coordinate(reference, location)?;
-                    if space != DirectSpace::Young {
-                        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
-                    }
-                    if ordinary[index] == 0 && selected[index] == 0 {
-                        continue;
-                    }
-                    selected[index] = 1;
-                    ordinary[index] = 0;
-                    if kind != DirectKind::Boxed {
-                        continue;
-                    }
-                    let header = match source.word(space, index)?.decode_control() {
-                        Ok(ObjectStorageControl::Header(header)) => header,
-                        _ => return Err(B5RelocationRejection::CandidateReachabilityMismatch),
-                    };
-                    if !matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) {
-                        continue;
-                    }
-                    if let Some(lease) = source.validate_binary_window(space, index, header)?.lease
-                    {
-                        if cold[lease.slot_index] != 0 {
-                            continue;
-                        }
-                        if !lease.borrowed_immutable {
-                            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
-                        }
-                        cold[lease.slot_index] = 1;
-                        fold_binary_lease_charge(
-                            BinaryLeaseGeneration::Old,
-                            lease.retained_words,
-                            1,
-                            &mut binary_vheap,
-                        )?;
-                    }
-                }
-                DecodedExecutionWord::External(reference) => {
-                    source.validate_external(reference, location)?;
-                    let index = (reference.owner_slot() - 1) as usize;
-                    if reachability.descriptors[index] != 0 {
-                        cold[index] = 1;
-                    }
-                }
-                _ => return Err(B5RelocationRejection::CandidateReachabilityMismatch),
-            }
-        }
+
         Ok((
             Self {
                 area: released.clone(),
@@ -5533,38 +6260,9 @@ fn validate_direct_tail(
 }
 
 fn literal_reachability_marks(
-    source: &LiveB5Source<'_>,
+    _source: &LiveB5Source<'_>,
 ) -> Result<Option<B5Reachability>, B5RelocationRejection> {
-    if source.literal_origins.is_empty() {
-        return Ok(None);
-    }
-    let (mut marks, mut pending, bound) =
-        new_b5_reachability_trace(source, source.literal_origins.len())?;
-    // These marks identify literal membership only.
-    marks.binary_charge_descriptor_start = source.descriptor.cold_len;
-    let mut cursor = 0usize;
-    extend_b5_reachability(
-        source,
-        &mut marks,
-        &mut pending,
-        &mut cursor,
-        bound,
-        source
-            .literal_origins
-            .iter()
-            .enumerate()
-            .map(|(index, origin)| (origin.word, RelocationWordLocation::Root(index))),
-    )?;
-    Ok(Some(marks))
-}
-
-type DirectLiteralOccupancyCacheKey = (RegionOwnerGeneration, TermScopeEpoch, usize, usize);
-type DirectLiteralOccupancyWords = (usize, usize, usize, usize);
-
-thread_local! {
-    static DIRECT_LITERAL_OCCUPANCY_CACHE: std::cell::Cell<
-        Option<(DirectLiteralOccupancyCacheKey, DirectLiteralOccupancyWords)>
-    > = const { std::cell::Cell::new(None) };
+    Ok(None)
 }
 
 pub(super) fn semantic_direct_occupancy(
@@ -5572,177 +6270,19 @@ pub(super) fn semantic_direct_occupancy(
     geometry: Option<&SegmentGeometry>,
 ) -> Result<(usize, usize, usize, usize), B5RelocationRejection> {
     let source = LiveB5Source::open_detach_in(owner, geometry)?;
-    if source.literal_origins.is_empty() {
-        let young_contiguous = source
-            .descriptor
-            .young_len
-            .checked_sub(source.descriptor.young_fragment_words)
-            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
-        return Ok((
-            young_contiguous,
-            source.descriptor.young_len,
-            source.descriptor.old_len,
-            source.descriptor.young_survivor_words,
-        ));
-    }
-    let cache_key = if geometry.is_none() {
-        owner
-            .owner_identity()
-            .ok()
-            .map(|(owner_generation, scope_epoch)| {
-                (
-                    owner_generation,
-                    scope_epoch,
-                    source.literal_origins.len(),
-                    source.descriptor.young_survivor_words,
-                )
-            })
-    } else {
-        None
-    };
-    if let Some(key) = cache_key
-        && let Some((
-            cached_key,
-            (
-                literal_young_contiguous,
-                literal_young_total,
-                literal_old_total,
-                literal_young_survivors,
-            ),
-        )) = DIRECT_LITERAL_OCCUPANCY_CACHE.with(std::cell::Cell::get)
-        && cached_key == key
-    {
-        let young_contiguous = source
-            .descriptor
-            .young_len
-            .checked_sub(source.descriptor.young_fragment_words)
-            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
-        if let (
-            Some(non_literal_young_contiguous),
-            Some(non_literal_young_total),
-            Some(non_literal_old_total),
-            Some(non_literal_young_survivors),
-        ) = (
-            young_contiguous.checked_sub(literal_young_contiguous),
-            source.descriptor.young_len.checked_sub(literal_young_total),
-            source.descriptor.old_len.checked_sub(literal_old_total),
-            source
-                .descriptor
-                .young_survivor_words
-                .checked_sub(literal_young_survivors),
-        ) {
-            return Ok((
-                non_literal_young_contiguous,
-                non_literal_young_total,
-                non_literal_old_total,
-                non_literal_young_survivors,
-            ));
-        }
-    }
-    let literal_marks = literal_reachability_marks(&source)?;
-    let mut non_literal_young_contiguous = 0_usize;
-    let mut non_literal_young_total = 0_usize;
-    let mut non_literal_young_survivors = 0_usize;
-    let mut literal_young_contiguous = 0_usize;
-    let mut literal_young_total = 0_usize;
-    let mut literal_young_survivors = 0_usize;
-    let mut index = 0_usize;
-    while index < source.descriptor.young_len {
-        let end = direct_object_end(&source, DirectSpace::Young, index)?;
-        if !source
-            .start_metadata(DirectSpace::Young, index)?
-            .private_map_allocation
-        {
-            source.direct_root_word(DirectSpace::Young, index)?;
-        }
-        let is_literal = literal_marks
-            .as_ref()
-            .is_some_and(|lit| lit.object_marks(DirectSpace::Young).get(index).copied() == Some(1));
-        let count = end - index;
-        let is_survivor = index < source.descriptor.young_survivor_words;
-        let is_contiguous = source.start_metadata(DirectSpace::Young, index)?.placement
-            != HeapObjectPlacement::Fragment;
-        if is_literal {
-            literal_young_total = literal_young_total
-                .checked_add(count)
-                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-            if is_survivor {
-                literal_young_survivors = literal_young_survivors
-                    .checked_add(count)
-                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-            }
-            if is_contiguous {
-                literal_young_contiguous = literal_young_contiguous
-                    .checked_add(count)
-                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-            }
-        } else {
-            non_literal_young_total = non_literal_young_total
-                .checked_add(count)
-                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-            if is_survivor {
-                non_literal_young_survivors = non_literal_young_survivors
-                    .checked_add(count)
-                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-            }
-            if is_contiguous {
-                non_literal_young_contiguous = non_literal_young_contiguous
-                    .checked_add(count)
-                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-            }
-        }
-        index = end;
-    }
-    let mut non_literal_old_total = 0_usize;
-    let mut literal_old_total = 0_usize;
-    let mut index = 0_usize;
-    while index < source.descriptor.old_len {
-        let end = direct_object_end(&source, DirectSpace::Old, index)?;
-        if !source
-            .start_metadata(DirectSpace::Old, index)?
-            .private_map_allocation
-        {
-            source.direct_root_word(DirectSpace::Old, index)?;
-        }
-        let is_literal = literal_marks
-            .as_ref()
-            .is_some_and(|lit| lit.object_marks(DirectSpace::Old).get(index).copied() == Some(1));
-        let count = end - index;
-        if is_literal {
-            literal_old_total = literal_old_total
-                .checked_add(count)
-                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-        } else {
-            non_literal_old_total = non_literal_old_total
-                .checked_add(count)
-                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-        }
-        index = end;
-    }
-    if let Some(key) = cache_key {
-        DIRECT_LITERAL_OCCUPANCY_CACHE.with(|cache| {
-            cache.set(Some((
-                key,
-                (
-                    literal_young_contiguous,
-                    literal_young_total,
-                    literal_old_total,
-                    literal_young_survivors,
-                ),
-            )));
-        });
-    }
+    let contiguous = source
+        .descriptor
+        .young_len
+        .checked_sub(source.descriptor.young_fragment_words)
+        .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
     Ok((
-        non_literal_young_contiguous,
-        non_literal_young_total,
-        non_literal_old_total,
-        non_literal_young_survivors,
+        contiguous,
+        source.descriptor.young_len,
+        source.descriptor.old_len,
+        source.descriptor.young_survivor_words,
     ))
 }
 
-/// Project the original allocated objects without retaining an observation cache.
-/// A mark view restricts the same census. The original Inbox root range
-/// selects visibility even after collection incorporates Message storage.
 pub(super) fn semantic_heap_observation(
     owner: &RegionSetOwner,
     marks: Option<&B5Reachability>,
@@ -5864,100 +6404,6 @@ pub(super) fn semantic_heap_observation(
         words.include_cold(slot.age, slot.placement, count)?;
     }
     Ok((words, binaries))
-}
-
-pub(super) struct B5HeapObservationWorkspace {
-    trace: PreparedB5ReachabilityTrace,
-    root_bound: usize,
-}
-
-impl core::fmt::Debug for B5HeapObservationWorkspace {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        formatter.write_str("B5HeapObservationWorkspace")
-    }
-}
-
-/// Prepare exact occupancy tracing storage for a candidate owner.
-pub(super) fn prepare_heap_observation_workspace(
-    owner: &RegionSetOwner,
-) -> Result<B5HeapObservationWorkspace, B5RelocationRejection> {
-    let source = LiveB5Source::open_detach_in(owner, None)?;
-    let root_bound = source.literal_origins.len();
-    let mut trace = new_b5_reachability_trace(&source, root_bound)?;
-    trace.0.binary_charge_descriptor_start = source.descriptor.cold_len;
-    Ok(B5HeapObservationWorkspace { trace, root_bound })
-}
-
-/// Recompute only the exact ordinary word stock. The workspace is prepared
-/// against the candidate's full extents and reused after a field graft; the
-/// trace does not perform unrelated binary lease census work.
-pub(super) fn semantic_heap_word_stock_with_workspace(
-    owner: &RegionSetOwner,
-    workspace: &mut B5HeapObservationWorkspace,
-) -> Result<RegionSetHeapWordObservation, B5RelocationRejection> {
-    let source = LiveB5Source::open_detach_in(owner, None)?;
-    let (marks, pending, traversal_bound) = &mut workspace.trace;
-    if source.literal_origins.len() > workspace.root_bound
-        || marks.young_object_starts.len() != source.descriptor.young_len
-        || marks.old_object_starts.len() != source.descriptor.old_len
-        || marks.descriptors.len() != source.descriptor.cold_len
-    {
-        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
-    }
-    marks.young_object_starts.fill(0);
-    marks.old_object_starts.fill(0);
-    marks.descriptors.fill(0);
-    marks.binary_charge_descriptor_start = source.descriptor.cold_len;
-    marks.binary_vheap = B5BinaryVHeapScan::default();
-    marks.young_binary_survivors = B5BinaryVHeapScan::default();
-    pending.clear();
-    let mut cursor = 0usize;
-    extend_b5_reachability(
-        &source,
-        marks,
-        pending,
-        &mut cursor,
-        *traversal_bound,
-        source
-            .literal_origins
-            .iter()
-            .enumerate()
-            .map(|(index, origin)| (origin.word, RelocationWordLocation::Root(index))),
-    )?;
-
-    let mut words = RegionSetHeapWordObservation::default();
-    for (space, len) in [
-        (DirectSpace::Young, source.descriptor.young_len),
-        (DirectSpace::Old, source.descriptor.old_len),
-    ] {
-        let mut index = 0usize;
-        while index < len {
-            let end = direct_object_end(&source, space, index)?;
-            let metadata = source.start_metadata(space, index)?;
-            if !metadata.private_map_allocation {
-                source.direct_root_word(space, index)?;
-            }
-            if marks.object_marks(space)[index] != 1 {
-                let count = direct_object_heap_words(&source, space, index, end)?;
-                let age = match space {
-                    DirectSpace::Old => HeapObjectAge::Old,
-                    DirectSpace::Young if index < source.descriptor.young_survivor_words => {
-                        HeapObjectAge::Survivor
-                    }
-                    DirectSpace::Young => HeapObjectAge::Fresh,
-                };
-                words.include_cold(age, metadata.placement, count)?;
-            }
-            index = end;
-        }
-    }
-    for index in 0..source.descriptor.cold_len {
-        let (slot, _, record) = source.record_pointer(index)?;
-        if marks.descriptors[index] == 0 && !matches!(record, ColdRecord::LiteralArea(_)) {
-            words.include_cold(slot.age, slot.placement, record.ordinary_heap_words()?)?;
-        }
-    }
-    Ok(words)
 }
 
 impl RegionSetOwner {
@@ -6172,11 +6618,7 @@ pub(super) fn collect_live_binary_process_info(
         };
         let is_literal = literal_marks
             .as_ref()
-            .is_some_and(|lit| lit.descriptors[index] == 1)
-            || source.literal_origins.iter().any(|origin| {
-                matches!(origin.word.decode(), Ok(DecodedExecutionWord::External(reference))
-                    if reference.owner_slot() as usize == index + 1)
-            });
+            .is_some_and(|lit| lit.descriptors[index] == 1);
         if is_literal {
             continue;
         }
