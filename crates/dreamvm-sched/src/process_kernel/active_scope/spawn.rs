@@ -932,26 +932,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .map_err(|_| Failure::Dispatch)?;
         let reference = if request.monitor.is_some() || request.asynchronous.is_some() {
             let domain = self.context.state.identity_domain();
-            let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
             Some(
                 if request
                     .monitor
                     .is_some_and(|monitor| monitor.alias.is_some())
                 {
-                    let (number, serial) = self
-                        .process()
-                        .pid
-                        .local_parts(domain)
-                        .ok_or(Failure::TerminalInstall)?;
-                    domain.mint_pid_ref([
-                        words[0],
-                        words[1] | (1 << 16),
-                        words[2],
-                        (number << 4) | 3,
-                        serial,
-                    ])
+                    domain.mint_process_alias(&self.process().pid)
                 } else {
-                    domain.mint_ref(words)
+                    domain.mint_ref(dreamvm_term::ref_counter_words(
+                        dreamvm_term::next_ref_counter(),
+                    ))
                 }
                 .map_err(|_| Failure::TerminalInstall)?,
             )
@@ -1434,25 +1424,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .clone()
         } else if monitor.is_some() || asynchronous.is_some() {
             let domain = self.context.state.identity_domain();
-            let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
             let reference = if monitor.is_some_and(|monitor| monitor.alias.is_some()) {
-                let (number, serial) = self
-                    .process()
-                    .pid
-                    .local_parts(domain)
-                    .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
-                // OTP erl_process.c::erl_create_process uses
-                // erts_make_pid_ref(parent) for an alias monitor. Its final
-                // two words embed the tagged internal parent PID.
-                domain.mint_pid_ref([
-                    words[0],
-                    words[1] | (1 << 16),
-                    words[2],
-                    (number << 4) | 0x03,
-                    serial,
-                ])
+                domain.mint_process_alias(&self.process().pid)
             } else {
-                domain.mint_ref(words)
+                domain.mint_ref(dreamvm_term::ref_counter_words(
+                    dreamvm_term::next_ref_counter(),
+                ))
             };
             Some(reference.map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?)
         } else {
