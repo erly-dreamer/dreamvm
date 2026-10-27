@@ -3517,15 +3517,13 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 source_role: parent_role,
                 position,
                 pair_count: snapshot.pair_count,
-                source: PreparedResidentScalarSnapshotSource::Direct {
-                    cursor: snapshot.cursor.clone(),
-                    role,
-                    publication: self
-                        .resident_publication
-                        .as_ref()
-                        .ok_or(PreparedMapUpdateSemanticPlanRejection::SourceChanged)?
-                        .clone(),
-                },
+                cursor: snapshot.cursor.clone(),
+                role,
+                publication: self
+                    .resident_publication
+                    .as_ref()
+                    .ok_or(PreparedMapUpdateSemanticPlanRejection::SourceChanged)?
+                    .clone(),
                 limit: limit.min(snapshot.pair_count - position),
             }));
         }
@@ -3540,7 +3538,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         associations: usize,
     ) {
         assert!(associations > 0 && associations <= batch.limit);
-        if let PreparedResidentScalarSnapshotSource::Direct { cursor, .. } = batch.source {
+        {
             let snapshot = self
                 .direct_snapshot_mut(
                     batch.source_role,
@@ -3549,7 +3547,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 .expect("a committed scalar batch retains its Direct snapshot");
             assert_eq!(snapshot.discovered, batch.position);
             assert_eq!(snapshot.pair_count, batch.pair_count);
-            snapshot.cursor = cursor;
+            snapshot.cursor = batch.cursor;
             snapshot.discovered = batch.position + associations;
             snapshot.representation_position = None;
             snapshot.representation_entry = None;

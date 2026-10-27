@@ -533,9 +533,7 @@ impl RegionSetOwner {
         }
         self.with_term_ref(lease, accumulator, |_| ())
             .map_err(RegionSetTermBuildRejection::ExistingValue)?;
-        let original_cursor = match &batch.source {
-            PreparedResidentScalarSnapshotSource::Direct { cursor, .. } => Some(cursor.clone()),
-        };
+        let original_cursor = batch.cursor.clone();
         let mut heads = Vec::new();
         heads
             .try_reserve_exact(batch.limit)
@@ -556,12 +554,10 @@ impl RegionSetOwner {
                 }
             }
         };
-        match &mut batch.source {
-            PreparedResidentScalarSnapshotSource::Direct {
-                cursor,
-                role,
-                publication,
-            } => {
+        {
+                let cursor = &mut batch.cursor;
+                let role = &batch.role;
+                let publication = &batch.publication;
                 if !identity.same_publication(publication) {
                     return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                 }
@@ -599,7 +595,6 @@ impl RegionSetOwner {
                     heads.push(pair[side]);
                     *cursor = next;
                 }
-            }
         }
         if heads.is_empty() {
             return Ok(Ok(None));
@@ -619,13 +614,7 @@ impl RegionSetOwner {
         let mut retirement_incident = false;
         if needed > descriptor.young_capacity || !collection::direct_tail_fits(descriptor, needed) {
             if !allow_growth {
-                if let (
-                    Some(original),
-                    PreparedResidentScalarSnapshotSource::Direct { cursor, .. },
-                ) = (original_cursor, &mut batch.source)
-                {
-                    *cursor = original;
-                }
+                batch.cursor = original_cursor;
                 return Ok(Err(batch));
             }
             let minimum = needed

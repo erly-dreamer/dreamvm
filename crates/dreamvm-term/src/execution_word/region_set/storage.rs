@@ -4651,20 +4651,10 @@ pub struct PreparedResidentScalarSnapshotBatch {
     source_role: usize,
     position: usize,
     pair_count: usize,
-    source: PreparedResidentScalarSnapshotSource,
+    cursor: DirectHamtPairCursor,
+    role: RegionSetPersistentMapSnapshotRole,
+    publication: RegionRootScanIdentity,
     limit: usize,
-}
-
-#[allow(
-    clippy::large_enum_variant,
-    reason = "the source-free cursor stays inline rather than allocating for each bounded prefix"
-)]
-enum PreparedResidentScalarSnapshotSource {
-    Direct {
-        cursor: DirectHamtPairCursor,
-        role: RegionSetPersistentMapSnapshotRole,
-        publication: RegionRootScanIdentity,
-    },
 }
 
 /// One scalar prefix committed under the complete process inventory.
