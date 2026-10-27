@@ -735,7 +735,7 @@ fn check_printer_root_order(refuse_order_once: bool) {
                 fixture.unwrap(),
                 entry,
                 SpawnOpts {
-                    min_heap_size: Some(if ingress { 4096 } else { 1_000_000 }),
+                    min_heap_size: Some(1_000_000),
                     ..SpawnOpts::default()
                 },
             );
@@ -977,7 +977,7 @@ fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_
                 fixture.unwrap(),
                 entry,
                 SpawnOpts {
-                    min_heap_size: Some(1_000_000),
+                    min_heap_size: Some(if ingress { 4096 } else { 1_000_000 }),
                     ..SpawnOpts::default()
                 },
             );
