@@ -565,7 +565,7 @@ pub(super) fn size_max_heap_limits_after_region_collection(
         .additional_words
         .saturating_add(crate::STACK_HEAP_RESERVED_WORDS);
     let needed = young_after.saturating_add(need).saturating_add(stack);
-    let adjusted = match kind {
+    match kind {
         RegionSetCollectionKind::Minor => {
             limits.old = minor_old_block(young_before, young_survivor_before, limits.old);
             let replacement = next_heap_size(
@@ -620,8 +620,7 @@ pub(super) fn size_max_heap_limits_after_region_collection(
             limits.young = young_after.saturating_add(capacity.stack_and_guard_words);
             false
         }
-    };
-    adjusted
+    }
 }
 
 #[cfg(test)]

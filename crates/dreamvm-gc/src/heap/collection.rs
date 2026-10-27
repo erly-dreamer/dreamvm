@@ -169,14 +169,13 @@ fn select_collection_limits(
             capacity: before.request.capacity,
         },
     );
-    let limits = SelectedCollectionLimits {
+    SelectedCollectionLimits {
         young: geometry.young,
         old: geometry.old,
         grow_after_full,
         adjusted,
         marked: facts,
-    };
-    limits
+    }
 }
 
 impl SelectedCollectionLimits {
