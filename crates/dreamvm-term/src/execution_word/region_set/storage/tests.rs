@@ -4449,21 +4449,21 @@ fn relocation_fixture(domain: &Domain) -> (RegionSetOwner, Box<[ExecutionWord]>)
 struct CollectionFixture {
     owner: RegionSetOwner,
     roots: Box<[ExecutionWord]>,
-    unreachable_store: Arc<PersistentMapStore>,
+    unreachable_resource_drops: Arc<AtomicUsize>,
 }
 
 fn collection_fixture(domain: &Domain) -> CollectionFixture {
-    let unreachable_store = persistent_store(domain);
+    let (unreachable_resource, _, unreachable_resource_drops) = resource_fixture(None);
     let input = FreshB5Input {
         young: direct_input_with_capacity(6, 8, DirectStartShape::Cons),
         old: FreshDirectInput::empty(),
         resident_descriptors: vec![
             Some(big_int(ResidentBigIntSign::Positive, &[u64::MAX])),
             Some(flat_map(2)),
+            Some(resource(unreachable_resource)),
             Some(native_record(2)),
         ]
         .into_boxed_slice(),
-        hamt_descriptors: vec![hamt_descriptor_for_store(&unreachable_store, 2)].into_boxed_slice(),
         descriptor_capacity: 6,
     };
     let mut owner = RegionSetOwner::build(&domain.lease, input).unwrap();
@@ -4530,7 +4530,7 @@ fn collection_fixture(domain: &Domain) -> CollectionFixture {
             ExecutionWord::small(-17).unwrap(),
         ]
         .into_boxed_slice(),
-        unreachable_store,
+        unreachable_resource_drops,
     }
 }
 

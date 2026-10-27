@@ -1939,14 +1939,14 @@ fn b5_miri_stopped_collection_compacts_cycles_and_retires_unreachable_owners() {
     let CollectionFixture {
         mut owner,
         roots,
-        unreachable_store,
+        unreachable_resource_drops,
     } = collection_fixture(&domain);
     let before = owner_projection_state(&owner);
     let original_roots_address = roots.as_ptr().addr();
     let stale_flat_map = owner
         .descriptor_reference(NonZeroU32::new(2).unwrap())
         .unwrap();
-    assert_eq!(Arc::strong_count(&unreachable_store), 4);
+    assert_eq!(unreachable_resource_drops.load(Ordering::SeqCst), 0);
     reset_test_lifecycle();
 
     let prepared = owner
@@ -1993,7 +1993,7 @@ fn b5_miri_stopped_collection_compacts_cycles_and_retires_unreachable_owners() {
     assert_ne!(roots.as_ptr().addr(), original_roots_address);
     assert_eq!(after.identity.0, before.identity.0);
     assert_ne!(after.identity.1, before.identity.1);
-    assert_eq!(Arc::strong_count(&unreachable_store), 1);
+    assert_eq!(unreachable_resource_drops.load(Ordering::SeqCst), 1);
     assert_eq!(roots[0], roots[2]);
     assert_eq!(roots[1], external_word(2));
     assert_eq!(roots[3], ExecutionWord::small(-17).unwrap());
@@ -2117,11 +2117,11 @@ fn b5_collection_faults_preserve_byte_exact_source_and_original_roots() {
         let CollectionFixture {
             owner,
             roots,
-            unreachable_store,
+            unreachable_resource_drops,
         } = collection_fixture(&domain);
         let before = owner_projection_state(&owner);
         let before_roots = roots.clone();
-        assert_eq!(Arc::strong_count(&unreachable_store), 4);
+        assert_eq!(unreachable_resource_drops.load(Ordering::SeqCst), 0);
         reset_test_lifecycle();
 
         let failure = owner
@@ -2134,7 +2134,7 @@ fn b5_collection_faults_preserve_byte_exact_source_and_original_roots() {
         ));
         assert_eq!(owner_projection_state(&failure.owner), before);
         assert_eq!(failure.roots, before_roots);
-        assert_eq!(Arc::strong_count(&unreachable_store), 4);
+        assert_eq!(unreachable_resource_drops.load(Ordering::SeqCst), 0);
         assert_eq!(test_lifecycle().relocation_attempts, 1);
         assert_eq!(test_lifecycle().relocation_commits, 0);
         assert_eq!(
@@ -2143,7 +2143,7 @@ fn b5_collection_faults_preserve_byte_exact_source_and_original_roots() {
             "candidate allocation must retire at {fault:?}"
         );
         failure.owner.close();
-        assert_eq!(Arc::strong_count(&unreachable_store), 1);
+        assert_eq!(unreachable_resource_drops.load(Ordering::SeqCst), 1);
     }
 }
 
