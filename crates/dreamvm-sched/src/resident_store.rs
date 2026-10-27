@@ -1641,6 +1641,7 @@ pub(crate) enum PeerDisposition {
 pub(crate) struct ResidentBodyTransferRootParts<'roots> {
     pub(crate) task: Option<&'roots mut Task>,
     pub(crate) process: &'roots mut Process,
+    pub(crate) pending_gc: &'roots mut Option<crate::run_loop::GcRetrySeat>,
     pub(crate) pending_owner_exit:
         &'roots mut Option<crate::process_kernel::PendingSelectedResidentTerminal>,
     pub(crate) deferred_owner_exit:
@@ -1699,6 +1700,7 @@ pub(crate) enum ResidentBodyExecutionTransfer {
 pub(crate) struct ResidentBodyOwnerTransferStorage {
     address: ResidentAddress,
     task: ResidentBodyExecutionForward,
+    gc: Option<crate::run_loop::GcRetrySeatForward>,
     process: dreamvm_process::ProcessOwnerTransferStorage,
     terminals: crate::process_kernel::ResidentBodyTerminalsForward,
 }
@@ -1707,6 +1709,7 @@ pub(crate) struct ResidentBodyOwnerTransferStorage {
 pub(crate) struct ResidentBodyOwnerRollbackStorage {
     body: ResidentBodyOwner,
     task: ResidentBodyExecutionInverse,
+    gc: Option<crate::run_loop::GcRetrySeatInverse>,
     process: dreamvm_process::ProcessOwnerRollbackStorage,
     terminals: crate::process_kernel::ResidentBodyTerminalsInverse,
 }
@@ -1722,6 +1725,7 @@ pub(crate) struct ResidentBodyOwnerOriginalMetadata {
     required_inbox_prefix: RequiredInboxPrefix,
     pending_owner_exit: Option<crate::process_kernel::PendingSelectedResidentTerminal>,
     pending_service: Option<PendingResidentServiceRetry>,
+    pending_gc: Option<crate::run_loop::GcRetrySeat>,
     pending_relationship_trace: Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
     deferred_owner_exit: Option<crate::process_kernel::PreparedSelectedResidentTerminal>,
     process: Process,
@@ -1737,6 +1741,7 @@ pub(crate) struct ResidentBodyOwnerMetadata {
     slot_requests: dreamvm_process::ResidentSlotRequests,
     required_inbox_prefix: RequiredInboxPrefix,
     pending_service: Option<PendingResidentServiceRetry>,
+    pending_gc: Option<crate::run_loop::GcRetrySeatFlight>,
     pending_relationship_trace: Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
     terminals: crate::process_kernel::ResidentBodyTerminalsFlight,
     process: dreamvm_process::ProcessOwnerTransfer,
@@ -1759,6 +1764,7 @@ impl ResidentBodyOwnerOriginalMetadata {
             required_inbox_prefix,
             pending_owner_exit,
             pending_service,
+            pending_gc,
             pending_relationship_trace,
             deferred_owner_exit,
             process,
@@ -1774,6 +1780,7 @@ impl ResidentBodyOwnerOriginalMetadata {
             required_inbox_prefix,
             pending_owner_exit,
             pending_service,
+            pending_gc,
             pending_relationship_trace,
             deferred_owner_exit,
             process,
@@ -1787,10 +1794,12 @@ impl ResidentBodyOwnerOriginalMetadata {
     fn into_owner_transfer(
         self,
         storage: crate::process_kernel::ResidentBodyTerminalsForward,
+        gc_storage: Option<crate::run_loop::GcRetrySeatForward>,
         process_storage: dreamvm_process::ProcessOwnerTransferStorage,
     ) -> (
         ResidentBodyOwnerMetadata,
         crate::process_kernel::ResidentBodyTerminalsInverse,
+        Option<crate::run_loop::GcRetrySeatInverse>,
         dreamvm_process::ProcessOwnerRollbackStorage,
     ) {
         let Self {
@@ -1803,6 +1812,7 @@ impl ResidentBodyOwnerOriginalMetadata {
             required_inbox_prefix,
             pending_owner_exit,
             pending_service,
+            pending_gc,
             pending_relationship_trace,
             deferred_owner_exit,
             process,
@@ -1812,6 +1822,14 @@ impl ResidentBodyOwnerOriginalMetadata {
             deferred_owner_exit,
             storage,
         );
+        let (pending_gc, gc_inverse) = match (pending_gc, gc_storage) {
+            (Some(original), Some(forward)) => {
+                let (flight, inverse) = forward.withdraw(original);
+                (Some(flight), Some(inverse))
+            }
+            (None, None) => (None, None),
+            _ => panic!("resident GC purpose and transfer storage must match"),
+        };
         let (process, process_inverse) = process.into_prepared_owner_transfer(process_storage);
         (
             ResidentBodyOwnerMetadata {
@@ -1823,11 +1841,13 @@ impl ResidentBodyOwnerOriginalMetadata {
                 slot_requests,
                 required_inbox_prefix,
                 pending_service,
+                pending_gc,
                 pending_relationship_trace,
                 process,
                 terminals,
             },
             inverse,
+            gc_inverse,
             process_inverse,
         )
     }
@@ -1837,6 +1857,7 @@ impl ResidentBodyOwnerMetadata {
     fn into_original(
         self,
         storage: crate::process_kernel::ResidentBodyTerminalsInverse,
+        gc_storage: Option<crate::run_loop::GcRetrySeatInverse>,
         process_storage: dreamvm_process::ProcessOwnerRollbackStorage,
     ) -> ResidentBodyOwnerOriginalMetadata {
         let Self {
@@ -1848,12 +1869,18 @@ impl ResidentBodyOwnerMetadata {
             slot_requests,
             required_inbox_prefix,
             pending_service,
+            pending_gc,
             pending_relationship_trace,
             process,
             terminals,
         } = self;
         let (pending_owner_exit, deferred_owner_exit) =
             terminals.into_prepared_owner_restore(storage);
+        let pending_gc = match (pending_gc, gc_storage) {
+            (Some(flight), Some(inverse)) => Some(flight.restore(inverse)),
+            (None, None) => None,
+            _ => panic!("resident GC purpose and restore storage must match"),
+        };
         let process = process.into_prepared_owner_restore(process_storage);
         ResidentBodyOwnerOriginalMetadata {
             #[cfg(test)]
@@ -1865,6 +1892,7 @@ impl ResidentBodyOwnerMetadata {
             required_inbox_prefix,
             pending_owner_exit,
             pending_service,
+            pending_gc,
             pending_relationship_trace,
             deferred_owner_exit,
             process,
@@ -2142,6 +2170,21 @@ impl ResidentBodyOwnerTransfer {
                 ));
             }
         };
+        let gc_storage = match heap.with_term_scope(|mut scope| {
+            metadata
+                .pending_gc
+                .as_ref()
+                .map(|flight| flight.prepare_restore(&mut scope, lease))
+                .transpose()
+        }) {
+            Ok(storage) => storage,
+            Err(error) => {
+                return Err((
+                    ResidentBodyOwnerRestoreError::Holder(error),
+                    Self::retained_task_refusal(task, metadata, heap, receipt, lease),
+                ));
+            }
+        };
         let mut execution = match (task, execution_storage) {
             (
                 ResidentBodyExecutionTransfer::ActiveTask(task),
@@ -2189,7 +2232,7 @@ impl ResidentBodyOwnerTransfer {
             }
             _ => unreachable!("destination storage matches the inert execution kind"),
         };
-        let mut metadata = metadata.into_original(terminal_storage, process_storage);
+        let mut metadata = metadata.into_original(terminal_storage, gc_storage, process_storage);
         let mut replacements = replacements.into_iter();
         let mut apply = |ticket: &mut PreparedPendingResident| {
             let (original, replacement) = replacements
@@ -2257,7 +2300,11 @@ impl ResidentBodyOwnerTransfer {
             metadata
                 .terminals
                 .validate_owner_restore(&mut scope, lease)?;
-            metadata.process.validate_owner_restore(&mut scope, lease)
+            metadata.process.validate_owner_restore(&mut scope, lease)?;
+            if let Some(gc) = metadata.pending_gc.as_ref() {
+                gc.validate_restore(&mut scope, lease)?;
+            }
+            Ok(())
         }) {
             return Err((
                 ResidentBodyOwnerRestoreError::Holder(error),
@@ -2268,6 +2315,7 @@ impl ResidentBodyOwnerTransfer {
         let ResidentBodyOwnerRollbackStorage {
             mut body,
             task: inverse,
+            gc: gc_storage,
             process: process_storage,
             terminals: terminal_storage,
         } = storage;
@@ -2299,6 +2347,7 @@ impl ResidentBodyOwnerTransfer {
                                     outer,
                                     task: inverse,
                                 },
+                                gc: gc_storage,
                                 process: process_storage,
                                 terminals: terminal_storage,
                             },
@@ -2324,6 +2373,7 @@ impl ResidentBodyOwnerTransfer {
                         ResidentBodyOwnerRollbackStorage {
                             body,
                             task: ResidentBodyExecutionInverse::PendingBeam(pending),
+                            gc: gc_storage,
                             process: process_storage,
                             terminals: terminal_storage,
                         },
@@ -2336,7 +2386,7 @@ impl ResidentBodyOwnerTransfer {
         };
         body.restore_transfer_contents(
             metadata
-                .into_original(terminal_storage, process_storage)
+                .into_original(terminal_storage, gc_storage, process_storage)
                 .into_contents(execution, heap),
         );
         Ok(body)
@@ -2467,7 +2517,7 @@ impl ResidentStore {
                 ResidentSeatError::AdmissionMismatch,
             ));
         }
-        let (task, terminals, process) = contents
+        let (task, terminals, gc, process) = contents
             .heap
             .with_term_scope(|mut scope| {
                 let task = match &contents.execution {
@@ -2493,6 +2543,13 @@ impl ResidentStore {
                     task,
                     terminals,
                     contents
+                        .pending_gc
+                        .as_ref()
+                        .map(|seat| {
+                            crate::run_loop::GcRetrySeatForward::prepare(seat, &mut scope, lease)
+                        })
+                        .transpose()?,
+                    contents
                         .process
                         .prepare_owner_transfer_storage(&mut scope, lease)?,
                 ))
@@ -2501,6 +2558,7 @@ impl ResidentStore {
         Ok(ResidentBodyOwnerTransferStorage {
             address,
             task,
+            gc,
             process,
             terminals,
         })
@@ -2573,6 +2631,7 @@ impl ResidentStore {
             required_inbox_prefix,
             pending_owner_exit,
             pending_service,
+            pending_gc,
             pending_relationship_trace,
             deferred_owner_exit,
             process,
@@ -2589,6 +2648,7 @@ impl ResidentStore {
             required_inbox_prefix,
             pending_owner_exit,
             pending_service,
+            pending_gc,
             pending_relationship_trace,
             deferred_owner_exit,
             process,
@@ -2621,6 +2681,7 @@ impl ResidentStore {
                         _ => unreachable!("only original BEAM executions can transfer"),
                     },
                     process: &mut metadata.process,
+                    pending_gc: &mut metadata.pending_gc,
                     pending_owner_exit: &mut metadata.pending_owner_exit,
                     deferred_owner_exit: &mut metadata.deferred_owner_exit,
                     pending_relationship_trace: &mut metadata.pending_relationship_trace,
@@ -2666,8 +2727,8 @@ impl ResidentStore {
             }
             _ => unreachable!("source preadmission retains its exact execution kind"),
         };
-        let (metadata, terminals, process) =
-            metadata.into_owner_transfer(storage.terminals, storage.process);
+        let (metadata, terminals, gc, process) =
+            metadata.into_owner_transfer(storage.terminals, storage.gc, storage.process);
         let transfer = ResidentBodyOwnerTransfer {
             task,
             metadata,
@@ -2678,6 +2739,7 @@ impl ResidentStore {
             ResidentBodyOwnerRollbackStorage {
                 body,
                 task: inverse,
+                gc,
                 process,
                 terminals,
             },
@@ -9786,7 +9848,7 @@ impl<'store> RunLease<'store> {
 
             pending_service,
             #[cfg(feature = "beam")]
-            pending_gc: _,
+                pending_gc: _,
 
             deferred_owner_exit: _,
             process,
@@ -10385,7 +10447,7 @@ impl<'store> RunLease<'store> {
             pending_owner_exit: _,
             pending_service,
             #[cfg(feature = "beam")]
-            pending_gc: _,
+                pending_gc: _,
             deferred_owner_exit: _,
             process,
             heap,
@@ -13573,9 +13635,7 @@ fn drop_terminal_resident_body(body: ResidentBodyOwner) -> std::thread::Result<(
         }
     }
     #[cfg(feature = "beam")]
-    if let Some(pending) = pending_gc
-            .as_mut()
-            .and_then(|seat| seat[0].as_mut())
+    if let Some(pending) = pending_gc.as_mut().and_then(|seat| seat[0].as_mut())
         && let Err(incident) = pending.retire_literal_source()
     {
         if first.is_none() {

@@ -546,6 +546,7 @@ pub(crate) fn admit_beam_owner_transfer_inventory(
     let crate::resident_store::ResidentBodyTransferRootParts {
         task,
         process,
+        pending_gc,
         pending_owner_exit,
         deferred_owner_exit,
         pending_relationship_trace,
@@ -598,7 +599,7 @@ pub(crate) fn admit_beam_owner_transfer_inventory(
         }
         _ => unreachable!("the original Store joins execution and its exact root authority"),
     };
-    let root_plan = task.owner_transfer_root_plan(process);
+    let root_plan = task.owner_transfer_root_plan(process, pending_gc.as_ref());
     let native_owner = TaskNativeOwnerAuthority {
         absence: NativeOwnerAbsence {
             host_attachments: hosts,

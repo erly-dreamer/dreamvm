@@ -5315,7 +5315,9 @@ impl PendingResidentMaterialization {
             Self::NameRegistry(value) => {
                 PendingResidentMaterializationFlight::NameRegistry(value.into_owner_transfer())
             }
-            Self::ProcessInfoProbe(value) => PendingResidentMaterializationFlight::ProcessInfoProbe(value.into_owner_transfer()),
+            Self::ProcessInfoProbe(value) => {
+                PendingResidentMaterializationFlight::ProcessInfoProbe(value.into_owner_transfer())
+            }
             Self::RootlessTrace(value) => {
                 PendingResidentMaterializationFlight::RootlessTrace(value.into_owner_transfer())
             }
@@ -5445,7 +5447,9 @@ impl PendingResidentMaterializationFlight {
             Self::NameRegistry(value) => {
                 PendingResidentMaterialization::NameRegistry(value.restore())
             }
-            Self::ProcessInfoProbe(value) => PendingResidentMaterialization::ProcessInfoProbe(value.restore()),
+            Self::ProcessInfoProbe(value) => {
+                PendingResidentMaterialization::ProcessInfoProbe(value.restore())
+            }
             Self::RootlessTrace(value) => {
                 PendingResidentMaterialization::RootlessTrace(value.restore())
             }
@@ -6417,12 +6421,11 @@ impl Task {
     pub(crate) fn owner_transfer_root_plan(
         &self,
         process: &dreamvm_process::Process,
+        pending_gc: Option<&crate::run_loop::GcRetrySeat>,
     ) -> TaskOwnerTransferRootPlan {
-        let hibernate = self.pending_hibernate_collection.or_else(|| {
-            self.interp
-                .hibernate_park
-                .and(self.hibernated_continuation)
-        });
+        let hibernate = self
+            .pending_hibernate_collection
+            .or_else(|| self.interp.hibernate_park.and(self.hibernated_continuation));
         if let Some(continuation) = hibernate {
             return TaskOwnerTransferRootPlan::Hibernate {
                 continuation,
@@ -6434,9 +6437,7 @@ impl Task {
                 ),
             };
         }
-        let saved = self
-            .pending_post_dispatch_gc
-            .as_ref()
+        let saved = pending_gc
             .and_then(|seat| seat[0].as_ref())
             .and_then(crate::run_loop::PendingGc::post_dispatch)
             .and_then(|pending| pending.state.as_ref());
