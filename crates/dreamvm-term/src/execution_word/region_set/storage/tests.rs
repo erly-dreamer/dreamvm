@@ -4962,15 +4962,6 @@ enum DescriptorProjectionState {
         order: FlatMapPhysicalOrder,
         children: Box<[ExecutionWord]>,
     },
-    HamtMap {
-        reference: DescriptorReference,
-        store_address: usize,
-        observation: HamtDescriptorObservation,
-    },
-    MapOrigin {
-        reference: DescriptorReference,
-        children: Box<[ExecutionWord]>,
-    },
     LiteralArea {
         reference: DescriptorReference,
         fragment: crate::execution_word::UniqueFragmentIdentity,
@@ -5043,15 +5034,6 @@ fn owner_projection_state(owner: &RegionSetOwner) -> OwnerProjectionState {
         }
         let one_based_slot = NonZeroU32::new((index + 1) as u32).unwrap();
         let reference = owner.descriptor_reference(one_based_slot).unwrap();
-        if reference.kind == DescriptorRecordKind::HamtMap {
-            let descriptor = owner.project_hamt_descriptor(reference).unwrap();
-            descriptors.push(DescriptorProjectionState::HamtMap {
-                reference,
-                store_address: Arc::as_ptr(&descriptor.store).addr(),
-                observation: descriptor.observe().unwrap(),
-            });
-            continue;
-        }
         if reference.kind == DescriptorRecordKind::ResidentFun {
             let descriptor = owner.project_fun_descriptor(reference).unwrap();
             descriptors.push(DescriptorProjectionState::Fun {
@@ -5067,17 +5049,6 @@ fn owner_projection_state(owner: &RegionSetOwner) -> OwnerProjectionState {
                 old_index: descriptor.old_index,
                 old_uniq: descriptor.old_uniq,
                 carrier: source.record_pointer(index).unwrap().2.fun().carrier,
-            });
-            continue;
-        }
-        if reference.kind == DescriptorRecordKind::ResidentMapOrigin {
-            let (_, _, record) = source.record_pointer(index).unwrap();
-            // SAFETY: the checked record reference names this exact live
-            // private descriptor kind in the stopped test owner.
-            let descriptor = record.map_origin();
-            descriptors.push(DescriptorProjectionState::MapOrigin {
-                reference,
-                children: Box::new(descriptor.children),
             });
             continue;
         }
