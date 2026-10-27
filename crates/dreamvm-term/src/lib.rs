@@ -180,7 +180,7 @@ pub use execution_word::{
     RegionSetOwnerResourceMapFields, RegionSetPersistentMapPairFailure,
     RegionSetPersistentMapPairRejection, RegionSetPersistentMapSnapshotCheckpoint,
     RegionSetPersistentMapSnapshotDirection, RegionSetPersistentMapSnapshotRole,
-    RegionSetPersistentMapSnapshotStep, RegionSetPinnedRootScratch, RegionSetPinnedTerm,
+    RegionSetPinnedRootScratch, RegionSetPinnedTerm,
     RegionSetPinnedTermBatchRejection, RegionSetPinnedTermOwnerRestoreStorage,
     RegionSetPinnedTermOwnerTransferStorage, RegionSetPinnedTermRejection,
     RegionSetPinnedTermTransfer, RegionSetPinnedTermTransferRejection,

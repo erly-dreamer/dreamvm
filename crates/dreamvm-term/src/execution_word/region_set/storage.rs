@@ -3927,20 +3927,6 @@ pub struct RegionSetImportedTermBuildCommit {
     pub retirement_incident: bool,
 }
 
-/// One purpose-bound immutable map snapshot step.
-#[derive(Debug)]
-#[doc(hidden)]
-pub enum RegionSetPersistentMapSnapshotStep {
-    /// The exact Store snapshot is empty or already exhausted.
-    End,
-    /// One selected root was consed directly onto the accumulator.
-    Advanced {
-        commit: RegionSetTermBuildCommit,
-        next_checkpoint: RegionSetPersistentMapSnapshotCheckpoint,
-        has_more: bool,
-    },
-}
-
 /// Why one lexical borrowed RegionSet term could not be opened.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]

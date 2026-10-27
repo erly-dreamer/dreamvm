@@ -254,7 +254,7 @@ pub use region_set::{
     RegionSetNativeRecordRef, RegionSetNumber, RegionSetOwner, RegionSetOwnerBuildRejection,
     RegionSetPersistentMapPairFailure, RegionSetPersistentMapPairRejection,
     RegionSetPersistentMapSnapshotCheckpoint, RegionSetPersistentMapSnapshotDirection,
-    RegionSetPersistentMapSnapshotRole, RegionSetPersistentMapSnapshotStep,
+    RegionSetPersistentMapSnapshotRole,
     RegionSetPinnedRootScratch, RegionSetPinnedTerm, RegionSetPinnedTermBatchRejection,
     RegionSetPinnedTermOwnerRestoreStorage, RegionSetPinnedTermOwnerTransferStorage,
     RegionSetPinnedTermRejection, RegionSetPinnedTermTransfer,

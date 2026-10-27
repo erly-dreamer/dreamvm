@@ -35,7 +35,7 @@ use dreamvm_term::{
     RegionSetImportedTermBuildCommit, RegionSetListItem, RegionSetListVisit, RegionSetOwner,
     RegionSetOwnerBuildRejection, RegionSetPersistentMapPairFailure,
     RegionSetPersistentMapSnapshotCheckpoint, RegionSetPersistentMapSnapshotDirection,
-    RegionSetPersistentMapSnapshotRole, RegionSetPersistentMapSnapshotStep,
+    RegionSetPersistentMapSnapshotRole,
     RegionSetPinnedRootScratch, RegionSetPinnedTerm, RegionSetPinnedTermBatchRejection,
     RegionSetResidentListCell, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
     RegionSetTermRef, RegionSetTermRefRejection, RegionSetWritableAppendMode,
