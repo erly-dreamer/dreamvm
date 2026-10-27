@@ -911,6 +911,64 @@ fn taskless_process_serves_system_tasks_on_its_owner_scheduler() {
     assert_system_task_reply(&messages[1], "check_process_code", 102, "false");
 }
 
+#[test]
+fn taskless_system_gc_publishes_trace_and_reply() {
+    let mut sched = make_scheduler();
+    let requester = sched.test_admit_resident(SpawnOpts::default());
+    let target = sched.test_admit_resident(SpawnOpts::default());
+    let tracer = sched.test_admit_resident(SpawnOpts::default());
+    sched
+        .test_with_resident_mut_preserving_membership(&target, |process| {
+            process.flags.trace_flags |= dreamvm_trace::flags::TRACE_GC;
+            process.flags.tracer = Some(tracer.clone());
+        })
+        .expect("taskless tracee remains present");
+    let vm = sched.vm_registries();
+    let mut sessions = vm.trace.write().expect("trace sessions");
+    let reservation = sessions
+        .reserve_selected_tracee(0, 1)
+        .expect("reserve tracee");
+    drop(
+        sessions
+            .publish_selected_tracee(
+                &reservation,
+                target.clone(),
+                dreamvm_trace::registry::SelectedTraceePublication::Set {
+                    flags: dreamvm_trace::flags::TRACE_GC,
+                    association: dreamvm_trace::registry::SelectedTraceeAssociation::Direct(
+                        dreamvm_trace::registry::SelectedTraceDestination::Process(tracer.clone()),
+                    ),
+                },
+            )
+            .expect("publish tracee"),
+    );
+    drop(sessions);
+
+    submit_system_task(
+        &mut sched,
+        &requester,
+        &target,
+        (105, "garbage_collect", "major"),
+        false,
+    );
+    let events = await_messages(&mut sched, &tracer, 2);
+    let tags = events
+        .iter()
+        .map(|event| {
+            let erly_etf::Term::Tuple(fields) = event else {
+                panic!("trace must be a tuple");
+            };
+            let erly_etf::Term::Atom(tag) = &fields[2] else {
+                panic!("trace tag must be an atom");
+            };
+            tag.as_str().to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(tags, ["gc_major_start", "gc_major_end"]);
+    let replies = await_messages(&mut sched, &requester, 1);
+    assert_system_task_reply(&replies[0], "garbage_collect", 105, "true");
+}
+
 /// OTP routes a minor system-task GC through `scheduler_gc_proc`, which runs a
 /// major when `GEN_GCS(p) < MAX_GEN_GCS(p)` fails (`erl_gc.c`). With
 /// `fullsweep_after` 0 a requested minor is therefore a fullsweep and leaves
