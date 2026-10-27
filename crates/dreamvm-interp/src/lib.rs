@@ -16842,9 +16842,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let function = AtomIndex::pack(Atom::known("system_flag_scheduler_wall_time"), 0, 0);
         let resolution = resolve_dynamic_mfa_target(
             self.cur_module.owner(),
-            context
-                .module_table
-                .or(self.process.module_table.as_ref()),
+            context.module_table.or(self.process.module_table.as_ref()),
             context.code_server.map(Arc::as_ref),
             &module,
             &function,
@@ -16927,9 +16925,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let (code_server, module_table) = match self.proc_ctx.as_ref() {
             Some(context) => (
                 context.code_server.map(Arc::as_ref),
-                context
-                    .module_table
-                    .or(self.process.module_table.as_ref()),
+                context.module_table.or(self.process.module_table.as_ref()),
             ),
             None => (None, self.process.module_table.as_ref()),
         };
@@ -22911,9 +22907,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 let (code_server, module_table) = match self.proc_ctx.as_ref() {
                     Some(context) => (
                         context.code_server.map(Arc::as_ref),
-                        context
-                            .module_table
-                            .or(self.process.module_table.as_ref()),
+                        context.module_table.or(self.process.module_table.as_ref()),
                     ),
                     None => (None, self.process.module_table.as_ref()),
                 };
@@ -23062,9 +23056,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 let (code_server, module_table) = match self.proc_ctx.as_ref() {
                     Some(context) => (
                         context.code_server.map(Arc::as_ref),
-                        context
-                            .module_table
-                            .or(self.process.module_table.as_ref()),
+                        context.module_table.or(self.process.module_table.as_ref()),
                     ),
                     None => (None, self.process.module_table.as_ref()),
                 };

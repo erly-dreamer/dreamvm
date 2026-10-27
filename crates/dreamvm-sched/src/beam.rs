@@ -5596,7 +5596,10 @@ impl Scheduler {
     /// Observe the frozen process-info result, remaining allowance and open turn.
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]
-    pub fn test_process_info_probe_frozen_result(&self, pid: &DreamPid) -> Option<(OwnedTerm, i64, bool)> {
+    pub fn test_process_info_probe_frozen_result(
+        &self,
+        pid: &DreamPid,
+    ) -> Option<(OwnedTerm, i64, bool)> {
         self.kernel.test_process_info_probe_frozen_result(pid)
     }
 
@@ -7321,7 +7324,9 @@ impl Scheduler {
                 .expect("application-master seed cancellation retires after heap scope");
         }
         let (hash, detached_row) = detached?;
-        let row = detached_row.result.expect("application-master seed detaches");
+        let row = detached_row
+            .result
+            .expect("application-master seed detaches");
         let path = dreamvm_term::OwnedTermRolePath::root()
             .tuple_field(0)
             .unwrap();
@@ -10504,16 +10509,13 @@ mod tests {
             .claim_resident_home()
             .expect("the test scheduler owns its resident home");
 
-        let repr = dreamvm_loader::parse_beam(
-            dreamvm_test_fixtures::fixture_bytes("ets_foldl_receive_park_test"),
-        )
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+            "ets_foldl_receive_park_test",
+        ))
         .expect("parse the committed parked-fold fixture");
         let module_ir = Arc::new(
-            dreamvm_ir::lower(
-                &repr,
-                scheduler.arc_environment().bifs.bif_table.as_ref(),
-            )
-            .expect("lower the committed parked-fold fixture"),
+            dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+                .expect("lower the committed parked-fold fixture"),
         );
         let entry_function = module_ir
             .functions
@@ -10555,10 +10557,9 @@ mod tests {
 
         // Keep a real BEAM task runnable so quiet refill cannot replace the
         // fold process's deliberately small call allowance.
-        let spinner_repr = dreamvm_loader::parse_beam(
-            dreamvm_test_fixtures::fixture_bytes("signal_drain_sites"),
-        )
-        .expect("parse the committed signal fixture");
+        let spinner_repr =
+            dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("signal_drain_sites"))
+                .expect("parse the committed signal fixture");
         let spinner_ir = Arc::new(
             dreamvm_ir::lower(
                 &spinner_repr,
@@ -10587,15 +10588,14 @@ mod tests {
                     .interp
                     .current_dispatch_activated_module()
                     .is_some_and(|module| std::ptr::eq(module, fixture_owner.as_ref()));
-                let fold_callback = fixture_module
-                    && task
-                        .interp
-                        .call_stack
-                        .iter()
-                        .any(|frame| frame.return_ip == dreamvm_interp::APPLY_FUN_RETURN_SENTINEL)
-                    && module_ir
-                        .function_at_ip(task.interp.ip)
-                        .is_some_and(|function| function.arity == 2);
+                let fold_callback =
+                    fixture_module
+                        && task.interp.call_stack.iter().any(|frame| {
+                            frame.return_ip == dreamvm_interp::APPLY_FUN_RETURN_SENTINEL
+                        })
+                        && module_ir
+                            .function_at_ip(task.interp.ip)
+                            .is_some_and(|function| function.arity == 2);
                 (
                     fold_callback,
                     fixture_module && task.interp.ip == fold_call_ip,
@@ -10639,8 +10639,6 @@ mod tests {
 
         panic!("the parked ETS callback never stopped at its fold retry IP");
     }
-
-
 
     fn drain_os_signal_queue(scheduler: &mut Scheduler) {
         {
@@ -11530,7 +11528,9 @@ mod tests {
         let original_epoch = scheduler.env.code_load_epoch.load();
         assert!(Arc::ptr_eq(entry.dispatch().get(&name).unwrap(), &first));
 
-        let second = scheduler.activate_portable_module(Arc::new(second)).unwrap();
+        let second = scheduler
+            .activate_portable_module(Arc::new(second))
+            .unwrap();
         assert!(scheduler.env.code_load_epoch.load() > original_epoch);
         assert!(Arc::ptr_eq(entry.dispatch().get(&name).unwrap(), &first));
         let resumed = scheduler.env.modules.borrow_current_dispatch_snapshot();
@@ -11540,8 +11540,12 @@ mod tests {
         scheduler.unregister_module(&name);
         assert!(Arc::ptr_eq(resumed.dispatch().get(&name).unwrap(), &second));
         assert!(
-            !scheduler.env.modules.borrow_current_dispatch_snapshot()
-                .dispatch().contains_key(&name)
+            !scheduler
+                .env
+                .modules
+                .borrow_current_dispatch_snapshot()
+                .dispatch()
+                .contains_key(&name)
         );
     }
 

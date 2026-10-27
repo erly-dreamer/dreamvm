@@ -81,9 +81,14 @@ fn collect_slot_retirements(
     interp: &mut ProcessImpl,
     pid: &DreamPid,
     on_load: &std::cell::RefCell<
-        Option<(DreamPid, dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement)>,
+        Option<(
+            DreamPid,
+            dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement,
+        )>,
     >,
-    ets_clear: &std::cell::RefCell<Option<(DreamPid, dreamvm_interp::ResidentEtsClearRetirementOwner)>>,
+    ets_clear: &std::cell::RefCell<
+        Option<(DreamPid, dreamvm_interp::ResidentEtsClearRetirementOwner)>,
+    >,
     ets_candidate: &std::cell::RefCell<Option<(DreamPid, OwnedTerm)>>,
     code_mutation: &std::cell::RefCell<
         Option<(DreamPid, dreamvm_interp::ResidentCodeMutationRetirement)>,
@@ -572,15 +577,10 @@ impl ReservedBeamProcess<'_> {
                         if !scope.has_persistent_literal_origins() {
                             return Ok(None);
                         }
-                        task
-                            .interp
+                        task.interp
                             .with_selected_spawn_argument_slots(argument_count, |words| {
                                 scope
-                                    .detach_owned_term_cohort(
-                                        lease,
-                                        words,
-                                        &mut detach_retirement,
-                                    )
+                                    .detach_owned_term_cohort(lease, words, &mut detach_retirement)
                                     .result
                                     .map(Some)
                                     .map_err(|_| DirectSpawnError::SystemLimit)
@@ -908,9 +908,13 @@ impl PendingGc {
     }
 
     pub(crate) fn is_native_literal_release(&self) -> bool {
-        matches!(self, Self::SystemTask(PendingSystemTaskGc {
-            purpose: PendingSystemTaskGcPurpose::NativeLiteralRelease, ..
-        }))
+        matches!(
+            self,
+            Self::SystemTask(PendingSystemTaskGc {
+                purpose: PendingSystemTaskGcPurpose::NativeLiteralRelease,
+                ..
+            })
+        )
     }
 
     pub(crate) fn is_literal_release(&self) -> bool {
@@ -3297,17 +3301,35 @@ fn settle_running_non_send_materialization<'scope>(
             use crate::process_kernel::RunningSelectedProcessBifSettlement as Settlement;
             use dreamvm_interp::ResidentStatelessBifFailure as Failure;
             match active_kernel.settle_running_process_info_probe(
-                task, heap_scope, &slot.env.bifs.process_bif_table, &mut pending,
+                task,
+                heap_scope,
+                &slot.env.bifs.process_bif_table,
+                &mut pending,
             ) {
-                Ok(None) => PendingResidentMaterializationAttempt::ProcessInfoProbePostlease(pending),
+                Ok(None) => {
+                    PendingResidentMaterializationAttempt::ProcessInfoProbePostlease(pending)
+                }
                 Ok(Some(Settlement::Continue)) => PendingResidentMaterializationAttempt::Installed,
-                Ok(Some(Settlement::DirectProcessBifYield { .. })) => PendingResidentMaterializationAttempt::ProcessInfoProbeSignalYield,
-                Ok(Some(Settlement::PostpublicationIncident(containment))) => PendingResidentMaterializationAttempt::SpawnPostpublication(containment),
-                Ok(Some(_)) => unreachable!("a probe has only the original direct or signaled terminal"),
-                Err(Failure::HolderAllocation | Failure::DestinationReservation | Failure::RootInventory)
-                    if pending.call.is_some() => PendingResidentMaterializationAttempt::Retry(
-                        PendingResidentMaterialization::ProcessInfoProbe(pending)),
-                Err(failure) => PendingResidentMaterializationAttempt::ProcessInfoProbeFatal { pending, failure },
+                Ok(Some(Settlement::DirectProcessBifYield { .. })) => {
+                    PendingResidentMaterializationAttempt::ProcessInfoProbeSignalYield
+                }
+                Ok(Some(Settlement::PostpublicationIncident(containment))) => {
+                    PendingResidentMaterializationAttempt::SpawnPostpublication(containment)
+                }
+                Ok(Some(_)) => {
+                    unreachable!("a probe has only the original direct or signaled terminal")
+                }
+                Err(
+                    Failure::HolderAllocation
+                    | Failure::DestinationReservation
+                    | Failure::RootInventory,
+                ) if pending.call.is_some() => PendingResidentMaterializationAttempt::Retry(
+                    PendingResidentMaterialization::ProcessInfoProbe(pending),
+                ),
+                Err(failure) => PendingResidentMaterializationAttempt::ProcessInfoProbeFatal {
+                    pending,
+                    failure,
+                },
             }
         }
         PendingResidentMaterialization::PortHome(pending) => {
@@ -6712,7 +6734,8 @@ impl Scheduler {
                             slot.pending_profile_events.restore_gc_retry_seat(seat);
                         }
                         selected_gc_start_trace.set(
-                            active_kernel.gc_seat()
+                            active_kernel
+                                .gc_seat()
                                 .as_ref()
                                 .and_then(|seat| seat[0].as_ref())
                                 .is_some_and(PendingGc::has_trace),
@@ -6991,7 +7014,8 @@ impl Scheduler {
                             || process.has_pending_fatal_exit()
                     };
                     if terminal_signal_pending
-                        && let Some(pending) = active_kernel.gc_seat_mut()
+                        && let Some(pending) = active_kernel
+                            .gc_seat_mut()
                             .as_mut()
                             .and_then(|seat| seat[0].as_mut())
                     {
@@ -6999,13 +7023,15 @@ impl Scheduler {
                     }
                     running_slot.drain_high_priority_signals_before_dispatch =
                         terminal_signal_pending;
-                    let gc_source_frozen = active_kernel.gc_seat()
+                    let gc_source_frozen = active_kernel
+                        .gc_seat()
                         .as_ref()
                         .and_then(|seat| seat[0].as_ref())
                         .is_some_and(PendingGc::freezes_source);
                     if gc_source_frozen
                         && !terminal_signal_pending
-                        && active_kernel.gc_seat()
+                        && active_kernel
+                            .gc_seat()
                             .as_ref()
                             .and_then(|seat| seat[0].as_ref())
                             .is_some_and(|pending| matches!(pending, PendingGc::SystemTask(_)))
@@ -7076,7 +7102,10 @@ impl Scheduler {
                         selected_signal_service.replace(Some(erl_pid.clone()));
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
-                    let gc_purpose_live = active_kernel.gc_seat().as_ref().is_some_and(|seat| seat[0].is_some());
+                    let gc_purpose_live = active_kernel
+                        .gc_seat()
+                        .as_ref()
+                        .is_some_and(|seat| seat[0].is_some());
                     if gc_purpose_live && terminal_signal_pending {
                         let process = active_kernel.process_mut();
                         process.status = ProcessStatus::Waiting;
@@ -7284,7 +7313,8 @@ impl Scheduler {
                     // Service resumes the original logical allowance. A retained
                     // post-dispatch GC finishes that original outcome before any
                     // later executable entry can open another turn.
-                    let completing_gc = active_kernel.gc_seat()
+                    let completing_gc = active_kernel
+                        .gc_seat()
                         .as_ref()
                         .and_then(|seat| seat[0].as_ref())
                         .and_then(PendingGc::post_dispatch)
@@ -11415,11 +11445,14 @@ impl Scheduler {
                             selected_heap_observation.with_heap_words(words)
                         });
                     let start_info = retained_start_info.or_else(|| {
-                        (gc_snapshot.trace_flags & dreamvm_trace::flags::TRACE_GC == 0).then(|| selected_gc_trace_info(
-                            trace_heap_before,
-                            task.interp.stack_words,
-                            heap_capacity_request.map_or(0, |request| request.additional_words()),
-                        ))
+                        (gc_snapshot.trace_flags & dreamvm_trace::flags::TRACE_GC == 0).then(|| {
+                            selected_gc_trace_info(
+                                trace_heap_before,
+                                task.interp.stack_words,
+                                heap_capacity_request
+                                    .map_or(0, |request| request.additional_words()),
+                            )
+                        })
                     });
                     macro_rules! retain_gc_before_collection {
                         () => {{
@@ -11587,7 +11620,8 @@ impl Scheduler {
                                 }
                                 Phase::MinorEnd(deferred) => {
                                     if let Some(trace) = &mut gc_trace {
-                                        let mut major_start = start_info.expect("captured trace retains start info");
+                                        let mut major_start =
+                                            start_info.expect("captured trace retains start info");
                                         major_start.values[1] = major_start.values[1]
                                             .saturating_add(deferred.admission.extra_old_words);
                                         trace.start_major_collection(major_start);
@@ -11860,7 +11894,9 @@ impl Scheduler {
                     // decision, so the pair is always minor/minor or major/major.
 
                     if gc_did_run && let Some(mut event) = gc_trace {
-                        let after = gc_trace_after.get().expect("completed GC retains its trace observation");
+                        let after = gc_trace_after
+                            .get()
+                            .expect("completed GC retains its trace observation");
                         let reclaimed = gc_reclaimed_cell.get();
                         event.finish_collection(selected_gc_trace_info(
                             after,
@@ -12466,7 +12502,8 @@ impl Scheduler {
                     on_load_terminal_effect.replace(Some(effect));
                 }
                 selected_gc_start_trace.set(
-                    active_kernel.gc_seat()
+                    active_kernel
+                        .gc_seat()
                         .as_ref()
                         .and_then(|seat| seat[0].as_ref())
                         .is_some_and(PendingGc::has_trace),
@@ -12755,10 +12792,18 @@ impl Scheduler {
             if let Some((pid, pending)) = selected_process_info_probe_retirement.borrow_mut().take()
                 && let Err(incident) = pending.retire()
             {
-                self.terminate_process_immediately_with_incident(&pid, ExitReason::SystemLimit, incident);
+                self.terminate_process_immediately_with_incident(
+                    &pid,
+                    ExitReason::SystemLimit,
+                    incident,
+                );
             }
             if let Some(pid) = selected_process_info_probe.borrow_mut().take() {
-                self.kernel.advance_process_info_probe(&pid, &self.env.bifs.process_bif_table, &self.io.port_table);
+                self.kernel.advance_process_info_probe(
+                    &pid,
+                    &self.env.bifs.process_bif_table,
+                    &self.io.port_table,
+                );
             }
 
             if let Some(callback) = selected_classic_birth_callback.borrow_mut().take() {
@@ -14882,7 +14927,8 @@ mod suspended_signal_service_tests {
             let module = sched.activate_portable_module(Arc::new(module)).unwrap();
             let entry = sched
                 .prepare_selected_direct_entry(
-                    sched.atom_table()
+                    sched
+                        .atom_table()
                         .intern("persistent_release_dependency_target")
                         .unwrap(),
                     &[
@@ -14964,9 +15010,10 @@ mod suspended_signal_service_tests {
                 staged = sched
                     .kernel
                     .with_resident(&target, |process| {
-                        process.inbox.signal_iter().any(|signal| {
-                            matches!(signal, Signal::LiteralRelease { .. })
-                        })
+                        process
+                            .inbox
+                            .signal_iter()
+                            .any(|signal| matches!(signal, Signal::LiteralRelease { .. }))
                     })
                     .unwrap_or(false);
                 if staged {
@@ -15051,7 +15098,10 @@ mod suspended_signal_service_tests {
                     _ => {}
                 }
             }
-            assert!(observed_postlude_stop, "the postlude stops before the next opcode");
+            assert!(
+                observed_postlude_stop,
+                "the postlude stops before the next opcode"
+            );
             assert!(observed_send, "the original following send becomes visible");
             let sent = take_mailbox(&mut sched, &parent).expect("the original send arrives");
             assert_eq!(
@@ -15116,9 +15166,10 @@ mod suspended_signal_service_tests {
                 staged = sched
                     .kernel
                     .with_resident(&target, |process| {
-                        process.inbox.signal_iter().any(|signal| {
-                            matches!(signal, Signal::LiteralRelease { .. })
-                        })
+                        process
+                            .inbox
+                            .signal_iter()
+                            .any(|signal| matches!(signal, Signal::LiteralRelease { .. }))
                     })
                     .unwrap_or(false);
                 if staged {
@@ -15132,20 +15183,21 @@ mod suspended_signal_service_tests {
                 &sched.env.socket_delivery_registry,
                 &mut false,
             );
-            assert!(sched
-                .kernel
-                .with_resident(&target, |process| {
-                    process.has_pending_persistent_literal_release()
-                        && process.has_pending_signals()
-                })
-                .unwrap_or(false));
+            assert!(
+                sched
+                    .kernel
+                    .with_resident(&target, |process| {
+                        process.has_pending_persistent_literal_release()
+                            && process.has_pending_signals()
+                    })
+                    .unwrap_or(false)
+            );
             assert!(!sched.kernel.gc_source_is_frozen(&target));
 
             drive_until(&mut sched, |_| !queue.has_releases());
             assert_eq!(
                 sched.kernel.with_resident(&target, |process| {
-                    process.has_pending_selected_system_tasks()
-                        || process.has_pending_signals()
+                    process.has_pending_selected_system_tasks() || process.has_pending_signals()
                 }),
                 Some(false),
                 "the original release and its Inbox continuation both settle"
@@ -15445,8 +15497,8 @@ mod suspended_signal_service_tests {
                         resident.process_mut().request_gc(GcRequest::Major);
                         // Resume the real post-dispatch collection owner without
                         // executing another instruction from the loaded fixture.
-                        *resident.pending_gc = Some(Box::new([Some(
-                            PendingGc::PostDispatch(PendingPostDispatchGc {
+                        *resident.pending_gc = Some(Box::new([Some(PendingGc::PostDispatch(
+                            PendingPostDispatchGc {
                                 generation: resident.directory_generation(),
                                 result: Some(Err(InterpError::InstructionService {
                                     resume_ip: task.interp.ip,
@@ -15456,8 +15508,8 @@ mod suspended_signal_service_tests {
                                 on_load_returned: false,
                                 selected_native_fiber_wait: false,
                                 state: None,
-                            }),
-                        )]));
+                            },
+                        ))]));
                         task.interp.ip
                     })
                     .unwrap();
@@ -15755,7 +15807,10 @@ mod suspended_signal_service_tests {
         origin: DeferredGcOrigin,
     ) {
         let start_edge = origin == DeferredGcOrigin::SystemTaskStart;
-        let running = !matches!(origin, DeferredGcOrigin::SystemTask | DeferredGcOrigin::SystemTaskStart);
+        let running = !matches!(
+            origin,
+            DeferredGcOrigin::SystemTask | DeferredGcOrigin::SystemTaskStart
+        );
         let first_minor = origin == DeferredGcOrigin::RunningMinorBeforeFull;
         use dreamvm_trace::registry::{
             SelectedTraceDestination, SelectedTraceeAssociation, SelectedTraceePublication,
@@ -15813,9 +15868,11 @@ mod suspended_signal_service_tests {
             })
             .unwrap();
         if start_edge {
-            sched.test_with_resident_mut_rescheduled(&target, |process| {
-                process.status = ProcessStatus::Suspended;
-            }).unwrap();
+            sched
+                .test_with_resident_mut_rescheduled(&target, |process| {
+                    process.status = ProcessStatus::Suspended;
+                })
+                .unwrap();
         }
         if first_minor {
             // Supply the actual selected Full/check-Minor boundary explicitly.
@@ -15869,8 +15926,14 @@ mod suspended_signal_service_tests {
                             check_minor_before_full: true,
                         },
                     };
-                    assert!(resident.pending_gc.as_ref().is_none_or(|seat| seat[0].is_none()));
-                    let mut seat = resident.pending_gc
+                    assert!(
+                        resident
+                            .pending_gc
+                            .as_ref()
+                            .is_none_or(|seat| seat[0].is_none())
+                    );
+                    let mut seat = resident
+                        .pending_gc
                         .take()
                         .unwrap_or_else(|| Box::new([None]));
                     assert!(seat[0].is_none(), "the test starts with an empty GC seat");
@@ -15933,19 +15996,22 @@ mod suspended_signal_service_tests {
             );
             let _ = sched.kernel.drain_selected_resident_staging(&target, None);
             // Empty storage is pre-admitted capacity, not an active GC purpose.
-            assert!(sched
-                .kernel
-                .with_gc_seat_mut(&target, |seat| {
-                    assert!(seat.is_none());
-                    *seat = Some(Box::new([None]));
-                })
-                .is_some());
+            assert!(
+                sched
+                    .kernel
+                    .with_gc_seat_mut(&target, |seat| {
+                        assert!(seat.is_none());
+                        *seat = Some(Box::new([None]));
+                    })
+                    .is_some()
+            );
             if start_edge {
                 // The prepared-route fixture publishes directly, so nominate
                 // the same Service normally coalesced by scheduler wakeup.
-                sched.kernel.nominate_pending_resident_service(
-                    &target, 0, dreamvm_timer::now_ms(),
-                ).expect("the original parked Service retains the request");
+                sched
+                    .kernel
+                    .nominate_pending_resident_service(&target, 0, dreamvm_timer::now_ms())
+                    .expect("the original parked Service retains the request");
             } else {
                 let _ = sched.kernel.drain_selected_signals_with_progress(
                     &target,
@@ -15998,9 +16064,9 @@ mod suspended_signal_service_tests {
                         } else {
                             matches!(phase, Some(PendingSelectedGcPhase::Max(_)))
                         }) && trace
-                                .as_ref()
-                                .and_then(|trace| trace.prepared.as_ref())
-                                .is_some_and(|trace| trace.cursor < trace.events.len()),
+                            .as_ref()
+                            .and_then(|trace| trace.prepared.as_ref())
+                            .is_some_and(|trace| trace.cursor < trace.events.len()),
                     )
                 })
                 .flatten()
@@ -16010,10 +16076,7 @@ mod suspended_signal_service_tests {
             }
         }
         let position = sched.kernel.with_gc_seat(&target, |seat| {
-            match seat
-                .as_ref()
-                .and_then(|seat| seat[0].as_ref())
-            {
+            match seat.as_ref().and_then(|seat| seat[0].as_ref()) {
                 Some(PendingGc::SystemTask(pending)) => (
                     match pending.phase.as_ref() {
                         Some(PendingSelectedGcPhase::CaptureStart(_)) => "capture",
@@ -16097,12 +16160,17 @@ mod suspended_signal_service_tests {
         );
         assert!(sched.kernel.resident_has_staged_ingress(&target));
         if start_edge {
-            let start_info = sched.kernel.with_gc_seat(&target, |seat| {
-                let Some(PendingGc::SystemTask(pending)) = seat.as_ref()?.first()?.as_ref() else {
-                    return None;
-                };
-                pending.start_info
-            }).flatten().expect("captured start keeps its qualified observation");
+            let start_info = sched
+                .kernel
+                .with_gc_seat(&target, |seat| {
+                    let Some(PendingGc::SystemTask(pending)) = seat.as_ref()?.first()?.as_ref()
+                    else {
+                        return None;
+                    };
+                    pending.start_info
+                })
+                .flatten()
+                .expect("captured start keeps its qualified observation");
             for _ in 0..OBSERVATION_BUDGET {
                 sched.wake_for_signal(target.clone());
                 sched.drain_resident_signal_wakeups();
@@ -16114,10 +16182,14 @@ mod suspended_signal_service_tests {
                     }
                 }
                 sched.kernel.with_gc_seat(&target, |seat| {
-                    if let Some(PendingGc::SystemTask(pending)) = seat.as_ref().and_then(|seat| seat[0].as_ref())
+                    if let Some(PendingGc::SystemTask(pending)) =
+                        seat.as_ref().and_then(|seat| seat[0].as_ref())
                         && matches!(pending.phase, Some(PendingSelectedGcPhase::Start(_)))
                     {
-                        assert_eq!(pending.start_info.map(|info| info.values), Some(start_info.values));
+                        assert_eq!(
+                            pending.start_info.map(|info| info.values),
+                            Some(start_info.values)
+                        );
                     }
                 });
                 if !sched.kernel.has_pending_gc_purpose(&target)
@@ -16136,16 +16208,29 @@ mod suspended_signal_service_tests {
                 sched.kernel.gc_source_is_frozen(&target),
                 sched.kernel.has_required_inbox_prefix(&target),
             );
-            assert_eq!(sched.kernel.with_resident(&target, |process| process.inbox.message_len()), Some(1));
-            let message = take_mailbox(&mut sched, &target).expect("the staged message is delivered after GC");
-            assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(), erly_etf::Term::Atom(Atom::known("late_message")));
+            assert_eq!(
+                sched
+                    .kernel
+                    .with_resident(&target, |process| process.inbox.message_len()),
+                Some(1)
+            );
+            let message = take_mailbox(&mut sched, &target)
+                .expect("the staged message is delivered after GC");
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(message).unwrap(),
+                erly_etf::Term::Atom(Atom::known("late_message"))
+            );
             assert!(take_mailbox(&mut sched, &target).is_none());
-            let reply = take_mailbox(&mut sched, &requester).expect("the accepted GC request replies");
-            assert_eq!(dreamvm_etf::owned_to_etf(reply).unwrap(), erly_etf::Term::Tuple(vec![
-                erly_etf::Term::Atom(Atom::known("garbage_collect")),
-                erly_etf::Term::SmallInteger(42),
-                erly_etf::Term::Atom(Atom::known("true")),
-            ]));
+            let reply =
+                take_mailbox(&mut sched, &requester).expect("the accepted GC request replies");
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(reply).unwrap(),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(Atom::known("garbage_collect")),
+                    erly_etf::Term::SmallInteger(42),
+                    erly_etf::Term::Atom(Atom::known("true")),
+                ])
+            );
             assert!(take_mailbox(&mut sched, &requester).is_none());
             return;
         }

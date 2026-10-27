@@ -1571,8 +1571,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 }
                 // The private relay reply keeps the original binary-string
                 // protocol; the public bare fallback returns final charlists.
-                let arguments: Arc<[String]> =
-                    self.proc_ctx.as_deref()?.init_args.map(Arc::as_ref).map_or_else(
+                let arguments: Arc<[String]> = self
+                    .proc_ctx
+                    .as_deref()?
+                    .init_args
+                    .map(Arc::as_ref)
+                    .map_or_else(
                         || Arc::from([]),
                         |args| Arc::from(args.plain_arguments.clone()),
                     );
