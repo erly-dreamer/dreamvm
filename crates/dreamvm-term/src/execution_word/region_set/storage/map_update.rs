@@ -2752,7 +2752,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                         false,
                         open_source,
                         wire_identity,
-                        None,
                     )? {
                         PreparedRootedSemanticChildPreflight::Ready => {}
                         PreparedRootedSemanticChildPreflight::AdvancedHybridSchedule => {
@@ -3014,7 +3013,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             allow_root_pair,
             &mut source,
             &mut wire_identity,
-            None,
         )
     }
 
@@ -3032,7 +3030,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         allow_root_pair: bool,
         source: &mut Option<LiveB5Source<'owner>>,
         wire_identity: &mut Option<(Atom, u32)>,
-        _parent_projection_cache: Option<&mut RootedSemanticParentProjectionCache>,
     ) -> Result<PreparedRootedSemanticChildPreflight, PreparedMapUpdateSemanticPlanRejection> {
         // Acquire the reader and wire snapshot after the first child's root
         // role validation, never on a capacity-only return. Both remain local

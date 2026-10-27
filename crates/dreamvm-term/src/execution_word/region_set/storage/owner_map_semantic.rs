@@ -1308,7 +1308,6 @@ impl RegionSetOwner {
     ) -> Result<PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticFailure>
     {
         let mut open_source = None;
-        let mut parent_projection_cache = RootedSemanticParentProjectionCache::new();
         let mut wire_identity = None;
         self.start_or_resume_map_update_semantic_pair_inner(
             lease,
@@ -1326,7 +1325,6 @@ impl RegionSetOwner {
             work_budget,
             false,
             &mut open_source,
-            &mut parent_projection_cache,
             &mut wire_identity,
         )
     }
@@ -1353,7 +1351,6 @@ impl RegionSetOwner {
     ) -> Result<PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticFailure>
     {
         let mut open_source = None;
-        let mut parent_projection_cache = RootedSemanticParentProjectionCache::new();
         let mut wire_identity = None;
         self.start_or_resume_map_update_semantic_pair_inner(
             lease,
@@ -1371,7 +1368,6 @@ impl RegionSetOwner {
             work_budget,
             true,
             &mut open_source,
-            &mut parent_projection_cache,
             &mut wire_identity,
         )
     }
@@ -1394,7 +1390,6 @@ impl RegionSetOwner {
         work_budget: usize,
         allow_root_pair: bool,
         open_source: &mut Option<LiveB5Source<'owner>>,
-        parent_projection_cache: &mut RootedSemanticParentProjectionCache,
         wire_identity: &mut Option<(erly_symbols::Atom, u32)>,
     ) -> Result<PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticFailure>
     {
@@ -2375,7 +2370,6 @@ impl RegionSetOwner {
                 allow_root_pair && work_budget >= work_charged.max(1).saturating_add(1),
                 open_source,
                 wire_identity,
-                Some(&mut *parent_projection_cache),
             ) {
                 Ok(PreparedRootedSemanticChildPreflight::Ready) => {}
                 Ok(PreparedRootedSemanticChildPreflight::AdvancedHybridSchedule) => {

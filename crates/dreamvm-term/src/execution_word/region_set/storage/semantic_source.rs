@@ -15,14 +15,6 @@ use crate::execution_word::persistent_map_store::{
 use crate::execution_word::structural_fragment::FragmentNumericProjection;
 use crate::otp_hamt::OtpHamtHashNodeTag;
 
-impl RootedSemanticParentProjectionCache {
-    pub(super) fn new() -> Self {
-        Self { entry: None }
-    }
-
-
-}
-
 #[cfg(test)]
 impl Drop for RootBankPairSecondChildFaultGuard {
     fn drop(&mut self) {

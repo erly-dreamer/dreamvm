@@ -18,7 +18,6 @@ impl RegionSetOwner {
         let mut loan = RegionSetSemanticPairLoan {
             owner: self,
             open_source: None,
-            parent_projection_cache: RootedSemanticParentProjectionCache::new(),
             lexical_root_scan_identity: None,
             _thread_bound: core::marker::PhantomData,
         };
@@ -224,7 +223,6 @@ impl RegionSetSemanticPairLoan<'_> {
             work_budget,
             allow_root_pair,
             &mut self.open_source,
-            &mut self.parent_projection_cache,
             &mut wire_identity,
         )
     }

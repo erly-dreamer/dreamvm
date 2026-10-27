@@ -15865,19 +15865,6 @@ enum LiveSemanticObject {
     Resident(LiveResidentSemanticObject),
 }
 
-#[derive(Clone, Copy)]
-struct RootedHybridParentProjection {
-    role: usize,
-    word: ExecutionWord,
-    reference: DescriptorReference,
-}
-
-/// Reuse the same Hybrid parent across internal turns of one semantic call.
-/// The Hamt descriptor itself is reprojected from that call's reader on a hit.
-struct RootedSemanticParentProjectionCache {
-    entry: Option<RootedHybridParentProjection>,
-}
-
 #[cfg(test)]
 thread_local! {
     static FAIL_NEXT_ROOT_BANK_PAIR_SECOND_CHILD: Cell<bool> = const { Cell::new(false) };
@@ -15890,12 +15877,11 @@ struct RootBankPairSecondChildFaultGuard;
 #[doc(hidden)]
 /// One nonmoving owner loan for a yielding map semantic pair.
 ///
-/// The loan keeps an immutable source projection and a private parent cache.
+/// The loan keeps an immutable source projection.
 /// It never retains semantic root slices or VM wire identity across calls.
 pub struct RegionSetSemanticPairLoan<'owner> {
     owner: &'owner RegionSetOwner,
     open_source: Option<LiveB5Source<'owner>>,
-    parent_projection_cache: RootedSemanticParentProjectionCache,
     lexical_root_scan_identity: Option<RegionRootScanIdentity>,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -16042,7 +16028,6 @@ impl RegionSetSemanticPairLoan<'_> {
                     .filter(|retained| *retained <= semantic_roots.len())
                     .ok_or(PreparedMapUpdateSemanticPlanRejection::RoleMismatch)?;
                 semantic_roots.truncate(retained);
-                self.parent_projection_cache = RootedSemanticParentProjectionCache::new();
             }
             match progress {
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
