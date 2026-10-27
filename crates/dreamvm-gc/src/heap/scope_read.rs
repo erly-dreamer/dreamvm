@@ -3,6 +3,20 @@
 use super::*;
 
 impl ProcessTermScope<'_> {
+    /// Retire the semantic footprint of the exact finalized inline writer.
+    ///
+    /// # Errors
+    /// Rejects a foreign, stale, non-inline or already retired writer.
+    #[doc(hidden)]
+    pub fn retire_fresh_inline_writer_semantic(
+        &mut self,
+        writer: ExecutionWord,
+    ) -> Result<(), RegionSetTermProjectionRejection> {
+        self.region
+            .owner_mut()
+            .retire_fresh_inline_writer_semantic(writer)
+    }
+
     /// Whether installed metadata may retain a literal-area-backed term.
     ///
     /// This is only a fast rejection before exact reachable-root detachment;

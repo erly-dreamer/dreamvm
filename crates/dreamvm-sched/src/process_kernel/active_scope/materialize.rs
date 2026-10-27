@@ -2957,13 +2957,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Ok(dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built)) => {
                 let mut result = heap_scope.nil();
                 built.publish_into(&mut result);
-                return match task
-                    .interp
-                    .finish_fresh_inline_writable_construction(request, result)
-                {
-                    Ok(()) => RunningWritableConstructionPostAppend::Installed,
-                    Err(failure) => RunningWritableConstructionPostAppend::Fatal(failure),
-                };
+                return Self::finish_fresh_inline_writable_construction(
+                    task, heap_scope, request, result,
+                );
             }
             Ok(dreamvm_gc::ProcessRegionTermTailBuildAttempt::NeedsInventory(pending)) => pending,
             Err(failure) => {
@@ -3054,17 +3050,40 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Ok(Ok(built)) => {
                 let mut result = heap_scope.nil();
                 built.publish_into(&mut result);
-                match task
-                    .interp
-                    .finish_fresh_inline_writable_construction(request, result)
-                {
-                    Ok(()) => RunningWritableConstructionPostAppend::Installed,
-                    Err(failure) => RunningWritableConstructionPostAppend::Fatal(failure),
-                }
+                Self::finish_fresh_inline_writable_construction(task, heap_scope, request, result)
             }
             Ok(Err(Failure::Allocation)) => RunningWritableConstructionPostAppend::Retry,
             Ok(Err(failure)) => RunningWritableConstructionPostAppend::Fatal(failure),
             Err(_) => RunningWritableConstructionPostAppend::Fatal(Failure::RootInventory),
+        }
+    }
+
+    fn finish_fresh_inline_writable_construction(
+        task: &mut crate::Task,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: &dreamvm_interp::WritableConstructionSettlementRequest,
+        result: dreamvm_interp::ProcessWord,
+    ) -> RunningWritableConstructionPostAppend {
+        use dreamvm_interp::WritableConstructionSettlementFailure as Failure;
+        let writer = match task
+            .interp
+            .fresh_inline_writable_construction_writer(request)
+        {
+            Ok(writer) => writer,
+            Err(failure) => return RunningWritableConstructionPostAppend::Fatal(failure),
+        };
+        if heap_scope
+            .retire_fresh_inline_writer_semantic(writer)
+            .is_err()
+        {
+            return RunningWritableConstructionPostAppend::Fatal(Failure::PostcommitInvariant);
+        }
+        match task
+            .interp
+            .finish_fresh_inline_writable_construction(request, result)
+        {
+            Ok(()) => RunningWritableConstructionPostAppend::Installed,
+            Err(failure) => RunningWritableConstructionPostAppend::Fatal(failure),
         }
     }
 

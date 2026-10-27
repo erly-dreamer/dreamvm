@@ -829,6 +829,33 @@ impl ProcessImpl {
         })
     }
 
+    /// Borrow the current writer word for the exact completed inline request.
+    ///
+    /// # Errors
+    /// Returns a stale-request rejection if the original holder or stage changed.
+    #[doc(hidden)]
+    pub fn fresh_inline_writable_construction_writer(
+        &self,
+        request: &WritableConstructionSettlementRequest,
+    ) -> Result<ProcessWord, WritableConstructionSettlementFailure> {
+        let holder = self
+            .resident_writable_construction
+            .as_ref()
+            .ok_or(WritableConstructionSettlementFailure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || holder.live != request.live
+            || self.ip != request.resume_ip
+            || !matches!(holder.stage, ResidentWritableConstructionStage::FreshInline)
+        {
+            return Err(WritableConstructionSettlementFailure::StaleRequest);
+        }
+        self.ip
+            .checked_add(1)
+            .ok_or(WritableConstructionSettlementFailure::PostcommitInvariant)?;
+        Ok(holder.phase_one_writer)
+    }
+
     /// Publish an installed inline output and retire the original construction.
     ///
     /// # Errors
