@@ -543,8 +543,8 @@ so descendants shared with ordinary roots remain zero-charge as before. The
 stock counts direct objects, normalized BigInts, finite Floats at two words,
 ordinary Ref/PID/Port identities, Fun, FlatMap, and owned BinaryLease shells.
 Borrowed literal leases and literal-reachable descendants contribute zero.
-MagicRef, Resource, MatchContext, MapOrigin, NativeRecord, and HAMT records
-remain outside this census. This is not complete OTP heap accounting; the
+MagicRef, Resource, MatchContext, and NativeRecord cold records remain
+outside this census. Direct HAMT objects contribute through their direct words. This is not complete OTP heap accounting; the
 exact census remains available as the test/debug oracle and fallback where an
 existing producer does not already materialize exact occupancy.
 ProcessHeap observations, old-full checks, slot pressure, and contiguous

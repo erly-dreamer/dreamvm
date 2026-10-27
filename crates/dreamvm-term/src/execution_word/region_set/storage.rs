@@ -1264,8 +1264,6 @@ impl<'source> ResidentNativeRecordDefinition<'source> {
     }
 }
 
-/// Immutable HAMT owner selected by `persistent-map-store-v1`.
-///
 /// Typed payload authority for prepared and published cold records.
 ///
 /// Publication derives each record kind from its variant; no stored kind

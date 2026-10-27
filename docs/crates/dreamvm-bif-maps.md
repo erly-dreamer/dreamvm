@@ -148,10 +148,11 @@ bignum paths raise `badarg`. Stored HAMT routes use the term owner's checked
 Direct or Area projection. Its source-free envelope retains selected terminal
 coordinates and the next packed path, rather than a whole-map schedule. Collection requalifies those coordinates under the original
 retained root. The selected collision member is applied after exact-key sorting
-of the complete terminal, including keys from both sides. Key/value association
+of the complete terminal. Key/value association
 roots move together, and list traversal reverses both node and member order.
 Physical Flat fallback obtains each retained key's hash through the existing
-synchronous retained-root exact-hash reader, including nested Hybrid maps.
+synchronous retained-root exact-hash reader, including nested Direct and
+literal-Area maps.
 Its row ordering shares the term owner's nibble route policy. Both paths use
 retained-root total order after a complete hash tie. These readers borrow the
 current owner for one call, retain no semantic traversal state, and preserve
