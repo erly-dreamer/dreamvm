@@ -439,6 +439,16 @@ execution or a generation binding.
 
 ## Copying, literals and release
 
+Message payload copying preserves the source fun carrier. A global export
+remains a global literal, including after forwarding the received value; an
+already copied external fun remains a charged heap shell. Ordinary token-label
+copying converts a global export to a copied shell. The selected carrier governs
+both the construction quantity used for strict fit and its copy-fee receipt,
+matching OTP's literal shortcut before copying a boxed fun. Same-owner
+conversion retains the original global-export payload word, and retains local
+PID/Port words for either role because their BEAM values are immediate. Physical
+cold metadata alone does not require a positive message-copy stock.
+
 Selected-send detach can observe copy fees during its existing source discovery.
 Node completion memoizes ordinary and literal-optimized subtotals; each incoming
 edge adds its completed subtotal, so sharing does not undercharge a message.

@@ -413,6 +413,7 @@ fn expand_message_fun(
     values: &mut BuildVec<PreparedTermBuildValue>,
     work: &mut BuildVec<(ExecutionWord, usize, bool)>,
     reuse_literal: bool,
+    carrier: FunCarrier,
 ) -> Result<Option<TermBuildNode>, RegionSetTermBuildRejection> {
     let invalid = || RegionSetTermBuildRejection::InvalidBuiltTerm;
     let metadata = reader
@@ -458,7 +459,7 @@ fn expand_message_fun(
         index: metadata.index(),
         old_index: metadata.old_index(),
         old_uniq: metadata.old_uniq(),
-        carrier: FunCarrier::ordinary(metadata.kind()).literal_copy(),
+        carrier,
     }))
 }
 
@@ -712,7 +713,9 @@ fn expand_literal_area_message_node(
                 bit_start,
                 bit_len,
                 ..
-            } = owner.joined_binary_projection(root).map_err(|_| invalid())?
+            } = owner
+                .joined_binary_projection(root)
+                .map_err(|_| invalid())?
             {
                 *semantic_shell = Some(ERL_REFC_BITS_WORDS);
                 return Ok(TermBuildNode::Binary {
@@ -1010,7 +1013,8 @@ fn expand_message_graph(
         if !literal_reuse_payload && literal_area {
             return Ok(MessageExpansion::Unsupported);
         }
-        if reuse_literal && literal_area {
+        // Same-owner litopt copying retains original Area and export literals.
+        if reuse_literal && (literal_area || global_fun) {
             existing_roots
                 .try_reserve(1)
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -1154,7 +1158,8 @@ fn expand_message_graph(
                     .map_err(|_| invalid())?;
                 let slot_index =
                     usize::try_from(reference.owner_slot() - 1).map_err(|_| invalid())?;
-                let (_, record, _) = source.record_pointer(slot_index).map_err(|_| invalid())?;
+                let (_, record, descriptor) =
+                    source.record_pointer(slot_index).map_err(|_| invalid())?;
                 match record.kind {
                     DescriptorRecordKind::ResidentPid => TermBuildNode::Pid {
                         identity: reader
@@ -1275,6 +1280,11 @@ fn expand_message_graph(
                             &mut values,
                             &mut work,
                             reuse_literal,
+                            if role == 0 {
+                                descriptor.fun().carrier
+                            } else {
+                                descriptor.fun().carrier.literal_copy()
+                            },
                         )? {
                             Some(node) => node,
                             None => return Ok(MessageExpansion::Unsupported),
@@ -1308,6 +1318,24 @@ fn expand_message_graph(
                 }
             }
         };
+        // Local PIDs and ports have immediate BEAM semantics even though
+        // this representation keeps typed cold metadata. A same-owner copy
+        // retains those exact words for either role, with no message stock.
+        if literal_reuse_payload
+            && match &node {
+                TermBuildNode::Pid { identity } => identity.beam_heap_words() == 0,
+                TermBuildNode::Port { identity } => identity.beam_heap_words() == 0,
+                _ => false,
+            }
+        {
+            existing_roots
+                .try_reserve(1)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            let existing_root = existing_roots.len();
+            existing_roots.push(word);
+            values[slot] = PreparedTermBuildValue::ExistingRoot(existing_root);
+            continue;
+        }
         let placement = node.selected_seal_placement(
             &mut direct_words,
             &mut cold_descriptors,

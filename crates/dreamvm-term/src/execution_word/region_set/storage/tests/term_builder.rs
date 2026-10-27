@@ -5488,3 +5488,297 @@ fn flat_birth_normalizes_resolved_atom_run_with_paired_cold_values() {
         }
     }
 }
+
+#[test]
+fn lexical_peer_message_copy_preserves_global_export_fun_across_hops() {
+    fn receiver(domain: &Domain) -> RegionSetOwner {
+        let mut young = FreshDirectInput::empty();
+        young.capacity = 512;
+        RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                descriptor_capacity: 64,
+            },
+        )
+        .unwrap()
+    }
+    fn carriers(
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+        mut list: ExecutionWord,
+    ) -> Vec<FunCarrier> {
+        let mut result = Vec::new();
+        for _ in 0..17 {
+            let (carrier, tail) = owner
+                .with_term_ref(lease, list, |term| {
+                    term.with_cons(|head, tail| {
+                        let DecodedExecutionWord::External(reference) =
+                            head.execution_word().decode().unwrap()
+                        else {
+                            panic!("the copied head remains a fun")
+                        };
+                        let source = LiveB5Source::open_region_set_detach(owner).unwrap();
+                        let (_, plan, record) = source
+                            .record_pointer((reference.owner_slot() - 1) as usize)
+                            .unwrap();
+                        assert_eq!(plan.kind, DescriptorRecordKind::ResidentFun);
+                        (record.fun().carrier, tail.execution_word())
+                    })
+                    .unwrap()
+                    .unwrap()
+                })
+                .unwrap();
+            result.push(carrier);
+            list = tail;
+        }
+        assert_eq!(list, ExecutionWord::nil());
+        result
+    }
+    let domain = Domain::new();
+    let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let fun = builder.external_fun(Atom::known("erlang"), Atom::known("self"), 0)?;
+        let mut list = builder.nil()?;
+        for _ in 0..17 {
+            list = builder.cons(fun, list)?;
+        }
+        builder.select_result(list)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        0,
+        0,
+    )
+    .unwrap();
+    let root = sender
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
+    assert_eq!(
+        carriers(&sender, &domain.lease, root),
+        vec![FunCarrier::GlobalExport; 17]
+    );
+    let mut first = receiver(&domain);
+    let mut copied = first
+        .with_prepared_resident_message_copy(
+            &sender,
+            &domain.lease,
+            &[root, root],
+            RegionSetFragmentInstallVHeapBase::default(),
+            Some(RegionSetIncomingMessageAllocation::new(103)),
+            |loan| {
+                let loan = loan.unwrap();
+                assert_eq!(loan.message_copy_words(0), Some(34));
+                assert_eq!(loan.message_copy_words(1), Some(68));
+                assert!(!loan.requires_fragment_slot());
+                loan.commit().unwrap()
+            },
+        )
+        .unwrap();
+    assert_eq!(copied.allocation_words, 102);
+    let outputs = copied.take_cohort_outputs().unwrap();
+    assert_eq!(
+        carriers(&first, &domain.lease, outputs[0]),
+        vec![FunCarrier::GlobalExport; 17]
+    );
+    assert_eq!(
+        carriers(&first, &domain.lease, outputs[1]),
+        vec![FunCarrier::CopiedExternal; 17]
+    );
+    for (source, words, carrier) in [
+        (outputs[0], 34, FunCarrier::GlobalExport),
+        (outputs[1], 68, FunCarrier::CopiedExternal),
+    ] {
+        for (free, fragment) in [(words, true), (words + 1, false)] {
+            let mut second = receiver(&domain);
+            let result = second
+                .with_prepared_resident_message_copy(
+                    &first,
+                    &domain.lease,
+                    &[source],
+                    RegionSetFragmentInstallVHeapBase::default(),
+                    Some(RegionSetIncomingMessageAllocation::new(free)),
+                    |loan| {
+                        let loan = loan.unwrap();
+                        assert_eq!(loan.message_copy_words(0), Some(words));
+                        assert_eq!(loan.requires_fragment_slot(), fragment);
+                        loan.commit().unwrap()
+                    },
+                )
+                .unwrap();
+            assert_eq!(result.allocation_words, words);
+            assert_eq!(
+                carriers(&second, &domain.lease, result.exported_root),
+                vec![carrier; 17]
+            );
+            second.close();
+        }
+    }
+    first.close();
+    sender.close();
+}
+
+#[test]
+fn same_owner_area_fun_copy_retains_payload_and_copies_ordinary_label() {
+    let domain = Domain::new();
+    let fun = EtfTerm::Export(erly_etf::Export {
+        module: Atom::known("erlang"),
+        function: Atom::known("self"),
+        arity: 0,
+    });
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&fun)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let area = cohort.resident_literal_area().unwrap();
+    area.enable_admission().unwrap();
+    let mut young = FreshDirectInput::empty();
+    young.capacity = 64;
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young,
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 16,
+        },
+    )
+    .unwrap();
+    let root = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_roots[0];
+    let mut result = owner
+        .with_prepared_same_owner_message_conversion(
+            &domain.lease,
+            root,
+            Some(root),
+            RegionSetFragmentInstallVHeapBase::default(),
+            |attempt| {
+                let RegionSetSameOwnerMessageConversionAttempt::Fit(loan) = attempt else {
+                    panic!("the ordinary label fits")
+                };
+                assert_eq!(loan.message_copy_words(0), Some(0));
+                assert_eq!(loan.message_copy_words(1), Some(2));
+                loan.commit().unwrap()
+            },
+        )
+        .unwrap();
+    assert_eq!(result.allocation_words, 2);
+    let outputs = result.take_cohort_outputs().unwrap();
+    assert_eq!(
+        outputs[0], root,
+        "the original literal payload remains the original Area selection"
+    );
+    let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+    let DecodedExecutionWord::External(reference) = outputs[1].decode().unwrap() else {
+        panic!("the label remains a fun")
+    };
+    let (_, plan, record) = source
+        .record_pointer((reference.owner_slot() - 1) as usize)
+        .unwrap();
+    assert_eq!(plan.kind, DescriptorRecordKind::ResidentFun);
+    assert_eq!(record.fun().carrier, FunCarrier::CopiedExternal);
+    owner.close();
+}
+
+#[test]
+fn same_owner_zero_stock_message_values_keep_original_words() {
+    let domain = Domain::new();
+    let base = RegionSetFragmentInstallVHeapBase::default();
+    for family in 0..3 {
+        let mut young = FreshDirectInput::empty();
+        young.capacity = 64;
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                descriptor_capacity: 32,
+            },
+        )
+        .unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = match family {
+                0 => builder.external_fun(Atom::known("erlang"), Atom::known("self"), 0)?,
+                1 => builder.pid(domain.vm.mint_pid(0, 0).unwrap())?,
+                _ => builder.port(domain.vm.mint_port(37).unwrap())?,
+            };
+            builder.select_result(value)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build_with_transient_pins(
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            0,
+            0,
+        )
+        .unwrap();
+        let root = owner
+            .install_prepared_term_build(&domain.lease, Box::new([]), base, plan)
+            .unwrap()
+            .exported_root;
+        let before = owner_projection_state(&owner);
+        let result = owner
+            .with_prepared_same_owner_message_conversion(
+                &domain.lease,
+                root,
+                None,
+                base,
+                |attempt| {
+                    let RegionSetSameOwnerMessageConversionAttempt::Fit(loan) = attempt else {
+                        panic!("zero stock requires no new tail")
+                    };
+                    assert_eq!(loan.message_copy_words(0), Some(0));
+                    assert!(!loan.requires_fragment_slot());
+                    loan.commit().unwrap()
+                },
+            )
+            .unwrap();
+        assert_eq!(result.exported_root, root);
+        assert_eq!(result.allocation_words, 0);
+        assert_eq!(result.fragment_words, 0);
+        assert_eq!(owner_projection_state(&owner), before);
+        if family != 0 {
+            owner
+                .with_prepared_same_owner_message_conversion(
+                    &domain.lease,
+                    root,
+                    Some(root),
+                    base,
+                    |attempt| {
+                        let RegionSetSameOwnerMessageConversionAttempt::Fit(loan) = attempt else {
+                            panic!("ordinary local identity is also immediate")
+                        };
+                        assert_eq!(loan.message_copy_words(1), Some(0));
+                        assert!(!loan.requires_fragment_slot());
+                        let mut result = loan.commit().unwrap();
+                        assert_eq!(
+                            result.take_cohort_outputs().unwrap().as_ref(),
+                            &[root, root]
+                        );
+                    },
+                )
+                .unwrap();
+        }
+        owner.close();
+    }
+}
