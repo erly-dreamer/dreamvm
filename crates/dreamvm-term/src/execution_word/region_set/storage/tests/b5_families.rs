@@ -2078,9 +2078,9 @@ fn b5_borrowed_original_detach_keeps_provenance_and_occurrence_aliases() {
 }
 
 #[test]
-fn snapshot_association_tail_exact_fit_is_atomic_and_survives_collection() {
+fn snapshot_cons_tail_exact_fit_is_atomic_and_survives_collection() {
     let domain = Domain::new();
-    for free_words in [4, 5, 8] {
+    for free_words in [1, 2, 4] {
         let mut owner = RegionSetOwner::build(
             &domain.lease,
             FreshB5Input {
@@ -2095,25 +2095,22 @@ fn snapshot_association_tail_exact_fit_is_atomic_and_survives_collection() {
             .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
             .unwrap();
         let before = owner_projection_state(&owner);
-        let commit = owner.try_append_rooted_snapshot_head(
+        let commit = owner.try_append_rooted_snapshot_cons(
             &[retained],
             0,
-            SnapshotConsHead::Association {
-                key: ExecutionWord::small(17).unwrap(),
-                value: ExecutionWord::small(23).unwrap(),
-            },
+            ExecutionWord::small(17).unwrap(),
             RegionSetFragmentInstallVHeapBase {
                 young_binary_words: 13,
                 old_binary_words: 19,
             },
         );
-        if free_words == 4 {
+        if free_words == 1 {
             assert!(commit.is_none());
             assert_eq!(owner_projection_state(&owner), before);
             owner.close();
             continue;
         }
-        let commit = commit.expect("the whole five-word association fits");
+        let commit = commit.expect("the whole two-word cons fits");
         assert!(commit.rewritten_existing_roots.is_none());
         assert_eq!(
             (
@@ -2121,7 +2118,7 @@ fn snapshot_association_tail_exact_fit_is_atomic_and_survives_collection() {
                 commit.constructed_words,
                 commit.allocation_words
             ),
-            (2, 5, 5)
+            (1, 2, 2)
         );
         assert_eq!(
             (
@@ -2134,46 +2131,22 @@ fn snapshot_association_tail_exact_fit_is_atomic_and_survives_collection() {
             owner_projection_state(&owner).base_address,
             before.base_address
         );
-        assert_eq!(owner.young_word_len(), 7);
-        let mut cursor = commit.exported_root;
-        let mut tuple = ExecutionWord::nil();
-        assert_eq!(
-            owner
-                .project_owner_list_cell_into(&mut cursor, &mut tuple)
-                .unwrap(),
-            RegionSetResidentListCell::Cons
-        );
-        assert_eq!(cursor, retained);
+        assert_eq!(owner.young_word_len(), 4);
         let collected = owner
             .collect_stopped(Box::new([commit.exported_root, retained]))
             .ok()
             .unwrap();
         let mut cursor = collected.roots[0];
-        let mut tuple = ExecutionWord::nil();
+        let mut head = ExecutionWord::nil();
         assert_eq!(
             collected
                 .owner
-                .project_owner_list_cell_into(&mut cursor, &mut tuple)
+                .project_owner_list_cell_into(&mut cursor, &mut head)
                 .unwrap(),
             RegionSetResidentListCell::Cons
         );
         assert_eq!(cursor, collected.roots[1]);
-        collected
-            .owner
-            .with_owner_term_ref(tuple, |tuple| {
-                assert_eq!(tuple.tuple_arity().unwrap(), Some(2));
-                assert_eq!(
-                    tuple.with_tuple_element(0, |key| key.as_small()).unwrap(),
-                    Some(Some(17))
-                );
-                assert_eq!(
-                    tuple
-                        .with_tuple_element(1, |value| value.as_small())
-                        .unwrap(),
-                    Some(Some(23))
-                );
-            })
-            .unwrap();
+        assert_eq!(head, ExecutionWord::small(17).unwrap());
         collected.owner.close();
     }
 }

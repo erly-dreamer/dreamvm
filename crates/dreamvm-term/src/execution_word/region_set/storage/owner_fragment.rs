@@ -349,99 +349,6 @@ fn refresh_detach_session_one(
     Ok(true)
 }
 
-// A selected Store association already has two qualified input roles and one
-// complete-inventory accumulator. Reuse the ordinary imported term builder's
-// sealed tuple/cons graph only for a fitting nonmoving append. The snapshot
-// output plan remains the replacement authority on every miss.
-fn prepare_snapshot_fused_build(
-    snapshot: &PersistentMapSnapshotBuildPlan,
-) -> Option<(Box<[PreparedImportedTermBuildRole]>, PreparedTermBuild)> {
-    fn imported_role(root: &PersistentMapPairBuildRoot) -> Option<PreparedImportedTermBuildRole> {
-        match root {
-            PersistentMapPairBuildRoot::Fragment { source, root } => {
-                Some(PreparedImportedTermBuildRole::SharedRoot {
-                    source: *source,
-                    root: *root,
-                })
-            }
-            PersistentMapPairBuildRoot::Inline(word) => {
-                let inline = match word.decode().ok()? {
-                    DecodedExecutionWord::Small(value) => DetachedInlineTerm::Small(value),
-                    DecodedExecutionWord::Atom(index) => DetachedInlineTerm::Atom(
-                        crate::atom_registry::resolve(index)?.atom_index().clone(),
-                    ),
-                    DecodedExecutionWord::EmptyTuple => DetachedInlineTerm::EmptyTuple,
-                    DecodedExecutionWord::Nil => DetachedInlineTerm::Nil,
-                    _ => return None,
-                };
-                Some(PreparedImportedTermBuildRole::Inline(inline))
-            }
-        }
-    }
-
-    let imported_count = match &snapshot.role {
-        PersistentMapSnapshotBuildRole::Association {
-            key: PersistentMapPairBuildRoot::Inline(_),
-            value: PersistentMapPairBuildRoot::Inline(_),
-        }
-        | PersistentMapSnapshotBuildRole::Root(PersistentMapPairBuildRoot::Inline(_)) => {
-            return None;
-        }
-        PersistentMapSnapshotBuildRole::Association { .. } => 2,
-        PersistentMapSnapshotBuildRole::Root(_) => 1,
-    };
-    let plan = PreparedTermBuildPlan::build(imported_count + 1, |builder, roots| {
-        let accumulator = builder.existing(roots.get(0).expect("one accumulator root"))?;
-        let head = match &snapshot.role {
-            PersistentMapSnapshotBuildRole::Association { .. } => {
-                let key = builder.existing(roots.get(1).expect("one key role"))?;
-                let value = builder.existing(roots.get(2).expect("one value role"))?;
-                builder.tuple(&[key, value])?
-            }
-            PersistentMapSnapshotBuildRole::Root(_) => {
-                builder.existing(roots.get(1).expect("one selected root"))?
-            }
-        };
-        let result = builder.cons(head, accumulator)?;
-        builder.select_result(result)
-    })
-    .ok()?;
-    let mut ordinals = Vec::new();
-    ordinals.try_reserve_exact(1).ok()?;
-    if !has_exact_capacity(&ordinals, 1) {
-        return None;
-    }
-    ordinals.push(snapshot.accumulator_root_ordinal);
-    let ordinals = finish_exact_box(ordinals, 1).ok()?;
-    let plan = plan
-        .prepare_with_root_binding(
-            |_| -> Result<AtomIndex, core::convert::Infallible> {
-                unreachable!("the snapshot recipe contains no atom literals")
-            },
-            PreparedTermBuildRootBinding::ExistingThenImported {
-                ordinals,
-                imported: imported_count,
-            },
-        )
-        .ok()?;
-    if plan.direct_words != snapshot.direct_words() || plan.cold_descriptors != 0 {
-        return None;
-    }
-    let mut roles = Vec::new();
-    roles.try_reserve_exact(imported_count).ok()?;
-    if !has_exact_capacity(&roles, imported_count) {
-        return None;
-    }
-    match &snapshot.role {
-        PersistentMapSnapshotBuildRole::Association { key, value } => {
-            roles.push(imported_role(key)?);
-            roles.push(imported_role(value)?);
-        }
-        PersistentMapSnapshotBuildRole::Root(root) => roles.push(imported_role(root)?),
-    }
-    Some((finish_exact_box(roles, imported_count).ok()?, plan))
-}
-
 fn copied_map_field_word(
     plans: &[FragmentCopyPlan],
     field: PreparedCopiedMapField,
@@ -2882,10 +2789,7 @@ impl RegionSetOwner {
             })
     }
 
-    fn is_fused_term_build_fragment_graph(
-        plan: &FragmentCopyPlan,
-        allow_inline_binary: bool,
-    ) -> bool {
+    fn is_fused_term_build_fragment_graph(plan: &FragmentCopyPlan) -> bool {
         plan.descriptor_inputs.iter().all(|input| {
             matches!(
                 input,
@@ -2896,13 +2800,9 @@ impl RegionSetOwner {
                         | ResidentDescriptorInput::BigInt(_)
                 ))
             )
-        }) && plan.binary_inputs.iter().all(|binary| {
-            binary.as_ref().is_none_or(|binary| {
-                allow_inline_binary
-                    && matches!(binary, fragment_copy::PreparedFragmentBinary::Inline { .. })
-            })
-        }) && plan.direct_starts.len() == plan.direct_words
-            && plan.objects().iter().enumerate().all(|(index, object)| {
+        }) && plan.binary_inputs.iter().all(Option::is_none)
+            && plan.direct_starts.len() == plan.direct_words
+            && plan.objects().iter().all(|object| {
                 object.reused.is_some()
                     || (object.binary_lease_slot.is_none()
                         && (matches!(
@@ -2938,21 +2838,7 @@ impl RegionSetOwner {
                                     | FragmentObjectShape::BigInt,
                                 FragmentCopyPlacement::Cold { .. }
                             )
-                        ) || (allow_inline_binary
-                            && matches!(
-                                (object.root.shape(), object.placement),
-                                (
-                                    FragmentObjectShape::Binary | FragmentObjectShape::BitBinary,
-                                    FragmentCopyPlacement::Direct {
-                                        kind: DirectKind::Boxed,
-                                        ..
-                                    }
-                                )
-                            )
-                            && matches!(
-                                plan.binary_inputs.get(index),
-                                Some(Some(fragment_copy::PreparedFragmentBinary::Inline { .. }))
-                            ))))
+                        )))
             })
     }
 
@@ -3400,11 +3286,6 @@ impl RegionSetOwner {
         {
             return Err(FragmentHeapCopyRejection::InvalidRoot);
         }
-        if let MultiFragmentOutputPlan::PersistentMapSnapshot(plan) = output_plan
-            && plan.accumulator_root_ordinal >= existing_roots.len()
-        {
-            return Err(FragmentHeapCopyRejection::InvalidRoot);
-        }
         let source = LiveB5Source::open_region_set_detach(self)
             .map_err(map_fragment_relocation_rejection)?;
         if let MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } = output_plan {
@@ -3674,7 +3555,6 @@ impl RegionSetOwner {
             MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } => {
                 (plan.direct_words, plan.cold_descriptors)
             }
-            MultiFragmentOutputPlan::PersistentMapSnapshot(plan) => (plan.direct_words(), 0),
             MultiFragmentOutputPlan::GetMapElements(_) => (0, 0),
         };
         next_direct = next_direct
@@ -3686,25 +3566,7 @@ impl RegionSetOwner {
         if next_descriptor > MAX_EXECUTION_EXTERNAL_OWNER_SLOT as usize {
             return Err(FragmentHeapCopyRejection::Capacity);
         }
-        let young_capacity = if matches!(
-            output_plan,
-            MultiFragmentOutputPlan::PersistentMapSnapshot(PersistentMapSnapshotBuildPlan {
-                role: PersistentMapSnapshotBuildRole::Root(PersistentMapPairBuildRoot::Inline(_)),
-                ..
-            })
-        ) {
-            // One complete replacement pays for an amortized run of inline
-            // snapshot cons cells. Growth remains bounded by the existing
-            // process direct-word limit; an unrepresentable reserve falls
-            // back to the exact live extent.
-            next_direct
-                .checked_next_power_of_two()
-                .filter(|capacity| {
-                    u64::try_from(*capacity).is_ok_and(|n| n <= MAX_PROCESS_HEAP_WORDS)
-                })
-                .unwrap_or(next_direct)
-                .max(source.descriptor.young_capacity)
-        } else if next_direct > source.descriptor.young_capacity {
+        let young_capacity = if next_direct > source.descriptor.young_capacity {
             Self::term_build_growth_capacity(
                 source.descriptor,
                 next_direct - source.descriptor.young_len,
@@ -3784,31 +3646,8 @@ impl RegionSetOwner {
                 true
             }
         };
-        let allow_inline_binary = matches!(
-            output_plan,
-            MultiFragmentOutputPlan::PersistentMapSnapshot(_)
-        );
-        let mut snapshot_build = if imported_append_allowed
-            && next_direct <= source.descriptor.young_capacity
-            && collection::direct_tail_fits(source.descriptor, next_direct)
-            && plans
-                .iter()
-                .all(|plan| Self::is_fused_term_build_fragment_graph(plan, allow_inline_binary))
-        {
-            match &*output_plan {
-                MultiFragmentOutputPlan::PersistentMapSnapshot(snapshot) => {
-                    prepare_snapshot_fused_build(snapshot)
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
         let imported_build = match output_plan {
             MultiFragmentOutputPlan::ImportedTermBuild { roles, plan } => Some((&roles[..], plan)),
-            MultiFragmentOutputPlan::PersistentMapSnapshot(_) => snapshot_build
-                .as_mut()
-                .map(|(roles, plan)| (&roles[..], plan)),
             _ => None,
         };
         if imported_append_allowed
@@ -3830,7 +3669,7 @@ impl RegionSetOwner {
             && collection::direct_tail_fits(source.descriptor, next_direct)
             && plans
                 .iter()
-                .all(|plan| Self::is_fused_term_build_fragment_graph(plan, allow_inline_binary))
+                .all(|plan| Self::is_fused_term_build_fragment_graph(plan))
             && let Some(cold_slots) = prepare_cold_slot_append(
                 &source,
                 next_descriptor
@@ -4261,8 +4100,7 @@ impl RegionSetOwner {
                     }
                 }
             }
-            MultiFragmentOutputPlan::PersistentMapSnapshot(_)
-            | MultiFragmentOutputPlan::GetMapElements(_) => {}
+            MultiFragmentOutputPlan::GetMapElements(_) => {}
         }
         if record_kinds.len() != descriptor.cold_len {
             return Err(FragmentHeapCopyRejection::Destination);
@@ -4273,7 +4111,6 @@ impl RegionSetOwner {
         let output_root_count = match output_plan {
             MultiFragmentOutputPlan::ExportSelectedRoots { .. } => exported_root_count,
             MultiFragmentOutputPlan::ImportedTermBuild { .. } => 1,
-            MultiFragmentOutputPlan::PersistentMapSnapshot(_) => 1,
             MultiFragmentOutputPlan::GetMapElements(plan) => plan.roots.len(),
         };
         let mut exported_roots = Vec::new();
@@ -4354,7 +4191,6 @@ impl RegionSetOwner {
         }
         let fragment_direct_end = first_direct;
         let fragment_descriptor_end = first_descriptor;
-        let mut imported_snapshot_roots = None;
         let mut imported_source_roots = None;
         let additional_starts: &[PlannedDirectStart] = match output_plan {
             MultiFragmentOutputPlan::ExportSelectedRoots { .. } => &[],
@@ -4417,136 +4253,6 @@ impl RegionSetOwner {
                 exported_roots.push(exported_root);
                 imported_source_roots = Some(literal_roots);
                 &plan.direct_starts
-            }
-            MultiFragmentOutputPlan::PersistentMapSnapshot(plan) => {
-                let accumulator = rewritten_existing_roots
-                    .get(plan.accumulator_root_ordinal)
-                    .copied()
-                    .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
-                match &plan.role {
-                    PersistentMapSnapshotBuildRole::Association { key, value } => {
-                        let key = persistent_map_pair_build_root_word(key, &plans, &draft)?;
-                        let value = persistent_map_pair_build_root_word(value, &plans, &draft)?;
-                        let tuple_index = fragment_direct_end;
-                        let cons_index = tuple_index
-                            .checked_add(3)
-                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                        let header = ObjectStorageWord::header(ObjectKind::Tuple, 2)
-                            .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
-                        let tuple_word = ExecutionWord::direct(
-                            destination_direct_pointer(
-                                draft.core(),
-                                DirectSpace::Young,
-                                tuple_index,
-                            )
-                            .map_err(|_| FragmentHeapCopyRejection::Destination)?,
-                            DirectKind::Boxed,
-                        )
-                        .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
-                        let result_word = ExecutionWord::direct(
-                            destination_direct_pointer(
-                                draft.core(),
-                                DirectSpace::Young,
-                                cons_index,
-                            )
-                            .map_err(|_| FragmentHeapCopyRejection::Destination)?,
-                            DirectKind::Cons,
-                        )
-                        .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
-                        for (offset, word) in [
-                            header,
-                            ObjectStorageWord::execution(key),
-                            ObjectStorageWord::execution(value),
-                            ObjectStorageWord::execution(tuple_word),
-                            ObjectStorageWord::execution(accumulator),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            write_relocated_direct_word(
-                                &mut draft,
-                                DirectSpace::Young,
-                                tuple_index
-                                    .checked_add(offset)
-                                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
-                                word,
-                                &RelocationFaultSelector::default(),
-                            )
-                            .map_err(map_fragment_relocation_rejection)?;
-                            copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedWord(
-                                tuple_index
-                                    .checked_add(offset)
-                                    .and_then(|index| {
-                                        index.checked_sub(source.descriptor.young_len)
-                                    })
-                                    .and_then(|index| index.checked_add(1))
-                                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
-                            ))?;
-                        }
-                        first_direct = first_direct
-                            .checked_add(5)
-                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                        imported_snapshot_roots = Some(([key, value], 2));
-                        exported_roots.push(result_word);
-                        &[
-                            PlannedDirectStart::public(DirectStartShape::Boxed),
-                            PlannedDirectStart::public(DirectStartShape::Interior),
-                            PlannedDirectStart::public(DirectStartShape::Interior),
-                            PlannedDirectStart::public(DirectStartShape::Cons),
-                            PlannedDirectStart::public(DirectStartShape::Interior),
-                        ]
-                    }
-                    PersistentMapSnapshotBuildRole::Root(root) => {
-                        let root = persistent_map_pair_build_root_word(root, &plans, &draft)?;
-                        let cons_index = fragment_direct_end;
-                        let result_word = ExecutionWord::direct(
-                            destination_direct_pointer(
-                                draft.core(),
-                                DirectSpace::Young,
-                                cons_index,
-                            )
-                            .map_err(|_| FragmentHeapCopyRejection::Destination)?,
-                            DirectKind::Cons,
-                        )
-                        .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
-                        for (offset, word) in [
-                            ObjectStorageWord::execution(root),
-                            ObjectStorageWord::execution(accumulator),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            write_relocated_direct_word(
-                                &mut draft,
-                                DirectSpace::Young,
-                                cons_index
-                                    .checked_add(offset)
-                                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
-                                word,
-                                &RelocationFaultSelector::default(),
-                            )
-                            .map_err(map_fragment_relocation_rejection)?;
-                            copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedWord(
-                                cons_index
-                                    .checked_add(offset)
-                                    .and_then(|index| {
-                                        index.checked_sub(source.descriptor.young_len)
-                                    })
-                                    .and_then(|index| index.checked_add(1))
-                                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
-                            ))?;
-                        }
-                        first_direct = first_direct
-                            .checked_add(2)
-                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                        imported_snapshot_roots = Some(([root, ExecutionWord::nil()], 1));
-                        exported_roots.push(result_word);
-                        &[
-                            PlannedDirectStart::public(DirectStartShape::Cons),
-                            PlannedDirectStart::public(DirectStartShape::Interior),
-                        ]
-                    }
-                }
             }
             MultiFragmentOutputPlan::GetMapElements(plan) => {
                 let imported_count = plan
@@ -4676,25 +4382,6 @@ impl RegionSetOwner {
                 }
             }
         }
-        if let MultiFragmentOutputPlan::PersistentMapSnapshot(plan) = output_plan {
-            let marks = reachability.object_marks(DirectSpace::Young);
-            let result_reachable = match &plan.role {
-                PersistentMapSnapshotBuildRole::Association { .. } => {
-                    marks.get(fragment_direct_end) == Some(&1)
-                        && marks.get(
-                            fragment_direct_end
-                                .checked_add(3)
-                                .ok_or(FragmentHeapCopyRejection::Capacity)?,
-                        ) == Some(&1)
-                }
-                PersistentMapSnapshotBuildRole::Root(_) => {
-                    marks.get(fragment_direct_end) == Some(&1)
-                }
-            };
-            if !result_reachable {
-                return Err(FragmentHeapCopyRejection::InvalidReference);
-            }
-        }
         if let MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } = output_plan {
             for placement in plan.node_placements.iter().copied() {
                 let reachable = match placement {
@@ -4724,29 +4411,18 @@ impl RegionSetOwner {
         // enclosing-result scan above does. The retained prefix is already
         // included in binary_vheap_base and must not be charged or rejected
         // again as a newly imported old-generation lease.
-        let imported_binary_vheap = match imported_snapshot_roots {
-            Some((roots, len)) => {
+        let imported_binary_vheap = match imported_source_roots.as_deref() {
+            Some(roots) if !roots.is_empty() => {
                 trace_b5_reachability_charging_descriptor_suffix(
                     &candidate_source,
-                    &roots[..len],
+                    roots,
                     first_charged_descriptor,
                 )
                 .map_err(map_fragment_import_scan_rejection)?
                 .binary_vheap
             }
-            None => match imported_source_roots.as_deref() {
-                Some(roots) if !roots.is_empty() => {
-                    trace_b5_reachability_charging_descriptor_suffix(
-                        &candidate_source,
-                        roots,
-                        first_charged_descriptor,
-                    )
-                    .map_err(map_fragment_import_scan_rejection)?
-                    .binary_vheap
-                }
-                Some(_) => B5BinaryVHeapScan::default(),
-                None => reachability.binary_vheap,
-            },
+            Some(_) => B5BinaryVHeapScan::default(),
+            None => reachability.binary_vheap,
         };
         if imported_binary_vheap.old_words != 0 || imported_binary_vheap.old_leases != 0 {
             return Err(FragmentHeapCopyRejection::Destination);
