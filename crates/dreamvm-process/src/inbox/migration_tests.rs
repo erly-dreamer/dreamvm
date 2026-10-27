@@ -1249,6 +1249,66 @@ fn nil_word() -> ExecutionWord {
     dreamvm_term::execution_word_proof().nil()
 }
 
+#[test]
+fn selected_alias_fragment_refusal_retains_source_and_accepted_mode() {
+    use dreamvm_term::{OwnedTermCohort, PreparedTermBuildPlan, TermBuildRootMap};
+    let atoms = std::sync::Arc::new(dreamvm_atom_table::AtomTable::default());
+    let table = crate::ProcessTable::new(std::sync::Arc::clone(&atoms));
+    let lease = table.term_domain_lease();
+    let mut source = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).unwrap();
+    let mut retirement = None;
+    let owned = source.with_term_scope(|mut scope| {
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let field = builder.small(7)?;
+            let tuple = builder.tuple(&[field])?;
+            builder.select_result(tuple)
+        }).unwrap();
+        let mut root = scope.nil();
+        scope.prepare_term_build(
+            lease, plan, TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+            |_: erly_symbols::Atom| -> Result<dreamvm_term::AtomIndex, core::convert::Infallible> { unreachable!() },
+            |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+        ).unwrap().build().unwrap().into_parts().0.publish_into(&mut root);
+        scope.detach_owned_term(lease, root, &mut retirement).result.unwrap()
+    });
+    if let Some(retirement) = retirement { retirement.retire().unwrap(); }
+    let alias = table.identity_domain().mint_ref([7, 0, 0]).unwrap();
+    let mut recipe = ResidentSignalPublicationRecipe::alias_message(
+        alias, dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
+        OwnedTermCohort::new(vec![owned]).unwrap(), ResidentStagedSeqTrace::Reset, false,
+    ).unwrap();
+    recipe.set_selected_alias_fragment_mode(InboxMessageDataMode::OnHeap);
+    let mut inbox = Inbox::new();
+    let mut destination = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).unwrap();
+    let prepared = inbox.prepare_resident_signal_publication(nil_word(), recipe).unwrap();
+    let prepared = inbox.prevalidate_resident_signal_publication(prepared).unwrap();
+    let failed = destination.with_term_scope(|mut scope| prepared.install_for_scheduler_terminal_with_fragment_slot(
+        &mut scope, lease, atoms.as_ref(),
+        |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+        || Err(dreamvm_term::RegionSetTermBuildRejection::Allocation),
+    ));
+    let Err(ResidentInboxPublicationInstallFailure::RetrySignal { recipe, .. }) = failed else {
+        panic!("a refused Fragment slot retains the original alias source");
+    };
+    assert_eq!(recipe.accepted_fragment_mode, Some(InboxMessageDataMode::OnHeap));
+    assert_eq!(inbox.signal_len(), 0);
+    let prepared = inbox.prepare_resident_signal_publication(nil_word(), recipe).unwrap();
+    let prepared = inbox.prevalidate_resident_signal_publication(prepared).unwrap();
+    let committed = destination.with_term_scope(|mut scope| prepared.install_for_scheduler_terminal_with_fragment_slot(
+        &mut scope, lease, atoms.as_ref(),
+        |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+        || inbox.try_reserve_next_matched_fragment_slot_with_pending(0)
+            .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation),
+    )).unwrap_or_else(|_| panic!("the retained alias imports on retry"));
+    inbox.prepare_scheduler_resident_inbox_postcommit(committed).publish();
+    let Some(Signal::AliasMsg { message_data, .. }) = inbox.next_signal(false) else {
+        panic!("the original alias signal reaches its ordered position");
+    };
+    assert_eq!(message_data.data_mode, InboxMessageDataMode::OnHeap);
+    assert!(message_data.fragment_words > 0);
+    assert!(message_data.fragment_span.is_some());
+}
+
 fn live_persistent_literal_signal_source(
     table: &crate::ProcessTable,
 ) -> (

@@ -2141,6 +2141,21 @@ impl PrevalidatedResidentSignalPublication {
         SchedulerResidentInboxPostcommitPublication,
         ResidentInboxPublicationInstallFailure<InventoryError>,
     > {
+        assert!(self.credit.accepted_fragment_mode.is_none(), "selected aliases require their Fragment reservation");
+        self.install_for_scheduler_terminal_with_fragment_slot(heap, lease, atoms, admit, || Ok(()))
+    }
+
+    /// Install a signal with its selected message Fragment reservation.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn install_for_scheduler_terminal_with_fragment_slot<'roots, InventoryError>(
+        self,
+        heap: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+        atoms: &dreamvm_atom_table::AtomTable,
+        admit: impl for<'scan> FnOnce(&mut ProcessRegionRootAdmission<'scan>) -> Result<Rootset<'roots>, InventoryError>,
+        mut reserve_fragment_slot: impl FnMut() -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+    ) -> Result<SchedulerResidentInboxPostcommitPublication, ResidentInboxPublicationInstallFailure<InventoryError>> {
         let Self {
             mut credit,
             roots: owned,
@@ -2149,9 +2164,24 @@ impl PrevalidatedResidentSignalPublication {
         } = self;
         let root_count = target.root_count();
         let mut retirement_incident = false;
+        let fragment_slot_refused = std::cell::Cell::new(false);
+        let mut reserve_fragment_slot = || match reserve_fragment_slot() {
+            Ok(()) => Ok(()),
+            Err(rejection) => {
+                fragment_slot_refused.set(true);
+                Err(rejection)
+            }
+        };
+        let mut fragment_words = 0;
+        let mut fragment_span = None;
         let owner_nil = heap.nil();
         let mut outputs = [owner_nil; 2];
         if let Some(owned) = owned {
+            let owned = match owned {
+                ResidentSignalOwnedRoots::Cohort(cohort) if credit.accepted_fragment_mode.is_some() =>
+                    ResidentSignalOwnedRoots::Batch(cohort.into_exact_terms()),
+                owned => owned,
+            };
             match owned {
                 ResidentSignalOwnedRoots::Cohort(owned) => {
                     let mut owned = Some(owned);
@@ -2213,12 +2243,15 @@ impl PrevalidatedResidentSignalPublication {
                 }
                 ResidentSignalOwnedRoots::Batch(roles) => {
                     let mut roles = Some(roles);
-                    let commit = match heap.try_install_nonmoving_owned_inbox_batch(
+                    let fast = if credit.accepted_fragment_mode.is_some() {
+                        Ok(Ok(None))
+                    } else { heap.try_install_nonmoving_owned_inbox_batch(
                         lease,
                         &mut roles,
                         |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
                         &mut outputs[..root_count],
-                    ) {
+                    ) };
+                    let commit = match fast {
                         Ok(Ok(Some(commit))) => commit,
                         Ok(Ok(None)) => {
                             let installer = match heap.prepare_guarded_owned_term_import_batch_install(
@@ -2268,9 +2301,23 @@ impl PrevalidatedResidentSignalPublication {
                             return Err(ResidentInboxPublicationInstallFailure::SignalPreparation);
                         }
                     };
-                            installer
-                                .install_import_batch()
-                                .map_err(ResidentInboxPublicationInstallFailure::Install)?
+                            let installer = if credit.accepted_fragment_mode.is_some() {
+                                installer.with_incoming_message_allocation(Some(dreamvm_term::RegionSetIncomingMessageAllocation::new(0)))
+                            } else { installer };
+                            match installer.install_import_batch_with_fragment_slot(&mut reserve_fragment_slot) {
+                                Ok(commit) => commit,
+                                Err(failure) => {
+                                    if fragment_slot_refused.get() && !failure.retirement_incident
+                                        && let Some(roles) = roles.take()
+                                    {
+                                        return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
+                                            failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                                            recipe: restore_prevalidated_signal(credit, Some(ResidentSignalOwnedRoots::Batch(roles)), target),
+                                        });
+                                    }
+                                    return Err(ResidentInboxPublicationInstallFailure::Install(failure));
+                                }
+                            }
                         }
                         Err(_) => {
                             return Err(ResidentInboxPublicationInstallFailure::SignalPreparation);
@@ -2280,6 +2327,8 @@ impl PrevalidatedResidentSignalPublication {
                         }
                     };
                     retirement_incident = commit.retirement_incident;
+                    fragment_words = commit.fragment_words;
+                    fragment_span = commit.fragment_span;
                     credit.literal_area_admissions =
                         dreamvm_gc::ProcessLiteralAreaAdmissionCustody::from_owned(
                             commit.literal_area_admissions,
@@ -2395,7 +2444,15 @@ impl PrevalidatedResidentSignalPublication {
                 ) => return Err(ResidentInboxPublicationInstallFailure::SignalPreparation),
             }
         }
-        let signal = target.install(outputs);
+        let mut signal = target.install(outputs);
+        if let Some(mode) = credit.accepted_fragment_mode {
+            let Signal::AliasMsg { message_data, .. } = signal.as_mut() else {
+                unreachable!("selected signal placement belongs to an alias message");
+            };
+            message_data.data_mode = mode;
+            message_data.fragment_words = u32::try_from(fragment_words).unwrap_or(u32::MAX);
+            message_data.fragment_span = fragment_span;
+        }
         credit.reservation.arm_postcommit();
         Ok(SchedulerResidentInboxPostcommitPublication {
             kind: SchedulerResidentInboxPostcommitKind::Signal { credit, signal },

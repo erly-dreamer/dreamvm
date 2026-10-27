@@ -3448,6 +3448,12 @@ impl<Local> PreparedResidentDeliveryCommit<Local> {
 }
 
 impl PreparedResidentSignalDelivery {
+    /// Whether this delivery carries a signal rather than a message.
+    #[doc(hidden)]
+    pub fn is_signal_delivery(&self) -> bool {
+        matches!(self.batch, PreparedResidentDeliveryBatch::Signal(_))
+    }
+
     /// Reserve one ordered MONITOR prefix before this delivery's actual effect.
     /// Refusal preserves the original delivery and leaves publication unchanged.
     #[doc(hidden)]
