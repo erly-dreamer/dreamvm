@@ -115,7 +115,7 @@ fn direct_conversion_control_waits_for_its_ordered_task_fold() {
     let process = admission.process_mut();
     let prepared = process.prepare_message_queue_data_conversion().unwrap();
     process
-        .try_commit_direct_message_queue_data_conversion(prepared, || true)
+        .try_commit_direct_message_queue_data_conversion(prepared, &mut || true)
         .unwrap_or_else(|_| panic!("the empty private arrival frontier admits conversion"));
     assert!(process.has_pending_message_queue_data_conversion());
     assert!(process.message_queue_data_off_heap());
@@ -164,7 +164,7 @@ fn direct_conversion_refuses_before_an_older_local_arrival() {
     process.commit_owner_local_arrival_prepared(batch, &mut storage).ok().unwrap();
     let prepared = process.prepare_message_queue_data_conversion().unwrap();
     let mut completed = false;
-    assert!(process.try_commit_direct_message_queue_data_conversion(prepared, || {
+    assert!(process.try_commit_direct_message_queue_data_conversion(prepared, &mut || {
         completed = true;
         true
     }).is_err());

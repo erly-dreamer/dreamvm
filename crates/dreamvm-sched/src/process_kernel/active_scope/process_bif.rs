@@ -248,9 +248,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 } else {
                     None
                 };
+                let wake = if conversion.is_some() {
+                    Some(self.context.state.prepare_mailbox_mode_wake(&self.process().pid)
+                        .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?)
+                } else {
+                    None
+                };
                 (
                     prior,
-                    PreparedSelectedProcessFlag::MessageQueueDataOffHeap { value, conversion },
+                    PreparedSelectedProcessFlag::MessageQueueDataOffHeap { value, conversion, wake },
                 )
             }
             dreamvm_process::SelectedProcessFlag::Sensitive(value) => {
@@ -450,7 +456,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     unreachable!("special selected process flags are prepared separately")
                 }
             },
-            PreparedSelectedProcessFlag::MessageQueueDataOffHeap { value, conversion } => {
+            PreparedSelectedProcessFlag::MessageQueueDataOffHeap { value, conversion, wake: _ } => {
                 let process = self.process_mut();
                 if let Some(conversion) = conversion {
                     process.commit_message_queue_data_conversion(conversion);
@@ -2764,6 +2770,69 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     ),
                     _ => None,
                 };
+                let mut process_flag = process_flag;
+                if matches!(
+                    &process_flag,
+                    Some(PreparedSelectedProcessFlag::MessageQueueDataOffHeap {
+                        conversion: Some(_), ..
+                    })
+                ) {
+                    let Some(PreparedSelectedProcessFlag::MessageQueueDataOffHeap {
+                        value: true, conversion: Some(conversion), wake: Some(wake),
+                    }) = process_flag.take() else {
+                        return Err(ResidentStatelessBifFailure::Dispatch);
+                    };
+                    let PreparedDirectTerminal::ReturnAtom(atom) = prepared_terminal else {
+                        return Err(ResidentStatelessBifFailure::Dispatch);
+                    };
+                    let mut containment = self.prepare_running_process_bif_postpublication_containment()?;
+                    let mut original_call = Some(call);
+                    let mut terminal_result = None;
+                    let terminal_called = std::cell::Cell::new(false);
+                    let mut terminal = || {
+                        terminal_called.set(true);
+                        let result = task.interp.finish_direct_process_bif_return_atom(
+                            heap_scope,
+                            original_call.take().expect("the conversion terminal runs once"),
+                            &atom,
+                        );
+                        let accepted = result.is_ok();
+                        terminal_result = Some(result);
+                        accepted
+                    };
+                    let direct = self.process_mut()
+                        .try_commit_direct_message_queue_data_conversion(conversion, &mut terminal);
+                    let routed = match direct {
+                        Ok(()) => None,
+                        Err(conversion) if !terminal_called.get() => {
+                            match self.process_mut().try_commit_routed_message_queue_data_conversion(
+                                conversion, &wake, &mut terminal,
+                            ) {
+                                Ok(claim) => Some(claim),
+                                Err(_) if !terminal_called.get() => {
+                                    return Ok(RunningSelectedProcessBifSettlement::Yield);
+                                }
+                                Err(_) => None,
+                            }
+                        }
+                        Err(_) => None,
+                    };
+                    if let Some(Err(failure)) = terminal_result {
+                        return Err(failure);
+                    }
+                    if let Some(claim) = routed {
+                        if let Err(incident) = dreamvm_process::complete_mailbox_mode_wake(
+                            &mut self.context, wake, claim,
+                        ) {
+                            retain_first_panic(Err(incident), &mut containment.terminal.holder_drop_panic);
+                        }
+                    }
+                    return Ok(if containment.terminal.holder_drop_panic.is_some() {
+                        RunningSelectedProcessBifSettlement::PostpublicationIncident(containment)
+                    } else {
+                        RunningSelectedProcessBifSettlement::Continue
+                    });
+                }
                 let (terminal, retirement_incident) = match prepared_terminal {
                     PreparedDirectTerminal::ReturnArgument(index) => (
                         task.interp

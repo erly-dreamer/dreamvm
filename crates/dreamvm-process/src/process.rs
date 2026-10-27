@@ -1202,6 +1202,7 @@ impl PendingMessageQueueDataConversion {
 pub struct PreparedMessageQueueDataConversion {
     marker: crate::inbox::PreparedMessageQueueDataConversionMarker,
     acceptance_frontier: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
+    signal: crate::inbox::PreparedResidentSignalBatch,
 }
 
 /// One accepted rootless system task in original target arrival order.
@@ -12165,7 +12166,7 @@ impl Process {
     /// Whether one selected system task remains accepted but incomplete.
     #[doc(hidden)]
     pub fn has_pending_selected_system_tasks(&self) -> bool {
-        self.rare_opt().is_some_and(|rare| {
+        self.has_pending_message_queue_data_conversion() || self.rare_opt().is_some_and(|rare| {
             !rare.pending_system_gc.is_empty()
                 || !rare.pending_system_code_checks.is_empty()
                 || !rare.pending_internal_system_tasks.is_empty()
@@ -12234,9 +12235,13 @@ impl Process {
         let acceptance_frontier = self
             .inbox
             .message_queue_data_conversion_acceptance_frontier();
+        let signal = crate::inbox::PreparedResidentSignalBatch::try_identity(
+            Signal::MessageQueueDataConversion(PendingMessageQueueDataConversion::new()),
+        ).map_err(|_| ())?;
         Ok(PreparedMessageQueueDataConversion {
             marker,
             acceptance_frontier,
+            signal,
         })
     }
 
@@ -12248,21 +12253,27 @@ impl Process {
     pub fn try_commit_direct_message_queue_data_conversion(
         &mut self,
         mut prepared: PreparedMessageQueueDataConversion,
-        terminal: impl FnOnce() -> bool,
+        terminal: &mut impl FnMut() -> bool,
     ) -> Result<(), PreparedMessageQueueDataConversion> {
         let cell = match &self.mailbox_mode {
             ProcessMailboxMode::Private(_) => None,
             ProcessMailboxMode::Published(cell) => Some(cell.clone()),
         };
-        let mut terminal = Some(terminal);
         let commit = |ingress_present: bool, mode: Option<&std::sync::atomic::AtomicU8>| {
             if ingress_present || self.arrival_owner.is_some() {
                 return Err(prepared);
             }
-            if !terminal.take().expect("the conversion terminal runs once")() {
+            if !terminal() {
                 return Err(prepared);
             }
-            prepared.marker.install_record(PendingMessageQueueDataConversion::new());
+            let entry = prepared.signal.into_uncommitted_entry().expect("the conversion signal remains prepared");
+            let crate::inbox::StagedEntry::Signal(signal) = entry else {
+                unreachable!("the conversion admission owns one staged signal");
+            };
+            let crate::inbox::ResidentStagedSignal::Identity(Signal::MessageQueueDataConversion(request)) = signal.into_resident_signal() else {
+                unreachable!("the conversion admission retains its rootless record");
+            };
+            prepared.marker.install_record(request);
             self.inbox.commit_message_queue_data_conversion_marker(prepared.marker);
             match mode {
                 Some(mode) => mode.store(3, std::sync::atomic::Ordering::Release),
@@ -12274,6 +12285,41 @@ impl Process {
             Some(cell) => cell.with_publication(|ingress, mode| commit(ingress.is_some(), Some(mode))),
             None => commit(false, None),
         }
+    }
+
+    /// Publish the conversion control behind the exact installed ingress.
+    /// A previously claimed prefix stays with its original owner and causes
+    /// refusal before the caller's terminal is committed.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn try_commit_routed_message_queue_data_conversion(
+        &mut self,
+        prepared: PreparedMessageQueueDataConversion,
+        wake: &crate::PreparedMailboxModeWake,
+        terminal: &mut impl FnMut() -> bool,
+    ) -> Result<Option<crate::ArrivalWakeClaim>, PreparedMessageQueueDataConversion> {
+        let ProcessMailboxMode::Published(cell) = &self.mailbox_mode else {
+            return Err(prepared);
+        };
+        if self.arrival_owner.is_some() {
+            return Err(prepared);
+        }
+        cell.with_publication(|ingress, mode| {
+            let Some(ingress) = ingress.filter(|ingress| wake.matches_ingress(ingress)) else {
+                return Err(prepared);
+            };
+            let PreparedMessageQueueDataConversion { marker, acceptance_frontier, signal } = prepared;
+            let commit = match ingress.begin_prepared_resident_signal_commit(signal) {
+                Ok(commit) => commit,
+                Err(signal) => return Err(PreparedMessageQueueDataConversion { marker, acceptance_frontier, signal }),
+            };
+            if !terminal() {
+                let signal = commit.into_uncommitted_signal();
+                return Err(PreparedMessageQueueDataConversion { marker, acceptance_frontier, signal });
+            }
+            let claim = commit.commit_with(|| mode.store(3, std::sync::atomic::Ordering::Release));
+            Ok(claim)
+        })
     }
 
     /// Commit the preadmitted ordered anchor and its sole task owner.

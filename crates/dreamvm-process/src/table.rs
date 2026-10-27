@@ -3029,6 +3029,15 @@ pub struct PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget);
 #[doc(hidden)]
 pub struct PreparedMailboxModeWake(Option<SelectedOwnerExitWake>);
 
+impl PreparedMailboxModeWake {
+    pub(crate) fn matches_ingress(&self, ingress: &Arc<crate::ArrivalIngress>) -> bool {
+        match &self.0 {
+            Some(SelectedOwnerExitWake::Local { route, .. }) => route.same_arrival_ingress(ingress),
+            Some(SelectedOwnerExitWake::Routed { .. }) | None => false,
+        }
+    }
+}
+
 /// Exact off-VM channel completion reserved for one selected monitor exit.
 ///
 /// The reservation blocks replies and competing terminal monitor events while
@@ -7644,7 +7653,7 @@ impl ProcessState {
     pub fn prepare_mailbox_mode_wake(&self, target: &Pid) -> Result<PreparedMailboxModeWake, ()> {
         match self.pid_directory.resolve_route(target) {
             Ok(route) => self
-                .prepare_selected_resolved_wake(route, true)
+                .prepare_selected_resolved_wake(route, false)
                 .map(|wake| PreparedMailboxModeWake(Some(wake)))
                 .map_err(|_| ()),
             Err(crate::PidMigrationError::RoutesDisabled) => Ok(PreparedMailboxModeWake(None)),
@@ -9238,6 +9247,24 @@ fn qualify_selected_local_arrival(
                 retire_unpublished_selected_signal_entry(owner, entry, &mut first);
             }
             first.map_or(Ok(()), Err)
+        }
+    }
+}
+
+/// Complete the already accepted mode-control wake after releasing the cell
+/// and ingress guards. No accepted control is replayed on an incident.
+#[doc(hidden)]
+pub fn complete_mailbox_mode_wake(
+    owner: &mut impl ResidentOwner,
+    wake: PreparedMailboxModeWake,
+    claim: Option<crate::ArrivalWakeClaim>,
+) -> std::thread::Result<()> {
+    match wake.0 {
+        Some(SelectedOwnerExitWake::Local { route, action, storage }) =>
+            qualify_selected_local_arrival(owner, route, action, storage, claim),
+        Some(SelectedOwnerExitWake::Routed { .. }) | None => {
+            assert!(claim.is_none(), "a mode control publishes only through its local wake");
+            Ok(())
         }
     }
 }

@@ -126,6 +126,7 @@ pub(crate) enum PreparedSelectedProcessFlag {
     MessageQueueDataOffHeap {
         value: bool,
         conversion: Option<dreamvm_process::PreparedMessageQueueDataConversion>,
+        wake: Option<dreamvm_process::PreparedMailboxModeWake>,
     },
     ErrorHandler(dreamvm_term::AtomIndex),
     MonitorNodes {
