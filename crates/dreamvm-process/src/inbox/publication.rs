@@ -796,6 +796,7 @@ pub(super) struct ResidentInboxPublicationCredit {
     pub(super) after_counts: u64,
     pub(super) final_state: InboxPublicationSnapshot,
     pub(super) data_mode: InboxMessageDataMode,
+    accepted_fragment_mode: Option<InboxMessageDataMode>,
     pub(super) priority_marker_scan: Option<InboxPriorityMessageMarkerScan>,
     pub(super) literal_area_admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
 }
@@ -1308,6 +1309,7 @@ pub(super) fn restore_prevalidated_message(
     priority: bool,
     from: dreamvm_resources::SelectedMessageFrom,
 ) -> ResidentStagedMessage {
+    let accepted_fragment_mode = credit.accepted_fragment_mode;
     drop(credit);
     let token = match token {
         ResidentInboxMsgToken::Undefined => ResidentStagedSeqTrace::Preserve,
@@ -1322,6 +1324,7 @@ pub(super) fn restore_prevalidated_message(
         token,
         priority,
         from,
+        accepted_fragment_mode,
     }
 }
 
@@ -1612,6 +1615,11 @@ impl PrevalidatedResidentInboxPublication {
             from,
             _thread_bound: _,
         } = self;
+        let incoming_message_allocation = if credit.accepted_fragment_mode.is_some() {
+            Some(dreamvm_term::RegionSetIncomingMessageAllocation::new(0))
+        } else {
+            incoming_message_allocation
+        };
         let same_owner_arrival = match &source {
             ResidentStagedMessageSource::SameOwner(arrival) => Some(arrival.clone()),
             _ => None,
@@ -3583,6 +3591,7 @@ impl Inbox {
             after_counts: after.0,
             final_state,
             data_mode,
+            accepted_fragment_mode: None,
             priority_marker_scan: priority.then(|| self.prepare_priority_message_marker_scan()),
             literal_area_admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default(),
         })
@@ -3925,7 +3934,8 @@ impl Inbox {
             placeholder
         };
         let roots = message.root_count();
-        let credit = match self.reserve_message_credit(message.priority, roots, data_mode) {
+        let data_mode = message.accepted_fragment_mode.unwrap_or(data_mode);
+        let mut credit = match self.reserve_message_credit(message.priority, roots, data_mode) {
             Ok(credit) => credit,
             Err(MessageCreditReservationRejection::Reservation(rejection)) => {
                 return Err(ResidentInboxPublicationPreparationError::Reservation {
@@ -3948,7 +3958,9 @@ impl Inbox {
             token,
             priority,
             from,
+            accepted_fragment_mode,
         } = message;
+        credit.accepted_fragment_mode = accepted_fragment_mode;
         let token = match token {
             ResidentStagedSeqTrace::Preserve => ResidentInboxMsgToken::Undefined,
             ResidentStagedSeqTrace::Reset => ResidentInboxMsgToken::Nil,

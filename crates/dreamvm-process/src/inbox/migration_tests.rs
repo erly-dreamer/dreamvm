@@ -1491,6 +1491,7 @@ fn message_postcommit(
                 after_counts,
                 final_state,
                 data_mode: InboxMessageDataMode::OnHeap,
+                accepted_fragment_mode: None,
                 priority_marker_scan,
                 literal_area_admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default(),
             },

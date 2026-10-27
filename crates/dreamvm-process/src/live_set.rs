@@ -1577,6 +1577,9 @@ pub(crate) struct ResolvedRoute {
 }
 
 impl ResolvedRoute {
+    pub(crate) fn effective_mailbox_off_heap(&self) -> bool {
+        self.cell.mailbox_mode.load(Ordering::Acquire) != 0
+    }
     pub(crate) fn matches_captured_target(&self, target: &CapturedPidTarget) -> bool {
         self.cell.key == target.key
             && self.generation == target.generation

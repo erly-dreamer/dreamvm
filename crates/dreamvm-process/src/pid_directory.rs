@@ -912,6 +912,12 @@ pub struct ResolvedPidRoute {
 }
 
 impl ResolvedPidRoute {
+    /// Read the selected target's effective mailbox mode under ingress admission.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn effective_mailbox_off_heap(&self) -> bool {
+        self.route.effective_mailbox_off_heap()
+    }
     fn from_route(pid: Pid, route: ResolvedRoute) -> Self {
         let state = match route.phase {
             ResolvedRoutePhase::PendingSpawn { home } => ResolvedPidRouteState::PendingSpawn {

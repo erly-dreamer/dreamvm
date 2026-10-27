@@ -2156,6 +2156,22 @@ pub struct PreparedResidentEntryCommit<'producer> {
 }
 
 impl PreparedResidentEntryCommit<'_> {
+    /// Publish one routed user message with its committed Fragment placement.
+    /// The supplied mode is read while this admission retains the ingress guard.
+    #[doc(hidden)]
+    pub fn commit_routed_fragment(
+        mut self,
+        effective_off_heap: impl FnOnce() -> bool,
+    ) -> (Option<ArrivalWakeClaim>, InboxMessageDataMode) {
+        let mode = InboxMessageDataMode::from_off_heap(effective_off_heap());
+        let batch = self.batch.as_mut().expect("an admission retains its source");
+        let message = batch.iter_mut().find_map(|entry| match entry {
+            StagedEntry::ResidentMessage(message) => Some(message),
+            _ => None,
+        }).expect("a routed user message retains its original entry");
+        assert!(message.accepted_fragment_mode.replace(mode).is_none());
+        (self.commit(), mode)
+    }
     /// Recover the original user message before arrival publication.
     /// The ingress guard is released before its source is returned.
     pub(crate) fn into_uncommitted_message(mut self) -> PreparedResidentMessageBatch {
@@ -3767,6 +3783,7 @@ impl Inbox {
                     token: ResidentStagedSeqTrace::Reset,
                     priority,
                     from,
+                    accepted_fragment_mode: None,
                 })),
                 batch,
                 owner_local_storage: None,
@@ -3795,6 +3812,7 @@ impl Inbox {
             token: ResidentStagedSeqTrace::Reset,
             priority,
             from,
+            accepted_fragment_mode: None,
         });
         // The fresh capacity-one batch cannot reject this push. Keep even an
         // impossible stale-census refusal before publishing the receiver slot;

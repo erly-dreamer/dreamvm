@@ -1144,6 +1144,7 @@ pub struct ResidentStagedMessage {
     token: ResidentStagedSeqTrace,
     priority: bool,
     from: dreamvm_resources::SelectedMessageFrom,
+    accepted_fragment_mode: Option<InboxMessageDataMode>,
 }
 
 #[derive(Debug)]
@@ -1183,6 +1184,7 @@ impl ResidentStagedMessage {
             token: ResidentStagedSeqTrace::Preserve,
             priority: false,
             from,
+            accepted_fragment_mode: None,
         }
     }
 
@@ -1245,6 +1247,7 @@ impl ResidentStagedMessage {
             token,
             priority,
             from,
+            accepted_fragment_mode: None,
         })
     }
 
