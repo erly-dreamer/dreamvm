@@ -11,10 +11,11 @@ impl ProcessTermScope<'_> {
     pub fn retire_fresh_inline_writer_semantic(
         &mut self,
         writer: ExecutionWord,
+        result: ExecutionWord,
     ) -> Result<(), RegionSetTermProjectionRejection> {
         self.region
             .owner_mut()
-            .retire_fresh_inline_writer_semantic(writer)
+            .retire_fresh_inline_writer_semantic(writer, result)
     }
 
     /// Whether installed metadata may retain a literal-area-backed term.

@@ -3073,7 +3073,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Err(failure) => return RunningWritableConstructionPostAppend::Fatal(failure),
         };
         if heap_scope
-            .retire_fresh_inline_writer_semantic(writer)
+            .retire_fresh_inline_writer_semantic(writer, result)
             .is_err()
         {
             return RunningWritableConstructionPostAppend::Fatal(Failure::PostcommitInvariant);
