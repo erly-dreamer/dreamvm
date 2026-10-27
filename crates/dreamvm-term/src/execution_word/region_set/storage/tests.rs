@@ -6096,36 +6096,24 @@ fn custody_selection(
     }
 }
 
-fn custody_hybrid_schedule(parent_role: usize) -> PreparedMapUpdateHybridSchedule {
-    PreparedMapUpdateHybridSchedule {
+fn custody_direct_schedule(parent_role: usize) -> PreparedMapUpdateDirectHamtScheduleIn<Seated> {
+    PreparedMapUpdateDirectHamtScheduleIn {
         parent_role,
-        requester: PreparedMapUpdateSemanticTaskTarget::Main,
-        version: PreparedMapUpdateHybridVersion {
-            store: Weak::new(),
-            plan: Weak::new(),
-            overlay: PreparedMapUpdateHybridOverlayVersion::Detached,
-            base_len: 0,
-            overlay_len: 0,
-            logical_len: 0,
-        },
-        entries: Vec::new(),
-        permutation: Vec::new(),
-        order_phase: ResidentMapSchedulePhase::Ready,
-        state: PreparedMapUpdateHybridScheduleState::ReadyOrdered,
-        mode: PreparedMapUpdateHybridScheduleMode::Ordered,
-        bindings: PersistentSemanticPlanBindingSession::new(),
+        selected: None,
+        physical: None,
+        canonical: None,
         order_semantic: PreparedLexicalSemanticWorkspace::new(),
     }
 }
 
-/// A candidate workspace whose main and Hybrid-order lexical workspaces each
+/// A candidate workspace whose main and Direct-order lexical workspaces each
 /// hold one resident pin.
 fn custody_candidate_workspace(
     owner: &RegionSetOwner,
     lease: &SchedulerTermLease,
     word: ExecutionWord,
     qualification: &Arc<ModuleLiteralSourceQualification>,
-    hybrid_schedules: usize,
+    map_schedules: usize,
 ) -> PreparedMapUpdateCandidateSemanticWorkspace {
     let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
     workspace.receipt_update_generation = Some(3);
@@ -6139,8 +6127,8 @@ fn custody_candidate_workspace(
         )));
     workspace.semantic.get_map_elements =
         Some(custody_selection(owner, lease, word, qualification));
-    for index in 0..hybrid_schedules {
-        let mut schedule = custody_hybrid_schedule(11 + index);
+    for index in 0..map_schedules {
+        let mut schedule = custody_direct_schedule(11 + index);
         schedule
             .order_semantic
             .hash_tasks
@@ -6151,7 +6139,7 @@ fn custody_candidate_workspace(
             Some(custody_selection(owner, lease, word, qualification));
         workspace
             .map_schedules
-            .push(PreparedMapUpdateResidentMapScheduleIn::Hybrid(schedule));
+            .push(PreparedMapUpdateResidentMapScheduleIn::Direct(schedule));
         workspace.map_schedule_indices.insert(11 + index, index);
     }
     workspace
@@ -6184,15 +6172,15 @@ fn assert_restored_candidate_workspace(
         workspace
             .map_schedules
             .iter()
-            .filter_map(PreparedMapUpdateResidentMapScheduleIn::hybrid)
+            .filter_map(PreparedMapUpdateResidentMapScheduleIn::direct)
             .count(),
         1
     );
-    assert_eq!(workspace.map_schedules[0].hybrid().unwrap().parent_role, 11);
+    assert_eq!(workspace.map_schedules[0].direct().unwrap().parent_role, 11);
     assert_eq!(workspace.map_schedule_indices.get(&11), Some(&0));
     assert!(matches!(
         workspace.map_schedules[0]
-            .hybrid()
+            .direct()
             .unwrap()
             .order_semantic
             .hash_tasks
@@ -6204,7 +6192,7 @@ fn assert_restored_candidate_workspace(
     for selection in [
         workspace.semantic.get_map_elements.as_ref().unwrap(),
         workspace.map_schedules[0]
-            .hybrid()
+            .direct()
             .unwrap()
             .order_semantic
             .get_map_elements
