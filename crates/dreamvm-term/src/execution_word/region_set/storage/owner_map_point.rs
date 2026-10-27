@@ -154,6 +154,15 @@ impl RegionSetOwner {
         }
     }
 
+    pub(super) fn flat_map_key_tuple(
+        &self,
+        source_word: ExecutionWord,
+    ) -> Result<Option<ExecutionWord>, PreparedMapUpdateSemanticPlanRejection> {
+        Ok(self
+            .map_update_direct_flat_shape(source_word)?
+            .map(|shape| shape.keys_tuple))
+    }
+
     fn map_update_direct_flat_shape(
         &self,
         source_word: ExecutionWord,
