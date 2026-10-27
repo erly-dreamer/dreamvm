@@ -13,11 +13,7 @@ fn candidate_workspace_custody_refuses_foreign_owner_and_round_trips_across_thre
 
     assert_foreign_owner_refusal(workspace.prepare_owner_transfer_storage(&sibling, &domain.lease));
     assert_foreign_owner_refusal(workspace.prepare_owner_rollback_storage(&sibling, &domain.lease));
-    assert_eq!(
-        workspace.candidate,
-        Some(7),
-        "refusal leaves the source intact"
-    );
+    assert_restored_candidate_workspace(&workspace, &owner, word, &qualification);
 
     let forward = workspace
         .prepare_owner_transfer_storage(&owner, &domain.lease)
