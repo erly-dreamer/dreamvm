@@ -555,46 +555,46 @@ impl RegionSetOwner {
             }
         };
         {
-                let cursor = &mut batch.cursor;
-                let role = &batch.role;
-                let publication = &batch.publication;
-                if !identity.same_publication(publication) {
+            let cursor = &mut batch.cursor;
+            let role = &batch.role;
+            let publication = &batch.publication;
+            if !identity.same_publication(publication) {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let source = LiveRegionSemanticSource::new(self, map)
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let SemanticValue::Object(object) = source
+                .root_value()
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+            else {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            };
+            let (root, pair_count) = source
+                .direct_hamt_root(object)
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            if pair_count != batch.pair_count {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let side = match role {
+                RegionSetPersistentMapSnapshotRole::Key => 0,
+                RegionSetPersistentMapSnapshotRole::Value => 1,
+                RegionSetPersistentMapSnapshotRole::Association => {
                     return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                 }
-                let source = LiveRegionSemanticSource::new(self, map)
-                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                let SemanticValue::Object(object) = source
-                    .root_value()
-                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
-                else {
-                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-                };
-                let (root, pair_count) = source
-                    .direct_hamt_root(object)
+            };
+            for _ in 0..batch.limit {
+                let mut next = cursor.clone();
+                let pair = next
+                    .next_pair(&source.source, root)
                     .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                if pair_count != batch.pair_count {
-                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                if !scalar(pair[side])? {
+                    break;
                 }
-                let side = match role {
-                    RegionSetPersistentMapSnapshotRole::Key => 0,
-                    RegionSetPersistentMapSnapshotRole::Value => 1,
-                    RegionSetPersistentMapSnapshotRole::Association => {
-                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-                    }
-                };
-                for _ in 0..batch.limit {
-                    let mut next = cursor.clone();
-                    let pair = next
-                        .next_pair(&source.source, root)
-                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
-                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                    if !scalar(pair[side])? {
-                        break;
-                    }
-                    heads.push(pair[side]);
-                    *cursor = next;
-                }
+                heads.push(pair[side]);
+                *cursor = next;
+            }
         }
         if heads.is_empty() {
             return Ok(Ok(None));

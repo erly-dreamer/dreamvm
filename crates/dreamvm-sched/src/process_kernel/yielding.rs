@@ -2997,58 +2997,22 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             .task
             .interp
             .prepare_resident_yielding_map_snapshot_step(snapshot, accumulator)?;
-            if matches!(
-                prepared.role(),
-                dreamvm_error::YieldingMapSnapshotRole::Key
-                    | dreamvm_error::YieldingMapSnapshotRole::Value
-            ) {
-                let plan = PreparedTermBuildPlan::build(2, |builder, roots| {
-                    let item = builder.existing(
-                        roots
-                            .get(0)
-                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                    )?;
-                    let accumulator = builder.existing(
-                        roots
-                            .get(1)
-                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                    )?;
-                    let output = builder.cons(item, accumulator)?;
-                    builder.select_result(output)
-                })
-                .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
-                let built = self.build_plan_with_lexical_yielding_map_refresh(plan, &prepared)?;
-                let has_more = prepared.has_more();
-                let snapshot = prepared.snapshot();
-                let checkpoint = prepared.checkpoint();
-                self.task
-                    .interp
-                    .resident_yielding_map_snapshot_result_partition(prepared, checkpoint)
-                    .publish(built);
-                if !has_more {
-                    self.task
-                        .interp
-                        .retire_resident_yielding_map_snapshot(snapshot);
-                }
-                return Ok(dreamvm_error::YieldingMapSnapshotStep::Advanced { has_more });
-            }
-            let plan = PreparedTermBuildPlan::build(3, move |builder, roots| {
+        if matches!(
+            prepared.role(),
+            dreamvm_error::YieldingMapSnapshotRole::Key
+                | dreamvm_error::YieldingMapSnapshotRole::Value
+        ) {
+            let plan = PreparedTermBuildPlan::build(2, |builder, roots| {
+                let item = builder.existing(
+                    roots
+                        .get(0)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
                 let accumulator = builder.existing(
-                    roots
-                        .last()
-                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                )?;
-                let key = builder.existing(
-                    roots
-                        .first()
-                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                )?;
-                let value = builder.existing(
                     roots
                         .get(1)
                         .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                 )?;
-                let item = builder.tuple(&[key, value])?;
                 let output = builder.cons(item, accumulator)?;
                 builder.select_result(output)
             })
@@ -3066,7 +3030,43 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                     .interp
                     .retire_resident_yielding_map_snapshot(snapshot);
             }
-            Ok(dreamvm_error::YieldingMapSnapshotStep::Advanced { has_more })
+            return Ok(dreamvm_error::YieldingMapSnapshotStep::Advanced { has_more });
+        }
+        let plan = PreparedTermBuildPlan::build(3, move |builder, roots| {
+            let accumulator = builder.existing(
+                roots
+                    .last()
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let key = builder.existing(
+                roots
+                    .first()
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let value = builder.existing(
+                roots
+                    .get(1)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let item = builder.tuple(&[key, value])?;
+            let output = builder.cons(item, accumulator)?;
+            builder.select_result(output)
+        })
+        .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
+        let built = self.build_plan_with_lexical_yielding_map_refresh(plan, &prepared)?;
+        let has_more = prepared.has_more();
+        let snapshot = prepared.snapshot();
+        let checkpoint = prepared.checkpoint();
+        self.task
+            .interp
+            .resident_yielding_map_snapshot_result_partition(prepared, checkpoint)
+            .publish(built);
+        if !has_more {
+            self.task
+                .interp
+                .retire_resident_yielding_map_snapshot(snapshot);
+        }
+        Ok(dreamvm_error::YieldingMapSnapshotStep::Advanced { has_more })
     }
 
     fn open_map_snapshot(

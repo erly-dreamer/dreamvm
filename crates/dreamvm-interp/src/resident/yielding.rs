@@ -5443,21 +5443,21 @@ impl ProcessImpl {
         };
         let accumulator = wrapper.roots.word(prepared.accumulator)?;
         let inputs = match current.role {
-                dreamvm_error::YieldingMapSnapshotRole::Association => [
-                    Some(rooted(current.entry.key_role())?),
-                    Some(rooted(current.entry.value_role())?),
-                    Some(accumulator),
-                ],
-                dreamvm_error::YieldingMapSnapshotRole::Key => [
-                    Some(rooted(current.entry.key_role())?),
-                    Some(accumulator),
-                    None,
-                ],
-                dreamvm_error::YieldingMapSnapshotRole::Value => [
-                    Some(rooted(current.entry.value_role())?),
-                    Some(accumulator),
-                    None,
-                ],
+            dreamvm_error::YieldingMapSnapshotRole::Association => [
+                Some(rooted(current.entry.key_role())?),
+                Some(rooted(current.entry.value_role())?),
+                Some(accumulator),
+            ],
+            dreamvm_error::YieldingMapSnapshotRole::Key => [
+                Some(rooted(current.entry.key_role())?),
+                Some(accumulator),
+                None,
+            ],
+            dreamvm_error::YieldingMapSnapshotRole::Value => [
+                Some(rooted(current.entry.value_role())?),
+                Some(accumulator),
+                None,
+            ],
         };
         let mut pins = Vec::new();
         pins.try_reserve_exact(inputs.iter().flatten().count())
