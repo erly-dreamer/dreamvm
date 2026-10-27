@@ -1744,10 +1744,7 @@ impl PendingResidentSendDestination {
             Self::Port { .. } => {
                 unreachable!("a port send binds its projected data and return roles together")
             }
-            Self::Dead => {
-                drop(payload);
-                PendingResidentSendPayload::Dropped
-            }
+            Self::Dead => PendingResidentSendPayload::DeadSource(payload),
         }
     }
 
@@ -3659,6 +3656,7 @@ pub(crate) enum PendingResidentSendPayload {
     },
     Ready(dreamvm_process::PreparedResidentSignalDelivery),
     SelfReady(Vec<dreamvm_process::PreparedResidentSignalDelivery>),
+    DeadSource(dreamvm_process::ResidentOwnedSendPayload),
     Dropped,
 }
 

@@ -2370,7 +2370,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             | channel @ PendingResidentSendPayload::ChannelAlias { .. }
             | channel @ PendingResidentSendPayload::ChannelReplyReady { .. }
             | channel @ PendingResidentSendPayload::Remote { .. }
-            | channel @ PendingResidentSendPayload::Port { .. } => payload = channel,
+            | channel @ PendingResidentSendPayload::Port { .. }
+            | channel @ PendingResidentSendPayload::DeadSource(_) => payload = channel,
             ready @ (PendingResidentSendPayload::Ready(_)
             | PendingResidentSendPayload::SelfReady(_)) => payload = ready,
             PendingResidentSendPayload::Dropped => {}
@@ -3015,7 +3016,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             | retained @ PendingResidentSendPayload::Remote { .. }
             | retained @ PendingResidentSendPayload::Port { .. }
             | retained @ PendingResidentSendPayload::Ready(_)
-            | retained @ PendingResidentSendPayload::SelfReady(_) => payload = retained,
+            | retained @ PendingResidentSendPayload::SelfReady(_)
+            | retained @ PendingResidentSendPayload::DeadSource(_) => payload = retained,
             PendingResidentSendPayload::Dropped => {}
         }
 
@@ -3276,6 +3278,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             PendingResidentSendPayload::Remote { admission, payload } => {
                 context.state.commit_owned_dist_send(admission, payload)
+            }
+            PendingResidentSendPayload::DeadSource(source) => {
+                if let Some(incident) = retire_selected_send_values(source) {
+                    return fatal(Failure::Publication, true, Some(incident));
+                }
             }
             PendingResidentSendPayload::Dropped => {}
             PendingResidentSendPayload::LocalMessage { .. }
@@ -4655,6 +4662,30 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .expect("the exact local or retained containment precedes publication");
 
         let mut payload = payload;
+        if matches!(payload, PendingResidentSendPayload::DeadSource(_)) {
+            let mut retired = Vec::new();
+            if retired.try_reserve_exact(1).is_err() {
+                drop(postpublication_containment);
+                return RunningResidentSendSettlement::Retry(
+                    crate::task::PendingResidentSend::Prepared {
+                        admission: None,
+                        completion,
+                        ordinary,
+                        seq_trace,
+                        payload,
+                    },
+                );
+            }
+            let PendingResidentSendPayload::DeadSource(source) =
+                std::mem::replace(&mut payload, PendingResidentSendPayload::Dropped)
+            else {
+                unreachable!("the dead destination retains its source");
+            };
+            retired.push(source);
+            task.interp.retain_resident_code_mutation_retirement(
+                dreamvm_interp::ResidentCodeMutationRetirement::SendPayload(retired),
+            );
+        }
         let pending_monitor = if let PendingResidentSendPayload::Ready(delivery) = &mut payload {
             match self.context.prepare_message_pending_monitor(delivery) {
                 Ok(reference) => reference,
@@ -4914,6 +4945,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
             PendingResidentSendPayload::SelfReady(_)
+            | PendingResidentSendPayload::DeadSource(_)
             | PendingResidentSendPayload::DeferredCallerAlias { .. }
             | PendingResidentSendPayload::LocalMessage { .. }
             | PendingResidentSendPayload::AliasSignal { .. }
