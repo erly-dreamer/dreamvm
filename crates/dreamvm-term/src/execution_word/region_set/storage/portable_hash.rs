@@ -1287,53 +1287,6 @@ impl RegionSetOwner {
                                         work_charged
                                     );
                                 }
-                                DescriptorRecordKind::HamtMap => {
-                                    let descriptor = self
-                                        .project_hamt_descriptor(descriptor)
-                                        .map_err(portable_hash_projection)?;
-                                    let pair_count = descriptor
-                                        .logical_len()
-                                        .map_err(portable_hash_projection)?;
-                                    let required_frames = session
-                                        .maps
-                                        .len()
-                                        .checked_add(1)
-                                        .ok_or(RegionSetPortableHashRejection::Capacity)?;
-                                    if session.maps.capacity() < required_frames {
-                                        session
-                                            .work
-                                            .push(RegionSetPortableHashWork::Resident(root));
-                                        return Ok(RegionSetPortableHashProgress::NeedCapacity {
-                                            work_charged,
-                                            need: RegionSetPortableHashCapacityNeed::MapFrames {
-                                                required: required_frames,
-                                            },
-                                        });
-                                    }
-                                    need_traversal!(
-                                        2,
-                                        RegionSetPortableHashWork::Resident(root),
-                                        work_charged
-                                    );
-                                    let frame = session.maps.len();
-                                    session.maps.push(RegionSetPortableHashMapFrame {
-                                        source: root,
-                                        position: 0,
-                                        pair_count,
-                                        direct_cursor: None,
-                                        entries: Vec::new(),
-                                        workspace: PreparedMapUpdateCandidateSemanticWorkspace::new(
-                                        ),
-                                        semantic_roots: Vec::new(),
-                                        pending_need: None,
-                                        ready: false,
-                                    });
-                                    session.work.push(RegionSetPortableHashWork::End);
-                                    session.work.push(
-                                        RegionSetPortableHashWork::ResidentMapCollect { frame },
-                                    );
-                                    emit!(PortableHashEvent::BeginMap { pair_count }, work_charged);
-                                }
                                 DescriptorRecordKind::ResidentNativeRecord => {
                                     let ResidentDescriptorView::NativeRecord(record) = self
                                         .project_descriptor_in_source(descriptor, Some(&live))
@@ -1414,7 +1367,6 @@ impl RegionSetOwner {
                                 }
                                 DescriptorRecordKind::ResidentResource
                                 | DescriptorRecordKind::ResidentMatchContext
-                                | DescriptorRecordKind::ResidentMapOrigin
                                 | DescriptorRecordKind::ResidentBinaryLease => {
                                     return Err(RegionSetPortableHashRejection::Unsupported);
                                 }
