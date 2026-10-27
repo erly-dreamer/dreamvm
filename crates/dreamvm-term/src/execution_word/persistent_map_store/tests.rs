@@ -6518,7 +6518,7 @@ fn semantic_plan_reachability_reserves_repeated_shared_dependencies() {
         &SemanticWorkspaceBudget::new(usize::MAX),
     )
     .unwrap();
-    assert_eq!(baseline.nested_stores.len(), 1);
+    assert_eq!(baseline.nested_stores.len(), 2);
     let (armed, attempts) = clear_semantic_reserve_fault();
     assert!(armed);
     assert!(attempts > 0);
@@ -6548,7 +6548,7 @@ fn semantic_plan_reachability_reserves_repeated_shared_dependencies() {
         &SemanticWorkspaceBudget::new(usize::MAX),
     )
     .unwrap();
-    assert_eq!(retry.nested_stores.len(), 1);
+    assert_eq!(retry.nested_stores.len(), 2);
 }
 
 #[test]

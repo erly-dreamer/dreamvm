@@ -10,9 +10,8 @@ use crate::{BinaryRefcInfo, FunKind, MagicPayload, MagicReferenceSaveError, Pid,
 use super::fragment_lifecycle::{B5ExternalIdentityHandoff, OwnedTermStorage, SharedFragmentRoot};
 use super::persistent_map::PersistentMapPairRoot;
 use super::persistent_map_store::{
-    PersistentMapSnapshotCheckpoint, PersistentMapSnapshotDirection, PersistentMapSnapshotImport,
-    PersistentMapSnapshotRole, PersistentMapSnapshotSelection, PersistentMapStore,
-    PersistentNestedStoreEdge,
+    PersistentMapSnapshotCheckpoint, PersistentMapSnapshotDirection,
+    PersistentMapSnapshotSelection, PersistentMapStore, PersistentNestedStoreEdge,
 };
 use super::structural_fragment::{
     FragmentBigIntSign, FragmentObjectShape, FragmentStructuralMapCursor, ResolvedFragmentRoot,
@@ -2114,20 +2113,17 @@ impl OwnedTermVisitCursor {
                     let selection = match store.prepare_representation_snapshot_import(
                         checkpoint,
                         PersistentMapSnapshotDirection::Forward,
-                        PersistentMapSnapshotRole::Association,
                     ) {
                         Ok(selection) => selection,
                         Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
                     };
                     let PersistentMapSnapshotSelection::Selected {
-                        import,
+                        key,
+                        value,
                         next_checkpoint,
                         has_more,
                     } = selection
                     else {
-                        fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
-                    };
-                    let PersistentMapSnapshotImport::Association { key, value } = import else {
                         fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
                     };
                     let key = match map_pair_node::<()>(key) {

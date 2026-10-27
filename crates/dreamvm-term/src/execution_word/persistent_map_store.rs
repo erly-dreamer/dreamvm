@@ -17896,14 +17896,6 @@ pub(super) enum PersistentMapSnapshotDirection {
     Reverse,
 }
 
-/// Exact output role selected by one resident snapshot step.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PersistentMapSnapshotRole {
-    Association,
-    Key,
-    Value,
-}
-
 /// Allocation-free physical progress through one exact retained Store.
 ///
 /// Map-version identity is deliberately not encoded here. The resident
@@ -17917,21 +17909,6 @@ pub(super) enum PersistentMapSnapshotCheckpoint {
     Complete { expected_len: usize },
 }
 
-/// Store-selected owner edges for one resident snapshot transaction.
-///
-/// The Store and its traversal authority stay borrowed. Only the owner edges
-/// required by the selected result role are cloned, and the destination
-/// consumes them without exposing either [`PersistentRoot`] or
-/// [`PersistentMapStore`].
-pub(super) enum PersistentMapSnapshotImport {
-    Association {
-        key: PersistentMapPairRoot,
-        value: PersistentMapPairRoot,
-    },
-    Key(PersistentMapPairRoot),
-    Value(PersistentMapPairRoot),
-}
-
 /// Scalar progress from one immutable Store snapshot selection.
 #[allow(
     dead_code,
@@ -17942,7 +17919,8 @@ pub(super) enum PersistentMapSnapshotSelection {
         end: usize,
     },
     Selected {
-        import: PersistentMapSnapshotImport,
+        key: PersistentMapPairRoot,
+        value: PersistentMapPairRoot,
         next_checkpoint: PersistentMapSnapshotCheckpoint,
         has_more: bool,
     },
@@ -17969,25 +17947,6 @@ pub(super) enum PersistentMapSnapshotBorrowedSelection<'store> {
         next_checkpoint: PersistentMapSnapshotCheckpoint,
         has_more: bool,
     },
-}
-
-fn persistent_map_snapshot_import(
-    key: &PersistentRoot,
-    value: &PersistentRoot,
-    role: PersistentMapSnapshotRole,
-) -> PersistentMapSnapshotImport {
-    match role {
-        PersistentMapSnapshotRole::Association => PersistentMapSnapshotImport::Association {
-            key: key.clone_for_map_pair_import(),
-            value: value.clone_for_map_pair_import(),
-        },
-        PersistentMapSnapshotRole::Key => {
-            PersistentMapSnapshotImport::Key(key.clone_for_map_pair_import())
-        }
-        PersistentMapSnapshotRole::Value => {
-            PersistentMapSnapshotImport::Value(value.clone_for_map_pair_import())
-        }
-    }
 }
 
 /// One private immutable HAMT over closed same-VM persistent roots.
@@ -19181,23 +19140,6 @@ impl PersistentMapStore {
         })
     }
 
-    #[cfg(test)]
-    pub(super) fn representation_order_small_pairs(&self) -> Vec<(i64, i64)> {
-        let pair = |entry: &OtpHamtEntry<PersistentRoot, PersistentRoot>| {
-            (
-                entry.key().as_inline().unwrap().as_small().unwrap(),
-                entry.value().as_inline().unwrap().as_small().unwrap(),
-            )
-        };
-        match &self.order_lineage {
-            PersistentMapOrderLineage::Flat(order) => order
-                .iter()
-                .map(|ordinal| pair(self.map.iter().nth(*ordinal).unwrap()))
-                .collect(),
-            PersistentMapOrderLineage::HamtDynamic => self.map.iter().map(pair).collect(),
-        }
-    }
-
     /// Select the exact roots needed for one representation-owned snapshot
     /// result.
     ///
@@ -19208,10 +19150,9 @@ impl PersistentMapStore {
         &self,
         checkpoint: PersistentMapSnapshotCheckpoint,
         direction: PersistentMapSnapshotDirection,
-        role: PersistentMapSnapshotRole,
     ) -> Result<PersistentMapSnapshotSelection, PersistentMapRejection> {
         let end = self.len();
-        let (import, next_checkpoint, has_more) = match &self.order_lineage {
+        let (key, value, next_checkpoint, has_more) = match &self.order_lineage {
             PersistentMapOrderLineage::Flat(order) => {
                 if order.len() != end || end > PERSISTENT_FLAT_MAP_LIMIT {
                     return Err(PersistentMapRejection::InvalidHamtInvariant {
@@ -19273,7 +19214,8 @@ impl PersistentMapStore {
                     PersistentMapSnapshotCheckpoint::Complete { expected_len: end }
                 };
                 (
-                    persistent_map_snapshot_import(entry.key(), entry.value(), role),
+                    entry.key().clone_for_map_pair_import(),
+                    entry.value().clone_for_map_pair_import(),
                     next_checkpoint,
                     has_more,
                 )
@@ -19344,7 +19286,8 @@ impl PersistentMapStore {
                         })
                     };
                 };
-                let import = persistent_map_snapshot_import(entry.key(), entry.value(), role);
+                let key = entry.key().clone_for_map_pair_import();
+                let value = entry.value().clone_for_map_pair_import();
                 let has_more = cursor.advance()?;
                 let next_checkpoint = if has_more {
                     PersistentMapSnapshotCheckpoint::Hamt(cursor.checkpoint().ok_or(
@@ -19355,11 +19298,12 @@ impl PersistentMapStore {
                 } else {
                     PersistentMapSnapshotCheckpoint::Complete { expected_len: end }
                 };
-                (import, next_checkpoint, has_more)
+                (key, value, next_checkpoint, has_more)
             }
         };
         Ok(PersistentMapSnapshotSelection::Selected {
-            import,
+            key,
+            value,
             next_checkpoint,
             has_more,
         })
