@@ -184,6 +184,7 @@ send_copy_traced_self() ->
     1 = erlang:trace(self(), true, [send, {tracer, Tracer}]),
     Delta = send_copy_delta(self(), Payload),
     1 = erlang:trace(self(), false, [send]),
+    receive 42 -> ok end,
+    Same = receive Received when is_tuple(Received) -> erts_debug:same(Payload, Received) end,
     Tracer ! stop,
-    erase_copy_messages(),
-    [Delta].
+    [Delta, Same].
