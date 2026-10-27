@@ -415,6 +415,16 @@ pub trait RegionSetRetainedFragmentSource {
 
     /// Borrow the exact receipt at one selected carrier position.
     fn retained_fragment_span(&self, index: usize) -> Option<&RegionSetLiteralAreaFragmentSpan>;
+
+    /// Number of original attached receipts, when the complete carrier loan is available.
+    fn attached_fragment_count(&self) -> Option<usize> {
+        None
+    }
+
+    /// Borrow one original attached receipt from that complete carrier loan.
+    fn attached_fragment_span(&self, _index: usize) -> Option<&RegionSetLiteralAreaFragmentSpan> {
+        None
+    }
 }
 
 pub(super) struct NoRetainedFragments;
