@@ -546,6 +546,7 @@ pub struct ResidentSendSourceDetachSession {
     pub(super) native_acceptance: Option<crate::PreparedResidentSendCopyAcceptance>,
     pub(super) native_token_accepted: bool,
     pub(super) native_copy_settled: bool,
+    pub(super) native_label_failed: bool,
     pub(super) native_owned: Option<dreamvm_gc::ProcessSelectedOwnedSendPreparation>,
     pub(super) ordinary_trace_messages: Vec<OwnedTerm>,
     pub(super) ordinary_trace_count: usize,
@@ -567,6 +568,7 @@ pub struct ResidentSendSourceDetachSessionTransfer {
     pub(super) native_acceptance: Option<crate::PreparedResidentSendCopyAcceptance>,
     pub(super) native_token_accepted: bool,
     pub(super) native_copy_settled: bool,
+    pub(super) native_label_failed: bool,
     pub(super) native_owned: Option<dreamvm_gc::ProcessSelectedOwnedSendPreparationTransfer>,
     pub(super) ordinary_trace_messages: Vec<OwnedTerm>,
     pub(super) ordinary_trace_count: usize,
@@ -575,6 +577,19 @@ pub struct ResidentSendSourceDetachSessionTransfer {
 }
 
 impl ResidentSendSourceDetachSession {
+    /// Whether an owned source must restart its failed resident-label detach.
+    #[doc(hidden)]
+    pub fn native_label_restart_needed(&self) -> bool {
+        self.native_label_failed
+    }
+
+    /// Retain a failed lower traversal without ever advancing it again.
+    #[doc(hidden)]
+    pub fn mark_native_label_failed(&mut self) {
+        assert!(matches!(self.payload, ResidentSendDetachPayload::Owned(_)));
+        assert!(self.detach.is_some() && self.prepared_token.is_some());
+        self.native_label_failed = true;
+    }
     /// Whether the original native source requires selected local copy work.
     #[doc(hidden)]
     pub fn native_local_copy(&self) -> bool {
@@ -2075,6 +2090,7 @@ impl ProcessTermContext<'_> {
             native_acceptance: None,
             native_token_accepted: false,
             native_copy_settled: false,
+            native_label_failed: false,
             native_owned: None,
             ordinary_trace_messages,
             ordinary_trace_count,
@@ -2171,6 +2187,7 @@ impl ProcessTermContext<'_> {
             native_acceptance: None,
             native_token_accepted: false,
             native_copy_settled: false,
+            native_label_failed: false,
             native_owned: None,
             ordinary_trace_messages,
             ordinary_trace_count,
@@ -2275,12 +2292,48 @@ impl ProcessTermContext<'_> {
             native_acceptance: None,
             native_token_accepted: false,
             native_copy_settled: false,
+            native_label_failed: false,
             native_owned: None,
             ordinary_trace_messages,
             ordinary_trace_count,
             authored_trace_target_count: 0,
             authored_trace_targets: Vec::new(),
         })
+    }
+
+    /// Restart a failed native label traversal from its rewritten original root.
+    /// The returned partial traversal must retire after the resident lease.
+    #[doc(hidden)]
+    pub fn restart_native_send_label_detach(
+        &self,
+        lease: &SchedulerTermLease,
+        session: &mut ResidentSendSourceDetachSession,
+    ) -> Result<
+        dreamvm_gc::ProcessOwnedTermCohortDetachCancellation,
+        ResidentSendSourcePreparationFailure,
+    > {
+        assert!(session.native_label_failed);
+        let label = session
+            .prepared_token
+            .as_ref()
+            .expect("the failed native label remains rooted")
+            .fanout_parts()
+            .0;
+        let mut roots = Vec::new();
+        roots
+            .try_reserve_exact(2)
+            .map_err(|_| ResidentSendSourcePreparationFailure::Storage)?;
+        roots.push(label);
+        roots.push(label);
+        let replacement = self
+            .start_owned_term_cohort_detach(lease, roots)
+            .map_err(ResidentSendSourcePreparationFailure::Detach)?;
+        let previous = session
+            .detach
+            .replace(replacement)
+            .expect("the failed native detach remains installed");
+        session.native_label_failed = false;
+        Ok(previous.into_cancellation())
     }
 
     /// Advance a bounded send detach turn under the same source loan.

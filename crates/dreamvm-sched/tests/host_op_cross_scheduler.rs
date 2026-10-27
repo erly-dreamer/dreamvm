@@ -541,14 +541,34 @@ fn native_send_reset_before_lookup_discards_compound_token_label() {
         "the real BEAM system_flag reset invalidates the captured token"
     );
     let _ = dreamvm_sched::effect_counters::take();
-    drain(&mut schedulers[SENDER_SCHED]);
-    let receipt = dreamvm_sched::effect_counters::take();
-    assert_eq!(receipt.native_copy_receipts, 1);
-    assert_eq!(receipt.native_copy_reductions, 0);
-    assert_eq!(
-        token_receive_result(&mut schedulers[RECEIVER_SCHED], &receiver),
-        Term::Nil
-    );
+    let mut receipts = 0;
+    let mut reductions = 0;
+    let mut receiver_result = None;
+    // The reset is a VM-wide barrier. Both scheduler owners must continue
+    // until the resetter and the retained sender can acknowledge it.
+    for _ in 0..512 {
+        let _ = schedulers[SENDER_SCHED].run_one();
+        match schedulers[RECEIVER_SCHED].run_one() {
+            RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, value)
+                if pid == receiver =>
+            {
+                receiver_result = Some(dreamvm_etf::owned_to_etf(value).unwrap());
+            }
+            RunResult::Exception(pid, error) if pid == receiver || pid == resetter => {
+                panic!("the reset or receiving process raised: {error:?}");
+            }
+            _ => {}
+        }
+        let receipt = dreamvm_sched::effect_counters::take();
+        receipts += receipt.native_copy_receipts;
+        reductions += receipt.native_copy_reductions;
+        if receipts == 1 && receiver_result.is_some() {
+            break;
+        }
+    }
+    assert_eq!(receipts, 1, "the original send settles exactly once");
+    assert_eq!(reductions, 0);
+    assert_eq!(receiver_result, Some(Term::Nil));
 }
 
 #[test]

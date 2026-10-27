@@ -671,6 +671,7 @@ impl ProcessKernel {
                         &term_context,
                         term_lease,
                         request,
+                        &mut detach_retirement,
                     );
                     // RustHost scheduling accounts actual detach units once,
                     // independently of the BEAM Task reduction counter.

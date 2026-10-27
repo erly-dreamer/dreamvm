@@ -3425,6 +3425,7 @@ impl<'roots> RustHostRootInventory<'roots> {
         term_context: &dreamvm_process::ProcessTermContext<'_>,
         term_lease: &dreamvm_term::SchedulerTermLease,
         request: dreamvm_process::ResidentSendSourceDetachRequest,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> dreamvm_process::ResidentSendSourceDetachStep<
         RustHostResidentSendDetachOutcome,
         dreamvm_process::ResidentSendSourcePreparationFailure,
@@ -3459,6 +3460,21 @@ impl<'roots> RustHostRootInventory<'roots> {
                     ),
                 ));
             }
+            let restart = process.with_resident_send_source_detach_mut(request, |detach| {
+                detach.native_label_restart_needed()
+            }).map_err(|_| Failure::Detach(dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+            )))?;
+            if restart {
+                let previous = process.with_resident_send_source_detach_mut(request, |detach| {
+                    term_context.restart_native_send_label_detach(term_lease, detach)
+                }).map_err(|_| Failure::Detach(dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                    dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                )))??;
+                assert!(retirement.is_none());
+                *retirement = Some(previous);
+                return Ok(RustHostResidentSendDetachOutcome::Retry);
+            }
             let step = process
                 .with_resident_send_source_detach_mut(request, |detach| {
                     term_context.advance_exact_resident_send_source_detach(
@@ -3474,7 +3490,19 @@ impl<'roots> RustHostRootInventory<'roots> {
                 })?;
             let step_work = step.work_performed;
             work_performed = step_work;
-            match step.result? {
+            let progress = match step.result {
+                Ok(progress) => progress,
+                Err(error) => {
+                    if error.is_allocation_retry() {
+                        process.with_resident_send_source_detach_mut(request, |detach| detach.mark_native_label_failed())
+                            .map_err(|_| Failure::Detach(dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                                dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                            )))?;
+                    }
+                    return Err(error);
+                }
+            };
+            match progress {
                 Progress::Pending => Ok(RustHostResidentSendDetachOutcome::Retry),
                 Progress::Ready => {
                     let mut detach = process.take_resident_send_source_detach(request).map_err(|_| {
@@ -3495,6 +3523,9 @@ impl<'roots> RustHostRootInventory<'roots> {
                     let sources = match finish.result {
                         Ok(sources) => sources,
                         Err(error) => {
+                            if error.is_allocation_retry() {
+                                detach.mark_native_label_failed();
+                            }
                             process.install_resident_send_source_detach(request, detach);
                             return Err(error);
                         }
