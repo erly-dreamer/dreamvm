@@ -168,7 +168,9 @@ send_copy_global_fun_two_hops() ->
     process_flag(min_heap_size, 65536),
     erlang:garbage_collect(),
     Parent = self(),
-    Fun = erlang:make_fun(erlang, abs, 1),
+    self() ! {erlang, abs, 1},
+    {Module, Function, Arity} = receive Parts -> Parts end,
+    Fun = erlang:make_fun(Module, Function, Arity),
     Payload = lists:duplicate(17, Fun),
     Receiver = spawn_opt(fun() ->
         Parent ! fun_copy_ready,
