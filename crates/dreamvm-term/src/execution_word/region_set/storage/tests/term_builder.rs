@@ -2689,78 +2689,39 @@ fn selected_fun_environment_projection_validates_only_the_selected_child() {
 }
 
 #[test]
-fn lexical_map_list_visits_hybrid_base_and_overlay_after_collection() {
+fn lexical_map_list_visits_direct_values_after_collection() {
     let domain = Domain::new();
     let base_key = atom("base_sources").atom().clone();
     let overlay_key = atom("slist").atom().clone();
-    let mut input = direct_input(2, DirectStartShape::Cons);
-    input.words[0] = ObjectStorageWord::execution(ExecutionWord::small(65).unwrap());
-    let mut base_owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: input,
-            old: FreshDirectInput::empty(),
-            resident_descriptors: Box::new([]),
-            descriptor_capacity: 0,
-        },
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let first_key = builder.atom(base_key.clone())?;
+        let second_key = builder.atom(overlay_key.clone())?;
+        let nil = builder.nil()?;
+        let first_value = builder.small(65)?;
+        let second_value = builder.small(66)?;
+        let first_list = builder.cons(first_value, nil)?;
+        let second_list = builder.cons(second_value, nil)?;
+        let mut pairs = vec![(first_key, first_list), (second_key, second_list)];
+        for key in 0..33 {
+            pairs.push((builder.small(key)?, builder.small(0)?));
+        }
+        let map = builder.canonical_map(
+            &pairs,
+            CanonicalMapBuildBudget::new(35, 35 * 35, 1_000_000, 1 << 20),
+        )?;
+        builder.select_result(map)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
     )
     .unwrap();
-    let base_list = base_owner
-        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
-        .unwrap();
-    let detached = base_owner
-        .detach_fragment_root_batch_for_test(&domain.lease, &[base_list])
-        .result
-        .unwrap();
-    let shared = detached.fragment.into_shared().unwrap();
-    let base_value =
-        PersistentRoot::from_fragment_group(shared.publish_roots().unwrap(), 0).unwrap();
-    drop(shared);
-    base_owner.close();
-    let store = Arc::new(
-        PersistentMapStore::from_hamt_pairs_last_wins(
-            domain.vm.clone(),
-            vec![(
-                PersistentRoot::inline(PortableImmediate::atom(base_key.clone())),
-                base_value,
-            )],
-        )
-        .unwrap(),
-    );
-    let hash = store
-        .map_update_hash_for_test(&PersistentRoot::inline(PortableImmediate::atom(
-            overlay_key.clone(),
-        )))
-        .unwrap();
-    let mut input = direct_input(2, DirectStartShape::Cons);
-    input.words[0] = ObjectStorageWord::execution(ExecutionWord::small(66).unwrap());
-    let mut owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: input,
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
-                ResidentMapOriginDescriptor::new([
-                    ExecutionWord::atom(atom_registry::intern_atom(&overlay_key).index()).unwrap(),
-                    ExecutionWord::nil(),
-                ]),
-            ))]
-            .into_boxed_slice(),
-            hamt_descriptors: vec![hybrid_hamt_descriptor_for_store_origin_hash(
-                store, 1, 1, hash,
-            )]
-            .into_boxed_slice(),
-            descriptor_capacity: 2,
-        },
-    )
-    .unwrap();
-    let overlay_list = owner
-        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
-        .unwrap();
-    owner
-        .overwrite_descriptor_child_for_test(NonZeroU32::new(1).unwrap(), 1, overlay_list)
-        .unwrap();
-    let mut roots = [external_word(2)];
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let root = owner.install_prepared_term_build(
+        &domain.lease, Box::new([]), RegionSetFragmentInstallVHeapBase::default(), plan,
+    ).unwrap().exported_root;
+    let mut roots = [root];
     for collect in [false, true] {
         if collect {
             owner
@@ -4232,21 +4193,15 @@ fn bounded_structural_len_matches_legacy_dynamic_cost_shapes() {
         .unwrap();
     owner.close();
 
-    let store = Arc::new(
-        PersistentMapStore::from_hamt_pairs_last_wins(
-            domain.vm.clone(),
-            vec![
-                (persistent_small(1), persistent_small(10)),
-                (persistent_small(2), persistent_small(20)),
-                (persistent_small(3), persistent_small(30)),
-            ],
-        )
-        .unwrap(),
+    let pairs = (0..40).map(|key| (key, key + 10)).collect::<Vec<_>>();
+    let mut hamt_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let mut roots = Vec::new();
+    let map_index = super::map_semantic::append_canonical_direct_map(
+        &mut hamt_owner, &domain, &mut roots, &pairs,
     );
-    let hamt_owner = RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
     hamt_owner
-        .with_owner_term_ref(external_word(1), |map| {
-            assert_eq!(map.bounded_structural_len(160_000).unwrap(), 3);
+        .with_owner_term_ref(roots[map_index], |map| {
+            assert_eq!(map.bounded_structural_len(160_000).unwrap(), 40);
         })
         .unwrap();
     hamt_owner.close();
