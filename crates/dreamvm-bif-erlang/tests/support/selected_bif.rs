@@ -576,6 +576,7 @@ impl YieldingResumeDestination for UnsignedDestination {
             dreamvm_error::YieldingSemanticPurpose::ExactHash
                 | dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder
                 | dreamvm_error::YieldingSemanticPurpose::MapValue
+                | dreamvm_error::YieldingSemanticPurpose::FlatMapMerge
         ) {
             return Err(YieldingResumeFailure::BackendInvariant);
         }
@@ -605,6 +606,9 @@ impl YieldingResumeDestination for UnsignedDestination {
                             }
                             P::MapValue => {
                                 unreachable!("rejected rooted map query before source loans")
+                            }
+                            P::FlatMapMerge => {
+                                unreachable!("rejected merge reuse before source loans")
                             }
                         }
                     })
