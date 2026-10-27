@@ -20,9 +20,7 @@ use std::sync::Arc;
 use smallvec::SmallVec;
 
 mod map_iteration_path;
-mod union_iteration;
 pub use map_iteration_path::{SelectedMapIterationPath, SelectedMapIterationPathStep};
-pub(crate) use union_iteration::{OtpHamtIterationEntryCheckpoint, select_union_iteration};
 
 #[cfg(test)]
 std::thread_local! {
@@ -2092,14 +2090,8 @@ impl<K, V> OtpHamtMap<K, V> {
     /// Resolve one opaque physical checkpoint without cloning node or entry owners.
     pub(crate) fn entry_from_checkpoint(
         &self,
-        checkpoint: impl Into<OtpHamtEntryCheckpoint>,
+        checkpoint: OtpHamtCursorCheckpoint,
     ) -> Result<&Entry<K, V>, OtpHamtResumeError> {
-        let checkpoint = match checkpoint.into() {
-            OtpHamtEntryCheckpoint::Cursor(checkpoint) => checkpoint,
-            OtpHamtEntryCheckpoint::Selected(checkpoint) => {
-                return self.iteration_entry_from_selected(checkpoint);
-            }
-        };
         let checkpoint = checkpoint.decode()?;
         self.entry_at_route(
             checkpoint.direction,
@@ -6691,23 +6683,6 @@ const CURSOR_CHECKPOINT_DEPTH_MASK: u64 = 0x1f << CURSOR_CHECKPOINT_DEPTH_SHIFT;
 const CURSOR_CHECKPOINT_LOW_MASK: u64 = CURSOR_CHECKPOINT_DIRECTION_BIT
     | CURSOR_CHECKPOINT_COLLISION_BIT
     | CURSOR_CHECKPOINT_DEPTH_MASK;
-
-/// A direct entry selection, distinct from sequential cursor progress.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OtpHamtEntryCheckpoint {
-    Cursor(OtpHamtCursorCheckpoint),
-    Selected(OtpHamtIterationEntryCheckpoint),
-}
-impl From<OtpHamtCursorCheckpoint> for OtpHamtEntryCheckpoint {
-    fn from(value: OtpHamtCursorCheckpoint) -> Self {
-        Self::Cursor(value)
-    }
-}
-impl From<OtpHamtIterationEntryCheckpoint> for OtpHamtEntryCheckpoint {
-    fn from(value: OtpHamtIterationEntryCheckpoint) -> Self {
-        Self::Selected(value)
-    }
-}
 
 /// Opaque physical position for one current entry in an immutable HAMT.
 ///

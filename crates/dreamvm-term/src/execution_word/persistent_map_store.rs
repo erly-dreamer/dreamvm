@@ -18676,7 +18676,6 @@ pub(super) enum PersistentMapSnapshotCheckpoint {
     Initial,
     Flat { expected_len: usize, visited: usize },
     Hamt(OtpHamtCursorCheckpoint),
-    SelectedHamt(crate::otp_hamt::OtpHamtIterationEntryCheckpoint),
     Complete { expected_len: usize },
 }
 
@@ -19205,43 +19204,12 @@ impl PersistentMapStore {
             .ok_or(PersistentMapRejection::CounterOverflow)
     }
 
-    /// Borrow the selected immutable routing authority under its current owner.
-    pub(super) fn iteration_routing_map(&self) -> &OtpHamtMap<PersistentRoot, PersistentRoot> {
-        &self.map
-    }
-
-    /// Project a selected physical seat without advancing a sequential cursor.
-    /// The retained caller version qualifies this coordinate. In particular,
-    /// its private visit field is not an ordinal or a work receipt.
-    pub(super) fn iteration_selected_entry(
-        &self,
-        checkpoint: crate::otp_hamt::OtpHamtIterationEntryCheckpoint,
-    ) -> Result<PersistentMapSnapshotBorrowedSelection<'_>, PersistentMapRejection> {
-        let entry = self
-            .map
-            .entry_from_checkpoint(checkpoint)
-            .map_err(map_snapshot_resume_error)?;
-        Ok(PersistentMapSnapshotBorrowedSelection::Selected {
-            hash: entry.hash(),
-            key: entry.key(),
-            value: entry.value(),
-            checkpoint: PersistentMapSnapshotCheckpoint::SelectedHamt(checkpoint),
-            next_checkpoint: PersistentMapSnapshotCheckpoint::Complete {
-                expected_len: self.len(),
-            },
-            has_more: false,
-        })
-    }
-
     /// Reborrow one exact physical entry without cloning either root owner.
     pub(super) fn representation_snapshot_borrowed_entry(
         &self,
         checkpoint: PersistentMapSnapshotCheckpoint,
         direction: PersistentMapSnapshotDirection,
     ) -> Result<PersistentMapSnapshotBorrowedSelection<'_>, PersistentMapRejection> {
-        if let PersistentMapSnapshotCheckpoint::SelectedHamt(selected) = checkpoint {
-            return self.iteration_selected_entry(selected);
-        }
         let end = self.len();
         match &self.order_lineage {
             PersistentMapOrderLineage::Flat(order) => {
@@ -19263,8 +19231,7 @@ impl PersistentMapStore {
                     }
                     PersistentMapSnapshotCheckpoint::Flat { .. }
                     | PersistentMapSnapshotCheckpoint::Complete { .. }
-                    | PersistentMapSnapshotCheckpoint::Hamt(_)
-                    | PersistentMapSnapshotCheckpoint::SelectedHamt(_) => {
+                    | PersistentMapSnapshotCheckpoint::Hamt(_) => {
                         return Err(PersistentMapRejection::InvalidHamtInvariant {
                             message: "flat snapshot checkpoint does not match the Store",
                         });
@@ -19376,7 +19343,6 @@ impl PersistentMapStore {
                 return Ok(PersistentMapSnapshotBorrowedSelection::End { end });
             }
             PersistentMapSnapshotCheckpoint::Flat { .. }
-            | PersistentMapSnapshotCheckpoint::SelectedHamt(_)
             | PersistentMapSnapshotCheckpoint::Complete { .. } => {
                 return Err(PersistentMapRejection::InvalidHamtInvariant {
                     message: "HAMT snapshot checkpoint does not match the Store",
@@ -20009,19 +19975,6 @@ impl PersistentMapStore {
         direction: PersistentMapSnapshotDirection,
         role: PersistentMapSnapshotRole,
     ) -> Result<PersistentMapSnapshotSelection, PersistentMapRejection> {
-        if let PersistentMapSnapshotCheckpoint::SelectedHamt(selected) = checkpoint {
-            let entry = self
-                .map
-                .entry_from_checkpoint(selected)
-                .map_err(map_snapshot_resume_error)?;
-            return Ok(PersistentMapSnapshotSelection::Selected {
-                import: persistent_map_snapshot_import(entry.key(), entry.value(), role),
-                next_checkpoint: PersistentMapSnapshotCheckpoint::Complete {
-                    expected_len: self.len(),
-                },
-                has_more: false,
-            });
-        }
         let end = self.len();
         let (import, next_checkpoint, has_more) = match &self.order_lineage {
             PersistentMapOrderLineage::Flat(order) => {
@@ -20043,8 +19996,7 @@ impl PersistentMapStore {
                     }
                     PersistentMapSnapshotCheckpoint::Flat { .. }
                     | PersistentMapSnapshotCheckpoint::Complete { .. }
-                    | PersistentMapSnapshotCheckpoint::Hamt(_)
-                    | PersistentMapSnapshotCheckpoint::SelectedHamt(_) => {
+                    | PersistentMapSnapshotCheckpoint::Hamt(_) => {
                         return Err(PersistentMapRejection::InvalidHamtInvariant {
                             message: "flat snapshot checkpoint does not match the Store",
                         });
@@ -20140,7 +20092,6 @@ impl PersistentMapStore {
                         return Ok(PersistentMapSnapshotSelection::End { end });
                     }
                     PersistentMapSnapshotCheckpoint::Flat { .. }
-                    | PersistentMapSnapshotCheckpoint::SelectedHamt(_)
                     | PersistentMapSnapshotCheckpoint::Complete { .. } => {
                         return Err(PersistentMapRejection::InvalidHamtInvariant {
                             message: "HAMT snapshot checkpoint does not match the Store",
