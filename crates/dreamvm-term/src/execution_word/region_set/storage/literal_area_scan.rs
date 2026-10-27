@@ -252,13 +252,7 @@ impl RegionSetLiteralAreaFragmentSpan {
         let cold_count = self
             .cold_loci()
             .iter()
-            .filter(|(slot, _)| {
-                collection
-                    .cold
-                    .destination_by_source_slot
-                    .get(*slot)
-                    .is_some_and(|destination| *destination != COLLECTION_UNMAPPED)
-            })
+            .filter(|(slot, _)| collection.cold_destination(source, *slot).is_ok())
             .count();
         let mut cold_loci = BuildVec::new_in(capture_allocator());
         cold_loci
@@ -299,19 +293,12 @@ impl RegionSetLiteralAreaFragmentSpan {
                 .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?
             {
                 if source.slot(source_slot)?.generation != generation
-                    || collection
-                        .retained_fragment_cold
-                        .get(source_slot)
-                        .is_none_or(|mark| *mark == 0)
+                    || collection.retained_cold_mark(source_slot) == 0
                 {
                     return Err(B5RelocationRejection::CandidateReachabilityMismatch);
                 }
-                let destination_slot = *collection
-                    .cold
-                    .destination_by_source_slot
-                    .get(source_slot)
-                    .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
-                if destination_slot == COLLECTION_UNMAPPED {
+                let destination_slot = collection.cold_destination(source, source_slot);
+                if destination_slot.is_err() {
                     let (_, plan, record) = source.record_pointer(source_slot)?;
                     let released_binding =
                         collection.literal_release.as_ref().is_some_and(|release| {
@@ -329,12 +316,8 @@ impl RegionSetLiteralAreaFragmentSpan {
                     continue;
                 }
                 cold_loci.push((
-                    destination_slot,
-                    *collection
-                        .cold
-                        .destination_generations
-                        .get(destination_slot)
-                        .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
+                    destination_slot?,
+                    collection.cold_generation(source, source_slot)?,
                 ));
             }
             let mapped = FragmentSpanComponent {

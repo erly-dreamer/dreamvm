@@ -6284,6 +6284,7 @@ struct B5Reachability {
     young_object_starts: BuildVec<u8>,
     old_object_starts: BuildVec<u8>,
     descriptors: BuildVec<u8>,
+    minor_cold: Option<collection::YoungColdMarks>,
     binary_charge_descriptor_start: usize,
     binary_vheap: B5BinaryVHeapScan,
     young_binary_survivors: B5BinaryVHeapScan,
@@ -6596,6 +6597,7 @@ struct DirectCollectionPlan {
 }
 
 struct ColdCollectionPlan {
+    minor: Option<std::collections::HashMap<usize, collection::YoungColdDestination>>,
     destination_by_source_slot: Vec<usize>,
     destination_generations: Vec<DescriptorSlotGeneration>,
     record_kinds: Vec<DescriptorRecordKind>,
@@ -7371,6 +7373,49 @@ impl<'owner> LiveB5Source<'owner> {
         self.record_pointer(index).map(|(slot, _, _)| slot)
     }
 
+    // Old ordinary records retain their coordinates during Minor. Qualify the
+    // public reference without projecting their cold payload or children.
+    fn is_qualified_old_external(
+        &self,
+        reference: ExternalReference,
+        location: RelocationWordLocation,
+    ) -> Result<bool, B5RelocationRejection> {
+        let index = usize::try_from(reference.owner_slot() - 1)
+            .map_err(|_| B5RelocationRejection::ExternalSlotOutOfBounds { location })?;
+        let cold = self
+            .core
+            .cold
+            .get(index)
+            .filter(|_| index < self.descriptor.cold_len)
+            .ok_or(B5RelocationRejection::ExternalSlotOutOfBounds { location })?;
+        if cold.age != HeapObjectAge::Old {
+            return Ok(false);
+        }
+        match cold.record.kind() {
+            DescriptorRecordKind::ResidentLiteralArea => {
+                self.literal_area_binding(reference, location)?;
+            }
+            DescriptorRecordKind::Vacant => {
+                return Err(B5RelocationRejection::ExternalSlotOutOfBounds { location });
+            }
+            DescriptorRecordKind::ResidentBinaryLease => {
+                return Err(B5RelocationRejection::BinaryLeaseEscaped { location });
+            }
+            _ => {
+                if reference.kind() != ExternalKind::Boxed {
+                    return Err(B5RelocationRejection::ExternalShapeMismatch { location });
+                }
+                if reference.word_offset() != 0 {
+                    return Err(B5RelocationRejection::ExternalOffsetNotRoot {
+                        location,
+                        offset: reference.word_offset(),
+                    });
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn record_pointer(
         &self,
         index: usize,
@@ -8098,6 +8143,9 @@ impl<'owner> LiveB5Source<'owner> {
         {
             DecodedExecutionWord::Direct(reference) => {
                 let (space, source_index, kind) = self.direct_coordinate(reference, location)?;
+                if collection.preserve_old && space == DirectSpace::Old {
+                    return Ok(word);
+                }
                 let direct = collection.direct(space, source_index);
                 let destination_index = direct
                     .destination_by_source_start
@@ -8140,20 +8188,13 @@ impl<'owner> LiveB5Source<'owner> {
                 )? {
                     return Ok(rewritten);
                 }
+                if collection.preserve_old && self.is_qualified_old_external(reference, location)? {
+                    return Ok(word);
+                }
                 self.validate_external(reference, location)?;
                 let source_index = usize::try_from(reference.owner_slot() - 1)
                     .map_err(|_| B5RelocationRejection::ExternalSlotOutOfBounds { location })?;
-                let destination_index = collection
-                    .cold
-                    .destination_by_source_slot
-                    .get(source_index)
-                    .copied()
-                    .filter(|index| *index != COLLECTION_UNMAPPED)
-                    .ok_or(
-                        B5RelocationRejection::ReachableDescriptorMissingFromCollection {
-                            source_slot: source_index,
-                        },
-                    )?;
+                let destination_index = collection.cold_destination(self, source_index)?;
                 let one_based = u32::try_from(
                     destination_index
                         .checked_add(1)
@@ -15253,17 +15294,7 @@ fn collected_binary_window_word(
     };
     let generation_offset = reference_offset + 1;
     if field_index == object_index + reference_offset {
-        let destination_slot = collection
-            .cold
-            .destination_by_source_slot
-            .get(lease.slot_index)
-            .copied()
-            .filter(|slot| *slot != COLLECTION_UNMAPPED)
-            .ok_or(
-                B5RelocationRejection::ReachableDescriptorMissingFromCollection {
-                    source_slot: lease.slot_index,
-                },
-            )?;
+        let destination_slot = collection.cold_destination(source, lease.slot_index)?;
         let one_based = u32::try_from(
             destination_slot
                 .checked_add(1)
@@ -15281,16 +15312,7 @@ fn collected_binary_window_word(
             });
     }
     if field_index == object_index + generation_offset {
-        let destination_slot = collection.cold.destination_by_source_slot[lease.slot_index];
-        let generation = collection
-            .cold
-            .destination_generations
-            .get(destination_slot)
-            .ok_or(
-                B5RelocationRejection::ReachableDescriptorMissingFromCollection {
-                    source_slot: lease.slot_index,
-                },
-            )?;
+        let generation = collection.cold_generation(source, lease.slot_index)?;
         return Ok(ObjectStorageWord::from_raw(generation.get()));
     }
     source.word(space, field_index)
@@ -20668,6 +20690,12 @@ fn extend_b5_reachability(
             | DecodedExecutionWord::NonValue => {}
             DecodedExecutionWord::Direct(reference) => {
                 let coordinate = source.direct_allocation_coordinate(reference, location)?;
+                if reachability.is_young_only() && coordinate.space == DirectSpace::Old {
+                    if coordinate.metadata.private_map_allocation {
+                        return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+                    }
+                    continue;
+                }
                 if let Some(view) =
                     DirectMapAllocationView::at(source, coordinate.space, coordinate.index)?
                 {
@@ -20895,19 +20923,7 @@ fn extend_b5_reachability(
                             B5FamilyAdmission::DirectBinaryWindow => {
                                 let window = source.validate_binary_window(space, index, header)?;
                                 if let Some(lease) = window.lease {
-                                    if lease.slot_index
-                                        >= reachability.binary_charge_descriptor_start
-                                    {
-                                        mark_reachable_binary_lease(
-                                            lease,
-                                            &mut reachability.descriptors,
-                                            &mut reachability.binary_vheap,
-                                            &mut reachability.young_binary_survivors,
-                                        )?;
-                                    } else {
-                                        // Preserved leases still participate in reachability.
-                                        reachability.descriptors[lease.slot_index] = 1;
-                                    }
+                                    reachability.mark_binary_lease(lease)?;
                                 }
                             }
                             B5FamilyAdmission::ResidentDescriptor(descriptor) => {
@@ -20932,6 +20948,11 @@ fn extend_b5_reachability(
                     .map_err(|_| B5RelocationRejection::ExternalSlotOutOfBounds { location })?;
                 if index >= source.descriptor.cold_len {
                     return Err(B5RelocationRejection::ExternalSlotOutOfBounds { location });
+                }
+                if reachability.is_young_only()
+                    && source.is_qualified_old_external(reference, location)?
+                {
+                    continue;
                 }
                 let (_slot, plan, record) = source.record_pointer(index)?;
                 if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
@@ -20959,7 +20980,7 @@ fn extend_b5_reachability(
                     }
                     _ => {}
                 }
-                if std::mem::replace(&mut reachability.descriptors[index], 1) != 0 {
+                if std::mem::replace(reachability.cold_mark_mut(index)?, 1) != 0 {
                     continue;
                 }
                 let one_based_slot = NonZeroU32::new(reference.owner_slot())
@@ -21169,6 +21190,25 @@ fn drain_b5_private_map_work(
     while let Some((link, link_location)) = private_map_work.pop() {
         match link {
             DirectMapAllocationLink::Process { space, start, kind } => {
+                if reachability.is_young_only() && space == DirectSpace::Old {
+                    let metadata = source.start_metadata(space, start)?;
+                    let expected = match kind {
+                        DirectMapAllocationKind::Leaf => DirectStartShape::Cons,
+                        DirectMapAllocationKind::Bitmap { .. }
+                        | DirectMapAllocationKind::Collision { .. } => DirectStartShape::Boxed,
+                        _ => {
+                            return Err(B5RelocationRejection::PrivateDescriptorEscaped {
+                                location: link_location,
+                            });
+                        }
+                    };
+                    if !metadata.private_map_allocation || metadata.shape != expected {
+                        return Err(B5RelocationRejection::PrivateDescriptorEscaped {
+                            location: link_location,
+                        });
+                    }
+                    continue;
+                }
                 let visited = reachability.object_marks_mut(space);
                 if std::mem::replace(&mut visited[start], 1) != 0 {
                     continue;
@@ -21211,12 +21251,10 @@ fn drain_b5_private_map_work(
                         location: link_location,
                     }
                 })?;
-                let marked = reachability.descriptors.get_mut(index).ok_or(
-                    B5RelocationRejection::ExternalSlotOutOfBounds {
-                        location: link_location,
-                    },
-                )?;
-                *marked = 1;
+                if !reachability.is_young_only() || slot.age != HeapObjectAge::Old {
+                    let marked = reachability.cold_mark_mut(index)?;
+                    *marked = 1;
+                }
             }
         }
     }
