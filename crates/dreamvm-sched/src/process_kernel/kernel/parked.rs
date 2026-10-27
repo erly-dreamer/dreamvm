@@ -1852,18 +1852,24 @@ impl ProcessKernel {
                         return None;
                     };
                     match pending.phase {
-                        Some(Phase::Completed { .. }) => Some(false),
-                        Some(Phase::Refused) => Some(true),
+                        Some(Phase::Completed {
+                            retirement_incident,
+                            ..
+                        }) => Some((false, retirement_incident)),
+                        Some(Phase::Refused) => Some((true, false)),
                         _ => None,
                     }
                 })
                 .flatten();
-            if let Some(kill) = terminal {
+            if let Some((kill, retirement_incident)) = terminal {
                 if kill {
                     self.exit_process(pid, ExitReason::Killed);
                     return Err(SelectedSystemTaskService::Completed);
                 }
                 if literal_release {
+                    if retirement_incident {
+                        tracing::error!(target: "dreamvm_sched::rust_host", "taskless collection committed after contained owner retirement panic");
+                    }
                     let seat = self.with_gc_seat_mut(pid, |seat| seat.take()).flatten();
                     if let Some(incident) = seat.and_then(retire_selected_send_values) {
                         return Err(SelectedSystemTaskService::Contained(incident));
@@ -1969,7 +1975,7 @@ impl ProcessKernel {
                         if let Some(trace) = &mut pending.trace {
                             let after = heap.gc_info_observation();
                             trace.finish_collection(crate::run_loop::selected_gc_trace_info(
-                                after, 0, crate::run_loop::selected_gc_reclaimed_words(pending.start_info, after),
+                                after, 0, commit.reclaimed_words,
                             ));
                         }
                         pending.phase = Some(Phase::Completed {
@@ -2169,16 +2175,22 @@ impl ProcessKernel {
                         return None;
                     };
                     match pending.phase {
-                        Some(Phase::Completed { .. }) => Some(false),
-                        Some(Phase::Refused) => Some(true),
+                        Some(Phase::Completed {
+                            retirement_incident,
+                            ..
+                        }) => Some((false, retirement_incident)),
+                        Some(Phase::Refused) => Some((true, false)),
                         _ => None,
                     }
                 })
                 .flatten();
-            if let Some(kill) = terminal {
+            if let Some((kill, retirement_incident)) = terminal {
                 if kill {
                     self.exit_process(pid, ExitReason::Killed);
                     return Err(SelectedSystemTaskService::Completed);
+                }
+                if retirement_incident {
+                    tracing::error!(target: "dreamvm_sched::rust_host", "host collection committed after contained owner retirement panic");
                 }
                 {
                     let seat = self.with_gc_seat_mut(pid, |seat| seat.take()).flatten();
@@ -2323,10 +2335,7 @@ impl ProcessKernel {
                             trace.finish_collection(crate::run_loop::selected_gc_trace_info(
                                 after,
                                 0,
-                                crate::run_loop::selected_gc_reclaimed_words(
-                                    pending.start_info,
-                                    after,
-                                ),
+                                commit.reclaimed_words,
                             ));
                         }
                         pending.phase = Some(Phase::Completed {
@@ -3964,7 +3973,7 @@ impl ProcessKernel {
                                 trace.finish_collection(crate::run_loop::selected_gc_trace_info(
                                     after,
                                     task.interp.stack_words,
-                                    crate::run_loop::selected_gc_reclaimed_words(pending.start_info, after),
+                                    commit.reclaimed_words,
                                 ));
                             }
                             pending.phase = Some(Phase::Completed {

@@ -1361,16 +1361,6 @@ pub(crate) fn selected_gc_trace_info(
     }
 }
 
-pub(crate) fn selected_gc_reclaimed_words(
-    before: dreamvm_process::inbox::ResidentGcTraceInfo,
-    after: dreamvm_gc::ProcessHeapObservation,
-) -> usize {
-    before.values[7]
-        .saturating_add(before.values[3])
-        .saturating_add(before.values[6])
-        .saturating_sub(after.young_len.saturating_add(after.old_len))
-}
-
 #[cfg(test)]
 #[test]
 fn old_integer_trace_reclamation_uses_qualified_before_generations() {
@@ -1428,7 +1418,7 @@ fn old_integer_trace_reclamation_uses_qualified_before_generations() {
     let before = heap.with_term_scope(|scope| scope.gc_info_observation());
     assert_eq!(before.old_len, 3);
     let start = selected_gc_trace_info(before, 0, 0);
-    heap.with_term_scope(|mut scope| {
+    let commit = heap.with_term_scope(|mut scope| {
         scope
             .collect_with_region_root_inventory(
                 &lease,
@@ -1443,7 +1433,7 @@ fn old_integer_trace_reclamation_uses_qualified_before_generations() {
             .unwrap()
     });
     let after = heap.with_term_scope(|scope| scope.gc_info_observation());
-    let reclaimed = selected_gc_reclaimed_words(start, after);
+    let reclaimed = commit.reclaimed_words;
     assert_eq!(reclaimed, 3);
     let end = selected_gc_trace_info(after, 0, reclaimed);
     assert_eq!(
@@ -1491,7 +1481,7 @@ fn discarded_fragment_trace_reclamation_includes_message_words() {
         (start.values[3], start.values[6], start.values[7]),
         (9, 0, 0)
     );
-    heap.with_term_scope(|mut scope| {
+    let commit = heap.with_term_scope(|mut scope| {
         scope
             .collect_with_region_root_inventory(
                 &lease,
@@ -1506,7 +1496,7 @@ fn discarded_fragment_trace_reclamation_includes_message_words() {
             .unwrap()
     });
     let after = heap.with_term_scope(|scope| scope.gc_info_observation());
-    assert_eq!(selected_gc_reclaimed_words(start, after), 9);
+    assert_eq!(commit.reclaimed_words, 9);
     assert_eq!((after.young_len, after.old_len), (0, 0));
 }
 
@@ -11608,6 +11598,7 @@ impl Scheduler {
                     // it can be charged to `proc.reductions` once that borrow
                     // releases.
                     let gc_reds_cell = std::cell::Cell::new(0usize);
+                    let gc_reclaimed_cell = std::cell::Cell::new(0usize);
                     // system_monitor hook state, populated inside the proc borrow and
                     // consumed after. `gc_elapsed` is nanosecond-precision so the
                     // long_gc threshold comparison works for sub-ms GCs.
@@ -11851,6 +11842,7 @@ impl Scheduler {
                                     }
                                     slot.env.vm_registries.gc_accounting.record(commit.reclaimed_words);
                                     gc_reds_cell.set(commit.reduction_cost);
+                                    gc_reclaimed_cell.set(commit.reclaimed_words);
                                     did_gc_cell.set(true);
                                     break;
                                 }
@@ -11998,7 +11990,7 @@ impl Scheduler {
 
                     if gc_did_run && let Some(mut event) = gc_trace {
                         let after = heap_scope.gc_info_observation();
-                        let reclaimed = selected_gc_reclaimed_words(start_info, after);
+                        let reclaimed = gc_reclaimed_cell.get();
                         event.finish_collection(selected_gc_trace_info(
                             after,
                             task.interp.stack_words,

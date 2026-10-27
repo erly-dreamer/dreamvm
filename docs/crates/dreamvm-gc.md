@@ -113,14 +113,12 @@ and capacity misses retain the exact prepared batch for the ordinary
 complete-root installer. Refusal returns its source ownership for contained
 retirement; no empty inventory is manufactured for this path.
 
-Selected literal imports preserve weak origin metadata qualified by the exact
-activation, VM, and original Fragment object coordinate. Collection rewrites
-surviving resident coordinates and removes dead entries without treating the
-metadata as a root. Repeated roots and subobjects preserve physical aliases
-through selected copy and same-VM Fragment transfer. These receipts retain no
-callable code owner or original backing pin. Fitting direct imports remain
-nonmoving; a capacity miss retains the prepared source for installation under
-the complete moving inventory.
+Selected literal imports preserve aliases through actual Area bindings and
+same-VM Fragment transfer. Detached provenance remains qualified by its exact
+activation, VM, and Fragment object coordinate; it does not retain callable
+code or an original backing pin. The resident heap keeps no weak origin cache.
+Fitting direct imports remain nonmoving; a capacity miss retains the prepared
+source for installation under the complete moving inventory.
 
 An import commit carries move-only admissions for each exact literal area it
 borrowed. Fused owned-term and module-literal builders reserve shared output
@@ -799,8 +797,10 @@ Nested boxes are accounted for at their own allocation sites.
 `gc_cost` implements OTP's floor, proportional formula, and `INT_MAX` ceiling.
 `GcAccounting` aggregates ordinary completed collections and semantic reclaimed
 words for `erlang:statistics(garbage_collection)`. Minor reclamation includes
-actual promotions in the surviving total. Hibernate does not update that OTP
-statistic.
+actual promotions in the surviving total. OTP's `erl_gc.c` passes that same
+reclaimed quantity to the ordinary GC end trace; its failed Minor before a
+Full reports zero. The separate Hibernate path emits neither that ordinary
+end trace nor an update to this statistic.
 
 The same semantic heap geometry selects allocation pressure, incoming message
 fit, collection sizing, and max-heap admission. Physical reserve stays with
