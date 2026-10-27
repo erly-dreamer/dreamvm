@@ -15925,7 +15925,7 @@ mod suspended_signal_service_tests {
             lease.prevalidate_gc_root_scope().unwrap();
             lease
                 .with_active_beam(|scope| {
-                    let (task, heap, _store, mut resident) = scope.into_parts();
+                    let (task, heap, _store, resident) = scope.into_parts();
                     let before = heap.gc_info_observation();
                     let process = resident.process();
                     let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
