@@ -1210,9 +1210,16 @@ fn fresh_writable_finalization_is_exact_and_forces_the_next_append_to_copy() {
                 active_writable_state(&owner, writer),
                 (Some(1), 1, true, true, expected_charge, bytes.clone())
             );
-            assert_eq!(owner.heap_word_observation(), semantic_before);
+            let expected_words = 2 + usize::try_from(bits.div_ceil(64)).unwrap();
+            assert_eq!(
+                owner.heap_word_observation().young_words,
+                semantic_before.young_words + expected_words
+            );
             owner.finalize_fresh_writable_binary(writer).unwrap();
-            assert_eq!(owner.heap_word_observation(), semantic_before);
+            assert_eq!(
+                owner.heap_word_observation().young_words,
+                semantic_before.young_words + expected_words
+            );
             assert_eq!(
                 active_writable_state(&owner, writer),
                 (Some(1), 1, false, false, expected_charge, bytes.clone())
@@ -2472,19 +2479,82 @@ fn visible_match_slice_does_not_reuse_a_zero_shell_support_lease() {
     };
     let window = source.validate_binary_window(space, index, header).unwrap();
     let lease = window.lease.unwrap();
-    assert!(
-        !source
+    assert_eq!(
+        source
             .record_pointer(lease.slot_index)
             .unwrap()
             .2
             .binary_lease()
-            .zero_semantic_shell
+            .purpose,
+        BinaryLeasePurpose::Ordinary
     );
     assert_eq!(
         owner
             .with_owner_term_ref(output.exported_root, |term| term.as_binary_bytes().unwrap())
             .unwrap(),
         Some(bytes)
+    );
+    assert_heap_stock_matches_census(&owner);
+    owner.close();
+}
+
+#[test]
+fn fresh_inline_result_transfers_the_writer_semantic_charge_once() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let writer = install_placeholder_writer(
+        &domain,
+        &mut owner,
+        OwnedBitstringBytes::try_from_vec(vec![0xa5], 8).unwrap(),
+        None,
+    );
+    assert_eq!(owner.heap_word_observation().young_words, 3);
+    assert_eq!(
+        owner.live_header().unwrap().cold[0]
+            .record
+            .binary_lease()
+            .policy_credited_words,
+        0
+    );
+    owner.finalize_fresh_writable_binary(writer).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let output = builder.binary(OwnedBinaryBytes::from_vec(vec![0xa5]))?;
+        builder.select_result(output)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let commit = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([writer]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+    let current_writer = commit
+        .rewritten_existing_roots
+        .as_ref()
+        .map_or(writer, |roots| roots[0]);
+    assert_eq!(owner.heap_word_observation().young_words, 6);
+    owner
+        .retire_fresh_inline_writer_semantic(current_writer)
+        .unwrap();
+    assert_eq!(owner.heap_word_observation().young_words, 3);
+    assert!(
+        owner
+            .retire_fresh_inline_writer_semantic(current_writer)
+            .is_err()
+    );
+    assert_eq!(owner.heap_word_observation().young_words, 3);
+    assert_eq!(
+        owner
+            .with_owner_term_ref(commit.exported_root, |term| term.as_binary_bytes().unwrap())
+            .unwrap(),
+        Some(vec![0xa5])
     );
     assert_heap_stock_matches_census(&owner);
     owner.close();

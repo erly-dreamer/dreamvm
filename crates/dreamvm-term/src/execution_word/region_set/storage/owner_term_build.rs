@@ -1239,7 +1239,7 @@ impl RegionSetOwner {
                                     writable_active: binary.writable_active,
                                     borrowed_immutable: binary.borrowed_immutable,
                                     policy_credited_words: binary.policy_credited_words,
-                                    zero_semantic_shell: binary.zero_semantic_shell,
+                                    purpose: binary.purpose,
                                 },
                             ))
                         }

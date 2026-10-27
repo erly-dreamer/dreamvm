@@ -3419,7 +3419,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                 // A visible result must not inherit a zero-semantic private
                 // support shell. Its ordinary producer owns a fresh lease.
                 root_alias_eligible = !descriptor.writable_active
-                    && !descriptor.zero_semantic_shell
+                    && descriptor.purpose == BinaryLeasePurpose::Ordinary
                     && window.active_writable_epoch.is_none();
                 PreparedResidentBinaryMatchBacking::Leased {
                     descriptor: BinaryMatchLease::Borrowed(descriptor),

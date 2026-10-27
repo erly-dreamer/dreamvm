@@ -296,14 +296,14 @@ use super::super::term_domain::{
 };
 use super::super::{
     BINARY_WINDOW_ACTIVE_WRITABLE, BINARY_WINDOW_ALIAS, BINARY_WINDOW_INLINE, BINARY_WINDOW_LEASED,
-    BINARY_WINDOW_MATCH_BACKING, BINARY_WINDOW_MATCH_INLINE, BINARY_WINDOW_TEMP_INLINE,
-    DecodedExecutionWord, DecodedFragmentStorageWord, DirectKind, DirectReference, ExecutionWord,
-    ExecutionWordError, ExternalKind, ExternalReference, FragmentBuildRejection,
-    FragmentReferenceKind, FragmentStorageWord, FragmentStorageWordError, LexicalFconvF64,
-    LexicalFunctionArityArgument, LexicalTermClass, MAX_EXECUTION_EXTERNAL_OWNER_SLOT,
-    MAX_PROCESS_HEAP_WORDS, ObjectKind, ObjectStorageControl, ObjectStorageWord,
-    RegionOwnerGeneration, RegionSetExactImmediate, RegionSetExactProbe, SegmentId, TermScopeEpoch,
-    WordCount, WordOffset,
+    BINARY_WINDOW_MATCH_BACKING, BINARY_WINDOW_MATCH_INLINE, BINARY_WINDOW_RETIRED_TEMP_INLINE,
+    BINARY_WINDOW_TEMP_INLINE, DecodedExecutionWord, DecodedFragmentStorageWord, DirectKind,
+    DirectReference, ExecutionWord, ExecutionWordError, ExternalKind, ExternalReference,
+    FragmentBuildRejection, FragmentReferenceKind, FragmentStorageWord, FragmentStorageWordError,
+    LexicalFconvF64, LexicalFunctionArityArgument, LexicalTermClass,
+    MAX_EXECUTION_EXTERNAL_OWNER_SLOT, MAX_PROCESS_HEAP_WORDS, ObjectKind, ObjectStorageControl,
+    ObjectStorageWord, RegionOwnerGeneration, RegionSetExactImmediate, RegionSetExactProbe,
+    SegmentId, TermScopeEpoch, WordCount, WordOffset,
 };
 use super::super::{
     OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
@@ -783,6 +783,13 @@ enum BinaryLeaseGeneration {
 /// retained-byte charge snapped before the storage moves into B5. Payload or
 /// root identity is deliberately not slot identity: two records may retain
 /// one root and must still be charged independently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BinaryLeasePurpose {
+    Ordinary,
+    MatchBacking,
+    TemporaryInline,
+}
+
 #[repr(C)]
 struct ResidentBinaryLeaseDescriptor {
     owner: BinaryOwnerLease,
@@ -802,8 +809,8 @@ struct ResidentBinaryLeaseDescriptor {
     borrowed_immutable: bool,
     /// Policy words settled for this lease; physical pinning does not settle.
     policy_credited_words: usize,
-    /// An internal backing has no independent semantic BinRef shell.
-    zero_semantic_shell: bool,
+    /// Private support leases retain their actual producer purpose.
+    purpose: BinaryLeasePurpose,
 }
 
 impl ResidentBinaryLeaseDescriptor {
@@ -812,7 +819,7 @@ impl ResidentBinaryLeaseDescriptor {
         Self {
             owner,
             policy_credited_words,
-            zero_semantic_shell: false,
+            purpose: BinaryLeasePurpose::Ordinary,
             generation,
             writable_epoch: 0,
             writable_active: false,
@@ -826,7 +833,7 @@ impl ResidentBinaryLeaseDescriptor {
         Ok(Self {
             owner,
             policy_credited_words,
-            zero_semantic_shell: false,
+            purpose: BinaryLeasePurpose::Ordinary,
             generation: BinaryLeaseGeneration::Young,
             writable_epoch: 1,
             writable_active: true,
@@ -840,7 +847,7 @@ impl ResidentBinaryLeaseDescriptor {
         Ok(Self {
             owner,
             policy_credited_words,
-            zero_semantic_shell: false,
+            purpose: BinaryLeasePurpose::Ordinary,
             generation: BinaryLeaseGeneration::Young,
             writable_epoch: 1,
             writable_active: true,
@@ -865,7 +872,7 @@ impl ResidentBinaryLeaseDescriptor {
         Ok(Self {
             owner,
             policy_credited_words,
-            zero_semantic_shell: false,
+            purpose: BinaryLeasePurpose::Ordinary,
             generation,
             writable_epoch: 0,
             writable_active: false,
@@ -905,6 +912,14 @@ impl ResidentBinaryLeaseDescriptor {
 
     fn retained_words(&self) -> usize {
         self.owner.retained_byte_charge() / BEAM_WORD_BYTES
+    }
+
+    fn policy_charge_words(&self) -> usize {
+        if self.borrowed_immutable || self.purpose == BinaryLeasePurpose::TemporaryInline {
+            0
+        } else {
+            self.retained_words()
+        }
     }
 
     fn pin_after_detach(&mut self) {
@@ -1820,6 +1835,10 @@ pub struct RegionSetCollectionReport {
     /// Actual charged young-survivor payload words promoted by this Minor.
     /// Older owned leases can retain a separate process-policy credit.
     pub promoted_binary_words: usize,
+    /// Eligible Young binary policy words after the selected sweep.
+    pub young_binary_policy_words: usize,
+    /// Eligible Young binary policy words promoted by this Minor.
+    pub promoted_binary_policy_words: usize,
     /// Reachable young-generation BinRef-equivalent lease records.
     pub young_binary_leases: usize,
     /// Reachable old-generation BinRef-equivalent lease records.
@@ -2220,6 +2239,10 @@ pub struct RegionSetCollectionExcludedReachability {
     pub young_direct_words_after: usize,
     /// Old direct words reached only from the selected roots after GC.
     pub old_direct_words_after: usize,
+    /// Young binary policy words exclusive to attached roots after GC.
+    pub young_binary_policy_words_after: usize,
+    /// Old binary policy words exclusive to attached roots after GC.
+    pub old_binary_policy_words_after: usize,
     /// Young binary payload words reached only from the selected roots after
     /// GC.
     pub young_binary_words_after: usize,
@@ -6223,6 +6246,8 @@ struct B5CollectionReport {
     binary_vheap: B5BinaryVHeapScan,
     promoted_heap_words: usize,
     promoted_binary_words: usize,
+    young_binary_policy_words: usize,
+    promoted_binary_policy_words: usize,
     excluded: RegionSetCollectionExcludedReachability,
 }
 
@@ -6324,6 +6349,8 @@ struct B5Reachability {
     descriptors: BuildVec<u8>,
     minor_cold: Option<collection::YoungColdMarks>,
     binary_policy_credit: [usize; 2],
+    binary_policy_charge: [usize; 2],
+    young_binary_policy_survivors: usize,
     binary_charge_descriptor_start: usize,
     binary_vheap: B5BinaryVHeapScan,
     young_binary_survivors: B5BinaryVHeapScan,
@@ -6364,7 +6391,6 @@ struct PreparedB5CollectionTrace {
     generation: RegionOwnerGeneration,
     descriptor: CanonicalDescriptor,
     mode: B5CollectionMode,
-    minor_roots: Vec<ExecutionWord>,
     reachability: B5Reachability,
     excluded: RegionSetCollectionExcludedReachability,
     // Exact source projections retained as scalars after admission. Collection
@@ -7335,6 +7361,7 @@ impl<'owner> LiveB5Source<'owner> {
                     slot_generation: slot.generation,
                     retained_words: descriptor.retained_words(),
                     policy_credited_words: descriptor.policy_credited_words,
+                    policy_charge_words: descriptor.policy_charge_words(),
                     generation: descriptor.generation,
                     age: slot.age,
                 })
@@ -7818,7 +7845,9 @@ impl<'owner> LiveB5Source<'owner> {
                 let mode = self.word(space, index + 1)?.raw();
                 let active = matches!(
                     mode,
-                    BINARY_WINDOW_ACTIVE_WRITABLE | BINARY_WINDOW_TEMP_INLINE
+                    BINARY_WINDOW_ACTIVE_WRITABLE
+                        | BINARY_WINDOW_TEMP_INLINE
+                        | BINARY_WINDOW_RETIRED_TEMP_INLINE
                 );
                 if matches!(mode, BINARY_WINDOW_LEASED | BINARY_WINDOW_MATCH_BACKING) || active {
                     if payload != if active { 6 } else { 5 } {
@@ -8031,10 +8060,13 @@ impl<'owner> LiveB5Source<'owner> {
             BINARY_WINDOW_LEASED
             | BINARY_WINDOW_MATCH_BACKING
             | BINARY_WINDOW_ACTIVE_WRITABLE
-            | BINARY_WINDOW_TEMP_INLINE => {
+            | BINARY_WINDOW_TEMP_INLINE
+            | BINARY_WINDOW_RETIRED_TEMP_INLINE => {
                 let active_writable = matches!(
                     mode,
-                    BINARY_WINDOW_ACTIVE_WRITABLE | BINARY_WINDOW_TEMP_INLINE
+                    BINARY_WINDOW_ACTIVE_WRITABLE
+                        | BINARY_WINDOW_TEMP_INLINE
+                        | BINARY_WINDOW_RETIRED_TEMP_INLINE
                 );
                 if payload_words != if active_writable { 6 } else { 5 } {
                     return Err(DescriptorPayloadRejection::BinaryWindow(
@@ -8182,6 +8214,7 @@ impl<'owner> LiveB5Source<'owner> {
                             slot_generation: expected_generation,
                             retained_words: lease.retained_words(),
                             policy_credited_words: lease.policy_credited_words,
+                            policy_charge_words: lease.policy_charge_words(),
                             generation: lease.generation,
                             age: slot.age,
                         }),
@@ -10517,6 +10550,8 @@ impl RegionSetOwner {
                         old_binary_words: success.report.binary_vheap.old_words,
                         promoted_heap_words: success.report.promoted_heap_words,
                         promoted_binary_words: success.report.promoted_binary_words,
+                        young_binary_policy_words: success.report.young_binary_policy_words,
+                        promoted_binary_policy_words: success.report.promoted_binary_policy_words,
                         young_binary_leases: success.report.binary_vheap.young_leases,
                         old_binary_leases: success.report.binary_vheap.old_leases,
                         excluded: success.report.excluded,
@@ -10831,6 +10866,8 @@ impl RegionSetOwner {
                     old_binary_words: success.report.binary_vheap.old_words,
                     promoted_heap_words: success.report.promoted_heap_words,
                     promoted_binary_words: success.report.promoted_binary_words,
+                    young_binary_policy_words: success.report.young_binary_policy_words,
+                    promoted_binary_policy_words: success.report.promoted_binary_policy_words,
                     young_binary_leases: success.report.binary_vheap.young_leases,
                     old_binary_leases: success.report.binary_vheap.old_leases,
                     excluded: success.report.excluded,
@@ -12339,6 +12376,133 @@ impl RegionSetOwner {
         .expect("a prepared cold tail retains its checked semantic extents");
         core.add_heap_word_stock(direct_delta);
         core.add_heap_word_stock(cold_delta);
+        Ok(())
+    }
+
+    /// Retire the temporary semantic charge after the real inline result commits.
+    /// The request-qualified construction holder retains this exact writer until
+    /// the caller completes publication; refusal leaves its mode and stock intact.
+    #[doc(hidden)]
+    pub fn retire_fresh_inline_writer_semantic(
+        &mut self,
+        writer: ExecutionWord,
+        result: ExecutionWord,
+    ) -> Result<(), RegionSetTermProjectionRejection> {
+        let invalid = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
+        let (space, index, delta) = {
+            let source = LiveB5Source::open(self).map_err(|_| invalid())?;
+            let DecodedExecutionWord::Direct(reference) = writer.decode().map_err(|_| invalid())?
+            else {
+                return Err(invalid());
+            };
+            let (space, index, kind) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| invalid())?;
+            if kind != DirectKind::Boxed
+                || source.word(space, index + 1).map_err(|_| invalid())?.raw()
+                    != BINARY_WINDOW_TEMP_INLINE
+            {
+                return Err(invalid());
+            }
+            let ObjectStorageControl::Header(header) = source
+                .word(space, index)
+                .map_err(|_| invalid())?
+                .decode_control()
+                .map_err(|_| invalid())?
+            else {
+                return Err(invalid());
+            };
+            let window = source
+                .validate_binary_window(space, index, header)
+                .map_err(|_| invalid())?;
+            let lease = window.lease.ok_or_else(invalid)?;
+            let (_, _, record) = source
+                .record_pointer(lease.slot_index)
+                .map_err(|_| invalid())?;
+            let descriptor = record.binary_lease();
+            if descriptor.purpose != BinaryLeasePurpose::TemporaryInline
+                || descriptor.writable_active
+                || window.bit_start != Some(0)
+            {
+                return Err(invalid());
+            }
+            let DecodedExecutionWord::Direct(result_reference) =
+                result.decode().map_err(|_| invalid())?
+            else {
+                return Err(invalid());
+            };
+            let (result_space, result_index, result_kind) = source
+                .direct_coordinate(result_reference, RelocationWordLocation::Root(1))
+                .map_err(|_| invalid())?;
+            if result_kind != DirectKind::Boxed
+                || source
+                    .word(result_space, result_index + 1)
+                    .map_err(|_| invalid())?
+                    .raw()
+                    != BINARY_WINDOW_INLINE
+            {
+                return Err(invalid());
+            }
+            let ObjectStorageControl::Header(result_header) = source
+                .word(result_space, result_index)
+                .map_err(|_| invalid())?
+                .decode_control()
+                .map_err(|_| invalid())?
+            else {
+                return Err(invalid());
+            };
+            let result_window = source
+                .validate_binary_window(result_space, result_index, result_header)
+                .map_err(|_| invalid())?;
+            if result_window.bit_len != window.bit_len || result_window.lease.is_some() {
+                return Err(invalid());
+            }
+            let byte_len = usize::try_from(window.bit_len.div_ceil(8)).map_err(|_| invalid())?;
+            let original = descriptor.owner.accessible_bytes();
+            if original.len() != byte_len {
+                return Err(invalid());
+            }
+            for (offset, byte) in original.iter().copied().enumerate() {
+                let word = source
+                    .word(result_space, result_index + 3 + offset / BEAM_WORD_BYTES)
+                    .map_err(|_| invalid())?
+                    .raw();
+                if ((word >> (56 - (offset % BEAM_WORD_BYTES) * 8)) as u8) != byte {
+                    return Err(invalid());
+                }
+            }
+            let words = usize::try_from(window.bit_len.div_ceil(64))
+                .ok()
+                .and_then(|n| n.checked_add(2))
+                .ok_or_else(invalid)?;
+            let age = match space {
+                DirectSpace::Old => HeapObjectAge::Old,
+                DirectSpace::Young if index < source.descriptor.young_survivor_words => {
+                    HeapObjectAge::Survivor
+                }
+                DirectSpace::Young => HeapObjectAge::Fresh,
+            };
+            let mut delta = RegionSetHeapWordObservation::default();
+            delta
+                .include_cold(
+                    age,
+                    source
+                        .start_metadata(space, index)
+                        .map_err(|_| invalid())?
+                        .placement,
+                    words,
+                )
+                .map_err(|_| invalid())?;
+            (space, index, delta)
+        };
+        let core = self.core.as_deref_mut().ok_or_else(invalid)?;
+        let stock = core
+            .heap_word_stock
+            .checked_difference(delta)
+            .map_err(|_| invalid())?;
+        core.direct_mut(space).words[index + 1] =
+            ObjectStorageWord::from_raw(BINARY_WINDOW_RETIRED_TEMP_INLINE);
+        core.heap_word_stock = stock;
         Ok(())
     }
 
@@ -14437,6 +14601,7 @@ struct ValidatedBinaryLease {
     slot_generation: DescriptorSlotGeneration,
     retained_words: usize,
     policy_credited_words: usize,
+    policy_charge_words: usize,
     generation: BinaryLeaseGeneration,
     age: HeapObjectAge,
 }
@@ -15900,11 +16065,11 @@ fn initialize_relocated_descriptors(
                         )
                     }) && !source_descriptor.borrowed_immutable
                     {
-                        source_descriptor.retained_words()
+                        source_descriptor.policy_charge_words()
                     } else {
                         source_descriptor.policy_credited_words
                     },
-                    zero_semantic_shell: source_descriptor.zero_semantic_shell,
+                    purpose: source_descriptor.purpose,
                 })
             }
             DescriptorRecordKind::ResidentMatchContext => {
@@ -21615,7 +21780,9 @@ fn reachable_cold_heap_words(
                     // select the original concrete lease in this source loan.
                     let descriptor = record.binary_lease();
                     descriptor.validate_process_ownership()?;
-                    (!descriptor.borrowed_immutable && !descriptor.zero_semantic_shell).then_some(3)
+                    (!descriptor.borrowed_immutable
+                        && descriptor.purpose == BinaryLeasePurpose::Ordinary)
+                        .then_some(3)
                 }
                 DescriptorRecordKind::Vacant => None,
             };
@@ -21650,6 +21817,8 @@ struct B5ReachabilityTotals {
     binary_vheap: B5BinaryVHeapScan,
     young_binary_survivors: B5BinaryVHeapScan,
     binary_policy_credit: [usize; 2],
+    binary_policy_charge: [usize; 2],
+    young_binary_policy_survivors: usize,
     marked_heap_words: RegionSetHeapWordObservation,
     native_record_heap_words: RegionSetHeapWordObservation,
 }

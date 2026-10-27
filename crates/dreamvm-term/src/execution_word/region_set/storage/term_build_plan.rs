@@ -45,7 +45,7 @@ fn duplicate_payload(source: &TermBuildBinaryPayload) -> Result<TermBuildBinaryP
                 generation: descriptor.generation,
                 borrowed_immutable: descriptor.borrowed_immutable,
                 policy_credited_words: descriptor.policy_credited_words,
-                zero_semantic_shell: descriptor.zero_semantic_shell,
+                purpose: descriptor.purpose,
                 writable_epoch: descriptor.writable_epoch,
                 writable_active: descriptor.writable_active,
             },
@@ -230,7 +230,7 @@ impl TermBuildBinaryPayload {
     pub(super) fn retained_words(&self) -> usize {
         match self {
             Self::Inline(_) => 0,
-            Self::Leased(descriptor) => descriptor.retained_words(),
+            Self::Leased(descriptor) => descriptor.policy_charge_words(),
         }
     }
 

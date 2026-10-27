@@ -118,7 +118,7 @@ impl ColdRecord {
                 }
             }
             Self::BinaryLease(record)
-                if !record.borrowed_immutable && !record.zero_semantic_shell =>
+                if !record.borrowed_immutable && record.purpose == BinaryLeasePurpose::Ordinary =>
             {
                 3
             }
