@@ -1193,7 +1193,7 @@ Every place DREAM could write a reference into an existing object:
 | Cold-slot and record-byte reuse | No: reuse installs a new object; complete roots prevent legal stale references, and generation-bearing leases reject a mismatched generation | ADR 0041 reuse law |
 | `update_record`, `setelement` | No: both copy | `dispatch/records.rs:755-761` |
 | Destructive tuple update the compiler emits on fresh tuples | Not emitted by DREAM's lowering; OTP's JIT restricts its in-place form to tuples above the high-water mark | `erl_gc.c:578-582` |
-| Flat-map merge reuses map2 and adopts map1's literal keys tuple | No young keys edge is allowed: admit and age the complete literal source cohort with the existing target before changing its keys word, preserving map2's identity | OTP 29.0.5 `erl_map.c::flatmap_merge` mutates `mp2->keys` when map1 has literal keys and map2 wins; abandoned process keys remain occupied until their next collecting generation |
+| Flat-map merge reuses map2 and adopts map1's literal keys tuple | Prove exact equality of the original key tuples, then co-age the existing literal binding with the target before changing its keys word, preserving map2's identity | OTP 29.0.5 `erl_map.c::flatmap_merge` requires corresponding physical key sequences before replacing `mp2->keys`; abandoned process keys remain occupied until their next collecting generation |
 | HAMT point update | Must not: a new map version shares original off-path nodes and owns the changed path | Selected Direct/Area writers preserve typed private links; property 8.4 qualifies age and shared interiors |
 | Admitted unread direct-field, NativeRecord, Fun and MatchContext grafts | Requires a producer/age audit before Old traversal is removed | Follow actual Message/Fragment publication, conversion and release in `storage/unread_literals.rs`; preserve the copy purpose and committed prefix on refusal |
 | Process dictionary, mailbox, exception, apply, trace, yielding slab, deferred builders, native frame records | Roots, not heap objects | G4 |
@@ -1534,8 +1534,14 @@ retire unreferenced sources through the original contained owner.
 Area bodies and literal object words contribute zero process semantic heap
 occupancy. Binding metadata and backing storage retain truthful physical
 allocation attribution and require density qualification. Same-source object
-identity survives admission and moving collection. Flat merge co-ages the original binding before publishing a literal-key field
-into a Survivor or Old target.
+identity survives admission and moving collection. Flat merge co-ages the
+actual binding with its target before publishing the keys field. Strict
+subsets retain the original right map after bounded membership proof;
+equal-size reuse instead proves exact equality of the complete original
+key tuples before a literal-key graft. Resolved Flat construction orders the
+top-level atom run by registry position while retaining paired values. A
+Fragment map that needs normalization gets its own replacement keys tuple;
+independently rooted source tuples retain their original contents and aliases.
 
 Resident weak origin rows and their rewrite paths are removed. Module and
 eligible persistent-map Areas retain exact source identity; owning copies do
