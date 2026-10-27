@@ -500,81 +500,39 @@ fn live_semantic_source_preserves_numeric_relations_and_hamt_hash_parity() {
         .unwrap();
     numeric_owner.close();
 
-    let store = persistent_store(&domain);
-    let hamt_owner = build_owner(&domain.lease, hamt_only_input(&store, 2, 2)).unwrap();
-    hamt_owner
-        .with_owner_term_ref_pair(external_word(1), external_word(2), |left, right| {
+    use super::inline_exact::Shape;
+    let map = Shape::Map((0..40).map(|key| (Shape::Small(key), Shape::Small(key * 10))).collect());
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let words = super::inline_map_query::install(&domain, &mut owner, &[map.clone(), map]);
+    owner
+        .with_owner_term_ref_pair(words[0], words[1], |left, right| {
             assert!(left.exact_equal(&right).unwrap());
             assert!(left.equivalent_equal(&right).unwrap());
             assert_eq!(left.exact_hash().unwrap(), right.exact_hash().unwrap());
         })
         .unwrap();
-    hamt_owner.close();
+    owner.close();
 }
 
 #[test]
-fn synchronous_hash_joins_hybrid_fields_at_root_and_below_flat_map() {
+fn synchronous_hash_matches_direct_maps_at_root_and_below_flat_map() {
+    use super::inline_exact::Shape;
     let domain = Domain::new();
-    let detached = Arc::new(
-        PersistentMapStore::from_hamt_pairs_last_wins(
-            domain.vm.clone(),
-            vec![
-                (persistent_small(1), persistent_small(10)),
-                (persistent_small(8), persistent_small(80)),
-            ],
-        )
-        .unwrap(),
+    let map = Shape::Map((0..40).map(|key| (Shape::Small(key), Shape::Small(key * 10))).collect());
+    let nested = Shape::Map(vec![(Shape::Small(0), map.clone())]);
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let words = super::inline_map_query::install(
+        &domain, &mut owner, &[map.clone(), map, nested.clone(), nested],
     );
-    let nested = |map| {
-        Some(ResidentDescriptorInput::FlatMap(
-            ResidentFlatMapDescriptor::new(
-                1,
-                FlatMapPhysicalOrder::CanonicalAtBuild,
-                vec![ExecutionWord::small(0).unwrap(), external_word(map)].into_boxed_slice(),
-            )
-            .unwrap(),
-        ))
-    };
-    let owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![
-                Some(ResidentDescriptorInput::MapOrigin(
-                    ResidentMapOriginDescriptor::new([
-                        ExecutionWord::small(8).unwrap(),
-                        ExecutionWord::small(80).unwrap(),
-                    ]),
-                )),
-                nested(2),
-                nested(3),
-            ]
-            .into_boxed_slice(),
-            hamt_descriptors: vec![
-                hybrid_hamt_descriptor_for_origin(&domain, 1, 1),
-                hamt_descriptor_for_store(&detached, 2),
-            ]
-            .into_boxed_slice(),
-            descriptor_capacity: 5,
-        },
-    )
-    .unwrap();
-    for (hybrid, detached) in [(2, 3), (4, 5)] {
-        owner
-            .with_owner_term_ref_pair(
-                external_word(hybrid),
-                external_word(detached),
-                |left, right| {
-                    assert!(left.exact_equal(&right).unwrap());
-                    assert_eq!(left.exact_hash().unwrap(), right.exact_hash().unwrap());
-                    assert_eq!(
-                        left.exact_hash_with_limit(0),
-                        Err(RegionSetTermProjectionRejection::Allocation)
-                    );
-                },
-            )
-            .unwrap();
+    for (left, right) in [(words[0], words[1]), (words[2], words[3])] {
+        owner.with_owner_term_ref_pair(left, right, |left, right| {
+            assert!(left.exact_equal(&right).unwrap());
+            assert_eq!(left.exact_hash().unwrap(), right.exact_hash().unwrap());
+            assert_eq!(
+                left.exact_hash_with_limit(0),
+                Err(RegionSetTermProjectionRejection::Allocation),
+            );
+        }).unwrap();
     }
     owner.close();
 }

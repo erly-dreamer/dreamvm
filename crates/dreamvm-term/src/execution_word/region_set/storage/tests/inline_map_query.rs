@@ -11,7 +11,7 @@ use crate::execution_word::persistent_map_store::{
     INLINE_EXACT_WORK, InlineWork, semantic_hash_bounded,
 };
 
-fn install(domain: &Domain, owner: &mut RegionSetOwner, shapes: &[Shape]) -> Vec<ExecutionWord> {
+pub(super) fn install(domain: &Domain, owner: &mut RegionSetOwner, shapes: &[Shape]) -> Vec<ExecutionWord> {
     let plan = PreparedTermBuildPlan::build(0, |builder, _| {
         let items = shapes
             .iter()
