@@ -20,48 +20,7 @@ impl RootedSemanticParentProjectionCache {
         Self { entry: None }
     }
 
-    pub(super) fn get_or_project<'descriptor, Error>(
-        &mut self,
-        role: usize,
-        word: ExecutionWord,
-        project: impl FnOnce()
-            -> Result<(LiveSemanticObject, Option<&'descriptor HamtDescriptor>), Error>,
-        reproject_hybrid: impl FnOnce(DescriptorReference) -> Result<&'descriptor HamtDescriptor, Error>,
-    ) -> Result<(LiveSemanticObject, Option<&'descriptor HamtDescriptor>), Error> {
-        if let Some(entry) = self
-            .entry
-            .filter(|entry| entry.role == role && entry.word == word)
-        {
-            #[cfg(test)]
-            ROOTED_SEMANTIC_PARENT_PROJECTION_HITS.with(|hits| hits.set(hits.get() + 1));
-            let hybrid_descriptor = reproject_hybrid(entry.reference)?;
-            return Ok((
-                LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(
-                    entry.reference,
-                )),
-                Some(hybrid_descriptor),
-            ));
-        }
 
-        #[cfg(test)]
-        ROOTED_SEMANTIC_PARENT_PROJECTION_MISSES.with(|misses| misses.set(misses.get() + 1));
-        let (object, hybrid_descriptor) = project()?;
-        let reference = match (hybrid_descriptor, object) {
-            (
-                Some(_),
-                LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(reference)),
-            ) if reference.kind == DescriptorRecordKind::HamtMap => Some(reference),
-            _ => None,
-        };
-        if let Some(reference) = reference {
-            self.entry = Some(RootedHybridParentProjection {
-                role,
-                word,
-                reference,
-            });
-        }
-        Ok((object, hybrid_descriptor))
-    }
 }
 
 #[cfg(test)]
@@ -866,59 +825,6 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
                 SemanticValue::Object(LiveSemanticObject::Store { descriptor, object })
             }
         }
-    }
-
-    // Retain the already qualified hybrid parent only through this preflight.
-    // Detached maps still project through their original semantic store.
-    pub(super) fn root_value_with_hybrid_descriptor(
-        &self,
-    ) -> Result<
-        (
-            SemanticValue<'_, LiveSemanticObject>,
-            Option<&'owner HamtDescriptor>,
-        ),
-        PersistentMapRejection,
-    > {
-        let DecodedExecutionWord::External(reference) = self
-            .root
-            .decode()
-            .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
-        else {
-            return self.word_value(self.root).map(|value| (value, None));
-        };
-        if let Some(value) = self.literal_area_value(reference)? {
-            return Ok((value, None));
-        }
-        let (qualified, projected) = self.qualified_descriptor_view(reference)?;
-        if matches!(
-            projected,
-            Err(
-                B5ProjectionRejection::DetachedDescriptorRequiresTypedProjection {
-                    kind: DescriptorRecordKind::HamtMap,
-                }
-            )
-        ) {
-            let descriptor = self
-                .owner
-                .project_hamt_descriptor_in_source(qualified, Some(&self.source))
-                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-            let value = match &descriptor.semantic {
-                HamtSemanticAuthority::Detached { .. } => {
-                    let (semantic, root) = descriptor.detached_semantic()?;
-                    Self::wrap_store_value(qualified, semantic.root_value_at(root)?)
-                }
-                HamtSemanticAuthority::Hybrid { .. } => SemanticValue::Object(
-                    LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(qualified)),
-                ),
-            };
-            return Ok((
-                value,
-                matches!(descriptor.semantic, HamtSemanticAuthority::Hybrid { .. })
-                    .then_some(descriptor),
-            ));
-        }
-        self.descriptor_value(qualified, projected)
-            .map(|value| (value, None))
     }
 
     pub(super) fn word_value(
