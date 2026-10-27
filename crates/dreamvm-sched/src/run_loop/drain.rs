@@ -1481,7 +1481,10 @@ impl Scheduler {
                 return match self.kernel.complete_taskless_selected_system_tasks_with_ports(
                     pid, Some(&mut self.io.port_table),
                 ) {
-                    crate::process_kernel::SelectedSystemTaskService::Completed => true,
+                    crate::process_kernel::SelectedSystemTaskService::Completed => !self
+                        .kernel
+                        .with_resident(pid, dreamvm_process::Process::has_pending_system_gc)
+                        .unwrap_or(false),
                     crate::process_kernel::SelectedSystemTaskService::Retry => false,
                     crate::process_kernel::SelectedSystemTaskService::Contained(incident) => {
                         self.terminate_process_immediately_with_incident(pid, ExitReason::SystemLimit, incident);
