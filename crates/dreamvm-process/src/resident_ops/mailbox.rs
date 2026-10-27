@@ -2006,6 +2006,10 @@ impl ProcessTermContext<'_> {
     /// those purpose roles. The sender's sequential clock commits only after
     /// every role and retained carrier has formed successfully.
     #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "message, trace and copy-purpose roles join one source transaction"
+    )]
     pub fn start_exact_resident_send_source_detach(
         &self,
         process: &Process,
