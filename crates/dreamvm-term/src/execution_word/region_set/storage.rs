@@ -15864,7 +15864,17 @@ fn initialize_relocated_descriptors(
                     writable_active: source_descriptor.writable_active,
                     borrowed_immutable: source_descriptor.borrowed_immutable
                         && !collection.is_some_and(|plan| plan.releases_cold(source_index)),
-                    policy_credited_words: source_descriptor.policy_credited_words,
+                    policy_credited_words: if collection.is_some_and(|plan| {
+                        matches!(
+                            plan.mode,
+                            B5CollectionMode::Full | B5CollectionMode::Hibernate
+                        )
+                    }) && !source_descriptor.borrowed_immutable
+                    {
+                        source_descriptor.retained_words()
+                    } else {
+                        source_descriptor.policy_credited_words
+                    },
                 })
             }
             DescriptorRecordKind::ResidentMatchContext => {
