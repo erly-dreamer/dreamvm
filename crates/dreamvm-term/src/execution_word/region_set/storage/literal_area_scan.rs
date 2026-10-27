@@ -1285,9 +1285,6 @@ fn cold_allocation_semantic_words(record: &ColdRecord) -> Result<usize, B5Reloca
             .len()
             .checked_add(RECORD_INST_HEADER_WORDS - 1)
             .ok_or(B5RelocationRejection::TraversalBoundExceeded),
-        DescriptorRecordKind::ResidentMapOrigin | DescriptorRecordKind::HamtMap => Err(
-            B5RelocationRejection::Source(B5ProjectionRejection::AllocationExtentMismatch),
-        ),
         _ => record.ordinary_heap_words(),
     }
 }
@@ -1302,12 +1299,6 @@ fn cold_allocation_contains_area_reference(
         .map_err(map_production_collection_rejection)?;
     if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
         return Ok(false);
-    }
-    if matches!(
-        plan.kind,
-        DescriptorRecordKind::ResidentMapOrigin | DescriptorRecordKind::HamtMap
-    ) {
-        return Err(RegionSetCollectionRejection::OwnerStorageInvariant);
     }
     let mut found = false;
     RegionSetOwner::visit_unread_descriptor_fields(source, index, |_, fields| {
