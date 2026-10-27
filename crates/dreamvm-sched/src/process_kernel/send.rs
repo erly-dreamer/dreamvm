@@ -470,6 +470,10 @@ pub(crate) fn try_dispatcher_owner_local_send(
         }
     };
     if target == sender {
+        // Priority sends use the alternate signal envelope even for self.
+        if priority {
+            return Outcome::Miss;
+        }
         return if alias.is_none() {
             try_dispatcher_self_send(context, source, target, message, priority, vm)
         } else {
