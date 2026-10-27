@@ -10785,6 +10785,45 @@ fn scalar_snapshot_batches_preserve_growth_collection_and_compound_fronts() {
                         .prepare_scalar_snapshot_batch(901, 0, position, direction, role, 64)
                         .unwrap()
                     {
+                        let batch = if source == 0
+                            && role == RegionSetPersistentMapSnapshotRole::Key
+                            && direction == RegionSetPersistentMapSnapshotDirection::Forward
+                            && position == 1
+                        {
+                            let mut peer = RegionSetOwner::build_empty(&domain.lease).unwrap();
+                            let installed = peer
+                                .install_prepared_same_vm_module_literal_batch(
+                                    &domain.lease,
+                                    Box::new([]),
+                                    prepare_module_literal_batch(
+                                        &qualification,
+                                        &[source],
+                                        &domain.lease,
+                                    ),
+                                    base,
+                                )
+                                .unwrap();
+                            let peer_before = owner_projection_state(&peer);
+                            assert!(matches!(
+                                peer.try_install_scalar_snapshot_batch_tail(
+                                    &domain.lease,
+                                    Box::new([installed.exported_roots[0], ExecutionWord::nil()]),
+                                    batch,
+                                    base,
+                                ),
+                                Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
+                            ));
+                            assert_eq!(owner_projection_state(&peer), peer_before);
+                            peer.close();
+                            workspace
+                                .prepare_scalar_snapshot_batch(
+                                    901, 0, position, direction, role, 64,
+                                )
+                                .unwrap()
+                                .unwrap()
+                        } else {
+                            batch
+                        };
                         let before = owner_projection_state(&owner);
                         let batch = match owner
                             .try_install_scalar_snapshot_batch_tail(
