@@ -329,17 +329,13 @@ fn portable_hash_session_custody_refuses_foreign_owner_and_resumes_across_thread
     })
     .join()
     .unwrap();
-    let expected = expected_portable_hash(
-        PortableHashAlgorithm::Hash2,
-        [
-            PortableHashEvent::BeginMap { pair_count: 2 },
-            PortableHashEvent::Integer(1),
-            PortableHashEvent::Integer(10),
-            PortableHashEvent::Integer(8),
-            PortableHashEvent::Integer(80),
-            PortableHashEvent::End,
-        ],
-    );
+    let mut events = vec![PortableHashEvent::BeginMap { pair_count: 33 }];
+    for key in 0..33 {
+        events.push(PortableHashEvent::Integer(key));
+        events.push(PortableHashEvent::Integer(key * 10));
+    }
+    events.push(PortableHashEvent::End);
+    let expected = expected_portable_hash(PortableHashAlgorithm::Hash2, events);
     assert_eq!(
         actual, expected,
         "the resumed hash equals an uninterrupted one"

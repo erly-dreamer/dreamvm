@@ -6156,33 +6156,11 @@ fn detach_progress_marker(session: &RegionSetFragmentDetachSession) -> (usize, u
 }
 
 fn portable_hash_fixture(domain: &Domain) -> (RegionSetOwner, ExecutionWord) {
-    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
-        let first_key = builder.small(1)?;
-        let first_value = builder.small(10)?;
-        let second_key = builder.small(8)?;
-        let second_value = builder.small(80)?;
-        let map = builder.canonical_map(
-            &[(first_key, first_value), (second_key, second_value)],
-            CanonicalMapBuildBudget::new(2, 8, 1_000_000, 1 << 20),
-        )?;
-        builder.select_result(map)
-    })
-    .unwrap()
-    .prepare_same_vm_process_term_build(
-        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
-    )
-    .unwrap();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-    let result = owner
-        .install_prepared_term_build(
-            &domain.lease,
-            Box::new([]),
-            RegionSetFragmentInstallVHeapBase::default(),
-            plan,
-        )
-        .unwrap();
-    (owner, result.exported_root)
+    let mut roots = Vec::new();
+    let pairs = (0..33).map(|key| (key, key * 10)).collect::<Vec<_>>();
+    let index = map_semantic::append_canonical_direct_map(&mut owner, domain, &mut roots, &pairs);
+    (owner, roots[index])
 }
 
 /// Advance a portable-hash session until `done`, returning the hash if it

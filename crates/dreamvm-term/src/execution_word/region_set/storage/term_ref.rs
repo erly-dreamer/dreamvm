@@ -1698,6 +1698,28 @@ impl<'owner> RegionSetTermRef<'owner> {
                             }
                             Ok(u32::try_from(window.bit_len / 8).unwrap_or(u32::MAX))
                         }
+                        ObjectKind::FlatMap | ObjectKind::HamtMap => {
+                            let view = DirectMapAllocationView::at(&source, space, start)
+                                .map_err(|_| {
+                                    RegionSetTermProjectionRejection::OwnerStorageMalformed
+                                })?
+                                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                            if view.is_private() {
+                                return Err(
+                                    RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                                );
+                            }
+                            let pairs = match view.kind() {
+                                DirectMapAllocationKind::FlatMap { pair_count } => pair_count,
+                                DirectMapAllocationKind::HamtHead { map_size, .. } => map_size,
+                                _ => {
+                                    return Err(
+                                        RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                                    );
+                                }
+                            };
+                            Ok(saturating_u32(pairs))
+                        }
                         ObjectKind::BitBinary => Ok(1),
                         _ => Ok(1),
                     }

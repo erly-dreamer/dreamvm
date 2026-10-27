@@ -256,6 +256,11 @@ mod hamt {
         };
         let pairs = base
             .iter()
+            .filter(|(key, _)| {
+                !added
+                    .iter()
+                    .any(|entry| structurally_equal(key, &entry.key))
+            })
             .map(|(key, item)| (key.clone(), value(*item)))
             .chain(
                 added
@@ -775,7 +780,9 @@ mod hamt {
         let huge = Shape::List(vec![Shape::Small(1); 5_000]);
         let (owner, map, words) = fixture(
             &domain,
-            &[(Shape::Small(1), 1)],
+            &(0..33)
+                .map(|key| (Shape::Small(key), key))
+                .collect::<Vec<_>>(),
             &[],
             std::slice::from_ref(&huge),
         );

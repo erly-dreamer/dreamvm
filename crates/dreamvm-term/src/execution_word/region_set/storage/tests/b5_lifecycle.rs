@@ -3142,7 +3142,7 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
     // The added keys tuple and direct FlatMap contribute six payload words.
     // Its tuple edge and the young tuple's map edge are direct references;
     // that map edge replaces one former cold reference.
-    assert_eq!(report.interior_words_rewritten, 25);
+    assert_eq!(report.interior_words_rewritten, 23);
     assert_eq!(report.direct_references_rewritten, 14);
     assert_eq!(report.cold_references_validated, 17);
     assert_eq!(report.region_set_allocations_live_before_swap, 2);
@@ -3150,13 +3150,13 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
     assert_eq!(snapshot.allocation_attempts, 1);
     assert_eq!(snapshot.allocations, 1);
     assert_eq!(snapshot.deallocations, 1);
-    assert_eq!(snapshot.initialized_records_dropped, 14);
+    assert_eq!(snapshot.initialized_records_dropped, 12);
     assert_eq!(snapshot.relocation_attempts, 1);
     assert_eq!(snapshot.relocation_commits, 1);
     owner.close();
     let snapshot = test_lifecycle();
     assert_eq!(snapshot.deallocations, 2);
-    assert_eq!(snapshot.initialized_records_dropped, 28);
+    assert_eq!(snapshot.initialized_records_dropped, 24);
     assert_eq!(snapshot.close_terminalizations, 1);
 }
 

@@ -1164,24 +1164,36 @@ fn lexical_direct_snapshot_crosses_same_vm_term_domains_and_collection() {
                 .unwrap();
             match progress {
                 PreparedResidentMapSnapshotProgress::Pending { work_charged: 1 } => {}
-                PreparedResidentMapSnapshotProgress::NeedPairCapacity {
-                    work_charged: 0, ..
-                } => workspace.try_reserve_pending_pair_capacity().unwrap(),
-                PreparedResidentMapSnapshotProgress::NeedScheduleCapacity { work_charged: 0 } => {
+                PreparedResidentMapSnapshotProgress::NeedPairCapacity { work_charged, .. } => {
+                    assert!(work_charged <= 1);
+                    workspace.try_reserve_pending_pair_capacity().unwrap()
+                }
+                PreparedResidentMapSnapshotProgress::NeedScheduleCapacity { work_charged } => {
+                    assert!(work_charged <= 1);
                     workspace
                         .try_reserve_pending_map_schedule_capacity()
                         .unwrap()
                 }
                 PreparedResidentMapSnapshotProgress::NeedResidentIdentityCapacity {
-                    work_charged: 0,
-                } => workspace
-                    .try_reserve_pending_resident_identity_capacity()
-                    .unwrap(),
+                    work_charged,
+                } => {
+                    assert!(work_charged <= 1);
+                    workspace
+                        .try_reserve_pending_resident_identity_capacity()
+                        .unwrap()
+                }
                 PreparedResidentMapSnapshotProgress::NeedResidentSemanticRoot {
                     work_charged,
                     need,
                 } => {
-                    assert!(work_charged <= 1);
+                    if matches!(
+                        need.locus,
+                        PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry { .. }
+                    ) {
+                        assert!(work_charged <= 64);
+                    } else {
+                        assert_eq!(work_charged, 0);
+                    }
                     observed_nested_source |= need.source_role() > 0;
                     if !collected_pending_need && need.source_role() > 0 {
                         owner

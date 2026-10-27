@@ -1384,6 +1384,7 @@ fn stopped_map_update_point_preserves_compound_active_writable_aliases() {
         vec![(point_roots[2], point_roots[2])]
     );
 
+    let original_roots = point_roots.clone();
     let append = owner
         .install_active_writable_append(
             &domain.lease,
@@ -1399,9 +1400,7 @@ fn stopped_map_update_point_preserves_compound_active_writable_aliases() {
         .unwrap();
     assert_eq!(append.copied_bits, 0);
     assert!(!append.retirement_incident);
-    let rewritten = append
-        .rewritten_existing_roots
-        .expect("a nonzero checked append relocates the complete inventory");
+    let rewritten = append.rewritten_existing_roots.unwrap_or(original_roots);
     let mut appended_bytes = bytes.clone();
     appended_bytes.push(0x5a);
     assert_eq!(

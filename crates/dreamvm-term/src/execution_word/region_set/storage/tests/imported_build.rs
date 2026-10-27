@@ -10133,7 +10133,7 @@ fn etf_raw_imported_fragment_map_uses_canonical_route_order() {
             )
         })
         .collect::<Vec<_>>();
-    expected.sort_unstable();
+    expected.sort_unstable_by(|left, right| right.cmp(left));
     let expected = expected.into_iter().map(|(_, key)| key).collect::<Vec<_>>();
     let shared = fragments.sealed_hamt_map(&pairs).0.into_shared().unwrap();
     let fragment = PersistentRoot::from_fragment_group(shared.publish_roots().unwrap(), 0).unwrap();

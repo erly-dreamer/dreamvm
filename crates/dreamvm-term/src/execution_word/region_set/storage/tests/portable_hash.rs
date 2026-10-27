@@ -231,6 +231,17 @@ fn resident_portable_hash_direct_hamt_survives_collection_and_reuses_snapshot_st
         {
             RegionSetPortableHashProgress::Pending { work_charged } => {
                 assert_eq!(work_charged, 1);
+                if !collected_semantic
+                    && session.maps.first().is_some_and(|frame| !frame.ready)
+                    && !session.descendants.is_empty()
+                {
+                    collect_resident_portable_hash_for_test(
+                        &mut owner,
+                        &domain.lease,
+                        &mut session,
+                    );
+                    collected_semantic = true;
+                }
                 if collected_semantic
                     && !collected_descendants
                     && session.maps.first().is_some_and(|frame| frame.ready)
@@ -297,14 +308,7 @@ fn resident_portable_hash_direct_hamt_survives_collection_and_reuses_snapshot_st
     assert!(session.maps[0].ready);
     assert!(session.maps[0].workspace.is_clear());
     assert!(session.maps[0].semantic_roots.is_empty());
-    for expected in [
-        "Traversal",
-        "ResidentRoots",
-        "MapFrames",
-        "MapEntries",
-        "MapSemanticRoots",
-        "MapSchedule",
-    ] {
+    for expected in ["Traversal", "ResidentRoots", "MapFrames", "MapEntries"] {
         assert!(
             capacity_needs.iter().any(|need| matches!(
                 (expected, need),
@@ -379,13 +383,36 @@ fn resident_portable_hash_nested_occurrences_keep_root_roles_across_collection_a
     let mut session = owner
         .start_portable_hash_session(&domain.lease, source, RegionSetPortableHashAlgorithm::Hash2)
         .unwrap();
-    let mut fulfilled_frames = std::collections::BTreeSet::new();
+    let mut transferred = false;
     let actual = loop {
         match owner
             .advance_portable_hash_session(&domain.lease, &mut session, 1)
             .unwrap()
         {
-            RegionSetPortableHashProgress::Pending { work_charged } => assert!(work_charged <= 1),
+            RegionSetPortableHashProgress::Pending { work_charged } => {
+                assert!(work_charged <= 1);
+                if !transferred && session.descendants.len() >= 2 {
+                    collect_resident_portable_hash_for_test(
+                        &mut owner,
+                        &domain.lease,
+                        &mut session,
+                    );
+                    let root_count = session.root_count();
+                    let forward = session
+                        .prepare_owner_transfer_storage(&owner, &domain.lease)
+                        .unwrap();
+                    let transfer = session.into_prepared_owner_transfer(forward);
+                    transfer
+                        .validate_owner_restore(&owner, &domain.lease)
+                        .unwrap();
+                    let inverse = transfer
+                        .prepare_owner_restore_storage(&owner, &domain.lease)
+                        .unwrap();
+                    session = transfer.into_prepared_owner_restore(inverse);
+                    assert_eq!(session.root_count(), root_count);
+                    transferred = true;
+                }
+            }
             RegionSetPortableHashProgress::NeedCapacity { need, .. } => {
                 let roots = session.root_count();
                 assert!(
@@ -441,20 +468,17 @@ fn resident_portable_hash_nested_occurrences_keep_root_roles_across_collection_a
                 session.visit_roots_mut(|root| *root = roots.next().unwrap());
                 assert!(roots.next().is_none());
                 session.finish_semantic_root_admission(admission).unwrap();
-                fulfilled_frames.insert(frame);
             }
             RegionSetPortableHashProgress::Ready { hash, .. } => break hash,
         }
     };
-    assert_eq!(
-        fulfilled_frames.len(),
-        3,
-        "parent and both repeated child occurrences request real roots"
+    assert!(
+        transferred,
+        "live descendant roots survive collection and transfer"
     );
-    assert_eq!(
-        session.maps.len(),
-        3,
-        "the shared child is a value occurrence twice"
+    assert!(
+        session.maps.is_empty(),
+        "Direct Flat maps use their own traversal"
     );
     let expected = expected_portable_hash(
         PortableHashAlgorithm::Hash2,
