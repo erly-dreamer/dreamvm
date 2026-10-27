@@ -806,32 +806,32 @@ impl RegionSetOwner {
             }
             let session = &mut session.core[0];
 
-            if let Some(original) = &mut session.original {
-                if !original.is_copying() {
-                    work_performed = work_performed.saturating_add(1);
-                    match original.advance_one(
-                        &lease.vm_identity_domain(),
-                        &mut session.traversal,
-                        faults,
-                    )? {
-                        SelectedOwnedAdvance::Pending => {
-                            return Ok(RegionSetFragmentDetachProgress::Pending);
-                        }
-                        SelectedOwnedAdvance::Ready => {
-                            return Ok(RegionSetFragmentDetachProgress::Ready);
-                        }
-                        SelectedOwnedAdvance::StartOutput => {
-                            let traversal = session
-                                .traversal
-                                .take()
-                                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-                            session.output = Some(RegionSetDetachOutputPreparation::new(
-                                traversal,
-                                original.output_roots().len(),
-                                faults,
-                            ));
-                            return Ok(RegionSetFragmentDetachProgress::Pending);
-                        }
+            if let Some(original) = &mut session.original
+                && !original.is_copying()
+            {
+                work_performed = work_performed.saturating_add(1);
+                match original.advance_one(
+                    &lease.vm_identity_domain(),
+                    &mut session.traversal,
+                    faults,
+                )? {
+                    SelectedOwnedAdvance::Pending => {
+                        return Ok(RegionSetFragmentDetachProgress::Pending);
+                    }
+                    SelectedOwnedAdvance::Ready => {
+                        return Ok(RegionSetFragmentDetachProgress::Ready);
+                    }
+                    SelectedOwnedAdvance::StartOutput => {
+                        let traversal = session
+                            .traversal
+                            .take()
+                            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                        session.output = Some(RegionSetDetachOutputPreparation::new(
+                            traversal,
+                            original.output_roots().len(),
+                            faults,
+                        ));
+                        return Ok(RegionSetFragmentDetachProgress::Pending);
                     }
                 }
             }

@@ -4000,3 +4000,141 @@ fn selected_owned_send_recovers_original_inputs_after_failed_advance() {
     restarted.into_cancellation().retire().unwrap();
     owner.close();
 }
+
+#[test]
+fn selected_owned_send_reprices_actual_store_maps_with_retired_children() {
+    use crate::execution_word::persistent_map_store::PersistentNestedStoreEdge;
+
+    for pairs in [4, 128] {
+        let domain = Domain::new();
+        let (mut owner, resident_root) = literal_area_detach_fixture(&domain, 1, 1, Some(0));
+        let value = owner
+            .detach_fragment_root_batch_for_test(&domain.lease, &[resident_root])
+            .result
+            .unwrap()
+            .fragment
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let value = value.clone_persistent_root_for_semantics();
+        let edge = value.fragment_root().unwrap();
+        let (backing, root) = edge.projection().unwrap();
+        let DecodedFragmentStorageWord::Local(reference) =
+            backing.object_fields(root).unwrap()[0].decode().unwrap()
+        else {
+            panic!("the runtime tuple retains its literal child")
+        };
+        let literal = backing.resolve_reference(reference).unwrap();
+        let mut index = 0;
+        let area = loop {
+            match edge.literal_copy_origin_step(literal, index) {
+                Some(Some((origin, _))) => break origin.resident_area().unwrap(),
+                Some(None) => panic!("the original child retains its Area"),
+                None => index += 1,
+            }
+        };
+        drop(value);
+        let mut store = PersistentMapStore::new_dynamic(domain.vm.clone());
+        for key in 0..pairs {
+            // The independent put producer requires a unique input cohort.
+            // Each actual detach owns its runtime wrapper while preserving
+            // the same original Area source inside that wrapper.
+            let entry = owner
+                .detach_fragment_root_batch_for_test(&domain.lease, &[resident_root])
+                .result
+                .unwrap()
+                .fragment
+                .into_owned_roots()
+                .unwrap()
+                .into_terms()
+                .next()
+                .unwrap();
+            let value = entry.clone_persistent_root_for_semantics();
+            drop(entry);
+            store = store
+                .prepare_independent_put(
+                    PersistentRoot::inline(PortableImmediate::small(key).unwrap()),
+                    value,
+                )
+                .unwrap()
+                .into_point_parts()
+                .0;
+        }
+        let input = PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(
+            Arc::new(store),
+        ))
+        .into_persistent_term_owned()
+        .unwrap();
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+            vec![input.clone()],
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        )
+        .unwrap();
+        let mut verifier = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let expected_root = verifier
+            .install_prepared_same_vm_owned_term_import_batch(
+                &domain.lease,
+                Box::new([]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap()
+            .exported_roots[0];
+        let expected = verifier
+            .with_term_ref(&domain.lease, expected_root, |term| term.flat_copy_words())
+            .unwrap()
+            .unwrap() as usize;
+        area.close_admission();
+        let mut inputs = vec![input];
+        let mut session = owner
+            .start_selected_owned_send_preparation(
+                &domain.lease,
+                &mut inputs,
+                vec![SelectedSendCopyRole::PayloadLitopt],
+            )
+            .unwrap();
+        let (output, mut copy) =
+            finish_selected_owned_for_test(&mut owner, &domain.lease, &mut session);
+        assert_eq!(output.len(), 1);
+        assert_eq!(copy.role_words(0), Some(expected));
+        drop(copy.try_admit_literal_areas().unwrap());
+        assert_eq!(area.outstanding_admissions(), 0);
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+            output,
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        )
+        .unwrap();
+        let mut copied = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let root = copied
+            .install_prepared_same_vm_owned_term_import_batch(
+                &domain.lease,
+                Box::new([]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap()
+            .exported_roots[0];
+        assert_eq!(
+            copied
+                .with_term_ref(&domain.lease, root, |term| term.flat_copy_words())
+                .unwrap()
+                .unwrap() as usize,
+            expected
+        );
+        let source = LiveB5Source::open_region_set_detach(&copied).unwrap();
+        assert!(
+            source
+                .core
+                .cold
+                .iter()
+                .all(|slot| !matches!(slot.record, ColdRecord::LiteralArea(_))),
+            "owning replacement cannot retain the retired binding"
+        );
+        session.into_cancellation().retire().unwrap();
+        verifier.close();
+        copied.close();
+        owner.close();
+    }
+}

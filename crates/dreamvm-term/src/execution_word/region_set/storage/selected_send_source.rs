@@ -8,6 +8,10 @@ use super::*;
 use crate::execution_word::persistent_map::PersistentFragmentSemanticEdge;
 use crate::execution_word::persistent_map_store::PersistentNestedStoreEdge;
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "selected tables live in the existing cold detach core and are always borrowed; another box adds no custody boundary"
+)]
 pub(super) enum OriginalDetachOwners<'forest> {
     Forest(&'forest PersistentSemanticForest),
     Selected(SelectedOriginalOwners),
