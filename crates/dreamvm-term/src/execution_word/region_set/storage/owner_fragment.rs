@@ -4261,18 +4261,8 @@ impl RegionSetOwner {
                     }
                 }
             }
-            MultiFragmentOutputPlan::PersistentMapSnapshot(_) => {
-                record_kinds.extend(core::iter::repeat_n(
-                    DescriptorRecordKind::HamtMap,
-                    additional_descriptors,
-                ));
-            }
-            MultiFragmentOutputPlan::GetMapElements(_) => {
-                record_kinds.extend(core::iter::repeat_n(
-                    DescriptorRecordKind::HamtMap,
-                    additional_descriptors,
-                ));
-            }
+            MultiFragmentOutputPlan::PersistentMapSnapshot(_)
+            | MultiFragmentOutputPlan::GetMapElements(_) => {}
         }
         if record_kinds.len() != descriptor.cold_len {
             return Err(FragmentHeapCopyRejection::Destination);

@@ -1150,7 +1150,7 @@ fn expand_message_graph(
                             .ok_or_else(invalid)?;
                         TermBuildNode::BigInt { sign, limbs }
                     }
-                    DescriptorRecordKind::ResidentFlatMap | DescriptorRecordKind::HamtMap => {
+                    DescriptorRecordKind::ResidentFlatMap => {
                         match super::message_flat_map::expand_flat_map(
                             reader,
                             word,
