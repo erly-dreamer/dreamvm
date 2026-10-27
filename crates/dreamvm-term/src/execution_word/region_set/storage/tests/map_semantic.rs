@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn append_canonical_direct_map(
+pub(super) fn append_canonical_direct_map(
     owner: &mut RegionSetOwner,
     domain: &Domain,
     roots: &mut Vec<ExecutionWord>,

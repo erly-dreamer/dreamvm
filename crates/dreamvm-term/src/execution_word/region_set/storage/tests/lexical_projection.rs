@@ -720,7 +720,6 @@ fn live_semantic_operation_budget_covers_admitted_resident_families_and_retry() 
 
     let domain = Domain::new();
     let (resource_ref, _, _) = resource_fixture(None);
-    let store = persistent_store(&domain);
     let descriptors = vec![
         Some(big_int(ResidentBigIntSign::Negative, &[0x1234, 0x5678])),
         Some(big_int(ResidentBigIntSign::Negative, &[0x1234, 0x5678])),
@@ -748,30 +747,29 @@ fn live_semantic_operation_budget_covers_admitted_resident_families_and_retry() 
         Some(canonical_flat_map()),
     ];
     let resident_count = descriptors.len();
-    let owner = RegionSetOwner::build(
+    let mut owner = RegionSetOwner::build(
         &domain.lease,
         FreshB5Input {
             young: FreshDirectInput::empty(),
             old: FreshDirectInput::empty(),
             resident_descriptors: descriptors.into_boxed_slice(),
-            hamt_descriptors: vec![
-                hamt_descriptor_for_store(&store, resident_count),
-                hamt_descriptor_for_store(&store, resident_count + 1),
-            ]
-            .into_boxed_slice(),
-            descriptor_capacity: resident_count + 2,
+            descriptor_capacity: resident_count,
         },
     )
     .unwrap();
+    let mut roots = (1..=resident_count)
+        .map(|slot| external_word(u32::try_from(slot).unwrap()))
+        .collect::<Vec<_>>();
+    let pairs = (0..40).map(|key| (key, key * 10)).collect::<Vec<_>>();
+    super::map_semantic::append_canonical_direct_map(&mut owner, &domain, &mut roots, &pairs);
+    super::map_semantic::append_canonical_direct_map(&mut owner, &domain, &mut roots, &pairs);
 
-    for (left, right) in (1..=resident_count + 2)
-        .step_by(2)
-        .map(|left| (left, left + 1))
+    for (left, right) in roots.chunks_exact(2).map(|pair| (pair[0], pair[1]))
     {
         owner
             .with_owner_term_ref_pair(
-                external_word(u32::try_from(left).unwrap()),
-                external_word(u32::try_from(right).unwrap()),
+                left,
+                right,
                 |left, right| {
                     assert!(left.exact_equal(&right).unwrap());
                     assert!(left.equivalent_equal(&right).unwrap());
@@ -783,8 +781,8 @@ fn live_semantic_operation_budget_covers_admitted_resident_families_and_retry() 
 
     owner
         .with_owner_term_ref_pair(
-            external_word(u32::try_from(resident_count + 1).unwrap()),
-            external_word(u32::try_from(resident_count + 2).unwrap()),
+            roots[resident_count],
+            roots[resident_count + 1],
             |left, right| {
                 assert_eq!(
                     left.semantic_equal_with_limit(&right, SemanticEquality::Exact, 0),
