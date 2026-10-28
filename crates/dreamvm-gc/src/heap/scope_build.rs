@@ -3922,10 +3922,9 @@ mod single_publication_tests {
             Box::new([seven, nine]),
         ] {
             let expected = words.clone();
-            let result = make(Some(words))
-                .into_single_publication()
-                .err()
-                .expect("other arities are refused");
+            let Err(result) = make(Some(words)).into_single_publication() else {
+                panic!("other arities are refused");
+            };
             assert_eq!(result.cohort_outputs.as_deref(), Some(expected.as_ref()));
             assert_eq!(result.word, seven);
             assert!(result.literal_area_admissions.is_some());
@@ -3934,10 +3933,9 @@ mod single_publication_tests {
             (None, seven),
             (Some(Box::new([nine]) as Box<[ExecutionWord]>), nine),
         ] {
-            let result = make(outputs)
-                .into_single_publication()
-                .ok()
-                .expect("one output is accepted");
+            let Ok(result) = make(outputs).into_single_publication() else {
+                panic!("one output is accepted");
+            };
             assert!(result.cohort_outputs.is_none());
             let mut slot = proof.nil();
             let (span, admissions) = result.publish_into_with_fragment_span(&mut slot);

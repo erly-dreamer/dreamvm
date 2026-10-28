@@ -497,8 +497,9 @@ before a destination loan; refusal leaves both owners unchanged.
 A fitting scalar tuple retains its checked source coordinates under the
 original lexical owner loan and copies directly into the admitted tail at
 commit. Fitting scalar-tuple message copies return the ordinary root; other
-graph copies retain their preadmitted output cohort. Work and placement are decided before
-the callback and publication remains fallible before the first write.
+graph copies retain their preadmitted output cohort. Work and placement are
+decided before the callback and publication remains fallible before the first
+write.
 Direct HAMT message writers bind occurrences by term-link ordinal. Raw head
 and private bitmap controls do not occupy child ordinals in either fitting
 tail preparation or complete-root replacement.
