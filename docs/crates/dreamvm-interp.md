@@ -250,6 +250,12 @@ or collected copy follows the existing installation path. A completed return
 retains its result without invoking its body again while detachment waits for
 physical work allowance.
 
+An effect-free synchronous process-BIF result can use the same prevalidated
+rootless atom or build terminal as a fitting relationship. A tail-build miss
+retains its prepared source for owning settlement without invoking the BIF
+again; the original call destination and post-BIF GC boundary remain in force.
+Bounded-cons builds retain their specialized growth path.
+
 Atomic map lookup, update and lexical preparation use their existing bounded
 physical work slices independently of the remaining allowance. Their virtual
 debits still account for scheduling work without adding public reductions.

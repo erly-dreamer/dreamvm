@@ -291,16 +291,14 @@ fn a_ring_hop_stays_inside_one_dispatcher_run() {
 
 #[test]
 fn an_on_heap_self_send_stays_inside_the_dispatcher() {
-    // self() remains a separate process BIF settlement in this fixture.
-    // The send itself must not request owning settlement.
-    // Measured 1.05 runs, 1.04 stops and 9.3 mallocs per round.
+    // The current PID return and on-heap send fit in the original dispatcher.
     let cost = law(
         "self_send",
         "self_sends",
         |n| vec![n],
         Bound {
-            dispatcher_runs: 1.1,
-            settlement_stops: 1.1,
+            dispatcher_runs: 0.2,
+            settlement_stops: 0.2,
             mallocs: 10.0,
         },
     );
@@ -409,17 +407,16 @@ fn local_monitor_and_demonitor_stay_inside_the_dispatcher() {
 #[test]
 fn a_gen_call_round_trip_bounds_owning_settlements() {
     // The complete loop includes monitor with alias, self(), request and reply
-    // sends, demonitor, and both receives. Measured 6.01 runs, 4.00 owning
-    // settlement stops and 152.8 mallocs. The measured stops are three process
-    // BIF settlements and one request send; the qualified alias reply fits.
+    // sends, demonitor, and both receives. Capacity misses remain eligible for
+    // owning settlement and the original monitor stays ordered before send.
     law(
         "gen_call",
         "gen_calls",
         |n| vec![n],
         Bound {
-            dispatcher_runs: 6.1,
-            settlement_stops: 4.1,
-            mallocs: 160.0,
+            dispatcher_runs: 2.2,
+            settlement_stops: 0.2,
+            mallocs: 64.0,
         },
     );
 }

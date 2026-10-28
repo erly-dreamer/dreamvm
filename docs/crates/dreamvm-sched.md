@@ -252,6 +252,10 @@ receiver's direct copy: its canonical target maps reserve before copying, and
 its target half installs before the copied message publishes under that same
 stopped owner. A copy or admission miss retains the original monitor and
 message for their queued cohort; it cannot stage an unprefixed copied message.
+An active caller may retire its pending Action only after the existing guarded
+arrival-front probe proves it empty and no earlier signal, trace, or required
+prefix remains. A new local monitor with no older parked monitor publishes its
+origin without probing the target heap; the later target half remains ordered.
 Aliases retain the queued cohort for a matching monitor at the shared alias
 copy boundary, including owning settlement after Dispatcher declines.
 An alias reply on a local shared route can use the same signal copy while

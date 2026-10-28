@@ -480,6 +480,7 @@ pub(crate) fn try_dispatcher_owner_local_send(
     ) {
         return Outcome::Miss;
     }
+    retire_empty_current_action(context);
     let ResidentAccess::Current(resident) = &context.residents else {
         return Outcome::Miss;
     };
@@ -595,6 +596,35 @@ pub(crate) fn try_dispatcher_owner_local_send(
             DispatcherEffectContainment::require_terminal(retained);
             Outcome::PublishedStop
         }
+    }
+}
+
+/// Retire only the current Action whose original arrival frontier is empty.
+#[cfg(feature = "beam")]
+fn retire_empty_current_action(context: &mut ResidentCallbackContext<'_, '_>) {
+    let ResidentAccess::Current(current) = &mut context.residents else {
+        return;
+    };
+    if !current.has_current_pending_action()
+        || current.has_required_inbox_prefix()
+        || current.process().has_pending_signals()
+        || current.process().has_pending_fatal_exit()
+        || current.process().has_selected_receive_trace_holder()
+        || current.process().resident_signal_fold_request().is_some()
+    {
+        return;
+    }
+    let owner = current.process_mut().take_arrival_owner_claim();
+    let retained = owner.and_then(|owner| {
+        let mut drain = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
+        drain
+            .claim_front()
+            .map(|front| front.restore_and_take_owner_claim())
+    });
+    if let Some(owner) = retained {
+        current.process_mut().restore_arrival_owner_claim(owner);
+    } else {
+        current.complete_current_pending_action();
     }
 }
 
@@ -798,6 +828,7 @@ fn try_dispatcher_relationship(
     ) {
         return Outcome::Miss;
     }
+    retire_empty_current_action(context);
     let ResidentAccess::Current(current) = &context.residents else {
         return Outcome::Miss;
     };
@@ -852,20 +883,31 @@ fn try_dispatcher_relationship(
         {
             return Outcome::Miss;
         }
-        let quiet = context.write_process(target, |peer| {
-            peer.is_some_and(|peer| {
-                !peer.has_pending_signals()
-                    && !peer.flags.is_fiber
-                    && !peer.trap_wants_mailbox
-                    && matches!(
-                        peer.status,
-                        ProcessStatus::Created | ProcessStatus::Waiting | ProcessStatus::Runnable
-                    )
-                    && peer
-                        .with_empty_owner_local_arrival_frontier(|_| Some(true))
-                        .unwrap_or(false)
-            })
-        });
+        // A new local monitor with no older parked monitor publishes only the
+        // caller's origin. The target half stays ordered with the later send.
+        let origin_only = matches!(effect, Effect::Monitor { .. })
+            && context
+                .residents
+                .current_process()
+                .and_then(|process| process.rare_opt())
+                .is_none_or(|rare| rare.pending_local_monitor.is_none());
+        let quiet = origin_only
+            || context.write_process(target, |peer| {
+                peer.is_some_and(|peer| {
+                    !peer.has_pending_signals()
+                        && !peer.flags.is_fiber
+                        && !peer.trap_wants_mailbox
+                        && matches!(
+                            peer.status,
+                            ProcessStatus::Created
+                                | ProcessStatus::Waiting
+                                | ProcessStatus::Runnable
+                        )
+                        && peer
+                            .with_empty_owner_local_arrival_frontier(|_| Some(true))
+                            .unwrap_or(false)
+                })
+            });
         if !quiet {
             return Outcome::Miss;
         }

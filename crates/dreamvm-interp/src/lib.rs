@@ -19051,9 +19051,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     )?;
                 }
                 let mut invocation = Some(invocation);
-                if let Some(effect) = effect.as_ref()
-                    && let Some(step) =
-                        self.try_fitting_process_bif_relationship(retained, &mut invocation, effect)
+                if let Some(step) =
+                    self.try_fitting_process_bif_result(retained, &mut invocation, effect.as_ref())
                 {
                     return Ok(step);
                 }
@@ -19072,17 +19071,19 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
     }
 
-    fn try_fitting_process_bif_relationship(
+    fn try_fitting_process_bif_result(
         &mut self,
         retained: &mut Option<ResidentProcessBifCall>,
         invocation: &mut Option<ResidentStatelessBifInvocation>,
-        effect: &dreamvm_process::SelectedProcessBifEffect,
+        effect: Option<&dreamvm_process::SelectedProcessBifEffect>,
     ) -> Option<DispatchStep> {
-        if !matches!(
-            effect,
-            dreamvm_process::SelectedProcessBifEffect::Monitor { .. }
-                | dreamvm_process::SelectedProcessBifEffect::Demonitor { flush: false, .. }
-        ) {
+        if effect.is_some_and(|effect| {
+            !matches!(
+                effect,
+                dreamvm_process::SelectedProcessBifEffect::Monitor { .. }
+                    | dreamvm_process::SelectedProcessBifEffect::Demonitor { flush: false, .. }
+            )
+        }) {
             return None;
         }
         let call = retained.as_ref()?;
@@ -19102,8 +19103,14 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             } if retained_pins.is_empty() => match terminal {
                 ResidentStatelessBifStagedTerminal::ReturnAtom(_) => true,
                 ResidentStatelessBifStagedTerminal::ReturnBuild {
-                    arguments, pins, ..
-                } => arguments.iter().next().is_none() && pins.is_empty(),
+                    arguments,
+                    pins,
+                    plan,
+                } => {
+                    arguments.iter().next().is_none()
+                        && pins.is_empty()
+                        && !plan.is_bounded_cons_build()
+                }
                 _ => false,
             },
             _ => false,
@@ -19169,6 +19176,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
                     ) {
                         Ok(dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built)) => {
+                            let (_, occupied) = scope.young_allocation_pressure_base();
+                            dreamvm_term::refresh_young_alloc_occupancy(occupied);
                             let call = retained
                                 .take()
                                 .expect("the prevalidated call publishes once");
@@ -19204,9 +19213,20 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 _ => unreachable!("only rootless fitting terminals enter the installer"),
             }
         };
-        let outcome = ctx
-            .resident_ops
-            .try_fitting_process_bif_relationship(effect, &mut install);
+        let outcome = if let Some(effect) = effect {
+            ctx.resident_ops
+                .try_fitting_process_bif_relationship(effect, &mut install)
+        } else {
+            let context = ctx.term_context?;
+            let installed = ctx.resident_ops.with_term_domain_lease(|lease| {
+                context.with_current_scope(|scope| install(scope, lease))
+            });
+            if installed {
+                dreamvm_process::FittingOwnerLocalEffectResult::Published
+            } else {
+                dreamvm_process::FittingOwnerLocalEffectResult::Miss
+            }
+        };
         if outcome != dreamvm_process::FittingOwnerLocalEffectResult::Miss {
             // The original call is complete, as at ProcessBifSettlementReady.
             // Reentry must neither reuse its opcode payment nor invoke it again.
