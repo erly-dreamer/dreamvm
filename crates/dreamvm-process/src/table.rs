@@ -1484,7 +1484,7 @@ pub struct PendingDistSpawnRequest {
     pub trace_token: Option<crate::OwnedSeqTraceToken>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-observability"))]
 std::thread_local! {
     static REJECT_NEXT_DIST_SPAWN_ABANDON: Cell<bool> = const { Cell::new(false) };
 }
@@ -11499,6 +11499,13 @@ impl ProcessState {
         self.pending_dist_spawn_requests.push(request);
     }
 
+    /// Reject the next abandonment source admission on this thread.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn reject_next_dist_spawn_abandon_admission() {
+        REJECT_NEXT_DIST_SPAWN_ABANDON.with(|reject| reject.set(true));
+    }
+
     /// Preadmit custody for every queued request matching an abandonment.
     #[doc(hidden)]
     pub fn prepare_dist_spawn_abandon_retirement(
@@ -11512,7 +11519,7 @@ impl ProcessState {
             .filter(|request| request.from == *requester && request.request_ref == *request_ref)
             .count();
         let mut requests = Vec::new();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-observability"))]
         if REJECT_NEXT_DIST_SPAWN_ABANDON.with(|reject| reject.replace(false)) {
             requests.try_reserve_exact(usize::MAX)?;
         }
