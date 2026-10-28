@@ -13170,9 +13170,10 @@ fn bind_transaction_operations(
     for (ordinal, site) in plan.sites().iter().enumerate() {
         let frontier = match site.kind {
             TransactionSiteKind::Frontier(frontier) => Some(frontier),
-            TransactionSiteKind::ArithmeticCandidate => {
+            TransactionSiteKind::ArithmeticCandidate => Some(
                 plan.arithmetic_fallback(&binding, ordinal as u32)
-            }
+                    .ok_or(SelectedBindingError::Source)?,
+            ),
             _ => None,
         };
         let operation = if let Some(frontier) = frontier {
