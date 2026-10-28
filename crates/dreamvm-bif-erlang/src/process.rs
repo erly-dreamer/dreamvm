@@ -6809,16 +6809,31 @@ impl ProcessBifTable {
             .map(|entry| (entry.module, entry.function, entry.arity))
     }
 
-    /// Resolve the immutable row once for the lexical call and its settlement.
-    ///
-    /// # Errors
-    ///
-    /// Returns a missing-entry fault if the index is not in this table.
+    /// The cost a process row charges beyond the entry its call instruction
+    /// already paid: one less than declared when the row is an ordinary
+    /// canonical light BIF with the fixed one-reduction declaration, else the
+    /// full declared cost. Mirrors `BifTable::external_call_body_cost`.
     #[doc(hidden)]
-    pub fn selected_row(
+    #[must_use]
+    pub fn external_call_body_cost(&self, idx: ProcessBifIndex, declared: u32) -> u32 {
+        if self
+            .slots
+            .get(idx.slot())
+            .is_some_and(|slot| slot.call_facts.owns_call_entry)
+        {
+            declared.saturating_sub(1)
+        } else {
+            declared
+        }
+    }
+
+    /// Evaluate one converted process row against its lexical arguments.
+    #[doc(hidden)]
+    pub fn selected_cost(
         &self,
         idx: ProcessBifIndex,
-    ) -> Result<SelectedProcessBifRow<'_>, crate::dispatch::StatelessDispatchFault> {
+        args: BifArgs<'_>,
+    ) -> Result<u32, crate::dispatch::StatelessDispatchFault> {
         let slot = self.slots.get(idx.slot()).ok_or(
             crate::dispatch::StatelessDispatchFault::MissingEntry {
                 index: idx.slot() as u32,
@@ -6826,152 +6841,91 @@ impl ProcessBifTable {
                 extension_len: 0,
             },
         )?;
-        Ok(SelectedProcessBifRow { idx, slot })
+        let model = slot.cost_model;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| model.evaluate(args))).map_err(
+            |_| crate::dispatch::StatelessDispatchFault::CostCallbackPanicked {
+                index: idx.slot() as u32,
+            },
+        )
     }
-}
 
-/// Immutable selected row used for one process BIF invocation.
-#[doc(hidden)]
-pub struct SelectedProcessBifRow<'table> {
-    idx: ProcessBifIndex,
-    slot: &'table ProcessBifSlot,
-}
-
-/// A caught selected invocation tied to its original immutable row.
-///
-/// Only the row can construct this receipt. It keeps the exact terminal
-/// state and debit until post-loan validation consumes the outcome.
-#[doc(hidden)]
-pub struct SelectedProcessBifInvocation<'table> {
-    slot: &'table ProcessBifSlot,
-    outcome: std::thread::Result<dreamvm_bif_traits::SelectedOwnedOutcome>,
-    terminal_installed: bool,
-    extra_reductions: u32,
-}
-
-impl<'table> SelectedProcessBifRow<'table> {
-    /// Charge only the body when the call instruction owns the entry.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn external_call_body_cost(&self, declared: u32) -> u32 {
-        if self.slot.call_facts.owns_call_entry {
-            declared.saturating_sub(1)
-        } else {
-            declared
+    fn selected_outcome_contract<'call>(
+        idx: ProcessBifIndex,
+        call: &NativeCall<'call>,
+        outcome: &dreamvm_bif_traits::NativeOutcome<'call>,
+    ) -> Result<(), crate::dispatch::StatelessDispatchFault> {
+        let (name, synchronous) = match outcome {
+            dreamvm_bif_traits::NativeOutcome::NotHandled => ("NotHandled", false),
+            dreamvm_bif_traits::NativeOutcome::Return(_) => ("Return", true),
+            dreamvm_bif_traits::NativeOutcome::Except(_) => ("Except", true),
+            dreamvm_bif_traits::NativeOutcome::TrapFuture(_) => ("TrapFuture", false),
+            dreamvm_bif_traits::NativeOutcome::YieldingBifStart(_) => ("YieldingBifStart", false),
+            dreamvm_bif_traits::NativeOutcome::MailboxAwaitStart(_) => ("MailboxAwaitStart", false),
+            dreamvm_bif_traits::NativeOutcome::ExitBuild(_) => ("ExitBuild", false),
+        };
+        let terminal_installed = call.terminal_installed();
+        if synchronous != terminal_installed {
+            return Err(crate::dispatch::StatelessDispatchFault::OutcomeContract {
+                index: idx.slot() as u32,
+                outcome: name,
+                terminal_installed,
+            });
         }
+        Ok(())
     }
 
-    /// Evaluate the cost while the caller's lexical argument loan is live.
-    ///
-    /// # Errors
-    ///
-    /// Returns the original panic payload if the cost callback panics.
+    /// Dispatch one converted lexical process row.
     #[doc(hidden)]
-    pub fn cost(&self, args: BifArgs<'_>) -> std::thread::Result<u32> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.slot.cost_model.evaluate(args)
-        }))
-    }
-
-    /// Invoke the body and retain its owned outcome or panic for settlement.
-    #[doc(hidden)]
-    pub fn invoke<'call>(
+    pub fn dispatch_selected<'call>(
         &self,
+        idx: ProcessBifIndex,
         caller: &Pid,
         call: &mut NativeCall<'call>,
         args: BifArgs<'call>,
         process: &mut ProcessBifContext<'_>,
-    ) -> SelectedProcessBifInvocation<'table> {
+    ) -> Result<dreamvm_bif_traits::NativeOutcome<'call>, crate::dispatch::StatelessDispatchFault>
+    {
+        let slot = self.slots.get(idx.slot()).ok_or(
+            crate::dispatch::StatelessDispatchFault::MissingEntry {
+                index: idx.slot() as u32,
+                inventory_len: self.slots.len(),
+                extension_len: 0,
+            },
+        )?;
+        let ProcessBifBody::Selected(func) = slot.body;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let ProcessBifBody::Selected(body) = self.slot.body;
-            body(caller, call, args, process).into_owned_outcome()
+            func(caller, call, args, process)
         }));
-        SelectedProcessBifInvocation {
-            slot: self.slot,
-            outcome,
-            terminal_installed: call.terminal_installed(),
-            extra_reductions: call.take_extra_reductions(),
-        }
-    }
-
-    /// Settle the body result after the argument loan has ended.
-    ///
-    /// # Errors
-    ///
-    /// Returns the original dispatch contract or panic-install fault with the
-    /// captured extra reduction debit.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the receipt belongs to a different selected row.
-    #[doc(hidden)]
-    pub fn finish(
-        &self,
-        invocation: SelectedProcessBifInvocation<'table>,
-        call: &mut NativeCall<'_>,
-        process: &mut ProcessBifContext<'_>,
-    ) -> (
-        Result<dreamvm_bif_traits::SelectedOwnedOutcome, crate::dispatch::StatelessDispatchFault>,
-        u32,
-    ) {
-        assert!(
-            std::ptr::eq(self.slot, invocation.slot),
-            "selected BIF row changed before settlement"
-        );
-        let SelectedProcessBifInvocation {
-            outcome,
-            terminal_installed,
-            extra_reductions,
-            ..
-        } = invocation;
-        use dreamvm_bif_traits::SelectedOwnedOutcome as Outcome;
-        let result = match outcome {
+        match outcome {
             Ok(outcome) => {
-                let (name, synchronous) = match &outcome {
-                    Outcome::NotHandled => ("NotHandled", false),
-                    Outcome::Return => ("Return", true),
-                    Outcome::Except => ("Except", true),
-                    Outcome::TrapFuture(_) => ("TrapFuture", false),
-                    Outcome::YieldingBifStart(_) => ("YieldingBifStart", false),
-                    Outcome::MailboxAwaitStart(_) => ("MailboxAwaitStart", false),
-                    Outcome::ExitBuild(_) => ("ExitBuild", false),
-                };
-                let fault = if synchronous != terminal_installed {
-                    Some(crate::dispatch::StatelessDispatchFault::OutcomeContract {
-                        index: self.idx.slot() as u32,
-                        outcome: name,
-                        terminal_installed,
-                    })
-                } else if !process.effect_matches_outcome(&outcome) {
-                    Some(crate::dispatch::StatelessDispatchFault::OutcomeContract {
-                        index: self.idx.slot() as u32,
-                        outcome: "process_effect",
-                        terminal_installed,
-                    })
-                } else {
-                    None
-                };
-                if let Some(fault) = fault {
+                if let Err(fault) = Self::selected_outcome_contract(idx, call, &outcome) {
                     if !process.retain_owned_apply_failure(None, Some(outcome)) {
                         let _ = process.take_effect();
                     }
-                    Err(fault)
-                } else {
-                    Ok(outcome)
+                    return Err(fault);
                 }
+                if !process.effect_matches_outcome(&outcome) {
+                    if !process.retain_owned_apply_failure(None, Some(outcome)) {
+                        let _ = process.take_effect();
+                    }
+                    return Err(crate::dispatch::StatelessDispatchFault::OutcomeContract {
+                        index: idx.slot() as u32,
+                        outcome: "process_effect",
+                        terminal_installed: call.terminal_installed(),
+                    });
+                }
+                Ok(outcome)
             }
-            Err(incident) if !terminal_installed => {
+            Err(incident) if !call.terminal_installed() => {
                 if !process.retain_owned_apply_failure(Some(incident), None) {
                     let _ = process.take_effect();
                 }
-                call.raise(ExceptionSpec::RustPanic)
-                    .map(dreamvm_bif_traits::NativeOutcome::into_owned_outcome)
-                    .map_err(|rejection| {
-                        crate::dispatch::StatelessDispatchFault::PanicExceptionInstall {
-                            index: self.idx.slot() as u32,
-                            rejection,
-                        }
-                    })
+                call.raise(ExceptionSpec::RustPanic).map_err(|rejection| {
+                    crate::dispatch::StatelessDispatchFault::PanicExceptionInstall {
+                        index: idx.slot() as u32,
+                        rejection,
+                    }
+                })
             }
             Err(incident) => {
                 if !process.retain_owned_apply_failure(Some(incident), None) {
@@ -6979,12 +6933,11 @@ impl<'table> SelectedProcessBifRow<'table> {
                 }
                 Err(
                     crate::dispatch::StatelessDispatchFault::PanicAfterTerminal {
-                        index: self.idx.slot() as u32,
+                        index: idx.slot() as u32,
                     },
                 )
             }
-        };
-        (result, extra_reductions)
+        }
     }
 }
 
@@ -7165,7 +7118,7 @@ mod original_process_dispatch_tests {
     }
 
     #[test]
-    fn process_row_retains_cost_panic_and_body_failure_debits() {
+    fn process_dispatch_contains_cost_panic_and_body_failure_debits() {
         BODY_RUNS.with(|runs| runs.set(0));
         let table = test_table(
             body_panics,
@@ -7174,14 +7127,14 @@ mod original_process_dispatch_tests {
                 expression: "panic",
             },
         );
-        let row = table
-            .selected_row(ProcessBifIndex::from_validated_slot(0))
-            .unwrap();
+        let index = ProcessBifIndex::from_validated_slot(0);
         let brand = NativeCallBrand::new();
         let args_backend = NoArguments;
         let args = BifArgs::from_scope(TermScope::from_backend(&brand, &args_backend));
-        let payload = row.cost(args).unwrap_err();
-        assert_eq!(payload.downcast_ref::<&str>(), Some(&"cost payload"));
+        assert!(matches!(
+            table.selected_cost(index, args),
+            Err(crate::dispatch::StatelessDispatchFault::CostCallbackPanicked { .. })
+        ));
         assert_eq!(BODY_RUNS.with(Cell::get), 0);
 
         let mut local = ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
@@ -7190,14 +7143,9 @@ mod original_process_dispatch_tests {
         let mut process = ProcessBifContext::from_resident_ops(&mut ops);
         let mut terminal = Terminal::default();
         let mut call = NativeCall::from_backend(&brand, &mut terminal);
-        let receipt = row.invoke(&caller, &mut call, args, &mut process);
-        let (outcome, debit) = row.finish(receipt, &mut call, &mut process);
-        assert!(matches!(
-            outcome,
-            Ok(dreamvm_bif_traits::SelectedOwnedOutcome::Except)
-        ));
-        assert_eq!(debit, 7);
-        assert_eq!(call.take_extra_reductions(), 0);
+        let outcome = table.dispatch_selected(index, &caller, &mut call, args, &mut process);
+        assert!(matches!(outcome, Ok(NativeOutcome::Except(_))));
+        assert_eq!(call.take_extra_reductions(), 7);
         drop(call);
         assert_eq!(terminal.exception, Some(ExceptionSpec::RustPanic));
         assert_eq!(BODY_RUNS.with(Cell::get), 1);
@@ -7218,17 +7166,13 @@ mod original_process_dispatch_tests {
             body_panics_after_terminal,
             SelectedBifCostModel::Constant(1),
         );
-        let row = table
-            .selected_row(ProcessBifIndex::from_validated_slot(0))
-            .unwrap();
-        let receipt = row.invoke(&caller, &mut call, args, &mut process);
-        let (outcome, debit) = row.finish(receipt, &mut call, &mut process);
+        let index = ProcessBifIndex::from_validated_slot(0);
+        let outcome = table.dispatch_selected(index, &caller, &mut call, args, &mut process);
         assert!(matches!(
             outcome,
             Err(crate::dispatch::StatelessDispatchFault::PanicAfterTerminal { .. })
         ));
-        assert_eq!(debit, 9);
-        assert_eq!(call.take_extra_reductions(), 0);
+        assert_eq!(call.take_extra_reductions(), 9);
         drop(call);
         assert_eq!(terminal.exception, Some(ExceptionSpec::Badarg));
 
@@ -7237,14 +7181,10 @@ mod original_process_dispatch_tests {
         let args = BifArgs::from_scope(TermScope::from_backend(&brand, &args_backend));
         FUTURE_DROPS.with(|drops| drops.set(0));
         let table = test_table(mismatched_future, SelectedBifCostModel::Constant(1));
-        let row = table
-            .selected_row(ProcessBifIndex::from_validated_slot(0))
-            .unwrap();
+        let index = ProcessBifIndex::from_validated_slot(0);
         let mut terminal = Terminal::default();
         let mut call = NativeCall::from_backend(&brand, &mut terminal);
-        let receipt = row.invoke(&caller, &mut call, args, &mut process);
-        assert_eq!(FUTURE_DROPS.with(Cell::get), 0);
-        let (outcome, debit) = row.finish(receipt, &mut call, &mut process);
+        let outcome = table.dispatch_selected(index, &caller, &mut call, args, &mut process);
         assert!(matches!(
             outcome,
             Err(crate::dispatch::StatelessDispatchFault::OutcomeContract {
@@ -7252,7 +7192,7 @@ mod original_process_dispatch_tests {
                 ..
             })
         ));
-        assert_eq!(debit, 0);
+        assert_eq!(call.take_extra_reductions(), 0);
         assert_eq!(FUTURE_DROPS.with(Cell::get), 1);
         assert!(process.take_effect().is_none());
     }
@@ -7270,12 +7210,8 @@ mod original_process_dispatch_tests {
         let mut terminal = Terminal::default();
         let mut call = NativeCall::from_backend(&brand, &mut terminal);
         let table = test_table(mismatched_apply_future, SelectedBifCostModel::Constant(1));
-        let row = table
-            .selected_row(ProcessBifIndex::from_validated_slot(0))
-            .unwrap();
-        let receipt = row.invoke(&caller, &mut call, args, &mut process);
-        assert_eq!(FUTURE_DROPS.with(Cell::get), 0);
-        let (outcome, _) = row.finish(receipt, &mut call, &mut process);
+        let index = ProcessBifIndex::from_validated_slot(0);
+        let outcome = table.dispatch_selected(index, &caller, &mut call, args, &mut process);
         assert!(matches!(
             outcome,
             Err(crate::dispatch::StatelessDispatchFault::OutcomeContract {

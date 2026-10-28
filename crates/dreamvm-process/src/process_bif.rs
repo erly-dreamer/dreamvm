@@ -3185,26 +3185,26 @@ impl<'resident> ProcessBifContext<'resident> {
     pub fn retain_owned_apply_failure(
         &mut self,
         incident: Option<Box<dyn std::any::Any + Send>>,
-        outcome: Option<dreamvm_bif_traits::SelectedOwnedOutcome>,
+        outcome: Option<SelectedNativeOutcome<'_>>,
     ) -> bool {
         let Some(SelectedProcessBifEffect::Apply(request)) = self.effect.as_mut() else {
             return false;
         };
         let outcome = match outcome {
-            Some(dreamvm_bif_traits::SelectedOwnedOutcome::TrapFuture(future)) => {
+            Some(SelectedNativeOutcome::TrapFuture(future)) => {
                 Some(RejectedProcessApplyOutcome::Trap(future))
             }
-            Some(dreamvm_bif_traits::SelectedOwnedOutcome::YieldingBifStart(start)) => {
+            Some(SelectedNativeOutcome::YieldingBifStart(start)) => {
                 Some(RejectedProcessApplyOutcome::Yielding(start.into_transfer()))
             }
-            Some(dreamvm_bif_traits::SelectedOwnedOutcome::MailboxAwaitStart(start)) => {
+            Some(SelectedNativeOutcome::MailboxAwaitStart(start)) => {
                 Some(RejectedProcessApplyOutcome::Mailbox(start))
             }
             Some(
-                dreamvm_bif_traits::SelectedOwnedOutcome::NotHandled
-                | dreamvm_bif_traits::SelectedOwnedOutcome::Return
-                | dreamvm_bif_traits::SelectedOwnedOutcome::Except
-                | dreamvm_bif_traits::SelectedOwnedOutcome::ExitBuild(_),
+                SelectedNativeOutcome::NotHandled
+                | SelectedNativeOutcome::Return(_)
+                | SelectedNativeOutcome::Except(_)
+                | SelectedNativeOutcome::ExitBuild(_),
             )
             | None => None,
         };
@@ -3237,10 +3237,7 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Validate the terminal/effect pairing before either becomes visible.
     #[doc(hidden)]
-    pub fn effect_matches_outcome(
-        &self,
-        outcome: &dreamvm_bif_traits::SelectedOwnedOutcome,
-    ) -> bool {
+    pub fn effect_matches_outcome(&self, outcome: &SelectedNativeOutcome<'_>) -> bool {
         match (&self.effect, outcome) {
             (None, _) => true,
             (
@@ -3277,7 +3274,7 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::LocalTimerAccess { .. }
                     | SelectedProcessBifEffect::AsyncTimerAccess { .. },
                 ),
-                dreamvm_bif_traits::SelectedOwnedOutcome::Return,
+                SelectedNativeOutcome::Return(_),
             ) => true,
             (
                 Some(
@@ -3290,18 +3287,18 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::Introspection { .. }
                     | SelectedProcessBifEffect::RemoteTimerAccess { .. },
                 ),
-                dreamvm_bif_traits::SelectedOwnedOutcome::TrapFuture(_),
+                SelectedNativeOutcome::TrapFuture(_),
             ) => true,
             (
                 Some(SelectedProcessBifEffect::Introspection {
                     request: SelectedIntrospectRequest::TraceInfo { .. },
                     ..
                 }),
-                dreamvm_bif_traits::SelectedOwnedOutcome::YieldingBifStart(_),
+                SelectedNativeOutcome::YieldingBifStart(_),
             ) => true,
             (
                 Some(SelectedProcessBifEffect::DistSpawnRequest(_)),
-                dreamvm_bif_traits::SelectedOwnedOutcome::YieldingBifStart(_),
+                SelectedNativeOutcome::YieldingBifStart(_),
             ) => true,
             (Some(_), _) => false,
         }
