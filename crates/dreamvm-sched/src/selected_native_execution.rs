@@ -623,6 +623,54 @@ impl<'scope, 'heap, 'dispatch, 'ctx> SelectedNativeRunScope<'scope, 'heap, 'disp
         }
     }
 
+    /// Lend the current Dispatcher to a fresh, source-qualified transaction.
+    ///
+    /// # Errors
+    /// Refuses a moved offer, non-Dispatcher source or stale original state.
+    #[cfg(feature = "scoped-transaction-jit")]
+    pub fn with_native_transaction_entry<'plan, R>(
+        &mut self,
+        request: &dreamvm_interp::NativeTransactionEntryRequest,
+        plan: &'plan dreamvm_native_statepoint::TransactionPlan,
+        operations: &'plan [Option<dreamvm_interp::NativeTransactionOperation>],
+        observed_epoch: u64,
+        callback: impl for<'scope, 'dispatch, 'ctx, 'term_scope> FnOnce(
+            dreamvm_interp::NativeTransactionInvocationScope<
+                'scope,
+                'dispatch,
+                'ctx,
+                'term_scope,
+                'plan,
+            >,
+        ) -> R,
+    ) -> Result<R, SelectedNativeLoanRefusal> {
+        let source = request.source().ok_or(SelectedNativeLoanRefusal::Entry(
+            dreamvm_interp::NativeLocalCallEntryRefusal::Stale,
+        ))?;
+        let ordinal = plan
+            .ordinal(source)
+            .ok_or(SelectedNativeLoanRefusal::Entry(
+                dreamvm_interp::NativeLocalCallEntryRefusal::Stale,
+            ))?;
+        match &mut self.source {
+            SelectedNativeRunScopeSource::Dispatcher { dispatcher, .. } => {
+                let invocation = dreamvm_interp::NativeTransactionInvocationScope::new(
+                    dispatcher,
+                    plan,
+                    operations,
+                    self.epoch,
+                    observed_epoch,
+                    ordinal,
+                )
+                .map_err(SelectedNativeLoanRefusal::Entry)?;
+                Ok(callback(invocation))
+            }
+            SelectedNativeRunScopeSource::Direct { .. } => Err(SelectedNativeLoanRefusal::Entry(
+                dreamvm_interp::NativeLocalCallEntryRefusal::Stale,
+            )),
+        }
+    }
+
     /// Lend the original accepted invocation in this already active quantum.
     /// The callback receives the same pre-loan pending-retirement snapshot used
     /// by quiet polling, so its result can retain that scalar for ready entry.
@@ -747,6 +795,16 @@ pub trait SelectedNativeExecutor: dreamvm_interp::NativeLocalCallEntryProbe {
         &self,
         _scope: SelectedNativeRunScope<'_, '_, '_, '_>,
         _request: dreamvm_interp::NativeLocalCallEntryRequest,
+    ) -> Option<SelectedNativeScopedRunResult> {
+        None
+    }
+
+    /// Try a fresh transaction offer in its original Dispatcher slot.
+    #[cfg(feature = "scoped-transaction-jit")]
+    fn enter_transaction_in_scope(
+        &self,
+        _scope: SelectedNativeRunScope<'_, '_, '_, '_>,
+        _request: dreamvm_interp::NativeTransactionEntryRequest,
     ) -> Option<SelectedNativeScopedRunResult> {
         None
     }
