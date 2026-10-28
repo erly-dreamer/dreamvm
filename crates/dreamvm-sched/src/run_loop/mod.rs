@@ -8602,18 +8602,12 @@ impl Scheduler {
                             );
                         }
                         #[cfg(feature = "scoped-transaction-jit")]
-                        if matches!(
+                        let transaction_finished = matches!(
                             native_settlement,
                             Some(crate::process_kernel::NativeStepOutcome::TransactionFinished)
-                        ) {
-                            native_settlement.take();
-                            break (
-                                Ok(task.interp.native_transaction_terminal_word()),
-                                slot.take_default_message_wakes(),
-                                slot.take_default_signal_wakes(),
-                                Some(operand_materialization_elapsed),
-                            );
-                        }
+                        );
+                        #[cfg(not(feature = "scoped-transaction-jit"))]
+                        let transaction_finished = false;
                         if matches!(
                             native_settlement,
                             Some(crate::process_kernel::NativeStepOutcome::Yield)
@@ -8669,7 +8663,20 @@ impl Scheduler {
                             iteration_wakeups,
                             iteration_signal_wakeups,
                             iteration_elapsed,
-                        ) = if let Some(error) = native_pending {
+                        ) = if transaction_finished {
+                            #[cfg(feature = "scoped-transaction-jit")]
+                            {
+                                native_settlement.take();
+                                (
+                                    Ok(task.interp.native_transaction_terminal_word()),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
+                                    transaction_timing.then_some(std::time::Duration::ZERO),
+                                )
+                            }
+                            #[cfg(not(feature = "scoped-transaction-jit"))]
+                            unreachable!("transaction completion is feature-gated")
+                        } else if let Some(error) = native_pending {
                             (
                                 Err(error),
                                 slot.take_default_message_wakes(),
@@ -9140,6 +9147,12 @@ impl Scheduler {
                             );
                             #[cfg(not(feature = "scoped-transaction-jit"))]
                             let transaction = false;
+                            if transaction {
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed.saturating_sub(native_elapsed);
+                                    transaction_timing = true;
+                                }
+                            }
                             let step = selected_native_step_from_outcome(task, outcome);
                             debug_assert!(
                                 retirement.is_some() || retained_control || transaction,
@@ -9190,10 +9203,6 @@ impl Scheduler {
                                 );
                             }
                             if transaction {
-                                if let Some(elapsed) = iteration_elapsed {
-                                    operand_materialization_elapsed += elapsed.saturating_sub(native_elapsed);
-                                    transaction_timing = true;
-                                }
                                 // The Yielded value only transports the scoped result
                                 // out of the Dispatcher. Settle its actual transaction
                                 // outcome at the top of this loop, before dispatch or
