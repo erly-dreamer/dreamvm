@@ -425,17 +425,10 @@ impl ProcessImpl {
         Ok(())
     }
 
-    /// Retain the preadmitted inert spawn owners until the resident lease ends.
-    ///
-    /// # Panics
-    ///
-    /// Panics if admission was not performed or a previous owner is present.
-    #[doc(hidden)]
-    pub fn retain_dist_spawn_abandon_retirement(
+    fn dist_spawn_abandon_retirement_slot(
         &mut self,
         call: &ResidentProcessBifCall,
-        retirement: dreamvm_process::DistSpawnAbandonRetirement,
-    ) {
+    ) -> &mut Option<dreamvm_process::DistSpawnAbandonRetirement> {
         let sources = if let Some(target) = call.materialized_target {
             let holder = self
                 .gates
@@ -457,9 +450,64 @@ impl ProcessImpl {
                 _ => panic!("preadmitted stateless retirement is missing"),
             }
         };
-        let source = sources.0.first_mut().expect("preadmitted stateless source");
-        assert!(source.dist_spawn_abandon.is_none());
-        source.dist_spawn_abandon = Some(retirement);
+        &mut sources
+            .0
+            .first_mut()
+            .expect("preadmitted stateless source")
+            .dist_spawn_abandon
+    }
+
+    /// Seat the empty preadmitted spawn receipt before withdrawing any source.
+    ///
+    /// # Panics
+    ///
+    /// Panics if admission was not performed or a previous receipt is present.
+    #[doc(hidden)]
+    pub fn retain_dist_spawn_abandon_retirement(
+        &mut self,
+        call: &ResidentProcessBifCall,
+        retirement: dreamvm_process::DistSpawnAbandonRetirement,
+    ) {
+        let slot = self.dist_spawn_abandon_retirement_slot(call);
+        assert!(slot.is_none());
+        *slot = Some(retirement);
+    }
+
+    /// Borrow the seated owner while the original sources are withdrawn.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the original receipt was not seated.
+    #[doc(hidden)]
+    pub fn with_dist_spawn_abandon_retirement<R>(
+        &mut self,
+        call: &ResidentProcessBifCall,
+        visit: impl FnOnce(&mut dreamvm_process::DistSpawnAbandonRetirement) -> R,
+    ) -> R {
+        visit(
+            self.dist_spawn_abandon_retirement_slot(call)
+                .as_mut()
+                .expect("preadmitted spawn retirement"),
+        )
+    }
+
+    /// Withdraw an empty receipt after prepublication refusal.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the receipt is missing or already owns a withdrawn source.
+    #[doc(hidden)]
+    pub fn take_empty_dist_spawn_abandon_retirement(
+        &mut self,
+        call: &ResidentProcessBifCall,
+    ) -> dreamvm_process::DistSpawnAbandonRetirement {
+        let slot = self.dist_spawn_abandon_retirement_slot(call);
+        assert!(
+            slot.as_ref()
+                .expect("preadmitted spawn retirement")
+                .is_empty()
+        );
+        slot.take().expect("checked spawn retirement")
     }
 
     pub(super) fn retire_stateless_owner(&mut self, owner: ResidentStatelessBifOwner) {

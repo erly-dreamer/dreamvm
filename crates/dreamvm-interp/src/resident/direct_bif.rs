@@ -1517,6 +1517,10 @@ impl ProcessImpl {
     }
 
     /// Publish a previously qualified atom before committing its process effect.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stale-call or terminal-install failure without an effect.
     #[doc(hidden)]
     pub fn publish_prepared_direct_process_bif_atom(
         &mut self,
@@ -1531,6 +1535,10 @@ impl ProcessImpl {
     }
 
     /// Advance the original call after its terminal and effect have committed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stale-call failure if the original continuation changed.
     #[doc(hidden)]
     pub fn finish_published_direct_process_bif_call(
         &mut self,

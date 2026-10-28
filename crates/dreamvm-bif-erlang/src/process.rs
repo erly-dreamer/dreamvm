@@ -6813,6 +6813,10 @@ impl ProcessBifTable {
     }
 
     /// Resolve the immutable row once for the lexical call and its settlement.
+    ///
+    /// # Errors
+    ///
+    /// Returns a missing-entry fault if the index is not in this table.
     #[doc(hidden)]
     pub fn selected_row(
         &self,
@@ -6861,6 +6865,10 @@ impl<'table> SelectedProcessBifRow<'table> {
     }
 
     /// Evaluate the cost while the caller's lexical argument loan is live.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original panic payload if the cost callback panics.
     #[doc(hidden)]
     pub fn cost(&self, args: BifArgs<'_>) -> std::thread::Result<u32> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -6890,6 +6898,15 @@ impl<'table> SelectedProcessBifRow<'table> {
     }
 
     /// Settle the body result after the argument loan has ended.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original dispatch contract or panic-install fault with the
+    /// captured extra reduction debit.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the receipt belongs to a different selected row.
     #[doc(hidden)]
     pub fn finish(
         &self,
