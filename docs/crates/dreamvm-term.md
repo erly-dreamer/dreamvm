@@ -89,6 +89,18 @@ when they contain imported floats and boxed integers. Shape and capacity
 misses retain the complete-root replacement path and its original binary
 accounting and source retirement.
 
+Source-free single scalar and cold-leaf builds retain a compact semantic
+recipe through resolution, refusal and transfer. They do not allocate graph
+value, node or placement tables. A second value, structural construction or
+cohort selection promotes to the graph builder with fallible admission under
+the originally captured allocator. Sourceful builds and bounded decoding use
+the graph builder directly; admitted unused values still resolve normally.
+Fitting cold leaves enter the same checked tail writer with one prepared
+record. A capacity miss retains that leaf for complete-root installation,
+without reconstructing graph tables. Normalized integer payloads and contained
+resource or magic-reference payloads retain their original custody until all
+fallible publication work completes.
+
 Prepared plans and resumable workspaces retain exact sources, local root
 ordinals, charged progress, immutable backing and allocation origins through
 retry. Selected ETF build sessions also retain partial construction and map

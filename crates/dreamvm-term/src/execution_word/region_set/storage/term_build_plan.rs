@@ -366,16 +366,29 @@ impl TermBuildRootMap {
 
 impl TermBuildLeaf {
     pub(super) fn allocation_words(&self) -> Result<usize, RegionSetTermBuildRejection> {
-        match self { Self::Cold(leaf) => leaf.allocation_words(), _ => Ok(0) }
+        match self {
+            Self::Cold(leaf) => leaf.allocation_words(),
+            _ => Ok(0),
+        }
     }
 
-    fn resolve_scalar<E>(&self, resolve_atom: &mut impl AtomResolver<Error = E>) -> Result<Option<ExecutionWord>, TermBuildPlanPreparationRejection<E>> {
+    fn resolve_scalar<E>(
+        &self,
+        resolve_atom: &mut impl AtomResolver<Error = E>,
+    ) -> Result<Option<ExecutionWord>, TermBuildPlanPreparationRejection<E>> {
         Ok(Some(match self {
-            Self::Small(value) => ExecutionWord::small(*value).map_err(TermBuildPlanPreparationRejection::ImmediateWord)?,
+            Self::Small(value) => ExecutionWord::small(*value)
+                .map_err(TermBuildPlanPreparationRejection::ImmediateWord)?,
             Self::Atom(atom) => {
-                let resolved = resolve_atom.resolve(atom.clone()).map_err(TermBuildPlanPreparationRejection::AtomResolution)?;
-                if resolved.atom() != atom || resolved.generation() != 0 || resolved.reserved() != 0 { return Err(TermBuildPlanPreparationRejection::AtomIdentity); }
-                ExecutionWord::atom(resolved.index()).map_err(TermBuildPlanPreparationRejection::ImmediateWord)?
+                let resolved = resolve_atom
+                    .resolve(atom.clone())
+                    .map_err(TermBuildPlanPreparationRejection::AtomResolution)?;
+                if resolved.atom() != atom || resolved.generation() != 0 || resolved.reserved() != 0
+                {
+                    return Err(TermBuildPlanPreparationRejection::AtomIdentity);
+                }
+                ExecutionWord::atom(resolved.index())
+                    .map_err(TermBuildPlanPreparationRejection::ImmediateWord)?
             }
             Self::Nil => ExecutionWord::nil(),
             Self::EmptyTuple => ExecutionWord::empty_tuple(),
@@ -385,33 +398,87 @@ impl TermBuildLeaf {
 
     fn try_duplicate(&self) -> Result<Self, ()> {
         Ok(match self {
-            Self::Small(value) => Self::Small(*value), Self::Atom(atom) => Self::Atom(atom.clone()), Self::Nil => Self::Nil, Self::EmptyTuple => Self::EmptyTuple,
+            Self::Small(value) => Self::Small(*value),
+            Self::Atom(atom) => Self::Atom(atom.clone()),
+            Self::Nil => Self::Nil,
+            Self::EmptyTuple => Self::EmptyTuple,
             Self::Cold(leaf) => Self::Cold(leaf.try_duplicate()?),
         })
+    }
+}
+
+// One semantic allocation census serves graph nodes and compact leaves.
+enum TermBuildLeafAllocation<'a> {
+    Pid(&'a Pid),
+    Ref(&'a Ref),
+    Port(&'a Port),
+    BigInt(&'a [u64]),
+    Float,
+    MagicReference,
+}
+
+impl TermBuildLeafAllocation<'_> {
+    fn words(self) -> Result<usize, RegionSetTermBuildRejection> {
+        match self {
+            Self::Pid(identity) => usize::try_from(identity.beam_heap_words())
+                .map_err(|_| RegionSetTermBuildRejection::Capacity),
+            Self::Ref(identity) => usize::try_from(identity.beam_heap_words())
+                .map_err(|_| RegionSetTermBuildRejection::Capacity),
+            Self::Port(identity) => usize::try_from(identity.beam_heap_words())
+                .map_err(|_| RegionSetTermBuildRejection::Capacity),
+            Self::BigInt(limbs) => normalized_bigint_heap_words(limbs.len())
+                .ok_or(RegionSetTermBuildRejection::Capacity),
+            Self::Float => Ok(FLOAT_HEAP_WORDS),
+            Self::MagicReference => Ok(ERTS_MAGIC_REF_WORDS),
+        }
     }
 }
 
 impl TermBuildColdLeaf {
     pub(super) fn allocation_words(&self) -> Result<usize, RegionSetTermBuildRejection> {
         match self {
-            Self::Ref { identity } => usize::try_from(identity.beam_heap_words()).map_err(|_| RegionSetTermBuildRejection::Capacity),
-            Self::Port { identity } => usize::try_from(identity.beam_heap_words()).map_err(|_| RegionSetTermBuildRejection::Capacity),
-            Self::Pid { identity } => usize::try_from(identity.beam_heap_words()).map_err(|_| RegionSetTermBuildRejection::Capacity),
-            Self::Float { .. } => Ok(FLOAT_HEAP_WORDS),
-            Self::BigInt { limbs, .. } => normalized_bigint_heap_words(limbs.len()).ok_or(RegionSetTermBuildRejection::Capacity),
-            Self::MagicRef { .. } | Self::Resource { .. } => Ok(ERTS_MAGIC_REF_WORDS),
+            Self::Ref { identity } => TermBuildLeafAllocation::Ref(identity),
+            Self::Port { identity } => TermBuildLeafAllocation::Port(identity),
+            Self::Pid { identity } => TermBuildLeafAllocation::Pid(identity),
+            Self::Float { .. } => TermBuildLeafAllocation::Float,
+            Self::BigInt { limbs, .. } => TermBuildLeafAllocation::BigInt(limbs),
+            Self::MagicRef { .. } | Self::Resource { .. } => {
+                TermBuildLeafAllocation::MagicReference
+            }
         }
+        .words()
     }
 
     fn try_duplicate(&self) -> Result<Self, ()> {
         Ok(match self {
-            Self::Ref { identity } => Self::Ref { identity: identity.clone() },
-            Self::Port { identity } => Self::Port { identity: identity.clone() },
-            Self::Pid { identity } => Self::Pid { identity: identity.clone() },
+            Self::Ref { identity } => Self::Ref {
+                identity: identity.clone(),
+            },
+            Self::Port { identity } => Self::Port {
+                identity: identity.clone(),
+            },
+            Self::Pid { identity } => Self::Pid {
+                identity: identity.clone(),
+            },
             Self::Float { bits } => Self::Float { bits: *bits },
-            Self::BigInt { sign, limbs } => Self::BigInt { sign: *sign, limbs: exact_copy_box(limbs)? },
-            Self::Resource { descriptor } => Self::Resource { descriptor: descriptor.as_ref().map(|descriptor| ContainedResourceDescriptor::new(descriptor.get().resource.clone())) },
-            Self::MagicRef { descriptor } => Self::MagicRef { descriptor: descriptor.as_ref().map(|descriptor| { let descriptor = descriptor.get(); ContainedMagicRefDescriptor::new(descriptor.identity.clone(), descriptor.payload.clone()) }) },
+            Self::BigInt { sign, limbs } => Self::BigInt {
+                sign: *sign,
+                limbs: exact_copy_box(limbs)?,
+            },
+            Self::Resource { descriptor } => Self::Resource {
+                descriptor: descriptor.as_ref().map(|descriptor| {
+                    ContainedResourceDescriptor::new(descriptor.get().resource.clone())
+                }),
+            },
+            Self::MagicRef { descriptor } => Self::MagicRef {
+                descriptor: descriptor.as_ref().map(|descriptor| {
+                    let descriptor = descriptor.get();
+                    ContainedMagicRefDescriptor::new(
+                        descriptor.identity.clone(),
+                        descriptor.payload.clone(),
+                    )
+                }),
+            },
         })
     }
 
@@ -449,27 +516,23 @@ impl PreparedTermBuild {
         allocation: Option<RegionSetIncomingMessageAllocation>,
     ) -> Self {
         match &mut self.recipe {
-            PreparedTermBuildRecipe::Leaf(leaf) => leaf.message_purpose = TermBuildMessagePurpose::Incoming(allocation),
-            PreparedTermBuildRecipe::Graph(graph) => graph.message_purpose = TermBuildMessagePurpose::Incoming(allocation),
+            PreparedTermBuildRecipe::Leaf(leaf) => {
+                leaf.message_purpose = TermBuildMessagePurpose::Incoming(allocation)
+            }
+            PreparedTermBuildRecipe::Graph(graph) => {
+                graph.message_purpose = TermBuildMessagePurpose::Incoming(allocation)
+            }
         }
         self
-    }
-
-    pub(super) fn direct_message_copy_words(&self) -> Option<usize> {
-        match &self.recipe {
-            PreparedTermBuildRecipe::Leaf(leaf) => match leaf.value {
-                PreparedTermBuildLeafValue::Cold(TermBuildColdLeaf::Resource { .. } | TermBuildColdLeaf::MagicRef { .. }) => None,
-                _ => Some(leaf.allocation_words),
-            },
-            PreparedTermBuildRecipe::Graph(graph) => graph.direct_message_copy_words(),
-        }
     }
 
     /// Move the original resolved recipe without allocating or changing its bindings.
     /// The enclosing owner must qualify its complete pending receipt first.
     #[doc(hidden)]
     pub fn into_owner_transfer(self) -> PreparedTermBuildTransfer {
-        PreparedTermBuildTransfer { recipe: self.recipe }
+        PreparedTermBuildTransfer {
+            recipe: self.recipe,
+        }
     }
 }
 
@@ -483,7 +546,9 @@ impl PreparedTermBuild {
         &mut self,
         prefix: usize,
     ) -> Result<(), RegionSetTermBuildRejection> {
-        let PreparedTermBuildRecipe::Graph(graph) = &mut self.recipe else { return Ok(()); };
+        let PreparedTermBuildRecipe::Graph(graph) = &mut self.recipe else {
+            return Ok(());
+        };
 
         for value in graph.values.iter() {
             if let PreparedTermBuildValue::ExistingRoot(ordinal) = value {
@@ -1097,17 +1162,13 @@ impl TermBuildNode {
                 .len()
                 .checked_add(1)
                 .ok_or(RegionSetTermBuildRejection::Capacity),
-            Self::Float { .. } => Ok(FLOAT_HEAP_WORDS),
-            Self::Ref { identity } => usize::try_from(identity.beam_heap_words())
-                .map_err(|_| RegionSetTermBuildRejection::Capacity),
-            Self::Port { identity } => usize::try_from(identity.beam_heap_words())
-                .map_err(|_| RegionSetTermBuildRejection::Capacity),
-            Self::Pid { identity } => usize::try_from(identity.beam_heap_words())
-                .map_err(|_| RegionSetTermBuildRejection::Capacity),
-            Self::BigInt { limbs, .. } => normalized_bigint_heap_words(limbs.len())
-                .ok_or(RegionSetTermBuildRejection::Capacity),
-            Self::MagicRef { .. } => Ok(ERTS_MAGIC_REF_WORDS),
-            Self::Resource { .. } => Ok(ERTS_MAGIC_REF_WORDS),
+            Self::Float { .. } => TermBuildLeafAllocation::Float.words(),
+            Self::Ref { identity } => TermBuildLeafAllocation::Ref(identity).words(),
+            Self::Port { identity } => TermBuildLeafAllocation::Port(identity).words(),
+            Self::Pid { identity } => TermBuildLeafAllocation::Pid(identity).words(),
+            Self::BigInt { limbs, .. } => TermBuildLeafAllocation::BigInt(limbs).words(),
+            Self::MagicRef { .. } => TermBuildLeafAllocation::MagicReference.words(),
+            Self::Resource { .. } => TermBuildLeafAllocation::MagicReference.words(),
             Self::Fun { env, carrier, .. } => carrier
                 .heap_words(env.len())
                 .ok_or(RegionSetTermBuildRejection::Capacity),
@@ -1632,7 +1693,9 @@ impl PreparedTermBuildPlan {
     pub fn complete_heap_words(&self) -> Option<usize> {
         match &self.recipe {
             TermBuildPlanRecipe::Leaf(plan) => match &plan.leaf {
-                TermBuildLeaf::Cold(TermBuildColdLeaf::BigInt { .. }) => plan.leaf.allocation_words().ok(),
+                TermBuildLeaf::Cold(TermBuildColdLeaf::BigInt { .. }) => {
+                    plan.leaf.allocation_words().ok()
+                }
                 TermBuildLeaf::Cold(_) => None,
                 _ => Some(0),
             },
@@ -1646,7 +1709,9 @@ impl PreparedTermBuildPlan {
     /// This operation grants no heap access or resident-transfer authority.
     #[doc(hidden)]
     pub fn into_transfer(self) -> PreparedTermBuildPlanTransfer {
-        PreparedTermBuildPlanTransfer { recipe: self.recipe }
+        PreparedTermBuildPlanTransfer {
+            recipe: self.recipe,
+        }
     }
 
     /// Build one move-only semantic plan against an exact local root cohort.
@@ -1693,15 +1758,10 @@ impl PreparedTermBuildPlan {
         owned: &[OwnedTerm],
     ) -> bool {
         match &self.recipe {
-            TermBuildPlanRecipe::Graph(graph) => graph.can_forward_single_fragment_role(lease, owned),
+            TermBuildPlanRecipe::Graph(graph) => {
+                graph.can_forward_single_fragment_role(lease, owned)
+            }
             TermBuildPlanRecipe::Leaf(_) => false,
-        }
-    }
-
-    pub(super) fn has_rootless_scalar_shape(&self) -> bool {
-        match &self.recipe {
-            TermBuildPlanRecipe::Leaf(plan) => plan.local_root_count == 0 && !matches!(plan.leaf, TermBuildLeaf::Cold(_)),
-            TermBuildPlanRecipe::Graph(graph) => graph.has_rootless_scalar_shape(),
         }
     }
 
@@ -1717,7 +1777,9 @@ impl PreparedTermBuildPlan {
         mut resolve_atom: impl AtomResolver<Error = ResolveError>,
     ) -> Result<Option<ExecutionWord>, TermBuildPlanPreparationRejection<ResolveError>> {
         match &self.recipe {
-            TermBuildPlanRecipe::Leaf(plan) if plan.local_root_count == 0 => plan.leaf.resolve_scalar(&mut resolve_atom),
+            TermBuildPlanRecipe::Leaf(plan) if plan.local_root_count == 0 => {
+                plan.leaf.resolve_scalar(&mut resolve_atom)
+            }
             TermBuildPlanRecipe::Leaf(_) => Ok(None),
             TermBuildPlanRecipe::Graph(graph) => graph.prepare_rootless_scalar(resolve_atom),
         }
@@ -1742,7 +1804,13 @@ impl PreparedTermBuildPlan {
     #[must_use]
     pub fn is_rootless_pid_build(&self) -> bool {
         match &self.recipe {
-            TermBuildPlanRecipe::Leaf(plan) => plan.local_root_count == 0 && matches!(plan.leaf, TermBuildLeaf::Cold(TermBuildColdLeaf::Pid { .. })),
+            TermBuildPlanRecipe::Leaf(plan) => {
+                plan.local_root_count == 0
+                    && matches!(
+                        plan.leaf,
+                        TermBuildLeaf::Cold(TermBuildColdLeaf::Pid { .. })
+                    )
+            }
             TermBuildPlanRecipe::Graph(graph) => graph.is_rootless_pid_build(),
         }
     }
@@ -2094,28 +2162,28 @@ impl PreparedTermBuildPlan {
         }
         used.resize(role_count, false);
         if let TermBuildPlanRecipe::Graph(graph) = &self.recipe {
-        let mut mark = |value: usize| {
-            if let TermBuildValue::ExistingRoot(role) = graph.values[value] {
-                used[role] = true;
+            let mut mark = |value: usize| {
+                if let TermBuildValue::ExistingRoot(role) = graph.values[value] {
+                    used[role] = true;
+                }
+            };
+            mark(graph.root);
+            if let Some(outputs) = &graph.cohort_outputs {
+                for value in outputs.values.iter().copied() {
+                    mark(value);
+                }
             }
-        };
-        mark(graph.root);
-        if let Some(outputs) = &graph.cohort_outputs {
-            for value in outputs.values.iter().copied() {
-                mark(value);
+            for node in &graph.nodes {
+                let count = node
+                    .selected_census_child_count()
+                    .expect("a prepared node retains its checked child extent");
+                for index in 0..count {
+                    mark(
+                        node.selected_census_child(index)
+                            .expect("prepared node child count matches its fields"),
+                    );
+                }
             }
-        }
-        for node in &graph.nodes {
-            let count = node
-                .selected_census_child_count()
-                .expect("a prepared node retains its checked child extent");
-            for index in 0..count {
-                mark(
-                    node.selected_census_child(index)
-                        .expect("prepared node child count matches its fields"),
-                );
-            }
-        }
         }
         for (source, used) in owned.iter().zip(used) {
             selected.push(if used {
@@ -2230,10 +2298,16 @@ impl PreparedTermBuildPlan {
     ) -> Result<(Self, Vec<OwnedTerm>), RegionSetTermBuildRejection> {
         match &self.recipe {
             TermBuildPlanRecipe::Leaf(plan) => {
-                if owned.len() != plan.local_root_count { return Err(RegionSetTermBuildRejection::InvalidBuiltTerm); }
-                let duplicate = self.try_duplicate_for_recoverable_preparation().map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                if owned.len() != plan.local_root_count {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                let duplicate = self
+                    .try_duplicate_for_recoverable_preparation()
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
                 let mut duplicate = duplicate;
-                if let TermBuildPlanRecipe::Leaf(plan) = &mut duplicate.recipe { plan.local_root_count = 0; }
+                if let TermBuildPlanRecipe::Leaf(plan) = &mut duplicate.recipe {
+                    plan.local_root_count = 0;
+                }
                 Ok((duplicate, Vec::new()))
             }
             TermBuildPlanRecipe::Graph(graph) => graph.prepare_incoming_message_copy(owned),
@@ -2247,9 +2321,14 @@ impl PreparedTermBuildPlan {
                 local_root_count: plan.local_root_count,
                 allocator: plan.allocator.clone(),
             }),
-            TermBuildPlanRecipe::Graph(graph) => TermBuildPlanRecipe::Graph(graph.try_duplicate_for_recoverable_preparation()?),
+            TermBuildPlanRecipe::Graph(graph) => {
+                TermBuildPlanRecipe::Graph(graph.try_duplicate_for_recoverable_preparation()?)
+            }
         };
-        Ok(Self { recipe, _thread_bound: PhantomData })
+        Ok(Self {
+            recipe,
+            _thread_bound: PhantomData,
+        })
     }
 
     pub(super) fn prepare_with_root_binding<ResolveError>(
@@ -2271,25 +2350,56 @@ impl PreparedTermBuildPlan {
         root_binding: PreparedTermBuildRootBinding,
     ) -> Result<PreparedTermBuild, (Self, TermBuildPlanPreparationRejection<ResolveError>)> {
         match self.recipe {
-            TermBuildPlanRecipe::Graph(graph) => graph.prepare_with_root_binding_recovering(resolve_atom, root_binding).map_err(|(graph, rejection)| (Self { recipe: TermBuildPlanRecipe::Graph(graph), _thread_bound: PhantomData }, rejection)),
+            TermBuildPlanRecipe::Graph(graph) => graph
+                .prepare_with_root_binding_recovering(resolve_atom, root_binding)
+                .map_err(|(graph, rejection)| {
+                    (
+                        Self {
+                            recipe: TermBuildPlanRecipe::Graph(graph),
+                            _thread_bound: PhantomData,
+                        },
+                        rejection,
+                    )
+                }),
             TermBuildPlanRecipe::Leaf(plan) => {
                 let resolved = (|| {
                     if plan.local_root_count != root_binding.len() {
-                        return Err(TermBuildPlanPreparationRejection::RootMapArity { expected: plan.local_root_count, observed: root_binding.len() });
+                        return Err(TermBuildPlanPreparationRejection::RootMapArity {
+                            expected: plan.local_root_count,
+                            observed: root_binding.len(),
+                        });
                     }
                     plan.leaf.resolve_scalar(&mut resolve_atom)
                 })();
                 let inline = match resolved {
                     Ok(inline) => inline,
-                    Err(rejection) => return Err((Self { recipe: TermBuildPlanRecipe::Leaf(plan), _thread_bound: PhantomData }, rejection)),
+                    Err(rejection) => {
+                        return Err((
+                            Self {
+                                recipe: TermBuildPlanRecipe::Leaf(plan),
+                                _thread_bound: PhantomData,
+                            },
+                            rejection,
+                        ));
+                    }
                 };
-                let allocation_words = plan.leaf.allocation_words().expect("sealed leaf retains checked allocation words");
+                let allocation_words = plan
+                    .leaf
+                    .allocation_words()
+                    .expect("sealed leaf retains checked allocation words");
                 let value = match (inline, plan.leaf) {
                     (Some(word), _) => PreparedTermBuildLeafValue::Inline(word),
                     (None, TermBuildLeaf::Cold(leaf)) => PreparedTermBuildLeafValue::Cold(leaf),
                     _ => unreachable!("a sealed scalar resolves to its inline value"),
                 };
-                Ok(PreparedTermBuild { recipe: PreparedTermBuildRecipe::Leaf(PreparedTermBuildLeaf { value, allocation_words, message_purpose: TermBuildMessagePurpose::Ordinary }), _thread_bound: PhantomData })
+                Ok(PreparedTermBuild {
+                    recipe: PreparedTermBuildRecipe::Leaf(PreparedTermBuildLeaf {
+                        value,
+                        allocation_words,
+                        message_purpose: TermBuildMessagePurpose::Ordinary,
+                    }),
+                    _thread_bound: PhantomData,
+                })
             }
         }
     }
@@ -2742,23 +2852,28 @@ impl GraphTermBuildPlan {
                 *name = row.name;
             }
         }
-        Ok(PreparedTermBuild { recipe: PreparedTermBuildRecipe::Graph(PreparedGraphTermBuild {
-            cohort_outputs: cohort_outputs.map(|outputs| PreparedTermBuildCohortOutputScratch {
-                values: outputs.values,
-                words: cohort_words,
+        Ok(PreparedTermBuild {
+            recipe: PreparedTermBuildRecipe::Graph(PreparedGraphTermBuild {
+                cohort_outputs: cohort_outputs.map(|outputs| {
+                    PreparedTermBuildCohortOutputScratch {
+                        values: outputs.values,
+                        words: cohort_words,
+                    }
+                }),
+                values,
+                nodes,
+                root,
+                node_placements,
+                direct_starts,
+                direct_words,
+                allocation_words,
+                cold_descriptors,
+                young_binary_words,
+                message_purpose: TermBuildMessagePurpose::Ordinary,
+                active_writable_alias: None,
             }),
-            values,
-            nodes,
-            root,
-            node_placements,
-            direct_starts,
-            direct_words,
-            allocation_words,
-            cold_descriptors,
-            young_binary_words,
-            message_purpose: TermBuildMessagePurpose::Ordinary,
-            active_writable_alias: None,
-        }), _thread_bound: PhantomData })
+            _thread_bound: PhantomData,
+        })
     }
 }
 
@@ -2829,7 +2944,16 @@ impl PreparedModuleLiteralTermBuild {
     ) -> Result<(), RegionSetTermBuildRejection> {
         let ordinals = map.complete_inventory_ordinals;
         let PreparedTermBuildRecipe::Graph(graph) = &mut self.imported.plan.recipe else {
-            return if ordinals.len() == local.len() && ordinals.iter().zip(local).all(|(ordinal, word)| complete.get(*ordinal) == Some(word)) { Ok(()) } else { Err(RegionSetTermBuildRejection::InvalidBuiltTerm) };
+            return if ordinals.len() == local.len()
+                && ordinals
+                    .iter()
+                    .zip(local)
+                    .all(|(ordinal, word)| complete.get(*ordinal) == Some(word))
+            {
+                Ok(())
+            } else {
+                Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
+            };
         };
         if ordinals.len() != local.len()
             || ordinals
@@ -2863,7 +2987,10 @@ impl PreparedOwnedTermTermBuild {
         mut self,
         allocation: Option<RegionSetIncomingMessageAllocation>,
     ) -> Self {
-        self.imported.plan = self.imported.plan.with_incoming_message_allocation(allocation);
+        self.imported.plan = self
+            .imported
+            .plan
+            .with_incoming_message_allocation(allocation);
         self
     }
 

@@ -25,7 +25,7 @@ pub(super) fn map_census_consumer(
     let mut scratch_owner = 0usize;
     for _ in 0..repetitions {
         let plan = if producer == "sync" {
-            let mut builder = TermBuilder::new(0);
+            let mut builder = GraphTermBuilder::new(0);
             let mut roots = Vec::with_capacity(count);
             for index in 0..count {
                 let mut key = builder.small(index as i64).unwrap();
@@ -119,6 +119,9 @@ pub(super) fn map_census_consumer(
                 apply(1, count);
             }
             session.finish().unwrap()
+        };
+        let TermBuildPlanRecipe::Graph(plan) = plan.recipe else {
+            panic!("the graph census producer retains its graph recipe")
         };
         assert_eq!(
             plan.nodes.len(),
@@ -233,7 +236,7 @@ pub fn run_map_census_consumer() {
     );
     println!(
         "map_census producer={producer} family={family} count={count} depth={depth} repetitions={repetitions} slice={slice} transfer={transfer} logical_work={logical_work} work_digest={digest}:{logical_work} census_mark_capacity_peak_bytes={scratch_peak} census_scratch_owner_allocation_bytes={scratch_owner} builder_bytes={} partial_bytes={} pending_bytes={}",
-        size_of::<TermBuilder<'static>>(),
+        size_of::<GraphTermBuilder<'static>>(),
         size_of::<SelectedTermBuildSessionTransfer>(),
         size_of::<SelectedTermBuildPending>(),
     );
