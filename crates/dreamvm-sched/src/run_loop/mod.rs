@@ -1612,6 +1612,65 @@ enum DispatcherSlotOutcome {
     ),
 }
 
+#[cfg(feature = "scoped-transaction-jit")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the current Dispatcher and its existing slot services stay borrowed separately"
+)]
+fn enter_transaction_offer_in_dispatcher(
+    dispatcher: &mut Dispatcher<'_, '_, '_>,
+    executor: &dyn crate::SelectedNativeExecutor,
+    mut request: dreamvm_interp::NativeTransactionEntryRequest,
+    parked_native_callers: &mut Vec<crate::NativeExternalCallerControl>,
+    epoch: &AtomicU64,
+    trace_generation: &AtomicU64,
+    identity_runtime_owner: &dreamvm_term::VmIdentityRuntimeOwner,
+    quiet_refill: &mut crate::selected_native_execution::NativeQuietRefill<'_>,
+) -> Option<crate::SelectedNativeScopedRunResult> {
+    let mut ran = false;
+    loop {
+        let entered = executor.enter_transaction_in_scope(
+            crate::SelectedNativeRunScope::with_dispatcher(
+                dispatcher,
+                epoch,
+                Some(identity_runtime_owner),
+                parked_native_callers,
+            )
+            .with_trace_generation(trace_generation)
+            .with_quiet_refill(quiet_refill),
+            request,
+        );
+        let Some(entered) = entered else {
+            return ran.then(|| {
+                crate::SelectedNativeScopedRunResult::new(
+                    crate::SelectedNativeOutcome::ContinueBytecode,
+                    None,
+                )
+            });
+        };
+        ran = true;
+        let (outcome, retirement) = entered.into_parts();
+        match (outcome, retirement) {
+            (crate::SelectedNativeOutcome::ContinueBytecode, None) => {
+                if let Some(next) = dispatcher.take_native_transaction_entry_request() {
+                    request = next;
+                } else {
+                    return Some(crate::SelectedNativeScopedRunResult::new(
+                        crate::SelectedNativeOutcome::ContinueBytecode,
+                        None,
+                    ));
+                }
+            }
+            (outcome, retirement) => {
+                dispatcher.discard_native_transaction_entry_hint();
+                return Some(crate::SelectedNativeScopedRunResult::new(
+                    outcome, retirement,
+                ));
+            }
+        }
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "the existing slot driver lends its dispatcher, executor, original entry and independent quiet-budget owners without replacement parameter custody"
@@ -1635,6 +1694,30 @@ fn run_dispatcher_with_native_term_entry(
             Some(request) => request,
             None => match dispatcher.run_for_native_term_entry() {
                 Err(InterpError::NativeLocalCallEntryRequested(request)) => request,
+                #[cfg(feature = "scoped-transaction-jit")]
+                Err(InterpError::NativeTransactionEntryRequested(request)) => {
+                    let native_started = std::time::Instant::now();
+                    let entered = dispatcher.with_native_term_entry(|dispatcher| {
+                        enter_transaction_offer_in_dispatcher(
+                            dispatcher,
+                            executor,
+                            request,
+                            parked_native_callers,
+                            epoch,
+                            trace_generation,
+                            identity_runtime_owner,
+                            quiet_refill,
+                        )
+                    });
+                    if let Some(entered) = entered {
+                        return DispatcherSlotOutcome::Native(
+                            entered,
+                            native_started.elapsed(),
+                            dispatcher.slot_steps(),
+                        );
+                    }
+                    continue;
+                }
                 result => return DispatcherSlotOutcome::Interpreter(result),
             },
         };
@@ -1701,6 +1784,60 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
         Some(request) => request,
         None => match dispatcher.run_for_native_term_entry() {
             Err(InterpError::NativeLocalCallEntryRequested(request)) => request,
+            #[cfg(feature = "scoped-transaction-jit")]
+            Err(InterpError::NativeTransactionEntryRequested(request)) => {
+                let native_started = std::time::Instant::now();
+                let workspace =
+                    match Task::try_prepare_lexical_semantic_workspace_slot(workspace_slot) {
+                        Ok(workspace) => workspace,
+                        Err(_) => {
+                            return run_dispatcher_with_native_term_entry(
+                                dispatcher,
+                                Some(executor),
+                                None,
+                                parked_native_callers,
+                                epoch,
+                                trace_generation,
+                                identity_runtime_owner,
+                                quiet_refill,
+                            );
+                        }
+                    };
+                return dispatcher.with_native_term_entry_lexical(
+                    workspace,
+                    read_used_this_lease,
+                    zero_charge_lexical_root_admissions,
+                    |dispatcher| {
+                        if let Some(entered) = enter_transaction_offer_in_dispatcher(
+                            dispatcher,
+                            executor,
+                            request,
+                            parked_native_callers,
+                            epoch,
+                            trace_generation,
+                            identity_runtime_owner,
+                            quiet_refill,
+                        ) {
+                            DispatcherSlotOutcome::Native(
+                                entered,
+                                native_started.elapsed(),
+                                dispatcher.slot_steps(),
+                            )
+                        } else {
+                            run_dispatcher_with_native_term_entry(
+                                dispatcher,
+                                Some(executor),
+                                None,
+                                parked_native_callers,
+                                epoch,
+                                trace_generation,
+                                identity_runtime_owner,
+                                quiet_refill,
+                            )
+                        }
+                    },
+                );
+            }
             result => return DispatcherSlotOutcome::Interpreter(result),
         },
     };

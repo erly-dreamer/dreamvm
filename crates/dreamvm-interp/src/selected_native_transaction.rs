@@ -72,6 +72,12 @@ impl NativeTransactionEntryRequest {
 }
 
 impl Dispatcher<'_, '_, '_> {
+    /// Discard a fresh offer when the current slot must leave its owner.
+    #[doc(hidden)]
+    pub fn discard_native_transaction_entry_hint(&mut self) {
+        self.transaction_entry_hint = None;
+    }
+
     /// Borrow the exact restored callable and existing binding services.
     /// The callback ends before the mutable transaction invocation begins.
     #[doc(hidden)]
@@ -647,6 +653,12 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             dreamvm_gc::young_alloc_pressure(),
             SLOT_STEP_CAP,
         )
+    }
+
+    /// Exact source after the completed portion of this invocation.
+    #[doc(hidden)]
+    pub fn current_ordinal(&self) -> u32 {
+        self.ordinal
     }
 
     /// Borrow the original code epoch used by this invocation.

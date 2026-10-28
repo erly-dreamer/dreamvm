@@ -657,13 +657,7 @@ impl<'scope, 'heap, 'dispatch, 'ctx> SelectedNativeRunScope<'scope, 'heap, 'disp
         return_kinds: Option<&'plan [Option<dreamvm_native_statepoint::TransactionSiteKind>]>,
         observed_epoch: u64,
         callback: impl for<'lend> FnOnce(
-            dreamvm_interp::NativeTransactionInvocationScope<
-                'lend,
-                'dispatch,
-                'ctx,
-                'heap,
-                'plan,
-            >,
+            dreamvm_interp::NativeTransactionInvocationScope<'lend, 'dispatch, 'ctx, 'heap, 'plan>,
         ) -> R,
     ) -> Result<R, SelectedNativeLoanRefusal> {
         let source = request.source().ok_or(SelectedNativeLoanRefusal::Entry(
