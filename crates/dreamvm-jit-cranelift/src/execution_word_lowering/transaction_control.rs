@@ -101,6 +101,8 @@ impl TransactionFrontierDraft {
     pub(crate) fn verify_calls(
         &self,
         plan: &TransactionPlan,
+        module: &DreamModule,
+        costs: &TransactionSourceCosts,
     ) -> Result<(), TransactionPlanRejection> {
         use cranelift_codegen::ir::{
             AbiParam, InstructionData, Opcode, ValueDef,
@@ -131,17 +133,23 @@ impl TransactionFrontierDraft {
         if actual_calls != self.calls.len() {
             return Err(TransactionPlanRejection::Semantic);
         }
-        let sources = plan.sites().iter().enumerate().filter(|(_, site)| {
-            matches!(
+        let mut expected_calls = Vec::new();
+        for (ordinal, site) in plan.sites().iter().enumerate() {
+            if matches!(
                 site.kind,
                 TransactionSiteKind::Frontier(_) | TransactionSiteKind::ArithmeticCandidate
-            )
-        });
-        if sources.clone().count() != self.calls.len() {
+            ) {
+                expected_calls.push(ordinal as u32);
+                if scalar_operator(module, plan, costs, ordinal as u32).is_some() {
+                    expected_calls.push(ordinal as u32);
+                }
+            }
+        }
+        if expected_calls.len() != self.calls.len() {
             return Err(TransactionPlanRejection::Semantic);
         }
-        for ((ordinal, inst), (expected, _)) in self.calls.iter().zip(sources) {
-            if *ordinal as usize != expected {
+        for ((ordinal, inst), expected) in self.calls.iter().zip(expected_calls) {
+            if *ordinal != expected {
                 return Err(TransactionPlanRejection::Semantic);
             }
             let InstructionData::Call { func_ref, .. } = function.dfg.insts[*inst] else {
@@ -188,7 +196,9 @@ impl TransactionFrontierDraft {
 /// instruction. This intermediate draft is not sufficient for activation.
 pub(crate) fn lower_transaction_frontiers(
     object: &mut cranelift_object::ObjectModule,
+    module: &DreamModule,
     plan: &TransactionPlan,
+    costs: &TransactionSourceCosts,
     thunk: cranelift_module::FuncId,
 ) -> Result<TransactionFrontierDraft, TransactionPlanRejection> {
     use super::transaction_entry_adapter::TransactionFramePrefix;
@@ -217,7 +227,12 @@ pub(crate) fn lower_transaction_frontiers(
     let thunk = object.declare_func_in_func(thunk, &mut context.func);
     let mut calls = Vec::new();
     calls
-        .try_reserve_exact(plan.sites().len())
+        .try_reserve_exact(
+            plan.sites()
+                .len()
+                .checked_mul(2)
+                .ok_or(TransactionPlanRejection::Storage)?,
+        )
         .map_err(|_| TransactionPlanRejection::Storage)?;
     let mut frontend = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut context.func, &mut frontend);
@@ -266,6 +281,177 @@ pub(crate) fn lower_transaction_frontiers(
             TransactionSiteKind::Frontier(_) | TransactionSiteKind::ArithmeticCandidate
         ) {
             builder.ins().jump(deopt, &[]);
+            continue;
+        }
+        let scalar = scalar_operator(module, plan, costs, ordinal as u32);
+        if let Some((interval, arithmetic)) = scalar {
+            use SelectedSmallArithmeticOperator as Op;
+            use dreamvm_term::fixnum::{FIXNUM_MAX, FIXNUM_MIN};
+            let clear = builder.ins().iconst(I32, 0);
+            builder.ins().store(
+                MemFlagsData::new(),
+                clear,
+                frame,
+                offset_of!(Frame, input_mask) as i32,
+            );
+            builder.ins().store(
+                MemFlagsData::new(),
+                clear,
+                frame,
+                offset_of!(Frame, result_mask) as i32,
+            );
+            let phase = builder
+                .ins()
+                .iconst(I32, TransactionOperationPhase::PrepareScalar as i64);
+            builder.ins().store(
+                MemFlagsData::new(),
+                phase,
+                frame,
+                offset_of!(Frame, operation_phase) as i32,
+            );
+            let call = builder
+                .ins()
+                .call(thunk, &[operation, runtime, code, frame, ordinal_value]);
+            calls.push((ordinal as u32, call));
+            let result = builder.inst_results(call)[0];
+            let prepared = builder.create_block();
+            let escaped = builder.create_block();
+            let is_prepared = builder.ins().icmp_imm(
+                IntCC::Equal,
+                result,
+                TransactionOperationResult::Prepared as i64,
+            );
+            builder.ins().brif(is_prepared, prepared, &[], escaped, &[]);
+            builder.switch_to_block(escaped);
+            let valid_low = builder.ins().icmp_imm(
+                IntCC::UnsignedGreaterThanOrEqual,
+                result,
+                TransactionOperationResult::BeforeSourceDeopt as i64,
+            );
+            let valid_high = builder.ins().icmp_imm(
+                IntCC::UnsignedLessThanOrEqual,
+                result,
+                TransactionOperationResult::Panicked as i64,
+            );
+            let valid = builder.ins().band(valid_low, valid_high);
+            let return_result = builder.create_block();
+            builder.ins().brif(valid, return_result, &[], invalid, &[]);
+            builder.switch_to_block(return_result);
+            builder.ins().return_(&[result]);
+            builder.switch_to_block(prepared);
+            let mask = builder.ins().load(
+                I32,
+                MemFlagsData::new(),
+                frame,
+                offset_of!(Frame, input_mask) as i32,
+            );
+            let valid = builder.ins().icmp_imm(IntCC::Equal, mask, 3);
+            let calculate = builder.create_block();
+            builder.ins().brif(valid, calculate, &[], invalid, &[]);
+            builder.switch_to_block(calculate);
+            let left = builder.ins().load(
+                I64,
+                MemFlagsData::new(),
+                frame,
+                offset_of!(Frame, inputs) as i32,
+            );
+            let right = builder.ins().load(
+                I64,
+                MemFlagsData::new(),
+                frame,
+                (offset_of!(Frame, inputs) + 8) as i32,
+            );
+            let value = match arithmetic {
+                Op::Add => builder.ins().iadd(left, right),
+                Op::Subtract => builder.ins().isub(left, right),
+                Op::Multiply => builder.ins().imul(left, right),
+                Op::BitAnd => builder.ins().band(left, right),
+                Op::BitOr => builder.ins().bor(left, right),
+                Op::BitXor => builder.ins().bxor(left, right),
+                Op::Divide | Op::Remainder => unreachable!("scalar selection excludes division"),
+            };
+            let biased = builder.ins().iadd_imm(value, -FIXNUM_MIN);
+            let mut fits = builder.ins().icmp_imm(
+                IntCC::UnsignedLessThanOrEqual,
+                biased,
+                FIXNUM_MAX - FIXNUM_MIN,
+            );
+            if arithmetic == Op::Multiply {
+                let high = builder.ins().smulhi(left, right);
+                let sign = builder.ins().sshr_imm(value, 63);
+                let wide_fits = builder.ins().icmp(IntCC::Equal, high, sign);
+                fits = builder.ins().band(fits, wide_fits);
+            }
+            let publish = builder.create_block();
+            builder.ins().brif(fits, publish, &[], deopt, &[]);
+            builder.switch_to_block(publish);
+            builder.ins().store(
+                MemFlagsData::new(),
+                value,
+                frame,
+                offset_of!(Frame, result) as i32,
+            );
+            let mask = builder.ins().iconst(I32, 1);
+            builder.ins().store(
+                MemFlagsData::new(),
+                mask,
+                frame,
+                offset_of!(Frame, result_mask) as i32,
+            );
+            let phase = builder
+                .ins()
+                .iconst(I32, TransactionOperationPhase::PublishPrefix as i64);
+            builder.ins().store(
+                MemFlagsData::new(),
+                phase,
+                frame,
+                offset_of!(Frame, operation_phase) as i32,
+            );
+            let call = builder
+                .ins()
+                .call(thunk, &[operation, runtime, code, frame, ordinal_value]);
+            calls.push((ordinal as u32, call));
+            let result = builder.inst_results(call)[0];
+            let completed = builder.create_block();
+            let escaped = builder.create_block();
+            let is_complete = builder.ins().icmp_imm(
+                IntCC::Equal,
+                result,
+                TransactionOperationResult::Completed as i64,
+            );
+            builder
+                .ins()
+                .brif(is_complete, completed, &[], escaped, &[]);
+            builder.switch_to_block(escaped);
+            let valid_low = builder.ins().icmp_imm(
+                IntCC::UnsignedGreaterThanOrEqual,
+                result,
+                TransactionOperationResult::BeforeSourceDeopt as i64,
+            );
+            let valid_high = builder.ins().icmp_imm(
+                IntCC::UnsignedLessThanOrEqual,
+                result,
+                TransactionOperationResult::Panicked as i64,
+            );
+            let valid = builder.ins().band(valid_low, valid_high);
+            let return_result = builder.create_block();
+            builder.ins().brif(valid, return_result, &[], invalid, &[]);
+            builder.switch_to_block(return_result);
+            builder.ins().return_(&[result]);
+            builder.switch_to_block(completed);
+            let successor = builder.ins().load(
+                I32,
+                MemFlagsData::new(),
+                frame,
+                offset_of!(Frame, source_ordinal) as i32,
+            );
+            let (_, end) = interval.successors();
+            let expected = builder
+                .ins()
+                .icmp_imm(IntCC::Equal, successor, i64::from(end));
+            builder
+                .ins()
+                .brif(expected, blocks[end as usize], &[], invalid, &[]);
             continue;
         }
         let phase = builder
@@ -356,6 +542,28 @@ pub(crate) fn lower_transaction_frontiers(
         calls,
         thunk,
     };
-    draft.verify_calls(plan)?;
+    draft.verify_calls(plan, module, costs)?;
     Ok(draft)
+}
+
+fn scalar_operator(
+    module: &DreamModule,
+    plan: &TransactionPlan,
+    costs: &TransactionSourceCosts,
+    ordinal: u32,
+) -> Option<(
+    dreamvm_native_statepoint::TransactionScalarInterval,
+    SelectedSmallArithmeticOperator,
+)> {
+    use SelectedSmallArithmeticOperator as Op;
+    let operation = costs.arithmetic(ordinal)?;
+    if matches!(operation, Op::Divide | Op::Remainder) {
+        return None;
+    }
+    let interval = plan.scalar_interval(module, ordinal)?;
+    let (_, end) = interval.successors();
+    if plan.sites().get(end as usize).is_none() {
+        return None;
+    }
+    Some((interval, operation))
 }
