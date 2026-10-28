@@ -317,6 +317,18 @@ pub(crate) struct TransactionFrontierDraft {
 }
 
 impl TransactionFrontierDraft {
+    #[cfg(test)]
+    pub(crate) fn test_corrupt_first_scalar_result_store(&mut self) {
+        use cranelift_codegen::ir::InstructionData;
+        let receipt = self.scalars.first().expect("fixture has an emitted scalar");
+        let InstructionData::Store { offset, .. } =
+            &mut self.context.func.dfg.insts[receipt.result_store]
+        else {
+            panic!("scalar result is a store");
+        };
+        *offset = (i32::from(*offset) + 8).into();
+    }
+
     /// Verify every emitted call is the exact direct edge to the local thunk.
     pub(crate) fn verify_calls(
         &self,

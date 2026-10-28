@@ -262,3 +262,77 @@ impl PreparedTransactionTextArtifactBuild {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_counter_emits_closed_transaction_and_seals_bytes() {
+        let _ = dreamvm_bif_erlang::process::selected_process_bif_link_anchor();
+        let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("g1_counter"))
+            .expect("committed pinned BEAM fixture");
+        let module = dreamvm_ir::lower(&beam, &bifs).expect("real source lowers");
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.arity == 3
+                    && module
+                        .atom(function.name)
+                        .is_some_and(|name| name.as_str() == "handle_call")
+            })
+            .expect("real counter callback");
+        let runtime = RuntimeIdentity {
+            otp_release: "test".to_owned(),
+            runtime_profile: "test".to_owned(),
+            runtime_archives: BTreeMap::new(),
+            features: BTreeSet::new(),
+            capabilities: BTreeSet::new(),
+            helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+            bif_abi: crate::static_catalog::static_bif_abi_fingerprint(&bifs)
+                .expect("real BIF ABI"),
+        };
+        let prepared =
+            PreparedTransactionTextArtifactBuild::prepare(&module, function, &bifs, runtime)
+                .expect("source and provider preparation");
+        assert!(
+            prepared
+                .plan
+                .sites()
+                .iter()
+                .enumerate()
+                .any(|(ordinal, _)| prepared.costs.arithmetic(ordinal as u32).is_some())
+        );
+        let mut object = baseline_object_module(prepared.key()).expect("baseline object");
+        let thunk = emit_transaction_operation_thunk(&mut object, "transaction_test_thunk")
+            .expect("closed operation thunk");
+        let mut draft =
+            lower_transaction_frontiers(&mut object, &prepared.plan, &prepared.costs, thunk)
+                .expect("source-bound transaction body");
+        draft
+            .verify_calls(&prepared.plan, &prepared.costs)
+            .expect("original body proof");
+        draft.test_corrupt_first_scalar_result_store();
+        assert!(
+            draft.verify_calls(&prepared.plan, &prepared.costs).is_err(),
+            "a changed scalar destination must fail closed"
+        );
+        let emitted = prepared
+            .emit(1024 * 1024)
+            .expect("closed inspected transaction object");
+        assert_eq!(emitted.artifact.manifest().definitions().len(), 3);
+        emitted
+            .artifact
+            .manifest()
+            .validate_object(emitted.artifact.object())
+            .expect("actual object and manifest agree");
+        assert!(emitted.proof.matches(&emitted.artifact));
+        let mut tampered = emitted.artifact;
+        tampered.object[0] ^= 1;
+        assert!(!emitted.proof.matches(&tampered));
+    }
+}
