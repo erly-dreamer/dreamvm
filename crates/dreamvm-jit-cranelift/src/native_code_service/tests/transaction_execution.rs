@@ -72,40 +72,53 @@ fn real_gen_server_transaction_enters_client_server_and_callback() {
         helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
         bif_abi: Fingerprint::new(*bifs.abi_fingerprint().unwrap().as_bytes()),
     };
-    let input = VmNativeTextPlanExpectation::new(identity, BTreeSet::new()).bind_runtime(
-        dreamvm_interp::pinned_otp_version(),
-        "minimal",
-        BTreeMap::new(),
-    );
-    let mut vm = dreamvm::Vm::new();
-    vm.configure_code_path(dreamvm_code_server::CodePath::from_dirs(paths));
-    vm.configure_native_code_service(input, SelectedNativeServiceFactory::new(ObservedFactory));
-    let mut scheduler = vm.build_persistent_scheduler().expect("real scheduler");
-    let driver = scheduler
-        .activate_portable_module(lowered_fixture_module("ping_pong_bench", &bifs))
-        .unwrap();
-    let run = scheduler.atom_table().intern("run").unwrap();
-    let entry = scheduler
-        .prepare_selected_direct_entry(run, &[Term::Integer(1024)])
-        .unwrap();
-    let pid = scheduler
-        .try_spawn_activated_boot_driver(driver, entry)
-        .unwrap();
-    transaction_observation::clear();
-    let mut actual = None;
-    for _ in 0..1_000_000 {
-        match scheduler.run_one() {
-            RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
-                actual = Some(dreamvm_etf::owned_to_etf(value).unwrap());
-                break;
-            }
-            RunResult::Exception(owner, error) => panic!("{owner:?}: {error:?}"),
-            RunResult::Drained => std::thread::yield_now(),
-            _ => {}
+    let run_workload = |native: bool| {
+        let mut vm = dreamvm::Vm::new();
+        vm.configure_code_path(dreamvm_code_server::CodePath::from_dirs(paths.clone()));
+        if native {
+            let input = VmNativeTextPlanExpectation::new(identity.clone(), BTreeSet::new())
+                .bind_runtime(
+                    dreamvm_interp::pinned_otp_version(),
+                    "minimal",
+                    BTreeMap::new(),
+                );
+            vm.configure_native_code_service(
+                input,
+                SelectedNativeServiceFactory::new(ObservedFactory),
+            );
         }
-    }
+        let mut scheduler = vm.build_persistent_scheduler().expect("real scheduler");
+        let driver = scheduler
+            .activate_portable_module(lowered_fixture_module("ping_pong_bench", &bifs))
+            .unwrap();
+        let run = scheduler.atom_table().intern("run").unwrap();
+        let entry = scheduler
+            .prepare_selected_direct_entry(run, &[Term::Integer(1024)])
+            .unwrap();
+        let pid = scheduler
+            .try_spawn_activated_boot_driver(driver, entry)
+            .unwrap();
+        for _ in 0..1_000_000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
+                    return dreamvm_etf::owned_to_etf(value).unwrap();
+                }
+                RunResult::Exception(owner, error) => panic!("{owner:?}: {error:?}"),
+                RunResult::Drained => std::thread::yield_now(),
+                _ => {}
+            }
+        }
+        panic!("original request workload did not complete")
+    };
+    let interpreted = run_workload(false);
+    transaction_observation::clear();
+    let actual = run_workload(true);
+    assert_eq!(
+        actual, interpreted,
+        "native and interpreter transaction outputs agree"
+    );
     assert!(
-        matches!(actual, Some(Term::Integer(1024))),
+        matches!(actual, Term::Integer(1024)),
         "original request workload output: {actual:?}"
     );
     let counts = transaction_observation::snapshot();
