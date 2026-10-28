@@ -1526,8 +1526,9 @@ impl RegionSetOwner {
         let replacement_descriptor =
             collection.replacement_descriptor(&source, young_capacity_floor)?;
         if collection.preserve_old && mode == B5CollectionMode::Minor {
-            collection.retain_young =
-                replacement_descriptor.young_capacity == source.descriptor.young_capacity;
+            collection.retain_young = replacement_descriptor.young_capacity
+                == source.descriptor.young_capacity
+                && replacement_descriptor.young_len < replacement_descriptor.young_capacity;
             return Self::prepare_in_place_minor_collection(
                 lease,
                 &source,

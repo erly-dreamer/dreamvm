@@ -940,3 +940,84 @@ fn retained_young_minor_clears_all_dead_odd_prefix() {
     }
     owner.close();
 }
+
+#[test]
+fn full_young_minor_replaces_then_retains_after_promotion() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: direct_input_with_capacity(3, 3, DirectStartShape::Boxed),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    owner
+        .overwrite_direct_execution_for_test(
+            DirectSpace::Young,
+            1,
+            ExecutionWord::small(41).unwrap(),
+        )
+        .unwrap();
+    let root = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    let mut roots = [root, root];
+    let source = LiveB5Source::open(&owner).unwrap();
+    let initial_address = source.core.young.words.as_ptr().addr();
+    let initial_identity = owner.root_scan_identity(&domain.lease).unwrap();
+    let initial_layout = source.core.layout_generation;
+    owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+        .unwrap();
+    let source = LiveB5Source::open(&owner).unwrap();
+    let replacement_address = source.core.young.words.as_ptr().addr();
+    assert_ne!(replacement_address, initial_address);
+    assert_eq!(
+        (
+            source.descriptor.young_len,
+            source.descriptor.young_capacity
+        ),
+        (3, 3)
+    );
+    assert_ne!(source.core.layout_generation, initial_layout);
+    assert!(!initial_identity.same_publication(&owner.root_scan_identity(&domain.lease).unwrap()));
+    assert_eq!(roots[0], roots[1]);
+    assert_eq!(
+        owner
+            .with_owner_term_ref(roots[0], |tuple| tuple
+                .with_tuple_element(0, |value| value.as_small())
+                .unwrap())
+            .unwrap(),
+        Some(Some(41))
+    );
+    let identity = owner.root_scan_identity(&domain.lease).unwrap();
+    let layout = source.core.layout_generation;
+    owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+        .unwrap();
+    let source = LiveB5Source::open(&owner).unwrap();
+    assert_eq!(source.core.young.words.as_ptr().addr(), replacement_address);
+    assert_eq!(
+        (
+            source.descriptor.young_len,
+            source.descriptor.young_capacity,
+            source.descriptor.old_len
+        ),
+        (0, 3, 3)
+    );
+    assert_ne!(source.core.layout_generation, layout);
+    assert!(!identity.same_publication(&owner.root_scan_identity(&domain.lease).unwrap()));
+    assert_eq!(roots[0], roots[1]);
+    assert_eq!(
+        owner
+            .with_owner_term_ref(roots[0], |tuple| tuple
+                .with_tuple_element(0, |value| value.as_small())
+                .unwrap())
+            .unwrap(),
+        Some(Some(41))
+    );
+    owner.close();
+}

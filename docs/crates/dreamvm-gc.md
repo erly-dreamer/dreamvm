@@ -600,10 +600,11 @@ whole binding copy-only. The
 [persistent-term scope](dreamvm-persistent-term.md) owns binding eligibility
 and lifetime.
 Minor collection retains old direct and cold objects through their original
-children until a full collection can reclaim them. When the selected Young
-capacity fits, the term owner commits a fully prepared live image into its
-existing Young buffer and refreshes the complete roots and Fragment receipts.
-A larger selected capacity uses the existing replacement path. It escalates to a
+children until a full collection can reclaim them. When Young capacity is
+unchanged and the final physical live prefix leaves vacant space, the term
+owner commits a fully prepared image into its existing Young buffer and
+refreshes the complete roots and Fragment receipts. A full prefix or larger
+selected capacity uses the existing replacement path. It escalates to a
 major collection when old space is full or `max_minor_gcs` has been reached.
 `minor_escalates_to_major` is that condition as a standalone predicate, and
 `ProcessHeapObservation::minor_escalates` publishes its answer. The scheduler

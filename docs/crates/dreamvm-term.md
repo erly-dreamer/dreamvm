@@ -703,11 +703,12 @@ scopes do not certify complete VM memory-query coverage.
 ## Collection and remaining boundaries
 
 Minor collection preserves the source core and its existing Old direct and
-cold storage. When the admitted Young capacity fits, it stages the complete
-live Young image and rewrites before committing into the original initialized
-buffer. Obsolete used words and starts become vacant; the unused suffix stays
+cold storage. When the admitted Young capacity is unchanged and its final
+physical live prefix leaves vacant space, it stages the complete Young image
+and rewrites before committing into the original initialized buffer. Obsolete used words and starts become vacant; the unused suffix stays
 initialized. Publication and layout generations advance even when the Young
-address is retained. A larger selected floor keeps the replacement path. It
+address is retained. A full Young prefix or a larger selected floor uses the
+replacement path. It
 prepares root rewrites, Young survivors and Young cold-slot updates before
 committing. When the Old direct
 buffer has zero capacity but Old cold records exist, a needed first direct Old
