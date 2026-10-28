@@ -674,6 +674,7 @@ pub(crate) mod transaction_observation {
         static REFUSE_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static COUNTS: RefCell<BTreeMap<[u8; 32], Counts>> = const { RefCell::new(BTreeMap::new()) };
         static COMPLETED_ENTRIES: RefCell<BTreeMap<([u8; 32], u32), u64>> = const { RefCell::new(BTreeMap::new()) };
+        static SCHEDULED_ENTRIES: RefCell<BTreeMap<([u8; 32], u32), u64>> = const { RefCell::new(BTreeMap::new()) };
     }
     /// Refuse the next ready, generation-bound entry before the lender mutates state.
     pub(crate) fn refuse_entry_once() {
@@ -687,12 +688,21 @@ pub(crate) mod transaction_observation {
     pub(crate) fn clear() {
         COUNTS.with(|counts| counts.borrow_mut().clear());
         COMPLETED_ENTRIES.with(|counts| counts.borrow_mut().clear());
+        SCHEDULED_ENTRIES.with(|counts| counts.borrow_mut().clear());
     }
     pub(crate) fn completed_entries() -> BTreeMap<([u8; 32], u32), u64> {
         COMPLETED_ENTRIES.with(|counts| counts.borrow().clone())
     }
     pub(crate) fn completed_entry(plan: &[u8; 32], ordinal: u32) {
         COMPLETED_ENTRIES.with(|counts| {
+            *counts.borrow_mut().entry((*plan, ordinal)).or_default() += 1;
+        });
+    }
+    pub(crate) fn scheduled_entries() -> BTreeMap<([u8; 32], u32), u64> {
+        SCHEDULED_ENTRIES.with(|counts| counts.borrow().clone())
+    }
+    pub(crate) fn scheduled_entry(plan: &[u8; 32], ordinal: u32) {
+        SCHEDULED_ENTRIES.with(|counts| {
             *counts.borrow_mut().entry((*plan, ordinal)).or_default() += 1;
         });
     }

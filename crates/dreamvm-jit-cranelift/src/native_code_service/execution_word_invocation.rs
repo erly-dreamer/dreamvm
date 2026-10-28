@@ -244,6 +244,17 @@ impl NativeLocalCallEntryProbe for Executor {
         false
     }
     #[cfg(feature = "scoped-transaction-jit")]
+    fn ready_transaction_entry(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+    ) -> bool {
+        self.service
+            .upgrade()
+            .is_some_and(|service| service.transaction_entry_ready(callable, entry_ip, arity))
+    }
+    #[cfg(feature = "scoped-transaction-jit")]
     fn should_nominate_transaction(
         &self,
         callable: &dreamvm_code_server::CallableGenerationLease,
@@ -444,7 +455,8 @@ fn bind_requested_transaction(
                 return None;
             }
         }
-        dreamvm_interp::NativeTransactionEntryOrigin::CompletedSource => {
+        dreamvm_interp::NativeTransactionEntryOrigin::CompletedSource
+        | dreamvm_interp::NativeTransactionEntryOrigin::ScheduledSource => {
             if plan.source_entry(source) != Some(target) {
                 return None;
             }
@@ -596,7 +608,8 @@ impl SelectedNativeExecutor for Executor {
         let ordinal = plan.ordinal(request.source()?)?;
         let certificate = match request.origin() {
             dreamvm_interp::NativeTransactionEntryOrigin::InitialHead { .. }
-            | dreamvm_interp::NativeTransactionEntryOrigin::CompletedSource => None,
+            | dreamvm_interp::NativeTransactionEntryOrigin::CompletedSource
+            | dreamvm_interp::NativeTransactionEntryOrigin::ScheduledSource => None,
             dreamvm_interp::NativeTransactionEntryOrigin::Returning { call_ip } => {
                 let source = plan
                     .execution()
@@ -636,6 +649,17 @@ impl SelectedNativeExecutor for Executor {
             crate::execution_word_lowering::term_invocation::transaction_observation::completed_entry(
                 plan.fingerprint(),
                 ordinal,
+            );
+        }
+        #[cfg(test)]
+        if matches!(
+            request.origin(),
+            dreamvm_interp::NativeTransactionEntryOrigin::ScheduledSource
+        ) && result.status != 9
+            && result.status != u32::MAX
+        {
+            crate::execution_word_lowering::term_invocation::transaction_observation::scheduled_entry(
+                plan.fingerprint(), ordinal,
             );
         }
         let outcome = finish_transaction_invocation(result);
