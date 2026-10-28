@@ -7781,6 +7781,7 @@ impl Scheduler {
                         .map(|source| (source, true)),
                 );
                 let slot_steps = std::cell::Cell::new(resuming_slot.as_ref().map_or(0, |state| state.4));
+                let mut transaction_timing = false;
                 let (result, wakeups, signal_wakeups, slot_elapsed) = if let Some(pending) =
                     gc_retry_seat.as_mut().expect("an admitted GC seat")[0]
                         .as_mut()
@@ -8673,7 +8674,7 @@ impl Scheduler {
                                 Err(error),
                                 slot.take_default_message_wakes(),
                                 slot.take_default_signal_wakes(),
-                                None,
+                                transaction_timing.then_some(std::time::Duration::ZERO),
                             )
                         } else {
                             // Settlement or an inline native continuation may
@@ -9189,6 +9190,10 @@ impl Scheduler {
                                 );
                             }
                             if transaction {
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed.saturating_sub(native_elapsed);
+                                    transaction_timing = true;
+                                }
                                 // The Yielded value only transports the scoped result
                                 // out of the Dispatcher. Settle its actual transaction
                                 // outcome at the top of this loop, before dispatch or
