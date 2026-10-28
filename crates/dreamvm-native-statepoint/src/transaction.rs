@@ -380,14 +380,19 @@ impl TransactionPlan {
 
     /// Prove one exact successful returning call within its original function.
     /// Exceptional edges and later calls end this proof rather than inheriting it.
+    /// The binding must belong to this exact plan and can be reused for all
+    /// call sites during artifact preparation.
     ///
     /// # Errors
     /// Returns the original source, initialization, work or storage refusal.
     pub fn normal_return_path(
         &self,
-        module: &DreamModule,
+        binding: &CompilerExecutionBinding<'_, '_>,
         call: u32,
     ) -> Result<TransactionReturnPath, TransactionPlanRejection> {
+        if !core::ptr::eq(binding.execution(), &self.execution) {
+            return Err(TransactionPlanRejection::Semantic);
+        }
         let site = self
             .sites
             .get(call as usize)
@@ -398,12 +403,8 @@ impl TransactionPlan {
         let before = site
             .initialized
             .ok_or(TransactionPlanRejection::Initialization)?;
-        let binding = self
-            .execution
-            .bind(module)
-            .map_err(|_| TransactionPlanRejection::Semantic)?;
         let (landing, states) = prove_transaction_return_path(
-            module,
+            binding.module(),
             &self.execution,
             call as usize,
             before,
@@ -1039,7 +1040,7 @@ mod tests {
             .sites()
             .iter()
             .enumerate()
-            .filter_map(|(ordinal, _)| plan.normal_return_path(&module, ordinal as u32).ok())
+            .filter_map(|(ordinal, _)| plan.normal_return_path(&binding, ordinal as u32).ok())
             .find(|path| {
                 path.site_kind(&plan, &binding, catch)
                     == Some(TransactionSiteKind::ConditionalCatchEnd)
@@ -1062,6 +1063,10 @@ mod tests {
         assert!(path.retained_heap_bytes().unwrap() > 0);
         let other = prepare_transaction_plan(&module, function).unwrap();
         let other_binding = other.execution().bind(&module).unwrap();
+        assert!(
+            plan.normal_return_path(&other_binding, path.endpoints().0).is_err(),
+            "return proof preparation requires the original plan's binding"
+        );
         assert!(
             path.site_kind(&plan, &other_binding, catch).is_none(),
             "a proof cannot use another plan's binding"
