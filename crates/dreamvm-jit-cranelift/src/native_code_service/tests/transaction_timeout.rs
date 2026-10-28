@@ -107,7 +107,9 @@ fn expired_receive_enters_original_timeout_successor() {
     drop(waiter);
     drop(provider);
     let clock = scheduler.enable_virtual_clock();
-    let owner = scheduler.activate_portable_module(module).expect("fixture publication");
+    let owner = scheduler
+        .activate_portable_module(module)
+        .expect("fixture publication");
     let run = scheduler.atom_table().intern("run").expect("run atom");
     let entry = scheduler
         .prepare_selected_direct_entry(run, &[])
@@ -119,22 +121,43 @@ fn expired_receive_enters_original_timeout_successor() {
     let mut expired = false;
     for _ in 0..1_000_000 {
         match scheduler.run_one() {
-            RunResult::Waiting(owner) if owner == pid && !expired
-                && scheduler.test_at_receive_boundary(&pid, "g6_statem_adv_stop_and_reply", "collect", 0) => {
-                    let armed = scheduler.test_with_resident(&pid, |process| {
+            RunResult::Waiting(owner)
+                if owner == pid
+                    && !expired
+                    && scheduler.test_at_receive_boundary(
+                        &pid,
+                        "g6_statem_adv_stop_and_reply",
+                        "collect",
+                        0,
+                    ) =>
+            {
+                let armed = scheduler
+                    .test_with_resident(&pid, |process| {
                         (process.receive_timer.is_some(), process.receive_timeout_ip)
-                    }).expect("parked resident");
-                    assert_eq!(armed, (true, Some(timeout.offset.index())),
-                        "the original actor owns this exact Timeout instruction");
-                    clock.freeze();
-                    let remaining = scheduler.time_until_next_timer().expect("real receive timer armed");
-                    assert!(!remaining.is_zero() && remaining <= std::time::Duration::from_millis(100),
-                        "the original collect receive timer is armed before its deadline");
-                    clock.advance(remaining);
-                    assert!(scheduler.time_until_next_timer().is_some_and(|time| time.is_zero()),
-                        "the original receive timer reached its deadline");
-                    expired = true;
-                }
+                    })
+                    .expect("parked resident");
+                assert_eq!(
+                    armed,
+                    (true, Some(timeout.offset.index())),
+                    "the original actor owns this exact Timeout instruction"
+                );
+                clock.freeze();
+                let remaining = scheduler
+                    .time_until_next_timer()
+                    .expect("real receive timer armed");
+                assert!(
+                    !remaining.is_zero() && remaining <= std::time::Duration::from_millis(100),
+                    "the original collect receive timer is armed before its deadline"
+                );
+                clock.advance(remaining);
+                assert!(
+                    scheduler
+                        .time_until_next_timer()
+                        .is_some_and(|time| time.is_zero()),
+                    "the original receive timer reached its deadline"
+                );
+                expired = true;
+            }
             RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
                 let result = dreamvm_etf::owned_to_etf(value).expect("fixture result");
                 assert_eq!(result, Term::Atom(erly_symbols::Atom::known("pass")));

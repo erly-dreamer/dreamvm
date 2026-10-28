@@ -124,7 +124,9 @@ impl Dispatcher<'_, '_, '_> {
 
     /// Withdraw the exact completed source after its prologue selects retirement.
     #[doc(hidden)]
-    pub fn take_retiring_completed_transaction_source(&mut self) -> Option<dreamvm_ir::InstructionSource> {
+    pub fn take_retiring_completed_transaction_source(
+        &mut self,
+    ) -> Option<dreamvm_ir::InstructionSource> {
         match self.transaction_entry_hint.take() {
             Some(NativeTransactionEntryHint::CompletedSource { source }) => Some(source),
             _ => None,

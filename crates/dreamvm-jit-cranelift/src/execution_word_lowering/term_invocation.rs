@@ -693,8 +693,18 @@ pub(crate) mod transaction_observation {
         static FRONTIER_PAUSE: RefCell<Option<FrontierPause>> = const { RefCell::new(None) };
         static FRONTIER_PANIC: RefCell<Option<FrontierPanic>> = const { RefCell::new(None) };
     }
-    pub(crate) fn panic_on_frontier(plan: [u8; 32], ordinal: u32, payload: Box<dyn core::any::Any + Send>) {
-        FRONTIER_PANIC.with(|slot| *slot.borrow_mut() = Some(FrontierPanic { plan, ordinal, payload }));
+    pub(crate) fn panic_on_frontier(
+        plan: [u8; 32],
+        ordinal: u32,
+        payload: Box<dyn core::any::Any + Send>,
+    ) {
+        FRONTIER_PANIC.with(|slot| {
+            *slot.borrow_mut() = Some(FrontierPanic {
+                plan,
+                ordinal,
+                payload,
+            })
+        });
     }
     pub(crate) fn panic_frontier_is_armed() -> bool {
         FRONTIER_PANIC.with(|slot| slot.borrow().is_some())
@@ -702,7 +712,10 @@ pub(crate) mod transaction_observation {
     pub(super) fn panic_at_frontier(plan: &[u8; 32], ordinal: u32) {
         let panic = FRONTIER_PANIC.with(|slot| {
             let mut slot = slot.borrow_mut();
-            if slot.as_ref().is_some_and(|panic| &panic.plan == plan && panic.ordinal == ordinal) {
+            if slot
+                .as_ref()
+                .is_some_and(|panic| &panic.plan == plan && panic.ordinal == ordinal)
+            {
                 slot.take()
             } else {
                 None
@@ -712,21 +725,42 @@ pub(crate) mod transaction_observation {
             std::panic::resume_unwind(panic.payload);
         }
     }
-    pub(crate) fn pause_on_frontier(plan: [u8; 32], ordinal: u32, arrived: std::sync::mpsc::SyncSender<()>, updated: std::sync::mpsc::Receiver<Result<(), String>>) {
-        FRONTIER_PAUSE.with(|slot| *slot.borrow_mut() = Some(FrontierPause { plan, ordinal, arrived, updated }));
+    pub(crate) fn pause_on_frontier(
+        plan: [u8; 32],
+        ordinal: u32,
+        arrived: std::sync::mpsc::SyncSender<()>,
+        updated: std::sync::mpsc::Receiver<Result<(), String>>,
+    ) {
+        FRONTIER_PAUSE.with(|slot| {
+            *slot.borrow_mut() = Some(FrontierPause {
+                plan,
+                ordinal,
+                arrived,
+                updated,
+            })
+        });
     }
     pub(super) fn pause_at_frontier(plan: &[u8; 32], ordinal: u32) {
         let pause = FRONTIER_PAUSE.with(|slot| {
             let mut slot = slot.borrow_mut();
-            if slot.as_ref().is_some_and(|pause| &pause.plan == plan && pause.ordinal == ordinal) {
+            if slot
+                .as_ref()
+                .is_some_and(|pause| &pause.plan == plan && pause.ordinal == ordinal)
+            {
                 slot.take()
             } else {
                 None
             }
         });
         if let Some(pause) = pause {
-            pause.arrived.send(()).expect("frontier observer remains available");
-            match pause.updated.recv_timeout(std::time::Duration::from_secs(5)) {
+            pause
+                .arrived
+                .send(())
+                .expect("frontier observer remains available");
+            match pause
+                .updated
+                .recv_timeout(std::time::Duration::from_secs(5))
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => panic!("frontier observer update failed: {error}"),
                 Err(error) => panic!("frontier observer update timed out: {error}"),

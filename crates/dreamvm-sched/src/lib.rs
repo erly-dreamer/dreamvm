@@ -194,6 +194,9 @@ mod compiled_native_child;
 mod selected_native_execution;
 #[cfg(feature = "beam")]
 mod selected_native_spawn;
+#[cfg(all(feature = "beam", feature = "scoped-transaction-jit"))]
+#[doc(hidden)]
+pub use selected_native_execution::SelectedNativeTransactionOutcome;
 #[cfg(feature = "beam")]
 #[doc(hidden)]
 pub use selected_native_execution::{
@@ -203,9 +206,6 @@ pub use selected_native_execution::{
     SelectedNativeScopedRunResult, SelectedNativeServiceBackendFactory,
     SelectedNativeServiceConstruction, SelectedNativeServiceFactory,
 };
-#[cfg(all(feature = "beam", feature = "scoped-transaction-jit"))]
-#[doc(hidden)]
-pub use selected_native_execution::SelectedNativeTransactionOutcome;
 #[cfg(feature = "beam")]
 mod selected_message_trace;
 #[cfg(feature = "beam")]

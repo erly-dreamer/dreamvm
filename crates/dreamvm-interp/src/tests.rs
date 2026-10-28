@@ -8371,7 +8371,8 @@ fn real_recursive_external_entry_charges_each_invocation_once() {
     context.module_table = module_table.as_ref();
     for _ in 0..3 {
         process.fcalls = 1;
-        let result = test_dispatcher(&mut process, &module, &bifs, Some(&mut context)).run_slot(false);
+        let result =
+            test_dispatcher(&mut process, &module, &bifs, Some(&mut context)).run_slot(false);
         assert!(
             matches!(result, Err(InterpError::Yielded { resume_ip }) if resume_ip == entry),
             "each invocation admits the same actual target: {result:?}"

@@ -2295,7 +2295,11 @@ impl Dispatcher<'_, '_, '_> {
         &mut self,
         request: &NativeTransactionEntryRequest,
     ) -> Option<NativeLocalCallEntryRequest> {
-        let NativeTransactionEntryOrigin::InitialHead { arity, kind: Some(kind) } = request.origin() else {
+        let NativeTransactionEntryOrigin::InitialHead {
+            arity,
+            kind: Some(kind),
+        } = request.origin()
+        else {
             return None;
         };
         let source = request.source()?;
@@ -2329,12 +2333,15 @@ impl Dispatcher<'_, '_, '_> {
             if let Some((watched, None)) = observation.get()
                 && watched == source
             {
-                observation.set(Some((watched, Some((
-                    original_steps,
-                    request.slot_steps(),
-                    original_reductions,
-                    self.process.fcalls,
-                )))));
+                observation.set(Some((
+                    watched,
+                    Some((
+                        original_steps,
+                        request.slot_steps(),
+                        original_reductions,
+                        self.process.fcalls,
+                    )),
+                )));
             }
         });
         Some(request)
@@ -6284,5 +6291,10 @@ pub fn with_native_transaction_fallback_observation<R>(
     }
     let _restore = Restore(TRANSACTION_FALLBACK_OBSERVATION.replace(Some((source, None))));
     let result = run();
-    (result, TRANSACTION_FALLBACK_OBSERVATION.get().and_then(|(_, receipt)| receipt))
+    (
+        result,
+        TRANSACTION_FALLBACK_OBSERVATION
+            .get()
+            .and_then(|(_, receipt)| receipt),
+    )
 }

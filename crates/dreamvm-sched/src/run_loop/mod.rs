@@ -3150,9 +3150,13 @@ fn settle_running_pending_send<'scope>(
             crate::task::PendingResidentSendOutcome::BeamContinue,
         ) => {
             #[cfg(feature = "scoped-transaction-jit")]
-            { PendingResidentMaterializationAttempt::BeamSendContinue }
+            {
+                PendingResidentMaterializationAttempt::BeamSendContinue
+            }
             #[cfg(not(feature = "scoped-transaction-jit"))]
-            { PendingResidentMaterializationAttempt::Installed }
+            {
+                PendingResidentMaterializationAttempt::Installed
+            }
         }
         crate::process_kernel::RunningResidentSendSettlement::Installed(
             crate::task::PendingResidentSendOutcome::RuntimeDebuggerContinue,
@@ -7541,7 +7545,9 @@ impl Scheduler {
                     && task.reduction_accounting.open
                     && task.pending_resident_materialization.is_none()
                     && task.pending_native_execution.is_none()
-                    && !active_kernel.gc_seat().as_ref()
+                    && !active_kernel
+                        .gc_seat()
+                        .as_ref()
                         .and_then(|seat| seat[0].as_ref())
                         .is_some_and(|pending| pending.post_dispatch().is_some());
                 if resuming_slot.is_none() {
@@ -7783,11 +7789,17 @@ impl Scheduler {
                 let mut saved_gc_state = None;
                 #[cfg(feature = "scoped-transaction-jit")]
                 let completed_source = std::cell::Cell::new(
-                    restored_completed_source.map(|source| (source, false))
-                        .or_else(|| queued_service_resume.then(|| task.interp.completed_transaction_source()).flatten()
-                            .map(|source| (source, true))),
+                    restored_completed_source
+                        .map(|source| (source, false))
+                        .or_else(|| {
+                            queued_service_resume
+                                .then(|| task.interp.completed_transaction_source())
+                                .flatten()
+                                .map(|source| (source, true))
+                        }),
                 );
-                let slot_steps = std::cell::Cell::new(resuming_slot.as_ref().map_or(0, |state| state.4));
+                let slot_steps =
+                    std::cell::Cell::new(resuming_slot.as_ref().map_or(0, |state| state.4));
                 #[cfg(feature = "scoped-transaction-jit")]
                 let mut transaction_timing = false;
                 let (result, wakeups, signal_wakeups, slot_elapsed) = if let Some(pending) =
@@ -8691,9 +8703,13 @@ impl Scheduler {
                                 slot.take_default_signal_wakes(),
                                 {
                                     #[cfg(feature = "scoped-transaction-jit")]
-                                    { transaction_timing.then_some(std::time::Duration::ZERO) }
+                                    {
+                                        transaction_timing.then_some(std::time::Duration::ZERO)
+                                    }
                                     #[cfg(not(feature = "scoped-transaction-jit"))]
-                                    { None }
+                                    {
+                                        None
+                                    }
                                 },
                             )
                         } else {
@@ -9167,15 +9183,15 @@ impl Scheduler {
                                     | crate::SelectedNativeOutcome::ParkExternal(_)
                             );
                             #[cfg(feature = "scoped-transaction-jit")]
-                            let transaction = matches!(
-                                &outcome, crate::SelectedNativeOutcome::Transaction(_)
-                            );
+                            let transaction =
+                                matches!(&outcome, crate::SelectedNativeOutcome::Transaction(_));
                             #[cfg(not(feature = "scoped-transaction-jit"))]
                             let transaction = false;
                             #[cfg(feature = "scoped-transaction-jit")]
                             if transaction {
                                 if let Some(elapsed) = iteration_elapsed {
-                                    operand_materialization_elapsed += elapsed.saturating_sub(native_elapsed);
+                                    operand_materialization_elapsed +=
+                                        elapsed.saturating_sub(native_elapsed);
                                     transaction_timing = true;
                                 }
                             }
@@ -9307,7 +9323,9 @@ impl Scheduler {
                                     request,
                                 ) {
                                     #[cfg(feature = "scoped-transaction-jit")]
-                                    PendingResidentMaterializationAttempt::BeamSendContinue => unreachable!("this materialization is not a BEAM send"),
+                                    PendingResidentMaterializationAttempt::BeamSendContinue => {
+                                        unreachable!("this materialization is not a BEAM send")
+                                    }
                                     PendingResidentMaterializationAttempt::Installed => {
                                         continue;
                                     }
@@ -9860,7 +9878,9 @@ impl Scheduler {
                                 };
                                 match attempt {
                                     #[cfg(feature = "scoped-transaction-jit")]
-                                    PendingResidentMaterializationAttempt::BeamSendContinue => unreachable!("this materialization is not a BEAM send"),
+                                    PendingResidentMaterializationAttempt::BeamSendContinue => {
+                                        unreachable!("this materialization is not a BEAM send")
+                                    }
                                     PendingResidentMaterializationAttempt::Installed => continue,
                                     PendingResidentMaterializationAttempt::Retry(request) => {
                                         task.pending_resident_materialization.set(Some(request));
@@ -11242,7 +11262,9 @@ impl Scheduler {
                     )));
                     #[cfg(feature = "scoped-transaction-jit")]
                     retiring_completed_source.set(
-                        completed_source.take().and_then(|(source, ready_only)| (!ready_only).then_some(source)),
+                        completed_source
+                            .take()
+                            .and_then(|(source, ready_only)| (!ready_only).then_some(source)),
                     );
                     restore_origin.set(true);
                     return (RunResult::Yielded(erl_pid), post_effect);

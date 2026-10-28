@@ -872,8 +872,12 @@ struct SelectedArtifactOwner {
 }
 impl SelectedArtifactOwner {
     #[cfg(feature = "scoped-transaction-jit")]
-    fn transaction_entry(&self) -> Option<crate::safe_artifact_loader::QualifiedTransactionEntry<'_>> {
-        self.text.as_ref()?.transaction_entry(self.transaction_entry.clone()?)
+    fn transaction_entry(
+        &self,
+    ) -> Option<crate::safe_artifact_loader::QualifiedTransactionEntry<'_>> {
+        self.text
+            .as_ref()?
+            .transaction_entry(self.transaction_entry.clone()?)
     }
     fn integer_packet(&self) -> Option<&OwnedIntegerRecursionStatepoints> {
         match self.packet.as_ref()? {
@@ -3665,7 +3669,8 @@ fn finish_selected_product(
     #[cfg(feature = "scoped-transaction-jit")]
     let transaction_entry = match &packet {
         SelectedPacket::Transaction { plan, costs } => Some(
-            artifact.qualify_transaction_extent(plan, costs)
+            artifact
+                .qualify_transaction_extent(plan, costs)
                 .ok_or(NativeTextTerminal::BackendRejected)?,
         ),
         _ => None,
@@ -3931,6 +3936,15 @@ mod tests {
         not(miri)
     ))]
     mod transaction_observer;
+
+    #[cfg(all(
+        feature = "scoped-transaction-jit",
+        feature = "test-observability",
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri)
+    ))]
+    mod transaction_step_cap;
 
     use std::collections::{BTreeMap, BTreeSet};
     use std::num::{NonZeroU64, NonZeroUsize};
