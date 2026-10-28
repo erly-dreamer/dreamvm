@@ -258,8 +258,7 @@ fn code_reload_interrupts_real_send_without_replay() {
     observer_change_interrupts_real_send_without_replay(ObserverChange::Reload);
 }
 
-#[test]
-fn frontier_panic_retires_resource_payload_after_dispatch() {
+fn transaction_panic_control(after_pending: bool) {
     use crate::execution_word_lowering::term_invocation::transaction_observation;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -391,17 +390,41 @@ fn frontier_panic_retires_resource_payload_after_dispatch() {
         "transaction_panic_payload",
     );
     transaction_observation::clear();
-    transaction_observation::panic_on_frontier(fingerprint, ordinal, Box::new(resource));
+    if after_pending {
+        transaction_observation::panic_after_pending_once(fingerprint, ordinal, Box::new(resource));
+    } else {
+        transaction_observation::panic_on_frontier(fingerprint, ordinal, Box::new(resource));
+    }
+    let mut forced = false;
     for _ in 0..10000 {
-        let _ = scheduler.run_one();
+        if after_pending {
+            let (_, requested) =
+                dreamvm_interp::with_forced_selected_send_request(send, || scheduler.run_one());
+            forced |= requested;
+        } else {
+            let _ = scheduler.run_one();
+        }
         if drops.load(Ordering::SeqCst) != 0 && !scheduler.test_contains_resident(&pid) {
             break;
         }
     }
-    assert!(
-        !transaction_observation::panic_frontier_is_armed(),
-        "the actual generated send frontier consumed the panic hook"
-    );
+    if after_pending {
+        assert!(
+            !transaction_observation::pending_panic_is_armed(),
+            "the actual pending send consumed the panic hook"
+        );
+        assert!(forced, "the original selected send request was seated");
+        assert_eq!(
+            transaction_observation::displaced_pending(),
+            1,
+            "the pending owner accompanies the panic"
+        );
+    } else {
+        assert!(
+            !transaction_observation::panic_frontier_is_armed(),
+            "the generated send frontier consumed the panic hook"
+        );
+    }
     assert_eq!(
         drops.load(Ordering::SeqCst),
         1,
@@ -433,184 +456,11 @@ fn frontier_panic_retires_resource_payload_after_dispatch() {
 }
 
 #[test]
+fn frontier_panic_retires_resource_payload_after_dispatch() {
+    transaction_panic_control(false);
+}
+
+#[test]
 fn pending_escape_survives_postsettlement_panic() {
-    use crate::execution_word_lowering::term_invocation::transaction_observation;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-    struct ResourceDrop {
-        drops: Arc<AtomicUsize>,
-        process_context_present: Arc<AtomicBool>,
-    }
-    impl Drop for ResourceDrop {
-        fn drop(&mut self) {
-            self.process_context_present.store(
-                dreamvm_resources::ResourceOwner::current().is_ok(),
-                Ordering::SeqCst,
-            );
-            self.drops.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-    impl dreamvm_term::ErasedResource for ResourceDrop {
-        fn is_closed(&self) -> bool {
-            false
-        }
-        fn force_close(&self) {}
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-    }
-
-    let bifs = dreamvm::build_bif_table();
-    let plan = production_plan(&bifs);
-    let module = lowered_fixture_module("soak_mailbox", &bifs);
-    let caller = lowered_fixture_module("fun_call_test", &bifs);
-    let function = module
-        .functions
-        .iter()
-        .find(|function| {
-            function.arity == 3
-                && module
-                    .atom(function.name)
-                    .is_some_and(|name| name.as_str() == "producer")
-        })
-        .expect("real producer function");
-    let source_plan = dreamvm_native_statepoint::prepare_transaction_plan(&module, function)
-        .expect("producer source plan");
-    let send = source_plan
-        .sites()
-        .iter()
-        .find(|site| {
-            matches!(
-                &module.instructions[site.source.offset.index()],
-                dreamvm_ir::Instruction::Send
-            )
-        })
-        .expect("real producer send")
-        .source;
-    let ordinal = source_plan.ordinal(send).expect("original send ordinal");
-    let fingerprint = *source_plan.fingerprint();
-    let head = source_plan.sites()[source_plan.entry() as usize]
-        .source
-        .offset
-        .index();
-    let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
-    let service = provider.upgrade().expect("original native service");
-    let waiter = pending(service.request_transaction_head(
-        &module,
-        head,
-        3,
-        &bifs,
-        declaration(plan.limits()),
-    ));
-    assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
-    drop(waiter);
-    drop(service);
-    let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
-        std::iter::empty::<(String, String)>(),
-    ));
-    let mut scheduler = Scheduler::with_environment_and_native_code_service(
-        dreamvm_atom_table::AtomTable::default(),
-        bifs,
-        environment,
-        construction,
-    )
-    .expect("real scheduler");
-    let receiver = scheduler.test_admit_resident(Default::default());
-    assert!(scheduler.test_deliver_owned_message(
-        &receiver,
-        dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("prior_message")),
-    ));
-    let producer = scheduler
-        .activate_portable_module(module)
-        .expect("producer publication");
-    let caller = scheduler
-        .activate_portable_module(caller)
-        .expect("real apply caller");
-    let apply = scheduler
-        .atom_table()
-        .intern("apply_sequence")
-        .expect("apply atom");
-    let entry = scheduler
-        .prepare_selected_direct_entry(
-            apply,
-            &[
-                Term::Export(erly_etf::Export {
-                    module: erly_symbols::Atom::known("soak_mailbox"),
-                    function: erly_symbols::Atom::known("producer"),
-                    arity: 3,
-                }),
-                Term::List {
-                    elements: vec![
-                        Term::Integer(7),
-                        Term::Integer(1),
-                        Term::Pid(receiver.to_erly()),
-                    ],
-                    tail: Box::new(Term::Nil),
-                },
-                Term::SmallInteger(1),
-            ],
-        )
-        .expect("real apply entry");
-    let pid = scheduler
-        .try_spawn_activated_boot_driver(caller, entry)
-        .expect("real producer caller");
-    drop(producer);
-    let drops = Arc::new(AtomicUsize::new(0));
-    let process_context_present = Arc::new(AtomicBool::new(true));
-    let resource = dreamvm_term::ResourceRef::from_erased(
-        Arc::new(ResourceDrop {
-            drops: Arc::clone(&drops),
-            process_context_present: Arc::clone(&process_context_present),
-        }),
-        "transaction_panic_payload",
-    );
-    transaction_observation::clear();
-    transaction_observation::panic_after_pending_once(fingerprint, ordinal, Box::new(resource));
-    let mut forced = false;
-    for _ in 0..10000 {
-        let (_, requested) =
-            dreamvm_interp::with_forced_selected_send_request(send, || scheduler.run_one());
-        forced |= requested;
-        if drops.load(Ordering::SeqCst) != 0 && !scheduler.test_contains_resident(&pid) {
-            break;
-        }
-    }
-    assert!(
-        !transaction_observation::pending_panic_is_armed(),
-        "the actual pending send consumed the panic hook"
-    );
-    assert!(forced, "the original selected send request was seated");
-    assert_eq!(
-        transaction_observation::displaced_pending(),
-        1,
-        "the pending owner accompanies the panic"
-    );
-    assert_eq!(
-        drops.load(Ordering::SeqCst),
-        1,
-        "original panic payload retires once"
-    );
-    assert!(
-        !process_context_present.load(Ordering::SeqCst),
-        "resource retirement follows cleared process context"
-    );
-    assert!(
-        !scheduler.test_contains_resident(&pid),
-        "the incident closes the exact actor"
-    );
-    let message = scheduler
-        .test_take_mailbox_message(&receiver)
-        .expect("mailbox read")
-        .expect("message published before the fault");
-    assert_eq!(
-        dreamvm_etf::owned_to_etf(message).expect("message decode"),
-        Term::Atom(erly_symbols::Atom::known("prior_message"))
-    );
-    assert!(
-        scheduler
-            .test_take_mailbox_message(&receiver)
-            .expect("mailbox read")
-            .is_none(),
-        "the faulting send did not publish or replay"
-    );
+    transaction_panic_control(true);
 }
