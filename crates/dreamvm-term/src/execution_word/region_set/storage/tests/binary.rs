@@ -545,13 +545,18 @@ fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
     assert_eq!(owner_projection_state(&owner), before);
     assert_eq!(domain.vm.retained_node_identity_count(&node), 0);
     let mut refused = make_plan();
-    refused.root = usize::MAX;
-    match owner.try_install_prepared_term_tail(&domain.lease, &roots, &mut refused, base) {
+    prepared_graph_mut(&mut refused).root = usize::MAX;
+    match owner.try_install_prepared_term_tail(
+        &domain.lease,
+        &roots,
+        prepared_graph_mut(&mut refused),
+        base,
+    ) {
         Err(error) => assert_eq!(error, RegionSetTermBuildRejection::InvalidBuiltTerm),
         Ok(_) => panic!("the malformed result ordinal must refuse before publication"),
     }
     assert_eq!(owner_projection_state(&owner), before);
-    let borrowed_magic = refused
+    let borrowed_magic = prepared_graph(&refused)
         .nodes
         .iter()
         .find_map(|node| match node {
@@ -951,7 +956,7 @@ fn active_writable_build_publishes_one_epoch_qualified_empty_lease() {
         .unwrap();
         let before = owner_projection_state(&owner);
         let before_identity = owner.owner_identity().unwrap();
-        let expected_backing = match &plan.nodes[0] {
+        let expected_backing = match &prepared_graph(&plan).nodes[0] {
             TermBuildNode::Binary {
                 payload: Some(TermBuildBinaryPayload::Leased(lease)),
                 ..
@@ -975,7 +980,7 @@ fn active_writable_build_publishes_one_epoch_qualified_empty_lease() {
             };
             assert_eq!(rejection, RegionSetTermBuildRejection::Capacity);
             assert_eq!(owner_projection_state(&owner), before);
-            match &plan.nodes[0] {
+            match &prepared_graph(&plan).nodes[0] {
                 TermBuildNode::Binary {
                     payload: Some(TermBuildBinaryPayload::Leased(lease)),
                     ..
@@ -1010,7 +1015,7 @@ fn active_writable_build_publishes_one_epoch_qualified_empty_lease() {
                 }
             };
             assert_eq!(owner_projection_state(&owner), before);
-            match &plan.nodes[0] {
+            match &prepared_graph(&plan).nodes[0] {
                 TermBuildNode::Binary {
                     payload: Some(TermBuildBinaryPayload::Leased(lease)),
                     ..

@@ -362,13 +362,13 @@ fn term_build_recipe_transfer_preserves_storage_and_qualified_root_roles() {
         builder.select_result(tuple)
     })
     .unwrap();
-    let values = plan.values.as_ptr() as usize;
-    let nodes = plan.nodes.as_ptr() as usize;
+    let values = semantic_graph(&plan).values.as_ptr() as usize;
+    let nodes = semantic_graph(&plan).nodes.as_ptr() as usize;
     let transfer = plan.into_transfer();
     let transfer = std::thread::spawn(move || {
         let plan = transfer.restore();
-        assert_eq!(plan.values.as_ptr() as usize, values);
-        assert_eq!(plan.nodes.as_ptr() as usize, nodes);
+        assert_eq!(semantic_graph(&plan).values.as_ptr() as usize, values);
+        assert_eq!(semantic_graph(&plan).nodes.as_ptr() as usize, nodes);
         plan.into_transfer()
     })
     .join()

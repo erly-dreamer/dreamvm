@@ -1449,7 +1449,7 @@ fn retained_binary_range_preserves_captured_backing_and_checked_copy_policy() {
         bit_start,
         payload: Some(TermBuildBinaryPayload::Leased(descriptor)),
         ..
-    } = &plan.nodes[0]
+    } = &semantic_graph(&plan).nodes[0]
     else {
         panic!("captured binary must retain its source");
     };
@@ -1457,14 +1457,14 @@ fn retained_binary_range_preserves_captured_backing_and_checked_copy_policy() {
     assert_eq!(descriptor.owner.retained_byte_charge(), 160);
     assert_eq!(&descriptor.owner.accessible_bytes()[2..6], &[2, 3, 4, 5]);
     assert!(matches!(
-        &plan.nodes[1],
+        &semantic_graph(&plan).nodes[1],
         TermBuildNode::Binary {
             payload: Some(TermBuildBinaryPayload::Inline(_)),
             ..
         }
     ));
     assert!(matches!(
-        &plan.nodes[2],
+        &semantic_graph(&plan).nodes[2],
         TermBuildNode::Binary {
             payload: Some(TermBuildBinaryPayload::Leased(_)),
             ..
@@ -1473,7 +1473,7 @@ fn retained_binary_range_preserves_captured_backing_and_checked_copy_policy() {
     let TermBuildNode::Binary {
         payload: Some(TermBuildBinaryPayload::Inline(bytes)),
         ..
-    } = &plan.nodes[3]
+    } = &semantic_graph(&plan).nodes[3]
     else {
         panic!("constructed small subbinary must stay inline");
     };
@@ -1483,7 +1483,7 @@ fn retained_binary_range_preserves_captured_backing_and_checked_copy_policy() {
         bit_len,
         payload: Some(TermBuildBinaryPayload::Leased(descriptor)),
         ..
-    } = &plan.nodes[4]
+    } = &semantic_graph(&plan).nodes[4]
     else {
         panic!("small driver window must retain its original lease");
     };
@@ -1520,7 +1520,7 @@ fn retained_binary_range_keeps_small_native_source_until_plan_retirement() {
         bit_len,
         payload: Some(TermBuildBinaryPayload::Leased(descriptor)),
         ..
-    } = &independent.nodes[0]
+    } = &semantic_graph(&independent).nodes[0]
     else {
         panic!("driver destination keeps an independent native lease");
     };
@@ -1543,7 +1543,7 @@ fn retained_binary_range_keeps_small_native_source_until_plan_retirement() {
     drop(range);
     drop(checked);
     assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 0);
-    let source_pointer = match &original.nodes[0] {
+    let source_pointer = match &semantic_graph(&original).nodes[0] {
         TermBuildNode::Binary {
             payload: Some(TermBuildBinaryPayload::Leased(descriptor)),
             ..
@@ -1583,7 +1583,7 @@ fn retained_binary_range_keeps_small_native_source_until_plan_retirement() {
     let TermBuildNode::Binary {
         payload: Some(TermBuildBinaryPayload::Leased(descriptor)),
         ..
-    } = &original.nodes[0]
+    } = &semantic_graph(&original).nodes[0]
     else {
         panic!("refusal returns the original native source");
     };
@@ -1594,7 +1594,7 @@ fn retained_binary_range_keeps_small_native_source_until_plan_retirement() {
     drop(independent);
     assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(matches!(
-        &copied.nodes[0],
+        &semantic_graph(&copied).nodes[0],
         TermBuildNode::Binary {
             payload: Some(TermBuildBinaryPayload::Inline(_)),
             ..

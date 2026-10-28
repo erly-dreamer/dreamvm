@@ -661,8 +661,11 @@ fn direct_term_builder_normalizes_bigint_into_one_cold_descriptor() {
         TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
     )
     .unwrap();
-    let original_limbs = match &plan.nodes[0] {
-        TermBuildNode::BigInt { limbs, .. } => limbs.as_ptr(),
+    let original_limbs = match &plan.recipe {
+        PreparedTermBuildRecipe::Leaf(PreparedTermBuildLeaf {
+            value: PreparedTermBuildLeafValue::Cold(TermBuildColdLeaf::BigInt { limbs, .. }),
+            ..
+        }) => limbs.as_ptr(),
         _ => panic!("the normalized integer retains its magnitude"),
     };
     let before = owner_projection_state(&owner);
@@ -793,7 +796,7 @@ fn fitting_bigint_limbs_survive_late_refusal_and_move_with_mixed_payloads() {
         TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
     )
     .unwrap();
-    let original_limbs = match &plan.nodes[0] {
+    let original_limbs = match &prepared_graph(&plan).nodes[0] {
         TermBuildNode::BigInt { limbs, .. } => limbs.as_ptr(),
         _ => panic!("the first prepared node is the large integer"),
     };
@@ -812,7 +815,7 @@ fn fitting_bigint_limbs_survive_late_refusal_and_move_with_mixed_payloads() {
         owner.try_install_prepared_term_tail(
             &domain.lease,
             &[],
-            &mut plan,
+            prepared_graph_mut(&mut plan),
             RegionSetFragmentInstallVHeapBase {
                 young_binary_words: usize::MAX,
                 old_binary_words: 0
@@ -821,7 +824,7 @@ fn fitting_bigint_limbs_survive_late_refusal_and_move_with_mixed_payloads() {
         Err(RegionSetTermBuildRejection::Capacity)
     ));
     assert_eq!(owner_projection_state(&owner), before);
-    match &plan.nodes[0] {
+    match &prepared_graph(&plan).nodes[0] {
         TermBuildNode::BigInt { sign, limbs } => {
             assert_eq!(*sign, ResidentBigIntSign::Negative);
             assert_eq!(limbs.as_ptr(), original_limbs);
@@ -838,7 +841,7 @@ fn fitting_bigint_limbs_survive_late_refusal_and_move_with_mixed_payloads() {
         .try_install_prepared_term_tail(
             &domain.lease,
             &[],
-            &mut plan,
+            prepared_graph_mut(&mut plan),
             RegionSetFragmentInstallVHeapBase::default(),
         )
         .unwrap()
@@ -3961,8 +3964,8 @@ fn binary_context_cursor_build_reuses_source_view_without_mutating_aliases() {
             builder.select_result(context)
         })
         .unwrap();
-        assert_eq!(recipe.direct_words, 0);
-        assert_eq!(recipe.cold_descriptors, 1);
+        assert_eq!(semantic_graph(&recipe).direct_words, 0);
+        assert_eq!(semantic_graph(&recipe).cold_descriptors, 1);
         // The retry copy carries the same immutable source expectation.
         let recipe = recipe.try_duplicate_for_recoverable_preparation().unwrap();
         let plan = recipe

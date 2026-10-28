@@ -1450,18 +1450,18 @@ fn projected_tuple_fields_preserve_order_aliases_and_single_projection() {
             })
             .unwrap();
         assert_eq!(projected.get(), count);
-        assert_eq!(builder.nodes.len(), usize::from(count != 0));
+        assert_eq!(builder_counts(&builder).1, usize::from(count != 0));
         if count == 0 {
             assert!(matches!(
-                builder.values[tuple.value],
+                builder_graph(&builder).values[tuple.value],
                 TermBuildValue::EmptyTuple
             ));
             continue;
         }
-        let TermBuildValue::Node(node) = &builder.values[tuple.value] else {
+        let TermBuildValue::Node(node) = &builder_graph(&builder).values[tuple.value] else {
             panic!("projected tuple retains the ordinary node recipe");
         };
-        let TermBuildNode::Tuple { fields: stored } = &builder.nodes[*node] else {
+        let TermBuildNode::Tuple { fields: stored } = &builder_graph(&builder).nodes[*node] else {
             panic!("tuple node");
         };
         assert_eq!(
@@ -1504,11 +1504,11 @@ fn projected_map_checks_fixed_keys_before_values_and_preserves_refusal_order() {
             })
             .unwrap();
         assert_eq!(projected.get(), count);
-        assert_eq!(builder.nodes.len(), 1);
-        let TermBuildValue::Node(node) = &builder.values[map.value] else {
+        assert_eq!(builder_counts(&builder).1, 1);
+        let TermBuildValue::Node(node) = &builder_graph(&builder).values[map.value] else {
             panic!("projected map retains the ordinary node recipe");
         };
-        let children = match &builder.nodes[*node] {
+        let children = match &builder_graph(&builder).nodes[*node] {
             TermBuildNode::FlatMap {
                 pair_count,
                 children,
@@ -1525,7 +1525,7 @@ fn projected_map_checks_fixed_keys_before_values_and_preserves_refusal_order() {
         };
         assert_eq!(children.len(), count * 2);
         for (pair, stored) in pairs.iter().zip(children.chunks_exact(2)) {
-            let TermBuildValue::Atom(key) = &builder.values[stored[0]] else {
+            let TermBuildValue::Atom(key) = &builder_graph(&builder).values[stored[0]] else {
                 panic!("original fixed atom key");
             };
             assert_eq!(key, &pair.0);
@@ -1536,7 +1536,7 @@ fn projected_map_checks_fixed_keys_before_values_and_preserves_refusal_order() {
     for keys in [["b", "b"], ["b", "a"]] {
         let mut builder = TermBuilder::new(0);
         let original = builder.small(17).unwrap();
-        let before = (builder.values.len(), builder.nodes.len());
+        let before = (builder_counts(&builder).0, builder_counts(&builder).1);
         let pairs = keys.map(|key| {
             (
                 Atom::known(key),
@@ -1556,7 +1556,10 @@ fn projected_map_checks_fixed_keys_before_values_and_preserves_refusal_order() {
             .expect("noncanonical keys must refuse");
         assert_eq!(rejection, RegionSetTermBuildRejection::FlatMapKeyOrder);
         assert_eq!(projected.get(), 0);
-        assert_eq!((builder.values.len(), builder.nodes.len()), before);
+        assert_eq!(
+            (builder_counts(&builder).0, builder_counts(&builder).1),
+            before
+        );
     }
 
     // Malformed private ordinals exercise handle validation, without
@@ -1572,8 +1575,8 @@ fn projected_map_checks_fixed_keys_before_values_and_preserves_refusal_order() {
             .expect("invalid field must refuse"),
         RegionSetTermBuildRejection::InvalidBuiltTerm
     );
-    assert_eq!(builder.values.len(), 1);
-    assert!(builder.nodes.is_empty());
+    assert_eq!(builder_counts(&builder).0, 1);
+    assert!(builder_counts(&builder).1 == 0);
     let pairs = [(Atom::known("a"), original), (Atom::known("b"), invalid)];
     let projected = std::cell::Cell::new(0);
     assert_eq!(
@@ -1588,13 +1591,15 @@ fn projected_map_checks_fixed_keys_before_values_and_preserves_refusal_order() {
     );
     assert_eq!(projected.get(), 2);
     assert_eq!(
-        builder.values.len(),
+        builder_counts(&builder).0,
         2,
         "first valid key is staged before second value refuses"
     );
-    assert!(matches!(&builder.values[1], TermBuildValue::Atom(key) if key == &pairs[0].0));
     assert!(
-        builder.nodes.is_empty(),
+        matches!(&builder_graph(&builder).values[1], TermBuildValue::Atom(key) if key == &pairs[0].0)
+    );
+    assert!(
+        builder_counts(&builder).1 == 0,
         "no map node publishes after value refusal"
     );
 }
@@ -8922,7 +8927,7 @@ fn incoming_cold_message_duplicates_integer_edges_and_uses_complete_fit() {
         builder.select_result(result)
     })
     .unwrap();
-    let original_values = source_recipe.values.as_ptr();
+    let original_values = semantic_graph(&source_recipe).values.as_ptr();
     let inputs = vec![owned.clone()];
     for (message, free, expected) in [
         (false, None, 15),
@@ -8979,7 +8984,10 @@ fn incoming_cold_message_duplicates_integer_edges_and_uses_complete_fit() {
             })
             .unwrap();
         receiver.close();
-        assert_eq!(source_recipe.values.as_ptr(), original_values);
+        assert_eq!(
+            semantic_graph(&source_recipe).values.as_ptr(),
+            original_values
+        );
         assert_eq!(owner_projection_state(&sender), before);
     }
     let overflowing = PreparedTermBuildPlan::build(1, |builder, roots| {
@@ -8995,7 +9003,10 @@ fn incoming_cold_message_duplicates_integer_edges_and_uses_complete_fit() {
         Err(RegionSetTermBuildRejection::Capacity)
     ));
     assert_eq!(owner_projection_state(&sender), before);
-    assert_eq!(source_recipe.values.as_ptr(), original_values);
+    assert_eq!(
+        semantic_graph(&source_recipe).values.as_ptr(),
+        original_values
+    );
     // The original builder rejects dead nodes, so no unused exponential DAG
     // can precede a tiny selected result in a sealed recipe.
     let dead = PreparedTermBuildPlan::build(0, |builder, _| {
@@ -11164,7 +11175,7 @@ fn imported_mixed_cold_shells_keep_extent_and_refusal_across_copy_purposes() {
     // Root tuple, magic and resource shells, boxed numeric values, native
     // record instance and definition, and local fun with its environment.
     let expected_words = 7 + 3 + 3 + 2 + 3 + 12 + 4;
-    assert_eq!(plan.allocation_words, expected_words);
+    assert_eq!(semantic_graph(&plan).allocation_words, expected_words);
     let prepared = plan
         .prepare_same_vm_process_term_build_with_transient_pins(
             |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),

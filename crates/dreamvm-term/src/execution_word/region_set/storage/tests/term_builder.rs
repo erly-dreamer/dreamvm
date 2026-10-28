@@ -46,8 +46,26 @@ fn checked_plan_heap_words_include_aliased_boxes_and_reject_partial_families() {
     .unwrap();
     // A boxed float occupies a header and one double (two heap words), but the
     // plan still refuses to authorize capacity for the family as complete.
-    assert_eq!(partial.allocation_words, 2);
     assert_eq!(partial.complete_heap_words(), None);
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let resolved = partial
+        .prepare_same_vm_process_term_build_with_transient_pins(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            0,
+            0,
+        )
+        .unwrap();
+    let built = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            resolved,
+        )
+        .unwrap();
+    assert_eq!(built.allocation_words, 2);
+    owner.close();
 }
 
 #[test]
@@ -1814,10 +1832,23 @@ fn bounded_cons_builder_grows_once_then_preserves_unselected_root_coordinates() 
             TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
         )
         .unwrap();
-    assert!(scalar.nodes.is_empty());
-    assert_eq!(scalar.direct_words, 0);
-    assert_eq!(scalar.cold_descriptors, 0);
     let domain = Domain::new();
+    let mut scalar_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let scalar_commit = scalar_owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            scalar,
+        )
+        .unwrap();
+    assert_eq!(scalar_commit.constructed_objects, 0);
+    assert_eq!(scalar_commit.constructed_words, 0);
+    assert_eq!(
+        scalar_commit.exported_root,
+        ExecutionWord::small(17).unwrap()
+    );
+    scalar_owner.close();
     let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
     let young = owner
         .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
@@ -1922,11 +1953,11 @@ fn bounded_cons_builder_grows_once_then_preserves_unselected_root_coordinates() 
     let before_tuple = owner.root_scan_identity(&domain.lease).unwrap();
     let before_state = owner_projection_state(&owner);
     let mut malformed = tuple_plan();
-    let field = match &malformed.nodes[0] {
+    let field = match &prepared_graph(&malformed).nodes[0] {
         TermBuildNode::Tuple { fields } => fields[0],
         _ => unreachable!(),
     };
-    malformed.values[field] = PreparedTermBuildValue::ExistingRoot(9);
+    prepared_graph_mut(&mut malformed).values[field] = PreparedTermBuildValue::ExistingRoot(9);
     assert!(
         owner
             .install_prepared_term_build(
@@ -2318,7 +2349,15 @@ fn direct_term_builder_rewrites_complete_roots_and_links_existing_values_atomica
         _ => panic!("binary accounting overflow must preserve the cohort plan"),
     };
     assert!(before.same_publication(&fitting_owner.root_scan_identity(&domain.lease).unwrap()));
-    assert_eq!(retained.cohort_outputs.as_ref().unwrap().values.len(), 3);
+    assert_eq!(
+        prepared_graph(&retained)
+            .cohort_outputs
+            .as_ref()
+            .unwrap()
+            .values
+            .len(),
+        3
+    );
     let retried = match fitting_owner.try_install_prepared_term_tail_build(
         &domain.lease,
         &[pin],
@@ -3782,13 +3821,14 @@ fn canonical_map_orders_exact_numeric_keys_and_collapses_last_duplicate() {
     })
     .unwrap();
 
-    let TermBuildValue::Node(map_node) = plan.values[plan.root] else {
+    let TermBuildValue::Node(map_node) = semantic_graph(&plan).values[semantic_graph(&plan).root]
+    else {
         panic!("the selected result must be the canonical map node");
     };
     let TermBuildNode::FlatMap {
         pair_count,
         children,
-    } = &plan.nodes[map_node]
+    } = &semantic_graph(&plan).nodes[map_node]
     else {
         panic!("the canonical map must retain the flat-map descriptor family");
     };
@@ -3796,10 +3836,10 @@ fn canonical_map_orders_exact_numeric_keys_and_collapses_last_duplicate() {
     let key_kinds: Vec<_> = children
         .iter()
         .step_by(2)
-        .map(|value| match &plan.values[*value] {
+        .map(|value| match &semantic_graph(&plan).values[*value] {
             TermBuildValue::Small(value) => format!("small:{value}"),
             TermBuildValue::Atom(atom) => format!("atom:{}", atom.as_str()),
-            TermBuildValue::Node(node) => match plan.nodes[*node] {
+            TermBuildValue::Node(node) => match semantic_graph(&plan).nodes[*node] {
                 TermBuildNode::Float { bits } => format!("float:{bits:016x}"),
                 _ => "node".to_owned(),
             },
@@ -3818,7 +3858,7 @@ fn canonical_map_orders_exact_numeric_keys_and_collapses_last_duplicate() {
         ]
     );
     assert!(matches!(
-        plan.values[children[11]],
+        semantic_graph(&plan).values[children[11]],
         TermBuildValue::Small(50)
     ));
 
@@ -3971,19 +4011,20 @@ fn selected_term_build_session_yields_inside_canonical_map_comparisons() {
     }
     assert!(paused_inside_comparison);
     let plan = session.finish().unwrap();
-    let TermBuildValue::Node(map_node) = plan.values[plan.root] else {
+    let TermBuildValue::Node(map_node) = semantic_graph(&plan).values[semantic_graph(&plan).root]
+    else {
         panic!("selected plan must hold a canonical map");
     };
     let TermBuildNode::FlatMap {
         pair_count,
         children,
-    } = &plan.nodes[map_node]
+    } = &semantic_graph(&plan).nodes[map_node]
     else {
         panic!("selected plan must hold a flat map");
     };
     assert_eq!(*pair_count, 6);
     assert!(matches!(
-        plan.values[children[11]],
+        semantic_graph(&plan).values[children[11]],
         TermBuildValue::Small(50)
     ));
 }
@@ -4094,20 +4135,24 @@ fn destination_ordered_root_map_seals_exact_order_and_conserves_builder_on_alloc
         builder.select_result(map)
     })
     .unwrap();
-    let TermBuildValue::Node(map_node) = plan.values[plan.root] else {
+    let TermBuildValue::Node(map_node) = semantic_graph(&plan).values[semantic_graph(&plan).root]
+    else {
         panic!("the selected result must be the destination-ordered map")
     };
     let TermBuildNode::FlatMap {
         pair_count,
         children,
-    } = &plan.nodes[map_node]
+    } = &semantic_graph(&plan).nodes[map_node]
     else {
         panic!("the selected result must use the flat-map descriptor")
     };
     assert_eq!(*pair_count, 2);
-    assert!(matches!(plan.values[children[0]], TermBuildValue::Small(1)));
     assert!(matches!(
-        plan.values[children[1]],
+        semantic_graph(&plan).values[children[0]],
+        TermBuildValue::Small(1)
+    ));
+    assert!(matches!(
+        semantic_graph(&plan).values[children[1]],
         TermBuildValue::Atom(ref atom) if atom.as_str() == "a"
     ));
 
@@ -5099,7 +5144,7 @@ fn gap_register_row_99_call_memory_allocation_quantities() {
         builder.select_result(map)
     })
     .unwrap();
-    assert_eq!(empty_map_plan.allocation_words, 3);
+    assert_eq!(semantic_graph(&empty_map_plan).allocation_words, 3);
 
     let single_map_plan = PreparedTermBuildPlan::build(0, |builder, _| {
         let k = builder.atom(Atom::from_utf8(b"k").unwrap())?;
@@ -5108,7 +5153,7 @@ fn gap_register_row_99_call_memory_allocation_quantities() {
         builder.select_result(map)
     })
     .unwrap();
-    assert_eq!(single_map_plan.allocation_words, 6);
+    assert_eq!(semantic_graph(&single_map_plan).allocation_words, 6);
 
     let k1 = Atom::from_utf8(b"a").unwrap();
     let k2 = Atom::from_utf8(b"b").unwrap();
@@ -5119,7 +5164,7 @@ fn gap_register_row_99_call_memory_allocation_quantities() {
         builder.select_result(map)
     })
     .unwrap();
-    assert_eq!(two_pair_map_plan.allocation_words, 8);
+    assert_eq!(semantic_graph(&two_pair_map_plan).allocation_words, 8);
 
     // 2. Direct binaries:
     // 0 bytes (0 bits) -> heap_bits_size(0) = 2 words (thing_word + size)
@@ -5128,7 +5173,7 @@ fn gap_register_row_99_call_memory_allocation_quantities() {
         builder.select_result(bin)
     })
     .unwrap();
-    assert_eq!(bin0_plan.allocation_words, 2);
+    assert_eq!(semantic_graph(&bin0_plan).allocation_words, 2);
 
     // 8 bytes (64 bits) -> 2 + 1 = 3 words
     let bin8_plan = PreparedTermBuildPlan::build(0, |builder, _| {
@@ -5136,7 +5181,7 @@ fn gap_register_row_99_call_memory_allocation_quantities() {
         builder.select_result(bin)
     })
     .unwrap();
-    assert_eq!(bin8_plan.allocation_words, 3);
+    assert_eq!(semantic_graph(&bin8_plan).allocation_words, 3);
 
     // 64 bytes (512 bits) -> 2 + 8 = 10 words
     let bin64_plan = PreparedTermBuildPlan::build(0, |builder, _| {
@@ -5144,7 +5189,7 @@ fn gap_register_row_99_call_memory_allocation_quantities() {
         builder.select_result(bin)
     })
     .unwrap();
-    assert_eq!(bin64_plan.allocation_words, 10);
+    assert_eq!(semantic_graph(&bin64_plan).allocation_words, 10);
 
     // 65 bytes (520 bits) -> 8 words (ERL_REFC_BITS_WORDS)
     let bin65_plan = PreparedTermBuildPlan::build(0, |builder, _| {
@@ -5152,7 +5197,7 @@ fn gap_register_row_99_call_memory_allocation_quantities() {
         builder.select_result(bin)
     })
     .unwrap();
-    assert_eq!(bin65_plan.allocation_words, 8);
+    assert_eq!(semantic_graph(&bin65_plan).allocation_words, 8);
 
     // Leased active writable binary (e.g. active_writable_binary(64)) -> 8 words (ERL_REFC_BITS_WORDS)
     let leased_writable_plan = PreparedTermBuildPlan::build(0, |builder, _| {
@@ -5160,7 +5205,7 @@ fn gap_register_row_99_call_memory_allocation_quantities() {
         builder.select_result(bin)
     })
     .unwrap();
-    assert_eq!(leased_writable_plan.allocation_words, 8);
+    assert_eq!(semantic_graph(&leased_writable_plan).allocation_words, 8);
 
     // An independently staged context owns its inline source as well as its
     // five-word context. The original resident root is not part of this plan.
@@ -5201,7 +5246,8 @@ fn gap_register_row_99_call_memory_allocation_quantities() {
     })
     .unwrap();
     assert_eq!(
-        match_plan.allocation_words, 9,
+        semantic_graph(&match_plan).allocation_words,
+        9,
         "the independent inline source and context are both allocated"
     );
 
@@ -5225,7 +5271,7 @@ fn gap_register_row_99_call_memory_allocation_quantities() {
         builder.select_result(fun)
     })
     .unwrap();
-    assert_eq!(local_fun_plan.allocation_words, 4);
+    assert_eq!(semantic_graph(&local_fun_plan).allocation_words, 4);
 
     let ext_fun_plan = PreparedTermBuildPlan::build(0, |builder, _| {
         let fun = builder.external_fun(
@@ -5236,7 +5282,7 @@ fn gap_register_row_99_call_memory_allocation_quantities() {
         builder.select_result(fun)
     })
     .unwrap();
-    assert_eq!(ext_fun_plan.allocation_words, 0);
+    assert_eq!(semantic_graph(&ext_fun_plan).allocation_words, 0);
 
     // 4. Temporary writable binary from placeholder:
     // Inline result: 2 words plus its rounded payload, charged at creation.
@@ -5246,7 +5292,7 @@ fn gap_register_row_99_call_memory_allocation_quantities() {
         builder.select_result(writer)
     })
     .unwrap();
-    assert_eq!(small_writable_plan.allocation_words, 4);
+    assert_eq!(semantic_graph(&small_writable_plan).allocation_words, 4);
 
     // > 64 bytes -> 8 words
     let large_placeholder = OwnedBitstringBytes::try_from_vec(vec![0xbb; 70], 70 * 8).unwrap();
@@ -5255,7 +5301,7 @@ fn gap_register_row_99_call_memory_allocation_quantities() {
         builder.select_result(writer)
     })
     .unwrap();
-    assert_eq!(large_writable_plan.allocation_words, 8);
+    assert_eq!(semantic_graph(&large_writable_plan).allocation_words, 8);
 }
 
 #[test]
@@ -5278,13 +5324,19 @@ fn canonical_large_map_build_hashes_nested_keys_through_its_output_routes() {
     })
     .unwrap();
     assert_eq!(
-        plan.nodes
+        semantic_graph(&plan)
+            .nodes
             .iter()
             .filter(|node| matches!(node, TermBuildNode::HamtMap { .. }))
             .count(),
         2
     );
-    assert!(plan.direct_starts.iter().any(|start| start.is_private()));
+    assert!(
+        semantic_graph(&plan)
+            .direct_starts
+            .iter()
+            .any(|start| start.is_private())
+    );
     let plan = plan
         .prepare_same_vm_process_term_build(
             |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
@@ -5439,11 +5491,19 @@ fn selected_large_map_build_yields_inside_hashes_and_route_placement() {
     }
     assert!(saw_hash && saw_route);
     let plan = session.finish().unwrap();
-    let TermBuildValue::Node(map) = plan.values[plan.root] else {
+    let TermBuildValue::Node(map) = semantic_graph(&plan).values[semantic_graph(&plan).root] else {
         panic!("a map has a node");
     };
-    assert!(matches!(plan.nodes[map], TermBuildNode::HamtMap { .. }));
-    assert!(plan.direct_starts.iter().any(|start| start.is_private()));
+    assert!(matches!(
+        semantic_graph(&plan).nodes[map],
+        TermBuildNode::HamtMap { .. }
+    ));
+    assert!(
+        semantic_graph(&plan)
+            .direct_starts
+            .iter()
+            .any(|start| start.is_private())
+    );
 }
 
 #[test]
@@ -5881,7 +5941,7 @@ fn same_owner_zero_stock_message_values_keep_original_words() {
 }
 
 #[test]
-fn unused_atom_and_root_roles_survive_leaf_promotion_and_transfer() {
+fn unused_atom_and_root_roles_survive_refusal_and_transfer() {
     let domain = Domain::new();
     let pid = domain.vm.mint_pid(47, 9).unwrap();
     let plan = PreparedTermBuildPlan::build(2, |builder, _roots| {
@@ -5970,5 +6030,47 @@ fn unused_atom_and_root_roles_survive_leaf_promotion_and_transfer() {
             .unwrap();
         })
         .unwrap();
+    owner.close();
+}
+
+#[test]
+fn rootless_unused_atom_is_resolved_after_constructing_pid() {
+    let domain = Domain::new();
+    let pid = domain.vm.mint_pid(49, 3).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let _unused = builder.atom(Atom::known("unused_leaf_atom"))?;
+        let selected = builder.pid(pid.clone())?;
+        builder.select_result(selected)
+    })
+    .unwrap();
+    let (plan, rejection) = plan
+        .prepare_same_vm_process_term_build_with_transient_pins_recovering(
+            |_| -> Result<AtomIndex, &'static str> { Err("unused atom refused") },
+            0,
+            0,
+        )
+        .err()
+        .expect("the first atom remains part of the prepared recipe");
+    assert!(matches!(
+        rejection,
+        TermBuildPlanPreparationRejection::AtomResolution("unused atom refused")
+    ));
+    let prepared = plan
+        .prepare_same_vm_process_term_build_with_transient_pins(
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            0,
+            0,
+        )
+        .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let commit = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            prepared,
+        )
+        .unwrap();
+    assert_resident_pid(&owner, commit.exported_root, &pid);
     owner.close();
 }

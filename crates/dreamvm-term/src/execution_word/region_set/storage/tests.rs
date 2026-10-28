@@ -80,6 +80,44 @@ use super::super::super::{
     execution_word_proof,
 };
 use super::*;
+
+fn semantic_graph(plan: &PreparedTermBuildPlan) -> &GraphTermBuildPlan {
+    let TermBuildPlanRecipe::Graph(graph) = &plan.recipe else {
+        panic!("the constructed graph must retain its graph recipe");
+    };
+    graph
+}
+
+fn prepared_graph(plan: &PreparedTermBuild) -> &PreparedGraphTermBuild {
+    let PreparedTermBuildRecipe::Graph(graph) = &plan.recipe else {
+        panic!("the constructed graph must retain its prepared graph recipe");
+    };
+    graph
+}
+
+fn prepared_graph_mut(plan: &mut PreparedTermBuild) -> &mut PreparedGraphTermBuild {
+    let PreparedTermBuildRecipe::Graph(graph) = &mut plan.recipe else {
+        panic!("the constructed graph must retain its prepared graph recipe");
+    };
+    graph
+}
+
+fn builder_graph<'a, 'build>(builder: &'a TermBuilder<'build>) -> &'a GraphTermBuilder<'build> {
+    let TermBuilderState::Graph(graph) = &builder.state else {
+        panic!("the constructed graph must retain its builder graph");
+    };
+    graph
+}
+
+fn builder_counts(builder: &TermBuilder<'_>) -> (usize, usize) {
+    match &builder.state {
+        TermBuilderState::Empty { .. } => (0, 0),
+        TermBuilderState::Leaf { plan, .. } => {
+            (1, usize::from(matches!(&plan.leaf, TermBuildLeaf::Cold(_))))
+        }
+        TermBuilderState::Graph(graph) => (graph.values.len(), graph.nodes.len()),
+    }
+}
 use crate::atom_registry;
 use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
 use crate::otp_hamt::MapKeyHash64;

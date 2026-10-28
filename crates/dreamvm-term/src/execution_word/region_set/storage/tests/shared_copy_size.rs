@@ -441,8 +441,6 @@ fn canonical_empty_tuple_builder_clone_and_gc_have_zero_destination_extents() {
         0,
     )
     .unwrap();
-    assert_eq!(prepared.direct_words, 0);
-    assert!(prepared.nodes.is_empty());
     let root = owner
         .install_prepared_term_build(
             &domain.lease,
