@@ -392,6 +392,8 @@ enum SelectedClassicPostlease {
 #[allow(clippy::large_enum_variant)]
 enum PendingResidentMaterializationAttempt {
     Installed,
+    #[cfg(feature = "scoped-transaction-jit")]
+    BeamSendContinue,
     CallbackTrapInstalled,
     MailboxAwaitStarted,
     BeamYield,
@@ -3146,8 +3148,13 @@ fn settle_running_pending_send<'scope>(
         }
         crate::process_kernel::RunningResidentSendSettlement::Installed(
             crate::task::PendingResidentSendOutcome::BeamContinue,
-        )
-        | crate::process_kernel::RunningResidentSendSettlement::Installed(
+        ) => {
+            #[cfg(feature = "scoped-transaction-jit")]
+            { PendingResidentMaterializationAttempt::BeamSendContinue }
+            #[cfg(not(feature = "scoped-transaction-jit"))]
+            { PendingResidentMaterializationAttempt::Installed }
+        }
+        crate::process_kernel::RunningResidentSendSettlement::Installed(
             crate::task::PendingResidentSendOutcome::RuntimeDebuggerContinue,
         ) => PendingResidentMaterializationAttempt::Installed,
         crate::process_kernel::RunningResidentSendSettlement::Installed(
@@ -7760,6 +7767,8 @@ impl Scheduler {
                         .is_some_and(|pending| pending.selected_native_fiber_wait);
 
                 let mut saved_gc_state = None;
+                #[cfg(feature = "scoped-transaction-jit")]
+                let completed_source = std::cell::Cell::new(None);
                 let slot_steps = std::cell::Cell::new(resuming_slot.as_ref().map_or(0, |state| state.4));
                 let (result, wakeups, signal_wakeups, slot_elapsed) = if let Some(pending) =
                     gc_retry_seat.as_mut().expect("an admitted GC seat")[0]
@@ -7940,6 +7949,13 @@ impl Scheduler {
                                 operand_materialization_elapsed += elapsed;
                             }
                             match attempt {
+                                #[cfg(feature = "scoped-transaction-jit")]
+                                PendingResidentMaterializationAttempt::BeamSendContinue => {
+                                    if !active_kernel.process().is_gc_desired(&heap_scope.observation(), task.interp.stack_words) {
+                                        completed_source.set(task.interp.completed_transaction_source());
+                                    }
+                                    continue;
+                                }
                                 PendingResidentMaterializationAttempt::Installed => {
                                     if lifecycle_completion {
                                         finish_slot!(RunResult::Yielded(erl_pid));
@@ -8943,6 +8959,10 @@ impl Scheduler {
                                                     )
                                                     .with_slot_steps(slot_steps.get())
                                                         .with_persistent_term_release_dependency(literal_dependency_generation);
+                                                    #[cfg(feature = "scoped-transaction-jit")]
+                                                    if let Some(source) = completed_source.take() {
+                                                        dispatcher.prepare_completed_transaction_source(source);
+                                                    }
                                                     #[cfg(all(feature = "beam", feature = "test-observability"))]
                                                     crate::effect_counters::record_dispatcher_run();
                                                     let dispatch_result = run_dispatcher_with_native_term_entry(
@@ -8987,6 +9007,10 @@ impl Scheduler {
                                             )
                                             .with_slot_steps(slot_steps.get())
                                                 .with_persistent_term_release_dependency(literal_dependency_generation);
+                                            #[cfg(feature = "scoped-transaction-jit")]
+                                            if let Some(source) = completed_source.take() {
+                                                dispatcher.prepare_completed_transaction_source(source);
+                                            }
                                             #[cfg(all(feature = "beam", feature = "test-observability"))]
                                             crate::effect_counters::record_dispatcher_run();
                                             let dispatch_result = run_dispatcher_with_lazy_native_term_workspace(
@@ -9211,6 +9235,8 @@ impl Scheduler {
                                     slot,
                                     request,
                                 ) {
+                                    #[cfg(feature = "scoped-transaction-jit")]
+                                    PendingResidentMaterializationAttempt::BeamSendContinue => unreachable!("this materialization is not a BEAM send"),
                                     PendingResidentMaterializationAttempt::Installed => {
                                         continue;
                                     }
@@ -9762,6 +9788,8 @@ impl Scheduler {
                                     attempt => attempt,
                                 };
                                 match attempt {
+                                    #[cfg(feature = "scoped-transaction-jit")]
+                                    PendingResidentMaterializationAttempt::BeamSendContinue => unreachable!("this materialization is not a BEAM send"),
                                     PendingResidentMaterializationAttempt::Installed => continue,
                                     PendingResidentMaterializationAttempt::Retry(request) => {
                                         task.pending_resident_materialization.set(Some(request));
@@ -9932,7 +9960,13 @@ impl Scheduler {
                             }
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::BeamContinue,
-                            ) => continue,
+                            ) => {
+                                #[cfg(feature = "scoped-transaction-jit")]
+                                if !active_kernel.process().is_gc_desired(&heap_scope.observation(), task.interp.stack_words) {
+                                    completed_source.set(task.interp.completed_transaction_source());
+                                }
+                                continue;
+                            },
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::BeamYield,
                             ) => {
@@ -10326,6 +10360,8 @@ impl Scheduler {
                                     operand_materialization_elapsed += elapsed;
                                 }
                                 let (call, invocation, effect) = completion.into_parts();
+                                #[cfg(feature = "scoped-transaction-jit")]
+                                let transaction_successor = call.transaction_successor_source();
                                 let is_non_tail_call_ext = call.site()
                                     == dreamvm_interp::ResidentStatelessBifSite::CallExt;
                                 match active_kernel.settle_running_process_bif_with_services(
@@ -10356,6 +10392,13 @@ impl Scheduler {
                                         slot.take_default_signal_wakes(),
                                         iteration_elapsed.map(|_| operand_materialization_elapsed),
                                     );
+                                }
+                                #[cfg(feature = "scoped-transaction-jit")]
+                                if !active_kernel.process().is_gc_desired(&observation, task.interp.stack_words)
+                                    && transaction_successor.is_some()
+                                    && transaction_successor == task.interp.completed_transaction_source()
+                                {
+                                    completed_source.set(transaction_successor);
                                 }
                                 continue;
                             }

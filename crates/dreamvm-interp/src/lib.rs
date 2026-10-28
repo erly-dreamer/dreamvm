@@ -9730,8 +9730,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let _ = allow_transaction_entry;
         #[cfg(feature = "scoped-transaction-jit")]
         {
-            // Any earlier owner/slot handoff consumes its one-shot offer.
-            self.transaction_entry_hint = None;
+            // Only the scheduler's just-completed source crosses this prologue.
+            if !allow_transaction_entry
+                || !matches!(self.transaction_entry_hint, Some(NativeTransactionEntryHint::CompletedSource { .. }))
+            {
+                self.transaction_entry_hint = None;
+            }
             self.transaction_entry_enabled = allow_transaction_entry;
         }
         if self.retained_external_caller_requires_materialization() {
@@ -10194,7 +10198,22 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // Gates raised since the slot's owner last ran are rebuilt from the
         // live state, so a transfer or a settlement between slots is seen.
         self.process.refresh_dispatch_obligations();
-        loop {
+        #[cfg(feature = "scoped-transaction-jit")]
+        if let Some(NativeTransactionEntryHint::CompletedSource { ip: completed_ip }) =
+            self.transaction_entry_hint.take()
+            && completed_ip == ip
+            && self.process.gates.bits() == 0
+            && (!self.preemptible || !LatencyPolicy::ALLOW_PREEMPTION
+                || (!LatencyPolicy::should_yield(fcalls)
+                    && steps < SLOT_STEP_CAP
+                    && !dreamvm_gc::young_alloc_pressure()))
+        {
+            self.offer_completed_transaction_source(ip);
+            if let Some(request) = self.take_native_transaction_entry_request() {
+                return Err(InterpError::NativeTransactionEntryRequested(request));
+            }
+        }
+        let result = (|| loop {
             // One word says whether any per-instruction obligation can hold.
             // The ordinary instruction takes the fast path through this test.
             let gated = self.instruction_is_gated();
@@ -10556,11 +10575,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 consumed_native_debit,
             );
             #[cfg(feature = "scoped-transaction-jit")]
-            if !matches!(&settled, Ok(DispatchInstructionOutcome::Continue { .. })) {
-                self.slot_steps = steps;
-                if settled.is_err() {
-                    self.transaction_entry_hint = None;
-                }
+            if settled.is_err() {
+                self.transaction_entry_hint = None;
             }
             match settled? {
                 DispatchInstructionOutcome::Continue {
@@ -10601,7 +10617,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 }
                 DispatchInstructionOutcome::Finished(word) => return Ok(word),
             }
-        }
+        })();
+        self.slot_steps = steps;
+        result
     }
 
     /// Settle the original dispatch outcome and its source-specific receipts.

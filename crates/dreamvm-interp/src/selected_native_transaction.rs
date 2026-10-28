@@ -40,6 +40,26 @@ pub enum NativeTransactionOutput {
 }
 
 impl ProcessImpl {
+    /// Capture the canonical current source after a completed scheduler effect.
+    #[doc(hidden)]
+    pub fn completed_transaction_source(&self) -> Option<dreamvm_ir::InstructionSource> {
+        if self.pending_process_bif_completion.is_some()
+            || self.has_resident_exception()
+            || self.is_direct_tail_return_pending()
+        {
+            return None;
+        }
+        let module = self.current_dispatch_activated_module()?.module();
+        let function = module.function_at_ip(self.ip)?;
+        Some(dreamvm_ir::InstructionSource {
+            function: dreamvm_ir::FunctionSourceIdentity {
+                module: module.semantic_identity(),
+                entry: function.entry,
+            },
+            offset: dreamvm_ir::InstructionOffset::new(self.ip),
+        })
+    }
+
     /// Read the normal terminal from the original canonical X0 root.
     #[doc(hidden)]
     pub fn native_transaction_terminal_word(&self) -> ProcessWord {
@@ -82,6 +102,20 @@ impl Dispatcher<'_, '_, '_> {
     #[doc(hidden)]
     pub fn discard_native_transaction_entry_hint(&mut self) {
         self.transaction_entry_hint = None;
+    }
+
+    /// Preserve a completed scheduler-owned source through this dispatch prologue.
+    #[doc(hidden)]
+    pub fn prepare_completed_transaction_source(&mut self, source: dreamvm_ir::InstructionSource) {
+        if source.offset.index() == self.process.ip
+            && source.function.module == self.cur_module.semantic_identity()
+            && self.cur_module.function_at_ip(self.process.ip)
+                .is_some_and(|function| function.entry == source.function.entry)
+        {
+            self.transaction_entry_hint = Some(NativeTransactionEntryHint::CompletedSource {
+                ip: self.process.ip,
+            });
+        }
     }
 
     /// Offer a successor only after the original source and postlude complete.

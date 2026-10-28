@@ -25,6 +25,25 @@ impl PreparedDirectProcessBifAtom {
 }
 
 impl ResidentProcessBifCall {
+    /// Exact non-tail continuation of the original selected process call.
+    #[cfg(feature = "scoped-transaction-jit")]
+    #[doc(hidden)]
+    pub fn transaction_successor_source(&self) -> Option<dreamvm_ir::InstructionSource> {
+        if self.tail {
+            return None;
+        }
+        let ip = self.continuation_ip?;
+        let module = self.owner.module();
+        let function = module.function_at_ip(ip)?;
+        Some(dreamvm_ir::InstructionSource {
+            function: dreamvm_ir::FunctionSourceIdentity {
+                module: module.semantic_identity(),
+                entry: function.entry,
+            },
+            offset: dreamvm_ir::InstructionOffset::new(ip),
+        })
+    }
+
     /// Original heavy external tail calls retain OTP's wrapper Return.
     /// Inline calls, synthetic entries and custom providers own no such debit.
     #[doc(hidden)]
