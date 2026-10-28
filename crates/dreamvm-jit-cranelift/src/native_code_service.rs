@@ -695,6 +695,8 @@ impl Drop for GenerationBindingOwner {
 }
 struct SelectedBinding {
     artifact: Option<Arc<SelectedArtifactOwner>>,
+    #[cfg(feature = "scoped-transaction-jit")]
+    transaction_operations: Option<Box<[Option<dreamvm_interp::NativeTransactionOperation>]>>,
     generation: Option<Arc<GenerationBindingOwner>>,
     slot: usize,
     control_bytes: u64,
@@ -3009,6 +3011,18 @@ impl NativeCodeService {
             };
             let view_bytes =
                 u64::try_from(size_of::<SelectedBinding>()).map_err(|_| Error::Capacity)?;
+            #[cfg(feature = "scoped-transaction-jit")]
+            let view_bytes = if let Some((plan, _)) = artifact.transaction_packet() {
+                let table_bytes = plan
+                    .sites()
+                    .len()
+                    .checked_mul(size_of::<Option<dreamvm_interp::NativeTransactionOperation>>())
+                    .and_then(|bytes| u64::try_from(bytes).ok())
+                    .ok_or(Error::Capacity)?;
+                view_bytes.checked_add(table_bytes).ok_or(Error::Capacity)?
+            } else {
+                view_bytes
+            };
             let bytes = owner_bytes.checked_add(view_bytes).ok_or(Error::Capacity)?;
             let reservation = state
                 .reservation
@@ -3032,6 +3046,14 @@ impl NativeCodeService {
             .as_ref()
             .expect("retained original packet")
             .bind(callable.module().module())?;
+        #[cfg(feature = "scoped-transaction-jit")]
+        let transaction_operations = match open.artifact.transaction_packet() {
+            Some((plan, _)) => Some(bind_transaction_operations(
+                plan,
+                callable.module().module(),
+            )?),
+            None => None,
+        };
         let reject = |refusal: dreamvm_code_server::NativeGenerationBindingRefusal| {
             drop(refusal.request);
             Error::Generation(refusal.reason)
@@ -3087,6 +3109,8 @@ impl NativeCodeService {
         }
         let binding = Arc::new(SelectedBinding {
             artifact: Some(Arc::clone(&open.artifact)),
+            #[cfg(feature = "scoped-transaction-jit")]
+            transaction_operations,
             generation: open.generation.take(),
             slot: open.slot,
             control_bytes: open.view_bytes,
@@ -13122,4 +13146,45 @@ mod tests {
             released.outcome_slot_payload_bytes_released
         );
     }
+}
+
+#[cfg(feature = "scoped-transaction-jit")]
+fn bind_transaction_operations(
+    plan: &dreamvm_native_statepoint::TransactionPlan,
+    module: &DreamModule,
+) -> Result<Box<[Option<dreamvm_interp::NativeTransactionOperation>]>, SelectedBindingError> {
+    use dreamvm_native_statepoint::TransactionSiteKind;
+    let binding = plan
+        .execution()
+        .bind(module)
+        .map_err(|_| SelectedBindingError::Source)?;
+    let mut operations = Vec::new();
+    operations
+        .try_reserve_exact(plan.sites().len())
+        .map_err(|_| SelectedBindingError::Capacity)?;
+    if operations.capacity() != plan.sites().len() {
+        return Err(SelectedBindingError::Capacity);
+    }
+    for (ordinal, site) in plan.sites().iter().enumerate() {
+        let frontier = match site.kind {
+            TransactionSiteKind::Frontier(frontier) => Some(frontier),
+            TransactionSiteKind::ArithmeticCandidate => {
+                plan.arithmetic_fallback(&binding, ordinal as u32)
+            }
+            _ => None,
+        };
+        let operation = if let Some(frontier) = frontier {
+            let instruction = binding
+                .resolve_instruction(site.source)
+                .ok_or(SelectedBindingError::Source)?;
+            Some(
+                dreamvm_interp::bind_native_transaction_operation(frontier, instruction)
+                    .ok_or(SelectedBindingError::Source)?,
+            )
+        } else {
+            None
+        };
+        operations.push(operation);
+    }
+    Ok(operations.into_boxed_slice())
 }
