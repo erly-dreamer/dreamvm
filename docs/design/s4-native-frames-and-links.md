@@ -8,6 +8,11 @@ and [S3](s3-effects-commit-in-place.md) designs and ADRs 0059 to 0061.
 
 ## Outcome
 
+The next implementation is the [scoped transaction](#scoped-transaction-implementation),
+which keeps frames canonical and closes the real gen_server consumer. The
+native stack, link cells and ABI 4.0 below remain a broader proposal; they are
+not prerequisites for that transaction or selected physical authorities.
+
 Generated code runs inside the dispatcher's slot, under the dispatcher's lease
 and storage segment. Its frames live in a process-owned native stack segment
 that the collector walks and that survives a real slot end as ordinary process
@@ -123,6 +128,118 @@ lease. The existing non-Direct native return consumer remains for its actual
 separate modes; Direct cannot enter that out-of-slot request path.
 Direct binding names the exact integer product. A term-control head that is
 building or ready for the same function cannot mask its integer artifact.
+
+## Scoped transaction implementation
+
+The next complete consumer is an ordinary local gen_server request, including
+its client, OTP server loop, cached callback fun and reply. Ring qualifies the
+shared receive/send and scalar-control boundary. This implementation target
+amends the exit-only send, receive, fun and handler exclusions in sections
+2.4 to 2.6. A process-owned native stack and direct machine links are not
+prerequisites for this consumer. The broader ABI 4.0 proposal remains separate.
+Neither an interpreted callback suffix nor the existing ABI 3.0 callback
+fixture establishes complete native transaction coverage.
+
+### Product and source plan
+
+Use a distinct `ScopedTransactionAbi35` product, ABI 3.5, persistent
+discriminant 11, with entry, body and operation-thunk roles 24, 25 and 26.
+Keep retired and rejected identities unrecognized, ABI 4.0's discriminant 9
+reserved, and the current integer and ABI 3.0 products unchanged. The candidate
+lives behind the backend's direct default-off `scoped-transaction-jit`
+feature until its complete consumer passes qualification. This is an
+implementation contract, not available runtime support.
+
+An owned transaction plan consumes the original `CompilerExecutionIr` and
+shared must-initialized analysis. One function artifact owns its entry and
+qualified source ordinals; returned suffixes do not create artifacts or build
+attempts. Entry prerequisites include exact source, frame, handler, initialized
+live registers, remaining debit and instruction steps. Model post-call X
+clobber and every applicable predecessor, including exceptional restoration.
+Physical nil is not initialization evidence. Unproven paths stay bytecode.
+
+The plan separates generated Small arithmetic/control, ordered pure transfer
+prefixes, canonical operation frontiers and exact cold publication exits.
+Transfer prefixes use sealed source recipes, not a dynamic log. Preserve
+sequential aliases and publish only completed transfers. A non-Small operand
+or overflow stops before its arithmetic source with original operands intact.
+Only proven nonallocating moves and initialization belong in a prefix;
+binding-owned literal resolution cannot be assumed nonallocating. Frame
+opening, Deallocate, Trim and heap admission remain canonical frontiers.
+Register extents derive from the actual source, including OTP functions with
+larger frames and call arities than the bounded integer product permits.
+
+### Scoped helper and canonical state
+
+Retain a closed entry/body/thunk graph. The signatures are
+`entry(runtime*, code*, frame*) -> u32` and
+`operation(runtime*, code*, frame*, frontier_ordinal: u32) -> u32`.
+Only the thunk calls the installed operation pointer. The runtime prefix
+retains that pointer and the original epoch, trace-generation and debugger
+observations. The code prefix borrows the exact function plan. The frame
+borrows the original Dispatcher scope and contains a fixed exchange of at
+most two Small inputs and one arithmetic result, with source/prefix ordinal,
+paid phase, reductions, instruction steps and validity masks. This exchange
+owns no terms or roots. Larger intervals decline before mutation. Actual Rust
+sizes, offsets, alignments and field meanings determine a new layout
+fingerprint and artifact-key domain; ABI 3.0 is not reinterpreted.
+
+The helper qualifies its sealed frontier and invokes the original typed
+`op_*` primitive directly, without `dispatch_instr` or another general opcode
+match. Original BIF settlement and successful-instruction postludes remain
+authoritative. Before a helper or cold exit, publish completed scalar writes,
+pure transfers, exact canonical X/Y geometry, source, steps and paid phase.
+Count every source instruction, including zero-cost instructions, and retain
+the original slot step cap, allocation pressure and preemption ordering.
+Observe code epoch and independent trace generation with Acquire at elided
+call edges, retaining actual debugger, breakpoint, local code-query and BIF
+intercept gates from canonical call preflight.
+
+Arbitrary terms, handlers, mailbox cursor and effects remain in their current
+owners. End term views before allocation, collection, suspension or reentry.
+Collection, an interpreted child or an owner change ends machine execution;
+original pending holders retain requests and paid receipts. Continue only
+with unchanged owner and a sealed successor. Completed effects do not replay.
+Preserve Send, Receive and Timeout saved-call events at their actual commits,
+and retire caught panics and displaced user values after the heap lender ends.
+The new helper signature needs its own emitted-call, loader and scoped-entry
+qualification; existing unsafe entry authority does not supply that evidence.
+
+### Fresh source entry
+
+An interpreted child needs no rootless caller attachment for this product.
+Canonical return already restores X0, caller source, Y watermark and exact
+module owner. A scalar one-shot nomination bit on the actual return frame
+identifies a transaction-native caller without retaining a bank, packet,
+binding or invocation identity. Unrelated frames leave it false and acquire
+no new service locks or directory probes.
+
+After popping the frame, keep the hint only in the current Dispatcher. Offer
+fresh source entry after ordinary restoration, trace, budget, stop-signal and
+successful-instruction postlude processing all complete. Any yield, service,
+sentinel return or exception discards the hint and continues through ordinary
+bytecode; count that interval as fallback. Refusal consumes the offer without
+probing again at the same instruction. Later genuine handoffs may offer
+again. Pending operations offer only through their canonical completion
+owner, after commit and postlude. An IP alone never authorizes replay or
+completion. Preserve existing ABI 3.0 attachments and integer bank/retirement
+owners until their complete supported boundaries are replaced.
+
+### Complete consumer and qualification
+
+Join client Catch/CatchEnd, returning local and fun calls, normal Try/TryEnd,
+monitor/demonitor, send/3, marker lifecycle, WaitTimeout/Timeout, list/tuple
+operations, server receive/control and callback arithmetic. Actual exceptions
+leave generated code through the existing unwind and catch-result owners.
+Exercise timeout, zero receive, late reply, cancellation, moving collection,
+trace takeover, reload and Rust/BEAM reentry through those same consumers.
+
+The default-policy diagnostic and lowered real sources establish admission
+gaps, not a gain prediction. Measure actual generated intervals, helper counts,
+fresh-entry attempts/refusals, binding and service costs, unrelated-return
+controls and complete original request/ring CPU and instructions. Qualify the
+ordinary CLI factory and cold activation before promoting the candidate.
+Retain the bounded integer product until a complete replacement is demonstrated.
 
 ## 1. Pre-cut native boundary attribution
 
@@ -1219,11 +1336,17 @@ ABI 4.0 and the SDK consumer modes.
 
 ## 9. Next implementation boundary and file fence
 
-The current ABI has already cut over Direct entry, quiet in-slot refill and
-process-owned typed banks across real budget yields. Section 2.1.1 defines
-the retained external-caller boundary. The next machine-link candidate is
-section 2.1.2, reusing its banks and Task controls rather than requiring the
-later packed stack. Its source fence includes the selected integer producer,
+The next complete consumer is the [scoped transaction](#scoped-transaction-implementation).
+Its source fence joins the source plan and initialization proof, artifact and
+emission producer, scoped helper, canonical operation and return consumers,
+native service and exact-generation binder. It includes send and receive
+through the existing S3 effect owners, without a new native stack.
+
+The current integer ABI has already cut over Direct entry, quiet in-slot
+refill and process-owned typed banks across real budget yields. Section 2.1.1
+defines its retained external-caller boundary. Section 2.1.2 describes the
+bounded integer machine-link boundary, reusing its banks and Task controls
+rather than requiring a packed stack. Its source fence includes the integer producer,
 completed-product verifier/consumer, invocation, interpreter attachment and
 return consumers, Task controls, and the joined code-server/native-service
 close barrier. The implementation must close that full boundary before entry
@@ -1237,10 +1360,10 @@ prelude. The helper bridge separately proves its take-once loan, writable
 roots, relocation reload, refusal and panic containment. No performance claim
 or architectural acceptance follows from this documentation amendment.
 
-S4 consumes the existing S1 resident lease and S2 term segment; it does not
-change those owners or S3's effect semantics. S5's collector consumes the
-same root inventory, while this cut changes only which process-owned banks
-that inventory visits. The native send helper is outside this boundary.
+Both boundaries consume the existing S1 resident lease and S2 term segment;
+neither changes those owners or S3's effect semantics. The bounded integer
+machine link does not include a send helper. The transaction uses the
+canonical send primitive and its original paid effect and retirement owners.
 
 ## 10. Expected gain
 
@@ -1272,7 +1395,9 @@ recovery; use the measured release products and preserved pre-C1/C3 reference.
   in-slot borrows at zero per-call cost.
 - **Per-scheduler dispatch tables.** ADR 0050 deleted them as lifetime
   authorities; cells are per binding view.
-- **Shape-specific products.** ADRs 0055 to 0057 measured that approach.
+- **Per-benchmark projections.** ADRs 0055 to 0057 measured that approach.
+  The transaction instead closes the shared client, server and callback
+  consumer through source-derived operations.
 - **Inline heap reads in generated code.** It would put segment geometry in
   the ABI and add unsafe reads outside ADR 0049's audited module. Every heap
   read is a helper; inlining is reversible layout policy for the continuation

@@ -58,6 +58,32 @@ completes, so the replacement is a direct cutover.
 
 ## Decision
 
+### Scoped transaction implementation amendment
+
+The next complete native consumer is the local gen_server request transaction
+specified in the [S4 scoped transaction contract](../design/s4-native-frames-and-links.md#scoped-transaction-implementation).
+It includes the real client, server loop, callback, reply and timeout owners.
+This amends the broader proposal's exit-only send, receive, fun and handler
+exclusions for that consumer. A new native stack or machine-link implementation
+is not a prerequisite: arbitrary terms and frames remain canonical, useful
+Small/control work is generated, and typed helpers invoke original primitives.
+
+The implementation candidate uses `ScopedTransactionAbi35`, ABI 3.5,
+discriminant 11 and roles 24 to 26, behind the backend's direct default-off
+`scoped-transaction-jit` feature. It does not reinterpret ABI 3.0, revive a
+rejected identity or supersede the current integer product. The detailed
+source-plan, layout, helper and fresh-entry contracts live in S4. Invocation
+requires the complete new emitted-call and scoped helper qualification;
+this amendment grants no foundation unsafe exception.
+
+End an invocation before an interpreted child. A one-shot hint in its real
+return frame can offer fresh qualification only after complete canonical
+return processing. It carries no old native invocation or ownership. Keep
+actual integer banks, executable retirement owners and ABI 3.0 attachments
+until their complete supported consumers are replaced. Measure both useful
+entries and refused/unrelated-return overhead before acceptance. The broader
+ABI 4.0 stack/link proposal remains unselected.
+
 ### First complete producer and consumer boundary
 
 Before selecting a new artifact ABI, retain the current product's native
