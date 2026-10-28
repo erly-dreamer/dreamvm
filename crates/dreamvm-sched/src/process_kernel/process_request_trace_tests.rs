@@ -716,3 +716,98 @@ fn canceled_taskful_request_retires_its_bounded_send_source() {
         );
     }
 }
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn taskful_native_send_retries_refused_paid_source() {
+    let mut scheduler =
+        crate::Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new()).unwrap();
+    let server = scheduler.kernel.spawn_resident(SpawnOpts::default());
+    let target = server.clone();
+    let future = dreamvm_fiber::FiberFuture::from_body(
+        dreamvm_fiber::FiberBuild {
+            label: "paid-source-refusal".to_owned(),
+            stack_bytes: dreamvm_fiber::DEFAULT_STACK_BYTES,
+            on_init_ack: None,
+            on_pre_ack_fault: None,
+        },
+        move |fiber| {
+            fiber
+                .send(target, vec![7_u32; 33])
+                .expect("the send survives refusal");
+            dreamvm_fiber::selected_normal_completion()
+        },
+    )
+    .unwrap();
+    let caller = crate::fiber::spawn_fiber(&mut scheduler, future);
+    let mut observed = false;
+    for _ in 0..20_000 {
+        let _ = scheduler.run_one();
+        observed = scheduler
+            .kernel
+            .with_beam_task(&caller, |task| {
+                matches!(
+                    task.pending_resident_materialization.as_ref(),
+                    Some(crate::task::PendingResidentMaterialization::Send(
+                        PendingResidentSend::NativePaidProgress { .. }
+                    ))
+                )
+            })
+            .unwrap_or(false);
+        if observed {
+            break;
+        }
+    }
+    assert!(
+        observed,
+        "the actual send enters the bounded paid-source phase"
+    );
+    let _ = crate::effect_counters::take();
+    dreamvm_term::storage_access_observation::refuse_next_detach_child_work_allocation();
+    let mut completed = false;
+    for _ in 0..20_000 {
+        match scheduler.run_one() {
+            crate::RunResult::Exited(pid, crate::SchedulerExitReason::Normal, _)
+                if pid == caller =>
+            {
+                completed = true;
+                break;
+            }
+            crate::RunResult::Exception(pid, error) if pid == caller => {
+                panic!("the original Fiber raised: {error:?}")
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        completed,
+        "the original Fiber resumes after the paid-source refusal"
+    );
+    assert!(
+        dreamvm_term::storage_access_observation::take_detach_child_work_refusal(),
+        "the armed allocation refusal is reached in the paid-source phase"
+    );
+    let receipt = crate::effect_counters::take();
+    assert_eq!(receipt.native_copy_receipts, 1);
+    assert_eq!(receipt.native_copy_reductions, 1);
+    let message = scheduler
+        .kernel
+        .test_take_mailbox_message(&server)
+        .expect("mailbox take succeeds")
+        .expect("the original message arrives");
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(message).unwrap(),
+        erly_etf::Term::List {
+            elements: vec![erly_etf::Term::SmallInteger(7); 33],
+            tail: Box::new(erly_etf::Term::Nil),
+        }
+    );
+    assert!(
+        scheduler
+            .kernel
+            .test_take_mailbox_message(&server)
+            .expect("mailbox take succeeds")
+            .is_none(),
+        "the original send is not replayed"
+    );
+}
