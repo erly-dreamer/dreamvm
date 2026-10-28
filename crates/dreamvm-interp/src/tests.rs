@@ -11800,3 +11800,170 @@ fn binary_match_start_holder_retries_moving_install_without_early_pin() {
         });
     }
 }
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn abandoned_spawn_sources_survive_unwind_until_postlease_retirement() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct SourceDrop {
+        leased: Arc<AtomicBool>,
+        dropped_in_lease: Arc<AtomicBool>,
+        drops: Arc<AtomicUsize>,
+    }
+    impl Drop for SourceDrop {
+        fn drop(&mut self) {
+            if self.leased.load(Ordering::SeqCst) {
+                self.dropped_in_lease.store(true, Ordering::SeqCst);
+            }
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    impl dreamvm_term::ErasedResource for SourceDrop {
+        fn is_closed(&self) -> bool {
+            false
+        }
+        fn force_close(&self) {}
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    for materialized in [false, true] {
+        let atoms = Arc::new(make_atom_table());
+        let bifs = BifTable::new();
+        let process_bifs = ProcessBifTable::new();
+        let index = process_bifs
+            .lookup("erlang", "spawn_request_abandon", 1)
+            .and_then(|index| process_bifs.selected_index(index))
+            .unwrap();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+        let domain = activation
+            .server
+            .lock()
+            .unwrap()
+            .vm_identity_domain()
+            .clone();
+        let portable = lower_test_module(dreamvm_test_fixtures::fixture_bytes("arith"), &bifs);
+        let name = portable.module_name().clone();
+        let module = activation.publish(
+            Arc::new(portable),
+            dreamvm_loader::LoadedModuleInfo {
+                name,
+                md5: [0; 16],
+                on_load: None,
+            },
+            None,
+        );
+        let pid = domain.mint_pid(1, 0).unwrap();
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&activation.lease).unwrap();
+        let mut process =
+            heap.with_term_scope(|scope| Process::new_in_term_scope(pid.clone(), scope));
+        process.seed_activated_dispatch_module(&module);
+        let owner = process.dispatch_module.as_ref().unwrap().dispatch_borrow();
+        let call = if materialized {
+            let argument = process.x_regs[0];
+            let request = match process.reserve_resident_stateless_bif(
+                ResidentBifTarget::InlineProcessBif(index),
+                ResidentStatelessBifSite::Bif,
+                Register::X(0),
+                Label::NO_FAIL,
+                false,
+                owner,
+                vec![argument],
+                Vec::new(),
+                Vec::new(),
+                None,
+            ) {
+                Err(InterpError::StatelessBifDispatchRequested { request }) => request,
+                _ => panic!("the original operand holder is admitted"),
+            };
+            process.prepare_resident_stateless_bif(&request).unwrap();
+            process
+                .materialized_inline_process_bif_call(index, ResidentStatelessBifSite::Bif, 1)
+                .unwrap()
+        } else {
+            process
+                .prepare_direct_process_bif_call(
+                    index,
+                    ResidentStatelessBifSite::Bif,
+                    Register::X(0),
+                    Label::NO_FAIL,
+                    false,
+                    owner,
+                    1,
+                )
+                .unwrap()
+        };
+        let leased = Arc::new(AtomicBool::new(false));
+        let dropped_in_lease = Arc::new(AtomicBool::new(false));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let resource = dreamvm_term::ResourceRef::from_erased(
+            Arc::new(SourceDrop {
+                leased: Arc::clone(&leased),
+                dropped_in_lease: Arc::clone(&dropped_in_lease),
+                drops: Arc::clone(&drops),
+            }),
+            "abandoned_spawn_source",
+        );
+        let plan = PreparedTermBuildPlan::build(0, move |builder, _| {
+            let value = builder.resource(resource)?;
+            builder.select_result(value)
+        })
+        .unwrap();
+        let (source, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            &activation.lease,
+            plan,
+            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+        )
+        .unwrap();
+        assert!(!incident);
+        let mut state = dreamvm_process::ProcessTable::new_in_domain(Arc::clone(&atoms), domain);
+        let reference = state.mint_ref();
+        state.queue_dist_spawn_request(dreamvm_process::PendingDistSpawnRequest {
+            target_node: erly_symbols::NodeName::parse("peer@host").unwrap(),
+            connection_epoch: None,
+            from: pid.clone(),
+            group_leader: pid.clone(),
+            module: erly_symbols::Atom::known("erlang"),
+            function: erly_symbols::Atom::known("apply"),
+            arity: 0,
+            args: source,
+            request_ref: reference.clone(),
+            options: OwnedTerm::portable_nil(),
+            trace_token: None,
+        });
+        let retirement = state
+            .prepare_dist_spawn_abandon_retirement(&pid, &reference)
+            .unwrap();
+        let retired = heap.with_term_scope(|_| {
+            leased.store(true, Ordering::SeqCst);
+            process
+                .prepare_dist_spawn_abandon_retirement(&call)
+                .unwrap();
+            process.retain_dist_spawn_abandon_retirement(&call, retirement);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                process.with_dist_spawn_abandon_retirement(&call, |retirement| {
+                    assert!(
+                        state.withdraw_dist_spawn_abandon_requests(&pid, &reference, retirement)
+                    );
+                    panic!("after original source withdrawal");
+                });
+            }));
+            assert!(result.is_err());
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            process
+                .clear_materialized_process_bif_holder(&call)
+                .unwrap();
+            let retired = process
+                .take_resident_code_mutation_retirement()
+                .expect("original sources remain in postlease custody");
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            leased.store(false, Ordering::SeqCst);
+            retired
+        });
+        retired.retire().unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(!dropped_in_lease.load(Ordering::SeqCst));
+    }
+}
