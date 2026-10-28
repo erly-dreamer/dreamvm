@@ -1,57 +1,20 @@
-//! Reject a committed `dream.build.lock` that no longer matches the dependency
-//! graph the workspace currently resolves.
+//! Check committed assembly locks against the current dependency graph.
 //!
-//! The nine committed build locks (`examples/*/dream.build.lock`,
-//! `examples/ported-nif/dream.build.rustler.lock`, and one per manifest under
-//! `acceptance/`) are generated artifacts. `dreamvm build --locked` seeds the
-//! assembled crate with the committed lock and then refuses any resolution
-//! change, so one moved dependency edge anywhere in the runtime invalidates all
-//! of them at once. Before this check, that surfaced only at assembly time: the
-//! five `examples/` locks each have their own late preflight stage, so they
-//! failed one at a time, a full assembly apart, and the three under
-//! `acceptance/` are only assembled by `just acceptance` and so were never
-//! reached at all. Nothing in `just gate` looked at any of them.
+//! For each lock, a temporary crate mirrors the dependencies and patches from
+//! `dreamvm-cli::build_cmd::generate_cargo_toml`, seeds the committed lock, and
+//! runs `cargo metadata --locked --offline`. This checks resolution without
+//! compiling an application. Compare complete dependency edges as well as
+//! package versions: an edge change can invalidate a lock without adding a
+//! package.
 //!
-//! This check resolves without assembling. For each committed lock it writes a
-//! throwaway crate whose `[dependencies]` and `[patch.crates-io]` mirror what
-//! `dreamvm-cli`'s `generate_cargo_toml` emits, seeds it with the committed
-//! lock, and runs `cargo metadata --locked --offline`. That is the same
-//! verification `--locked` performs during assembly, minus the compile, so the
-//! verdict is the assembly's verdict rather than an approximation of it.
+//! The probe uses checkout sources instead of unpacking the CLI's source
+//! archive. Cargo identifies path dependencies by package name and version in
+//! the lock, so their physical location does not change the graph.
 //!
-//! ## Why the probe points at the checkout rather than a vendored copy
-//!
-//! A real assembly unpacks the runtime sources into
-//! `.dreamvm/source/dreamvm/` and depends on that copy by path. The copy is
-//! this checkout, zipped into the CLI at its build time, so the two resolve the
-//! same graph -- and a Cargo lockfile records a path dependency by name and
-//! version with no `source` field, so the entries are identical either way.
-//! Pointing at `crates/` directly means the check never has to build a
-//! distribution CLI to unpack an archive it already has on disk.
-//!
-//! ## Why anything short of a full comparison would be dishonest
-//!
-//! `--locked` fails on *any* resolution delta, including a dependency edge
-//! moving between two packages that both stay at the same version. On
-//! 2026-08-19 the nine locks were stale by exactly one added package
-//! (`page_size`) and thirteen changed edges; a check that compared only the
-//! package sets -- the narrower shape the backlog entry originally sketched --
-//! would have reported `page_size` and stayed silent about `imbl` leaving
-//! `dreamvm-bif-maps`, `dreamvm-native-code` reaching three more crates, and
-//! ten others. Had that day's `Cargo.toml` churn not happened to add a package,
-//! the narrow check would have been green while every assembly stage was red.
-//! So the comparison here is the whole graph.
-//!
-//! ## Drift between this probe and the generator
-//!
-//! The probe manifest duplicates `build_cmd.rs`'s dependency and patch
-//! selection, which is a real coupling: if the generator gains a root
-//! dependency or changes the feature set it enables on `dreamvm-cli`, this file
-//! must follow. The failure mode is safe by construction, though. A probe that
-//! resolves a different graph than the assembly cannot report a stale lock as
-//! fresh -- `--locked` rejects extra entries and missing entries alike -- so
-//! drift shows up as a stale report that regenerating does not clear, and the
-//! failure message says so.
+//! Keep profile features, native dependencies and patch selection aligned with
+//! the assembly generator. Regenerate stale locks through the actual assembly;
+//! this check does not write committed locks. If regeneration still fails the
+//! check, inspect drift between the probe manifest and the generator.
 
 use crate::workspace::workspace_root;
 use std::collections::{BTreeMap, BTreeSet};
@@ -99,7 +62,7 @@ pub(crate) fn cmd_check_build_locks() -> Result<(), String> {
         .map_err(|error| format!("cannot create a scratch directory: {error}"))?;
 
     // Every lock is audited even after one fails: they go stale as a family, so
-    // reporting the first alone would understate the work by eight.
+    // reporting the first alone would hide other stale locks.
     let version = workspace_version(&root)?;
     let mut failures = Vec::new();
     for lock in &locks {
@@ -186,7 +149,7 @@ struct BuildLock {
 /// Every tracked `dream.build*.lock`, enumerated from the repo root.
 ///
 /// Enumerating from `git ls-files` rather than walking `examples/` is
-/// deliberate: the three locks under `acceptance/` go stale on exactly the same
+/// deliberate: the locks under `acceptance/` go stale on exactly the same
 /// dependency edges, and nothing in preflight assembles them.
 fn committed_build_locks(root: &Path) -> Result<Vec<BuildLock>, String> {
     let output = Command::new("git")

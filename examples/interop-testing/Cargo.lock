@@ -1462,7 +1462,9 @@ dependencies = [
 name = "dreamvm-port"
 version = "0.8.0-dev"
 dependencies = [
+ "allocator-api2",
  "command-fds",
+ "dreamvm-alloc",
  "dreamvm-atom-table",
  "dreamvm-bif-inet",
  "dreamvm-error",
