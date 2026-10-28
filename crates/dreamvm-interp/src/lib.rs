@@ -392,6 +392,9 @@ pub use selected_native_entry::{
 pub use selected_native_entry::{
     with_native_call_trace_frontier, with_native_scoped_caller_admission_refusal,
 };
+#[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
+#[doc(hidden)]
+pub use selected_native_entry::with_native_transaction_fallback_observation;
 #[cfg(feature = "scoped-transaction-jit")]
 #[doc(hidden)]
 pub use selected_native_transaction::{
@@ -9229,7 +9232,7 @@ enum NativeTransactionEntryHint {
     Head {
         ip: usize,
         arity: u32,
-        kind: NativeLocalCallKind,
+        kind: Option<NativeLocalCallKind>,
     },
     Return {
         call_ip: usize,
@@ -15617,7 +15620,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
         match native {
             Some(kind) => self.selected_native_local_call_entry(argument_arity, entry_ip, kind),
-            None => Ok(DispatchStep::Continue),
+            None => {
+                #[cfg(feature = "scoped-transaction-jit")]
+                self.offer_native_transaction_head(argument_arity, entry_ip, None);
+                Ok(DispatchStep::Continue)
+            }
+
         }
     }
 

@@ -2228,6 +2228,26 @@ impl Dispatcher<'_, '_, '_> {
             });
         }
         #[cfg(feature = "scoped-transaction-jit")]
+        if self.offer_native_transaction_head(arity, target_ip, Some(kind)) {
+            return Ok(DispatchStep::Continue);
+        }
+        let Some(entry) =
+            self.prepare_native_local_call_entry(self.cur_module.owner(), arity, target_ip, kind)
+        else {
+            return Ok(DispatchStep::Continue);
+        };
+        let PreparedNativeLocalCallEntry { request, commit } = entry;
+        self.commit_native_local_call_entry(&request, commit);
+        Err(InterpError::NativeLocalCallEntryRequested(request))
+    }
+
+    #[cfg(feature = "scoped-transaction-jit")]
+    pub(super) fn offer_native_transaction_head(
+        &mut self,
+        arity: u32,
+        target_ip: usize,
+        kind: Option<NativeLocalCallKind>,
+    ) -> bool {
         if self.transaction_entry_enabled
             && self.process.native_local_call.active.is_none()
             && self.process.native_local_call.pending_external.is_none()
@@ -2250,16 +2270,10 @@ impl Dispatcher<'_, '_, '_> {
                 arity,
                 kind,
             });
-            return Ok(DispatchStep::Continue);
+            true
+        } else {
+            false
         }
-        let Some(entry) =
-            self.prepare_native_local_call_entry(self.cur_module.owner(), arity, target_ip, kind)
-        else {
-            return Ok(DispatchStep::Continue);
-        };
-        let PreparedNativeLocalCallEntry { request, commit } = entry;
-        self.commit_native_local_call_entry(&request, commit);
-        Err(InterpError::NativeLocalCallEntryRequested(request))
     }
 
     /// Reuse the original committed call entry after a transaction refusal.
@@ -2270,7 +2284,7 @@ impl Dispatcher<'_, '_, '_> {
         &mut self,
         request: &NativeTransactionEntryRequest,
     ) -> Option<NativeLocalCallEntryRequest> {
-        let NativeTransactionEntryOrigin::InitialHead { arity, kind } = request.origin() else {
+        let NativeTransactionEntryOrigin::InitialHead { arity, kind: Some(kind) } = request.origin() else {
             return None;
         };
         let source = request.source()?;
@@ -2286,6 +2300,8 @@ impl Dispatcher<'_, '_, '_> {
         {
             return None;
         }
+        #[cfg(feature = "test-observability")]
+        let (original_steps, original_reductions) = (request.steps(), self.process.fcalls);
         let PreparedNativeLocalCallEntry {
             mut request,
             commit,
@@ -2297,6 +2313,19 @@ impl Dispatcher<'_, '_, '_> {
         )?;
         request.slot_steps = self.slot_steps;
         self.commit_native_local_call_entry(&request, commit);
+        #[cfg(feature = "test-observability")]
+        TRANSACTION_FALLBACK_OBSERVATION.with(|observation| {
+            if let Some((watched, None)) = observation.get()
+                && watched == source
+            {
+                observation.set(Some((watched, Some((
+                    original_steps,
+                    request.slot_steps(),
+                    original_reductions,
+                    self.process.fcalls,
+                )))));
+            }
+        });
         Some(request)
     }
 
@@ -6222,4 +6251,27 @@ mod retained_bank_root_tests {
         drop(process.pop_return_frame());
         assert_eq!(process.native_local_call.retained_call_frames, 1);
     }
+}
+
+#[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
+std::thread_local! {
+    static TRANSACTION_FALLBACK_OBSERVATION: std::cell::Cell<Option<(dreamvm_ir::InstructionSource, Option<(u32, u32, i32, i32)>)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Observe the original committed fallback's steps and reductions once.
+#[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
+#[doc(hidden)]
+pub fn with_native_transaction_fallback_observation<R>(
+    source: dreamvm_ir::InstructionSource,
+    run: impl FnOnce() -> R,
+) -> (R, Option<(u32, u32, i32, i32)>) {
+    struct Restore(Option<(dreamvm_ir::InstructionSource, Option<(u32, u32, i32, i32)>)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TRANSACTION_FALLBACK_OBSERVATION.set(self.0);
+        }
+    }
+    let _restore = Restore(TRANSACTION_FALLBACK_OBSERVATION.replace(Some((source, None))));
+    let result = run();
+    (result, TRANSACTION_FALLBACK_OBSERVATION.get().and_then(|(_, receipt)| receipt))
 }

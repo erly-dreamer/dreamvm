@@ -18,7 +18,7 @@ pub enum NativeTransactionEntryOrigin {
     /// Canonical callee entry and its call postlude have completed.
     InitialHead {
         arity: u32,
-        kind: NativeLocalCallKind,
+        kind: Option<NativeLocalCallKind>,
     },
     /// A hinted original return frame restored this caller.
     Returning { call_ip: usize },
