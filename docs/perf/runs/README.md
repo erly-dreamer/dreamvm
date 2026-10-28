@@ -26,6 +26,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Empty materialization seat, 2026-10-28](empty-materialization-2026-10-28.md)
+
 - [Selected-send cost and qualification, 2026-10-28](selected-send-copy-2026-10-28.md)
 
 - [Young-only collection control, 2026-10-27](young-only-collection-2026-10-27.md)

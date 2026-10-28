@@ -10,6 +10,17 @@ and settings. Current pinned OTP separately owns semantic correctness.
 
 ## Latest focused comparison
 
+The [empty materialization seat comparison](runs/empty-materialization-2026-10-28.md)
+checks the existing seat before moving its large value. Five-pair whole-child
+CPU ranges improve without overlap for ETF and short append; ring, gen_server
+and external-call ranges overlap. Command peak RSS rises by roughly 18-21 MiB;
+a held-startup probe observes increased executable mapping residency without
+establishing its cause or a heap attribution. Source reviews and focused
+scheduler checks pass; the candidate has not repeated the full gate or
+workspace sweep. Original recovery and population density remain open.
+
+## Earlier retained-Young comparison
+
 The retained-Young collector has completed private
 geometry controls and an ordinary CLI fixed-work GC comparison. Large-Old
 256-round CPU falls 12.84% with separated ranges. A fifteen-pair repeat of

@@ -121,9 +121,11 @@ serve interpreter, native and fitting-effect consumers; the old per-instruction
 callback and erased lender are deleted. Selected BIF rows retain their
 resolved cost/provider identity and immutable classification. Current-process
 queries avoid owned target reconstruction, and multi-field BIF/interpreter
-tuple reads reuse their checked coordinate. Remaining operation costs belong
-to their actual consumers and measured execution boundaries; these cuts do not
-establish numerical recovery.
+tuple reads reuse their checked coordinate. The materialization seat checks
+for an empty admitted value before moving its large payload. Its existing nonempty settlement and retirement ownership
+remain unchanged. Remaining operation costs belong to their actual consumers
+and measured execution boundaries; these cuts do not establish numerical
+recovery.
 
 Finish the remaining [S3 effect boundaries](../design/s3-effects-commit-in-place.md):
 
