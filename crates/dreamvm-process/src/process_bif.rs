@@ -2275,6 +2275,8 @@ impl<'resident> ProcessBifContext<'resident> {
     /// # Errors
     /// Returns an error if another selected effect already occupies this call
     /// or the current resident is unavailable.
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_dist_spawn_abandon(&mut self, reference: dreamvm_term::Ref) -> Result<(), ()> {
         if self.effect.is_some() || self.residents.current_pid().is_none() {
             return Err(());
