@@ -42,6 +42,192 @@ fn prepare_cold_leaf_input(
 }
 
 impl RegionSetOwner {
+    // A compact source still enters the canonical tail publication. Keep the
+    // original node guarded until every fallible qualification has completed.
+    fn try_install_cold_leaf_tail(
+        &mut self,
+        lease: &SchedulerTermLease,
+        node: &mut TermBuildNode,
+        purpose: TermBuildMessagePurpose,
+        binary_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
+        self.root_scan_identity(lease)
+            .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        let allocation_words = node.allocation_words()?;
+        let (
+            descriptor,
+            cold_end,
+            publication,
+            slot_plan,
+            slot,
+            placement,
+            fragment_span,
+            mut record,
+            exported_root,
+        ) = {
+            let source = LiveB5Source::open_region_set_detach(self)
+                .map_err(map_term_build_relocation_rejection)?;
+            validate_term_build_identities(&source, core::slice::from_ref(node))?;
+            let Some(cold_slots) =
+                prepare_cold_slot_append(&source, 1).map_err(map_term_build_build_rejection)?
+            else {
+                return Ok(None);
+            };
+            retain_term_build_identities(&source, lease, core::slice::from_mut(node))?;
+            let index = cold_slots.indices[0];
+            let generation = source
+                .core
+                .cold
+                .get(index)
+                .map_or(DescriptorSlotGeneration::INITIAL, |slot| slot.generation);
+            let placement = match purpose {
+                TermBuildMessagePurpose::Ordinary => HeapObjectPlacement::Heap,
+                TermBuildMessagePurpose::Incoming(None) => HeapObjectPlacement::Fragment,
+                TermBuildMessagePurpose::Incoming(Some(allocation)) => {
+                    let words = matches!(
+                        node,
+                        TermBuildNode::Pid { .. }
+                            | TermBuildNode::Ref { .. }
+                            | TermBuildNode::Port { .. }
+                            | TermBuildNode::Float { .. }
+                            | TermBuildNode::BigInt { .. }
+                    )
+                    .then_some(allocation_words);
+                    allocation.placement(words)
+                }
+            };
+            let span = if placement == HeapObjectPlacement::Fragment {
+                let mut loci = BuildVec::new_in(capture_allocator());
+                loci.try_reserve_exact(1)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                if !has_exact_build_capacity(&loci, 1) {
+                    return Err(RegionSetTermBuildRejection::Allocation);
+                }
+                loci.push((index, generation));
+                let loci = finish_exact_build_box(loci, 1)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                Some(RegionSetLiteralAreaFragmentSpan::from_committed_tail(
+                    source.marker().generation(),
+                    source.core.layout_generation,
+                    source.descriptor.young_len,
+                    source.descriptor.young_len,
+                    loci,
+                )?)
+            } else {
+                None
+            };
+            let kind = match node {
+                TermBuildNode::Pid { .. } => DescriptorRecordKind::ResidentPid,
+                TermBuildNode::Ref { .. } => DescriptorRecordKind::ResidentRef,
+                TermBuildNode::Port { .. } => DescriptorRecordKind::ResidentPort,
+                TermBuildNode::Float { .. } => DescriptorRecordKind::ResidentFloat,
+                TermBuildNode::BigInt { limbs, .. } if matches!(limbs.last(), Some(limb) if *limb != 0) => {
+                    DescriptorRecordKind::ResidentBigInt
+                }
+                TermBuildNode::BigInt { .. } => return Err(RegionSetTermBuildRejection::Capacity),
+                TermBuildNode::Resource { .. } => DescriptorRecordKind::ResidentResource,
+                TermBuildNode::MagicRef {
+                    descriptor: Some(magic),
+                } => {
+                    magic
+                        .get()
+                        .validate_marker(source.marker())
+                        .map_err(|_| RegionSetTermBuildRejection::RefIdentity)?;
+                    DescriptorRecordKind::ResidentMagicRef
+                }
+                _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+            };
+            let record = match node {
+                TermBuildNode::BigInt { .. } => None,
+                TermBuildNode::MagicRef { .. } => Some(ColdRecord::MagicRef(
+                    ControlBox::try_new_in(
+                        ContainedMagicRefDescriptor(None),
+                        source.core.cold.allocator().clone(),
+                    )
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+                )),
+                _ => Some(
+                    ColdRecord::prepare(
+                        prepare_cold_leaf_input(node)?,
+                        source.core.cold.allocator(),
+                    )
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+                ),
+            };
+            let one_based = index
+                .checked_add(1)
+                .and_then(|index| u32::try_from(index).ok())
+                .ok_or(RegionSetTermBuildRejection::Capacity)?;
+            let word = ExecutionWord::external(ExternalKind::Boxed, one_based, 0)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            (
+                source.descriptor,
+                cold_slots.cold_len,
+                source.marker().pin_receipt(),
+                DescriptorRecordPlan { kind, index },
+                ColdDescriptorSlot {
+                    generation,
+                    age: HeapObjectAge::Fresh,
+                    placement,
+                },
+                placement,
+                span,
+                record,
+                word,
+            )
+        };
+        // These payloads move only after all fallible source and destination
+        // checks, including the magic-record allocation and Fragment span.
+        match node {
+            TermBuildNode::BigInt { sign, limbs } => {
+                record = Some(ColdRecord::BigInt(ResidentBigIntDescriptor {
+                    sign: *sign,
+                    limbs: core::mem::take(limbs),
+                }));
+            }
+            TermBuildNode::MagicRef { descriptor } => {
+                let Some(ColdRecord::MagicRef(prepared)) = &mut record else {
+                    unreachable!()
+                };
+                **prepared = descriptor
+                    .take()
+                    .expect("the admitted magic leaf retains its payload");
+            }
+            _ => {}
+        }
+        let mut records = [(
+            slot_plan,
+            record.map(PreparedTermBuildTailRecord::Resident),
+            slot,
+        )];
+        self.commit_prepared_term_tail(PreparedTermBuildTail {
+            placement,
+            publication,
+            descriptor,
+            young_end: descriptor.young_len,
+            cold_end,
+            words: &[][..],
+            starts: PreparedTermTailStarts::Borrowed(&[]),
+            records: &mut records,
+        });
+        Ok(Some(RegionSetTermBuildCommit {
+            cohort_outputs: None,
+            rewritten_existing_roots: None,
+            exported_root,
+            constructed_objects: 1,
+            constructed_words: 0,
+            allocation_words,
+            fragment_words: if placement == HeapObjectPlacement::Fragment {
+                allocation_words
+            } else {
+                0
+            },
+            fragment_span,
+            replacement_young_binary_words: binary_base.young_binary_words,
+            replacement_old_binary_words: binary_base.old_binary_words,
+            retirement_incident: false,
+        }))
+    }
     pub(super) fn visit_prepared_payload_refs(
         &self,
         root: ExecutionWord,
