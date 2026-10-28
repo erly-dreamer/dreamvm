@@ -2323,9 +2323,86 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         alias: &DreamRef,
         priority: bool,
         message: dreamvm_term::ExecutionWord,
+        stack_words: usize,
         copy_debit: &mut Option<u32>,
     ) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
         let sender = self.process().pid.clone();
+        let mut published = false;
+        let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            route.with_quiet_owner_local_message_copy(
+                &mut self.context,
+                |context, target, _action| {
+                    if target != sender || context.pending_local_monitor_for(&target).is_some() {
+                        return;
+                    }
+                    let lease = context.state.term_domain_lease();
+                    let ResidentAccess::Current(resident) = &mut context.residents else {
+                        return;
+                    };
+                    let process = resident.process_mut();
+                    let off_heap = process.effective_message_queue_data_off_heap();
+                    let incoming =
+                        crate::process_kernel::send::reserve_selected_signal_copy_envelope(
+                            source.incoming_message_allocation(!off_heap, stack_words),
+                            Some(alias),
+                            priority,
+                        );
+                    let _ = process.with_empty_owner_local_arrival_frontier(|process| {
+                        let spans = process.pending_signal_fold_fragment_span_count();
+                        let mut prepared = process
+                            .inbox
+                            .prepare_owner_local_alias_signal(
+                                alias.clone(),
+                                dreamvm_resources::SelectedMessageFrom::Process(sender.clone()),
+                                priority,
+                                dreamvm_process::InboxMessageDataMode::from_off_heap(off_heap),
+                                spans,
+                            )
+                            .ok()?;
+                        source
+                            .with_prepared_same_owner_message_copy(
+                                lease,
+                                message,
+                                incoming,
+                                |copy| {
+                                    let copy = copy?;
+                                    let words = copy.message_copy_words(0)?;
+                                    let debit =
+                                        crate::process_kernel::send::selected_message_copy_debit(
+                                            words,
+                                            Some(alias),
+                                            priority,
+                                            off_heap,
+                                            copy.requires_fragment_slot(),
+                                        );
+                                    let fragment_words = copy.fragment_words();
+                                    let built = copy
+                                        .commit_with_fragment_slot(|| {
+                                            prepared.try_reserve_fragment_slot(fragment_words)
+                                .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)
+                                        })
+                                        .ok()?;
+                                    *copy_debit = Some(debit);
+                                    published = true;
+                                    if prepared.publish(built).is_err() {
+                                        unreachable!("a qualified self alias copy has one output");
+                                    }
+                                    Some(())
+                                },
+                            )
+                            .ok()
+                            .flatten()
+                    });
+                },
+            );
+        }));
+        if let Err(incident) = attempt {
+            containment.terminal.holder_drop_panic = Some(incident);
+            return Err(());
+        }
+        if published {
+            return Err(());
+        }
         commit_owner_local_alias_copy(
             &mut self.context,
             containment,

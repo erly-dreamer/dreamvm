@@ -7079,7 +7079,13 @@ impl Scheduler {
                     // persistent-term holder to publish its result. Let that
                     // one original instruction run while its prefix marker
                     // stays installed; its postlude returns to signal service.
+                    // Postlease continuations resume this same logical slot.
+                    // Ordinary arrivals wait for the next real signal boundary;
+                    // terminal signals and an explicitly required prefix do not.
                     if !retained_load_binary_barrier
+                        && (resuming_slot.is_none()
+                            || terminal_signal_pending
+                            || active_kernel.has_required_inbox_prefix())
                         && (terminal_signal_pending
                             || (!literal_dependency_can_run
                                 && !active_kernel.required_inbox_prefix_ready()))

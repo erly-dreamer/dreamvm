@@ -731,6 +731,35 @@ impl ProcessTermScope<'_> {
         )
     }
 
+    /// Prepare a fitting send within the original process heap.
+    #[doc(hidden)]
+    pub fn with_prepared_same_owner_message_copy<R>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        root: ExecutionWord,
+        incoming: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
+        callback: impl for<'loan> FnOnce(Option<ProcessGraphCopyCommitLoan<'loan>>) -> R,
+    ) -> Result<R, RegionSetTermBuildRejection> {
+        if self.is_encode_fenced() {
+            return Err(RegionSetTermBuildRejection::EncodeFenced);
+        }
+        let base = self.policy.region_set_binary_vheap_base();
+        let ProcessHeapPolicy {
+            committed_allocation_words,
+            binary_vheap_policy,
+            ..
+        } = &mut *self.policy;
+        self.region
+            .owner_mut()
+            .with_prepared_same_owner_message_copy(lease, root, base, incoming, |loan| {
+                callback(loan.map(|term| ProcessGraphCopyCommitLoan {
+                    term,
+                    committed_allocation_words,
+                    binary_vheap_policy,
+                }))
+            })
+    }
+
     /// Prepare one queued message's on-heap to Fragment conversion in its
     /// original owner. Payload literal leaves remain source-qualified and the
     /// optional trace label follows ordinary copy semantics.

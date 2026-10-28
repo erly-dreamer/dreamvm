@@ -1047,6 +1047,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             &alias,
                             priority,
                             message,
+                            task.interp.stack_words,
                             &mut copy_debit,
                         ) {
                             Ok(route) => crate::task::PendingResidentSendDestination::LocalAlias {

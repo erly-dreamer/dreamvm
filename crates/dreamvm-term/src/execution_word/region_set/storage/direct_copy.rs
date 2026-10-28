@@ -1470,6 +1470,80 @@ fn expand_message_graph(
 }
 
 impl RegionSetOwner {
+    /// Prepare a fitting message copy within its original owner.
+    #[doc(hidden)]
+    pub fn with_prepared_same_owner_message_copy<R>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        root: ExecutionWord,
+        binary_base: RegionSetFragmentInstallVHeapBase,
+        incoming: Option<RegionSetIncomingMessageAllocation>,
+        callback: impl for<'loan> FnOnce(Option<RegionSetGraphCopyCommitLoan<'loan>>) -> R,
+    ) -> Result<R, RegionSetTermBuildRejection> {
+        let identity = self
+            .root_scan_identity(lease)
+            .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        self.validate_term_publication(lease)
+            .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        self.shallow_validate_root_word(&identity, root)
+            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        let (stage, words, outputs, fragment_span) = {
+            let source = LiveB5Source::open_region_set_detach(self)
+                .map_err(map_term_build_relocation_rejection)?;
+            let ScalarTupleCopyPreparation::Ready {
+                mut stage,
+                words,
+                outputs,
+            } = self.prepare_scalar_tuple_copy(&source, &[root])?
+            else {
+                drop(source);
+                return self.with_prepared_same_owner_message_conversion_inner(
+                    lease,
+                    root,
+                    None,
+                    binary_base,
+                    Some(incoming),
+                    |attempt| {
+                        callback(match attempt {
+                            RegionSetSameOwnerMessageConversionAttempt::Fit(copy) => Some(copy),
+                            RegionSetSameOwnerMessageConversionAttempt::NeedsInventory(_) => None,
+                        })
+                    },
+                );
+            };
+            stage.placement = incoming.map_or(HeapObjectPlacement::Fragment, |allocation| {
+                allocation.placement(Some(words.len()))
+            });
+            let fragment_span = if stage.placement == HeapObjectPlacement::Fragment {
+                let cold_loci = finish_exact_build_box(BuildVec::new_in(capture_allocator()), 0)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                Some(RegionSetLiteralAreaFragmentSpan::from_committed_tail(
+                    source.marker().generation(),
+                    source.core.layout_generation,
+                    stage.descriptor.young_len,
+                    stage.end,
+                    cold_loci,
+                )?)
+            } else {
+                None
+            };
+            (stage, words, outputs, fragment_span)
+        };
+        Ok(callback(Some(RegionSetGraphCopyCommitLoan {
+            destination: self,
+            _source: None,
+            lease,
+            prepared: PreparedResidentGraphCopy::ScalarTuple {
+                stage,
+                words,
+                outputs,
+                fragment_span,
+            },
+            binary_base,
+            message_copy_words: None,
+        })))
+    }
+
     // Immediate tuples have no graph edges or identity records to schedule.
     // Keep this preparation independent of the caller callback so every send
     // site shares one implementation and the original shallow tuple writer.
@@ -1981,6 +2055,25 @@ impl RegionSetOwner {
         binary_base: RegionSetFragmentInstallVHeapBase,
         callback: impl for<'loan> FnOnce(RegionSetSameOwnerMessageConversionAttempt<'loan>) -> R,
     ) -> Result<R, RegionSetTermBuildRejection> {
+        self.with_prepared_same_owner_message_conversion_inner(
+            lease,
+            payload,
+            label,
+            binary_base,
+            None,
+            callback,
+        )
+    }
+
+    fn with_prepared_same_owner_message_conversion_inner<R>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        payload: ExecutionWord,
+        label: Option<ExecutionWord>,
+        binary_base: RegionSetFragmentInstallVHeapBase,
+        incoming: Option<Option<RegionSetIncomingMessageAllocation>>,
+        callback: impl for<'loan> FnOnce(RegionSetSameOwnerMessageConversionAttempt<'loan>) -> R,
+    ) -> Result<R, RegionSetTermBuildRejection> {
         let source_identity = self
             .root_scan_identity(lease)
             .map_err(RegionSetTermBuildRejection::TermDomain)?;
@@ -2020,9 +2113,13 @@ impl RegionSetOwner {
             };
             let roots = &roots[..if label.is_some() { 2 } else { 1 }];
             let mut existing_roots = BuildVec::new_in(capture_allocator());
-            let max_direct_words = usize::try_from(MAX_PROCESS_HEAP_WORDS)
-                .unwrap_or(usize::MAX)
-                .saturating_sub(target.descriptor.young_len);
+            let max_direct_words = if incoming.is_some() {
+                target.descriptor.young_capacity - target.descriptor.young_len
+            } else {
+                usize::try_from(MAX_PROCESS_HEAP_WORDS)
+                    .unwrap_or(usize::MAX)
+                    .saturating_sub(target.descriptor.young_len)
+            };
             match expand_message_graph(
                 source,
                 &reader,
@@ -2056,8 +2153,15 @@ impl RegionSetOwner {
                     };
                     match stage {
                         Some(mut stage) => {
-                            stage.placement = HeapObjectPlacement::Fragment;
-                            if stage.fragment_span.is_none()
+                            stage.placement =
+                                incoming.map_or(HeapObjectPlacement::Fragment, |allocation| {
+                                    allocation.map_or(HeapObjectPlacement::Fragment, |allocation| {
+                                    allocation.placement(Some(words))
+                                    })
+                                });
+                            if stage.placement != HeapObjectPlacement::Fragment {
+                                stage.fragment_span = None;
+                            } else if stage.fragment_span.is_none()
                                 && (stage.young_end > stage.descriptor.young_len
                                     || !stage.records.is_empty())
                             {
