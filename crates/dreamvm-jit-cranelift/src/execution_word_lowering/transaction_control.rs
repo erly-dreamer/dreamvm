@@ -217,10 +217,8 @@ impl TransactionFrontierDraft {
             let ValueDef::Result(compare, _) = function.dfg.value_def(*arg) else {
                 return Err(TransactionPlanRejection::Semantic);
             };
-            let InstructionData::IntCompareImm {
-                cond: IntCC::Equal,
-                imm,
-                ..
+            let InstructionData::IntCompare {
+                cond: IntCC::Equal, ..
             } = function.dfg.insts[compare]
             else {
                 return Err(TransactionPlanRejection::Semantic);
@@ -233,8 +231,10 @@ impl TransactionFrontierDraft {
                     .inst_block(self.entry_branches[ordinal + 1])
                     .ok_or(TransactionPlanRejection::Semantic)?
             };
-            if function.dfg.inst_args(compare) != [parameters[4]]
-                || imm.bits() != ordinal as i64
+            let operands = function.dfg.inst_args(compare);
+            if operands.len() != 2
+                || operands[0] != parameters[4]
+                || constant(operands[1]) != Some(ordinal as i64)
                 || blocks[0].block(&function.dfg.value_lists) != block
                 || blocks[1].block(&function.dfg.value_lists) != next
             {
