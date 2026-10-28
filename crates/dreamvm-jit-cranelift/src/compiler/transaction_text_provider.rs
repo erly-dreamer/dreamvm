@@ -156,8 +156,33 @@ impl PreparedTransactionTextArtifactBuild {
 /// The incomplete emitted graph is inspection data until loader and service qualification.
 pub(crate) struct EmittedTransactionTextArtifact {
     pub(crate) artifact: StaticModuleArtifact,
+    pub(crate) proof: TransactionObjectProof,
     pub(crate) plan: TransactionPlan,
     pub(crate) costs: TransactionSourceCosts,
+}
+
+/// Private proof that the exact inspected bytes came from the verified producer.
+pub(crate) struct TransactionObjectProof {
+    key: dreamvm_native_code::ArtifactKeyDigest,
+    object: dreamvm_native_code::Fingerprint,
+}
+
+impl TransactionObjectProof {
+    pub(crate) fn matches(&self, artifact: &StaticModuleArtifact) -> bool {
+        use sha2::{Digest, Sha256};
+        self.key == artifact.manifest.key().digest()
+            && self.object
+                == dreamvm_native_code::Fingerprint::new(Sha256::digest(&artifact.object).into())
+    }
+
+    pub(crate) fn commitment(
+        self,
+    ) -> (
+        dreamvm_native_code::ArtifactKeyDigest,
+        dreamvm_native_code::Fingerprint,
+    ) {
+        (self.key, self.object)
+    }
 }
 
 impl PreparedTransactionTextArtifactBuild {
@@ -221,11 +246,17 @@ impl PreparedTransactionTextArtifactBuild {
             .map_err(|_| Error::Artifact)?;
         let manifest = artifact_manifest_from_inspection(&key, &bytes, &consumer, &inspected)
             .map_err(|_| Error::Artifact)?;
+        use sha2::{Digest, Sha256};
+        let proof = TransactionObjectProof {
+            key: key.digest(),
+            object: dreamvm_native_code::Fingerprint::new(Sha256::digest(&bytes).into()),
+        };
         Ok(EmittedTransactionTextArtifact {
             artifact: StaticModuleArtifact {
                 object: bytes,
                 manifest,
             },
+            proof,
             plan,
             costs,
         })
