@@ -8546,6 +8546,13 @@ impl Scheduler {
                             None
                         };
                         let (mut initial_native_request, native_pending) = match native_pending {
+                            #[cfg(feature = "scoped-transaction-jit")]
+                            Some(InterpError::NativeTransactionEntryRequested(_)) => {
+                                // A transaction offer that reached this owner boundary
+                                // no longer belongs to its original Dispatcher loan.
+                                // Continue the already-published source in bytecode.
+                                (None, None)
+                            }
                             Some(InterpError::NativeLocalCallEntryRequested(request))
                                 if request.entry_mode()
                                     == dreamvm_interp::NativeLocalCallEntryMode::Direct =>
