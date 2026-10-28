@@ -84,7 +84,17 @@ impl TransactionSourceCosts {
                 _ => None,
             };
             arithmetic.push(selected);
-            scalar.push(plan.scalar_interval(&binding, ordinal as u32));
+            let interval = selected
+                .filter(|operator| {
+                    !matches!(
+                        operator,
+                        SelectedSmallArithmeticOperator::Divide
+                            | SelectedSmallArithmeticOperator::Remainder
+                    )
+                })
+                .and_then(|_| plan.scalar_interval(&binding, ordinal as u32))
+                .filter(|interval| plan.sites().get(interval.successors().1 as usize).is_some());
+            scalar.push(interval);
             let target = if site.kind == dreamvm_native_statepoint::TransactionSiteKind::Control
                 && StandardCost::cost(instruction) == 0
                 && matches!(instruction, dreamvm_ir::Instruction::Jump { .. })
