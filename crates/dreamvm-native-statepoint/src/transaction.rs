@@ -524,21 +524,28 @@ pub fn prepare_transaction_plan(
             continue;
         }
         let next = start + 1;
-        let mut end = next;
-        if next < sites.len() && predecessors[next] == 1 && prefix_ends[next] != 0 {
-            let node = execution
-                .instruction(sites[start].source.offset)
-                .ok_or(TransactionPlanRejection::Semantic)?;
-            if let [action] = node.actions()
-                && matches!(action.kind, dreamvm_ir::ControlFlowEdgeKind::FallThrough)
-                && action.target.is_some_and(|target| {
-                    target.source() == sites[next].source
-                        && target.subsite() == dreamvm_ir::InstructionSubsite::Instruction
-                })
-            {
-                end = prefix_ends[next] as usize;
-            }
+        if next >= sites.len() {
+            continue;
         }
+        let node = execution
+            .instruction(sites[start].source.offset)
+            .ok_or(TransactionPlanRejection::Semantic)?;
+        let [action] = node.actions() else {
+            continue;
+        };
+        if !matches!(action.kind, dreamvm_ir::ControlFlowEdgeKind::FallThrough)
+            || !action.target.is_some_and(|target| {
+                target.source() == sites[next].source
+                    && target.subsite() == dreamvm_ir::InstructionSubsite::Instruction
+            })
+        {
+            continue;
+        }
+        let end = if predecessors[next] == 1 && prefix_ends[next] != 0 {
+            prefix_ends[next] as usize
+        } else {
+            next
+        };
         prefix_ends[start] = u32::try_from(end).map_err(|_| TransactionPlanRejection::Storage)?;
     }
     drop(binding);
