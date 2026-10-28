@@ -121,6 +121,11 @@ fn expired_receive_enters_original_timeout_successor() {
         match scheduler.run_one() {
             RunResult::Waiting(owner) if owner == pid && !expired
                 && scheduler.test_at_receive_boundary(&pid, "g6_statem_adv_stop_and_reply", "collect", 0) => {
+                    let armed = scheduler.test_with_resident(&pid, |process| {
+                        (process.receive_timer.is_some(), process.receive_timeout_ip)
+                    }).expect("parked resident");
+                    assert_eq!(armed, (true, Some(timeout.offset.index())),
+                        "the original actor owns this exact Timeout instruction");
                     clock.freeze();
                     let remaining = scheduler.time_until_next_timer().expect("real receive timer armed");
                     assert!(!remaining.is_zero() && remaining <= std::time::Duration::from_millis(100),
