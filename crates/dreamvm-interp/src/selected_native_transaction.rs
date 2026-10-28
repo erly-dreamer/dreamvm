@@ -132,7 +132,7 @@ impl Dispatcher<'_, '_, '_> {
     }
 
     /// Offer a successor only after the original source and postlude complete.
-    fn offer_completed_transaction_source(&mut self, ip: usize, ready_only: bool) {
+    pub(super) fn offer_completed_transaction_source(&mut self, ip: usize, ready_only: bool) {
         if !self.transaction_entry_enabled || self.process.native_local_call.active.is_some()
             || self.process.native_local_call.pending_external.is_some()
         {
