@@ -772,6 +772,11 @@ enum SelectedPacket {
     Integer(OwnedIntegerRecursionStatepoints),
     #[cfg(feature = "scoped-term-control-jit")]
     Term(dreamvm_native_statepoint::TermControlPlan),
+    #[cfg(feature = "scoped-transaction-jit")]
+    Transaction {
+        plan: dreamvm_native_statepoint::TransactionPlan,
+        costs: crate::execution_word_lowering::transaction_control::TransactionSourceCosts,
+    },
 }
 impl SelectedPacket {
     fn retained_heap_bytes(&self) -> Option<u64> {
@@ -779,6 +784,10 @@ impl SelectedPacket {
             Self::Integer(packet) => packet.retained_heap_bytes(),
             #[cfg(feature = "scoped-term-control-jit")]
             Self::Term(packet) => packet.retained_heap_bytes(),
+            #[cfg(feature = "scoped-transaction-jit")]
+            Self::Transaction { plan, costs } => plan
+                .retained_heap_bytes()?
+                .checked_add(costs.retained_heap_bytes()?),
         }
     }
     fn bind(&self, module: &DreamModule) -> Result<(), SelectedBindingError> {
@@ -794,6 +803,12 @@ impl SelectedPacket {
             Self::Term(packet) => {
                 packet
                     .execution()
+                    .bind(module)
+                    .map_err(|_| SelectedBindingError::Source)?;
+            }
+            #[cfg(feature = "scoped-transaction-jit")]
+            Self::Transaction { plan, .. } => {
+                plan.execution()
                     .bind(module)
                     .map_err(|_| SelectedBindingError::Source)?;
             }
@@ -814,6 +829,8 @@ impl SelectedArtifactOwner {
             SelectedPacket::Integer(packet) => Some(packet),
             #[cfg(feature = "scoped-term-control-jit")]
             SelectedPacket::Term(_) => None,
+            #[cfg(feature = "scoped-transaction-jit")]
+            SelectedPacket::Transaction { .. } => None,
         }
     }
     #[cfg(feature = "scoped-term-control-jit")]
@@ -821,6 +838,20 @@ impl SelectedArtifactOwner {
         match self.packet.as_ref()? {
             SelectedPacket::Term(packet) => Some(packet),
             SelectedPacket::Integer(_) => None,
+            #[cfg(feature = "scoped-transaction-jit")]
+            SelectedPacket::Transaction { .. } => None,
+        }
+    }
+    #[cfg(feature = "scoped-transaction-jit")]
+    fn transaction_packet(
+        &self,
+    ) -> Option<(
+        &dreamvm_native_statepoint::TransactionPlan,
+        &crate::execution_word_lowering::transaction_control::TransactionSourceCosts,
+    )> {
+        match self.packet.as_ref()? {
+            SelectedPacket::Transaction { plan, costs } => Some((plan, costs)),
+            _ => None,
         }
     }
     fn arm_retirement(&self, inner: Arc<ServiceInner>) {

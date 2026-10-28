@@ -54,6 +54,15 @@ impl TransactionSourceCosts {
         })
     }
 
+    pub(crate) fn retained_heap_bytes(&self) -> Option<u64> {
+        let debits = self.debits.len().checked_mul(core::mem::size_of::<u32>())?;
+        let arithmetic = self
+            .arithmetic
+            .len()
+            .checked_mul(core::mem::size_of::<Option<SelectedSmallArithmeticOperator>>())?;
+        u64::try_from(debits.checked_add(arithmetic)?).ok()
+    }
+
     pub(crate) fn fingerprint(&self, plan: &TransactionPlan) -> dreamvm_native_code::Fingerprint {
         use sha2::{Digest, Sha256};
         let mut digest = Sha256::new();
