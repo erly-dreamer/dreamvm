@@ -431,7 +431,9 @@ extern "C" fn transaction_operation<'outer, 'scope, 'dispatch, 'ctx, 'term_scope
     }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         #[cfg(test)]
-        transaction_observation::pause_at_frontier(code.plan.fingerprint(), frontier);
+        if phase == Phase::ExecuteFrontier {
+            transaction_observation::pause_at_frontier(code.plan.fingerprint(), frontier);
+        }
         if runtime.code_epoch.load(Ordering::Acquire) != runtime.expected_epoch
             || runtime.trace_generation.load(Ordering::Acquire) != runtime.expected_trace_generation
             || runtime.debugger_attached.load(Ordering::Acquire)
