@@ -24,6 +24,8 @@ selected-etf-fun-env-index-consumer = []
 # Private consumer wiring for the owning backend's scoped term component.
 # This admits no invocation without its exact ready sealed artifact.
 scoped-term-control-jit = []
+# Private scoped transaction consumer for the owning backend.
+scoped-transaction-jit = []
 # Compile focused binary-match dispatch counters. The normal interpreter and
 # shipped JIT omit both the counters and their hot-path recording calls. The
 # forwarded native-boundary observer attributes an exact external call through

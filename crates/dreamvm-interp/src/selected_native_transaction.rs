@@ -2,6 +2,108 @@
 use super::*;
 use dreamvm_native_statepoint::TransactionFrontier as Frontier;
 
+impl Dispatcher<'_, '_, '_> {
+    /// Check the source-relative shape against the current canonical frame.
+    /// An unprovable frame or handler keeps the original bytecode source.
+    fn transaction_source_shape_is_current(
+        &self,
+        plan: &dreamvm_native_statepoint::TransactionPlan,
+        ordinal: u32,
+    ) -> bool {
+        use dreamvm_ir::FrameState;
+
+        let Some(site) = plan.sites().get(ordinal as usize) else {
+            return false;
+        };
+        let (Some(state), Some(initialized)) = (site.state, site.initialized) else {
+            return false;
+        };
+        if plan.source_entry(site.source) != Some(ordinal)
+            || site.source.offset.index() != self.process.ip
+            || site.source.function.module != self.cur_module.semantic_identity()
+            || self
+                .cur_module
+                .function_at_ip(self.process.ip)
+                .is_none_or(|function| function.entry != site.source.function.entry)
+            || self.process.catch_stack.len() != self.process.module_catch_stack.len()
+        {
+            return false;
+        }
+
+        let base = match self.process.call_stack.last() {
+            Some(frame)
+                if frame.return_ip == APPLY_FUN_RETURN_SENTINEL
+                    || frame.return_ip == TAIL_TRACE_RETURN_SENTINEL =>
+            {
+                return false;
+            }
+            Some(frame) => frame.caller_y_top,
+            None => 0,
+        };
+        let frame_words = match state.frame {
+            FrameState::NoFrame => 0,
+            FrameState::Open { slots } => usize::from(slots),
+        };
+        if base.checked_add(frame_words) != Some(self.process.y_top) {
+            return false;
+        }
+
+        let (x_extent, y_extent) = plan.register_extents();
+        for index in 0..x_extent {
+            let Ok(index) = u16::try_from(index) else {
+                return false;
+            };
+            if initialized.contains(Register::X(index))
+                && self.process.x_regs.get(usize::from(index)).is_none()
+            {
+                return false;
+            }
+        }
+        for index in 0..y_extent {
+            let Ok(index) = u16::try_from(index) else {
+                return false;
+            };
+            if initialized.contains(Register::Y(index)) && usize::from(index) >= frame_words {
+                return false;
+            }
+        }
+
+        let depth = self.process.call_stack.len();
+        let local_handler = self
+            .process
+            .catch_stack
+            .last()
+            .zip(self.process.module_catch_stack.last())
+            .filter(|(frame, _)| frame.stack_depth as usize == depth);
+        match (state.active_handler, local_handler) {
+            (None, None) => true,
+            (Some(expected), Some((frame, owner))) => {
+                let saved_slot =
+                    (frame.y_stack_depth as usize).checked_sub(1 + usize::from(owner.y_register));
+                let current_slot = self
+                    .process
+                    .y_top
+                    .checked_sub(1 + usize::from(expected.tag));
+                let restored_words = match expected.restore_frame {
+                    FrameState::NoFrame => 0,
+                    FrameState::Open { slots } => usize::from(slots),
+                };
+                owner.same_owner(self.cur_module.owner())
+                    && saved_slot.is_some()
+                    && saved_slot == current_slot
+                    && base.checked_add(restored_words) == Some(frame.y_stack_depth as usize)
+                    && self
+                        .cur_module
+                        .label_offsets
+                        .get(&Label(frame.label))
+                        .copied()
+                        == Some(expected.target.index())
+            }
+            _ => false,
+        }
+    }
+}
+
 type OperationFn =
     for<'a, 'b, 'c> fn(
         &mut Dispatcher<'a, 'b, 'c>,
@@ -16,6 +118,20 @@ type OperationFn =
 #[doc(hidden)]
 #[derive(Clone, Copy)]
 pub struct NativeTransactionOperation(OperationFn);
+
+impl NativeTransactionOperation {
+    fn invoke(
+        self,
+        dispatcher: &mut Dispatcher<'_, '_, '_>,
+        instruction: &Instruction,
+        module: &ExecutionModuleDispatchBorrow,
+        ip: &mut usize,
+        fcalls: &mut i32,
+        before: i32,
+    ) -> Result<Result<(), DispatchStop>, NativeLocalCallEntryRefusal> {
+        (self.0)(dispatcher, instruction, module, ip, fcalls, before)
+    }
+}
 
 // Each invocation validates only its already-selected variant. The full
 // frontier match occurs once during binding, before native execution.
@@ -52,17 +168,7 @@ macro_rules! transaction_operations {
 
 transaction_operations! {
     Label, transaction_label, Instruction::Label { .. } => |dispatcher, module, ip, fcalls, before| {
-        if dispatcher.process.gates.resident_stateless_bif().as_ref().is_some_and(|holder| {
-            holder.resume_ip == *ip
-                && (holder.site == ResidentStatelessBifSite::NifStartBifIntercept
-                    || holder.target == ResidentBifTarget::RuntimeDebuggerNotify)
-        }) || dispatcher.debugger_entry_pending() {
-            dispatcher.with_canonical_dispatch(ip, fcalls, |s| s.op_marker(module))
-        } else {
-            module.activated_module().record_function_coverage_at_entry_ip(*ip);
-            *ip += 1;
-            Ok(())
-        }
+        dispatcher.op_label_local(module, ip, fcalls)
     };
     Line, transaction_line, Instruction::Line { .. } => |dispatcher, module, ip, fcalls, before| {
         dispatcher.op_line_marker(module, ip)

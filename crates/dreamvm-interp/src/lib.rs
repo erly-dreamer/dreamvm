@@ -373,7 +373,9 @@ fn enter_external_callsite(
 mod code_service;
 mod resident_owner_transfer;
 mod selected_native_entry;
+#[cfg(feature = "scoped-transaction-jit")]
 mod selected_native_transaction;
+#[cfg(feature = "scoped-transaction-jit")]
 #[doc(hidden)]
 pub use selected_native_transaction::{
     NativeTransactionOperation, bind_native_transaction_operation,
@@ -12063,6 +12065,36 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         })
     }
 
+    /// Execute the original label marker and its observer gates.
+    #[inline(always)]
+    fn op_label_local(
+        &mut self,
+        module: &ExecutionModuleDispatchBorrow,
+        ip: &mut usize,
+        fcalls: &mut i32,
+    ) -> Result<(), DispatchStop> {
+        if self
+            .process
+            .gates
+            .resident_stateless_bif()
+            .as_ref()
+            .is_some_and(|holder| {
+                holder.resume_ip == *ip
+                    && (holder.site == ResidentStatelessBifSite::NifStartBifIntercept
+                        || holder.target == ResidentBifTarget::RuntimeDebuggerNotify)
+            })
+            || self.debugger_entry_pending()
+        {
+            self.with_canonical_dispatch(ip, fcalls, |s| s.op_marker(module))
+        } else {
+            module
+                .activated_module()
+                .record_function_coverage_at_entry_ip(*ip);
+            *ip += 1;
+            Ok(())
+        }
+    }
+
     /// Dispatch a single instruction, returning the step outcome.
     ///
     /// After iter 42 Stage 2 each arm is a one-liner that delegates to an
@@ -12147,28 +12179,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // to `dispatch_cold`.
         match instr {
             // --- trivial straight-line handlers: pure local `*ip += 1` ---
-            Instruction::Label { .. } => {
-                if self
-                    .process
-                    .gates
-                    .resident_stateless_bif()
-                    .as_ref()
-                    .is_some_and(|holder| {
-                        holder.resume_ip == *ip
-                            && (holder.site == ResidentStatelessBifSite::NifStartBifIntercept
-                                || holder.target == ResidentBifTarget::RuntimeDebuggerNotify)
-                    })
-                    || self.debugger_entry_pending()
-                {
-                    self.with_canonical_dispatch(ip, fcalls, |s| s.op_marker(module))
-                } else {
-                    module
-                        .activated_module()
-                        .record_function_coverage_at_entry_ip(*ip);
-                    *ip += 1;
-                    Ok(())
-                }
-            }
+            Instruction::Label { .. } => self.op_label_local(module, ip, fcalls),
 
             // Source and coverage markers only advance. Instrumented body
             // markers enter the loaded debugger helper.
