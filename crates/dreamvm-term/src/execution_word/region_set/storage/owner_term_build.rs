@@ -462,6 +462,10 @@ impl RegionSetOwner {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the canonical transaction retains independent root, reservation, observation and merge loans"
+    )]
     pub(super) fn install_prepared_leaf_term_build_preserving_roots(
         &mut self,
         lease: &SchedulerTermLease,
@@ -817,6 +821,10 @@ impl RegionSetOwner {
         ))
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the canonical transaction retains independent root, reservation, observation and merge loans"
+    )]
     fn install_prepared_graph_term_build_inner(
         &mut self,
         lease: &SchedulerTermLease,

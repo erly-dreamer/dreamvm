@@ -63,26 +63,7 @@ impl TermBuildLeaf {
         ExecutionWord::small(value).map_err(|_| RegionSetTermBuildRejection::Capacity)?;
         Ok(Self::Small(value))
     }
-    fn atom(atom: Atom) -> Result<Self, RegionSetTermBuildRejection> {
-        Ok(Self::Atom(atom))
-    }
-    fn nil() -> Result<Self, RegionSetTermBuildRejection> {
-        Ok(Self::Nil)
-    }
-    fn reference(identity: Ref) -> Result<Self, RegionSetTermBuildRejection> {
-        Ok(Self::Cold(TermBuildColdLeaf::Ref { identity }))
-    }
-    fn magic_reference(
-        identity: Ref,
-        payload: MagicPayload,
-    ) -> Result<Self, RegionSetTermBuildRejection> {
-        Ok(Self::Cold(TermBuildColdLeaf::MagicRef {
-            descriptor: Some(ContainedMagicRefDescriptor::new(identity, payload)),
-        }))
-    }
-    fn port(identity: Port) -> Result<Self, RegionSetTermBuildRejection> {
-        Ok(Self::Cold(TermBuildColdLeaf::Port { identity }))
-    }
+
     fn resource(resource: ResourceRef) -> Result<Self, RegionSetTermBuildRejection> {
         let descriptor = ContainedResourceDescriptor::new(resource);
         #[cfg(test)]
@@ -93,9 +74,7 @@ impl TermBuildLeaf {
             descriptor: Some(descriptor),
         }))
     }
-    fn pid(identity: Pid) -> Result<Self, RegionSetTermBuildRejection> {
-        Ok(Self::Cold(TermBuildColdLeaf::Pid { identity }))
-    }
+
     fn stage_bigint(value: &NumBigInt) -> Result<Self, RegionSetTermBuildRejection> {
         if let Some(value) = value.to_i64()
             && ExecutionWord::small(value).is_ok()
@@ -379,7 +358,7 @@ impl<'build> TermBuilder<'build> {
     /// Returns a build rejection when the semantic-plan value table cannot
     /// grow.
     pub fn atom(&mut self, atom: Atom) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        self.stage_leaf(TermBuildLeaf::atom(atom)?)
+        self.stage_leaf(TermBuildLeaf::Atom(atom))
     }
 
     /// Stage canonical nil.
@@ -389,7 +368,7 @@ impl<'build> TermBuilder<'build> {
     /// Returns a build rejection when the semantic-plan value table cannot
     /// grow.
     pub fn nil(&mut self) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        self.stage_leaf(TermBuildLeaf::nil()?)
+        self.stage_leaf(TermBuildLeaf::Nil)
     }
 
     /// Stage one canonical ordinary reference identity.
@@ -407,7 +386,7 @@ impl<'build> TermBuilder<'build> {
         &mut self,
         identity: Ref,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        self.stage_leaf(TermBuildLeaf::reference(identity)?)
+        self.stage_leaf(TermBuildLeaf::Cold(TermBuildColdLeaf::Ref { identity }))
     }
 
     /// Stage one payload-bearing magic reference.
@@ -427,7 +406,9 @@ impl<'build> TermBuilder<'build> {
         identity: Ref,
         payload: MagicPayload,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        self.stage_leaf(TermBuildLeaf::magic_reference(identity, payload)?)
+        self.stage_leaf(TermBuildLeaf::Cold(TermBuildColdLeaf::MagicRef {
+            descriptor: Some(ContainedMagicRefDescriptor::new(identity, payload)),
+        }))
     }
 
     /// Stage one canonical port identity.
@@ -445,7 +426,7 @@ impl<'build> TermBuilder<'build> {
         &mut self,
         identity: Port,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        self.stage_leaf(TermBuildLeaf::port(identity)?)
+        self.stage_leaf(TermBuildLeaf::Cold(TermBuildColdLeaf::Port { identity }))
     }
 
     /// Stage one DREAM-native resource identity.
@@ -502,7 +483,7 @@ impl<'build> TermBuilder<'build> {
     /// allocated. A foreign local identity rejects later at destination
     /// installation without mutating the owner or its complete root cohort.
     pub fn pid(&mut self, identity: Pid) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        self.stage_leaf(TermBuildLeaf::pid(identity)?)
+        self.stage_leaf(TermBuildLeaf::Cold(TermBuildColdLeaf::Pid { identity }))
     }
 
     /// Stage one external `fun M:F/A` identity.
@@ -1259,18 +1240,18 @@ impl<'build> GraphTermBuilder<'build> {
     }
 
     pub fn atom(&mut self, atom: Atom) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        self.stage_leaf(TermBuildLeaf::atom(atom)?)
+        self.stage_leaf(TermBuildLeaf::Atom(atom))
     }
 
     pub fn nil(&mut self) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        self.stage_leaf(TermBuildLeaf::nil()?)
+        self.stage_leaf(TermBuildLeaf::Nil)
     }
 
     pub fn reference(
         &mut self,
         identity: Ref,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        self.stage_leaf(TermBuildLeaf::reference(identity)?)
+        self.stage_leaf(TermBuildLeaf::Cold(TermBuildColdLeaf::Ref { identity }))
     }
 
     pub fn magic_reference(
@@ -1278,14 +1259,16 @@ impl<'build> GraphTermBuilder<'build> {
         identity: Ref,
         payload: MagicPayload,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        self.stage_leaf(TermBuildLeaf::magic_reference(identity, payload)?)
+        self.stage_leaf(TermBuildLeaf::Cold(TermBuildColdLeaf::MagicRef {
+            descriptor: Some(ContainedMagicRefDescriptor::new(identity, payload)),
+        }))
     }
 
     pub fn port(
         &mut self,
         identity: Port,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        self.stage_leaf(TermBuildLeaf::port(identity)?)
+        self.stage_leaf(TermBuildLeaf::Cold(TermBuildColdLeaf::Port { identity }))
     }
 
     pub fn resource_magic_reference(
@@ -1316,7 +1299,7 @@ impl<'build> GraphTermBuilder<'build> {
     }
 
     pub fn pid(&mut self, identity: Pid) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        self.stage_leaf(TermBuildLeaf::pid(identity)?)
+        self.stage_leaf(TermBuildLeaf::Cold(TermBuildColdLeaf::Pid { identity }))
     }
 
     #[doc(hidden)]

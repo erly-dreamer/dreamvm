@@ -2704,26 +2704,37 @@ impl RegionSetOwner {
         let plan = match plan.recipe {
             PreparedTermBuildRecipe::Graph(graph) => graph,
             PreparedTermBuildRecipe::Leaf(leaf) => {
-                if !roles.is_empty() || !shared.is_empty()
+                if !roles.is_empty()
+                    || !shared.is_empty()
                     || reserve_fragment_slot.is_some() && !leaf.message_purpose.is_message()
                     || first_tuple_child && leaf.message_purpose.is_message()
                 {
-                    return Err(reject_sources(shared, FragmentHeapCopyRejection::InvalidReference));
+                    return Err(reject_sources(
+                        shared,
+                        FragmentHeapCopyRejection::InvalidReference,
+                    ));
                 }
-                let (mut commit, original_roots) = self.install_prepared_leaf_term_build_preserving_roots(
-                    lease,
-                    existing_roots,
-                    binary_vheap_base,
-                    leaf,
-                    reserve_fragment_slot,
-                    ref_events,
-                    first_tuple_child,
-                    flat_merge,
-                ).map_err(|rejection| RegionSetFragmentInstallFailure {
-                    rejection: map_fragment_install_rejection(map_term_build_fragment_rejection(rejection)),
-                    retirement_incident: false,
-                })?;
-                let rewritten_existing_roots = commit.rewritten_existing_roots.take().unwrap_or(original_roots);
+                let (mut commit, original_roots) = self
+                    .install_prepared_leaf_term_build_preserving_roots(
+                        lease,
+                        existing_roots,
+                        binary_vheap_base,
+                        leaf,
+                        reserve_fragment_slot,
+                        ref_events,
+                        first_tuple_child,
+                        flat_merge,
+                    )
+                    .map_err(|rejection| RegionSetFragmentInstallFailure {
+                        rejection: map_fragment_install_rejection(
+                            map_term_build_fragment_rejection(rejection),
+                        ),
+                        retirement_incident: false,
+                    })?;
+                let rewritten_existing_roots = commit
+                    .rewritten_existing_roots
+                    .take()
+                    .unwrap_or(original_roots);
                 let placed_in_fragment = commit.fragment_span.is_some();
                 return Ok(RegionSetImportedTermBuildCommit {
                     cohort_outputs: commit.cohort_outputs,
@@ -3036,7 +3047,9 @@ impl RegionSetOwner {
                 self.shallow_validate_root_word(&identity, *word)
                     .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
             }
-            let PreparedTermBuildRecipe::Graph(plan) = &prepared.imported.plan.recipe else { return Ok(None); };
+            let PreparedTermBuildRecipe::Graph(plan) = &prepared.imported.plan.recipe else {
+                return Ok(None);
+            };
             self.try_install_inline_imported_tuple_update(
                 lease,
                 roots,
@@ -3144,7 +3157,9 @@ impl RegionSetOwner {
                 self.shallow_validate_root_word(&identity, *word)
                     .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
             }
-            let PreparedTermBuildRecipe::Graph(plan) = &prepared.imported.plan.recipe else { return Ok(None); };
+            let PreparedTermBuildRecipe::Graph(plan) = &prepared.imported.plan.recipe else {
+                return Ok(None);
+            };
             charge(
                 roots
                     .len()

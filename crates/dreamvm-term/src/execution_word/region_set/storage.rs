@@ -3532,13 +3532,28 @@ enum TermBuildLeaf {
 }
 
 enum TermBuildColdLeaf {
-    Ref { identity: Ref },
-    MagicRef { descriptor: Option<ContainedMagicRefDescriptor> },
-    Port { identity: Port },
-    Resource { descriptor: Option<ContainedResourceDescriptor> },
-    Pid { identity: Pid },
-    BigInt { sign: ResidentBigIntSign, limbs: Box<[u64]> },
-    Float { bits: u64 },
+    Ref {
+        identity: Ref,
+    },
+    MagicRef {
+        descriptor: Option<ContainedMagicRefDescriptor>,
+    },
+    Port {
+        identity: Port,
+    },
+    Resource {
+        descriptor: Option<ContainedResourceDescriptor>,
+    },
+    Pid {
+        identity: Pid,
+    },
+    BigInt {
+        sign: ResidentBigIntSign,
+        limbs: Box<[u64]>,
+    },
+    Float {
+        bits: u64,
+    },
 }
 
 struct GraphTermBuildPlan {
@@ -3600,6 +3615,10 @@ pub struct PreparedTermBuild {
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the original graph carrier stays inline without an additional fallible allocation"
+)]
 enum PreparedTermBuildRecipe {
     Leaf(PreparedTermBuildLeaf),
     Graph(PreparedGraphTermBuild),
@@ -3809,8 +3828,14 @@ pub struct TermBuilder<'build> {
 }
 
 enum TermBuilderState<'build> {
-    Empty { allocator: OriginAllocator, local_root_count: usize },
-    Leaf { plan: TermBuildLeafPlan, selected: bool },
+    Empty {
+        allocator: OriginAllocator,
+        local_root_count: usize,
+    },
+    Leaf {
+        plan: TermBuildLeafPlan,
+        selected: bool,
+    },
     Graph(GraphTermBuilder<'build>),
 }
 

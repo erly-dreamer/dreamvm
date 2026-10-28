@@ -494,6 +494,10 @@ impl TermBuildColdLeaf {
         }
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "a mismatched move returns the original guarded node without allocation"
+    )]
     pub(super) fn from_node(node: TermBuildNode) -> Result<Self, TermBuildNode> {
         Ok(match node {
             TermBuildNode::Ref { identity } => Self::Ref { identity },
@@ -2697,6 +2701,10 @@ impl GraphTermBuildPlan {
             young_binary_words: self.young_binary_words,
         })
     }
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the exact graph and move-only payloads without a failure allocation"
+    )]
     fn prepare_with_root_binding_recovering<ResolveError>(
         self,
         mut resolve_atom: impl AtomResolver<Error = ResolveError>,

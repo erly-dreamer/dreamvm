@@ -38,6 +38,7 @@ pub struct PreparedRegionSetSameOwnerMessageConversion {
     literal_roots: BuildBox<ExecutionWord>,
     plan: PreparedGraphTermBuild,
     message_copy_words: Option<Box<[usize]>>,
+    _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
 impl PreparedRegionSetSameOwnerMessageConversion {
@@ -2321,6 +2322,7 @@ impl RegionSetOwner {
                                     literal_roots: finish_message_array(existing_roots)?,
                                     plan,
                                     message_copy_words: copy_words,
+                                    _thread_bound: PhantomData,
                                 },
                             )
                         }
