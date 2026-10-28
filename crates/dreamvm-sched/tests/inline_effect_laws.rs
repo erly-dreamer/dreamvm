@@ -276,7 +276,7 @@ fn law(label: &str, entry: &str, shape: impl Fn(i64) -> Vec<i64> + Sync, bound: 
 
 #[test]
 fn a_ring_hop_stays_inside_one_dispatcher_run() {
-    // Measured 1.04 runs, 0 settlement stops, 5.0 mallocs.
+    // A ring hop stays in the dispatcher and bounds message-copy allocations.
     law(
         "ring_hop",
         "ring_hops",
@@ -284,7 +284,7 @@ fn a_ring_hop_stays_inside_one_dispatcher_run() {
         Bound {
             dispatcher_runs: 1.1,
             settlement_stops: 0.1,
-            mallocs: 5.0,
+            mallocs: 2.5,
         },
     );
 }
