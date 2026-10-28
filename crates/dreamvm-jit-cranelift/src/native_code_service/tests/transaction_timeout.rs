@@ -74,7 +74,8 @@ fn expired_receive_enters_original_timeout_successor() {
             RunResult::Waiting(owner) if owner == pid && !expired
                 && scheduler.test_at_receive_boundary(&pid, "g6_statem_adv_stop_and_reply", "collect", 0) => {
                     let remaining = scheduler.time_until_next_timer().expect("real receive timer armed");
-                    assert!(!remaining.is_zero(), "timer has not expired at the park");
+                    assert_eq!(remaining, std::time::Duration::from_millis(100),
+                        "the original collect receive timer is armed at its fixture deadline");
                     clock.advance(remaining);
                     assert!(scheduler.time_until_next_timer().is_some_and(|time| time.is_zero()),
                         "the original receive timer reached its deadline");
