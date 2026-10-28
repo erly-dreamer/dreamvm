@@ -85,7 +85,7 @@ fn trace_generation_interrupts_real_send_without_replay() {
         assert_eq!(fields[0], Term::Atom(erly_symbols::Atom::known("work")));
         assert!(matches!(fields[1], Term::SmallInteger(7) | Term::Integer(7)));
         assert!(matches!(fields[2], Term::SmallInteger(n) if n == sequence)
-            || matches!(fields[2], Term::Integer(n) if n == i64::from(sequence)));
+            || matches!(fields[2], Term::Integer(n) if n == i32::from(sequence)));
     }
     assert!(scheduler.test_take_mailbox_message(&receiver).expect("mailbox read").is_none(),
         "observer interruption did not replay the send");
