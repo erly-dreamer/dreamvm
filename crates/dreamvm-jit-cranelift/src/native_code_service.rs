@@ -3867,6 +3867,7 @@ mod tests {
         feature = "execution-word-jit",
         feature = "test-observability",
         not(feature = "scoped-term-control-jit"),
+        not(feature = "scoped-transaction-jit"),
         target_arch = "x86_64",
         target_os = "linux",
         not(miri)
