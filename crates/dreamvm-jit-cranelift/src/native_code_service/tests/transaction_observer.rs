@@ -4,8 +4,10 @@ use super::*;
 use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
 use erly_etf::Term;
 
-#[test]
-fn trace_generation_interrupts_real_send_without_replay() {
+#[derive(Clone, Copy)]
+enum ObserverChange { Trace, Reload }
+
+fn observer_change_interrupts_real_send_without_replay(change: ObserverChange) {
     use crate::execution_word_lowering::term_invocation::transaction_observation;
     let bifs = dreamvm::build_bif_table();
     let plan = production_plan(&bifs);
@@ -34,14 +36,21 @@ fn trace_generation_interrupts_real_send_without_replay() {
         dreamvm_atom_table::AtomTable::default(), bifs, environment, construction,
     ).expect("real scheduler");
     let receiver = scheduler.test_admit_resident(Default::default());
+    let reload_module = Arc::clone(&module);
+    let sibling = match change {
+        ObserverChange::Reload => Some(scheduler.new_sibling(dreamvm_sched::SchedulerId(1))),
+        ObserverChange::Trace => None,
+    };
     let owner = scheduler.activate_portable_module(module).expect("producer publication");
     let producer = scheduler.atom_table().intern("producer").expect("producer atom");
     let entry = scheduler.prepare_selected_direct_entry(producer, &[
         Term::Integer(7), Term::Integer(2), Term::Pid(receiver.to_erly()),
     ]).expect("real producer entry");
     let pid = scheduler.try_spawn_activated_boot_driver(owner, entry).expect("real producer actor");
-    let vm = Arc::clone(&scheduler.arc_environment().vm_registries);
-    let before = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(&vm);
+    let environment = scheduler.arc_environment();
+    let vm = Arc::clone(&environment.vm_registries);
+    let trace_before = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(&vm);
+    let epoch_before = environment.code_load_epoch.load();
     let (arrived_tx, arrived_rx) = std::sync::mpsc::sync_channel(1);
     let (updated_tx, updated_rx) = std::sync::mpsc::sync_channel(1);
     transaction_observation::clear();
@@ -51,7 +60,13 @@ fn trace_generation_interrupts_real_send_without_replay() {
     let updater = std::thread::spawn(move || {
         let update = arrived_rx.recv_timeout(Duration::from_secs(5))
             .map_err(|error| format!("transaction send frontier was not reached: {error}"))
-            .and_then(|()| change_forwarding_observer(&updater_vm, &observer_pid, ForwardingObserverChange::SelectedCallCount));
+            .and_then(|()| match change {
+                ObserverChange::Trace => change_forwarding_observer(
+                    &updater_vm, &observer_pid, ForwardingObserverChange::SelectedCallCount,
+                ).map(|_| ()),
+                ObserverChange::Reload => sibling.expect("reload sibling").activate_portable_module(reload_module)
+                    .map(|_| ()).map_err(|error| format!("real reload failed: {error:?}")),
+            });
         let reply = update.as_ref().map(|_| ()).map_err(std::string::ToString::to_string);
         let _ = updated_tx.send(reply);
         update
@@ -71,9 +86,17 @@ fn trace_generation_interrupts_real_send_without_replay() {
     }));
     let update = updater.join().expect("observer thread did not panic");
     let result = match execution { Ok(result) => result, Err(payload) => std::panic::resume_unwind(payload) };
-    let update = update.expect("actual trace publication succeeds");
-    let ForwardingObserverUpdate::TraceGeneration(generation) = update else { panic!("actual trace generation expected") };
-    assert!(generation > before, "actual trace publication advanced generation");
+    update.expect("actual observer publication succeeds");
+    match change {
+        ObserverChange::Trace => assert!(
+            dreamvm_bif_erlang::trace::selected_trace_pattern_generation(&vm) > trace_before,
+            "actual trace publication advanced generation",
+        ),
+        ObserverChange::Reload => assert!(
+            environment.code_load_epoch.load() > epoch_before,
+            "actual module publication advanced the code epoch",
+        ),
+    }
     assert_eq!(result, Term::Atom(erly_symbols::Atom::known("ok")));
     assert!(transaction_observation::snapshot().get(&fingerprint).is_some_and(|count| count.interrupts > 0),
         "the active transaction observed the generation change");
@@ -89,6 +112,16 @@ fn trace_generation_interrupts_real_send_without_replay() {
     }
     assert!(scheduler.test_take_mailbox_message(&receiver).expect("mailbox read").is_none(),
         "observer interruption did not replay the send");
+}
+
+#[test]
+fn trace_generation_interrupts_real_send_without_replay() {
+    observer_change_interrupts_real_send_without_replay(ObserverChange::Trace);
+}
+
+#[test]
+fn code_reload_interrupts_real_send_without_replay() {
+    observer_change_interrupts_real_send_without_replay(ObserverChange::Reload);
 }
 
 #[test]
