@@ -15260,16 +15260,16 @@ mod tests {
                 })
                 .unwrap();
                 let label = match heap
-                    .try_bounded_cons_build(
+                    .try_term_tail_build(
                         fixture.table.term_domain_lease(),
                         plan,
                         Vec::new(),
                         |_| -> Result<AtomIndex, Infallible> { unreachable!() },
                     )
-                    .unwrap()
+                    .unwrap_or_else(|_| panic!("the immediate token label is valid"))
                 {
-                    dreamvm_gc::ProcessRegionConsBuildAttempt::Appended(label) => label,
-                    dreamvm_gc::ProcessRegionConsBuildAttempt::NeedsGrowth(_) => {
+                    dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(label) => label,
+                    dreamvm_gc::ProcessRegionTermTailBuildAttempt::NeedsInventory(_) => {
                         panic!("an immediate token label needs no heap growth")
                     }
                 };
