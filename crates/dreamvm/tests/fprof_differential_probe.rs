@@ -151,7 +151,7 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Etf
                 return Err(format!("driver exited abnormally: {reason:?}"));
             }
             RunResult::Exception(pid, exc) if &pid == entry => {
-                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &exc {
+                if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) = &exc {
                     return Err(format!(
                         "driver raised {:?}, reason {:?}, stacktrace {:?}",
                         exception.class(),

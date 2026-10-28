@@ -663,8 +663,8 @@ fn tokens(value: dreamvm_term::OwnedTerm) -> Vec<Token> {
     visitor.0
 }
 
-fn exception_observation(error: dreamvm_interp::InterpError) -> String {
-    let dreamvm_interp::InterpError::OwnedUncaughtException(error) = error else {
+fn exception_observation(error: dreamvm_sched::SchedulerRunError) -> String {
+    let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(error) = error else {
         return format!("{error:?}");
     };
     struct Observation(Vec<String>);

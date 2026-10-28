@@ -106,7 +106,7 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Etf
             }
             RunResult::Exception(pid, exc) if &pid == entry => {
                 return Err(match exc {
-                    dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                    dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) => {
                         let (class, flags, reason, stacktrace) = exception.into_parts();
                         format!(
                             "driver raised {class:?} {flags:?}: reason={:?}, stacktrace={:?}",

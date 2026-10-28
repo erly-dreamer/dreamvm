@@ -131,7 +131,7 @@ impl PersistentRunner {
                     return Ok(dreamvm_etf::owned_to_etf(value).expect("export result"));
                 }
                 RunResult::Exception(p, error) if p == pid => {
-                    return Err(error);
+                    return Err(error.into());
                 }
                 RunResult::Drained => break,
                 _ => {}

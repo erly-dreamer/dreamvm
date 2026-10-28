@@ -6,7 +6,8 @@ use crate::*;
 ///
 /// The dying process detaches the reason and materialized stacktrace under its
 /// complete root inventory before owner exit begins. The scheduler retains
-/// this package through physical close and only then exposes it through
+/// this package through physical close and exposes it in its completed-run
+/// error. Interpreter and scheduler entry APIs expose the same package through
 /// [`InterpError::OwnedUncaughtException`]. No process word, heap owner, or
 /// resident capability crosses that terminal.
 #[doc(hidden)]

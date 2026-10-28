@@ -4739,7 +4739,8 @@ mod tests {
                     }
                     RunResult::Exception(owner, error) if owner == pid => {
                         assert!(expected.is_none(), "external leaf raised {error:?}");
-                        let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error
+                        let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) =
+                            error
                         else {
                             panic!("noninteger guard has an owned exception terminal: {error:?}");
                         };
@@ -5024,7 +5025,7 @@ mod tests {
                     }
                     RunResult::Exception(
                         owner,
-                        dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                        dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
                     ) if owner == pid => {
                         let (_, _, reason, trace) = exception.into_parts();
                         outcome = Some(Err((
@@ -6002,7 +6003,7 @@ mod tests {
                     break;
                 }
                 RunResult::Exception(owner, error) if owner == bad_pid => {
-                    let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error
+                    let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) = error
                     else {
                         panic!("real guard failure terminal: {error:?}")
                     };
@@ -6722,7 +6723,8 @@ mod tests {
                     }
                     RunResult::Exception(owner, error) if owner == pid => {
                         assert!(expected.is_none(), "compound call raised {error:?}");
-                        let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error
+                        let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) =
+                            error
                         else {
                             panic!("original owned exception: {error:?}")
                         };
@@ -6924,7 +6926,8 @@ mod tests {
                         break;
                     }
                     RunResult::Exception(owner, error) if owner == pid => {
-                        let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error
+                        let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) =
+                            error
                         else {
                             panic!("ordinary callee has an owned exception terminal: {error:?}");
                         };
@@ -7532,7 +7535,7 @@ mod tests {
                     );
                 }
                 RunResult::Exception(owner, error) if owner == pid => {
-                    let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error
+                    let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) = error
                     else {
                         panic!("{fixture}:{head} {arguments:?} native={native}: {error:?}");
                     };
@@ -8522,7 +8525,7 @@ mod tests {
                     }
                     RunResult::Exception(
                         owner,
-                        dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                        dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
                     ) if owner == pid => {
                         let (_, _, reason, trace) = exception.into_parts();
                         outcome = Some(Err((
@@ -9690,7 +9693,7 @@ mod tests {
                     return dreamvm_etf::owned_to_etf(value).expect("complete inspection report");
                 }
                 RunResult::Exception(pid, error) if pid == requester => {
-                    let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error
+                    let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) = error
                     else {
                         panic!("{target_function}, native={native}: {error:?}");
                     };
