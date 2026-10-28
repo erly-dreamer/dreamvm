@@ -112,9 +112,7 @@ impl Dispatcher<'_, '_, '_> {
             && self.cur_module.function_at_ip(self.process.ip)
                 .is_some_and(|function| function.entry == source.function.entry)
         {
-            self.transaction_entry_hint = Some(NativeTransactionEntryHint::CompletedSource {
-                ip: self.process.ip,
-            });
+            self.transaction_entry_hint = Some(NativeTransactionEntryHint::CompletedSource { source });
         }
     }
 
@@ -138,7 +136,15 @@ impl Dispatcher<'_, '_, '_> {
             return;
         };
         if probe.should_nominate_transaction(callable, head_ip, function.arity, self.bif_table) {
-            self.transaction_entry_hint = Some(NativeTransactionEntryHint::CompletedSource { ip });
+            self.transaction_entry_hint = Some(NativeTransactionEntryHint::CompletedSource {
+                source: dreamvm_ir::InstructionSource {
+                    function: dreamvm_ir::FunctionSourceIdentity {
+                        module: self.cur_module.semantic_identity(),
+                        entry: function.entry,
+                    },
+                    offset: dreamvm_ir::InstructionOffset::new(ip),
+                },
+            });
         }
     }
 
@@ -190,7 +196,11 @@ impl Dispatcher<'_, '_, '_> {
             NativeTransactionEntryHint::Head { ip, arity, kind } if ip == resume_ip => {
                 NativeTransactionEntryOrigin::InitialHead { arity, kind }
             }
-            NativeTransactionEntryHint::CompletedSource { ip } if ip == resume_ip => {
+            NativeTransactionEntryHint::CompletedSource { source }
+                if source.offset.index() == resume_ip
+                    && source.function.module == self.cur_module.semantic_identity()
+                    && source.function.entry == resume.entry =>
+            {
                 NativeTransactionEntryOrigin::CompletedSource
             }
             NativeTransactionEntryHint::Return { call_ip } => {

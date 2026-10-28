@@ -9238,7 +9238,7 @@ enum NativeTransactionEntryHint {
         call_ip: usize,
     },
     CompletedSource {
-        ip: usize,
+        source: dreamvm_ir::InstructionSource,
     },
 }
 
@@ -10392,10 +10392,15 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             };
             #[cfg(feature = "scoped-transaction-jit")]
             if matches!(&self.transaction_entry_hint,
-                Some(NativeTransactionEntryHint::CompletedSource { ip: candidate }) if *candidate == ip)
+                Some(NativeTransactionEntryHint::CompletedSource { .. }))
             {
-                self.transaction_entry_hint = None;
-                if !gated && !resumed_local_entry && !paid_call_source
+                let Some(NativeTransactionEntryHint::CompletedSource { source }) = self.transaction_entry_hint.take() else {
+                    unreachable!("matched the completed source hint");
+                };
+                if source.offset.index() == ip
+                    && source.function.module == self.cur_module.semantic_identity()
+                    && self.cur_module.function_at_ip(ip).is_some_and(|function| function.entry == source.function.entry)
+                    && !gated && !resumed_local_entry && !paid_call_source
                     && !paid_stateless_source && !semantic_continuation
                     && (!self.preemptible || !LatencyPolicy::ALLOW_PREEMPTION
                         || (!LatencyPolicy::should_yield(fcalls)
@@ -10604,7 +10609,17 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                 && steps < SLOT_STEP_CAP
                                 && !dreamvm_gc::young_alloc_pressure()))
                     {
-                        self.transaction_entry_hint = Some(NativeTransactionEntryHint::CompletedSource { ip });
+                        if let Some(function) = self.cur_module.function_at_ip(ip) {
+                            self.transaction_entry_hint = Some(NativeTransactionEntryHint::CompletedSource {
+                                source: dreamvm_ir::InstructionSource {
+                                    function: dreamvm_ir::FunctionSourceIdentity {
+                                        module: self.cur_module.semantic_identity(),
+                                        entry: function.entry,
+                                    },
+                                    offset: dreamvm_ir::InstructionOffset::new(ip),
+                                },
+                            });
+                        }
                     }
                     #[cfg(feature = "scoped-transaction-jit")]
                     if matches!(&self.transaction_entry_hint, Some(NativeTransactionEntryHint::CompletedSource { .. })) {
