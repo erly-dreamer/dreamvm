@@ -360,3 +360,262 @@ pub(crate) mod test_observation {
         });
     }
 }
+
+/// Result of one lexical ABI 3.5 invocation after its original lender ends.
+#[cfg(feature = "scoped-transaction-jit")]
+pub(crate) struct TransactionInvocationResult {
+    pub(crate) status: u32,
+    pub(crate) output: Option<dreamvm_interp::NativeTransactionOutput>,
+    pub(crate) panic: Option<Box<dyn core::any::Any + Send>>,
+}
+
+#[cfg(feature = "scoped-transaction-jit")]
+extern "C" fn transaction_operation<'outer, 'scope, 'dispatch, 'ctx, 'term_scope, 'plan>(
+    runtime: *mut super::transaction_entry_adapter::TransactionRuntimePrefix<'outer>,
+    code: *const super::transaction_entry_adapter::TransactionCodePrefix<'plan>,
+    frame: *mut super::transaction_entry_adapter::TransactionFramePrefix<
+        'outer,
+        'scope,
+        'dispatch,
+        'ctx,
+        'term_scope,
+        'plan,
+    >,
+    frontier: u32,
+) -> u32 {
+    use dreamvm_native_code::{
+        TransactionOperationPhase as Phase, TransactionOperationResult as ResultCode,
+    };
+    use std::sync::atomic::Ordering;
+    if runtime.is_null() || code.is_null() || frame.is_null() {
+        return u32::MAX;
+    }
+    // SAFETY: The only caller is the verified artifact-local thunk, which
+    // forwards the exact live stack prefixes of the synchronous invocation.
+    let (runtime, code, frame) = unsafe { (&*runtime, &*code, &mut *frame) };
+    if code.plan.sites().get(frontier as usize).is_none() || frame.result_mask > 1 {
+        return u32::MAX;
+    }
+    let Some(phase) = Phase::from_wire(frame.operation_phase) else {
+        return u32::MAX;
+    };
+    let _caught = dreamvm_resources::CaughtDispatch::new();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        frame.lender.sync_verified_control(
+            frame.source_ordinal,
+            frame.reductions,
+            frame.instruction_steps,
+            frame.paid_phase,
+        )?;
+        if runtime.code_epoch.load(Ordering::Acquire) != runtime.expected_epoch
+            || runtime.trace_generation.load(Ordering::Acquire) != runtime.expected_trace_generation
+            || runtime.debugger_attached.load(Ordering::Acquire)
+        {
+            return Ok((ResultCode::Interrupt, frame.source_ordinal));
+        }
+        match phase {
+            Phase::PrepareScalar if frame.result_mask == 0 && frontier == frame.source_ordinal => {
+                match frame.lender.prepare_scalar(frontier)? {
+                    Some(inputs) => {
+                        frame.inputs = inputs;
+                        frame.input_mask = 3;
+                        frame.prepared_ordinal = frontier;
+                        Ok((ResultCode::Prepared, frontier))
+                    }
+                    None => Ok((ResultCode::BeforeSourceDeopt, frontier)),
+                }
+            }
+            Phase::PublishPrefix if frontier == frame.source_ordinal => {
+                if frame.result_mask == 1 {
+                    frame.lender.publish_scalar(frontier, frame.result)
+                } else {
+                    frame.lender.publish_pure_prefix(frontier)
+                }
+            }
+            Phase::ExecuteFrontier => {
+                if frontier == frame.source_ordinal && frame.result_mask == 0 {
+                    frame.lender.execute_frontier(frontier)
+                } else {
+                    frame.lender.execute_fused_frontier(
+                        frame.source_ordinal,
+                        frontier,
+                        (frame.result_mask == 1).then_some(frame.result),
+                    )
+                }
+            }
+            _ => Err(dreamvm_interp::NativeLocalCallEntryRefusal::Publication),
+        }
+    }));
+    let (status, next) = match result {
+        Ok(Ok(value)) => value,
+        Ok(Err(_)) => return u32::MAX,
+        Err(payload) => {
+            if frame.lender.retain_framework_panic(payload).is_err() {
+                std::process::abort();
+            }
+            return ResultCode::Panicked as u32;
+        }
+    };
+    let (reductions, steps, preemptible, pressure, cap) = frame.lender.slot_observations();
+    frame.source_ordinal = next;
+    frame.reductions = reductions;
+    frame.instruction_steps = steps;
+    frame.preemptible = u32::from(preemptible);
+    frame.allocation_pressure = u32::from(pressure);
+    frame.step_cap = cap;
+    frame.result_mask = 0;
+    if status == ResultCode::Completed {
+        frame.input_mask = 0;
+        if frame.lender.can_prepare_scalar(next) {
+            let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                frame.lender.prepare_scalar(next)
+            }));
+            match prepared {
+                Ok(Ok(Some(inputs))) => {
+                    frame.inputs = inputs;
+                    frame.input_mask = 3;
+                    frame.prepared_ordinal = next;
+                }
+                Ok(Ok(None)) => return ResultCode::BeforeSourceDeopt as u32,
+                Ok(Err(_)) => return u32::MAX,
+                Err(payload) => {
+                    if frame.lender.retain_framework_panic(payload).is_err() {
+                        std::process::abort();
+                    }
+                    return ResultCode::Panicked as u32;
+                }
+            }
+        }
+    }
+    status as u32
+}
+
+/// Invoke only the proof-qualified text held by the exact generation binding.
+#[cfg(feature = "scoped-transaction-jit")]
+pub(crate) fn invoke_transaction<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>(
+    text: &crate::safe_artifact_loader::TextArtifact,
+    plan: &'plan dreamvm_native_statepoint::TransactionPlan,
+    costs: &super::transaction_control::TransactionSourceCosts,
+    mut scope: dreamvm_interp::NativeTransactionInvocationScope<
+        'scope,
+        'dispatch,
+        'ctx,
+        'term_scope,
+        'plan,
+    >,
+    ordinal: u32,
+) -> TransactionInvocationResult {
+    use super::transaction_entry_adapter::{
+        TransactionCodePrefix, TransactionFramePrefix, TransactionRuntimePrefix,
+    };
+    use dreamvm_native_code::{
+        AbiHeader, AbiKind, AbiLayout, AbiVersion, TransactionOperationResult as ResultCode,
+    };
+    use std::sync::atomic::Ordering;
+    let Some(entry) = text.qualified_transaction_entry(plan, costs) else {
+        let (output, panic) = scope.into_output();
+        return TransactionInvocationResult {
+            status: 9,
+            output,
+            panic,
+        };
+    };
+    let Some((trace_ptr, expected_trace, debugger_ptr)) = scope.trace_observations() else {
+        let (output, panic) = scope.into_output();
+        return TransactionInvocationResult {
+            status: 9,
+            output,
+            panic,
+        };
+    };
+    if trace_ptr.is_null() || debugger_ptr.is_null() {
+        let (output, panic) = scope.into_output();
+        return TransactionInvocationResult {
+            status: 9,
+            output,
+            panic,
+        };
+    }
+    // SAFETY: The dispatcher lender retains the original VM registry for this
+    // synchronous call; both atomics are borrowed from that live registry.
+    let (trace, debugger) = unsafe { (&*trace_ptr, &*debugger_ptr) };
+    let epoch = scope.code_epoch();
+    let expected_epoch = epoch.load(Ordering::Acquire);
+    let (reductions, steps, preemptible, pressure, cap) = scope.slot_observations();
+    let mut runtime = TransactionRuntimePrefix {
+        header: AbiHeader::new(
+            AbiKind::RUNTIME_CTX,
+            AbiVersion::new(3, 5),
+            AbiLayout::of::<TransactionRuntimePrefix<'_>>(),
+        ),
+        operation: transaction_operation,
+        code_epoch: epoch,
+        trace_generation: trace,
+        debugger_attached: debugger,
+        expected_epoch,
+        expected_trace_generation: expected_trace,
+    };
+    let code = TransactionCodePrefix {
+        header: AbiHeader::new(
+            AbiKind::CODE_CTX,
+            AbiVersion::new(3, 5),
+            AbiLayout::of::<TransactionCodePrefix<'_>>(),
+        ),
+        plan,
+    };
+    let status = {
+        let mut frame = TransactionFramePrefix {
+            header: AbiHeader::new(
+                AbiKind::NATIVE_FRAME,
+                AbiVersion::new(3, 5),
+                AbiLayout::of::<TransactionFramePrefix<'_, '_, '_, '_, '_, '_>>(),
+            ),
+            lender: &mut scope,
+            inputs: [0; 2],
+            result: 0,
+            source_ordinal: ordinal,
+            prefix_ordinal: ordinal,
+            paid_phase: 0,
+            operation_phase: 0,
+            reductions,
+            instruction_steps: steps,
+            input_mask: 0,
+            prepared_ordinal: ordinal,
+            result_mask: 0,
+            preemptible: u32::from(preemptible),
+            allocation_pressure: u32::from(pressure),
+            step_cap: cap,
+        };
+        // SAFETY: The entry extent belongs to the verified closed object and
+        // exact generation binding; its ABI consumes only these live prefixes.
+        let status = unsafe {
+            let entry: unsafe extern "C" fn(
+                *mut TransactionRuntimePrefix<'_>,
+                *const TransactionCodePrefix<'_>,
+                *mut TransactionFramePrefix<'_, '_, '_, '_, '_, '_>,
+            ) -> u32 = core::mem::transmute(entry.as_ptr());
+            entry(&mut runtime, &code, &mut frame)
+        };
+        if matches!(status, x if x == ResultCode::BeforeSourceDeopt as u32 || x == ResultCode::Yield as u32 || x == ResultCode::Interrupt as u32)
+            && frame
+                .lender
+                .sync_verified_control(
+                    frame.source_ordinal,
+                    frame.reductions,
+                    frame.instruction_steps,
+                    frame.paid_phase,
+                )
+                .is_err()
+        {
+            u32::MAX
+        } else {
+            status
+        }
+    };
+    let (output, panic) = scope.into_output();
+    TransactionInvocationResult {
+        status,
+        output,
+        panic,
+    }
+}
