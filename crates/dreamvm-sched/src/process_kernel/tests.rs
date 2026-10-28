@@ -13616,11 +13616,18 @@ fn ordinary_and_absent_origin_demonitor_flush_run_the_original_actor_and_erts_lo
 #[test]
 fn selected_spawn_abandon_retries_original_completion_and_retires_source() {
     use erly_etf::Term;
+    use std::sync::atomic::AtomicU64;
 
-    struct SourceDrop(Arc<AtomicUsize>);
+    struct SourceDrop {
+        drops: Arc<AtomicUsize>,
+        accounting: Arc<dreamvm_gc::GcAccounting>,
+        collections_at_drop: Arc<AtomicU64>,
+    }
     impl Drop for SourceDrop {
         fn drop(&mut self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
+            self.collections_at_drop
+                .store(self.accounting.totals().0, Ordering::SeqCst);
+            self.drops.fetch_add(1, Ordering::SeqCst);
         }
     }
     impl ErasedResource for SourceDrop {
@@ -13689,9 +13696,14 @@ fn selected_spawn_abandon_retries_original_completion_and_retires_source() {
                             );
                             let reference = scheduler.kernel.state.mint_ref();
                             let drops = Arc::new(AtomicUsize::new(0));
+                            let collections_at_drop = Arc::new(AtomicU64::new(u64::MAX));
                             if active {
                                 let resource = ResourceRef::from_erased(
-                                    Arc::new(SourceDrop(Arc::clone(&drops))),
+                                    Arc::new(SourceDrop {
+                                        drops: Arc::clone(&drops),
+                                        accounting: Arc::clone(&scheduler.kernel.gc_accounting),
+                                        collections_at_drop: Arc::clone(&collections_at_drop),
+                                    }),
                                     "abandon_scheduler_source",
                                 );
                                 let plan = PreparedTermBuildPlan::build(0, move |builder, _| {
@@ -13846,54 +13858,34 @@ fn selected_spawn_abandon_retries_original_completion_and_retires_source() {
                                     }
                                 }
                                 assert!(committed, "the retained completion commits once");
-                                assert!(
-                                    scheduler
-                                        .kernel
-                                        .with_gc_seat(&actor, |seat| {
-                                            seat.as_ref().is_some_and(|seat| {
-                                                matches!(
-                                                    seat[0],
-                                                    Some(crate::run_loop::PendingGc::PostDispatch(
-                                                        _
-                                                    ))
-                                                )
-                                            })
-                                        })
-                                        .unwrap_or(false),
-                                    "the actual post-call GC purpose is retained"
-                                );
-                                assert_eq!(
-                                    scheduler.kernel.gc_accounting.totals().0,
-                                    collections_before,
-                                    "the pending collection has not run before source retirement"
-                                );
                                 assert_eq!(
                                     drops.load(Ordering::SeqCst),
                                     1,
-                                    "the original source retires before collection"
+                                    "the original source retires once",
                                 );
+                                assert_eq!(
+                                    collections_at_drop.load(Ordering::SeqCst),
+                                    collections_before,
+                                    "the original source retires before collection",
+                                );
+                                assert_eq!(
+                                    scheduler.kernel.gc_accounting.totals().0,
+                                    collections_before + 1,
+                                    "the retained post-call purpose runs one collection",
+                                );
+                                assert_eq!(
+                                    scheduler
+                                        .kernel
+                                        .with_resident(&actor, |process| process.flags.gc_request),
+                                    Some(None),
+                                    "the original collection request is consumed",
+                                );
+                                assert!(!scheduler.kernel.has_pending_gc_purpose(&actor));
                                 scheduler.kernel.drain_native_process_signals(&observer);
                                 assert!(
                                     take_native_fixture_message(&mut scheduler.kernel, &observer)
                                         .is_none(),
-                                    "the next BEAM reply cannot precede the requested collection"
-                                );
-                                for _ in 0..64 {
-                                    if scheduler.kernel.gc_accounting.totals().0
-                                        > collections_before
-                                    {
-                                        break;
-                                    }
-                                    if let crate::RunResult::Exception(pid, failure) =
-                                        scheduler.run_one()
-                                    {
-                                        panic!("actor {pid:?} failed: {failure:?}");
-                                    }
-                                }
-                                assert_eq!(
-                                    scheduler.kernel.gc_accounting.totals().0,
-                                    collections_before + 1,
-                                    "the retained post-call purpose runs one collection"
+                                    "the next BEAM reply cannot precede the requested collection",
                                 );
                             }
                             assert_eq!(
