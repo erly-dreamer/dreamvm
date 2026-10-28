@@ -416,7 +416,7 @@ fn a_gen_call_round_trip_bounds_owning_settlements() {
         Bound {
             dispatcher_runs: 2.2,
             settlement_stops: 0.2,
-            mallocs: 64.0,
+            mallocs: 52.0,
         },
     );
 }
