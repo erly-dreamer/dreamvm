@@ -62,6 +62,53 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         })
     }
 
+    /// Read the exact Small inputs without charging or publishing the source.
+    /// A non-Small or unavailable input stays on its original bytecode path.
+    #[doc(hidden)]
+    pub fn prepare_scalar(
+        &self,
+        ordinal: u32,
+    ) -> Result<Option<[i64; 2]>, NativeLocalCallEntryRefusal> {
+        use dreamvm_native_statepoint::TransactionScalarInput;
+        use dreamvm_term::DecodedExecutionWord;
+
+        if self.escape.is_some()
+            || self.ordinal != ordinal
+            || !self
+                .dispatcher
+                .transaction_source_shape_is_current(self.plan, ordinal)
+        {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        let Some(interval) = self
+            .plan
+            .scalar_interval(&self.dispatcher.cur_module, ordinal)
+        else {
+            return Ok(None);
+        };
+        let mut result = [0; 2];
+        for (output, input) in result.iter_mut().zip(interval.inputs()) {
+            *output = match input {
+                TransactionScalarInput::Small(value)
+                    if dreamvm_term::PortableImmediate::small(value).is_ok() =>
+                {
+                    value
+                }
+                TransactionScalarInput::Register(register) => {
+                    let Ok(word) = self.dispatcher.process.resident_process_word(register) else {
+                        return Ok(None);
+                    };
+                    match dreamvm_term::execution_word_proof().classify_public(word) {
+                        Ok(DecodedExecutionWord::Small(value)) => value,
+                        _ => return Ok(None),
+                    }
+                }
+                TransactionScalarInput::Small(_) => return Ok(None),
+            };
+        }
+        Ok(Some(result))
+    }
+
     /// Publish a proven nonallocating prefix in its original source order.
     /// A preemption leaves the next source unpaid for canonical dispatch.
     #[doc(hidden)]
