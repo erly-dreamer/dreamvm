@@ -89,6 +89,11 @@ refusal. Transfer and restoration keep preadmitted typed storage; boxes of
 different custody types are not interchangeable merely because sizes match.
 Do not collapse holders into one enum without establishing legal overlap.
 
+Cold classic ACCEPT preparation now uses fallibly admitted storage at its
+existing ownership boundary. Test-composition Task and cleanup layouts shrink.
+The combined product also reduces parked BEAM population PSS against its
+parent; type size alone does not attribute that result to the ACCEPT cut.
+
 Use the existing same-child release density harness for idle, active and
 post-peak populations, alongside allocations and cycles per operation. Peak
 RSS of a short ring command is not parked-process PSS. Choose justified size
@@ -121,8 +126,9 @@ Finish the remaining [S3 effect boundaries](../design/s3-effects-commit-in-place
 - Complete single-copy same-owner delivery for the required payload families
   and reuse effect scratch where the complete transaction justifies it.
 - Qualify slots, settlements, context switches, allocations and origin work on
-  the real retained workloads. Existing law tests still permit costs above
-  the full S3 targets; a faster eligible subcase does not close those laws.
+  the real retained workloads. The original ring, self-send and gen-call
+  allocation ceilings now pass and are enforced; remaining slot, context,
+  settlement, payload and resource qualification stays open.
 
 [ADR 0061](../decisions/0061-commit-bounded-effects-in-place.md) remains accepted
 in part. Preserve receiver-side alias decisions, prior-signal ordering,
@@ -154,10 +160,11 @@ Measured Process stock and captured-token root assertions match their owning
 tests and inventory. Bounded native map controls retain their original per-case
 deadlines under the existing isolated test policy.
 
-The workspace corrections are joined and independently reviewed. The integrated
-gate passes, and failures found by the workspace sweeps pass their focused
-reruns, including the combined-feature resource-retirement and storage-opening
-controls. The [earlier ordinary-release comparison](../perf/runs/selected-send-copy-2026-10-28.md)
+The workspace corrections are joined and independently reviewed. The combined
+source passes workspace nextest. The integration gate passed all stages except
+its generated-lock check; actual release assemblies refreshed the stale locks
+and the focused check passes. Resource-retirement and storage-opening controls
+retain their original assertions. The earlier [ordinary-release comparison](../perf/runs/selected-send-copy-2026-10-28.md)
 finds higher CPU for original ring and gen_server and slower raw and typed
 native service rows and Fiber control. Other native ranges overlap. Most added
 startup RSS is file-backed executable residency; no per-process heap-growth cause is
@@ -179,13 +186,15 @@ Source-free scalar and cold-leaf construction now carries its compact value
 through preparation, transfer, fitting and complete-root growth, using the
 existing canonical writer. Structural and rooted builds retain their graph
 path. Original guarded payloads remain owned through fallible preparation and
-transfer, then move into the candidate at final publication. The gen-call allocation law now enforces the full target of
-52 and passes. The integrated gate passes. The workspace sweep's scalar
-fixture correction passes its exact feature composition. The ordinary-release
+transfer, then move into the candidate at final publication. The gen-call
+allocation law enforces the full target of 52 and passes. Its ordinary-release
 comparison confirms lower gen_server instruction work; CPU medians are lower
-with overlapping ranges. Full acceptance remains open. Scalar tuple-copy
-staging and single-root publication still allocate on the ring path and need
-a complete producer/consumer cut before accepting the remaining S3 laws.
+with overlapping ranges. Scalar tuple copies retain the exact lexical source
+until the canonical writer commits. Single-root publication retains its actual
+Fragment and literal admission custody through all Inbox consumers. The ring
+allocation law enforces 2.5 and the self-send law enforces 5. The combined
+source passes workspace nextest. Ordinary-release transaction and remaining
+S3 qualification stay open.
 
 Combined validation must cover occurrence-expanded OTP sizing, literal
 exclusion, alternate alias and priority envelopes, tokenless self sharing and
@@ -228,7 +237,8 @@ publication receipts. Ordinary alias-preserving Fragment import materializes
 maps into Direct graphs; immutable legacy Fragment projections retain their
 original source identity, aliases and bounded work. The unreachable cold
 process HAMT descriptor and its resident origin authority are removed.
-Integrated workspace nextest and release qualification remain open.
+The combined source passes workspace nextest; broader release qualification
+remains open.
 
 Direct detach uses one budgeted session through discovery, copying, validation
 and publication preparation. Native consumers retain its physical work receipt;

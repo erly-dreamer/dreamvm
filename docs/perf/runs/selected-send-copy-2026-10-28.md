@@ -271,5 +271,159 @@ builder setup preserves all rollback assertions and passes the exact workspace
 feature composition. That test-only correction is published after the frozen
 measurement source. This is the sweep plus its focused correction, not a
 second full green sweep. Final DREAM/erly preflights and full acceptance remain
-open. Scalar tuple-copy staging and singleton publication remain the next
-local message allocation boundary.
+open. Scalar tuple-copy staging and singleton publication are addressed by
+the later product below.
+
+
+## Scalar tuple copy and cold ACCEPT storage
+
+The later product retains the scalar tuple source through the canonical copy
+writer and preserves single-root Fragment and literal custody at publication.
+Cold classic ACCEPT preparation is admitted into its existing retirement owner
+only after listener and input qualification.
+
+The candidate is DREAM `320db854394164e9d5d0167d9d6b0dcaebeadcdb`, ordinary
+CLI SHA-256
+`b246f976eb251e1b5120ebb4c8ac28b9647979c748769b805d3427f6a7780201`. Its
+parent is the compact-construction product above. Toolchains, default build
+features, frozen fixtures, complete pinned-OTP output checks and fixed-work
+method are unchanged.
+
+The initial screen uses five A/A and five alternating A/B pairs per command.
+CPU is whole-child user plus system time; instruction counts include the common
+wrapper. Hardware-counter coverage is 100%. These are five selected commands,
+not the complete historical basket.
+
+| Command | Parent CPU ms (range) | Candidate CPU ms (range) | CPU change | Instruction change |
+| --- | ---: | ---: | ---: | ---: |
+| Ring, 1,000 x 750K | 3,501.770 (3,492.687-3,506.451) | 3,453.483 (3,428.710-3,457.841) | -1.379% | -2.438% |
+| gen_server, 300K | 13,760.530 (13,700.646-13,888.596) | 13,760.803 (13,562.295-13,804.713) | +0.002% | -0.146% |
+| ETF, 500 | 4,509.852 (4,508.511-4,546.963) | 4,539.557 (4,537.661-4,547.342) | +0.659% | -0.014% |
+| Short append, 5M | 175.868 (171.564-177.150) | 174.759 (171.565-180.600) | -0.631% | -0.009% |
+| External call, 5M | 205.909 (204.118-207.098) | 206.113 (201.396-207.366) | +0.099% | +0.149% |
+
+An independent seven-pair repeat of the three longer commands gives:
+
+| Command | Parent CPU ms (range) | Candidate CPU ms (range) | CPU change | Instruction change |
+| --- | ---: | ---: | ---: | ---: |
+| Ring | 3,514.695 (3,498.763-3,546.379) | 3,459.403 (3,434.685-3,525.017) | -1.573% | -2.442% |
+| gen_server | 13,746.459 (13,612.534-13,752.204) | 13,708.161 (13,545.961-13,774.796) | -0.279% | -0.146% |
+| ETF | 4,509.104 (4,498.209-4,541.476) | 4,538.899 (4,536.740-4,551.658) | +0.661% | -0.014% |
+
+Ring CPU improves in all twelve pairs across both campaigns, though the repeat
+ranges overlap. Its instruction ranges separate in both. Gen_server CPU
+ranges overlap in both, while instructions decrease with separated ranges.
+ETF is slower in eleven of twelve CPU pairs; the repeated median increase
+under quieter conditions indicates a small cost, although overlapping ranges
+do not qualify a precise percentage. ETF instruction ranges separate in the
+improving direction. Repeat A/A CPU changes are -0.157%, +0.522% and -0.113%
+for ring, gen_server and ETF. The measured core's SMT sibling reaches at most
+1.11%, 0.44% and 0.44% during their A/B samples, respectively.
+
+Ring command peak RSS ranges decrease without overlap in both campaigns; this
+is a short-command peak, not population density. The other commands do not
+inherit a result from the repeat.
+
+A separate direct historical comparison uses three A/A and three alternating
+A/B pairs against the coherent pre-C1/C3 reconstruction:
+
+| Command | Historical CPU ms | Candidate CPU ms | CPU ratio | Instruction ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Ring | 830.873 | 3,440.493 | 4.141x | 3.885x |
+| gen_server | 2,927.157 | 13,663.577 | 4.668x | 3.589x |
+
+CPU and instruction ranges are disjoint in the more expensive direction. A/A
+CPU drift is -0.185% for ring and -0.182% for gen_server. This compares
+whole-child CPU with a historical reconstruction, not the original August
+executable or startup-subtracted metrics. The other fifteen historical rows
+are not refreshed for this product.
+
+### Active classic ACCEPT control
+
+The committed `classic_descriptor_lifecycle:accept_options/0` fixture performs
+a classic `prim_inet:async_accept`, verifies inherited options and received data,
+and closes the accepted socket, client and listener. An ordinary CLI control
+selects the `inet` backend, repeats that fixture and checks complete stdout
+against pinned OTP. Each row uses five A/A and five alternating A/B pairs:
+
+| Calls | Parent CPU ms (range) | Candidate CPU ms (range) | CPU change | Instruction change |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 634.396 (633.240-639.225) | 631.534 (630.118-632.035) | -0.451% | -0.180% |
+| 1 | 650.941 (649.589-653.088) | 650.571 (647.095-656.930) | -0.057% | -0.199% |
+| 32 | 837.311 (832.052-839.340) | 832.475 (831.656-837.892) | -0.578% | -0.242% |
+
+Instruction ranges separate in the improving direction. The only separated CPU
+ranges occur at zero calls, where A/A drift is +0.609%; the one- and 32-call
+CPU ranges overlap. Neither a precise CPU gain nor an active regression is
+qualified. Peak RSS ranges overlap. Each child includes OTP bootstrap, eval,
+TCP setup, option and data operations, close and cleanup. Subtracting the
+zero-call row does not isolate ACCEPT preparation latency.
+
+For replay, use the frozen parent and candidate executables as `BASELINE` and
+`CANDIDATE`, the existing fixed comparator and a narrow `FIXTURE_DIR` containing
+only the committed `classic_descriptor_lifecycle.beam`. Its measured SHA-256
+is `6dfb99d4621c8cbd8977dde6781b6a8afd24b6c28a935142e251928068d97ada`. Keeping
+the path narrow avoids shadowing OTP boot modules. For each `N` in 0, 1 and 32:
+
+```sh
+oracle_root=$(mise where erlang)
+expr="persistent_term:put({kernel,inet_backend},inet), lists:foreach(fun(_) -> ok = classic_descriptor_lifecycle:accept_options() end, lists:seq(1,$N)), io:format(\"accept_iterations=~B~n\",[$N]), halt(0)."
+"$oracle_root/bin/erl" +S 1:1 -noshell -pa "$FIXTURE_DIR" -eval "$expr" > "$WORKDIR/accept-$N.expected"
+taskset -c "$CONTROL_CPU" python3 scripts/perf-fixed-compare.py \
+  --baseline "$BASELINE" --candidate "$CANDIDATE" --cpu "$MEASURE_CPU" \
+  --reps 5 --timeout 90 --task-cpu wait4-total --peak-rss \
+  --env "DREAM_OTP_ROOT=$oracle_root" --env DREAM_SCHEDULERS=1 \
+  --env DREAM_LOG=off --env RUST_LOG=off \
+  --expected-stdout "$WORKDIR/accept-$N.expected" \
+  --output "$WORKDIR/accept-$N.json" -- erl -noshell -pa "$FIXTURE_DIR" -eval "$expr"
+```
+
+### Parked BEAM population
+
+The maintained density harness compares three alternating parent/candidate
+campaigns using the committed `spawn_idle.beam` and adjacent pinned-OTP
+controls. Each child supplies its own zero-worker baseline and target snapshot;
+both runtimes report one online scheduler. All blocks pass process conservation,
+readiness, memory, pressure, swap and cleanup guards. The fixture SHA-256 is
+`b89e669772195afaff78be06a171c32b23a8da0332f2d56b7d5ccc496a1b6639`.
+
+| Empty parked workers | Parent marginal PSS KiB/worker (range) | Candidate marginal PSS KiB/worker (range) | Median change |
+| --- | ---: | ---: | ---: |
+| 10,000 | 42.862 (42.830-43.067) | 36.084 (35.900-36.293) | -15.813% |
+| 100,000 | 41.811 (41.809-41.818) | 34.881 (34.868-34.883) | -16.574% |
+
+The same three-pair design also covers 10,000 workers retaining payloads.
+Each worker performs a full collection and answers a payload hash check before
+the population snapshot.
+
+| Retained payload | Parent marginal PSS KiB/worker (range) | Candidate marginal PSS KiB/worker (range) | Median change |
+| --- | ---: | ---: | ---: |
+| 256 floats | 103.288 (103.252-103.308) | 96.426 (96.388-96.538) | -6.643% |
+| 64 mixed tuples | 96.126 (96.109-96.133) | 89.588 (89.382-89.617) | -6.801% |
+
+All reported parent/candidate ranges are disjoint. At 100,000 workers the median difference is 6.930
+KiB per worker. Private-memory marginals match PSS in these observations, and
+the anonymous component accounts for nearly all of the difference. Matched OTP
+marginal PSS is approximately 2.81 KiB per worker at 10,000 and 2.60 KiB at
+100,000. At 10,000 workers the matched OTP medians are approximately 13.46
+KiB for floats and 21.23 KiB for mixed tuples. These controls are descriptive,
+not an original density recovery claim. This qualifies aggregate parked BEAM
+population PSS against the compact-construction parent, not native populations,
+active ACCEPT, post-peak
+shrink or a VM-owned stock decomposition.
+
+For replay, serialize the campaigns and alternate frozen products. The
+existing `scripts/perf-process-density.py` accepts `--dream-bin`, `--erl`,
+`--counts 10000,100000`, `--payload empty`, `--repetitions 1`,
+`--memory-cap-mib 8192` and an external `--output` path. For retained payloads,
+use `--counts 10000` and `--payload floats` or `--payload mixed`. Retain the
+default guards and match the one-scheduler topology; alternate each product
+three times.
+
+The combined source passes the workspace nextest run. Its integrated gate
+passed all stages except generated-lock checking; release assemblies refreshed
+the stale locks and the focused check passes. A second gate sweep has not run.
+Test-composition Task and separately preadmitted cleanup layouts shrink; the
+parked population result above is a separate release measurement. The active
+ACCEPT control includes the complete child workload. Original recovery,
+remaining S3 qualification and final DREAM/erly preflights remain open.

@@ -10,6 +10,21 @@ and settings. Current pinned OTP separately owns semantic correctness.
 
 ## Latest focused comparison
 
+The [scalar tuple-copy and cold ACCEPT comparison](runs/selected-send-copy-2026-10-28.md#scalar-tuple-copy-and-cold-accept-storage)
+uses an initial five-pair screen and an independent seven-pair repeat for ring,
+gen_server and ETF. Ring CPU improves in all twelve pairs, with overlapping
+repeat ranges; instructions decrease about 2.44% with separated ranges in both.
+Gen_server CPU ranges overlap while instructions decrease about 0.146%. ETF
+CPU is slower in eleven of twelve pairs, with overlapping ranges; the repeated
+median increase indicates a small cost without qualifying a precise percentage.
+Short append and external-call CPU ranges overlap in the initial screen. These
+are whole-child measurements and do not establish original recovery.
+A direct historical comparison of this product costs 4.141x CPU for ring and
+4.668x for gen_server against the reconstruction. Other historical rows and
+the original startup-subtracted metrics are not refreshed.
+
+## Earlier compact construction comparison
+
 The [compact construction comparison](runs/selected-send-copy-2026-10-28.md#compact-result-construction)
 reduces original gen_server instructions by 3.387% against the rootless
 process-BIF product, confirmed by independent five-pair and seven-pair
@@ -92,13 +107,19 @@ matched historical controls still exceed the pre-C1/C3 CPU reference: ring
 and short append 5.91x. These describe that older frozen product, not the new
 collector. Command peak RSS is not parked-process density.
 
-The selected-send consumers, compact construction and workspace repairs pass
-the integrated gate, focused checks and independent reviews. The latest
-workspace sweep has one fixture failure; its scalar-builder correction passes
-the exact workspace feature composition and is published. Earlier failures
-also pass in that sweep. This is not a second full green run. Final DREAM and
-erly preflights, wider lifecycle qualification and original recovery remain
-required.
+The published scalar tuple-copy and cold ACCEPT storage cuts pass independent
+reviews, affected checks and the complete workspace sweep: 10,952 passed,
+165 skipped, no failures. The integration gate's generated-lock failure is
+resolved by actual application assemblies and a passing focused lock check;
+its other stages pass. The transaction-law target enforces all original
+allocation ceilings: ring 2.2 against 2.5, self-send 1.8 against 5, gen-call
+42.1 against 52. These are optimized-test controls. The active classic ACCEPT
+control has overlapping CPU ranges for one and 32 calls. At 100,000 empty parked BEAM workers, same-child marginal PSS falls
+from 41.811 to 34.881 KiB per worker against the compact parent across three
+paired campaigns. At 10,000 workers, retained-float and mixed-tuple PSS also
+falls with disjoint ranges. Native, post-peak and historical density remain
+open. Final DREAM/erly preflights, wider lifecycle qualification and original
+recovery remain open.
 
 ## Latest complete CPU screen
 
@@ -163,7 +184,7 @@ The [recovery lessons](c1-c3-recovery-lessons.md),
 [performance plan](../plans/otp-performance-gap-closure.md) and
 [runtime operation design](../design/runtime-operation-costs.md) own the next
 work. Young-only collection and semantic GC accounting are integrated; their
-current ordinary-release performance qualification remains open. Exact semantic
-copy debit, broad native execution, density, scaling and final green preflights
-remain unfinished. Focused correctness repairs and a passing publication gate
-do not close that acceptance.
+current ordinary-release performance qualification remains open. Wider semantic
+copy-debit qualification, broad native execution, density, scaling and final
+green preflights remain unfinished. Focused correctness repairs and a passing
+publication gate do not close that acceptance.
