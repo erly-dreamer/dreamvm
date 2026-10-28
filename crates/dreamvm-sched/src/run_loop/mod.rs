@@ -7530,6 +7530,8 @@ impl Scheduler {
                 // exact resident borrow above, next to the Running transition and
                 // signal-cap check.
 
+                #[cfg(feature = "scoped-transaction-jit")]
+                let queued_service_resume = resuming_slot.is_none() && task.reduction_accounting.open;
                 if resuming_slot.is_none() {
                     // Service resumes the original logical allowance. A retained
                     // post-dispatch GC finishes that original outcome before any
@@ -7768,7 +7770,10 @@ impl Scheduler {
 
                 let mut saved_gc_state = None;
                 #[cfg(feature = "scoped-transaction-jit")]
-                let completed_source = std::cell::Cell::new(None);
+                let completed_source = std::cell::Cell::new(
+                    queued_service_resume.then(|| task.interp.completed_transaction_source()).flatten()
+                        .map(|source| (source, true)),
+                );
                 let slot_steps = std::cell::Cell::new(resuming_slot.as_ref().map_or(0, |state| state.4));
                 let (result, wakeups, signal_wakeups, slot_elapsed) = if let Some(pending) =
                     gc_retry_seat.as_mut().expect("an admitted GC seat")[0]
@@ -7955,7 +7960,7 @@ impl Scheduler {
                                         finish_slot!(RunResult::Yielded(erl_pid));
                                     }
                                     if !active_kernel.process().is_gc_desired(&heap_scope.observation(), task.interp.stack_words) {
-                                        completed_source.set(task.interp.completed_transaction_source());
+                                        completed_source.set(task.interp.completed_transaction_source().map(|source| (source, false)));
                                     }
                                     continue;
                                 }
@@ -8963,8 +8968,12 @@ impl Scheduler {
                                                     .with_slot_steps(slot_steps.get())
                                                         .with_persistent_term_release_dependency(literal_dependency_generation);
                                                     #[cfg(feature = "scoped-transaction-jit")]
-                                                    if let Some(source) = completed_source.take() {
-                                                        dispatcher.prepare_completed_transaction_source(source);
+                                                    if let Some((source, ready_only)) = completed_source.take() {
+                                                        if ready_only {
+                                                            dispatcher.prepare_scheduled_transaction_source(source);
+                                                        } else {
+                                                            dispatcher.prepare_completed_transaction_source(source);
+                                                        }
                                                     }
                                                     #[cfg(all(feature = "beam", feature = "test-observability"))]
                                                     crate::effect_counters::record_dispatcher_run();
@@ -9011,8 +9020,12 @@ impl Scheduler {
                                             .with_slot_steps(slot_steps.get())
                                                 .with_persistent_term_release_dependency(literal_dependency_generation);
                                             #[cfg(feature = "scoped-transaction-jit")]
-                                            if let Some(source) = completed_source.take() {
-                                                dispatcher.prepare_completed_transaction_source(source);
+                                            if let Some((source, ready_only)) = completed_source.take() {
+                                                if ready_only {
+                                                    dispatcher.prepare_scheduled_transaction_source(source);
+                                                } else {
+                                                    dispatcher.prepare_completed_transaction_source(source);
+                                                }
                                             }
                                             #[cfg(all(feature = "beam", feature = "test-observability"))]
                                             crate::effect_counters::record_dispatcher_run();
@@ -9966,7 +9979,7 @@ impl Scheduler {
                             ) => {
                                 #[cfg(feature = "scoped-transaction-jit")]
                                 if !active_kernel.process().is_gc_desired(&heap_scope.observation(), task.interp.stack_words) {
-                                    completed_source.set(task.interp.completed_transaction_source());
+                                    completed_source.set(task.interp.completed_transaction_source().map(|source| (source, false)));
                                 }
                                 continue;
                             },
@@ -10401,7 +10414,7 @@ impl Scheduler {
                                     && transaction_successor.is_some()
                                     && transaction_successor == task.interp.completed_transaction_source()
                                 {
-                                    completed_source.set(transaction_successor);
+                                    completed_source.set(transaction_successor.map(|source| (source, false)));
                                 }
                                 continue;
                             }

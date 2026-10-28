@@ -22,6 +22,8 @@ pub enum NativeTransactionEntryOrigin {
     },
     /// A canonical source completed and its postlude published this successor.
     CompletedSource,
+    /// A priority-queued service resumed with its original open allowance.
+    ScheduledSource,
     /// A hinted original return frame restored this caller.
     Returning { call_ip: usize },
 }
@@ -82,7 +84,8 @@ impl NativeTransactionEntryRequest {
     pub fn call_ip(&self) -> Option<usize> {
         match self.origin {
             NativeTransactionEntryOrigin::InitialHead { .. }
-            | NativeTransactionEntryOrigin::CompletedSource => None,
+            | NativeTransactionEntryOrigin::CompletedSource
+            | NativeTransactionEntryOrigin::ScheduledSource => None,
             NativeTransactionEntryOrigin::Returning { call_ip } => Some(call_ip),
         }
     }
@@ -116,8 +119,20 @@ impl Dispatcher<'_, '_, '_> {
         }
     }
 
+    /// Preserve a priority-queued service source for a ready-only entry.
+    #[doc(hidden)]
+    pub fn prepare_scheduled_transaction_source(&mut self, source: dreamvm_ir::InstructionSource) {
+        if source.offset.index() == self.process.ip
+            && source.function.module == self.cur_module.semantic_identity()
+            && self.cur_module.function_at_ip(self.process.ip)
+                .is_some_and(|function| function.entry == source.function.entry)
+        {
+            self.transaction_entry_hint = Some(NativeTransactionEntryHint::ScheduledSource { source });
+        }
+    }
+
     /// Offer a successor only after the original source and postlude complete.
-    fn offer_completed_transaction_source(&mut self, ip: usize) {
+    fn offer_completed_transaction_source(&mut self, ip: usize, ready_only: bool) {
         if !self.transaction_entry_enabled || self.process.native_local_call.active.is_some()
             || self.process.native_local_call.pending_external.is_some()
         {
@@ -135,15 +150,23 @@ impl Dispatcher<'_, '_, '_> {
         let Some(probe) = self.proc_ctx.as_deref().and_then(|ctx| ctx.native_local_entry_probe) else {
             return;
         };
-        if probe.should_nominate_transaction(callable, head_ip, function.arity, self.bif_table) {
-            self.transaction_entry_hint = Some(NativeTransactionEntryHint::CompletedSource {
-                source: dreamvm_ir::InstructionSource {
-                    function: dreamvm_ir::FunctionSourceIdentity {
-                        module: self.cur_module.semantic_identity(),
-                        entry: function.entry,
-                    },
-                    offset: dreamvm_ir::InstructionOffset::new(ip),
+        let ready = if ready_only {
+            probe.ready_transaction_entry(callable, head_ip, function.arity)
+        } else {
+            probe.should_nominate_transaction(callable, head_ip, function.arity, self.bif_table)
+        };
+        if ready {
+            let source = dreamvm_ir::InstructionSource {
+                function: dreamvm_ir::FunctionSourceIdentity {
+                    module: self.cur_module.semantic_identity(),
+                    entry: function.entry,
                 },
+                offset: dreamvm_ir::InstructionOffset::new(ip),
+            };
+            self.transaction_entry_hint = Some(if ready_only {
+                NativeTransactionEntryHint::ScheduledSource { source }
+            } else {
+                NativeTransactionEntryHint::CompletedSource { source }
             });
         }
     }
@@ -202,6 +225,13 @@ impl Dispatcher<'_, '_, '_> {
                     && source.function.entry == resume.entry =>
             {
                 NativeTransactionEntryOrigin::CompletedSource
+            }
+            NativeTransactionEntryHint::ScheduledSource { source }
+                if source.offset.index() == resume_ip
+                    && source.function.module == self.cur_module.semantic_identity()
+                    && source.function.entry == resume.entry =>
+            {
+                NativeTransactionEntryOrigin::ScheduledSource
             }
             NativeTransactionEntryHint::Return { call_ip } => {
                 if call_ip.checked_add(1) != Some(resume_ip) {

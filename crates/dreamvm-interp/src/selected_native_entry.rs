@@ -127,6 +127,17 @@ pub trait NativeLocalCallEntryProbe: Send + Sync {
         false
     }
 
+    /// Inspect an existing ready transaction without cold nomination.
+    #[cfg(feature = "scoped-transaction-jit")]
+    fn ready_transaction_entry(
+        &self,
+        _callable: &CallableGenerationLease,
+        _entry_ip: usize,
+        _arity: u32,
+    ) -> bool {
+        false
+    }
+
     /// Observe or nominate the distinct transaction product at its real head.
     /// A cold or refused candidate returns false and leaves other products eligible.
     #[cfg(feature = "scoped-transaction-jit")]

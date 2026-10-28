@@ -9240,6 +9240,9 @@ enum NativeTransactionEntryHint {
     CompletedSource {
         source: dreamvm_ir::InstructionSource,
     },
+    ScheduledSource {
+        source: dreamvm_ir::InstructionSource,
+    },
 }
 
 /// One scheduler slot's worth of bytecode dispatch over a single process.
@@ -9732,7 +9735,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         {
             // Only the scheduler's just-completed source crosses this prologue.
             if !allow_transaction_entry
-                || !matches!(&self.transaction_entry_hint, Some(NativeTransactionEntryHint::CompletedSource { .. }))
+                || !matches!(&self.transaction_entry_hint, Some(NativeTransactionEntryHint::CompletedSource { .. } | NativeTransactionEntryHint::ScheduledSource { .. }))
             {
                 self.transaction_entry_hint = None;
             }
@@ -10392,10 +10395,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             };
             #[cfg(feature = "scoped-transaction-jit")]
             if matches!(&self.transaction_entry_hint,
-                Some(NativeTransactionEntryHint::CompletedSource { .. }))
+                Some(NativeTransactionEntryHint::CompletedSource { .. } | NativeTransactionEntryHint::ScheduledSource { .. }))
             {
-                let Some(NativeTransactionEntryHint::CompletedSource { source }) = self.transaction_entry_hint.take() else {
-                    unreachable!("matched the completed source hint");
+                let (source, ready_only) = match self.transaction_entry_hint.take() {
+                    Some(NativeTransactionEntryHint::CompletedSource { source }) => (source, false),
+                    Some(NativeTransactionEntryHint::ScheduledSource { source }) => (source, true),
+                    _ => unreachable!("matched the one-shot source hint"),
                 };
                 if source.offset.index() == ip
                     && source.function.module == self.cur_module.semantic_identity()
@@ -10410,7 +10415,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     self.process.ip = ip;
                     self.process.fcalls = fcalls;
                     self.slot_steps = steps;
-                    self.offer_completed_transaction_source(ip);
+                    self.offer_completed_transaction_source(ip, ready_only);
                     if let Some(request) = self.take_native_transaction_entry_request() {
                         return Err(InterpError::NativeTransactionEntryRequested(request));
                     }
