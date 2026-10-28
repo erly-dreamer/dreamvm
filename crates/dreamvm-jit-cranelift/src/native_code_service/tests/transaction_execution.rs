@@ -150,6 +150,10 @@ fn real_gen_server_transaction_enters_client_server_and_callback() {
             .get(plan)
             .is_some_and(|count| count.entries > 0 && count.frontiers > 0)
     });
+    let server_counts = server_plans.map(|plan| counts.get(&plan).copied().unwrap_or_default());
+    eprintln!(
+        "transaction helper crossings: client {client:?}, server {server_counts:?}, callback {callback:?}"
+    );
     assert!(
         client.entries > 0 && client.frontiers > 0,
         "client runs generated transaction work: {client:?}"
