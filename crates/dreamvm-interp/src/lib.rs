@@ -10402,6 +10402,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     Some(NativeTransactionEntryHint::ScheduledSource { source }) => (source, true),
                     _ => unreachable!("matched the one-shot source hint"),
                 };
+                #[cfg(feature = "test-observability")]
+                if std::env::var_os("DREAM_TRANSACTION_SEND_DIAGNOSTIC").is_some() {
+                    eprintln!("source candidate={source:?} current={ip} gated={gated} local={resumed_local_entry} call={paid_call_source} stateless={paid_stateless_source} semantic={semantic_continuation} fcalls={fcalls} steps={steps}");
+                }
                 if source.offset.index() == ip
                     && source.function.module == self.cur_module.semantic_identity()
                     && self.cur_module.function_at_ip(ip).is_some_and(|function| function.entry == source.function.entry)

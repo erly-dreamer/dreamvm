@@ -7964,6 +7964,10 @@ impl Scheduler {
                             match attempt {
                                 #[cfg(feature = "scoped-transaction-jit")]
                                 PendingResidentMaterializationAttempt::BeamSendContinue => {
+                                    #[cfg(feature = "test-observability")]
+                                    if std::env::var_os("DREAM_TRANSACTION_SEND_DIAGNOSTIC").is_some() {
+                                        eprintln!("pending send: lifecycle={lifecycle_completion} gc={} source={:?}", active_kernel.process().is_gc_desired(&heap_scope.observation(), task.interp.stack_words), task.interp.completed_transaction_source());
+                                    }
                                     if lifecycle_completion {
                                         finish_slot!(RunResult::Yielded(erl_pid));
                                     }
@@ -10013,6 +10017,10 @@ impl Scheduler {
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::BeamContinue,
                             ) => {
+                                #[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
+                                if std::env::var_os("DREAM_TRANSACTION_SEND_DIAGNOSTIC").is_some() {
+                                    eprintln!("direct send: gc={} source={:?}", active_kernel.process().is_gc_desired(&heap_scope.observation(), task.interp.stack_words), task.interp.completed_transaction_source());
+                                }
                                 #[cfg(feature = "scoped-transaction-jit")]
                                 if !active_kernel.process().is_gc_desired(&heap_scope.observation(), task.interp.stack_words) {
                                     completed_source.set(task.interp.completed_transaction_source().map(|source| (source, false)));
@@ -10022,6 +10030,10 @@ impl Scheduler {
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::BeamYield,
                             ) => {
+                                #[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
+                                if std::env::var_os("DREAM_TRANSACTION_SEND_DIAGNOSTIC").is_some() {
+                                    eprintln!("direct send: BeamYield");
+                                }
                                 if active_kernel.process().status == ProcessStatus::TrapWaiting
                                     && active_kernel.process().pending_trap.is_some()
                                 {
