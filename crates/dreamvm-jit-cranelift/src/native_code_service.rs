@@ -3882,6 +3882,15 @@ mod tests {
     ))]
     mod transaction_execution;
 
+    #[cfg(all(
+        feature = "scoped-transaction-jit",
+        feature = "test-observability",
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri)
+    ))]
+    mod transaction_refusal;
+
     use std::collections::{BTreeMap, BTreeSet};
     use std::num::{NonZeroU64, NonZeroUsize};
     use std::sync::atomic::{AtomicUsize, Ordering};
