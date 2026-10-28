@@ -59,6 +59,7 @@ mod integer_recursion_parents;
 #[allow(dead_code)]
 mod liveness;
 mod term_control;
+mod transaction;
 pub use integer_recursion_parents::{
     IntegerRecursionParentRejection, IntegerRecursionParentSchema,
     VerifiedIntegerRecursionParentRecords, verify_integer_recursion_parent_schema,
@@ -66,6 +67,10 @@ pub use integer_recursion_parents::{
 pub use term_control::{
     TermControlFlow, TermControlOperation, TermControlPlan, TermControlReadSpan,
     TermControlRejection, TermControlSite, prepare_term_control_plan,
+};
+pub use transaction::{
+    TransactionFrontier, TransactionPlan, TransactionPlanRejection, TransactionSite,
+    TransactionSiteKind, prepare_transaction_plan,
 };
 
 #[cfg(test)]
