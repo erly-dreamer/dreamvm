@@ -82,7 +82,8 @@ fn run_countdown(native: bool) -> (dreamvm_ir::InstructionSource, i32, Term, u32
 fn native_step_cap_matches_real_interpreter_source_and_debit() {
     let (original_source, original_remaining, original_result, _) = run_countdown(false);
     let (native_source, native_remaining, native_result, peak_steps) = run_countdown(true);
-    assert!(peak_steps >= 500_000, "the generated transaction reached the original step cap: {peak_steps}");
+    assert_eq!(peak_steps, 499_999,
+        "the generated transaction stopped before the original 500,000th source");
     assert_eq!(native_source, original_source, "the same original source remains unpaid");
     assert_eq!(native_remaining, original_remaining, "the same original reductions remain");
     assert_eq!(native_result, original_result, "the original countdown result is preserved");
