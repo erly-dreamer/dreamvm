@@ -13816,6 +13816,13 @@ fn selected_spawn_abandon_retries_original_completion_and_retires_source() {
                                         process.request_gc(dreamvm_process::GcRequest::Minor);
                                     })
                                     .unwrap();
+                                assert_eq!(
+                                    scheduler
+                                        .kernel
+                                        .with_resident(&actor, |process| process.flags.gc_request),
+                                    Some(Some(dreamvm_process::GcRequest::Minor)),
+                                    "the actual process GC request is armed",
+                                );
                                 let collections_before = scheduler.kernel.gc_accounting.totals().0;
                                 let mut committed = false;
                                 for _ in 0..64 {
@@ -13859,6 +13866,11 @@ fn selected_spawn_abandon_retries_original_completion_and_retires_source() {
                                     scheduler.kernel.gc_accounting.totals().0,
                                     collections_before,
                                     "the pending collection has not run before source retirement"
+                                );
+                                assert_eq!(
+                                    drops.load(Ordering::SeqCst),
+                                    1,
+                                    "the original source retires before collection"
                                 );
                                 scheduler.kernel.drain_native_process_signals(&observer);
                                 assert!(
