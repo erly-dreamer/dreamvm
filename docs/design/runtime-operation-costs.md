@@ -108,10 +108,9 @@ close, trace, and source ownership. It cannot borrow mutable resident state.
 
 ### Selected send copy accounting
 
-Selected send still needs its semantic copy-debit consumer. Keep that debit
-separate from physical detach progress, the instruction/base charge and
-virtual SEND cost. Bounded physical copying does not itself define OTP
-reductions.
+Selected sends settle a semantic copy debit separately from physical detach
+progress, the instruction/base charge and virtual SEND cost. Bounded physical
+copying does not itself define OTP reductions.
 
 For ordinary local pid/name delivery, pinned OTP 29.0.5
 `erl_message.c::erts_send_message` uses occurrence-expanded
@@ -128,12 +127,12 @@ sizes, plus the two extra words for an actual fragment when on-heap delivery
 was requested. Preserve each committing branch, including dead-target lookup
 before copy versus an inactive alias discarded after copying.
 
-Retain one semantic receipt on the original selected send. The receiver's
-actual accepted copy/placement decision must reach that owner before it settles
-the fee; sender ingress publication alone does not establish the final extent.
-Deduplicated detach size, physical buffers and guessed route fit cannot replace
-this quantity. Refusal/retry preserves the phase and never bills a committed
-copy twice. The receiver's later incorporation/GC costs remain separate.
+The original selected send retains the semantic receipt through acceptance and
+settles it once before virtual SEND. Bounded preparation reacquires literal
+claims at publication and rebuilds and reprices when eligibility changes.
+Refusal preserves the original phase, and accepted copies retain their
+obligation after target close. Deduplicated physical storage and guessed
+placement do not define the fee; receiver incorporation and GC remain separate.
 
 ## Design decisions must reach consumers
 

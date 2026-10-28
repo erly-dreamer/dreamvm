@@ -45,9 +45,12 @@ matched historical controls still exceed the pre-C1/C3 CPU reference: ring
 and short append 5.91x. These describe that older frozen product, not the new
 collector. Command peak RSS is not parked-process density.
 
-The published collection batch and subsequent workspace repairs passed their
-focused checks and reviews. The full workspace sweep has not been repeated on
-the corrected source; final DREAM and erly preflights remain outstanding.
+The selected-send consumers and workspace repairs pass the integrated gate,
+focused checks and independent reviews. Workspace sweeps have run on the joined
+source; their failures pass focused reruns, including the final two controls
+under the workspace feature composition. A final green full sweep and
+ordinary-release measurement remain required, including final DREAM and erly
+preflights.
 
 ## Latest complete CPU screen
 
