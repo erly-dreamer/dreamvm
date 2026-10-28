@@ -1612,6 +1612,42 @@ enum DispatcherSlotOutcome {
     ),
 }
 
+#[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
+std::thread_local! {
+    static TRANSACTION_WORKSPACE_REFUSAL: std::cell::Cell<Option<(dreamvm_ir::InstructionSource, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Refuse one matching transaction's real lazy workspace admission.
+#[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
+#[doc(hidden)]
+pub fn with_native_transaction_workspace_refusal<R>(
+    source: dreamvm_ir::InstructionSource,
+    run: impl FnOnce() -> R,
+) -> (R, bool) {
+    struct Restore(Option<(dreamvm_ir::InstructionSource, bool)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TRANSACTION_WORKSPACE_REFUSAL.set(self.0);
+        }
+    }
+    let _restore = Restore(TRANSACTION_WORKSPACE_REFUSAL.replace(Some((source, false))));
+    let result = run();
+    let refused = TRANSACTION_WORKSPACE_REFUSAL.get() == Some((source, true));
+    (result, refused)
+}
+
+#[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
+fn refuse_transaction_workspace(request: &dreamvm_interp::NativeTransactionEntryRequest) -> bool {
+    let Some((source, false)) = TRANSACTION_WORKSPACE_REFUSAL.get() else {
+        return false;
+    };
+    if request.source() != Some(source) {
+        return false;
+    }
+    TRANSACTION_WORKSPACE_REFUSAL.set(Some((source, true)));
+    true
+}
+
 #[cfg(feature = "scoped-transaction-jit")]
 #[allow(
     clippy::too_many_arguments,
@@ -1812,22 +1848,30 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
             #[cfg(feature = "scoped-transaction-jit")]
             Err(InterpError::NativeTransactionEntryRequested(request)) => {
                 let native_started = std::time::Instant::now();
-                let workspace =
-                    match Task::try_prepare_lexical_semantic_workspace_slot(workspace_slot) {
-                        Ok(workspace) => workspace,
-                        Err(_) => {
-                            return run_dispatcher_with_native_term_entry(
-                                dispatcher,
-                                Some(executor),
-                                None,
-                                parked_native_callers,
-                                epoch,
-                                trace_generation,
-                                identity_runtime_owner,
-                                quiet_refill,
-                            );
-                        }
-                    };
+                #[cfg(feature = "test-observability")]
+                let refuse_workspace = refuse_transaction_workspace(&request);
+                #[cfg(not(feature = "test-observability"))]
+                let refuse_workspace = false;
+                let workspace = match if refuse_workspace {
+                    Err(dreamvm_term::PreparedLexicalSemanticWorkspaceRejection::Allocation)
+                } else {
+                    Task::try_prepare_lexical_semantic_workspace_slot(workspace_slot)
+                } {
+                    Ok(workspace) => workspace,
+                    Err(_) => {
+                        let fallback = dispatcher.fallback_native_transaction_head(&request);
+                        return run_dispatcher_with_native_term_entry(
+                            dispatcher,
+                            Some(executor),
+                            fallback,
+                            parked_native_callers,
+                            epoch,
+                            trace_generation,
+                            identity_runtime_owner,
+                            quiet_refill,
+                        );
+                    }
+                };
                 return dispatcher.with_native_term_entry_lexical(
                     workspace,
                     read_used_this_lease,

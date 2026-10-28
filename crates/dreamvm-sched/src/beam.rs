@@ -26,6 +26,9 @@ mod on_load;
 mod root_inventory;
 pub mod routing;
 mod run_loop;
+#[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
+#[doc(hidden)]
+pub use run_loop::with_native_transaction_workspace_refusal;
 pub mod scheduler_set;
 mod task;
 #[cfg(feature = "test-observability")]
