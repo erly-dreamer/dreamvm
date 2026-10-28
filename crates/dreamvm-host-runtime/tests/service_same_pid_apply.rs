@@ -1520,6 +1520,13 @@ struct SupervisedPolicy {
     _resource: dreamvm_resources::Resource<SupervisedResource>,
     terminated: std::sync::mpsc::Sender<(Pid, Term)>,
     continuation_drops: Arc<std::sync::atomic::AtomicUsize>,
+    _retirement: ServiceRetirement,
+}
+struct ServiceRetirement(std::sync::mpsc::Sender<()>);
+impl Drop for ServiceRetirement {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
 }
 impl HandleCall<ApplySelf> for SupervisedPolicy {
     fn handle_call(
@@ -1606,6 +1613,7 @@ fn supervised_service_preserves_nested_identity_and_restarts() {
     let drops = resource_drops.clone();
     let continuation_drops = Arc::new(AtomicUsize::new(0));
     let continuations = continuation_drops.clone();
+    let (state_retired, retired_states) = std::sync::mpsc::channel();
     let (observed, mut observations) = tokio::sync::mpsc::unbounded_channel();
     let (release, released) = tokio::sync::oneshot::channel();
     let gate = Arc::new(std::sync::Mutex::new(Some(released)));
@@ -1616,6 +1624,7 @@ fn supervised_service_preserves_nested_identity_and_restarts() {
         let drops = drops.clone();
         let terminated = terminated.clone();
         let continuation_drops = continuations.clone();
+        let state_retired = state_retired.clone();
         Box::pin(async move {
             assert_eq!(context.resource_owner().pid(), *context.self_pid());
             let resource = dreamvm_resources::Resource::new_owned(
@@ -1692,6 +1701,7 @@ fn supervised_service_preserves_nested_identity_and_restarts() {
                 _resource: resource,
                 terminated,
                 continuation_drops,
+                _retirement: ServiceRetirement(state_retired),
             }
         })
     })
@@ -1785,6 +1795,7 @@ fn supervised_service_preserves_nested_identity_and_restarts() {
         "actual original termination: {reason:?}"
     );
     assert_eq!(owner_down.recv_timeout(TIMEOUT).unwrap(), metadata.pid);
+    retired_states.recv_timeout(TIMEOUT).unwrap();
     assert_eq!(
         resource_drops.load(Ordering::SeqCst),
         0,
@@ -1814,6 +1825,9 @@ fn supervised_service_preserves_nested_identity_and_restarts() {
     assert!(termination.try_recv().is_err());
     drop(runtime);
     assert_eq!(owner_down.recv_timeout(TIMEOUT).unwrap(), replacement.pid);
+    // The witness follows the resource field, so this fences retirement of
+    // the service's own handle without conflating it with owner-down.
+    retired_states.recv_timeout(TIMEOUT).unwrap();
     assert_eq!(resource_drops.load(Ordering::SeqCst), 1);
     drop(replacement.resource);
     assert_eq!(resource_drops.load(Ordering::SeqCst), 2);
