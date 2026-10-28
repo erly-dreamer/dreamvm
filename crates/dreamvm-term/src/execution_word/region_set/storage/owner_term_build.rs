@@ -402,7 +402,11 @@ impl RegionSetOwner {
         ref_events: &mut dyn FnMut([u32; 3]),
         flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
     ) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
-        if plan.message_purpose.is_message() {
+        let purpose = match &plan.recipe {
+            PreparedTermBuildRecipe::Leaf(leaf) => leaf.message_purpose,
+            PreparedTermBuildRecipe::Graph(graph) => graph.message_purpose,
+        };
+        if purpose.is_message() {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
         self.install_prepared_term_build_inner(
@@ -426,9 +430,9 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         existing_roots: Box<[ExecutionWord]>,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
-        mut plan: PreparedTermBuild,
+        plan: PreparedTermBuild,
         reserve_fragment_slot: Option<&mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>>,
-        mut ref_events: Option<&mut dyn FnMut([u32; 3])>,
+        ref_events: Option<&mut dyn FnMut([u32; 3])>,
         first_tuple_child: bool,
         flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
     ) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
@@ -2941,28 +2945,38 @@ impl RegionSetOwner {
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         roots.push(word);
         let roots = RegionSetPinnedRootScratch(roots.into_boxed_slice());
-        let stage = if Self::term_tail_plan_supported(&roots, &plan) {
-            Self::prepare_term_tail_in_source(
-                lease,
-                &roots,
-                &mut plan,
-                base,
-                &source,
-                qualified.as_ref(),
-                None,
-            )?
+        let stage = if let PreparedTermBuildRecipe::Graph(graph) = &mut plan.recipe {
+            if Self::term_tail_plan_supported(&roots, graph) {
+                Self::prepare_term_tail_in_source(
+                    lease,
+                    &roots,
+                    graph,
+                    base,
+                    &source,
+                    qualified.as_ref(),
+                    None,
+                )?
+            } else {
+                None
+            }
         } else {
             None
         };
         match stage {
-            Some(stage) => Ok(Ok(Some(Ok(
-                self.finish_prepared_term_tail_stage(&mut plan, base, stage)
-            )))),
+            Some(stage) => {
+                let PreparedTermBuildRecipe::Graph(graph) = &mut plan.recipe else {
+                    unreachable!()
+                };
+                Ok(Ok(Some(Ok(
+                    self.finish_prepared_term_tail_stage(graph, base, stage)
+                ))))
+            }
             None => {
-                if let Some(words) = plan
-                    .cohort_outputs
-                    .as_mut()
-                    .and_then(|outputs| outputs.words.as_mut())
+                if let PreparedTermBuildRecipe::Graph(graph) = &mut plan.recipe
+                    && let Some(words) = graph
+                        .cohort_outputs
+                        .as_mut()
+                        .and_then(|outputs| outputs.words.as_mut())
                 {
                     words.fill(ExecutionWord::nil());
                 }
