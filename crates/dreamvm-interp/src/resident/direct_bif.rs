@@ -145,7 +145,7 @@ impl ProcessImpl {
                     | ResidentStatelessBifSite::Bif
                     | ResidentStatelessBifSite::GcBif
             ) {
-                table.external_call_body_cost(call.bif, raw_cost)
+                row.external_call_body_cost(raw_cost)
             } else {
                 raw_cost
             };

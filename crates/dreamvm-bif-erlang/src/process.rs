@@ -6812,30 +6812,12 @@ impl ProcessBifTable {
             .map(|entry| (entry.module, entry.function, entry.arity))
     }
 
-    /// The cost a process row charges beyond the entry its call instruction
-    /// already paid: one less than declared when the row is an ordinary
-    /// canonical light BIF with the fixed one-reduction declaration, else the
-    /// full declared cost. Mirrors `BifTable::external_call_body_cost`.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn external_call_body_cost(&self, idx: ProcessBifIndex, declared: u32) -> u32 {
-        if self
-            .slots
-            .get(idx.slot())
-            .is_some_and(|slot| slot.call_facts.owns_call_entry)
-        {
-            declared.saturating_sub(1)
-        } else {
-            declared
-        }
-    }
-
     /// Resolve the immutable row once for the lexical call and its settlement.
     #[doc(hidden)]
     pub fn selected_row(
         &self,
         idx: ProcessBifIndex,
-    ) -> Result<SelectedProcessBifRow, crate::dispatch::StatelessDispatchFault> {
+    ) -> Result<SelectedProcessBifRow<'_>, crate::dispatch::StatelessDispatchFault> {
         let slot = self.slots.get(idx.slot()).ok_or(
             crate::dispatch::StatelessDispatchFault::MissingEntry {
                 index: idx.slot() as u32,
@@ -6843,28 +6825,35 @@ impl ProcessBifTable {
                 extension_len: 0,
             },
         )?;
-        let ProcessBifBody::Selected(body) = slot.body;
-        Ok(SelectedProcessBifRow {
-            idx,
-            body,
-            cost: slot.cost_model,
-        })
+        Ok(SelectedProcessBifRow { idx, slot })
     }
 }
 
 /// Immutable selected row used for one process BIF invocation.
 #[doc(hidden)]
-pub struct SelectedProcessBifRow {
+pub struct SelectedProcessBifRow<'table> {
     idx: ProcessBifIndex,
-    body: SelectedProcessBifFn,
-    cost: SelectedBifCostModel,
+    slot: &'table ProcessBifSlot,
 }
 
-impl SelectedProcessBifRow {
+impl SelectedProcessBifRow<'_> {
+    /// Charge only the body when the call instruction owns the entry.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn external_call_body_cost(&self, declared: u32) -> u32 {
+        if self.slot.call_facts.owns_call_entry {
+            declared.saturating_sub(1)
+        } else {
+            declared
+        }
+    }
+
     /// Evaluate the cost while the caller's lexical argument loan is live.
     #[doc(hidden)]
     pub fn cost(&self, args: BifArgs<'_>) -> std::thread::Result<u32> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.cost.evaluate(args)))
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.slot.cost_model.evaluate(args)
+        }))
     }
 
     /// Invoke the body and retain its owned outcome or panic for settlement.
@@ -6877,7 +6866,8 @@ impl SelectedProcessBifRow {
         process: &mut ProcessBifContext<'_>,
     ) -> std::thread::Result<dreamvm_bif_traits::SelectedOwnedOutcome> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            (self.body)(caller, call, args, process).into_owned_outcome()
+            let ProcessBifBody::Selected(body) = self.slot.body;
+            body(caller, call, args, process).into_owned_outcome()
         }))
     }
 
