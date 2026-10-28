@@ -401,76 +401,13 @@ fn prove_initialization_dataflow(
                 .checked_sub(start)
                 .filter(|local| *local < count)
                 .ok_or(IntegerRecursionInitializationRejection::Semantic)?;
-            let mut after = before;
-            if let XRegisterClobber::From(first) = edge.transfer.x_clobber {
-                for index in first as usize..REGISTER_LIMIT {
-                    after.set(Register::X(index as u16), false)?;
-                }
-            }
-            match &edge.transfer.frame {
-                FrameTransfer::Preserve => {}
-                FrameTransfer::Open { slots } => {
-                    if usize::from(*slots) > REGISTER_LIMIT {
-                        return Err(IntegerRecursionInitializationRejection::ProofLimit);
-                    }
-                    after.y = [0; 2];
-                }
-                FrameTransfer::Close { .. } => after.y = [0; 2],
-                FrameTransfer::Trim { words, remaining }
-                    if profile != InitializationProfile::Integer =>
-                {
-                    let slots = words
-                        .checked_add(*remaining)
-                        .ok_or(IntegerRecursionInitializationRejection::Semantic)?;
-                    if facts
-                        .instruction(source)
-                        .and_then(|node| node.pre_state())
-                        .map(|state| state.frame)
-                        != Some(dreamvm_ir::FrameState::Open { slots })
-                    {
-                        return Err(IntegerRecursionInitializationRejection::Semantic);
-                    }
-                    after.y = before.trimmed_y(*words, *remaining)?.y;
-                }
-                FrameTransfer::Restore(restore)
-                    if profile == InitializationProfile::Transaction =>
-                {
-                    if usize::from(restore.restored_slots()) > REGISTER_LIMIT {
-                        return Err(IntegerRecursionInitializationRejection::ProofLimit);
-                    }
-                    after.y = [0; 2];
-                    for target in 0..restore.restored_slots() {
-                        let valid = restore
-                            .source_y(target)
-                            .is_some_and(|source| before.contains(Register::Y(source)));
-                        after.set(Register::Y(target), valid)?;
-                    }
-                }
-                _ => {
-                    return Err(IntegerRecursionInitializationRejection::UnsupportedInitialization);
-                }
-            }
-            match opcode {
-                Instruction::Allocate { .. }
-                | Instruction::AllocateHeap { .. }
-                | Instruction::Trim { .. } => {}
-                Instruction::Move { src, dst } => {
-                    let valid = match src {
-                        Operand::Register(register) => before.contains(*register),
-                        Operand::Literal(_) => true,
-                    };
-                    after.set(*dst, valid)?;
-                }
-                Instruction::Swap { a, b } => {
-                    after.set(*a, before.contains(*b))?;
-                    after.set(*b, before.contains(*a))?;
-                }
-                _ => {
-                    for register in edge.transfer.term_definitions() {
-                        after.set(*register, true)?;
-                    }
-                }
-            }
+            let after = apply_initialization_transfer(
+                before,
+                opcode,
+                &edge.transfer,
+                facts.instruction(source).and_then(|node| node.pre_state()),
+                profile,
+            )?;
             let merged = states[target_local].map_or(after, |old: InitializedIntegerWords| {
                 old.intersection(after)
             });
@@ -484,6 +421,101 @@ fn prove_initialization_dataflow(
         }
     }
     Ok(states)
+}
+
+/// Apply the same original edge transfer used by all initialization profiles.
+fn apply_initialization_transfer(
+    before: InitializedIntegerWords,
+    opcode: &Instruction,
+    transfer: &dreamvm_ir::LogicalRegisterTransfer,
+    state: Option<dreamvm_ir::InstructionState>,
+    profile: InitializationProfile,
+) -> Result<InitializedIntegerWords, IntegerRecursionInitializationRejection> {
+    let mut after = before;
+    if let XRegisterClobber::From(first) = transfer.x_clobber {
+        for index in first as usize..REGISTER_LIMIT {
+            after.set(Register::X(index as u16), false)?;
+        }
+    }
+    match &transfer.frame {
+        FrameTransfer::Preserve => {}
+        FrameTransfer::Open { slots } => {
+            if usize::from(*slots) > REGISTER_LIMIT {
+                return Err(IntegerRecursionInitializationRejection::ProofLimit);
+            }
+            after.y = [0; 2];
+        }
+        FrameTransfer::Close { .. } => after.y = [0; 2],
+        FrameTransfer::Trim { words, remaining } if profile != InitializationProfile::Integer => {
+            let slots = words
+                .checked_add(*remaining)
+                .ok_or(IntegerRecursionInitializationRejection::Semantic)?;
+            if state.map(|state| state.frame) != Some(dreamvm_ir::FrameState::Open { slots }) {
+                return Err(IntegerRecursionInitializationRejection::Semantic);
+            }
+            after.y = before.trimmed_y(*words, *remaining)?.y;
+        }
+        FrameTransfer::Restore(restore) if profile == InitializationProfile::Transaction => {
+            if usize::from(restore.restored_slots()) > REGISTER_LIMIT {
+                return Err(IntegerRecursionInitializationRejection::ProofLimit);
+            }
+            after.y = [0; 2];
+            for target in 0..restore.restored_slots() {
+                let valid = restore
+                    .source_y(target)
+                    .is_some_and(|source| before.contains(Register::Y(source)));
+                after.set(Register::Y(target), valid)?;
+            }
+        }
+        _ => return Err(IntegerRecursionInitializationRejection::UnsupportedInitialization),
+    }
+    match opcode {
+        Instruction::Allocate { .. }
+        | Instruction::AllocateHeap { .. }
+        | Instruction::Trim { .. } => {}
+        Instruction::Move { src, dst } => {
+            let valid = match src {
+                Operand::Register(register) => before.contains(*register),
+                Operand::Literal(_) => true,
+            };
+            after.set(*dst, valid)?;
+        }
+        Instruction::Swap { a, b } => {
+            after.set(*a, before.contains(*b))?;
+            after.set(*b, before.contains(*a))?;
+        }
+        _ => {
+            for register in transfer.term_definitions() {
+                // A normal CatchEnd preserves X0; its exceptional branch can
+                // construct X0 but needs a separate conditional proof.
+                if profile == InitializationProfile::Transaction
+                    && matches!(opcode, Instruction::CatchEnd { .. })
+                    && *register == Register::X(0)
+                {
+                    after.set(*register, before.contains(*register))?;
+                } else {
+                    after.set(*register, true)?;
+                }
+            }
+        }
+    }
+    Ok(after)
+}
+
+/// Apply an exact transaction edge using the shared transfer authority.
+pub(crate) fn apply_transaction_initialization_transfer(
+    before: InitializedIntegerWords,
+    opcode: &Instruction,
+    transfer: &dreamvm_ir::LogicalRegisterTransfer,
+    state: Option<dreamvm_ir::InstructionState>,
+) -> Result<InitializedIntegerWords, IntegerRecursionInitializationRejection> {
+    apply_initialization_transfer(
+        before,
+        opcode,
+        transfer,
+        state,
+        InitializationProfile::Transaction,
+    )
 }
 
 #[cfg(test)]

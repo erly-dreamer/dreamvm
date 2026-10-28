@@ -242,6 +242,26 @@ pub struct TransactionPlan {
 }
 
 impl TransactionPlan {
+    /// Requested retained heap bytes including all source-plan capacities.
+    /// Returns `None` on checked geometry overflow.
+    pub fn retained_heap_bytes(&self) -> Option<u64> {
+        let sites = self
+            .sites
+            .capacity()
+            .checked_mul(core::mem::size_of::<TransactionSite>())?;
+        let prefixes = self
+            .prefix_ends
+            .capacity()
+            .checked_mul(core::mem::size_of::<u32>())?;
+        let predecessors = self.predecessors.capacity();
+        let local = sites.checked_add(prefixes)?.checked_add(predecessors)?;
+        u64::try_from(local).ok()?.checked_add(
+            crate::integer_recursion_before_instruction::execution_retained_heap_bytes(
+                &self.execution,
+            )?,
+        )
+    }
+
     /// Source and initialization commitment; execution still requires the
     /// separately joined cost, binding, artifact and runtime authorities.
     pub fn fingerprint(&self) -> &[u8; 32] {
