@@ -224,11 +224,12 @@ fn default_policy_native_transaction_census() {
                 _ => {}
             }
         }
-        assert_eq!(
-            actual,
-            Some(Term::Integer(expected)),
-            "the original workload completes"
-        );
+        let actual = match actual {
+            Some(Term::SmallInteger(value)) => i32::from(value),
+            Some(Term::Integer(value)) => value,
+            other => panic!("the original workload must return an integer: {other:?}"),
+        };
+        assert_eq!(actual, expected, "the original workload completes");
         let invocations = execution_word_invocation::observation::snapshot();
         let nominations = execution_word_invocation::deep_external_observation::finish();
         let after = service.snapshot();
@@ -259,11 +260,16 @@ fn default_policy_native_transaction_census() {
         if watched == "fib" {
             assert!(
                 nominations.integer_nominations > 0,
-                "eligible control reached natural nomination"
+                "control reached natural nomination policy check"
             );
         }
         eprintln!(
-            "{watched}:{function}/{arity} source_invocations={invocations:?} source_nominations={nominations:?} head_cold_before={cold_before:?} head_cold_after={cold:?} head_status_skip_ready={head_status:?} vm_service_before={before:?} vm_service_after={after:?}"
+            "{watched}:{function}/{arity} source_invocations={invocations:?} source_nomination_policy_checks={} source_ready_transfers={} source_ready_refusals={} source_retained_calls={} source_resumes={} head_cold_before={cold_before:?} head_cold_after={cold:?} head_status_skip_ready={head_status:?} vm_service_before={before:?} vm_service_after_momentary={after:?}",
+            nominations.integer_nominations,
+            nominations.ready_transfers,
+            nominations.ready_refusals,
+            nominations.retained_calls,
+            nominations.resumed,
         );
         if let Some(probe) = probe {
             eprintln!(
