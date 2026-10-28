@@ -597,3 +597,229 @@ fn measure_minor_young_capacity() {
 fn roots_per_case(young_live: usize) -> usize {
     if young_live == 0 { 1 } else { 2 }
 }
+
+#[test]
+fn minor_retains_young_backing_clears_odd_tail_and_grows_when_required() {
+    let domain = Domain::new();
+    let mut young = direct_input_with_capacity(3, 16, DirectStartShape::Boxed);
+    append_direct_object(
+        &mut young,
+        [
+            ObjectStorageWord::header(ObjectKind::Tuple, 1).unwrap(),
+            ObjectStorageWord::execution(ExecutionWord::small(9).unwrap()),
+        ],
+    );
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young,
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let root = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    let before = owner_projection_state(&owner);
+    let before_identity = owner.root_scan_identity(&domain.lease).unwrap();
+    let failed = owner
+        .collect_stopped_inner(
+            Some(&domain.lease),
+            Box::new([root]),
+            B5CollectionMode::Minor,
+            None,
+            RelocationFaultSelector::selected(RelocationFaultPoint::BeforeSwap),
+        )
+        .err()
+        .expect("the selected prepublication fault refuses");
+    assert_eq!(failed.roots.as_ref(), &[root]);
+    assert_eq!(owner_projection_state(&failed.owner), before);
+    let mut owner = failed.owner;
+    let mut roots = vec![root];
+    let commit = owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+        .unwrap();
+    assert_eq!(commit.report.reachable_young_words, 3);
+    assert!(!before_identity.same_publication(&owner.root_scan_identity(&domain.lease).unwrap()));
+    let source = LiveB5Source::open(&owner).unwrap();
+    assert_eq!(
+        source.core.young.words.as_ptr().addr(),
+        before.backing_identity.1
+    );
+    assert_eq!(source.descriptor.young_len, 3);
+    assert_eq!(source.descriptor.old_capacity, 0);
+    assert_eq!(
+        source.start(DirectSpace::Young, 2).unwrap(),
+        DirectStartShape::Interior
+    );
+    for index in 3..5 {
+        assert_eq!(
+            source.start(DirectSpace::Young, index).unwrap(),
+            DirectStartShape::Vacant
+        );
+        assert_eq!(
+            source.word(DirectSpace::Young, index).unwrap(),
+            ObjectStorageWord::uninitialized()
+        );
+    }
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let value = builder.small(13)?;
+        let tuple = builder.tuple(&[value])?;
+        builder.select_result(tuple)
+    })
+    .unwrap();
+    let appended = install(
+        &mut owner,
+        &domain,
+        &mut roots,
+        prepare(plan, 0, Box::new([])),
+    );
+    roots.push(appended.exported_root);
+    let source = LiveB5Source::open(&owner).unwrap();
+    assert_eq!(
+        source.core.young.words.as_ptr().addr(),
+        before.backing_identity.1
+    );
+    assert_eq!(
+        source.start(DirectSpace::Young, 2).unwrap(),
+        DirectStartShape::Interior
+    );
+    assert_eq!(
+        source.start(DirectSpace::Young, 3).unwrap(),
+        DirectStartShape::Boxed
+    );
+    assert_eq!(
+        source.start(DirectSpace::Young, 4).unwrap(),
+        DirectStartShape::Interior
+    );
+    owner
+        .compact_stopped_roots_with_admitted_layout(
+            &domain.lease,
+            RegionSetCollectionKind::Minor,
+            &mut roots,
+            None,
+            |_| true,
+            |_| 32,
+        )
+        .unwrap()
+        .unwrap();
+    let source = LiveB5Source::open(&owner).unwrap();
+    assert_eq!(source.descriptor.young_capacity, 32);
+    assert_eq!(source.descriptor.old_len, 3);
+    assert!(source.descriptor.old_capacity >= 3);
+    assert_ne!(
+        source.core.young.words.as_ptr().addr(),
+        before.backing_identity.1
+    );
+    assert_eq!(
+        owner
+            .with_owner_term_ref(roots[1], |tuple| tuple
+                .with_tuple_element(0, |field| field.as_small())
+                .unwrap())
+            .unwrap(),
+        Some(Some(13))
+    );
+    owner.close();
+}
+
+#[test]
+fn retained_young_minor_reorders_interleaved_fragment_and_refreshes_receipt() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: direct_input_with_capacity(0, 64, DirectStartShape::Boxed),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let make = |value| {
+        PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(value)?;
+            let tuple = builder.tuple(&[value])?;
+            builder.select_result(tuple)
+        })
+        .unwrap()
+    };
+    let mut roots = Vec::new();
+    let fragment = install(
+        &mut owner,
+        &domain,
+        &mut roots,
+        prepare(make(7), 0, Box::new([])).with_incoming_message_allocation(None),
+    );
+    roots.push(fragment.exported_root);
+    let original_span = fragment.fragment_span.unwrap();
+    let ordinary = install(
+        &mut owner,
+        &domain,
+        &mut roots,
+        prepare(make(9), 0, Box::new([])),
+    );
+    roots.push(ordinary.exported_root);
+    let before = LiveB5Source::open(&owner).unwrap();
+    let original_address = before.core.young.words.as_ptr().addr();
+    let coordinate = |source: &LiveB5Source<'_>, word: ExecutionWord| {
+        let DecodedExecutionWord::Direct(reference) = word.decode().unwrap() else {
+            panic!("tuple is direct")
+        };
+        source
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .unwrap()
+            .1
+    };
+    assert_eq!(
+        (coordinate(&before, roots[0]), coordinate(&before, roots[1])),
+        (0, 2)
+    );
+    let spans = vec![original_span].into_boxed_slice();
+    let placements = [
+        RegionSetHeapRootPlacement::OffHeap,
+        RegionSetHeapRootPlacement::Ordinary,
+    ];
+    let commit = collect(
+        &mut owner,
+        &domain,
+        &mut roots,
+        RegionSetCollectionKind::Minor,
+        Some(RegionSetCollectionRootSelection::Placements(&placements)),
+        &spans,
+    );
+    let source = LiveB5Source::open(&owner).unwrap();
+    assert_eq!(source.core.young.words.as_ptr().addr(), original_address);
+    assert_eq!(
+        (coordinate(&source, roots[0]), coordinate(&source, roots[1])),
+        (2, 0)
+    );
+    for (root, expected) in roots.iter().copied().zip([7, 9]) {
+        assert_eq!(
+            owner
+                .with_owner_term_ref(root, |tuple| tuple
+                    .with_tuple_element(0, |field| field.as_small())
+                    .unwrap())
+                .unwrap(),
+            Some(Some(expected))
+        );
+    }
+    assert!(
+        literal_area_scan::visit_fragment_allocations(
+            &source,
+            &spans[0],
+            |error| error,
+            |_| Ok(())
+        )
+        .is_err()
+    );
+    literal_area_scan::visit_fragment_allocations(
+        &source,
+        &commit.retained_fragment_spans[0],
+        |error| error,
+        |_| Ok(()),
+    )
+    .unwrap();
+    owner.close();
+}

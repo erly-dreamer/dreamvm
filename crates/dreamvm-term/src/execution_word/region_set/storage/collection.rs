@@ -741,12 +741,21 @@ impl RegionSetOwner {
                 && source.marker.epoch() == retirement.publication.epoch(),
             "the prepared Minor names the unchanged publication"
         );
-        if let Some((capacity, old_len)) = minor.retained_young {
+        let retained_young = minor.retained_young.map(|(capacity, old_len)| {
             assert_eq!(source.descriptor.young_capacity, capacity);
             assert_eq!(source.descriptor.young_len, old_len);
-            assert!(replacement.descriptor.young_len <= old_len);
-            assert_eq!(replacement.descriptor.young_capacity, replacement.descriptor.young_len);
-        }
+            let new_len = replacement.descriptor.young_len;
+            assert!(new_len <= old_len);
+            assert_eq!(replacement.descriptor.young_capacity, new_len);
+            let new_bytes = new_len.div_ceil(STARTS_PER_BYTE);
+            let old_bytes = old_len.div_ceil(STARTS_PER_BYTE);
+            assert_eq!(replacement.young.starts.len(), new_bytes);
+            assert!(old_bytes <= source.young.starts.len());
+            if !new_len.is_multiple_of(STARTS_PER_BYTE) {
+                assert_eq!(replacement.young.starts[new_bytes - 1] >> START_BITS, 0);
+            }
+            (old_len, new_len, old_bytes, new_bytes)
+        });
         if source.descriptor.old_capacity != minor.descriptor.old_capacity {
             assert_eq!(source.descriptor.old_capacity, 0);
             assert_eq!(source.descriptor.old_len, 0);
@@ -770,18 +779,13 @@ impl RegionSetOwner {
                 .set_start(source.descriptor.old_len + offset, start)
                 .expect("the prepared promotion retains its Old reservation");
         }
-        if let Some((_, old_len)) = minor.retained_young {
-            let new_len = replacement.descriptor.young_len;
+        if let Some((old_len, new_len, old_bytes, new_bytes)) = retained_young {
             source.young.words[..new_len].copy_from_slice(&replacement.young.words[..new_len]);
-            for index in 0..new_len {
-                let start = replacement.young.start(index).expect("staged Young starts remain valid");
-                source.young.set_start(index, start).expect("retained Young starts remain valid");
-            }
-            for index in new_len..old_len {
-                source.young.words[index] = ObjectStorageWord::uninitialized();
-                source.young.set_start(index, DirectStartMetadata::heap(DirectStartShape::Vacant))
-                    .expect("the obsolete Young prefix remains in its original buffer");
-            }
+            source.young.words[new_len..old_len].fill(ObjectStorageWord::uninitialized());
+            // The staged final byte's unused nibble is Vacant, including when
+            // the new live prefix ends halfway through the old used byte.
+            source.young.starts[..new_bytes].copy_from_slice(&replacement.young.starts);
+            source.young.starts[new_bytes..old_bytes].fill(0);
         } else {
             // Growth publishes the fully initialized candidate buffer.
             core::mem::swap(&mut source.young, &mut replacement.young);
@@ -1522,7 +1526,8 @@ impl RegionSetOwner {
         let replacement_descriptor =
             collection.replacement_descriptor(&source, young_capacity_floor)?;
         if collection.preserve_old && mode == B5CollectionMode::Minor {
-            collection.retain_young = replacement_descriptor.young_capacity == source.descriptor.young_capacity;
+            collection.retain_young =
+                replacement_descriptor.young_capacity == source.descriptor.young_capacity;
             return Self::prepare_in_place_minor_collection(
                 lease,
                 &source,
@@ -1788,7 +1793,11 @@ impl RegionSetOwner {
                     .as_ref()
                     .map_or(0, |plan| plan.fragment_words),
             young_survivor_words: replacement.young_survivor_words,
-            young_capacity: if collection.retain_young { young_len } else { replacement.young_capacity },
+            young_capacity: if collection.retain_young {
+                young_len
+            } else {
+                replacement.young_capacity
+            },
             old_capacity: candidate_old_capacity,
             old_len: 0,
             cold_len: 0,
@@ -1896,9 +1905,8 @@ impl RegionSetOwner {
 
         faults.check(RelocationFaultPoint::BeforeCandidateValidation)?;
         draft.validate_before_publication(Some(candidate_descriptor))?;
-        // The original complete trace marked every old allocation as an implicit
-        // root. The prepared index-preserving map and rewritten fields cover each
-        // retained young edge, so Minor needs no second whole-owner graph trace.
+        // The preserved Old prefix and prepared index-preserving map cover
+        // its retained Young edges without another whole-owner graph trace.
         faults.check(RelocationFaultPoint::AfterCandidateValidation)?;
         let candidate_stock = collection_stock_with_retained_fragments(
             source,
@@ -1971,7 +1979,10 @@ impl RegionSetOwner {
             retirement: source.retirement_plan(),
             in_place_minor: Some(PreparedB5Minor {
                 descriptor: replacement,
-                retained_young: collection.retain_young.then_some((source.descriptor.young_capacity, source.descriptor.young_len)),
+                retained_young: collection.retain_young.then_some((
+                    source.descriptor.young_capacity,
+                    source.descriptor.young_len,
+                )),
                 promoted_words,
                 promoted_starts,
                 cold_word_patches,
@@ -4767,7 +4778,12 @@ fn rewrite_collected_direct_map_field(
                             },
                         )?;
                     (
-                        collection.destination_pointer(source, destination, direct.destination_space, destination_index)?,
+                        collection.destination_pointer(
+                            source,
+                            destination,
+                            direct.destination_space,
+                            destination_index,
+                        )?,
                         direct_kind_for_map_allocation(kind),
                     )
                 }

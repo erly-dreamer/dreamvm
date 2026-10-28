@@ -703,8 +703,13 @@ scopes do not certify complete VM memory-query coverage.
 ## Collection and remaining boundaries
 
 Minor collection preserves the source core and its existing Old direct and
-cold storage. It prepares root rewrites, Young survivors and Young cold-slot
-updates before committing. When the Old direct
+cold storage. When the admitted Young capacity fits, it stages the complete
+live Young image and rewrites before committing into the original initialized
+buffer. Obsolete used words and starts become vacant; the unused suffix stays
+initialized. Publication and layout generations advance even when the Young
+address is retained. A larger selected floor keeps the replacement path. It
+prepares root rewrites, Young survivors and Young cold-slot updates before
+committing. When the Old direct
 buffer has zero capacity but Old cold records exist, a needed first direct Old
 reserve is prepared and installed in that same core. With nonzero Old capacity,
 the physical direct extent satisfies `old_len + young_len <= old_capacity`;

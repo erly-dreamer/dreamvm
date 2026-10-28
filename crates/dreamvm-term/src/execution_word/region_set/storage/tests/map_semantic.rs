@@ -9138,3 +9138,37 @@ fn scalar_snapshot_batches_preserve_growth_collection_and_compound_fronts() {
     assert!(saw_compound_front);
     assert!(saw_partial_prefix);
 }
+
+#[test]
+fn retained_young_minor_preserves_direct_hamt_private_links() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let bytes: Arc<[u8]> = Arc::from(vec![0_u8; 1]);
+    let (mut owner, root) = point_validation_direct(&domain, &fragments, "small", &bytes, 1);
+    let expected = resident_map_pairs(&owner, root);
+    let before = LiveB5Source::open(&owner)
+        .unwrap()
+        .core
+        .young
+        .words
+        .as_ptr()
+        .addr();
+    let mut roots = [root];
+    for _ in 0..2 {
+        owner
+            .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+            .unwrap();
+        assert_eq!(resident_map_pairs(&owner, roots[0]), expected);
+        assert_eq!(
+            LiveB5Source::open(&owner)
+                .unwrap()
+                .core
+                .young
+                .words
+                .as_ptr()
+                .addr(),
+            before
+        );
+    }
+    owner.close();
+}

@@ -8515,7 +8515,10 @@ impl<'owner> LiveB5Source<'owner> {
                         },
                     )?;
                 let pointer = collection.destination_pointer(
-                    self, destination_base, direct.destination_space, destination_index,
+                    self,
+                    destination_base,
+                    direct.destination_space,
+                    destination_index,
                 )?;
                 work.direct_references_rewritten = work
                     .direct_references_rewritten
