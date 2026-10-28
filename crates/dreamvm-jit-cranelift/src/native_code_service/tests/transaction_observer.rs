@@ -90,3 +90,88 @@ fn trace_generation_interrupts_real_send_without_replay() {
     assert!(scheduler.test_take_mailbox_message(&receiver).expect("mailbox read").is_none(),
         "observer interruption did not replay the send");
 }
+
+#[test]
+fn frontier_panic_retires_resource_payload_after_dispatch() {
+    use crate::execution_word_lowering::term_invocation::transaction_observation;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct ResourceDrop {
+        drops: Arc<AtomicUsize>,
+        process_context_present: Arc<AtomicBool>,
+    }
+    impl Drop for ResourceDrop {
+        fn drop(&mut self) {
+            self.process_context_present.store(
+                dreamvm_resources::ResourceOwner::current().is_ok(), Ordering::SeqCst,
+            );
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    impl dreamvm_term::ErasedResource for ResourceDrop {
+        fn is_closed(&self) -> bool { false }
+        fn force_close(&self) {}
+        fn as_any(&self) -> &dyn std::any::Any { self }
+    }
+
+    let bifs = dreamvm::build_bif_table();
+    let plan = production_plan(&bifs);
+    let module = lowered_fixture_module("soak_mailbox", &bifs);
+    let function = module.functions.iter().find(|function| {
+        function.arity == 3 && module.atom(function.name).is_some_and(|name| name.as_str() == "producer")
+    }).expect("real producer function");
+    let source_plan = dreamvm_native_statepoint::prepare_transaction_plan(&module, function)
+        .expect("producer source plan");
+    let send = source_plan.sites().iter().find(|site| {
+        matches!(&module.instructions[site.source.offset.index()], dreamvm_ir::Instruction::Send)
+    }).expect("real producer send").source;
+    let ordinal = source_plan.ordinal(send).expect("original send ordinal");
+    let fingerprint = *source_plan.fingerprint();
+    let head = source_plan.sites()[source_plan.entry() as usize].source.offset.index();
+    let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
+    let service = provider.upgrade().expect("original native service");
+    let waiter = pending(service.request_transaction_head(&module, head, 3, &bifs, declaration(plan.limits())));
+    assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+    drop(waiter);
+    drop(service);
+    let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+        std::iter::empty::<(String, String)>(),
+    ));
+    let mut scheduler = Scheduler::with_environment_and_native_code_service(
+        dreamvm_atom_table::AtomTable::default(), bifs, environment, construction,
+    ).expect("real scheduler");
+    let receiver = scheduler.test_admit_resident(Default::default());
+    let owner = scheduler.activate_portable_module(module).expect("producer publication");
+    let producer = scheduler.atom_table().intern("producer").expect("producer atom");
+    let entry = scheduler.prepare_selected_direct_entry(producer, &[
+        Term::Integer(7), Term::Integer(2), Term::Pid(receiver.to_erly()),
+    ]).expect("real producer entry");
+    let pid = scheduler.try_spawn_activated_boot_driver(owner, entry).expect("real producer actor");
+    let drops = Arc::new(AtomicUsize::new(0));
+    let process_context_present = Arc::new(AtomicBool::new(true));
+    let resource = dreamvm_term::ResourceRef::from_erased(Arc::new(ResourceDrop {
+        drops: Arc::clone(&drops),
+        process_context_present: Arc::clone(&process_context_present),
+    }), "transaction_panic_payload");
+    transaction_observation::clear();
+    transaction_observation::panic_on_frontier(fingerprint, ordinal, Box::new(resource));
+    for _ in 0..10000 {
+        let _ = scheduler.run_one();
+        if drops.load(Ordering::SeqCst) != 0 && !scheduler.test_contains_resident(&pid) {
+            break;
+        }
+    }
+    assert_eq!(drops.load(Ordering::SeqCst), 1, "original panic payload retires once");
+    assert!(!process_context_present.load(Ordering::SeqCst), "resource retirement follows cleared process context");
+    assert!(!scheduler.test_contains_resident(&pid), "the incident closes the exact actor");
+    let message = scheduler.test_take_mailbox_message(&receiver).expect("mailbox read")
+        .expect("send before the fault");
+    let message = dreamvm_etf::owned_to_etf(message).expect("message decode");
+    let Term::Tuple(ref fields) = message else { panic!("original work tuple expected") };
+    assert_eq!(fields.len(), 3);
+    assert_eq!(fields[0], Term::Atom(erly_symbols::Atom::known("work")));
+    assert!(matches!(fields[1], Term::SmallInteger(7) | Term::Integer(7)));
+    assert!(matches!(fields[2], Term::SmallInteger(2) | Term::Integer(2)));
+    assert!(scheduler.test_take_mailbox_message(&receiver).expect("mailbox read").is_none(),
+        "the faulting send did not publish or replay");
+}
