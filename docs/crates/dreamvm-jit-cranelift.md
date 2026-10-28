@@ -530,6 +530,15 @@ Runtime composition uses the native code-service factories. The default
 `execution-word-jit` feature selects bounded ABI 2.1 execution;
 `--no-default-features` keeps interpreter execution. The default-off
 `scoped-term-control-jit` retains its independent default-off consumer.
+The direct, default-off `scoped-transaction-jit` feature selects the separate
+ABI 3.5 transaction candidate. Its generation-bound artifact contains a closed
+entry, source body, and operation thunk. The loader admits it only with the
+producer's verified object, exact source and layout commitments, and the
+original callable generation. Generated arithmetic exchanges bounded Small
+scalars with the scoped Dispatcher; canonical terms and effect ownership stay
+in the runtime. The candidate is not forwarded through the public facade.
+Receive, pending-effect, and collection continuation paths require their own
+real execution controls before transaction coverage is accepted.
 `unsafe-jit` remains inspection forwarding and supplies no generated execution
 entry. No feature permits raw owner reconstruction or parallel BEAM semantics.
 

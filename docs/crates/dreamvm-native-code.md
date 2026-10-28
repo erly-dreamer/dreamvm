@@ -31,6 +31,16 @@ the backend implements the P4 service directory and binding-open protocol.
 This contract crate grants no invocation authority, and public AOT status is
 unchanged.
 
+The scoped transaction candidate has a distinct ABI 3.5 product and
+persistent-key branch. Its key commits the original source plan, qualified
+arithmetic and runtime layout. The closed manifest names an entry, body, and
+operation thunk with their permitted links. The producer verifies generated
+source control and seals the emitted object before the backend loader may
+admit it. This crate defines the value-only protocol and validation vocabulary;
+the backend owns the object seal, generation binding, and lexical invocation.
+Return-proof preparation is bounded by the artifact metadata envelope and a
+shared source-analysis work limit.
+
 [ADR 0053](../decisions/0053-execution-word-integer-native-product.md)
 selects `ExecutionWordIntegerMachineChildAbi21` with a distinct persistent-key
 branch that requires actual reconstruction and provider-layout fingerprints. The legacy

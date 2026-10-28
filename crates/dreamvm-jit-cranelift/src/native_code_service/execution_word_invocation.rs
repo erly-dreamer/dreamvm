@@ -427,6 +427,14 @@ fn bind_requested_transaction(
     };
     let binding = match bind(server) {
         Ok(binding) => binding,
+        Err(_)
+            if matches!(
+                request.origin(),
+                dreamvm_interp::NativeTransactionEntryOrigin::ScheduledSource
+            ) =>
+        {
+            return None;
+        }
         Err(_) => {
             let declaration = service
                 .inner
