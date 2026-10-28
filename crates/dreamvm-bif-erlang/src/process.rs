@@ -7146,7 +7146,6 @@ mod original_process_dispatch_tests {
         let outcome = table.dispatch_selected(index, &caller, &mut call, args, &mut process);
         assert!(matches!(outcome, Ok(NativeOutcome::Except(_))));
         assert_eq!(call.take_extra_reductions(), 7);
-        drop(call);
         assert_eq!(terminal.exception, Some(ExceptionSpec::RustPanic));
         assert_eq!(BODY_RUNS.with(Cell::get), 1);
     }
@@ -7173,7 +7172,6 @@ mod original_process_dispatch_tests {
             Err(crate::dispatch::StatelessDispatchFault::PanicAfterTerminal { .. })
         ));
         assert_eq!(call.take_extra_reductions(), 9);
-        drop(call);
         assert_eq!(terminal.exception, Some(ExceptionSpec::Badarg));
 
         let brand = NativeCallBrand::new();
