@@ -10,7 +10,7 @@ use dreamvm_ir::{
 
 use crate::integer_recursion_initialization::{
     InitializedIntegerWords, IntegerRecursionInitializationRejection,
-    prove_transaction_initialization_with_facts,
+    prove_transaction_initialization_with_facts, prove_transaction_return_path,
 };
 
 /// The source-bound kind of one transaction instruction.
@@ -25,6 +25,9 @@ pub enum TransactionSiteKind {
     ArithmeticCandidate,
     /// A canonical typed primitive must execute at this original source.
     Frontier(TransactionFrontier),
+    /// CatchEnd only on the proven normal-return path, guarded by the
+    /// original caught-exception flag before mutation.
+    ConditionalCatchEnd,
     /// Resume canonical bytecode before this source.
     ColdExit,
 }
@@ -105,6 +108,10 @@ pub enum TransactionFrontier {
     CallFun2Last,
     /// Original Return operation.
     Return,
+    /// Original Bif2 operation after a declined scalar qualification.
+    Bif2,
+    /// Original GcBif2 operation after a declined scalar qualification.
+    GcBif2,
     /// Original Bif0 operation.
     Bif0,
     /// Original Bif1 operation.
@@ -221,6 +228,67 @@ impl TransactionScalarInterval {
     }
 }
 
+/// Initialization proof for one exact canonical returning-call continuation.
+///
+/// This is compiler-owned. Runtime may use it only for the matching one-shot
+/// restored-call offer; it cannot survive a yield, service or exceptional exit.
+pub struct TransactionReturnPath {
+    plan_fingerprint: [u8; 32],
+    call: u32,
+    landing: u32,
+    states: Vec<Option<InitializedIntegerWords>>,
+}
+
+impl TransactionReturnPath {
+    /// Original call and the exact successful return landing.
+    pub fn endpoints(&self) -> (u32, u32) {
+        (self.call, self.landing)
+    }
+
+    /// Source kind under this particular normal-return proof. CatchEnd still
+    /// requires the live original caught-exception flag to be false.
+    pub fn site_kind(
+        &self,
+        plan: &TransactionPlan,
+        binding: &dreamvm_ir::CompilerExecutionBinding<'_, '_>,
+        ordinal: u32,
+    ) -> Option<TransactionSiteKind> {
+        if !core::ptr::eq(binding.execution(), &plan.execution)
+            || self.plan_fingerprint != plan.fingerprint
+        {
+            return None;
+        }
+        let before = self.states.get(ordinal as usize)?.as_ref()?;
+        let site = plan.sites.get(ordinal as usize)?;
+        let node = plan.execution.instruction(site.source.offset)?;
+        let instruction = binding.resolve_node(node)?;
+        if matches!(instruction, Instruction::CatchEnd { .. }) {
+            return before
+                .contains(Register::X(0))
+                .then_some(TransactionSiteKind::ConditionalCatchEnd);
+        }
+        if node
+            .term_uses()
+            .iter()
+            .any(|register| !before.contains(*register))
+        {
+            return None;
+        }
+        let kind = classify(instruction);
+        (!matches!(kind, TransactionSiteKind::ColdExit)).then_some(kind)
+    }
+
+    /// Compiler-owned retained capacity for the conditional proof.
+    pub fn retained_heap_bytes(&self) -> Option<u64> {
+        u64::try_from(
+            self.states
+                .capacity()
+                .checked_mul(core::mem::size_of::<Option<InitializedIntegerWords>>())?,
+        )
+        .ok()
+    }
+}
+
 /// One original ordered control action and its local source ordinal, if any.
 pub struct TransactionSuccessor<'a> {
     /// Original outcome, transfer and source/target identities.
@@ -301,6 +369,80 @@ impl TransactionPlan {
             })
     }
 
+    /// Prove one exact successful returning call within its original function.
+    /// Exceptional edges and later calls end this proof rather than inheriting it.
+    ///
+    /// # Errors
+    /// Returns the original source, initialization, work or storage refusal.
+    pub fn normal_return_path(
+        &self,
+        module: &DreamModule,
+        call: u32,
+    ) -> Result<TransactionReturnPath, TransactionPlanRejection> {
+        let site = self
+            .sites
+            .get(call as usize)
+            .ok_or(TransactionPlanRejection::Semantic)?;
+        if self.source_entry(site.source) != Some(call) {
+            return Err(TransactionPlanRejection::Initialization);
+        }
+        let before = site
+            .initialized
+            .ok_or(TransactionPlanRejection::Initialization)?;
+        let binding = self
+            .execution
+            .bind(module)
+            .map_err(|_| TransactionPlanRejection::Semantic)?;
+        let (landing, states) = prove_transaction_return_path(
+            module,
+            &self.execution,
+            call as usize,
+            before,
+            |ordinal| {
+                self.execution
+                    .instructions()
+                    .get(ordinal)
+                    .and_then(|node| binding.resolve_node(node))
+                    .is_some_and(|instruction| {
+                        !matches!(classify(instruction), TransactionSiteKind::ColdExit)
+                    })
+            },
+        )
+        .map_err(|error| match error {
+            IntegerRecursionInitializationRejection::Semantic => TransactionPlanRejection::Semantic,
+            IntegerRecursionInitializationRejection::Storage => TransactionPlanRejection::Storage,
+            _ => TransactionPlanRejection::Initialization,
+        })?;
+        Ok(TransactionReturnPath {
+            plan_fingerprint: self.fingerprint,
+            call,
+            landing: u32::try_from(landing).map_err(|_| TransactionPlanRejection::Storage)?,
+            states,
+        })
+    }
+
+    /// Return the exact canonical BIF frontier for a scalar candidate that
+    /// did not qualify for generated arithmetic.
+    pub fn arithmetic_fallback(
+        &self,
+        binding: &dreamvm_ir::CompilerExecutionBinding<'_, '_>,
+        ordinal: u32,
+    ) -> Option<TransactionFrontier> {
+        if !core::ptr::eq(binding.execution(), &self.execution) {
+            return None;
+        }
+        let site = self.sites.get(ordinal as usize)?;
+        if site.kind != TransactionSiteKind::ArithmeticCandidate {
+            return None;
+        }
+        let node = self.execution.instruction(site.source.offset)?;
+        match binding.resolve_node(node)? {
+            Instruction::Bif2 { .. } => Some(TransactionFrontier::Bif2),
+            Instruction::GcBif2 { .. } => Some(TransactionFrontier::GcBif2),
+            _ => None,
+        }
+    }
+
     /// Derive the single-result arithmetic interval from its exact source.
     ///
     /// The caller must independently qualify the actual BIF binding and its
@@ -309,17 +451,19 @@ impl TransactionPlan {
     /// publication must apply it and the ordered suffix at their source points.
     pub fn scalar_interval(
         &self,
-        module: &DreamModule,
+        binding: &dreamvm_ir::CompilerExecutionBinding<'_, '_>,
         ordinal: u32,
     ) -> Option<TransactionScalarInterval> {
         use dreamvm_ir::ControlFlowEdgeKind;
+        if !core::ptr::eq(binding.execution(), &self.execution) {
+            return None;
+        }
         let site = self.sites.get(ordinal as usize)?;
         if site.kind != TransactionSiteKind::ArithmeticCandidate
             || self.source_entry(site.source) != Some(ordinal)
         {
             return None;
         }
-        let binding = self.execution.bind(module).ok()?;
         let node = self.execution.instruction(site.source.offset)?;
         let instruction = binding.resolve_node(node)?;
         let (a, b, destination) = match instruction {
@@ -593,6 +737,7 @@ pub fn prepare_transaction_plan(
             TransactionSiteKind::ArithmeticCandidate => (3, 0),
             TransactionSiteKind::Frontier(value) => (4, value as u16),
             TransactionSiteKind::ColdExit => (5, 0),
+            TransactionSiteKind::ConditionalCatchEnd => (6, 0),
         };
         digest.update(tag.to_le_bytes());
         digest.update(frontier.to_le_bytes());
@@ -727,6 +872,7 @@ mod tests {
         let plan = prepare_transaction_plan(module, function)
             .expect("actual function produces a transaction plan");
         let again = prepare_transaction_plan(module, function).unwrap();
+        let binding = plan.execution().bind(module).unwrap();
         assert_eq!(plan.fingerprint(), again.fingerprint());
         assert_eq!(plan.sites().len(), plan.execution().instructions().len());
         assert_eq!(
@@ -746,7 +892,7 @@ mod tests {
             assert!(
                 plan.sites().iter().enumerate().any(|(ordinal, site)| {
                     site.kind == TransactionSiteKind::ArithmeticCandidate
-                        && plan.scalar_interval(module, ordinal as u32).is_some()
+                        && plan.scalar_interval(&binding, ordinal as u32).is_some()
                 }),
                 "{name}/{arity} must admit its original scalar source"
             );
@@ -754,7 +900,7 @@ mod tests {
         for (ordinal, site) in plan.sites().iter().enumerate() {
             assert_eq!(plan.ordinal(site.source), Some(ordinal as u32));
             assert_eq!(site.source_steps, 1);
-            if let Some(interval) = plan.scalar_interval(module, ordinal as u32) {
+            if let Some(interval) = plan.scalar_interval(&binding, ordinal as u32) {
                 assert_eq!(interval.source(), ordinal as u32);
                 let (success, end) = interval.successors();
                 assert!(success <= end && end as usize <= plan.sites().len());
@@ -835,9 +981,60 @@ mod tests {
             &lower_fixture("otp/gen_server"),
             "call",
             2,
-            &[TransactionFrontier::Catch, TransactionFrontier::CatchEnd],
+            &[TransactionFrontier::Catch],
             false,
         );
+    }
+
+    #[test]
+    fn real_catch_normal_return_proves_x0_without_qualifying_exception_entry() {
+        let module = lower_fixture("otp/gen_server");
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.arity == 2 && module.atom(function.name).unwrap().as_str() == "call"
+            })
+            .unwrap();
+        let plan = prepare_transaction_plan(&module, function).unwrap();
+        let binding = plan.execution().bind(&module).unwrap();
+        let catch = plan
+            .execution()
+            .instructions()
+            .iter()
+            .position(|node| {
+                let binding = plan.execution().bind(&module).unwrap();
+                matches!(
+                    binding.resolve_node(node),
+                    Some(Instruction::CatchEnd { .. })
+                )
+            })
+            .unwrap() as u32;
+        let path = plan
+            .sites()
+            .iter()
+            .enumerate()
+            .filter_map(|(ordinal, _)| plan.normal_return_path(&module, ordinal as u32).ok())
+            .find(|path| {
+                path.site_kind(&plan, &binding, catch)
+                    == Some(TransactionSiteKind::ConditionalCatchEnd)
+            })
+            .expect("the actual normal call return proves its CatchEnd");
+        assert_eq!(
+            plan.source_entry(plan.sites()[catch as usize].source),
+            None,
+            "merged exceptional entry cannot become an unconditional source"
+        );
+        assert_eq!(
+            path.site_kind(&plan, &binding, catch),
+            Some(TransactionSiteKind::ConditionalCatchEnd)
+        );
+        assert_eq!(
+            path.site_kind(&plan, &binding, catch + 1),
+            Some(TransactionSiteKind::Frontier(TransactionFrontier::IsTuple)),
+            "normal X0 remains initialized through CatchEnd"
+        );
+        assert!(path.retained_heap_bytes().unwrap() > 0);
     }
 
     #[test]

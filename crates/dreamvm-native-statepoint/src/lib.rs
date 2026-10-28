@@ -69,9 +69,9 @@ pub use term_control::{
     TermControlRejection, TermControlSite, prepare_term_control_plan,
 };
 pub use transaction::{
-    TransactionFrontier, TransactionPlan, TransactionPlanRejection, TransactionScalarInput,
-    TransactionScalarInterval, TransactionSite, TransactionSiteKind, TransactionSuccessor,
-    prepare_transaction_plan,
+    TransactionFrontier, TransactionPlan, TransactionPlanRejection, TransactionReturnPath,
+    TransactionScalarInput, TransactionScalarInterval, TransactionSite, TransactionSiteKind,
+    TransactionSuccessor, prepare_transaction_plan,
 };
 
 #[cfg(test)]

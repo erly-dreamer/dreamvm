@@ -518,6 +518,139 @@ pub(crate) fn apply_transaction_initialization_transfer(
     )
 }
 
+/// Follow one admitted CallReturn through the original nonexceptional CFG.
+/// Exceptional and later call-return edges end this one invocation's proof.
+pub(crate) fn prove_transaction_return_path(
+    module: &DreamModule,
+    execution: &CompilerExecutionIr,
+    call: usize,
+    before: InitializedIntegerWords,
+    known: impl Fn(usize) -> bool,
+) -> Result<(usize, Vec<Option<InitializedIntegerWords>>), IntegerRecursionInitializationRejection>
+{
+    use dreamvm_ir::{ControlFlowEdgeKind, InstructionReachability, InstructionSubsite};
+    let binding = execution
+        .bind(module)
+        .map_err(|_| IntegerRecursionInitializationRejection::Semantic)?;
+    let nodes = execution.instructions();
+    let start = execution.instruction_range().start.index();
+    let call_node = nodes
+        .get(call)
+        .ok_or(IntegerRecursionInitializationRejection::Semantic)?;
+    let instruction = binding
+        .resolve_node(call_node)
+        .ok_or(IntegerRecursionInitializationRejection::Semantic)?;
+    let mut returns = call_node
+        .actions()
+        .iter()
+        .filter(|action| matches!(action.kind, ControlFlowEdgeKind::CallReturn { .. }));
+    let action = returns
+        .next()
+        .ok_or(IntegerRecursionInitializationRejection::Semantic)?;
+    if returns.next().is_some() {
+        return Err(IntegerRecursionInitializationRejection::Semantic);
+    }
+    let target = action
+        .target
+        .filter(|target| {
+            target.function() == execution.source
+                && target.subsite() == InstructionSubsite::Instruction
+        })
+        .and_then(|target| target.offset().index().checked_sub(start))
+        .filter(|target| *target < nodes.len())
+        .ok_or(IntegerRecursionInitializationRejection::Semantic)?;
+    let state = match call_node.reachability {
+        InstructionReachability::Reachable(state) => Some(state),
+        _ => None,
+    };
+    let initial =
+        apply_transaction_initialization_transfer(before, instruction, &action.transfer, state)?;
+    let mut states = Vec::new();
+    states
+        .try_reserve_exact(nodes.len())
+        .map_err(|_| IntegerRecursionInitializationRejection::Storage)?;
+    states.resize(nodes.len(), None);
+    let mut queued = Vec::new();
+    queued
+        .try_reserve_exact(nodes.len())
+        .map_err(|_| IntegerRecursionInitializationRejection::Storage)?;
+    queued.resize(nodes.len(), false);
+    let mut queue = VecDeque::new();
+    queue
+        .try_reserve(nodes.len())
+        .map_err(|_| IntegerRecursionInitializationRejection::Storage)?;
+    states[target] = Some(initial);
+    queued[target] = true;
+    queue.push_back(target);
+    let mut work = 0usize;
+    while let Some(local) = queue.pop_front() {
+        queued[local] = false;
+        let before = states[local].expect("queued return path has a state");
+        let node = &nodes[local];
+        if !known(local) {
+            continue;
+        }
+        let state = match node.reachability {
+            InstructionReachability::Reachable(state) => Some(state),
+            _ => continue,
+        };
+        let opcode = binding
+            .resolve_node(node)
+            .ok_or(IntegerRecursionInitializationRejection::Semantic)?;
+        let reads_initialized = if matches!(opcode, Instruction::CatchEnd { .. }) {
+            // Only the guarded normal branch is admitted. The helper must
+            // check the actual caught-exception flag before mutation.
+            before.contains(Register::X(0))
+        } else {
+            node.term_uses()
+                .iter()
+                .all(|register| before.contains(*register))
+        };
+        if !reads_initialized {
+            continue;
+        }
+        for edge in node.actions() {
+            work = work
+                .checked_add(1)
+                .filter(|work| *work <= WORK_LIMIT)
+                .ok_or(IntegerRecursionInitializationRejection::ProofLimit)?;
+            if matches!(
+                edge.kind,
+                ControlFlowEdgeKind::ExceptionToHandler { .. }
+                    | ControlFlowEdgeKind::ExceptionEscape
+                    | ControlFlowEdgeKind::CallReturn { .. }
+                    | ControlFlowEdgeKind::TailTransfer { .. }
+            ) {
+                continue;
+            }
+            let Some(next) = edge
+                .target
+                .filter(|target| {
+                    target.function() == execution.source
+                        && target.subsite() == InstructionSubsite::Instruction
+                })
+                .and_then(|target| target.offset().index().checked_sub(start))
+                .filter(|next| *next < nodes.len())
+            else {
+                continue;
+            };
+            let after =
+                apply_transaction_initialization_transfer(before, opcode, &edge.transfer, state)?;
+            let merged = states[next].map_or(after, |old: InitializedIntegerWords| {
+                old.intersection(after)
+            });
+            if states[next] != Some(merged) {
+                states[next] = Some(merged);
+                if !queued[next] {
+                    queued[next] = true;
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+    Ok((target, states))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
