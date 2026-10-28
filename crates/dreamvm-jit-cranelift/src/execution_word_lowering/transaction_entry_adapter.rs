@@ -1,4 +1,8 @@
 //! Physical ABI for the scoped transaction entry and its lexical lender.
+#![allow(
+    clippy::result_large_err,
+    reason = "the original Cranelift module error is preserved without an extra allocation"
+)]
 
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicBool, AtomicU64};

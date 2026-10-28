@@ -10,6 +10,10 @@ enum Refusal {
     Workspace,
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "the real scheduler error retains its original owner"
+)]
 fn real_fib_refusal(refusal: Refusal) {
     use crate::execution_word_lowering::term_invocation::transaction_observation;
 

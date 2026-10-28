@@ -1218,9 +1218,7 @@ impl TextArtifact {
             .definitions()
             .iter()
             .find(|definition| definition.identity() == identity)?;
-        if definition.entry_ordinal().is_none() {
-            return None;
-        }
+        definition.entry_ordinal()?;
         let start = usize::try_from(definition.text_offset()).ok()?;
         let length = usize::try_from(definition.code_size()).ok()?;
         if length == 0 {

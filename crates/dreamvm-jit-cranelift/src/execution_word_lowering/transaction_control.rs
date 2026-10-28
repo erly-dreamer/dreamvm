@@ -1955,9 +1955,7 @@ fn scalar_operator(
     }
     let interval = costs.scalar.get(ordinal as usize).copied().flatten()?;
     let (_, end) = interval.successors();
-    if plan.sites().get(end as usize).is_none() {
-        return None;
-    }
+    plan.sites().get(end as usize)?;
     Some((interval, operation))
 }
 

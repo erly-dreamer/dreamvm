@@ -813,6 +813,10 @@ impl Drop for BindingOpen {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the generation-owned packet retains its source plan without an extra allocation"
+)]
 enum SelectedPacket {
     Integer(OwnedIntegerRecursionStatepoints),
     #[cfg(feature = "scoped-term-control-jit")]
@@ -3878,6 +3882,52 @@ struct NativeCodeServiceSnapshot {
     physical: StorePhysicalSnapshot,
     artifact_accounting: TextArtifactAccountingObservation,
     product_accounting: BuildProductAccountingSnapshot,
+}
+
+#[cfg(feature = "scoped-transaction-jit")]
+fn bind_transaction_operations(
+    plan: &dreamvm_native_statepoint::TransactionPlan,
+    costs: &crate::execution_word_lowering::transaction_control::TransactionSourceCosts,
+    module: &DreamModule,
+) -> Result<Box<[Option<dreamvm_interp::NativeTransactionOperation>]>, SelectedBindingError> {
+    use dreamvm_native_statepoint::TransactionSiteKind;
+    let binding = plan
+        .execution()
+        .bind(module)
+        .map_err(|_| SelectedBindingError::Source)?;
+    let mut operations = Vec::new();
+    operations
+        .try_reserve_exact(plan.sites().len())
+        .map_err(|_| SelectedBindingError::Capacity)?;
+    if operations.capacity() != plan.sites().len() {
+        return Err(SelectedBindingError::Capacity);
+    }
+    for (ordinal, site) in plan.sites().iter().enumerate() {
+        let frontier = match site.kind {
+            TransactionSiteKind::Frontier(frontier) => Some(frontier),
+            TransactionSiteKind::ArithmeticCandidate => Some(
+                plan.arithmetic_fallback(&binding, ordinal as u32)
+                    .ok_or(SelectedBindingError::Source)?,
+            ),
+            _ if costs.conditional_catch_end(ordinal as u32) => {
+                Some(dreamvm_native_statepoint::TransactionFrontier::CatchEnd)
+            }
+            _ => None,
+        };
+        let operation = if let Some(frontier) = frontier {
+            let instruction = binding
+                .resolve_instruction(site.source)
+                .ok_or(SelectedBindingError::Source)?;
+            Some(
+                dreamvm_interp::bind_native_transaction_operation(frontier, instruction)
+                    .ok_or(SelectedBindingError::Source)?,
+            )
+        } else {
+            None
+        };
+        operations.push(operation);
+    }
+    Ok(operations.into_boxed_slice())
 }
 
 #[cfg(test)]
@@ -13451,50 +13501,4 @@ mod tests {
             released.outcome_slot_payload_bytes_released
         );
     }
-}
-
-#[cfg(feature = "scoped-transaction-jit")]
-fn bind_transaction_operations(
-    plan: &dreamvm_native_statepoint::TransactionPlan,
-    costs: &crate::execution_word_lowering::transaction_control::TransactionSourceCosts,
-    module: &DreamModule,
-) -> Result<Box<[Option<dreamvm_interp::NativeTransactionOperation>]>, SelectedBindingError> {
-    use dreamvm_native_statepoint::TransactionSiteKind;
-    let binding = plan
-        .execution()
-        .bind(module)
-        .map_err(|_| SelectedBindingError::Source)?;
-    let mut operations = Vec::new();
-    operations
-        .try_reserve_exact(plan.sites().len())
-        .map_err(|_| SelectedBindingError::Capacity)?;
-    if operations.capacity() != plan.sites().len() {
-        return Err(SelectedBindingError::Capacity);
-    }
-    for (ordinal, site) in plan.sites().iter().enumerate() {
-        let frontier = match site.kind {
-            TransactionSiteKind::Frontier(frontier) => Some(frontier),
-            TransactionSiteKind::ArithmeticCandidate => Some(
-                plan.arithmetic_fallback(&binding, ordinal as u32)
-                    .ok_or(SelectedBindingError::Source)?,
-            ),
-            _ if costs.conditional_catch_end(ordinal as u32) => {
-                Some(dreamvm_native_statepoint::TransactionFrontier::CatchEnd)
-            }
-            _ => None,
-        };
-        let operation = if let Some(frontier) = frontier {
-            let instruction = binding
-                .resolve_instruction(site.source)
-                .ok_or(SelectedBindingError::Source)?;
-            Some(
-                dreamvm_interp::bind_native_transaction_operation(frontier, instruction)
-                    .ok_or(SelectedBindingError::Source)?,
-            )
-        } else {
-            None
-        };
-        operations.push(operation);
-    }
-    Ok(operations.into_boxed_slice())
 }

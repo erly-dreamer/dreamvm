@@ -6,7 +6,6 @@ use dreamvm_sched::{
     SelectedNativeServiceConstruction, SelectedNativeServiceFactory,
 };
 use erly_etf::Term;
-use std::collections::HashSet;
 
 struct TransactionFactory;
 impl SelectedNativeServiceBackendFactory for TransactionFactory {
@@ -34,9 +33,9 @@ fn parked_server_reenters_at_original_receive_successor() {
     let mut receive_entries = Vec::new();
     for function in &server.functions {
         if !matches!(function.arity, 4 | 5)
-            || !server
+            || server
                 .atom(function.name)
-                .is_some_and(|name| name.as_str() == "loop")
+                .is_none_or(|name| name.as_str() != "loop")
         {
             continue;
         }
@@ -96,7 +95,7 @@ fn parked_server_reenters_at_original_receive_successor() {
         .try_spawn_activated_boot_driver(driver, entry)
         .expect("original request actor");
     transaction_observation::clear();
-    let mut parked = HashSet::new();
+    let mut parked = Vec::new();
     let mut confirmed_wake = false;
     for _ in 0..1_000_000 {
         let before = transaction_observation::completed_entries();
@@ -111,12 +110,10 @@ fn parked_server_reenters_at_original_receive_successor() {
                 if server_entry && parked.contains(&pid) {
                     confirmed_wake = true;
                 }
-                parked.insert(pid);
+                parked.push(pid);
             }
-            RunResult::Yielded(pid) => {
-                if server_entry && parked.contains(&pid) {
-                    confirmed_wake = true;
-                }
+            RunResult::Yielded(pid) if server_entry && parked.contains(&pid) => {
+                confirmed_wake = true;
             }
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == driver_pid => {
                 let value = dreamvm_etf::owned_to_etf(value).expect("request result");
@@ -136,6 +133,10 @@ fn parked_server_reenters_at_original_receive_successor() {
 }
 
 #[test]
+#[allow(
+    clippy::result_large_err,
+    reason = "the real scheduler error retains its original owner"
+)]
 fn selected_send_completion_reenters_its_original_successor_once() {
     use crate::execution_word_lowering::term_invocation::transaction_observation;
     use dreamvm_sched::Scheduler;
@@ -322,7 +323,7 @@ fn explicit_moving_gc_preserves_transaction_roots() {
         Term::Atom(erly_symbols::Atom::known("beta")),
     ]);
     let entry = scheduler
-        .prepare_selected_direct_entry(run, &[input.clone()])
+        .prepare_selected_direct_entry(run, std::slice::from_ref(&input))
         .expect("rooted input");
     let pid = scheduler
         .try_spawn_activated_boot_driver(owner, entry)
