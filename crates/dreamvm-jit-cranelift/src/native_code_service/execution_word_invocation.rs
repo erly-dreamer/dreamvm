@@ -243,6 +243,43 @@ impl NativeLocalCallEntryProbe for Executor {
         }
         false
     }
+    #[cfg(feature = "scoped-transaction-jit")]
+    fn should_nominate_transaction(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+        bifs: &BifTable,
+    ) -> bool {
+        let Some(service) = self.service.upgrade() else {
+            return false;
+        };
+        if service.transaction_entry_ready(callable, entry_ip, arity) {
+            return true;
+        }
+        let product = dreamvm_native_code::NativeExecutionProduct::ScopedTransactionAbi35;
+        if !service.observe_cold_product_entry(callable, entry_ip, arity, product) {
+            return false;
+        }
+        let declaration = service
+            .inner
+            .plan
+            .limits()
+            .artifact()
+            .prebuild_declaration();
+        let request = service.request_transaction_head(
+            callable.module().module(),
+            entry_ip,
+            arity,
+            bifs,
+            declaration,
+        );
+        let ready = matches!(&request, NativeTextRequest::Owned)
+            && service.transaction_entry_ready(callable, entry_ip, arity);
+        service.observe_cold_product_result(callable, entry_ip, arity, &request, product);
+        ready
+    }
+
     fn should_nominate(
         &self,
         callable: &dreamvm_code_server::CallableGenerationLease,
@@ -400,17 +437,73 @@ fn bind_requested_transaction(
         return None;
     }
     let (plan, costs, _) = binding.transaction_parts()?;
-    let site = plan
-        .execution()
-        .instruction(dreamvm_ir::InstructionOffset::new(request.call_ip()))?;
-    let call = plan.ordinal(site.source)?;
     let target = plan.ordinal(source)?;
-    let (path, kinds) = costs.return_certificate(call)?;
-    if path.endpoints() != (call, target) || kinds.get(target as usize).copied().flatten().is_none()
-    {
-        return None;
+    match request.origin() {
+        dreamvm_interp::NativeTransactionEntryOrigin::InitialHead => {
+            if target != plan.entry() || plan.source_entry(source) != Some(target) {
+                return None;
+            }
+        }
+        dreamvm_interp::NativeTransactionEntryOrigin::Returning { call_ip } => {
+            let site = plan
+                .execution()
+                .instruction(dreamvm_ir::InstructionOffset::new(call_ip))?;
+            let call = plan.ordinal(site.source)?;
+            let (path, kinds) = costs.return_certificate(call)?;
+            if path.endpoints() != (call, target)
+                || kinds.get(target as usize).copied().flatten().is_none()
+            {
+                return None;
+            }
+        }
     }
     Some(binding)
+}
+
+#[cfg(feature = "scoped-transaction-jit")]
+fn finish_transaction_invocation(
+    result: crate::execution_word_lowering::term_invocation::TransactionInvocationResult,
+) -> SelectedNativeOutcome {
+    use dreamvm_interp::NativeTransactionOutput as Output;
+    use dreamvm_native_code::TransactionOperationResult as Status;
+    let displaced = |output| match output {
+        Some(Output::Pending(error)) => {
+            Some(dreamvm_interp::NativeTermControlResult::Pending(error))
+        }
+        Some(Output::Finished) | None => None,
+    };
+    if let Some(payload) = result.panic {
+        return SelectedNativeOutcome::FrameworkPanic {
+            payload,
+            displaced: displaced(result.output),
+        };
+    }
+    match (result.status, result.output) {
+        (status, Some(Output::Finished)) if status == Status::Terminal as u32 => {
+            SelectedNativeOutcome::TransactionFinished
+        }
+        (status, Some(Output::Pending(error)))
+            if status == Status::Pending as u32 || status == Status::Terminal as u32 =>
+        {
+            SelectedNativeOutcome::Pending(error)
+        }
+        (status, None)
+            if [
+                Status::BeforeSourceDeopt as u32,
+                Status::Yield as u32,
+                Status::Interrupt as u32,
+                Status::Handoff as u32,
+                9,
+            ]
+            .contains(&status) =>
+        {
+            SelectedNativeOutcome::ContinueBytecode
+        }
+        (_, output) => SelectedNativeOutcome::FrameworkPanic {
+            payload: Box::new("invalid scoped transaction result"),
+            displaced: displaced(output),
+        },
+    }
 }
 
 impl SelectedNativeExecutor for Executor {
@@ -474,6 +567,53 @@ impl SelectedNativeExecutor for Executor {
             let _ = request;
             SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode)
         }
+    }
+
+    #[cfg(feature = "scoped-transaction-jit")]
+    fn enter_transaction_in_scope(
+        &self,
+        mut scope: SelectedNativeRunScope<'_, '_, '_, '_>,
+        request: dreamvm_interp::NativeTransactionEntryRequest,
+    ) -> Option<SelectedNativeScopedRunResult> {
+        let service = self.service.upgrade()?;
+        let binding = scope
+            .with_native_transaction_binding(&request, |callable, server, bifs| {
+                bind_requested_transaction(&service, server, bifs, callable, &request)
+            })
+            .flatten()?;
+        let (plan, costs, operations) = binding.transaction_parts()?;
+        let ordinal = plan.ordinal(request.source()?)?;
+        let certificate = match request.origin() {
+            dreamvm_interp::NativeTransactionEntryOrigin::InitialHead => None,
+            dreamvm_interp::NativeTransactionEntryOrigin::Returning { call_ip } => {
+                let source = plan
+                    .execution()
+                    .instruction(dreamvm_ir::InstructionOffset::new(call_ip))?
+                    .source;
+                Some(costs.return_certificate(plan.ordinal(source)?)?)
+            }
+        };
+        let text = binding.binding.artifact.as_ref()?.text.as_ref()?;
+        let epoch = scope.observed_code_epoch();
+        let result = scope
+            .with_native_transaction_entry(
+                &request,
+                plan,
+                operations,
+                costs.scalar_certificates(),
+                certificate.map(|(path, _)| path),
+                certificate.map(|(_, kinds)| kinds),
+                epoch,
+                |lender| {
+                    crate::execution_word_lowering::term_invocation::invoke_transaction(
+                        text, plan, costs, lender, ordinal,
+                    )
+                },
+            )
+            .ok()?;
+        let outcome = finish_transaction_invocation(result);
+        drop(binding);
+        Some(SelectedNativeScopedRunResult::new(outcome, None))
     }
 
     fn enter_in_scope(
