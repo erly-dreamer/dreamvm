@@ -29,7 +29,7 @@ impl ResidentProcessBifCall {
     #[cfg(feature = "scoped-transaction-jit")]
     #[doc(hidden)]
     pub fn transaction_successor_source(&self) -> Option<dreamvm_ir::InstructionSource> {
-        if self.tail {
+        if self.tail || self.site != ResidentStatelessBifSite::CallExt {
             return None;
         }
         let ip = self.continuation_ip?;
