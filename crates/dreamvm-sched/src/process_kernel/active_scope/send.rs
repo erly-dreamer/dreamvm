@@ -4111,13 +4111,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     if let Some(later) = retire_selected_send_values(copy_observation) {
                         retain_first_panic(Err(later), incident);
                     }
-                    return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared {
-                        admission,
-                        completion,
-                        ordinary: Default::default(),
-                        seq_trace: None,
-                        payload: PendingResidentSendPayload::Dropped,
-                    });
+                    // Settle the accepted receipt before another turn can close
+                    // the live sender. The retained debit branch cannot publish.
+                    return Self::settle_rust_host_selected_send_in(
+                        context,
+                        None,
+                        vm_registries,
+                        sender,
+                        purpose,
+                        PendingResidentSend::Prepared {
+                            admission,
+                            completion,
+                            ordinary: Default::default(),
+                            seq_trace: None,
+                            payload: PendingResidentSendPayload::Dropped,
+                        },
+                        None,
+                    );
                 }
                 let delivery = match committed {
                     Ok(Err(delivery)) => delivery,
@@ -4229,13 +4239,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if let Some(later) = retire_selected_send_values((delivery, copy_observation)) {
                     retain_first_panic(Err(later), incident);
                 }
-                return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared {
-                    admission,
-                    completion,
-                    ordinary: Default::default(),
-                    seq_trace: None,
-                    payload: PendingResidentSendPayload::Dropped,
-                });
+                return Self::settle_rust_host_selected_send_in(
+                    context,
+                    None,
+                    vm_registries,
+                    sender,
+                    purpose,
+                    PendingResidentSend::Prepared {
+                        admission,
+                        completion,
+                        ordinary: Default::default(),
+                        seq_trace: None,
+                        payload: PendingResidentSendPayload::Dropped,
+                    },
+                    None,
+                );
             }
             PendingResidentSendPayload::Ready(delivery, copy_observation) => {
                 assert!(
