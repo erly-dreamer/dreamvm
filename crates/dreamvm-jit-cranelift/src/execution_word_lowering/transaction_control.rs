@@ -941,6 +941,99 @@ impl TransactionFrontierDraft {
                 _ => return Err(TransactionPlanRejection::Semantic),
             }
         }
+        // Generated code accesses only the fixed scalar frame exchange. Every
+        // store is owned by a verified source, poll, phase or scalar receipt.
+        for block in function.layout.blocks() {
+            for inst in function.layout.block_insts(block) {
+                let opcode = function.dfg.insts[inst].opcode();
+                if !matches!(
+                    opcode,
+                    Opcode::Iconst
+                        | Opcode::Load
+                        | Opcode::Store
+                        | Opcode::Icmp
+                        | Opcode::Band
+                        | Opcode::Bor
+                        | Opcode::Bxor
+                        | Opcode::Select
+                        | Opcode::Iadd
+                        | Opcode::Isub
+                        | Opcode::Imul
+                        | Opcode::Smulhi
+                        | Opcode::Sshr
+                        | Opcode::Brif
+                        | Opcode::Jump
+                        | Opcode::Return
+                        | Opcode::Call
+                ) {
+                    return Err(TransactionPlanRejection::Semantic);
+                }
+                match function.dfg.insts[inst] {
+                    InstructionData::Load { arg, offset, .. } => {
+                        let offset = i32::from(offset);
+                        let scalar64 = [
+                            offset_of!(Frame, inputs) as i32,
+                            (offset_of!(Frame, inputs) + 8) as i32,
+                        ]
+                        .contains(&offset);
+                        let scalar32 = [
+                            offset_of!(Frame, source_ordinal) as i32,
+                            offset_of!(Frame, input_mask) as i32,
+                            offset_of!(Frame, prepared_ordinal) as i32,
+                            offset_of!(Frame, instruction_steps) as i32,
+                            offset_of!(Frame, step_cap) as i32,
+                            offset_of!(Frame, preemptible) as i32,
+                            offset_of!(Frame, allocation_pressure) as i32,
+                        ]
+                        .contains(&offset);
+                        let ty = function.dfg.value_type(function.dfg.first_result(inst));
+                        if arg != parameters[2]
+                            || !((scalar64 && ty == I64) || (scalar32 && ty == I32))
+                        {
+                            return Err(TransactionPlanRejection::Semantic);
+                        }
+                    }
+                    InstructionData::Store { args, offset, .. } => {
+                        let offset = i32::from(offset);
+                        if args[1] != parameters[2] {
+                            return Err(TransactionPlanRejection::Semantic);
+                        }
+                        let admitted = if offset == offset_of!(Frame, source_ordinal) as i32 {
+                            self.source_stores.contains(&inst)
+                        } else if offset == offset_of!(Frame, instruction_steps) as i32 {
+                            self.jumps.iter().any(|receipt| receipt.step_store == inst)
+                        } else if offset == offset_of!(Frame, result) as i32 {
+                            self.scalars
+                                .iter()
+                                .any(|receipt| receipt.result_store == inst)
+                        } else if offset == offset_of!(Frame, operation_phase) as i32 {
+                            self.scalars
+                                .iter()
+                                .any(|receipt| receipt.phase_store == inst)
+                                || self
+                                    .outcomes
+                                    .iter()
+                                    .any(|receipt| receipt.phase_store == inst)
+                        } else if offset == offset_of!(Frame, input_mask) as i32 {
+                            constant(args[0]) == Some(0)
+                        } else if offset == offset_of!(Frame, result_mask) as i32 {
+                            constant(args[0]) == Some(0)
+                                || (constant(args[0]) == Some(1)
+                                    && self
+                                        .scalars
+                                        .iter()
+                                        .any(|receipt| receipt.mask_store == inst))
+                        } else {
+                            false
+                        };
+                        if !admitted {
+                            return Err(TransactionPlanRejection::Semantic);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let actual_calls = function
             .layout
             .blocks()
