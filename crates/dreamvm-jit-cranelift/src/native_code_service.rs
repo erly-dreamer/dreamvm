@@ -712,6 +712,8 @@ impl SelectedBinding {
 }
 impl Drop for SelectedBinding {
     fn drop(&mut self) {
+        #[cfg(feature = "scoped-transaction-jit")]
+        drop(self.transaction_operations.take());
         drop(self.artifact.take());
         // The generation owner must release its metadata before the last view
         // releases the retiring slot and lets service close finish.
