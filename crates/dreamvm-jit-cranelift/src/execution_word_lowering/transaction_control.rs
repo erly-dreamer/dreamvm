@@ -251,6 +251,10 @@ struct TransactionScalarReceipt {
     phase_store: cranelift_codegen::ir::Inst,
     prepare_call: cranelift_codegen::ir::Inst,
     prepared_branch: cranelift_codegen::ir::Inst,
+    escaped: cranelift_codegen::ir::Block,
+    escape_branch: cranelift_codegen::ir::Inst,
+    return_block: cranelift_codegen::ir::Block,
+    return_inst: cranelift_codegen::ir::Inst,
     prepared_check: cranelift_codegen::ir::Value,
     check_branch: cranelift_codegen::ir::Inst,
     calculate: cranelift_codegen::ir::Block,
@@ -649,7 +653,53 @@ impl TransactionFrontierDraft {
                     != Some(dreamvm_native_code::TransactionOperationResult::Prepared as i64)
                 || !comparison(*arg, IntCC::Equal, compare_args[0], compare_args[1])
                 || blocks[0].block(&function.dfg.value_lists) != receipt.prepared
+                || blocks[1].block(&function.dfg.value_lists) != receipt.escaped
                 || function.layout.inst_block(receipt.prepared_branch) != Some(receipt.prepare)
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+            let InstructionData::Brif { blocks, arg, .. } =
+                &function.dfg.insts[receipt.escape_branch]
+            else {
+                return Err(TransactionPlanRejection::Semantic);
+            };
+            let and = value_inst(*arg).ok_or(TransactionPlanRejection::Semantic)?;
+            let checks = function.dfg.inst_args(and);
+            if function.dfg.insts[and].opcode() != Opcode::Band || checks.len() != 2 {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+            let low_args = function
+                .dfg
+                .inst_args(value_inst(checks[0]).ok_or(TransactionPlanRejection::Semantic)?);
+            let high_args = function
+                .dfg
+                .inst_args(value_inst(checks[1]).ok_or(TransactionPlanRejection::Semantic)?);
+            if low_args.len() != 2
+                || high_args.len() != 2
+                || !comparison(
+                    checks[0],
+                    IntCC::UnsignedGreaterThanOrEqual,
+                    result,
+                    low_args[1],
+                )
+                || !comparison(
+                    checks[1],
+                    IntCC::UnsignedLessThanOrEqual,
+                    result,
+                    high_args[1],
+                )
+                || constant(low_args[1])
+                    != Some(
+                        dreamvm_native_code::TransactionOperationResult::BeforeSourceDeopt as i64,
+                    )
+                || constant(high_args[1])
+                    != Some(dreamvm_native_code::TransactionOperationResult::Panicked as i64)
+                || function.layout.inst_block(receipt.escape_branch) != Some(receipt.escaped)
+                || blocks[0].block(&function.dfg.value_lists) != receipt.return_block
+                || blocks[1].block(&function.dfg.value_lists) != self.invalid
+                || function.layout.inst_block(receipt.return_inst) != Some(receipt.return_block)
+                || function.dfg.insts[receipt.return_inst].opcode() != Opcode::Return
+                || function.dfg.inst_args(receipt.return_inst) != [result]
             {
                 return Err(TransactionPlanRejection::Semantic);
             }
@@ -1369,9 +1419,9 @@ pub(crate) fn lower_transaction_frontiers(
             );
             let valid = builder.ins().band(valid_low, valid_high);
             let return_result = builder.create_block();
-            builder.ins().brif(valid, return_result, &[], invalid, &[]);
+            let escape_branch = builder.ins().brif(valid, return_result, &[], invalid, &[]);
             builder.switch_to_block(return_result);
-            builder.ins().return_(&[result]);
+            let return_inst = builder.ins().return_(&[result]);
             builder.switch_to_block(prepared);
             let mask = builder.ins().load(
                 I32,
@@ -1462,6 +1512,10 @@ pub(crate) fn lower_transaction_frontiers(
                 phase_store,
                 prepare_call: call,
                 prepared_branch,
+                escaped,
+                escape_branch,
+                return_block: return_result,
+                return_inst,
                 prepared_check,
                 check_branch,
                 calculate,
