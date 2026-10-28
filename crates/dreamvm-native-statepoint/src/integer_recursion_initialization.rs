@@ -49,6 +49,19 @@ impl InitializedIntegerWords {
         index < REGISTER_LIMIT && bank[index / 64] & (1 << (index % 64)) != 0
     }
 
+    /// Minimum logical X and Y extents covering all initialized registers.
+    /// Empty banks require zero slots. These facts do not qualify live words.
+    pub fn required_register_extents(&self) -> (usize, usize) {
+        fn extent([low, high]: [u64; 2]) -> usize {
+            if high == 0 {
+                u64::BITS as usize - low.leading_zeros() as usize
+            } else {
+                2 * u64::BITS as usize - high.leading_zeros() as usize
+            }
+        }
+        (extent(self.x), extent(self.y))
+    }
+
     fn set(
         &mut self,
         register: Register,
@@ -657,6 +670,31 @@ pub(crate) fn prove_transaction_return_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initialized_extents_cover_sparse_bank_boundaries() {
+        let empty = InitializedIntegerWords {
+            x: [0; 2],
+            y: [0; 2],
+        };
+        assert_eq!(empty.required_register_extents(), (0, 0));
+        for index in [0u16, 63, 64, 127] {
+            let mut words = empty;
+            words.set(Register::X(index), true).unwrap();
+            assert_eq!(
+                words.required_register_extents(),
+                (usize::from(index) + 1, 0)
+            );
+            let y = 127 - index;
+            words.set(Register::Y(y), true).unwrap();
+            assert_eq!(
+                words.required_register_extents(),
+                (usize::from(index) + 1, usize::from(y) + 1)
+            );
+            words.set(Register::X(index), false).unwrap();
+            assert_eq!(words.required_register_extents(), (0, usize::from(y) + 1));
+        }
+    }
 
     #[test]
     fn trim_initialization_uses_original_slots_and_clears_discarded_bits() {
