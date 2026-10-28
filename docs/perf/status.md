@@ -10,6 +10,23 @@ and settings. Current pinned OTP separately owns semantic correctness.
 
 ## Latest focused comparison
 
+The retained-Young collector has completed private
+geometry controls and an ordinary CLI fixed-work GC comparison. Large-Old
+256-round CPU falls 12.84% with separated ranges. A fifteen-pair repeat of
+the smaller rows has overlapping CPU ranges but consistent paired improvements
+and separated lower instruction ranges; median CPU changes are descriptive.
+The private dense-fresh control has overlapping CPU ranges, with eight of nine
+pairs slower; its collection-clock ranges also overlap. The [dated report](runs/young-only-collection-2026-10-27.md#retained-young-backing)
+separates test-build and whole-child results. An initial original-workload
+screen has overlapping ring and gen_server CPU ranges. An ETF repeat confirms
+lower separated CPU ranges, with all twelve pairs improving; short external
+call separates in the initial screen. Direct historical whole-child CPU costs
+are 4.185x for ring, 4.686x for gen_server and 6.286x for ETF against the
+reconstruction. The integrated gate and workspace nextest pass; broader
+qualification remains pending. No original recovery claim follows.
+
+## Earlier scalar tuple-copy and cold ACCEPT comparison
+
 The [scalar tuple-copy and cold ACCEPT comparison](runs/selected-send-copy-2026-10-28.md#scalar-tuple-copy-and-cold-accept-storage)
 uses an initial five-pair screen and an independent seven-pair repeat for ring,
 gen_server and ETF. Ring CPU improves in all twelve pairs, with overlapping

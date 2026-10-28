@@ -81,6 +81,14 @@ decode and monitored native requests in parallel. SDK decoding does not own the
 ETF BIF benchmark. Preliminary profiles nominate work; they do not establish
 exact gains, release density or new numerical standing.
 
+The retained-Young collector stages live data and retains its buffer
+when capacity is unchanged and the final extent leaves space. Full extent and
+growth use replacement. Private geometry controls and a focused runtime
+comparison and original-workload measurements are complete. The integrated
+gate and workspace nextest pass; broader qualification remains pending. The
+[dated report](../perf/runs/young-only-collection-2026-10-27.md#retained-young-backing)
+keeps their distinct build classes and limits.
+
 ## Resident footprint
 
 Move large infrequent detach/map/operation holders out of every idle process

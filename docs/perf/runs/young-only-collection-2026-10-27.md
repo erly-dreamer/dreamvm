@@ -107,6 +107,118 @@ the retained-list slope is not evidence of an Old graph traversal. The earlier
 Young-only comparison and this deletion comparison have different parents and
 are not combined into a single measured percentage.
 
+## Retained Young backing
+
+The selected candidate retains the original initialized Young buffer when its
+selected capacity is unchanged and the final physical Young extent is smaller
+than capacity. It stages a live-sized image before commit; a full extent or a
+larger floor uses the existing replacement. Roots, Fragment receipts and
+publication qualification refresh even when the address stays fixed.
+
+The ordinary CLI parent is `320db854394164e9d5d0167d9d6b0dcaebeadcdb`,
+SHA-256 `b246f976eb251e1b5120ebb4c8ac28b9647979c748769b805d3427f6a7780201`.
+The selected build is `70b542c04a`, SHA-256
+`5fe91c65cb8d55afa8585ab283df19d9848d34f49cabfada09f754b5be02b386`. The
+production code and scopes are integrated; related design documentation differs
+from the measured build. Both are ordinary default-feature release CLIs.
+
+A separate unobserved release-test consumer uses the system allocator and
+asserts actual geometry, roots, contents and work digest. Its parent executable
+SHA-256 is `2d81bc6bb2743f4fa72d729c44c013e7c40ffd5998387eb775108361f6e14d24`;
+its candidate is `27b685ae7f2fa2a76491689aacd04bd8a85e19c7878ed46e6023b56a405212fe`.
+These are test-build controls, not the ordinary CLI. Each private row holds
+Old live words at 16 and cold records at zero. Empty cases repeat on one owner;
+nonempty cases use independent owners so age and capacity begin identically.
+
+| Case | Young capacity / used / live words | Calls | Parent / candidate CPU ms | CPU change | Parent / candidate collection clock ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Empty | 4,096 / 0 / 0 | 256 | 1.866 / 1.472 | -21.12% | 0.626 / 0.226 |
+| Empty | 1,048,576 / 0 / 0 | 256 | 73.977 / 2.596 | -96.49% | 71.620 / 0.193 |
+| Fresh sparse | 65,536 / 4,096 / 64 | 64 | 17.502 / 12.354 | -29.41% | 6.349 / 0.925 |
+| Survivor sparse | 65,536 / 4,096 / 64 | 64 | 15.791 / 13.589 | -13.95% | 2.318 / 0.912 |
+| Fresh dense | 4,096 / 4,096 / 4,096 | 512 | 84.438 / 85.232 | +0.94% | 23.530 / 23.617 |
+| Survivor dense | 4,096 / 4,096 / 4,096 | 512 | 112.992 / 112.607 | -0.34% | 27.788 / 26.939 |
+
+Sparse and empty rows use five A/A and five alternating A/B pairs; dense rows
+use nine of each. Whole-child CPU includes setup and verification. The
+collection clock sums the calls only, including per-call clock overhead; it
+does not establish total allocation counts. Fresh dense CPU ranges overlap,
+A/A drift is -0.641%, and eight of nine pairs are slower. The inner collection
+ranges also overlap with little median change, so this setup-inclusive cost
+does not qualify a precise isolated collection regression.
+
+The ordinary CLI runtime control uses the same pinned-OTP BEAM, exact stdout,
+seven A/A and seven alternating A/B pairs. Zero-round CPU ranges overlap.
+
+| Old cells | 256-round parent CPU ms (range) | Candidate CPU ms (range) | CPU change | Instruction change |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 209.255 (196.085-211.231) | 197.123 (185.299-203.599) | -5.80% | -4.72% |
+| 32,768 | 234.454 (225.562-238.822) | 219.014 (215.463-225.640) | -6.59% | -6.31% |
+| 262,144 | 489.670 (479.628-498.771) | 426.783 (424.558-428.202) | -12.84% | -15.97% |
+
+Instruction ranges separate in the improving direction. Only the large CPU
+ranges separate in this campaign; the smaller ranges overlap and their A/A
+CPU drift is +3.916% and +2.066%. An independent fifteen-pair repeat gives:
+
+| Old cells | Parent CPU ms (range) | Candidate CPU ms (range) | CPU change | Instruction change |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 205.800 (193.589-210.952) | 196.700 (192.975-205.301) | -4.42% | -4.72% |
+| 32,768 | 233.361 (220.761-239.020) | 218.380 (209.661-224.563) | -6.42% | -6.31% |
+
+Repeat CPU ranges overlap, but twelve of fifteen small-row pairs and all
+fifteen middle-row pairs improve; instruction ranges separate. A/A CPU drift
+is +0.139% and +0.200%, respectively. The measured core's SMT sibling reaches
+5.714% busy in both short-command campaigns. The repeated direction and
+instruction evidence support gains; overlapping ranges make the median
+percentages descriptive. These whole-child results include setup, allocation,
+counter observation and loop work. Actual Young capacity varies with Old setup, so the control is not
+isolated GC latency or proof of Old-size independence.
+
+A separate initial five A/A and five alternating A/B pair screen uses retained
+original commands, exact pinned-OTP stdout and 100% counter coverage:
+
+| Command | Parent CPU ms (range) | Candidate CPU ms (range) | CPU change | Instruction change |
+| --- | ---: | ---: | ---: | ---: |
+| Ring, 1,000 x 750K | 3,441.344 (3,426.896-3,484.313) | 3,479.510 (3,418.910-3,491.465) | +1.109% | +0.002% |
+| gen_server, 300K | 13,708.219 (13,598.059-13,950.340) | 13,806.791 (13,684.741-13,873.543) | +0.719% | -0.121% |
+| Short append, 5M | 175.667 (173.460-178.831) | 170.812 (168.258-178.002) | -2.764% | -0.007% |
+| ETF, 500 | 4,544.797 (4,535.816-4,545.986) | 4,503.380 (4,495.810-4,534.183) | -0.911% | -0.362% |
+| External call, 5M | 203.375 (201.180-207.256) | 197.491 (196.150-200.110) | -2.893% | -0.147% |
+
+ETF and external-call CPU ranges separate in the improving direction; the
+other ranges overlap. Gen_server's +0.719% median is near its +0.736% A/A
+drift and qualifies neither gain nor loss. These are whole-child costs, not
+isolated operation latency.
+
+An independent seven-pair repeat gives ETF CPU 4,538.773 ms
+(4,534.196-4,543.219) to 4,499.900 ms (4,489.665-4,504.163), a -0.856%
+median change; instructions fall 0.362%. Both ranges separate, and all twelve
+ETF CPU pairs improve across the two campaigns. Repeat A/A CPU drift is
+-0.137%, with the measured core's SMT sibling at most 0.44% busy. Ring CPU
+is 3,447.184 ms (3,429.415-3,471.793) to 3,450.869 ms
+(3,427.538-3,476.782), with overlapping ranges and mixed paired signs. Its
++0.107% median does not reproduce a precise loss; A/A drift is +0.228%.
+A separate direct historical comparison uses three A/A and three alternating
+A/B pairs against the coherent reconstruction:
+
+| Command | Historical CPU ms | Candidate CPU ms | CPU ratio | Instruction ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Ring | 820.815 | 3,434.865 | 4.185x | 3.885x |
+| gen_server | 2,953.815 | 13,841.386 | 4.686x | 3.584x |
+| ETF | 715.983 | 4,500.835 | 6.286x | 7.179x |
+
+CPU ranges separate in the more expensive direction. A/A CPU drift is -0.793%,
++0.039% and -0.237%, respectively. These are whole-child comparisons against
+the reconstruction, not the original startup-subtracted metrics. Other
+historical rows are not refreshed, and unmatched campaign ratios do not
+establish a change or combine into a recovery claim.
+
+Both independent source reviews are clean. The final TERM library, GC authority,
+affected scheduler and focused edge checks, strict TERM/GC lint and formatting
+pass. The integrated gate and workspace nextest pass: 10,958 tests passed
+and 166 were skipped. Broader acceptance remains pending. This evidence does
+not establish original performance recovery.
+
 ## Replay
 
 Set `WORKDIR`, `BASELINE`, `CANDIDATE`, `MEASURE_CPU` and `CONTROL_CPU` to
