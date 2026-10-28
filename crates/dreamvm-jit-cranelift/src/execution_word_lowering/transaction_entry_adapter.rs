@@ -147,12 +147,310 @@ pub(crate) enum TransactionEntryAdapterError {
     Module(#[from] cranelift_module::ModuleError),
 }
 
+pub(crate) struct TransactionEntryDraft {
+    pub(crate) context: cranelift_codegen::Context,
+    pub(crate) function: cranelift_module::FuncId,
+    body_ref: cranelift_codegen::ir::FuncRef,
+    blocks: [cranelift_codegen::ir::Block; 5],
+    branches: [cranelift_codegen::ir::Inst; 3],
+    body_call: cranelift_codegen::ir::Inst,
+    returns: [cranelift_codegen::ir::Inst; 2],
+    fields: [cranelift_codegen::ir::Value; 7],
+}
+
+impl TransactionEntryDraft {
+    /// Verify the emitted entry's actual context, header, call and refusal flow.
+    pub(crate) fn verify(&self) -> Result<(), TransactionEntryAdapterError> {
+        use cranelift_codegen::ir::{
+            AbiParam, InstructionData, Opcode, Value, ValueDef,
+            condcodes::IntCC,
+            types::{I16, I32, I64},
+        };
+        use cranelift_codegen::isa::CallConv;
+        let fail = || TransactionEntryAdapterError::UnsupportedSignature;
+        let f = &self.context.func;
+        let [entry, headers, load, call, refused] = self.blocks;
+        let params = f.dfg.block_params(entry);
+        if f.layout.entry_block() != Some(entry)
+            || params.len() != 3
+            || f.signature.call_conv != CallConv::SystemV
+            || f.signature.params != [AbiParam::new(I64); 3]
+            || f.signature.returns != [AbiParam::new(I32)]
+        {
+            return Err(fail());
+        }
+        let value_inst = |value| match f.dfg.value_def(value) {
+            ValueDef::Result(inst, _) => Some(inst),
+            _ => None,
+        };
+        let constant = |value| {
+            value_inst(value).and_then(|inst| match f.dfg.insts[inst] {
+                InstructionData::UnaryImm {
+                    opcode: Opcode::Iconst,
+                    imm,
+                } => Some(imm.bits()),
+                _ => None,
+            })
+        };
+        fn leaves(f: &cranelift_codegen::ir::Function, value: Value, out: &mut Vec<Value>) {
+            if let ValueDef::Result(inst, _) = f.dfg.value_def(value)
+                && f.dfg.insts[inst].opcode() == Opcode::Band
+            {
+                for &arg in f.dfg.inst_args(inst) {
+                    leaves(f, arg, out);
+                }
+            } else {
+                out.push(value);
+            }
+        }
+        let check_branch = |branch, from, yes, no| match &f.dfg.insts[branch] {
+            InstructionData::Brif { blocks, arg, .. }
+                if f.layout.inst_block(branch) == Some(from)
+                    && blocks[0].block(&f.dfg.value_lists) == yes
+                    && blocks[1].block(&f.dfg.value_lists) == no =>
+            {
+                Some(*arg)
+            }
+            _ => None,
+        };
+        let decode_compare = |value, condition| {
+            let inst = value_inst(value)?;
+            if !matches!(f.dfg.insts[inst], InstructionData::IntCompare { cond, .. } if cond == condition)
+            {
+                return None;
+            }
+            let args = f.dfg.inst_args(inst);
+            (args.len() == 2).then(|| (args[0], constant(args[1])))
+        };
+        let first = check_branch(self.branches[0], entry, headers, refused).ok_or_else(fail)?;
+        let mut values = Vec::new();
+        leaves(f, first, &mut values);
+        let mut present = Vec::new();
+        for value in values.drain(..) {
+            let (address, expected) = decode_compare(value, IntCC::NotEqual).ok_or_else(fail)?;
+            if expected != Some(0) {
+                return Err(fail());
+            }
+            present.push(address);
+        }
+        if present != params {
+            return Err(fail());
+        }
+        let headers_condition =
+            check_branch(self.branches[1], headers, load, refused).ok_or_else(fail)?;
+        leaves(f, headers_condition, &mut values);
+        let requirements = transaction_provider_requirements();
+        let mut expected = Vec::new();
+        let mut allowed_loads = Vec::new();
+        for (address, kind, layout) in [
+            (
+                params[0],
+                AbiKind::RUNTIME_CTX,
+                requirements.runtime_ctx().minimum_layout,
+            ),
+            (
+                params[1],
+                AbiKind::CODE_CTX,
+                requirements.code_ctx().minimum_layout,
+            ),
+            (
+                params[2],
+                AbiKind::NATIVE_FRAME,
+                requirements.native_frame().minimum_layout,
+            ),
+        ] {
+            expected.extend([
+                (
+                    address,
+                    AbiHeader::magic_offset(),
+                    I64,
+                    u64::from_le_bytes(ABI_MAGIC) as i64,
+                ),
+                (
+                    address,
+                    AbiHeader::kind_offset(),
+                    I32,
+                    i64::from(kind.get()),
+                ),
+                (
+                    address,
+                    AbiHeader::version_offset() + AbiVersion::major_offset(),
+                    I16,
+                    3,
+                ),
+                (
+                    address,
+                    AbiHeader::version_offset() + AbiVersion::minor_offset(),
+                    I16,
+                    5,
+                ),
+                (
+                    address,
+                    AbiHeader::layout_offset() + AbiLayout::size_offset(),
+                    I32,
+                    i64::from(layout.size()),
+                ),
+                (
+                    address,
+                    AbiHeader::layout_offset() + AbiLayout::align_offset(),
+                    I32,
+                    i64::from(layout.align()),
+                ),
+            ]);
+        }
+        for value in values.drain(..) {
+            let (loaded, expected_value) = decode_compare(value, IntCC::Equal).ok_or_else(fail)?;
+            let inst = value_inst(loaded).ok_or_else(fail)?;
+            let InstructionData::Load { arg, offset, .. } = f.dfg.insts[inst] else {
+                return Err(fail());
+            };
+            let fact = (
+                arg,
+                i32::from(offset) as usize,
+                f.dfg.value_type(loaded),
+                expected_value.ok_or_else(fail)?,
+            );
+            let Some(index) = expected.iter().position(|item| *item == fact) else {
+                return Err(fail());
+            };
+            expected.remove(index);
+            allowed_loads.push(inst);
+            if f.layout.inst_block(inst) != Some(headers) {
+                return Err(fail());
+            }
+        }
+        if !expected.is_empty() {
+            return Err(fail());
+        }
+        let [operation, epoch, trace, debugger, plan, lender, ordinal] = self.fields;
+        for (value, address, offset, ty) in [
+            (
+                operation,
+                params[0],
+                offset_of!(TransactionRuntimePrefix<'static>, operation),
+                I64,
+            ),
+            (
+                epoch,
+                params[0],
+                offset_of!(TransactionRuntimePrefix<'static>, code_epoch),
+                I64,
+            ),
+            (
+                trace,
+                params[0],
+                offset_of!(TransactionRuntimePrefix<'static>, trace_generation),
+                I64,
+            ),
+            (
+                debugger,
+                params[0],
+                offset_of!(TransactionRuntimePrefix<'static>, debugger_attached),
+                I64,
+            ),
+            (
+                plan,
+                params[1],
+                offset_of!(TransactionCodePrefix<'static>, plan),
+                I64,
+            ),
+            (lender, params[2], offset_of!(ConcreteFrame, lender), I64),
+            (
+                ordinal,
+                params[2],
+                offset_of!(ConcreteFrame, source_ordinal),
+                I32,
+            ),
+        ] {
+            let inst = value_inst(value).ok_or_else(fail)?;
+            allowed_loads.push(inst);
+            if !matches!(f.dfg.insts[inst], InstructionData::Load { arg, offset: actual, .. } if arg == address && i32::from(actual) == offset as i32)
+                || f.dfg.value_type(value) != ty
+                || f.layout.inst_block(inst) != Some(load)
+            {
+                return Err(fail());
+            }
+        }
+        let loaded_condition =
+            check_branch(self.branches[2], load, call, refused).ok_or_else(fail)?;
+        leaves(f, loaded_condition, &mut values);
+        present.clear();
+        for value in values {
+            let (address, expected) = decode_compare(value, IntCC::NotEqual).ok_or_else(fail)?;
+            if expected != Some(0) {
+                return Err(fail());
+            }
+            present.push(address);
+        }
+        if present != [operation, epoch, trace, debugger, plan, lender] {
+            return Err(fail());
+        }
+        let InstructionData::Call { func_ref, .. } = f.dfg.insts[self.body_call] else {
+            return Err(fail());
+        };
+        if func_ref != self.body_ref
+            || f.layout.inst_block(self.body_call) != Some(call)
+            || f.dfg.inst_args(self.body_call)
+                != [params[0], params[1], params[2], operation, ordinal]
+        {
+            return Err(fail());
+        }
+        if f.layout.inst_block(self.returns[0]) != Some(call)
+            || f.dfg.insts[self.returns[0]].opcode() != Opcode::Return
+            || f.dfg.inst_args(self.returns[0]) != [f.dfg.first_result(self.body_call)]
+            || f.layout.inst_block(self.returns[1]) != Some(refused)
+            || f.dfg.insts[self.returns[1]].opcode() != Opcode::Return
+            || f.dfg.inst_args(self.returns[1]).len() != 1
+            || constant(f.dfg.inst_args(self.returns[1])[0]) != Some(9)
+        {
+            return Err(fail());
+        }
+        let mut calls = 0;
+        for block in f.layout.blocks() {
+            for inst in f.layout.block_insts(block) {
+                let opcode = f.dfg.insts[inst].opcode();
+                if !matches!(
+                    opcode,
+                    Opcode::Iconst
+                        | Opcode::Load
+                        | Opcode::Icmp
+                        | Opcode::Band
+                        | Opcode::Brif
+                        | Opcode::Call
+                        | Opcode::Return
+                ) {
+                    return Err(fail());
+                }
+                if opcode == Opcode::Load && !allowed_loads.contains(&inst) {
+                    return Err(fail());
+                }
+                if opcode == Opcode::Call {
+                    calls += 1;
+                    if inst != self.body_call {
+                        return Err(fail());
+                    }
+                }
+                if opcode == Opcode::Brif && !self.branches.contains(&inst) {
+                    return Err(fail());
+                }
+                if opcode == Opcode::Return && !self.returns.contains(&inst) {
+                    return Err(fail());
+                }
+            }
+        }
+        if calls != 1 {
+            return Err(fail());
+        }
+        Ok(())
+    }
+}
+
 /// Emit the closed three-context entry after validating the actual ABI prefixes.
 pub(crate) fn emit_transaction_entry_adapter(
     object: &mut cranelift_object::ObjectModule,
     body: cranelift_module::FuncId,
     name: &str,
-) -> Result<(cranelift_codegen::Context, cranelift_module::FuncId), TransactionEntryAdapterError> {
+) -> Result<TransactionEntryDraft, TransactionEntryAdapterError> {
     use cranelift_codegen::ir::{
         AbiParam, InstBuilder, MemFlagsData,
         condcodes::IntCC,
@@ -205,7 +503,7 @@ pub(crate) fn emit_transaction_entry_adapter(
         let next = builder.ins().icmp_imm(IntCC::NotEqual, address, 0);
         present = builder.ins().band(present, next);
     }
-    builder.ins().brif(present, headers, &[], refused, &[]);
+    let presence_branch = builder.ins().brif(present, headers, &[], refused, &[]);
     builder.switch_to_block(headers);
     let requirements = transaction_provider_requirements();
     let mut valid = super::term_entry_adapter::check_header(
@@ -236,7 +534,7 @@ pub(crate) fn emit_transaction_entry_adapter(
         );
         valid = builder.ins().band(valid, next);
     }
-    builder.ins().brif(valid, load, &[], refused, &[]);
+    let header_branch = builder.ins().brif(valid, load, &[], refused, &[]);
     builder.switch_to_block(load);
     let operation = builder.ins().load(
         I64,
@@ -285,19 +583,30 @@ pub(crate) fn emit_transaction_entry_adapter(
         let next = builder.ins().icmp_imm(IntCC::NotEqual, address, 0);
         present = builder.ins().band(present, next);
     }
-    builder.ins().brif(present, call, &[], refused, &[]);
+    let loaded_branch = builder.ins().brif(present, call, &[], refused, &[]);
     builder.switch_to_block(call);
-    let call = builder
+    let body_call = builder
         .ins()
         .call(body_ref, &[runtime, code, frame, operation, ordinal]);
-    let result = builder.inst_results(call)[0];
-    builder.ins().return_(&[result]);
+    let result = builder.inst_results(body_call)[0];
+    let body_return = builder.ins().return_(&[result]);
     builder.switch_to_block(refused);
     let result = builder.ins().iconst(I32, 9);
-    builder.ins().return_(&[result]);
+    let refusal_return = builder.ins().return_(&[result]);
     builder.seal_all_blocks();
     builder.finalize();
-    Ok((context, function))
+    let draft = TransactionEntryDraft {
+        context,
+        function,
+        body_ref,
+        blocks: [entry, headers, load, call, refused],
+        branches: [presence_branch, header_branch, loaded_branch],
+        body_call,
+        returns: [body_return, refusal_return],
+        fields: [operation, epoch, trace, debugger, plan, lender, ordinal],
+    };
+    draft.verify()?;
+    Ok(draft)
 }
 
 /// Define the only indirect call in the closed transaction graph.

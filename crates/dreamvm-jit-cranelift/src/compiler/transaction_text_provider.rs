@@ -200,7 +200,7 @@ impl PreparedTransactionTextArtifactBuild {
             .verify_calls(&plan, &costs)
             .map_err(|_| Error::Source)?;
         let body_id = arena.definitions.get(&body).ok_or(Error::Key)?.func_id;
-        let (mut entry_context, entry_id) = emit_transaction_entry_adapter(
+        let mut entry = emit_transaction_entry_adapter(
             &mut object,
             body_id,
             &consumer.definitions[&entry].symbol,
@@ -209,8 +209,9 @@ impl PreparedTransactionTextArtifactBuild {
         object
             .define_function(body_id, &mut draft.context)
             .map_err(|_| Error::Artifact)?;
+        entry.verify().map_err(|_| Error::Artifact)?;
         object
-            .define_function(entry_id, &mut entry_context)
+            .define_function(entry.function, &mut entry.context)
             .map_err(|_| Error::Artifact)?;
         let product = object.finish();
         let mut buffer = BoundedObjectBuffer::new(Some(max_object_bytes));
