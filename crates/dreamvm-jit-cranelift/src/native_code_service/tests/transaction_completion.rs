@@ -120,10 +120,7 @@ fn parked_server_reenters_at_original_receive_successor() {
             }
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == driver_pid => {
                 let value = dreamvm_etf::owned_to_etf(value).expect("request result");
-                assert!(matches!(
-                    value,
-                    Term::Integer(1024)
-                ));
+                assert!(matches!(value, Term::Integer(1024)));
                 assert!(
                     confirmed_wake,
                     "a previously parked server entered its exact receive successor"
@@ -146,25 +143,50 @@ fn selected_send_completion_reenters_its_original_successor_once() {
     let bifs = dreamvm::build_bif_table();
     let plan = production_plan(&bifs);
     let module = lowered_fixture_module("soak_mailbox", &bifs);
-    let function = module.functions.iter().find(|function| {
-        function.arity == 3
-            && module.atom(function.name).is_some_and(|name| name.as_str() == "producer")
-    }).expect("real producer function");
+    let function = module
+        .functions
+        .iter()
+        .find(|function| {
+            function.arity == 3
+                && module
+                    .atom(function.name)
+                    .is_some_and(|name| name.as_str() == "producer")
+        })
+        .expect("real producer function");
     let source_plan = dreamvm_native_statepoint::prepare_transaction_plan(&module, function)
         .expect("producer source plan");
-    let send = source_plan.sites().iter().find(|site| {
-        matches!(&module.instructions[site.source.offset.index()], dreamvm_ir::Instruction::Send)
-    }).expect("real producer send").source;
+    let send = source_plan
+        .sites()
+        .iter()
+        .find(|site| {
+            matches!(
+                &module.instructions[site.source.offset.index()],
+                dreamvm_ir::Instruction::Send
+            )
+        })
+        .expect("real producer send")
+        .source;
     let successor = dreamvm_ir::InstructionSource {
         function: send.function,
         offset: dreamvm_ir::InstructionOffset::new(send.offset.index() + 1),
     };
-    let ordinal = source_plan.source_entry(successor).expect("send successor source qualification");
+    let ordinal = source_plan
+        .source_entry(successor)
+        .expect("send successor source qualification");
     let key = (*source_plan.fingerprint(), ordinal);
-    let head = source_plan.sites()[source_plan.entry() as usize].source.offset.index();
+    let head = source_plan.sites()[source_plan.entry() as usize]
+        .source
+        .offset
+        .index();
     let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
     let service = provider.upgrade().expect("original native service");
-    let waiter = pending(service.request_transaction_head(&module, head, 3, &bifs, declaration(plan.limits())));
+    let waiter = pending(service.request_transaction_head(
+        &module,
+        head,
+        3,
+        &bifs,
+        declaration(plan.limits()),
+    ));
     assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
     drop(waiter);
     drop(service);
@@ -172,32 +194,72 @@ fn selected_send_completion_reenters_its_original_successor_once() {
         std::iter::empty::<(String, String)>(),
     ));
     let mut scheduler = Scheduler::with_environment_and_native_code_service(
-        dreamvm_atom_table::AtomTable::default(), bifs, environment, construction,
-    ).expect("real scheduler");
+        dreamvm_atom_table::AtomTable::default(),
+        bifs,
+        environment,
+        construction,
+    )
+    .expect("real scheduler");
     let target = scheduler.test_admit_resident(Default::default());
-    let owner = scheduler.activate_portable_module(module).expect("producer publication");
-    let producer = scheduler.atom_table().intern("producer").expect("producer atom");
-    let entry = scheduler.prepare_selected_direct_entry(producer, &[
-        Term::Integer(7), Term::Integer(1), Term::Pid(target.to_erly()),
-    ]).expect("real producer entry");
-    let pid = scheduler.try_spawn_activated_boot_driver(owner, entry).expect("real producer actor");
+    let owner = scheduler
+        .activate_portable_module(module)
+        .expect("producer publication");
+    let producer = scheduler
+        .atom_table()
+        .intern("producer")
+        .expect("producer atom");
+    let entry = scheduler
+        .prepare_selected_direct_entry(
+            producer,
+            &[
+                Term::Integer(7),
+                Term::Integer(1),
+                Term::Pid(target.to_erly()),
+            ],
+        )
+        .expect("real producer entry");
+    let pid = scheduler
+        .try_spawn_activated_boot_driver(owner, entry)
+        .expect("real producer actor");
     transaction_observation::clear();
-    let (result, forced) = dreamvm_interp::with_forced_selected_send_request(send, || scheduler.run_entry(&pid));
-    assert!(forced, "the actual selected send reached its original scheduler request");
+    let (result, forced) =
+        dreamvm_interp::with_forced_selected_send_request(send, || scheduler.run_entry(&pid));
+    assert!(
+        forced,
+        "the actual selected send reached its original scheduler request"
+    );
     let value = dreamvm_etf::owned_to_etf(result.expect("producer returns")).expect("result");
     assert_eq!(value, Term::Atom(erly_symbols::Atom::known("ok")));
-    assert_eq!(transaction_observation::completed_entries().get(&key), Some(&1),
-        "the exact committed send successor enters once");
-    let message = scheduler.test_take_mailbox_message(&target).expect("mailbox read")
+    assert_eq!(
+        transaction_observation::completed_entries().get(&key),
+        Some(&1),
+        "the exact committed send successor enters once"
+    );
+    let message = scheduler
+        .test_take_mailbox_message(&target)
+        .expect("mailbox read")
         .expect("one original receiver message");
     let message = dreamvm_etf::owned_to_etf(message).expect("message decode");
-    let Term::Tuple(fields) = message else { panic!("original work tuple expected") };
+    let Term::Tuple(fields) = message else {
+        panic!("original work tuple expected")
+    };
     assert_eq!(fields.len(), 3);
     assert_eq!(fields[0], Term::Atom(erly_symbols::Atom::known("work")));
-    assert!(matches!(fields[1], Term::SmallInteger(7) | Term::Integer(7)));
-    assert!(matches!(fields[2], Term::SmallInteger(1) | Term::Integer(1)));
-    assert!(scheduler.test_take_mailbox_message(&target).expect("mailbox read").is_none(),
-        "the committed message is not replayed");
+    assert!(matches!(
+        fields[1],
+        Term::SmallInteger(7) | Term::Integer(7)
+    ));
+    assert!(matches!(
+        fields[2],
+        Term::SmallInteger(1) | Term::Integer(1)
+    ));
+    assert!(
+        scheduler
+            .test_take_mailbox_message(&target)
+            .expect("mailbox read")
+            .is_none(),
+        "the committed message is not replayed"
+    );
 }
 
 #[test]
@@ -208,10 +270,16 @@ fn explicit_moving_gc_reenters_queued_original_source() {
     let bifs = dreamvm::build_bif_table();
     let plan = production_plan(&bifs);
     let module = lowered_fixture_module("observed_gc", &bifs);
-    let function = module.functions.iter().find(|function| {
-        function.arity == 1
-            && module.atom(function.name).is_some_and(|name| name.as_str() == "run")
-    }).expect("real GC function");
+    let function = module
+        .functions
+        .iter()
+        .find(|function| {
+            function.arity == 1
+                && module
+                    .atom(function.name)
+                    .is_some_and(|name| name.as_str() == "run")
+        })
+        .expect("real GC function");
     let source_plan = dreamvm_native_statepoint::prepare_transaction_plan(&module, function)
         .expect("GC source plan");
     let call = source_plan.sites().iter().find(|site| {
@@ -223,12 +291,23 @@ fn explicit_moving_gc_reenters_queued_original_source() {
         function: call.function,
         offset: dreamvm_ir::InstructionOffset::new(call.offset.index() + 1),
     };
-    let ordinal = source_plan.source_entry(successor).expect("GC successor source qualification");
+    let ordinal = source_plan
+        .source_entry(successor)
+        .expect("GC successor source qualification");
     let key = (*source_plan.fingerprint(), ordinal);
-    let head = source_plan.sites()[source_plan.entry() as usize].source.offset.index();
+    let head = source_plan.sites()[source_plan.entry() as usize]
+        .source
+        .offset
+        .index();
     let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
     let service = provider.upgrade().expect("original native service");
-    let waiter = pending(service.request_transaction_head(&module, head, 1, &bifs, declaration(plan.limits())));
+    let waiter = pending(service.request_transaction_head(
+        &module,
+        head,
+        1,
+        &bifs,
+        declaration(plan.limits()),
+    ));
     assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
     drop(waiter);
     drop(service);
@@ -236,13 +315,26 @@ fn explicit_moving_gc_reenters_queued_original_source() {
         std::iter::empty::<(String, String)>(),
     ));
     let mut scheduler = Scheduler::with_environment_and_native_code_service(
-        dreamvm_atom_table::AtomTable::default(), bifs, environment, construction,
-    ).expect("real scheduler");
-    let owner = scheduler.activate_portable_module(module).expect("GC fixture publication");
+        dreamvm_atom_table::AtomTable::default(),
+        bifs,
+        environment,
+        construction,
+    )
+    .expect("real scheduler");
+    let owner = scheduler
+        .activate_portable_module(module)
+        .expect("GC fixture publication");
     let run = scheduler.atom_table().intern("run").expect("run atom");
-    let input = Term::Tuple(vec![Term::Atom(erly_symbols::Atom::known("alpha")), Term::Atom(erly_symbols::Atom::known("beta"))]);
-    let entry = scheduler.prepare_selected_direct_entry(run, &[input.clone()]).expect("rooted input");
-    let pid = scheduler.try_spawn_activated_boot_driver(owner, entry).expect("real GC actor");
+    let input = Term::Tuple(vec![
+        Term::Atom(erly_symbols::Atom::known("alpha")),
+        Term::Atom(erly_symbols::Atom::known("beta")),
+    ]);
+    let entry = scheduler
+        .prepare_selected_direct_entry(run, &[input.clone()])
+        .expect("rooted input");
+    let pid = scheduler
+        .try_spawn_activated_boot_driver(owner, entry)
+        .expect("real GC actor");
     let before = scheduler.vm_registries().gc_accounting.totals().0;
     dreamvm_gc::reset_gc_observation();
     transaction_observation::clear();
@@ -251,22 +343,43 @@ fn explicit_moving_gc_reenters_queued_original_source() {
     for _ in 0..10000 {
         let result = scheduler.run_one();
         seen_collection |= scheduler.vm_registries().gc_accounting.totals().0 > before;
-        if seen_collection && transaction_observation::scheduled_entries().get(&key).copied().unwrap_or(0) > 0 {
+        if seen_collection
+            && transaction_observation::scheduled_entries()
+                .get(&key)
+                .copied()
+                .unwrap_or(0)
+                > 0
+        {
             seen_entry_after_collection = true;
         }
         match result {
             RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
                 let result = dreamvm_etf::owned_to_etf(value).expect("GC fixture result");
-                assert_eq!(result, Term::Tuple(vec![input.clone(), Term::Tuple(vec![
-                    Term::Atom(erly_symbols::Atom::known("retained")), input,
-                ])]));
+                assert_eq!(
+                    result,
+                    Term::Tuple(vec![
+                        input.clone(),
+                        Term::Tuple(vec![
+                            Term::Atom(erly_symbols::Atom::known("retained")),
+                            input,
+                        ])
+                    ])
+                );
                 assert!(seen_collection, "explicit collection completed");
                 let observation = dreamvm_gc::take_gc_observation();
-                assert!(observation.major_full_sweep_passes > 0, "the real major collector ran");
-                assert!(seen_entry_after_collection, "the queued GC service entered its exact original successor");
+                assert!(
+                    observation.major_full_sweep_passes > 0,
+                    "the real major collector ran"
+                );
+                assert!(
+                    seen_entry_after_collection,
+                    "the queued GC service entered its exact original successor"
+                );
                 return;
             }
-            RunResult::Exception(owner, error) if owner == pid => panic!("GC actor failed: {error:?}"),
+            RunResult::Exception(owner, error) if owner == pid => {
+                panic!("GC actor failed: {error:?}")
+            }
             RunResult::Drained => std::thread::yield_now(),
             _ => {}
         }

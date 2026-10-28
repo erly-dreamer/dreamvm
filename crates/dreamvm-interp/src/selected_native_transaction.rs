@@ -112,10 +112,13 @@ impl Dispatcher<'_, '_, '_> {
     pub fn prepare_completed_transaction_source(&mut self, source: dreamvm_ir::InstructionSource) {
         if source.offset.index() == self.process.ip
             && source.function.module == self.cur_module.semantic_identity()
-            && self.cur_module.function_at_ip(self.process.ip)
+            && self
+                .cur_module
+                .function_at_ip(self.process.ip)
                 .is_some_and(|function| function.entry == source.function.entry)
         {
-            self.transaction_entry_hint = Some(NativeTransactionEntryHint::CompletedSource { source });
+            self.transaction_entry_hint =
+                Some(NativeTransactionEntryHint::CompletedSource { source });
         }
     }
 
@@ -124,30 +127,43 @@ impl Dispatcher<'_, '_, '_> {
     pub fn prepare_scheduled_transaction_source(&mut self, source: dreamvm_ir::InstructionSource) {
         if source.offset.index() == self.process.ip
             && source.function.module == self.cur_module.semantic_identity()
-            && self.cur_module.function_at_ip(self.process.ip)
+            && self
+                .cur_module
+                .function_at_ip(self.process.ip)
                 .is_some_and(|function| function.entry == source.function.entry)
         {
-            self.transaction_entry_hint = Some(NativeTransactionEntryHint::ScheduledSource { source });
+            self.transaction_entry_hint =
+                Some(NativeTransactionEntryHint::ScheduledSource { source });
         }
     }
 
     /// Offer a successor only after the original source and postlude complete.
     pub(super) fn offer_completed_transaction_source(&mut self, ip: usize, ready_only: bool) {
-        if !self.transaction_entry_enabled || self.process.native_local_call.active.is_some()
+        if !self.transaction_entry_enabled
+            || self.process.native_local_call.active.is_some()
             || self.process.native_local_call.pending_external.is_some()
         {
             return;
         }
-        let ExecutionModuleOwnerKind::Callable(callable) = &self.cur_module.owner().record.kind else {
+        let ExecutionModuleOwnerKind::Callable(callable) = &self.cur_module.owner().record.kind
+        else {
             return;
         };
         let module = callable.module().module();
-        let Some(function) = module.function_at_ip(ip) else { return; };
-        let Some(&head_ip) = module.label_offsets.get(&function.entry) else { return; };
+        let Some(function) = module.function_at_ip(ip) else {
+            return;
+        };
+        let Some(&head_ip) = module.label_offsets.get(&function.entry) else {
+            return;
+        };
         if callable.module().is_coverage_instrumented() {
             return;
         }
-        let Some(probe) = self.proc_ctx.as_deref().and_then(|ctx| ctx.native_local_entry_probe) else {
+        let Some(probe) = self
+            .proc_ctx
+            .as_deref()
+            .and_then(|ctx| ctx.native_local_entry_probe)
+        else {
             return;
         };
         let ready = if ready_only {
