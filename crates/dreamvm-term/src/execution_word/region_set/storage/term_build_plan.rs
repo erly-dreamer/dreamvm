@@ -364,6 +364,33 @@ impl TermBuildRootMap {
     }
 }
 
+impl TermBuildColdLeaf {
+    fn into_node(self) -> TermBuildNode {
+        match self {
+            Self::Ref { identity } => TermBuildNode::Ref { identity },
+            Self::MagicRef { descriptor } => TermBuildNode::MagicRef { descriptor },
+            Self::Port { identity } => TermBuildNode::Port { identity },
+            Self::Resource { descriptor } => TermBuildNode::Resource { descriptor },
+            Self::Pid { identity } => TermBuildNode::Pid { identity },
+            Self::BigInt { sign, limbs } => TermBuildNode::BigInt { sign, limbs },
+            Self::Float { bits } => TermBuildNode::Float { bits },
+        }
+    }
+
+    fn from_node(node: TermBuildNode) -> Result<Self, TermBuildNode> {
+        Ok(match node {
+            TermBuildNode::Ref { identity } => Self::Ref { identity },
+            TermBuildNode::MagicRef { descriptor } => Self::MagicRef { descriptor },
+            TermBuildNode::Port { identity } => Self::Port { identity },
+            TermBuildNode::Resource { descriptor } => Self::Resource { descriptor },
+            TermBuildNode::Pid { identity } => Self::Pid { identity },
+            TermBuildNode::BigInt { sign, limbs } => Self::BigInt { sign, limbs },
+            TermBuildNode::Float { bits } => Self::Float { bits },
+            node => return Err(node),
+        })
+    }
+}
+
 impl PreparedTermBuild {
     /// Bind this exact prepared recipe to an incoming-message fit decision.
     #[doc(hidden)]

@@ -3508,6 +3508,40 @@ pub struct PreparedTermBuildCohortPlan(PreparedTermBuildPlan);
 #[doc(hidden)]
 #[must_use = "a prepared term build must install or retire"]
 pub struct PreparedTermBuildPlan {
+    recipe: TermBuildPlanRecipe,
+    _thread_bound: PhantomData<std::rc::Rc<()>>,
+}
+
+enum TermBuildPlanRecipe {
+    Leaf(TermBuildLeafPlan),
+    Graph(GraphTermBuildPlan),
+}
+
+struct TermBuildLeafPlan {
+    leaf: TermBuildLeaf,
+    local_root_count: usize,
+    allocator: OriginAllocator,
+}
+
+enum TermBuildLeaf {
+    Small(i64),
+    Atom(Atom),
+    Nil,
+    EmptyTuple,
+    Cold(TermBuildColdLeaf),
+}
+
+enum TermBuildColdLeaf {
+    Ref { identity: Ref },
+    MagicRef { descriptor: Option<ContainedMagicRefDescriptor> },
+    Port { identity: Port },
+    Resource { descriptor: Option<ContainedResourceDescriptor> },
+    Pid { identity: Pid },
+    BigInt { sign: ResidentBigIntSign, limbs: Box<[u64]> },
+    Float { bits: u64 },
+}
+
+struct GraphTermBuildPlan {
     cohort_outputs: Option<PreparedTermBuildCohortOutputs>,
     values: BuildVec<TermBuildValue>,
     nodes: BuildVec<TermBuildNode>,
@@ -3519,7 +3553,6 @@ pub struct PreparedTermBuildPlan {
     allocation_words: usize,
     cold_descriptors: usize,
     young_binary_words: usize,
-    _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
 /// Inert custody of one original source-free semantic build recipe.
@@ -3531,17 +3564,7 @@ pub struct PreparedTermBuildPlan {
 #[doc(hidden)]
 #[must_use = "a transferred term build recipe must restore or retire"]
 pub struct PreparedTermBuildPlanTransfer {
-    cohort_outputs: Option<PreparedTermBuildCohortOutputs>,
-    values: BuildVec<TermBuildValue>,
-    nodes: BuildVec<TermBuildNode>,
-    root: usize,
-    local_root_count: usize,
-    node_placements: BuildBox<TermBuildNodePlacement>,
-    direct_starts: BuildBox<PlannedDirectStart>,
-    direct_words: usize,
-    allocation_words: usize,
-    cold_descriptors: usize,
-    young_binary_words: usize,
+    recipe: TermBuildPlanRecipe,
 }
 
 const _: () = {
@@ -3573,6 +3596,27 @@ impl TermBuildMessagePurpose {
 #[doc(hidden)]
 #[must_use = "a resolved term build must install or retire"]
 pub struct PreparedTermBuild {
+    recipe: PreparedTermBuildRecipe,
+    _thread_bound: PhantomData<std::rc::Rc<()>>,
+}
+
+enum PreparedTermBuildRecipe {
+    Leaf(PreparedTermBuildLeaf),
+    Graph(PreparedGraphTermBuild),
+}
+
+struct PreparedTermBuildLeaf {
+    value: PreparedTermBuildLeafValue,
+    allocation_words: usize,
+    message_purpose: TermBuildMessagePurpose,
+}
+
+enum PreparedTermBuildLeafValue {
+    Inline(ExecutionWord),
+    Cold(TermBuildColdLeaf),
+}
+
+struct PreparedGraphTermBuild {
     cohort_outputs: Option<PreparedTermBuildCohortOutputScratch>,
     values: BuildBox<PreparedTermBuildValue>,
     nodes: BuildVec<TermBuildNode>,
@@ -3585,7 +3629,6 @@ pub struct PreparedTermBuild {
     young_binary_words: usize,
     message_purpose: TermBuildMessagePurpose,
     active_writable_alias: Option<PreparedActiveWritableAlias>,
-    _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
 /// Inert custody of the exact destination-resolved recipe during whole-owner transfer.
@@ -3593,51 +3636,15 @@ pub struct PreparedTermBuild {
 #[doc(hidden)]
 #[must_use = "a prepared build must restore or retire"]
 pub struct PreparedTermBuildTransfer {
-    cohort_outputs: Option<PreparedTermBuildCohortOutputScratch>,
-    values: BuildBox<PreparedTermBuildValue>,
-    nodes: BuildVec<TermBuildNode>,
-    root: usize,
-    node_placements: BuildBox<TermBuildNodePlacement>,
-    direct_starts: BuildBox<PlannedDirectStart>,
-    direct_words: usize,
-    allocation_words: usize,
-    cold_descriptors: usize,
-    young_binary_words: usize,
-    message_purpose: TermBuildMessagePurpose,
-    active_writable_alias: Option<PreparedActiveWritableAlias>,
+    recipe: PreparedTermBuildRecipe,
 }
 
 impl PreparedTermBuildTransfer {
     /// Restore only after the enclosing receipt rejoins the exact original publication.
     #[doc(hidden)]
     pub fn restore(self) -> PreparedTermBuild {
-        let Self {
-            cohort_outputs,
-            values,
-            nodes,
-            root,
-            node_placements,
-            direct_starts,
-            direct_words,
-            allocation_words,
-            cold_descriptors,
-            young_binary_words,
-            message_purpose,
-            active_writable_alias,
-        } = self;
         PreparedTermBuild {
-            cohort_outputs,
-            values,
-            nodes,
-            root,
-            node_placements,
-            direct_starts,
-            direct_words,
-            allocation_words,
-            cold_descriptors,
-            young_binary_words,
-            message_purpose,
-            active_writable_alias,
+            recipe: self.recipe,
             _thread_bound: PhantomData,
         }
     }
@@ -3798,6 +3805,16 @@ impl<ResolveError: core::fmt::Debug> core::fmt::Debug
 /// inventory and replacement candidate have both validated.
 #[doc(hidden)]
 pub struct TermBuilder<'build> {
+    state: TermBuilderState<'build>,
+}
+
+enum TermBuilderState<'build> {
+    Empty { allocator: OriginAllocator, local_root_count: usize },
+    Leaf { plan: TermBuildLeafPlan, selected: bool },
+    Graph(GraphTermBuilder<'build>),
+}
+
+struct GraphTermBuilder<'build> {
     cohort_outputs: Option<PreparedTermBuildCohortOutputs>,
     local_root_count: usize,
     values: BuildVec<TermBuildValue>,
