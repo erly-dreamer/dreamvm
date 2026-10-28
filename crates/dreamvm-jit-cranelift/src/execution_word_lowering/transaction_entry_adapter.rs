@@ -647,9 +647,29 @@ pub(crate) fn emit_transaction_operation_thunk(
         .ins()
         .call_indirect(signature, params[0], &params[1..]);
     let result = builder.inst_results(call)[0];
-    builder.ins().return_(&[result]);
+    let returned = builder.ins().return_(&[result]);
     builder.seal_all_blocks();
     builder.finalize();
+    // The thunk is the only dynamic edge in this artifact. Check the actual
+    // entry arguments, indirect signature and returned value before emission.
+    use cranelift_codegen::ir::{InstructionData, Opcode};
+    let f = &context.func;
+    let valid = matches!(f.dfg.insts[call], InstructionData::CallIndirect { sig_ref, .. }
+        if f.dfg.signatures[sig_ref].call_conv == CallConv::SystemV
+            && f.dfg.signatures[sig_ref].params == [AbiParam::new(I64), AbiParam::new(I64), AbiParam::new(I64), AbiParam::new(I32)]
+            && f.dfg.signatures[sig_ref].returns == [AbiParam::new(I32)])
+        && f.layout.entry_block() == Some(entry)
+        && f.dfg.block_params(entry) == params
+        && f.dfg.inst_args(call) == params
+        && f.dfg.insts[returned].opcode() == Opcode::Return
+        && f.dfg.inst_args(returned) == [result]
+        && f.layout.block_insts(entry).collect::<Vec<_>>() == [call, returned]
+        && f.layout.blocks().count() == 1;
+    if !valid {
+        return Err(cranelift_module::ModuleError::IncompatibleDeclaration(
+            name.to_owned(),
+        ));
+    }
     object.define_function(function, &mut context)?;
     Ok(function)
 }
