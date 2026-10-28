@@ -949,7 +949,18 @@ fn expand_message_graph(
     cold_capacity: usize,
     literal_reuse_payload: bool,
     existing_roots: &mut BuildVec<ExecutionWord>,
+    work_budget: Option<usize>,
+    work_performed: &mut usize,
 ) -> Result<MessageExpansion, RegionSetTermBuildRejection> {
+    macro_rules! charge_work {
+        ($amount:expr) => {{
+            let amount = $amount;
+            if work_budget.is_some_and(|budget| amount > budget.saturating_sub(*work_performed)) {
+                return Ok(MessageExpansion::Overflow);
+            }
+            *work_performed = work_performed.saturating_add(amount);
+        }};
+    }
     let invalid = || RegionSetTermBuildRejection::InvalidBuiltTerm;
     let allocator = capture_allocator();
     let mut values: BuildVec<PreparedTermBuildValue> = BuildVec::new_in(allocator.clone());
@@ -982,6 +993,7 @@ fn expand_message_graph(
     let mut pending_roots = roots.len();
     let mut role = 0;
     while !work.is_empty() {
+        charge_work!(1);
         if work.len() == pending_roots {
             pending_roots -= 1;
             role = pending_roots;
@@ -1046,6 +1058,15 @@ fn expand_message_graph(
                     let large = matches!(map.kind(),
                         DirectMapAllocationKind::FlatMap { pair_count } if pair_count > PERSISTENT_FLAT_MAP_LIMIT)
                         || matches!(map.kind(), DirectMapAllocationKind::HamtHead { map_size, .. } if map_size > PERSISTENT_FLAT_MAP_LIMIT);
+                    if work_budget.is_some() {
+                        if large {
+                            return Ok(MessageExpansion::Unsupported);
+                        }
+                        let DirectMapAllocationKind::FlatMap { pair_count } = map.kind() else {
+                            return Ok(MessageExpansion::Unsupported);
+                        };
+                        charge_work!(pair_count.saturating_mul(2));
+                    }
                     let node = if large {
                         super::message_flat_map::expand_flat_map(
                             reader,
@@ -1086,6 +1107,7 @@ fn expand_message_graph(
                     if end > live_len {
                         return Err(invalid());
                     }
+                    charge_work!(plan.source_span);
                     for field in index + 1..end {
                         if source.start(space, field).map_err(|_| invalid())?
                             != DirectStartShape::Interior
@@ -1160,6 +1182,19 @@ fn expand_message_graph(
                     usize::try_from(reference.owner_slot() - 1).map_err(|_| invalid())?;
                 let (_, record, descriptor) =
                     source.record_pointer(slot_index).map_err(|_| invalid())?;
+                // Variable-sized cold records need their bounded detach
+                // consumer. Literal payloads have already been retained above.
+                if work_budget.is_some()
+                    && !matches!(
+                        record.kind,
+                        DescriptorRecordKind::ResidentPid
+                            | DescriptorRecordKind::ResidentRef
+                            | DescriptorRecordKind::ResidentPort
+                            | DescriptorRecordKind::ResidentFloat
+                    )
+                {
+                    return Ok(MessageExpansion::Unsupported);
+                }
                 match record.kind {
                     DescriptorRecordKind::ResidentPid => TermBuildNode::Pid {
                         identity: reader
@@ -1478,6 +1513,8 @@ impl RegionSetOwner {
         root: ExecutionWord,
         binary_base: RegionSetFragmentInstallVHeapBase,
         incoming: Option<RegionSetIncomingMessageAllocation>,
+        work_budget: usize,
+        work_performed: &mut usize,
         callback: impl for<'loan> FnOnce(Option<RegionSetGraphCopyCommitLoan<'loan>>) -> R,
     ) -> Result<R, RegionSetTermBuildRejection> {
         let identity = self
@@ -1490,26 +1527,38 @@ impl RegionSetOwner {
         let (stage, words, outputs, fragment_span) = {
             let source = LiveB5Source::open_region_set_detach(self)
                 .map_err(map_term_build_relocation_rejection)?;
-            let ScalarTupleCopyPreparation::Ready {
-                mut stage,
-                words,
-                outputs,
-            } = self.prepare_scalar_tuple_copy(&source, &[root])?
-            else {
-                drop(source);
-                return self.with_prepared_same_owner_message_conversion_inner(
-                    lease,
-                    root,
-                    None,
-                    binary_base,
-                    Some(incoming),
-                    |attempt| {
-                        callback(match attempt {
-                            RegionSetSameOwnerMessageConversionAttempt::Fit(copy) => Some(copy),
-                            RegionSetSameOwnerMessageConversionAttempt::NeedsInventory(_) => None,
-                        })
-                    },
-                );
+            let (mut stage, words, outputs) = match self.prepare_scalar_tuple_copy(
+                &source,
+                &[root],
+                Some(work_budget),
+                work_performed,
+            )? {
+                ScalarTupleCopyPreparation::Ready {
+                    stage,
+                    words,
+                    outputs,
+                } => (stage, words, outputs),
+                ScalarTupleCopyPreparation::Miss => return Ok(callback(None)),
+                ScalarTupleCopyPreparation::OtherGraph => {
+                    drop(source);
+                    return self.with_prepared_same_owner_message_conversion_inner(
+                        lease,
+                        root,
+                        None,
+                        binary_base,
+                        Some(incoming),
+                        Some(work_budget),
+                        work_performed,
+                        |attempt| {
+                            callback(match attempt {
+                                RegionSetSameOwnerMessageConversionAttempt::Fit(copy) => Some(copy),
+                                RegionSetSameOwnerMessageConversionAttempt::NeedsInventory(_) => {
+                                    None
+                                }
+                            })
+                        },
+                    );
+                }
             };
             stage.placement = incoming.map_or(HeapObjectPlacement::Fragment, |allocation| {
                 allocation.placement(Some(words.len()))
@@ -1551,6 +1600,8 @@ impl RegionSetOwner {
         &self,
         source: &LiveB5Source<'_>,
         roots: &[ExecutionWord],
+        work_budget: Option<usize>,
+        work_performed: &mut usize,
     ) -> Result<ScalarTupleCopyPreparation, RegionSetTermBuildRejection> {
         if let [root] = roots
             && let DecodedExecutionWord::Direct(reference) = root
@@ -1583,8 +1634,30 @@ impl RegionSetOwner {
                 if end > live_len {
                     return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                 }
+                let target = LiveB5Source::open_region_set_detach(self)
+                    .map_err(map_term_build_relocation_rejection)?;
+                if direct.source_span
+                    > target.descriptor.young_capacity - target.descriptor.young_len
+                {
+                    return Ok(ScalarTupleCopyPreparation::Miss);
+                }
+                if work_budget.is_some_and(|budget| {
+                    direct.source_span > budget.saturating_sub(*work_performed)
+                }) {
+                    return Ok(ScalarTupleCopyPreparation::Miss);
+                }
+                *work_performed = work_performed.saturating_add(direct.source_span);
+                let Some(stage) =
+                    Self::prepare_single_tuple_tail_in_source(&target, direct.source_span)?
+                else {
+                    return Ok(ScalarTupleCopyPreparation::Miss);
+                };
                 let mut scalar = true;
                 for index in start + 1..end {
+                    if work_budget.is_some_and(|budget| *work_performed >= budget) {
+                        return Ok(ScalarTupleCopyPreparation::Miss);
+                    }
+                    *work_performed = work_performed.saturating_add(1);
                     if source
                         .start(space, index)
                         .map_err(map_term_build_relocation_rejection)?
@@ -1609,13 +1682,12 @@ impl RegionSetOwner {
                     }
                 }
                 if scalar {
-                    let target = LiveB5Source::open_region_set_detach(self)
-                        .map_err(map_term_build_relocation_rejection)?;
-                    let Some(stage) =
-                        Self::prepare_single_tuple_tail_in_source(&target, direct.source_span)?
-                    else {
+                    if work_budget.is_some_and(|budget| {
+                        direct.source_span > budget.saturating_sub(*work_performed)
+                    }) {
                         return Ok(ScalarTupleCopyPreparation::Miss);
-                    };
+                    }
+                    *work_performed = work_performed.saturating_add(direct.source_span);
                     let mut words = BuildVec::new_in(capture_allocator());
                     words
                         .try_reserve_exact(direct.source_span)
@@ -1726,7 +1798,7 @@ impl RegionSetOwner {
         }
         let source = LiveB5Source::open_region_set_detach(source_owner)
             .map_err(map_term_build_relocation_rejection)?;
-        match self.prepare_scalar_tuple_copy(&source, roots)? {
+        match self.prepare_scalar_tuple_copy(&source, roots, None, &mut 0)? {
             ScalarTupleCopyPreparation::OtherGraph => {}
             ScalarTupleCopyPreparation::Miss => return Ok(callback(None)),
             ScalarTupleCopyPreparation::Ready {
@@ -2061,6 +2133,8 @@ impl RegionSetOwner {
             label,
             binary_base,
             None,
+            None,
+            &mut 0,
             callback,
         )
     }
@@ -2072,6 +2146,8 @@ impl RegionSetOwner {
         label: Option<ExecutionWord>,
         binary_base: RegionSetFragmentInstallVHeapBase,
         incoming: Option<Option<RegionSetIncomingMessageAllocation>>,
+        work_budget: Option<usize>,
+        work_performed: &mut usize,
         callback: impl for<'loan> FnOnce(RegionSetSameOwnerMessageConversionAttempt<'loan>) -> R,
     ) -> Result<R, RegionSetTermBuildRejection> {
         let source_identity = self
@@ -2125,9 +2201,15 @@ impl RegionSetOwner {
                 &reader,
                 roots,
                 max_direct_words,
-                usize::MAX,
+                if incoming.is_some() {
+                    target.descriptor.cold_capacity - target.descriptor.cold_len
+                } else {
+                    usize::MAX
+                },
                 true,
                 &mut existing_roots,
+                work_budget,
+                work_performed,
             )? {
                 MessageExpansion::Ready {
                     mut plan,
@@ -2474,6 +2556,8 @@ impl RegionSetOwner {
                     .saturating_sub(target_descriptor.cold_len),
                 false,
                 &mut existing_roots,
+                None,
+                &mut 0,
             )? {
                 MessageExpansion::Ready { plan, copy_words } => (plan, copy_words),
                 MessageExpansion::Overflow => {

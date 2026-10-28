@@ -774,12 +774,29 @@ fn same_owner_message_copy_preserves_occurrences_and_strict_fit() {
                 .exported_root;
             let allocation =
                 RegionSetIncomingMessageAllocation::new(free + 7).with_reserved_copy_words(7);
+            let before = owner_projection_state(&owner);
+            let mut work = 0;
+            owner
+                .with_prepared_same_owner_message_copy(
+                    &domain.lease,
+                    root,
+                    base,
+                    Some(allocation),
+                    1,
+                    &mut work,
+                    |loan| assert!(loan.is_none()),
+                )
+                .unwrap();
+            assert!(work <= 1);
+            assert_eq!(owner_projection_state(&owner), before);
             let result = owner
                 .with_prepared_same_owner_message_copy(
                     &domain.lease,
                     root,
                     base,
                     Some(allocation),
+                    usize::MAX,
+                    &mut 0,
                     |loan| {
                         let loan = loan.unwrap();
                         assert_eq!(loan.message_copy_words(0), Some(words));

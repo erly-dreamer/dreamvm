@@ -1270,6 +1270,8 @@ fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
                             false,
                             message,
                             task.interp.stack_words,
+                            usize::MAX,
+                            &mut 0,
                             &mut copy_debit,
                         )
                     } else {

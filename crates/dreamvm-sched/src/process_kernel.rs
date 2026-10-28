@@ -2324,6 +2324,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         priority: bool,
         message: dreamvm_term::ExecutionWord,
         stack_words: usize,
+        work_budget: usize,
+        work_performed: &mut usize,
         copy_debit: &mut Option<u32>,
     ) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
         let sender = self.process().pid.clone();
@@ -2364,6 +2366,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 lease,
                                 message,
                                 incoming,
+                                work_budget,
+                                work_performed,
                                 |copy| {
                                     let copy = copy?;
                                     let words = copy.message_copy_words(0)?;

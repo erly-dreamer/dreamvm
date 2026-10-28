@@ -738,6 +738,8 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         root: ExecutionWord,
         incoming: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
+        work_budget: usize,
+        work_performed: &mut usize,
         callback: impl for<'loan> FnOnce(Option<ProcessGraphCopyCommitLoan<'loan>>) -> R,
     ) -> Result<R, RegionSetTermBuildRejection> {
         if self.is_encode_fenced() {
@@ -751,13 +753,21 @@ impl ProcessTermScope<'_> {
         } = &mut *self.policy;
         self.region
             .owner_mut()
-            .with_prepared_same_owner_message_copy(lease, root, base, incoming, |loan| {
-                callback(loan.map(|term| ProcessGraphCopyCommitLoan {
-                    term,
-                    committed_allocation_words,
-                    binary_vheap_policy,
-                }))
-            })
+            .with_prepared_same_owner_message_copy(
+                lease,
+                root,
+                base,
+                incoming,
+                work_budget,
+                work_performed,
+                |loan| {
+                    callback(loan.map(|term| ProcessGraphCopyCommitLoan {
+                        term,
+                        committed_allocation_words,
+                        binary_vheap_policy,
+                    }))
+                },
+            )
     }
 
     /// Prepare one queued message's on-heap to Fragment conversion in its

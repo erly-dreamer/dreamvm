@@ -1039,41 +1039,52 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                     };
                     let mut copy_debit = None;
+                    let work_budget = task.interp.resident_detach_work_allowance();
+                    let mut work_performed = 0;
                     match self.prepare_running_process_bif_postpublication_containment() {
-                        Ok(mut containment) => match self.try_running_same_owner_alias_copy(
-                            &mut containment,
-                            heap_scope,
-                            route,
-                            &alias,
-                            priority,
-                            message,
-                            task.interp.stack_words,
-                            &mut copy_debit,
-                        ) {
-                            Ok(route) => crate::task::PendingResidentSendDestination::LocalAlias {
-                                alias,
+                        Ok(mut containment) => {
+                            let attempt = self.try_running_same_owner_alias_copy(
+                                &mut containment,
+                                heap_scope,
                                 route,
+                                &alias,
                                 priority,
-                                roots,
-                            },
-                            Err(()) => {
-                                let Some(copy_debit) = copy_debit else {
-                                    return Err(self.finish_selected_beam_send_postpublication(
+                                message,
+                                task.interp.stack_words,
+                                work_budget,
+                                &mut work_performed,
+                                &mut copy_debit,
+                            );
+                            task.interp.charge_resident_detach_work(work_performed);
+                            match attempt {
+                                Ok(route) => {
+                                    crate::task::PendingResidentSendDestination::LocalAlias {
+                                        alias,
+                                        route,
+                                        priority,
+                                        roots,
+                                    }
+                                }
+                                Err(()) => {
+                                    let Some(copy_debit) = copy_debit else {
+                                        return Err(self
+                                            .finish_selected_beam_send_postpublication(
+                                                task,
+                                                heap_scope,
+                                                containment,
+                                            ));
+                                    };
+                                    task.interp.settle_selected_send_copy(&request, copy_debit);
+                                    return Err(self.finish_selected_beam_send_after_publication(
                                         task,
                                         heap_scope,
+                                        request,
+                                        result,
                                         containment,
                                     ));
-                                };
-                                task.interp.settle_selected_send_copy(&request, copy_debit);
-                                return Err(self.finish_selected_beam_send_after_publication(
-                                    task,
-                                    heap_scope,
-                                    request,
-                                    result,
-                                    containment,
-                                ));
+                                }
                             }
-                        },
+                        }
                         Err(_) => crate::task::PendingResidentSendDestination::LocalAlias {
                             alias,
                             route,
