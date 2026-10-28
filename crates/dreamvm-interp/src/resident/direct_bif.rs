@@ -1132,6 +1132,8 @@ impl ProcessImpl {
                 resident_ets_fold: None,
                 debugger_saved_x: None,
                 native_caller: None,
+                #[cfg(feature = "scoped-transaction-jit")]
+                transaction_caller: false,
             });
         }
         let mut reference = reference;
@@ -1253,6 +1255,8 @@ impl ProcessImpl {
                 retained_y_ceiling: 0,
                 debugger_saved_x: None,
                 native_caller: None,
+                #[cfg(feature = "scoped-transaction-jit")]
+                transaction_caller: false,
             });
         } else if let Some(frame) = self
             .call_stack
@@ -1361,6 +1365,8 @@ impl ProcessImpl {
                 retained_y_ceiling: 0,
                 debugger_saved_x: None,
                 native_caller: None,
+                #[cfg(feature = "scoped-transaction-jit")]
+                transaction_caller: false,
             });
         } else if let Some(frame) = self
             .call_stack

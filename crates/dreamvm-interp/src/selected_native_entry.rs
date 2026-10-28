@@ -1773,6 +1773,8 @@ impl Dispatcher<'_, '_, '_> {
             retained_y_ceiling: 0,
             debugger_saved_x: None,
             native_caller: Some(attachment),
+            #[cfg(feature = "scoped-transaction-jit")]
+            transaction_caller: false,
         });
         self.process.ip = child.entry_ip;
         self.slot_steps = child.slot_steps;
@@ -3779,6 +3781,8 @@ impl NativeLocalCallLoan<'_, '_> {
                 retained_y_ceiling: 0,
                 debugger_saved_x: None,
                 native_caller: None,
+                #[cfg(feature = "scoped-transaction-jit")]
+                transaction_caller: false,
             });
         }
         for (index, word) in y
@@ -6094,6 +6098,8 @@ mod retained_bank_root_tests {
             retained_y_ceiling: 0,
             debugger_saved_x: None,
             native_caller: Some(attachment()),
+            #[cfg(feature = "scoped-transaction-jit")]
+            transaction_caller: false,
         });
         process.native_local_call.retained_call_frames = 2;
         let lifecycle = InterpreterExecutionRootLifecycle::Running {

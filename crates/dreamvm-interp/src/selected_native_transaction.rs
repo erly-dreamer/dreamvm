@@ -540,6 +540,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         }
         let mut ip = self.dispatcher.process.ip;
         let mut fcalls = after;
+        let caller_depth = self.dispatcher.process.call_stack.len();
         self.dispatcher.process.gates.expire_debugger_x_context();
         let result = operation.invoke(
             self.dispatcher,
@@ -549,6 +550,19 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             &mut fcalls,
             before,
         )?;
+        if matches!(
+            instruction,
+            Instruction::Call { .. }
+                | Instruction::CallExt { .. }
+                | Instruction::CallFun { .. }
+                | Instruction::CallFun2 { .. }
+        ) && let Some(return_ip) = site.source.offset.index().checked_add(1)
+            && let Some(frame) = self.dispatcher.process.call_stack.get_mut(caller_depth)
+            && frame.return_ip == return_ip
+            && frame.native_caller.is_none()
+        {
+            frame.transaction_caller = true;
+        }
         self.dispatcher.slot_steps = steps;
         let outcome = self.dispatcher.finish_original_instruction(
             result, &owner, ip, fcalls, before, cost, steps, false, false, false, None,

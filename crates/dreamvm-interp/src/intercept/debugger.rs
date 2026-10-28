@@ -173,6 +173,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             return_attachment: None,
             resident_ets_fold: None,
             native_caller: None,
+            #[cfg(feature = "scoped-transaction-jit")]
+            transaction_caller: false,
             retained_y_ceiling: 0,
             debugger_saved_x: Some(DebuggerSavedX {
                 start,
@@ -707,6 +709,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 retained_y_ceiling: 0,
                 debugger_saved_x: None,
                 native_caller: None,
+                #[cfg(feature = "scoped-transaction-jit")]
+                transaction_caller: false,
             });
             self.process.ip = entry_ip;
             self.process.x_regs[0] = target_module;

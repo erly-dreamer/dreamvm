@@ -2326,6 +2326,9 @@ pub struct ReturnFrame {
     debugger_saved_x: Option<DebuggerSavedX>,
     /// Original selected caller control and, when retained, its sole typed bank.
     native_caller: Option<selected_native_entry::NativeExternalCallerAttachmentBox>,
+    /// The original caller may offer a fresh transaction entry after return.
+    #[cfg(feature = "scoped-transaction-jit")]
+    transaction_caller: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -9235,6 +9238,9 @@ pub struct Dispatcher<'a, 'ctx, 'term_scope> {
     /// Source instructions already dispatched in this retained scheduler slot.
     /// Updated only at a selected native-entry handoff or callback.
     slot_steps: u32,
+    /// A completed hinted frame, kept only through this Dispatcher's postlude.
+    #[cfg(feature = "scoped-transaction-jit")]
+    transaction_return_hint: Option<usize>,
     /// One exact persistent-term holder may finish before a retained literal
     /// release's signal prefix. This per-slot proof never outlives Dispatcher.
     persistent_term_release_dependency: Option<core::num::NonZeroU64>,
@@ -9516,6 +9522,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             proc_ctx,
             preemptible: true,
             slot_steps: 0,
+            #[cfg(feature = "scoped-transaction-jit")]
+            transaction_return_hint: None,
             persistent_term_release_dependency: None,
             #[cfg(test)]
             test_inline_stateless_bif_invocations: 0,
@@ -11334,6 +11342,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 retained_y_ceiling: 0,
                 debugger_saved_x: None,
                 native_caller: None,
+                #[cfg(feature = "scoped-transaction-jit")]
+                transaction_caller: false,
             });
         }
         self.process.ip = entry_ip;
@@ -11405,6 +11415,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 retained_y_ceiling: 0,
                 debugger_saved_x: None,
                 native_caller: None,
+                #[cfg(feature = "scoped-transaction-jit")]
+                transaction_caller: false,
             });
         }
         self.process.ip = entry_ip;
@@ -11774,6 +11786,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     retained_y_ceiling: 0,
                     debugger_saved_x: None,
                     native_caller: None,
+                    #[cfg(feature = "scoped-transaction-jit")]
+                    transaction_caller: false,
                 });
             }
             self.process.ip = ip;
@@ -11904,6 +11918,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     retained_y_ceiling: 0,
                     debugger_saved_x: None,
                     native_caller: None,
+                    #[cfg(feature = "scoped-transaction-jit")]
+                    transaction_caller: false,
                 });
             }
             self.process.ip = ip;
@@ -13458,6 +13474,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     /// return
     /// Opcode helper for [`Instruction::Return`].
     fn op_return(&mut self) -> Result<DispatchStep, InterpError> {
+        #[cfg(feature = "scoped-transaction-jit")]
+        let mut transaction_return_hint = None;
         if let Some(bank) = self
             .process
             .call_stack
@@ -13558,6 +13576,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
 
                     return self.op_return();
                 }
+                #[cfg(feature = "scoped-transaction-jit")]
+                if frame.transaction_caller {
+                    transaction_return_hint = frame.return_ip.checked_sub(1);
+                }
                 // Per-Return trace (companion to `tail_return`). The tail trace
                 // fires from `tail_return_step` (BIF-tail-pop, call_ext_only
                 // post-handle); this fires from the regular `Return` opcode
@@ -13654,6 +13676,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             return Ok(DispatchStep::Yield {
                 resume_ip: self.process.ip,
             });
+        }
+        #[cfg(feature = "scoped-transaction-jit")]
+        {
+            self.transaction_return_hint = transaction_return_hint;
         }
         Ok(DispatchStep::Continue)
     }
@@ -15115,6 +15141,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 retained_y_ceiling: 0,
                 debugger_saved_x: None,
                 native_caller: None,
+                #[cfg(feature = "scoped-transaction-jit")]
+                transaction_caller: false,
             });
         }
         *self.process.gates.selected_completed_call_trace_entry_mut() =
@@ -15185,6 +15213,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             retained_y_ceiling: 0,
             debugger_saved_x: None,
             native_caller: None,
+            #[cfg(feature = "scoped-transaction-jit")]
+            transaction_caller: false,
         });
         self.process.ip = target_ip;
         if self.stop_at_admitted_local_entry(
@@ -16981,6 +17011,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 retained_y_ceiling: 0,
                 debugger_saved_x: None,
                 native_caller: None,
+                #[cfg(feature = "scoped-transaction-jit")]
+                transaction_caller: false,
             });
         }
         self.process.ip = entry_ip;
@@ -17104,6 +17136,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 retained_y_ceiling: 0,
                 debugger_saved_x: None,
                 native_caller: None,
+                #[cfg(feature = "scoped-transaction-jit")]
+                transaction_caller: false,
             });
         }
         self.process.ip = entry_ip;
@@ -22674,6 +22708,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         native_caller,
                         #[cfg(not(feature = "scoped-term-control-jit"))]
                         native_caller: None,
+                        #[cfg(feature = "scoped-transaction-jit")]
+                        transaction_caller: false,
                     });
                 }
                 self.process.ip = entry_ip;
@@ -22859,6 +22895,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 retained_y_ceiling: 0,
                 debugger_saved_x: None,
                 native_caller: None,
+                #[cfg(feature = "scoped-transaction-jit")]
+                transaction_caller: false,
             });
         }
         self.process.ip = entry_ip;
@@ -22977,6 +23015,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             retained_y_ceiling: 0,
             debugger_saved_x: None,
             native_caller: None,
+            #[cfg(feature = "scoped-transaction-jit")]
+            transaction_caller: false,
         });
     }
 
@@ -23081,6 +23121,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             retained_y_ceiling: 0,
                             debugger_saved_x: None,
                             native_caller: None,
+                            #[cfg(feature = "scoped-transaction-jit")]
+                            transaction_caller: false,
                         });
                         self.process.ip = entry_ip;
                         self.finish_resolved_beam_entry(*arity, entry_ip, None)

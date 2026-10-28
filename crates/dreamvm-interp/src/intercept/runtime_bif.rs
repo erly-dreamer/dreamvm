@@ -714,6 +714,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     retained_y_ceiling: 0,
                     debugger_saved_x: None,
                     native_caller: None,
+                    #[cfg(feature = "scoped-transaction-jit")]
+                    transaction_caller: false,
                 });
             }
             self.process.ip = entry_ip;

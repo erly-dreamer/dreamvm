@@ -1951,6 +1951,8 @@ fn catch_y_ceiling_tracks_nonmonotonic_push_pop_and_clear() {
         retained_y_ceiling: 0,
         debugger_saved_x: None,
         native_caller: None,
+        #[cfg(feature = "scoped-transaction-jit")]
+        transaction_caller: false,
     });
     let module = activated_empty_test_module(
         "catch_y_ceiling_cursor_test",
@@ -4765,6 +4767,8 @@ fn selected_pdict_tail_replay_restores_the_exact_caller_owner() {
         retained_y_ceiling: 0,
         debugger_saved_x: None,
         native_caller: None,
+        #[cfg(feature = "scoped-transaction-jit")]
+        transaction_caller: false,
     });
 
     let error = dispatch_pdict_with_retirement(&mut process, &caller, &bifs)
@@ -11310,6 +11314,8 @@ fn deep_recursion_call_stack_counters_and_scrub_o1() {
             retained_y_ceiling: 0,
             debugger_saved_x: None,
             native_caller: None,
+            #[cfg(feature = "scoped-transaction-jit")]
+            transaction_caller: false,
         });
     }
     assert_eq!(process.call_stack.len(), depth);
@@ -11356,6 +11362,8 @@ fn native_caller_and_trace_counters_sync() {
         retained_y_ceiling: 0,
         debugger_saved_x: None,
         native_caller: Some(attachment_no_bank),
+        #[cfg(feature = "scoped-transaction-jit")]
+        transaction_caller: false,
     });
 
     assert_eq!(process.native_local_call.retained_stack_caller_banks, 0);
@@ -11385,6 +11393,8 @@ fn native_caller_and_trace_counters_sync() {
         retained_y_ceiling: 0,
         debugger_saved_x: None,
         native_caller: Some(attachment_with_bank),
+        #[cfg(feature = "scoped-transaction-jit")]
+        transaction_caller: false,
     });
 
     assert_eq!(process.native_local_call.retained_stack_caller_banks, 1);
@@ -11416,6 +11426,8 @@ fn native_caller_and_trace_counters_sync() {
         retained_y_ceiling: 0,
         debugger_saved_x: None,
         native_caller: None,
+        #[cfg(feature = "scoped-transaction-jit")]
+        transaction_caller: false,
     });
 
     assert_eq!(process.native_local_call.native_return_trace_frames, 1);
@@ -11448,6 +11460,8 @@ fn await_return_attachment_pays_only_the_committed_return() {
             resident_ets_fold: None,
             debugger_saved_x: None,
             native_caller: None,
+            #[cfg(feature = "scoped-transaction-jit")]
+            transaction_caller: false,
         };
         process.push_return_frame(frame());
         assert_eq!(process.native_local_call.native_return_trace_frames, 0);
