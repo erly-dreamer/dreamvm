@@ -28,7 +28,44 @@ impl TransactionSourceCosts {
         module: &DreamModule,
         plan: &TransactionPlan,
         bif_table: &BifTable,
+        max_metadata_bytes: u64,
     ) -> Result<Self, TransactionPlanRejection> {
+        let calls = plan
+            .sites()
+            .iter()
+            .filter(|site| {
+                matches!(
+                    site.kind,
+                    dreamvm_native_statepoint::TransactionSiteKind::Frontier(
+                        dreamvm_native_statepoint::TransactionFrontier::Call
+                            | dreamvm_native_statepoint::TransactionFrontier::CallExt
+                            | dreamvm_native_statepoint::TransactionFrontier::CallFun
+                            | dreamvm_native_statepoint::TransactionFrontier::CallFun2
+                    )
+                )
+            })
+            .count();
+        let per_site =
+            core::mem::size_of::<Option<dreamvm_native_statepoint::InitializedIntegerWords>>()
+                .checked_add(core::mem::size_of::<
+                    Option<dreamvm_native_statepoint::TransactionSiteKind>,
+                >())
+                .ok_or(TransactionPlanRejection::Storage)?;
+        let prospective = plan
+            .sites()
+            .len()
+            .checked_mul(calls)
+            .and_then(|cells| cells.checked_mul(per_site))
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    calls.checked_mul(core::mem::size_of::<TransactionReturnCertificate>())?,
+                )
+            })
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(TransactionPlanRejection::Storage)?;
+        if prospective > max_metadata_bytes {
+            return Err(TransactionPlanRejection::Storage);
+        }
         let binding = plan
             .execution()
             .bind(module)
@@ -45,22 +82,7 @@ impl TransactionSourceCosts {
         let mut jumps = Vec::new();
         let mut return_paths = Vec::new();
         return_paths
-            .try_reserve_exact(
-                plan.sites()
-                    .iter()
-                    .filter(|site| {
-                        matches!(
-                            site.kind,
-                            dreamvm_native_statepoint::TransactionSiteKind::Frontier(
-                                dreamvm_native_statepoint::TransactionFrontier::Call
-                                    | dreamvm_native_statepoint::TransactionFrontier::CallExt
-                                    | dreamvm_native_statepoint::TransactionFrontier::CallFun
-                                    | dreamvm_native_statepoint::TransactionFrontier::CallFun2
-                            )
-                        )
-                    })
-                    .count(),
-            )
+            .try_reserve_exact(calls)
             .map_err(|_| TransactionPlanRejection::Storage)?;
         scalar
             .try_reserve_exact(plan.sites().len())

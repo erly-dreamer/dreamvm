@@ -54,11 +54,12 @@ impl PreparedTransactionTextArtifactBuild {
         head: &FunctionIr,
         bif_table: &BifTable,
         mut runtime: RuntimeIdentity,
+        max_metadata_bytes: u64,
     ) -> Result<Self, TransactionTextProviderError> {
         use TransactionTextProviderError as Error;
         let plan = prepare_transaction_plan(module, head).map_err(|_| Error::Source)?;
-        let costs =
-            TransactionSourceCosts::join(module, &plan, bif_table).map_err(|_| Error::Source)?;
+        let costs = TransactionSourceCosts::join(module, &plan, bif_table, max_metadata_bytes)
+            .map_err(|_| Error::Source)?;
         runtime.helper_abi = dreamvm_native_code::helper_abi_fingerprint();
         runtime.bif_abi =
             crate::static_catalog::static_bif_abi_fingerprint(bif_table).map_err(|_| Error::Key)?;
@@ -268,6 +269,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn return_proofs_refuse_before_exceeding_metadata_envelope() {
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("fib"))
+            .expect("committed pinned BEAM fixture");
+        let module = dreamvm_ir::lower(&beam, &bifs).expect("real source lowers");
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.arity == 1
+                    && module
+                        .atom(function.name)
+                        .is_some_and(|name| name.as_str() == "fib")
+            })
+            .expect("real recursive function");
+        let plan = prepare_transaction_plan(&module, function).expect("real transaction plan");
+        assert!(matches!(
+            TransactionSourceCosts::join(&module, &plan, &bifs, 0),
+            Err(dreamvm_native_statepoint::TransactionPlanRejection::Storage)
+        ));
+    }
+
+    #[test]
     fn real_counter_emits_closed_transaction_and_seals_bytes() {
         let _ = dreamvm_bif_erlang::process::selected_process_bif_link_anchor();
         let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
@@ -296,9 +321,14 @@ mod tests {
             bif_abi: crate::static_catalog::static_bif_abi_fingerprint(&bifs)
                 .expect("real BIF ABI"),
         };
-        let prepared =
-            PreparedTransactionTextArtifactBuild::prepare(&module, function, &bifs, runtime)
-                .expect("source and provider preparation");
+        let prepared = PreparedTransactionTextArtifactBuild::prepare(
+            &module,
+            function,
+            &bifs,
+            runtime,
+            u64::MAX,
+        )
+        .expect("source and provider preparation");
         assert!(
             prepared
                 .plan

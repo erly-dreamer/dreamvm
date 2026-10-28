@@ -2513,7 +2513,7 @@ impl NativeCodeService {
         if head.arity != arity || module.label_offsets.get(&head.entry) != Some(&entry_ip) {
             return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
         }
-        let prepared = match crate::compiler::transaction_text_provider::PreparedTransactionTextArtifactBuild::prepare(module, head, bifs, self.inner.plan.runtime().clone()) {
+        let prepared = match crate::compiler::transaction_text_provider::PreparedTransactionTextArtifactBuild::prepare(module, head, bifs, self.inner.plan.runtime().clone(), declaration.metadata_bytes().get()) {
             Ok(prepared) => prepared,
             Err(_) => return NativeTextRequest::Bypass(NativeTextTerminal::BackendRejected),
         };
