@@ -154,4 +154,4 @@ pub(crate) mod integer_machine_child_proof;
 pub(crate) mod integer_text_provider;
 pub(crate) mod term_text_provider;
 #[cfg(feature = "scoped-transaction-jit")]
-mod transaction_text_provider;
+pub(crate) mod transaction_text_provider;

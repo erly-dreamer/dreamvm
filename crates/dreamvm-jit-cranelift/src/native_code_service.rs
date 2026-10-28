@@ -36,9 +36,10 @@ use crate::compiler::integer_text_provider::{
 };
 use dreamvm_native_statepoint::OwnedIntegerRecursionStatepoints;
 
+#[cfg(any(test, feature = "scoped-term-control-jit"))]
+use crate::safe_artifact_loader::load_static_module_artifact_for_store;
 use crate::safe_artifact_loader::{
-    ArtifactAccountingScope, TextArtifact, budget_actuals, load_static_module_artifact_for_store,
-    text_artifact_digest,
+    ArtifactAccountingScope, TextArtifact, budget_actuals, text_artifact_digest,
 };
 #[cfg(test)]
 use crate::text_artifact_observation::TextArtifactAccountingObservation;
@@ -3643,6 +3644,7 @@ fn finish_selected_product(
                 &inner.accounting,
             )
         }
+        #[cfg(feature = "scoped-term-control-jit")]
         SelectedProductProof::None
             if key.dimensions().product
                 != crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT =>
