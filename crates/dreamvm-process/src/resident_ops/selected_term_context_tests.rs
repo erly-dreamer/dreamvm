@@ -1,7 +1,7 @@
 use super::*;
 use core::convert::Infallible;
 use dreamvm_atom_table::AtomTable;
-use dreamvm_term::OwnedTermCohort;
+use dreamvm_term::{OwnedTermCohort, OwnedTermRolePath};
 
 fn install_plan(
     heap: &mut dreamvm_gc::ProcessHeap,
@@ -196,7 +196,11 @@ fn port_send_detach_keeps_command_return_and_trace_roles_in_one_cohort() {
             )
             .expect("one port command starts its bounded detach")
     });
-    assert_eq!(session.root_count(), 6);
+    // The six detach roles and the prepared token each retain a root.
+    assert_eq!(session.root_count(), 7);
+    let mut visited_roots = 0;
+    session.visit_roots_mut(|_| visited_roots += 1);
+    assert_eq!(visited_roots, 7);
     let mut ready = false;
     for _ in 0..512 {
         let progress = heap.with_term_scope(|mut scope| {
@@ -234,11 +238,41 @@ fn port_send_detach_keeps_command_return_and_trace_roles_in_one_cohort() {
         Some(73)
     );
     assert_eq!(ordinary.len(), 2);
-    let (seq_message, _seq_token) = seq.expect("the live token emits one SEND source");
+    let (seq_message, seq_token) = seq.expect("the live token emits one SEND source");
+    let (label, _) = seq_token.into_parts();
+    assert_eq!(label.as_portable_small(), Some(29));
     let mut message_roles = Vec::with_capacity(4);
     message_roles.push(message_return.expect("send/2 retains its exact message"));
     message_roles.extend(ordinary);
     message_roles.push(seq_message);
+    for role in &message_roles {
+        let fields = role
+            .clone()
+            .select_same_backing_roles(
+                vec![
+                    OwnedTermRolePath::root().tuple_field(0).unwrap(),
+                    OwnedTermRolePath::root()
+                        .tuple_field(1)
+                        .unwrap()
+                        .tuple_field(0)
+                        .unwrap(),
+                    OwnedTermRolePath::root()
+                        .tuple_field(1)
+                        .unwrap()
+                        .tuple_field(1)
+                        .unwrap(),
+                ]
+                .into_boxed_slice(),
+            )
+            .expect("every message role retains the command tuple")
+            .into_roles();
+        assert_eq!(fields[0].as_portable_small(), Some(11));
+        assert_eq!(
+            fields[1].as_portable_atom().map(|atom| atom.as_str()),
+            Some("command")
+        );
+        assert_eq!(fields[2].as_portable_small(), Some(73));
+    }
     assert_eq!(
         OwnedTermCohort::new(message_roles)
             .expect("all whole-message roles share one immutable backing")

@@ -203,10 +203,11 @@ per-PID authority; the non-PID owner remains separate.
   entries. No host-global counter is permitted, and stable-handle representation
   must not add shared access to same-owner send or execution. Exact segment and
   handle layouts remain open to the density packet. On 64-bit Linux the current
-  production `ArrivalCell` value is 72 bytes at 8-byte alignment, excluding its
-  `Arc` allocation and hash-map storage. The selected shadow cell is 128 bytes
-  at 64-byte alignment and models different complete target authority. Neither
-  partial number replaces the 10K/100K allocator and RSS density packet.
+  production `ArrivalCell` value is 80 bytes at 8-byte alignment, including its
+  mailbox mode but excluding its `Arc` allocation and hash-map storage. The
+  selected shadow cell is 128 bytes at 64-byte alignment and models different
+  complete target authority. Neither partial number replaces the 10K/100K
+  allocator and RSS density packet.
 - **Evidence:** `pid_gen.rs`, `process_limit.rs`, and the spawn/install functions
   above; [scheduler migration](../scheduler/scheduler-migration.md), section
   "Shadow PID-directory and resident-layout selection";

@@ -2423,7 +2423,7 @@ mod tests {
         assert_eq!(pinned.dead_cell_pins(), 2);
         assert_eq!(pinned.admitted_processes(), 0);
         if cfg!(all(target_os = "linux", target_pointer_width = "64")) {
-            assert_eq!(pinned.arrival_cell_bytes(), 72);
+            assert_eq!(pinned.arrival_cell_bytes(), 80);
             assert_eq!(pinned.publication_entry_bytes(), 16);
         } else {
             assert!(pinned.arrival_cell_bytes() <= 128);

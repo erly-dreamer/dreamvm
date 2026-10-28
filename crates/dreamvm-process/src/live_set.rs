@@ -2969,7 +2969,7 @@ mod tests {
         let entry_alignment = std::mem::align_of::<PublicationEntry>();
         if cfg!(all(target_os = "linux", target_pointer_width = "64")) {
             assert_eq!(
-                cell_bytes, 72,
+                cell_bytes, 80,
                 "update the documented production measurement"
             );
             assert_eq!(cell_alignment, 8);
