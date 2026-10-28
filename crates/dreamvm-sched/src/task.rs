@@ -78,6 +78,11 @@ impl ResidentMaterializationSeat {
         self.0.first_mut().and_then(Option::as_mut)
     }
     pub(crate) fn take(&mut self) -> Option<PendingResidentMaterialization> {
+        // The admitted seat commonly stays empty between materializations.
+        // Check its tag before moving the large pending value out of the seat.
+        if self.is_none() {
+            return None;
+        }
         self.0.first_mut().and_then(Option::take)
     }
     pub(crate) fn replace(
