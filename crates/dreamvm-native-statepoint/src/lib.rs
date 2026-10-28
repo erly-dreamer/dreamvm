@@ -70,7 +70,7 @@ pub use term_control::{
 };
 pub use transaction::{
     TransactionFrontier, TransactionPlan, TransactionPlanRejection, TransactionSite,
-    TransactionSiteKind, prepare_transaction_plan,
+    TransactionSiteKind, TransactionSuccessor, prepare_transaction_plan,
 };
 
 #[cfg(test)]

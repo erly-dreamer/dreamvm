@@ -12,7 +12,17 @@ pub(crate) fn term_control_execution_fingerprint(
     use sha2::{Digest, Sha256};
     let mut encoding = CanonicalIntegerEncoding(Sha256::new());
     encoding.0.update(b"DREAM.term-control.execution.v1\0");
-    encoding.execution_with_term_consumption(execution, true)?;
+    encoding.execution_with_term_consumption(execution, true, false)?;
+    Ok(encoding.0.finalize().into())
+}
+
+pub(crate) fn transaction_execution_fingerprint(
+    execution: &CompilerExecutionIr,
+) -> Result<[u8; 32], IntegerRecursionBeforeInstructionRejection> {
+    use sha2::{Digest, Sha256};
+    let mut encoding = CanonicalIntegerEncoding(Sha256::new());
+    encoding.0.update(b"DREAM.transaction.execution.v1\0");
+    encoding.execution_with_term_consumption(execution, true, true)?;
     Ok(encoding.0.finalize().into())
 }
 
@@ -71,12 +81,13 @@ impl CanonicalIntegerEncoding {
         &mut self,
         execution: &CompilerExecutionIr,
     ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
-        self.execution_with_term_consumption(execution, false)
+        self.execution_with_term_consumption(execution, false, false)
     }
     fn execution_with_term_consumption(
         &mut self,
         execution: &CompilerExecutionIr,
         term_consumption: bool,
+        transaction: bool,
     ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
         use dreamvm_ir::*;
         self.source(InstructionSource {
@@ -133,10 +144,10 @@ impl CanonicalIntegerEncoding {
                 InstructionReachability::Reachable(state) => {
                     self.word(1);
                     self.frame(state.frame);
-                    if state.active_handler.is_some() {
+                    if !transaction && state.active_handler.is_some() {
                         return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
                     }
-                    self.word(0);
+                    self.handler(state.active_handler)?;
                 }
                 InstructionReachability::ProofDependent { .. } => {
                     return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
@@ -153,13 +164,13 @@ impl CanonicalIntegerEncoding {
             }
             self.length(node.effects().len())?;
             for effect in node.effects() {
-                self.subsite(effect.subsite)?;
-                self.effect(effect.kind, term_consumption)?;
+                self.subsite_mode(effect.subsite, transaction)?;
+                self.effect(effect.kind, term_consumption, transaction)?;
             }
             self.length(node.statepoints().len())?;
             for point in node.statepoints() {
                 self.source(point.source)?;
-                self.subsite(point.subsite)?;
+                self.subsite_mode(point.subsite, transaction)?;
                 self.word(match point.reason {
                     StatepointReason::GarbageCollection => 1,
                     StatepointReason::Call => 2,
@@ -182,26 +193,28 @@ impl CanonicalIntegerEncoding {
             }
             self.length(node.actions().len())?;
             for action in node.actions() {
-                self.action(action, term_consumption)?;
+                self.action_mode(action, term_consumption, transaction)?;
             }
             self.length(node.internal_subsites().len())?;
             for facts in node.internal_subsites() {
-                if !matches!(
-                    facts.site().subsite(),
-                    InstructionSubsite::BsMatchCommand(_)
-                ) {
+                if !transaction
+                    && !matches!(
+                        facts.site().subsite(),
+                        InstructionSubsite::BsMatchCommand(_)
+                    )
+                {
                     return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
                 }
                 self.source(facts.site().source())?;
-                self.subsite(facts.site().subsite())?;
+                self.subsite_mode(facts.site().subsite(), transaction)?;
                 self.frame(facts.pre_state().frame);
-                if facts.pre_state().active_handler.is_some() {
+                if !transaction && facts.pre_state().active_handler.is_some() {
                     return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
                 }
-                self.word(0);
+                self.handler(facts.pre_state().active_handler)?;
                 self.length(facts.actions().len())?;
                 for action in facts.actions() {
-                    self.action(action, term_consumption)?;
+                    self.action_mode(action, term_consumption, transaction)?;
                 }
             }
         }
@@ -226,9 +239,27 @@ impl CanonicalIntegerEncoding {
             }
         }
     }
-    fn subsite(
+    fn handler(
+        &mut self,
+        handler: Option<dreamvm_ir::HandlerState>,
+    ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
+        let Some(handler) = handler else {
+            self.word(0);
+            return Ok(());
+        };
+        self.word(match handler.kind {
+            dreamvm_ir::HandlerKind::Catch => 1,
+            dreamvm_ir::HandlerKind::Try => 2,
+        });
+        self.length(handler.target.index())?;
+        self.word(u64::from(handler.tag));
+        self.frame(handler.restore_frame);
+        Ok(())
+    }
+    fn subsite_mode(
         &mut self,
         subsite: dreamvm_ir::InstructionSubsite,
+        transaction: bool,
     ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
         match subsite {
             dreamvm_ir::InstructionSubsite::Instruction => {
@@ -238,6 +269,14 @@ impl CanonicalIntegerEncoding {
             dreamvm_ir::InstructionSubsite::BsMatchCommand(command) => {
                 self.word(1);
                 self.word(u64::from(command));
+                Ok(())
+            }
+            dreamvm_ir::InstructionSubsite::CatchEndStacktrace if transaction => {
+                self.word(2);
+                Ok(())
+            }
+            dreamvm_ir::InstructionSubsite::CatchEndExitTuple if transaction => {
+                self.word(3);
                 Ok(())
             }
             dreamvm_ir::InstructionSubsite::CatchEndStacktrace
@@ -250,6 +289,7 @@ impl CanonicalIntegerEncoding {
         &mut self,
         effect: dreamvm_ir::SemanticEffectKind,
         term_consumption: bool,
+        transaction: bool,
     ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
         use dreamvm_ir::*;
         match effect {
@@ -299,6 +339,12 @@ impl CanonicalIntegerEncoding {
                 self.word(match kind {
                     HeapValueKind::Tuple => 1,
                     HeapValueKind::Map => 2,
+                    HeapValueKind::Cons if transaction => 3,
+                    HeapValueKind::NativeRecord if transaction => 4,
+                    HeapValueKind::Binary if transaction => 5,
+                    HeapValueKind::Closure if transaction => 6,
+                    HeapValueKind::Float if transaction => 7,
+                    HeapValueKind::Stacktrace if transaction => 8,
                     HeapValueKind::Cons
                     | HeapValueKind::NativeRecord
                     | HeapValueKind::Binary
@@ -325,6 +371,28 @@ impl CanonicalIntegerEncoding {
                 self.word(u64::from(words));
                 self.word(u64::from(remaining));
             }
+            SemanticEffectKind::Handler(effect) if transaction => {
+                self.word(11);
+                let (kind, family, tag) = match effect {
+                    HandlerEffect::Install { kind, tag } => (1, kind, tag),
+                    HandlerEffect::Consume { kind, tag } => (2, kind, tag),
+                };
+                self.word(kind);
+                self.word(match family {
+                    HandlerKind::Catch => 1,
+                    HandlerKind::Try => 2,
+                });
+                self.word(u64::from(tag));
+            }
+            SemanticEffectKind::ReceiveMarker(effect) if transaction => {
+                self.word(12);
+                self.word(match effect {
+                    ReceiveMarkerEffect::Reserve => 1,
+                    ReceiveMarkerEffect::Bind => 2,
+                    ReceiveMarkerEffect::Clear => 3,
+                    ReceiveMarkerEffect::Use => 4,
+                });
+            }
             SemanticEffectKind::SendCommit if term_consumption => self.word(8),
             SemanticEffectKind::Suspend if term_consumption => self.word(9),
             SemanticEffectKind::Frame(FrameEffect::Trim { .. })
@@ -341,6 +409,7 @@ impl CanonicalIntegerEncoding {
     fn target(
         &mut self,
         target: &dreamvm_ir::CallTarget,
+        transaction: bool,
     ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
         use dreamvm_ir::CallTarget;
         match target {
@@ -361,6 +430,14 @@ impl CanonicalIntegerEncoding {
                 self.bytes(target.function.as_str().as_bytes())?;
                 self.word(u64::from(target.arity));
             }
+            CallTarget::Fun { arity } if transaction => {
+                self.word(4);
+                self.word(u64::from(*arity));
+            }
+            CallTarget::Apply { arity } if transaction => {
+                self.word(5);
+                self.word(u64::from(*arity));
+            }
             CallTarget::Fun { .. } | CallTarget::Apply { .. } => {
                 return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
             }
@@ -372,13 +449,21 @@ impl CanonicalIntegerEncoding {
         action: &dreamvm_ir::ExecutionAction,
         term_consumption: bool,
     ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
+        self.action_mode(action, term_consumption, false)
+    }
+    fn action_mode(
+        &mut self,
+        action: &dreamvm_ir::ExecutionAction,
+        term_consumption: bool,
+        transaction: bool,
+    ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
         use dreamvm_ir::*;
         self.source(action.source.source())?;
-        self.subsite(action.source.subsite())?;
+        self.subsite_mode(action.source.subsite(), transaction)?;
         self.word(u64::from(action.target.is_some()));
         if let Some(target) = action.target {
             self.source(target.source())?;
-            self.subsite(target.subsite())?;
+            self.subsite_mode(target.subsite(), transaction)?;
         }
         match &action.kind {
             ControlFlowEdgeKind::FallThrough => self.word(1),
@@ -388,11 +473,11 @@ impl CanonicalIntegerEncoding {
             ControlFlowEdgeKind::ExceptionEscape => self.word(5),
             ControlFlowEdgeKind::CallReturn { target } => {
                 self.word(6);
-                self.target(target)?;
+                self.target(target, transaction)?;
             }
             ControlFlowEdgeKind::TailTransfer { target } => {
                 self.word(7);
-                self.target(target)?;
+                self.target(target, transaction)?;
             }
             ControlFlowEdgeKind::SelectCase { index } => {
                 self.word(8);
@@ -410,6 +495,19 @@ impl CanonicalIntegerEncoding {
             } if term_consumption => {
                 self.word(10);
                 self.word(2);
+            }
+            ControlFlowEdgeKind::ExceptionToHandler { kind } if transaction => {
+                self.word(11);
+                self.word(match kind {
+                    HandlerKind::Catch => 1,
+                    HandlerKind::Try => 2,
+                });
+            }
+            ControlFlowEdgeKind::Resume {
+                kind: ResumeKind::Timeout,
+            } if transaction => {
+                self.word(10);
+                self.word(3);
             }
             ControlFlowEdgeKind::ExceptionToHandler { .. }
             | ControlFlowEdgeKind::Resume {
@@ -448,6 +546,11 @@ impl CanonicalIntegerEncoding {
                 self.word(3);
                 self.word(u64::from(*words));
                 self.word(u64::from(*remaining));
+            }
+            FrameTransfer::Restore(restore) if transaction => {
+                self.word(4);
+                self.word(u64::from(restore.source_slots()));
+                self.word(u64::from(restore.restored_slots()));
             }
             FrameTransfer::Trim { .. }
             | FrameTransfer::Restore(_)

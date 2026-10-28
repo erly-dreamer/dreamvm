@@ -31,31 +31,126 @@ pub enum TransactionSiteKind {
 
 /// Typed canonical operations selected by the source producer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
 pub enum TransactionFrontier {
-    /// Frame allocation, deallocation, trim or heap check.
-    Frame,
-    /// Guard, tuple or list observation.
-    Read,
-    /// Tuple or list construction.
-    Build,
-    /// Call, fun call, tail transfer or return.
+    /// Original Allocate operation.
+    Allocate,
+    /// Original AllocateHeap operation.
+    AllocateHeap,
+    /// Original Deallocate operation.
+    Deallocate,
+    /// Original Trim operation.
+    Trim,
+    /// Original TestHeap operation.
+    TestHeap,
+    /// Original IsAtom operation.
+    IsAtom,
+    /// Original IsEqExact operation.
+    IsEqExact,
+    /// Original IsNeExact operation.
+    IsNeExact,
+    /// Original IsGe operation.
+    IsGe,
+    /// Original IsLt operation.
+    IsLt,
+    /// Original IsInteger operation.
+    IsInteger,
+    /// Original IsNil operation.
+    IsNil,
+    /// Original IsNonemptyList operation.
+    IsNonemptyList,
+    /// Original IsPid operation.
+    IsPid,
+    /// Original IsTaggedTuple operation.
+    IsTaggedTuple,
+    /// Original IsTuple operation.
+    IsTuple,
+    /// Original TestArity operation.
+    TestArity,
+    /// Original GetList operation.
+    GetList,
+    /// Original GetTl operation.
+    GetTl,
+    /// Original GetTupleElement operation.
+    GetTupleElement,
+    /// Original SelectVal operation.
+    SelectVal,
+    /// Original SelectTupleArity operation.
+    SelectTupleArity,
+    /// Original PutList operation.
+    PutList,
+    /// Original PutTuple operation.
+    PutTuple,
+    /// Original Call operation.
     Call,
-    /// BIF operation requiring canonical binding and settlement.
-    Bif,
-    /// Literal resolution through its original binding owner.
+    /// Original CallOnly operation.
+    CallOnly,
+    /// Original CallExt operation.
+    CallExt,
+    /// Original CallExtOnly operation.
+    CallExtOnly,
+    /// Original CallFun operation.
+    CallFun,
+    /// Original CallFun2 operation.
+    CallFun2,
+    /// Original CallFunLast operation.
+    CallFunLast,
+    /// Original CallFun2Last operation.
+    CallFun2Last,
+    /// Original Return operation.
+    Return,
+    /// Original Bif0 operation.
+    Bif0,
+    /// Original Bif1 operation.
+    Bif1,
+    /// Original GcBif1 operation.
+    GcBif1,
+    /// Original GcBif3 operation.
+    GcBif3,
+    /// Original MakeFun3 operation.
+    MakeFun3,
+    /// Original LiteralMove operation.
     LiteralMove,
-    /// Closure construction through its canonical owner.
-    MakeFun,
-    /// Message send.
+    /// Original Send operation.
     Send,
-    /// Receive cursor, removal, wait or timeout.
-    Receive,
-    /// Receive marker creation, binding, use or release.
-    ReceiveMarker,
-    /// Catch or try frame operation.
-    Handler,
-    /// Canonical exception construction or propagation.
-    Exception,
+    /// Original LoopRec operation.
+    LoopRec,
+    /// Original LoopRecEnd operation.
+    LoopRecEnd,
+    /// Original RemoveMessage operation.
+    RemoveMessage,
+    /// Original Wait operation.
+    Wait,
+    /// Original WaitTimeout operation.
+    WaitTimeout,
+    /// Original Timeout operation.
+    Timeout,
+    /// Original RecvMarkerReserve operation.
+    RecvMarkerReserve,
+    /// Original RecvMarkerBind operation.
+    RecvMarkerBind,
+    /// Original RecvMarkerClear operation.
+    RecvMarkerClear,
+    /// Original RecvMarkerUse operation.
+    RecvMarkerUse,
+    /// Original Catch operation.
+    Catch,
+    /// Original CatchEnd operation.
+    CatchEnd,
+    /// Original Try operation.
+    Try,
+    /// Original TryCase operation.
+    TryCase,
+    /// Original TryEnd operation.
+    TryEnd,
+    /// Original Badmatch operation.
+    Badmatch,
+    /// Original CaseEnd operation.
+    CaseEnd,
+    /// Original BuildStacktrace operation.
+    BuildStacktrace,
+    /// Original Raise operation.
+    Raise,
 }
 
 /// One original source ordinal and its pre-instruction qualification.
@@ -73,6 +168,14 @@ pub struct TransactionSite {
     pub source_steps: u32,
 }
 
+/// One original ordered control action and its local source ordinal, if any.
+pub struct TransactionSuccessor<'a> {
+    /// Original outcome, transfer and source/target identities.
+    pub action: &'a dreamvm_ir::ExecutionAction,
+    /// Target ordinal for a whole instruction in this function.
+    pub ordinal: Option<u32>,
+}
+
 /// Original function semantic IR and its source-ordered transaction sites.
 pub struct TransactionPlan {
     execution: CompilerExecutionIr,
@@ -80,9 +183,17 @@ pub struct TransactionPlan {
     entry: u32,
     x_extent: usize,
     y_extent: usize,
+    predecessors: Vec<u8>,
+    fingerprint: [u8; 32],
 }
 
 impl TransactionPlan {
+    /// Source and initialization commitment; execution still requires the
+    /// separately joined cost, binding, artifact and runtime authorities.
+    pub fn fingerprint(&self) -> &[u8; 32] {
+        &self.fingerprint
+    }
+
     /// Semantic source and ordered control actions retained by this plan.
     pub fn execution(&self) -> &CompilerExecutionIr {
         &self.execution
@@ -99,6 +210,23 @@ impl TransactionPlan {
     pub fn register_extents(&self) -> (usize, usize) {
         (self.x_extent, self.y_extent)
     }
+    /// Iterate the original ordered outcomes without manufacturing control edges.
+    pub fn successors(&self, ordinal: u32) -> impl Iterator<Item = TransactionSuccessor<'_>> {
+        self.sites
+            .get(ordinal as usize)
+            .and_then(|site| self.execution.instruction(site.source.offset))
+            .into_iter()
+            .flat_map(|node| node.actions())
+            .map(|action| {
+                let ordinal = action.target.and_then(|target| {
+                    (target.subsite() == dreamvm_ir::InstructionSubsite::Instruction)
+                        .then(|| self.ordinal(target.source()))
+                        .flatten()
+                });
+                TransactionSuccessor { action, ordinal }
+            })
+    }
+
     /// Offer an exact proven source point; refusal keeps canonical bytecode.
     pub fn source_entry(&self, source: InstructionSource) -> Option<u32> {
         let ordinal = self.ordinal(source)?;
@@ -111,7 +239,8 @@ impl TransactionPlan {
 
     /// Return a sealed source-ordered transfer prefix starting at this ordinal.
     /// Every included edge is the unique original fallthrough to the next
-    /// source; a branch, handler edge, frontier or cold source ends it.
+    /// source and each following source has one incoming CFG action. A join,
+    /// branch, handler edge, frontier or cold source ends the prefix.
     pub fn pure_prefix(&self, ordinal: u32) -> Option<&[TransactionSite]> {
         use dreamvm_ir::{ControlFlowEdgeKind, InstructionSubsite};
         let start = usize::try_from(ordinal).ok()?;
@@ -124,6 +253,9 @@ impl TransactionPlan {
             let previous = &self.sites[end - 1];
             let next = &self.sites[end];
             if next.kind != TransactionSiteKind::PureTransfer {
+                break;
+            }
+            if self.predecessors[end] != 1 {
                 break;
             }
             let node = self.execution.instruction(previous.source.offset)?;
@@ -209,6 +341,28 @@ pub fn prepare_transaction_plan(
     sites
         .try_reserve_exact(execution.instructions().len())
         .map_err(|_| TransactionPlanRejection::Storage)?;
+    let mut predecessors = Vec::new();
+    predecessors
+        .try_reserve_exact(execution.instructions().len())
+        .map_err(|_| TransactionPlanRejection::Storage)?;
+    predecessors.resize(execution.instructions().len(), 0u8);
+    for action in execution.actions() {
+        let Some(target) = action.target else {
+            continue;
+        };
+        if target.function() != execution.source
+            || target.subsite() != dreamvm_ir::InstructionSubsite::Instruction
+        {
+            continue;
+        }
+        let local = target
+            .offset()
+            .index()
+            .checked_sub(start)
+            .filter(|local| *local < predecessors.len())
+            .ok_or(TransactionPlanRejection::Semantic)?;
+        predecessors[local] = predecessors[local].saturating_add(1).min(2);
+    }
     let mut x_extent = function.arity as usize;
     let mut y_extent = 0usize;
     for node in execution.instructions() {
@@ -216,6 +370,22 @@ pub fn prepare_transaction_plan(
             match register {
                 Register::X(index) => x_extent = x_extent.max(usize::from(*index) + 1),
                 Register::Y(index) => y_extent = y_extent.max(usize::from(*index) + 1),
+            }
+        }
+        for point in node.statepoints() {
+            match &point.roots {
+                dreamvm_ir::StatepointRoots::LiveXPrefix(count) => {
+                    x_extent = x_extent.max(*count as usize);
+                }
+                dreamvm_ir::StatepointRoots::Exact(registers) => {
+                    for register in registers.iter() {
+                        match register {
+                            Register::X(index) => x_extent = x_extent.max(usize::from(*index) + 1),
+                            Register::Y(index) => y_extent = y_extent.max(usize::from(*index) + 1),
+                        }
+                    }
+                }
+                dreamvm_ir::StatepointRoots::BackendDataflow => {}
             }
         }
         let state = match &node.reachability {
@@ -258,12 +428,45 @@ pub fn prepare_transaction_plan(
     }
     drop(binding);
     drop(initialization);
+    use sha2::{Digest, Sha256};
+    let execution_fingerprint =
+        crate::canonical_encoding::transaction_execution_fingerprint(&execution)
+            .map_err(|_| TransactionPlanRejection::Semantic)?;
+    let mut digest = Sha256::new();
+    digest.update(b"DREAM.transaction.plan.v1\0");
+    digest.update(execution_fingerprint);
+    digest.update(entry.to_le_bytes());
+    digest.update((x_extent as u64).to_le_bytes());
+    digest.update((y_extent as u64).to_le_bytes());
+    for site in &sites {
+        digest.update((site.source.offset.index() as u64).to_le_bytes());
+        let (tag, frontier) = match site.kind {
+            TransactionSiteKind::PureTransfer => (1u16, 0),
+            TransactionSiteKind::Control => (2, 0),
+            TransactionSiteKind::ArithmeticCandidate => (3, 0),
+            TransactionSiteKind::Frontier(value) => (4, value as u16),
+            TransactionSiteKind::ColdExit => (5, 0),
+        };
+        digest.update(tag.to_le_bytes());
+        digest.update(frontier.to_le_bytes());
+        digest.update(site.source_steps.to_le_bytes());
+        digest.update(u8::from(site.initialized.is_some()).to_le_bytes());
+        if let Some(words) = site.initialized {
+            let (x, y) = words.banks();
+            for word in x.into_iter().chain(y) {
+                digest.update(word.to_le_bytes());
+            }
+        }
+    }
+    let fingerprint = digest.finalize().into();
     Ok(TransactionPlan {
         execution,
         sites,
         entry,
         x_extent,
         y_extent,
+        predecessors,
+        fingerprint,
     })
 }
 
@@ -282,64 +485,138 @@ fn classify(instruction: &Instruction) -> TransactionSiteKind {
         | Instruction::DebugLine { .. }
         | Instruction::Jump { .. } => K::Control,
         Instruction::Bif2 { .. } | Instruction::GcBif2 { .. } => K::ArithmeticCandidate,
-        Instruction::Allocate { .. }
-        | Instruction::AllocateHeap { .. }
-        | Instruction::Deallocate { .. }
-        | Instruction::Trim { .. }
-        | Instruction::TestHeap { .. } => K::Frontier(F::Frame),
-        Instruction::IsAtom { .. }
-        | Instruction::IsEqExact { .. }
-        | Instruction::IsNeExact { .. }
-        | Instruction::IsGe { .. }
-        | Instruction::IsLt { .. }
-        | Instruction::IsInteger { .. }
-        | Instruction::IsNil { .. }
-        | Instruction::IsNonemptyList { .. }
-        | Instruction::IsPid { .. }
-        | Instruction::IsTaggedTuple { .. }
-        | Instruction::IsTuple { .. }
-        | Instruction::TestArity { .. }
-        | Instruction::GetList { .. }
-        | Instruction::GetTl { .. }
-        | Instruction::GetTupleElement { .. }
-        | Instruction::SelectVal { .. }
-        | Instruction::SelectTupleArity { .. } => K::Frontier(F::Read),
-        Instruction::PutList { .. } | Instruction::PutTuple { .. } => K::Frontier(F::Build),
-        Instruction::Call { .. }
-        | Instruction::CallOnly { .. }
-        | Instruction::CallExt { .. }
-        | Instruction::CallExtOnly { .. }
-        | Instruction::CallFun { .. }
-        | Instruction::CallFun2 { .. }
-        | Instruction::CallFunLast { .. }
-        | Instruction::CallFun2Last { .. }
-        | Instruction::Return => K::Frontier(F::Call),
-        Instruction::Bif0 { .. }
-        | Instruction::Bif1 { .. }
-        | Instruction::GcBif1 { .. }
-        | Instruction::GcBif3 { .. } => K::Frontier(F::Bif),
-        Instruction::MakeFun3(_) => K::Frontier(F::MakeFun),
+        Instruction::Allocate { .. } => K::Frontier(F::Allocate),
+        Instruction::AllocateHeap { .. } => K::Frontier(F::AllocateHeap),
+        Instruction::Deallocate { .. } => K::Frontier(F::Deallocate),
+        Instruction::Trim { .. } => K::Frontier(F::Trim),
+        Instruction::TestHeap { .. } => K::Frontier(F::TestHeap),
+        Instruction::IsAtom { .. } => K::Frontier(F::IsAtom),
+        Instruction::IsEqExact { .. } => K::Frontier(F::IsEqExact),
+        Instruction::IsNeExact { .. } => K::Frontier(F::IsNeExact),
+        Instruction::IsGe { .. } => K::Frontier(F::IsGe),
+        Instruction::IsLt { .. } => K::Frontier(F::IsLt),
+        Instruction::IsInteger { .. } => K::Frontier(F::IsInteger),
+        Instruction::IsNil { .. } => K::Frontier(F::IsNil),
+        Instruction::IsNonemptyList { .. } => K::Frontier(F::IsNonemptyList),
+        Instruction::IsPid { .. } => K::Frontier(F::IsPid),
+        Instruction::IsTaggedTuple { .. } => K::Frontier(F::IsTaggedTuple),
+        Instruction::IsTuple { .. } => K::Frontier(F::IsTuple),
+        Instruction::TestArity { .. } => K::Frontier(F::TestArity),
+        Instruction::GetList { .. } => K::Frontier(F::GetList),
+        Instruction::GetTl { .. } => K::Frontier(F::GetTl),
+        Instruction::GetTupleElement { .. } => K::Frontier(F::GetTupleElement),
+        Instruction::SelectVal { .. } => K::Frontier(F::SelectVal),
+        Instruction::SelectTupleArity { .. } => K::Frontier(F::SelectTupleArity),
+        Instruction::PutList { .. } => K::Frontier(F::PutList),
+        Instruction::PutTuple { .. } => K::Frontier(F::PutTuple),
+        Instruction::Call { .. } => K::Frontier(F::Call),
+        Instruction::CallOnly { .. } => K::Frontier(F::CallOnly),
+        Instruction::CallExt { .. } => K::Frontier(F::CallExt),
+        Instruction::CallExtOnly { .. } => K::Frontier(F::CallExtOnly),
+        Instruction::CallFun { .. } => K::Frontier(F::CallFun),
+        Instruction::CallFun2 { .. } => K::Frontier(F::CallFun2),
+        Instruction::CallFunLast { .. } => K::Frontier(F::CallFunLast),
+        Instruction::CallFun2Last { .. } => K::Frontier(F::CallFun2Last),
+        Instruction::Return => K::Frontier(F::Return),
+        Instruction::Bif0 { .. } => K::Frontier(F::Bif0),
+        Instruction::Bif1 { .. } => K::Frontier(F::Bif1),
+        Instruction::GcBif1 { .. } => K::Frontier(F::GcBif1),
+        Instruction::GcBif3 { .. } => K::Frontier(F::GcBif3),
+        Instruction::MakeFun3(_) => K::Frontier(F::MakeFun3),
         Instruction::Move { .. } => K::Frontier(F::LiteralMove),
         Instruction::Send => K::Frontier(F::Send),
-        Instruction::LoopRec { .. }
-        | Instruction::LoopRecEnd { .. }
-        | Instruction::RemoveMessage
-        | Instruction::Wait { .. }
-        | Instruction::WaitTimeout { .. }
-        | Instruction::Timeout => K::Frontier(F::Receive),
-        Instruction::RecvMarkerReserve { .. }
-        | Instruction::RecvMarkerBind { .. }
-        | Instruction::RecvMarkerClear { .. }
-        | Instruction::RecvMarkerUse { .. } => K::Frontier(F::ReceiveMarker),
-        Instruction::Catch { .. }
-        | Instruction::CatchEnd { .. }
-        | Instruction::Try { .. }
-        | Instruction::TryCase { .. }
-        | Instruction::TryEnd { .. } => K::Frontier(F::Handler),
-        Instruction::Badmatch { .. }
-        | Instruction::CaseEnd { .. }
-        | Instruction::BuildStacktrace
-        | Instruction::Raise { .. } => K::Frontier(F::Exception),
+        Instruction::LoopRec { .. } => K::Frontier(F::LoopRec),
+        Instruction::LoopRecEnd { .. } => K::Frontier(F::LoopRecEnd),
+        Instruction::RemoveMessage => K::Frontier(F::RemoveMessage),
+        Instruction::Wait { .. } => K::Frontier(F::Wait),
+        Instruction::WaitTimeout { .. } => K::Frontier(F::WaitTimeout),
+        Instruction::Timeout => K::Frontier(F::Timeout),
+        Instruction::RecvMarkerReserve { .. } => K::Frontier(F::RecvMarkerReserve),
+        Instruction::RecvMarkerBind { .. } => K::Frontier(F::RecvMarkerBind),
+        Instruction::RecvMarkerClear { .. } => K::Frontier(F::RecvMarkerClear),
+        Instruction::RecvMarkerUse { .. } => K::Frontier(F::RecvMarkerUse),
+        Instruction::Catch { .. } => K::Frontier(F::Catch),
+        Instruction::CatchEnd { .. } => K::Frontier(F::CatchEnd),
+        Instruction::Try { .. } => K::Frontier(F::Try),
+        Instruction::TryCase { .. } => K::Frontier(F::TryCase),
+        Instruction::TryEnd { .. } => K::Frontier(F::TryEnd),
+        Instruction::Badmatch { .. } => K::Frontier(F::Badmatch),
+        Instruction::CaseEnd { .. } => K::Frontier(F::CaseEnd),
+        Instruction::BuildStacktrace => K::Frontier(F::BuildStacktrace),
+        Instruction::Raise { .. } => K::Frontier(F::Raise),
         _ => K::ColdExit,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lower_fixture(name: &str) -> DreamModule {
+        let bifs = dreamvm_bif_erlang::BifTable::new();
+        let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("committed BEAM fixture");
+        dreamvm_ir::lower(&beam, &bifs).expect("validated fixture lowers")
+    }
+
+    fn check_function(module: &DreamModule, name: &str, arity: u32) {
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.arity == arity && module.atom(function.name).unwrap().as_str() == name
+            })
+            .expect("fixture contains the actual transaction function");
+        let plan = prepare_transaction_plan(module, function)
+            .expect("actual function produces a transaction plan");
+        let again = prepare_transaction_plan(module, function).unwrap();
+        assert_eq!(plan.fingerprint(), again.fingerprint());
+        assert_eq!(plan.sites().len(), plan.execution().instructions().len());
+        assert_eq!(
+            plan.source_entry(plan.sites()[plan.entry() as usize].source),
+            Some(plan.entry())
+        );
+        for (ordinal, site) in plan.sites().iter().enumerate() {
+            assert_eq!(plan.ordinal(site.source), Some(ordinal as u32));
+            assert_eq!(site.source_steps, 1);
+            if let Some(prefix) = plan.pure_prefix(ordinal as u32) {
+                assert!(!prefix.is_empty());
+                assert!(
+                    prefix
+                        .iter()
+                        .all(|source| source.kind == TransactionSiteKind::PureTransfer)
+                );
+                for pair in prefix.windows(2) {
+                    let previous = plan.ordinal(pair[0].source).unwrap();
+                    let actions: Vec<_> = plan.successors(previous).collect();
+                    assert_eq!(actions.len(), 1);
+                    assert!(matches!(
+                        actions[0].action.kind,
+                        dreamvm_ir::ControlFlowEdgeKind::FallThrough
+                    ));
+                    assert_eq!(actions[0].ordinal, plan.ordinal(pair[1].source));
+                    assert_eq!(
+                        plan.execution()
+                            .actions()
+                            .filter(|action| action
+                                .target
+                                .is_some_and(|target| target.source() == pair[1].source))
+                            .count(),
+                        1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn real_client_server_and_callback_have_source_bound_plans() {
+        let callback = lower_fixture("native_gen_server_transaction");
+        check_function(&callback, "handle_call", 3);
+        let gen_module = lower_fixture("otp/gen");
+        check_function(&gen_module, "do_call", 4);
+        let server = lower_fixture("otp/gen_server");
+        check_function(&server, "decode_msg", 6);
+        check_function(&server, "handle_msg", 3);
     }
 }

@@ -36,6 +36,10 @@ pub struct InitializedIntegerWords {
 }
 
 impl InitializedIntegerWords {
+    pub(crate) fn banks(&self) -> ([u64; 2], [u64; 2]) {
+        (self.x, self.y)
+    }
+
     /// Whether this register is proven to contain a valid term on every incoming outcome.
     pub fn contains(&self, register: Register) -> bool {
         let (bank, index) = match register {
@@ -195,7 +199,12 @@ pub(crate) fn prove_term_control_initialization_with_facts<'a>(
                 && candidate.arity == function.arity
         })
         .ok_or(IntegerRecursionInitializationRejection::Semantic)?;
-    let states = prove_initialization_dataflow(module, canonical, facts, true, false)?;
+    let states = prove_initialization_dataflow(
+        module,
+        canonical,
+        facts,
+        InitializationProfile::TermControl,
+    )?;
     Ok(BorrowedIntegerRecursionInitialization { execution, states })
 }
 
@@ -216,7 +225,12 @@ pub(crate) fn prove_transaction_initialization_with_facts<'a>(
                 && candidate.arity == function.arity
         })
         .ok_or(IntegerRecursionInitializationRejection::Semantic)?;
-    let states = prove_initialization_dataflow(module, canonical, facts, true, true)?;
+    let states = prove_initialization_dataflow(
+        module,
+        canonical,
+        facts,
+        InitializationProfile::Transaction,
+    )?;
     Ok(BorrowedIntegerRecursionInitialization { execution, states })
 }
 
@@ -237,19 +251,34 @@ fn prove_initialization(
     let facts = module
         .analyze_function(canonical)
         .map_err(|_| IntegerRecursionInitializationRejection::Semantic)?;
-    let states = prove_initialization_dataflow(module, canonical, &facts, term_control, false)?;
+    let states = prove_initialization_dataflow(
+        module,
+        canonical,
+        &facts,
+        if term_control {
+            InitializationProfile::TermControl
+        } else {
+            InitializationProfile::Integer
+        },
+    )?;
     Ok(IntegerRecursionInitialization {
         execution: facts.compiler_execution_ir(),
         states,
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InitializationProfile {
+    Integer,
+    TermControl,
+    Transaction,
+}
+
 fn prove_initialization_dataflow(
     module: &DreamModule,
     function: &FunctionIr,
     facts: &FunctionFacts,
-    term_control: bool,
-    transaction: bool,
+    profile: InitializationProfile,
 ) -> Result<Vec<Option<InitializedIntegerWords>>, IntegerRecursionInitializationRejection> {
     let range = facts.instruction_range();
     let start = range.start.index();
@@ -293,7 +322,7 @@ fn prove_initialization_dataflow(
         let before = states[local].expect("only initialized worklist nodes are queued");
         let source = InstructionOffset::new(start + local);
         let opcode = &module.instructions[source.index()];
-        if !transaction
+        if profile != InitializationProfile::Transaction
             && !(matches!(
                 opcode,
                 Instruction::Label { .. }
@@ -324,7 +353,7 @@ fn prove_initialization_dataflow(
                     | Instruction::BsStartMatch3 { .. }
                     | Instruction::BsStartMatch4 { .. }
                     | Instruction::BsMatch { .. }
-            ) || (term_control
+            ) || (profile != InitializationProfile::Integer
                 && matches!(
                     opcode,
                     Instruction::Trim { .. }
@@ -359,7 +388,9 @@ fn prove_initialization_dataflow(
             // The term clause product stops before this original tail call.
             // Its argument uses are checked against the incoming state by the
             // plan, but no callee or return initialization is inferred here.
-            if term_control && !transaction && matches!(opcode, Instruction::CallOnly { .. }) {
+            if profile == InitializationProfile::TermControl
+                && matches!(opcode, Instruction::CallOnly { .. })
+            {
                 continue;
             }
             let Some(target) = edge.target else {
@@ -385,7 +416,9 @@ fn prove_initialization_dataflow(
                     after.y = [0; 2];
                 }
                 FrameTransfer::Close { .. } => after.y = [0; 2],
-                FrameTransfer::Trim { words, remaining } if term_control || transaction => {
+                FrameTransfer::Trim { words, remaining }
+                    if profile != InitializationProfile::Integer =>
+                {
                     let slots = words
                         .checked_add(*remaining)
                         .ok_or(IntegerRecursionInitializationRejection::Semantic)?;
@@ -399,7 +432,9 @@ fn prove_initialization_dataflow(
                     }
                     after.y = before.trimmed_y(*words, *remaining)?.y;
                 }
-                FrameTransfer::Restore(restore) if transaction => {
+                FrameTransfer::Restore(restore)
+                    if profile == InitializationProfile::Transaction =>
+                {
                     if usize::from(restore.restored_slots()) > REGISTER_LIMIT {
                         return Err(IntegerRecursionInitializationRejection::ProofLimit);
                     }
