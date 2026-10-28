@@ -695,6 +695,25 @@ fn minor_retains_young_backing_clears_odd_tail_and_grows_when_required() {
         DirectStartShape::Interior
     );
     owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+        .unwrap();
+    let source = LiveB5Source::open(&owner).unwrap();
+    assert_eq!(
+        source.core.young.words.as_ptr().addr(),
+        before.backing_identity.1
+    );
+    assert_eq!(source.descriptor.old_len, 3);
+    assert!(source.descriptor.old_capacity >= 3);
+    assert_eq!(source.descriptor.young_len, 2);
+    assert_eq!(
+        owner
+            .with_owner_term_ref(roots[1], |tuple| tuple
+                .with_tuple_element(0, |field| field.as_small())
+                .unwrap())
+            .unwrap(),
+        Some(Some(13))
+    );
+    owner
         .compact_stopped_roots_with_admitted_layout(
             &domain.lease,
             RegionSetCollectionKind::Minor,
@@ -707,8 +726,8 @@ fn minor_retains_young_backing_clears_odd_tail_and_grows_when_required() {
         .unwrap();
     let source = LiveB5Source::open(&owner).unwrap();
     assert_eq!(source.descriptor.young_capacity, 32);
-    assert_eq!(source.descriptor.old_len, 3);
-    assert!(source.descriptor.old_capacity >= 3);
+    assert_eq!(source.descriptor.old_len, 5);
+    assert!(source.descriptor.old_capacity >= 5);
     assert_ne!(
         source.core.young.words.as_ptr().addr(),
         before.backing_identity.1
@@ -821,5 +840,103 @@ fn retained_young_minor_reorders_interleaved_fragment_and_refreshes_receipt() {
         |_| Ok(()),
     )
     .unwrap();
+    owner.close();
+}
+
+#[test]
+fn retained_young_minor_rewrites_cold_child_through_promotion() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: direct_input_with_capacity(3, 16, DirectStartShape::Boxed),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([Some(native_record(2))]),
+            descriptor_capacity: 1,
+        },
+    )
+    .unwrap();
+    let child = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    owner
+        .overwrite_descriptor_child_for_test(NonZeroU32::new(1).unwrap(), 0, child)
+        .unwrap();
+    let mut roots = [external_word(1)];
+    let address = LiveB5Source::open(&owner)
+        .unwrap()
+        .core
+        .young
+        .words
+        .as_ptr()
+        .addr();
+    for expected_space in [DirectSpace::Young, DirectSpace::Old] {
+        owner
+            .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+            .unwrap();
+        let source = LiveB5Source::open(&owner).unwrap();
+        assert_eq!(source.core.young.words.as_ptr().addr(), address);
+        let (_, _, record) = source.record_pointer(0).unwrap();
+        let ColdRecord::NativeRecord(record) = record else {
+            panic!("the cold owner remains the original family")
+        };
+        let child = record.children.slots[0];
+        let DecodedExecutionWord::Direct(reference) = child.decode().unwrap() else {
+            panic!("the cold child remains direct")
+        };
+        assert_eq!(
+            source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .unwrap()
+                .0,
+            expected_space
+        );
+        assert_eq!(
+            owner
+                .with_owner_term_ref(child, |tuple| tuple.tuple_arity().unwrap())
+                .unwrap(),
+            Some(2)
+        );
+    }
+    owner.close();
+}
+
+#[test]
+fn retained_young_minor_clears_all_dead_odd_prefix() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: direct_input_with_capacity(3, 16, DirectStartShape::Boxed),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let address = LiveB5Source::open(&owner)
+        .unwrap()
+        .core
+        .young
+        .words
+        .as_ptr()
+        .addr();
+    let mut roots = [ExecutionWord::nil()];
+    owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+        .unwrap();
+    let source = LiveB5Source::open(&owner).unwrap();
+    assert_eq!(source.core.young.words.as_ptr().addr(), address);
+    assert_eq!(source.descriptor.young_len, 0);
+    for index in 0..3 {
+        assert_eq!(
+            source.start(DirectSpace::Young, index).unwrap(),
+            DirectStartShape::Vacant
+        );
+        assert_eq!(
+            source.word(DirectSpace::Young, index).unwrap(),
+            ObjectStorageWord::uninitialized()
+        );
+    }
     owner.close();
 }
