@@ -9658,7 +9658,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     /// scheduler-owned cold entry attempt.
     #[doc(hidden)]
     pub fn run_in_place(&mut self) -> Result<ProcessWord, InterpError> {
-        let result = self.run_slot();
+        let result = self.run_slot(false);
         if result.is_err() {
             // Prologue signal drains can request resident service before the
             // dispatch loop reaches its explicit park arms. Preserve the same
@@ -9677,11 +9677,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     /// other exit follows the normal owner-save path.
     #[doc(hidden)]
     pub fn run_for_native_term_entry(&mut self) -> Result<ProcessWord, InterpError> {
-        let result = self.run_slot();
+        let result = self.run_slot(true);
         let retain_dispatch_owner = match &result {
             Err(InterpError::NativeLocalCallEntryRequested(request)) => {
                 request.entry_mode().retains_dispatcher()
             }
+            #[cfg(feature = "scoped-transaction-jit")]
+            Err(InterpError::NativeTransactionEntryRequested(_)) => true,
             _ => false,
         };
         if retain_dispatch_owner && self.cur_module.0.is_none() {
@@ -9702,7 +9704,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     }
 
     /// Dispatch one scheduler slot through the ordinary interpreter.
-    fn run_slot(&mut self) -> Result<ProcessWord, InterpError> {
+    fn run_slot(&mut self, allow_transaction_entry: bool) -> Result<ProcessWord, InterpError> {
+        let _ = allow_transaction_entry;
+        #[cfg(feature = "scoped-transaction-jit")]
+        {
+            // Any earlier owner/slot handoff consumes its one-shot offer.
+            self.transaction_return_hint = None;
+        }
         if self.retained_external_caller_requires_materialization() {
             return Err(self.request_retained_external_materialization(false));
         }
@@ -10189,6 +10197,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             return Err(error);
                         }
                     };
+                    #[cfg(feature = "scoped-transaction-jit")]
+                    {
+                        // This gated trace completion does not use the
+                        // ordinary successful-instruction postlude below.
+                        self.transaction_return_hint = None;
+                    }
                     ip = self.process.ip;
                     fcalls = self.process.fcalls;
                     match step {
@@ -10499,7 +10513,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 &mut ip,
                 &mut fcalls,
             );
-            match self.finish_original_instruction(
+            let settled = self.finish_original_instruction(
                 outcome,
                 &module_arc,
                 ip,
@@ -10511,13 +10525,31 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 deferred_saved_call_refresh,
                 native_trace_prebody,
                 consumed_native_debit,
-            )? {
+            );
+            #[cfg(feature = "scoped-transaction-jit")]
+            if settled.is_err() {
+                self.transaction_return_hint = None;
+            }
+            match settled? {
                 DispatchInstructionOutcome::Continue {
                     ip: next_ip,
                     fcalls: next_fcalls,
                 } => {
                     ip = next_ip;
                     fcalls = next_fcalls;
+                    #[cfg(feature = "scoped-transaction-jit")]
+                    if self.transaction_return_hint.is_some() {
+                        if allow_transaction_entry {
+                            self.process.ip = ip;
+                            self.process.fcalls = fcalls;
+                            self.slot_steps = steps;
+                            if let Some(request) = self.take_native_transaction_return_request() {
+                                return Err(InterpError::NativeTransactionEntryRequested(request));
+                            }
+                        } else {
+                            self.transaction_return_hint = None;
+                        }
+                    }
                     continue;
                 }
                 DispatchInstructionOutcome::Finished(word) => return Ok(word),

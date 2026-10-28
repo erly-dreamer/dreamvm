@@ -9735,6 +9735,8 @@ impl crate::resident_owner_transfer::Custody for WritableInitializationRequest {
 )]
 pub(crate) enum InterpErrorOwnerFlight {
     NativeLocalCallEntryRequested(NativeLocalCallEntryRequest),
+    #[cfg(feature = "scoped-transaction-jit")]
+    NativeTransactionEntryRequested(NativeTransactionEntryRequest),
     InstructionPointerOutOfRange {
         ip: usize,
         module: String,
@@ -9948,6 +9950,8 @@ pub(crate) enum InterpErrorOwnerFlight {
 
 pub(crate) enum InterpErrorOwnerForwardStorage {
     NativeLocalCallEntryRequested {},
+    #[cfg(feature = "scoped-transaction-jit")]
+    NativeTransactionEntryRequested {},
     InstructionPointerOutOfRange {},
     UnsupportedInstruction {},
     ForeignActivatedOperand {},
@@ -10062,6 +10066,8 @@ pub(crate) enum InterpErrorOwnerForwardStorage {
 
 pub(crate) enum InterpErrorOwnerInverseStorage {
     NativeLocalCallEntryRequested {},
+    #[cfg(feature = "scoped-transaction-jit")]
+    NativeTransactionEntryRequested {},
     InstructionPointerOutOfRange {},
     UnsupportedInstruction {},
     ForeignActivatedOperand {},
@@ -10193,6 +10199,11 @@ impl crate::resident_owner_transfer::Custody for InterpError {
             InterpError::NativeLocalCallEntryRequested(_) => Ok((
                 InterpErrorOwnerForwardStorage::NativeLocalCallEntryRequested {},
                 InterpErrorOwnerInverseStorage::NativeLocalCallEntryRequested {},
+            )),
+            #[cfg(feature = "scoped-transaction-jit")]
+            InterpError::NativeTransactionEntryRequested(_) => Ok((
+                InterpErrorOwnerForwardStorage::NativeTransactionEntryRequested {},
+                InterpErrorOwnerInverseStorage::NativeTransactionEntryRequested {},
             )),
             InterpError::InstructionPointerOutOfRange { .. } => Ok((
                 InterpErrorOwnerForwardStorage::InstructionPointerOutOfRange {},
@@ -10646,6 +10657,10 @@ impl crate::resident_owner_transfer::Custody for InterpError {
             InterpErrorOwnerFlight::NativeLocalCallEntryRequested(_) => {
                 Ok(InterpErrorOwnerInverseStorage::NativeLocalCallEntryRequested {})
             }
+            #[cfg(feature = "scoped-transaction-jit")]
+            InterpErrorOwnerFlight::NativeTransactionEntryRequested(_) => {
+                Ok(InterpErrorOwnerInverseStorage::NativeTransactionEntryRequested {})
+            }
             InterpErrorOwnerFlight::InstructionPointerOutOfRange { .. } => {
                 Ok(InterpErrorOwnerInverseStorage::InstructionPointerOutOfRange {})
             }
@@ -10974,6 +10989,8 @@ impl crate::resident_owner_transfer::Custody for InterpError {
     ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
         match source {
             InterpErrorOwnerFlight::NativeLocalCallEntryRequested(_) => Ok(()),
+            #[cfg(feature = "scoped-transaction-jit")]
+            InterpErrorOwnerFlight::NativeTransactionEntryRequested(_) => Ok(()),
             InterpErrorOwnerFlight::InstructionPointerOutOfRange { .. } => Ok(()),
             InterpErrorOwnerFlight::UnsupportedInstruction { .. } => Ok(()),
             InterpErrorOwnerFlight::ForeignActivatedOperand => Ok(()),
@@ -11106,6 +11123,11 @@ impl crate::resident_owner_transfer::Custody for InterpError {
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
         match (self, storage) {
             (InterpError::NativeLocalCallEntryRequested(request), InterpErrorOwnerForwardStorage::NativeLocalCallEntryRequested {}) => InterpErrorOwnerFlight::NativeLocalCallEntryRequested(request),
+            #[cfg(feature = "scoped-transaction-jit")]
+            (InterpError::NativeTransactionEntryRequested(mut request), InterpErrorOwnerForwardStorage::NativeTransactionEntryRequested {}) => {
+                request.discard_on_owner_transfer();
+                InterpErrorOwnerFlight::NativeTransactionEntryRequested(request)
+            },
             (InterpError::InstructionPointerOutOfRange { ip, module }, InterpErrorOwnerForwardStorage::InstructionPointerOutOfRange {  }) => {
                 InterpErrorOwnerFlight::InstructionPointerOutOfRange { ip, module }
             }
@@ -11413,6 +11435,8 @@ impl crate::resident_owner_transfer::Custody for InterpError {
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
         match (source, storage) {
             (InterpErrorOwnerFlight::NativeLocalCallEntryRequested(request), InterpErrorOwnerInverseStorage::NativeLocalCallEntryRequested {}) => InterpError::NativeLocalCallEntryRequested(request),
+            #[cfg(feature = "scoped-transaction-jit")]
+            (InterpErrorOwnerFlight::NativeTransactionEntryRequested(request), InterpErrorOwnerInverseStorage::NativeTransactionEntryRequested {}) => InterpError::NativeTransactionEntryRequested(request),
             (InterpErrorOwnerFlight::InstructionPointerOutOfRange { ip, module }, InterpErrorOwnerInverseStorage::InstructionPointerOutOfRange {  }) => {
                 InterpError::InstructionPointerOutOfRange { ip, module }
             }

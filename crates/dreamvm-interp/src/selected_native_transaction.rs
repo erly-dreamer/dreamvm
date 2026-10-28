@@ -6,14 +6,14 @@ use dreamvm_native_statepoint::TransactionFrontier as Frontier;
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct NativeTransactionEntryRequest {
-    source: dreamvm_ir::InstructionSource,
+    source: Option<dreamvm_ir::InstructionSource>,
     call_ip: usize,
     steps: u32,
 }
 
 impl NativeTransactionEntryRequest {
     /// Exact restored caller source.
-    pub fn source(&self) -> dreamvm_ir::InstructionSource {
+    pub fn source(&self) -> Option<dreamvm_ir::InstructionSource> {
         self.source
     }
 
@@ -25,6 +25,10 @@ impl NativeTransactionEntryRequest {
     /// Source steps already charged in this slot.
     pub fn steps(&self) -> u32 {
         self.steps
+    }
+
+    pub(crate) fn discard_on_owner_transfer(&mut self) {
+        self.source = None;
     }
 }
 
@@ -56,13 +60,13 @@ impl Dispatcher<'_, '_, '_> {
             return None;
         }
         Some(NativeTransactionEntryRequest {
-            source: dreamvm_ir::InstructionSource {
+            source: Some(dreamvm_ir::InstructionSource {
                 function: dreamvm_ir::FunctionSourceIdentity {
                     module: self.cur_module.semantic_identity(),
                     entry: caller.entry,
                 },
                 offset: dreamvm_ir::InstructionOffset::new(resume_ip),
-            },
+            }),
             call_ip,
             steps: self.slot_steps,
         })
@@ -463,6 +467,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         })) {
             Ok(result) => result,
             Err(incident) => {
+                self.dispatcher.transaction_return_hint = None;
                 self.panic = Some(incident);
                 Ok((ResultCode::Panicked, self.ordinal))
             }
@@ -641,6 +646,9 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             }) => {
                 self.dispatcher.process.ip = next_ip;
                 self.dispatcher.process.fcalls = next_fcalls;
+                if self.dispatcher.transaction_return_hint.is_some() {
+                    return Ok((ResultCode::Handoff, ordinal));
+                }
                 if !owner.same_owner(self.dispatcher.cur_module.owner()) {
                     return Ok((ResultCode::Handoff, ordinal));
                 }
@@ -660,10 +668,12 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
                 }
             }
             Ok(DispatchInstructionOutcome::Finished(word)) => {
+                self.dispatcher.transaction_return_hint = None;
                 self.escape = Some(Ok(word));
                 Ok((ResultCode::Terminal, ordinal))
             }
             Err(error) => {
+                self.dispatcher.transaction_return_hint = None;
                 self.escape = Some(Err(error));
                 Ok((ResultCode::Pending, ordinal))
             }
