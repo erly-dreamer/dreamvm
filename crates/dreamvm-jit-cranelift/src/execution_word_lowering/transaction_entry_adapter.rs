@@ -8,12 +8,10 @@ use dreamvm_native_code::{ABI_MAGIC, AbiHeader, AbiKind, AbiLayout, AbiVersion};
 use dreamvm_native_statepoint::TransactionPlan;
 
 pub(crate) type TransactionOperationHelper =
-    for<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'term_scope, 'plan> extern "C" fn(
+    for<'outer, 'scope, 'dispatch, 'ctx, 'term_scope, 'plan> extern "C" fn(
         *mut TransactionRuntimePrefix<'outer>,
         *const TransactionCodePrefix<'plan>,
-        *mut TransactionFramePrefix<
-            'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'term_scope, 'plan,
-        >,
+        *mut TransactionFramePrefix<'outer, 'scope, 'dispatch, 'ctx, 'term_scope, 'plan>,
         u32,
     ) -> u32;
 
@@ -35,26 +33,10 @@ pub(crate) struct TransactionCodePrefix<'plan> {
 }
 
 #[repr(C)]
-pub(crate) struct TransactionFramePrefix<
-    'outer,
-    'services,
-    'scope,
-    'loan,
-    'heap,
-    'dispatch,
-    'term_scope,
-    'plan,
-> {
+pub(crate) struct TransactionFramePrefix<'outer, 'scope, 'dispatch, 'ctx, 'term_scope, 'plan> {
     pub(crate) header: AbiHeader,
-    pub(crate) lender: &'outer mut NativeTransactionInvocationScope<
-        'services,
-        'scope,
-        'loan,
-        'heap,
-        'dispatch,
-        'term_scope,
-        'plan,
-    >,
+    pub(crate) lender:
+        &'outer mut NativeTransactionInvocationScope<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>,
     pub(crate) inputs: [i64; 2],
     pub(crate) result: i64,
     pub(crate) source_ordinal: u32,
@@ -67,8 +49,7 @@ pub(crate) struct TransactionFramePrefix<
     pub(crate) result_mask: u32,
 }
 
-type ConcreteFrame =
-    TransactionFramePrefix<'static, 'static, 'static, 'static, 'static, 'static, 'static, 'static>;
+type ConcreteFrame = TransactionFramePrefix<'static, 'static, 'static, 'static, 'static, 'static>;
 
 pub(crate) fn transaction_provider_requirements() -> dreamvm_native_code::ArtifactAbiRequirements {
     use dreamvm_native_code::{AbiRequirement, HELPER_CATALOG_VERSION, NativeHelper};
