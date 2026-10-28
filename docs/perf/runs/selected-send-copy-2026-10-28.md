@@ -1,10 +1,10 @@
 # Selected-send cost and qualification, 2026-10-28
 
-The selected-send copy-accounting and ordering cut increases whole-child CPU
-on the original ring and gen_server commands against its borrowed-context
-parent. Repeat samples confirm the losses. Raw and typed native service rows
-and Fiber control also regress. Other native ranges overlap. Original recovery and complete S3
-acceptance remain open.
+The initial selected-send copy-accounting and ordering cut increases CPU
+against its borrowed-context parent. Later rootless process-BIF and compact
+construction cuts reduce gen_server work. Each comparison below names its
+frozen product; none establishes original recovery or complete S3 acceptance.
+The earlier native comparison also retains unresolved regressions.
 
 ## Products and method
 
@@ -207,5 +207,69 @@ process-BIF and selected-send stops removed. These optimized-test counts are
 separate from the original CLI benchmark above. The cut passes 161 interpreter
 library tests, 56 affected scheduler controls, strict owning lint and both
 independent source reviews. Full S3 allocation/resource and final release
-acceptance remain open; compact leaf construction is the next implementation
-batch, not part of these frozen measurements.
+acceptance remain open. The subsequent compact construction batch is measured
+separately below; it is not part of this frozen product.
+
+## Compact result construction
+
+The compact-construction product carries source-free scalar and cold leaves
+through preparation, transfer, fitting and complete-root growth without graph
+bookkeeping arrays. It retains the canonical writer and original guarded
+payloads through fallible work. Structural and rooted builds keep their graph
+path. This batch also removes single-record slot bookkeeping allocations.
+
+The frozen candidate is DREAM `7365cf52dc562ff116a8f7c5cf007e417615f436`,
+ordinary CLI SHA-256
+`2979e3527f49494f84b8fc0689433b0c49933f73ca1ebfccff18e44d34deb091`.
+Its parent is the rootless process-BIF executable above. Toolchain, features,
+inputs, output checks, CPU method and counter coverage are unchanged.
+
+An initial five A/A and five alternating A/B pairs show gen_server CPU median
+-2.075% and instructions -3.387%. Ring CPU median is -0.957%, with overlapping
+ranges. An independent seven-pair repeat gives:
+
+| Original command | Parent CPU ms (range) | Candidate CPU ms (range) | CPU change | Instruction change |
+| --- | ---: | ---: | ---: | ---: |
+| `ring:run(1000,750000)` | 3,615.398 (3,588.249-3,640.913) | 3,599.796 (3,579.688-3,636.448) | -0.432% | +0.011% |
+| `ping_pong_bench:run(300000)` | 14,023.462 (13,914.032-14,187.528) | 13,790.281 (13,628.632-14,067.031) | -1.663% | -3.387% |
+
+Gen_server instructions decrease by the same amount in both campaigns, with
+disjoint ranges. Ten of twelve paired CPU observations improve, and both
+campaign medians are lower, but CPU ranges overlap. The evidence supports
+reduced instruction work and suggests a modest CPU benefit without qualifying
+a precise CPU percentage. Ring CPU remains unqualified; its tiny instruction
+increase repeats. A/A CPU median changes in the repeat are +0.206% for ring
+and -0.406% for gen_server. The measured core's SMT sibling stays below 0.55%
+busy during the A/B samples.
+
+Repeat command peak RSS medians are 194.45 to 194.30 MiB for ring and 170.20
+to 169.56 MiB for gen_server. Ranges overlap; no footprint or density gain is
+qualified. Earlier mapping observations describe different frozen products.
+
+A direct three-pair comparison against the coherent historical reconstruction
+uses the same workloads and method:
+
+| Command | Historical CPU ms | Candidate CPU ms | CPU ratio | Instruction ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Ring | 798.752 | 3,593.388 | 4.499x | 3.982x |
+| gen_server | 2,956.053 | 13,814.712 | 4.673x | 3.594x |
+
+CPU and instruction ranges remain disjoint in the more expensive direction.
+Historical A/A CPU drift is +0.214% for ring and -0.272% for gen_server. These
+are direct comparisons in this window, not ratios derived from earlier
+campaigns. Other historical rows, original startup-subtracted metrics, native
+workloads, scaling and density are not refreshed here.
+
+The simplified gen-call diagnostic reports about 42.1 allocations per round,
+and its regression now enforces the original ceiling of 52. Optimized-test
+allocation counts are separate from ordinary-release CLI timing. TERM tests,
+affected GC/scheduler controls, strict owning lint, independent source reviews
+and all seventeen integrated gate stages pass. The workspace sweep runs
+10,948 tests with 10,947 passing and one fixture failure. The fixture used the
+specialized cons installer for an immediate scalar; its corrected general
+builder setup preserves all rollback assertions and passes the exact workspace
+feature composition. That test-only correction is published after the frozen
+measurement source. This is the sweep plus its focused correction, not a
+second full green sweep. Final DREAM/erly preflights and full acceptance remain
+open. Scalar tuple-copy staging and singleton publication remain the next
+local message allocation boundary.

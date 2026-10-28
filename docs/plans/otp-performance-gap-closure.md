@@ -128,8 +128,7 @@ Finish the remaining [S3 effect boundaries](../design/s3-effects-commit-in-place
 in part. Preserve receiver-side alias decisions, prior-signal ordering,
 fenced heaps, trace effects, refusal and once-only terminal retirement.
 
-The active correctness cut is selected-send copy accounting. The integration
-candidate joins bounded resident and immutable preparation, actual owning
+Published selected-send copy accounting joins bounded resident and immutable preparation, actual owning
 replacement, live-owner lookup before sequential effects, captured token roots,
 reset handling and accepted-then-closed copy billing for BEAM and RustHost
 senders. Focused controls cover the 63/64/65-word boundary, shared and literal
@@ -140,7 +139,7 @@ independently of forced Fragment placement. These checks do not establish an
 accepted S3 result or a performance gain.
 
 The taskful Fiber, NativeRequest and MailboxAwait consumers now join that
-Process-owned bounded preparation in integration. Their original Task
+Process-owned bounded preparation in the selected runtime. Their original Task
 completions, publication fences, captured labels, once-only copy debit and
 postlease retirement remain authoritative. Focused reset, refusal, request
 cancellation, mailbox and Fiber controls and independent source reviews pass.
@@ -158,12 +157,13 @@ deadlines under the existing isolated test policy.
 The workspace corrections are joined and independently reviewed. The integrated
 gate passes, and failures found by the workspace sweeps pass their focused
 reruns, including the combined-feature resource-retirement and storage-opening
-controls. The [ordinary-release comparison](../perf/runs/selected-send-copy-2026-10-28.md)
+controls. The [earlier ordinary-release comparison](../perf/runs/selected-send-copy-2026-10-28.md)
 finds higher CPU for original ring and gen_server and slower raw and typed
 native service rows and Fiber control. Other native ranges overlap. Most added
 startup RSS is file-backed executable residency; no per-process heap-growth cause is
-established. Attribute the full gen-call process-BIF and copy misses and the
-native ingress/channel-alias path before selecting further cost removals.
+established. Later process-BIF and compact-construction comparisons qualify
+their own frozen sources. Attribute the remaining native ingress/channel-alias
+path through a bounded representative workload.
 Local paid-copy requests, the broader S3 allocation and settlement targets,
 and original recovery remain separate acceptance.
 
@@ -174,10 +174,18 @@ without probing the target heap. The later message still publishes the target
 half in order. Original prepared results survive a fitting miss, bounded cons
 keeps its growth path, and successful builds refresh current Young occupancy.
 Affected tests, strict lint and independent reviews pass. The complete-call
-control has removed its recurring process-BIF and selected-send settlements;
-construction and copy allocations remain above target. Carry leaf-result
-construction through its real preparation, transfer, tail and growth consumers
-before introducing a new scalar shortcut or changing receipt storage.
+control has removed its recurring process-BIF and selected-send settlements.
+Source-free scalar and cold-leaf construction now carries its compact value
+through preparation, transfer, fitting and complete-root growth, using the
+existing canonical writer. Structural and rooted builds retain their graph
+path. Original guarded payloads remain owned through fallible preparation and
+transfer, then move into the candidate at final publication. The gen-call allocation law now enforces the full target of
+52 and passes. The integrated gate passes. The workspace sweep's scalar
+fixture correction passes its exact feature composition. The ordinary-release
+comparison confirms lower gen_server instruction work; CPU medians are lower
+with overlapping ranges. Full acceptance remains open. Scalar tuple-copy
+staging and single-root publication still allocate on the ring path and need
+a complete producer/consumer cut before accepting the remaining S3 laws.
 
 Combined validation must cover occurrence-expanded OTP sizing, literal
 exclusion, alternate alias and priority envelopes, tokenless self sharing and

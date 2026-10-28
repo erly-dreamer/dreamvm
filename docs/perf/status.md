@@ -10,25 +10,33 @@ and settings. Current pinned OTP separately owns semantic correctness.
 
 ## Latest focused comparison
 
-The [rootless process-BIF comparison](runs/selected-send-copy-2026-10-28.md#rootless-process-bif-results)
-lowers original gen_server whole-child CPU by 11.037% and instructions by
-5.807% against its selected-send parent, with disjoint ranges and all five
-paired CPU observations improving. Ring CPU ranges overlap in both the first
-screen and a larger repeat; no CPU change is qualified. Ring instructions
-increase about 0.028% in the repeat.
+The [compact construction comparison](runs/selected-send-copy-2026-10-28.md#compact-result-construction)
+reduces original gen_server instructions by 3.387% against the rootless
+process-BIF product, confirmed by independent five-pair and seven-pair
+campaigns with disjoint instruction ranges. CPU medians are 2.075% and 1.663%
+lower; ten of twelve paired CPU observations improve, but ranges overlap.
+This suggests a modest CPU benefit without qualifying a precise percentage.
+Ring CPU ranges overlap in both campaigns; no ring CPU change is qualified.
+Its instruction cost increases about 0.011%. Command RSS ranges overlap and
+population density remains unqualified.
 
-A fresh historical gen_server comparison still costs 4.749x CPU and 3.720x
-instructions against the coherent reconstruction. Those are whole-child costs,
-not original startup-subtracted metrics. Other historical and native rows
-have not been refreshed for this later product. Command peak RSS rises; its
-cause and population density remain unqualified.
+A direct historical comparison costs 4.499x CPU and 3.982x instructions for
+ring, and 4.673x CPU and 3.594x instructions for gen_server. These are
+whole-child costs against the coherent reconstruction, not original
+startup-subtracted metrics. Other historical and native rows have not been
+refreshed for this product.
 
-The rootless result and monitor-origin cut passes affected interpreter and
-scheduler tests, strict lint and independent reviews. Its simplified gen-call
-law records about 2.08 dispatcher entries, 0.06 operand settlements and 60.6
-allocations. Recurring process-BIF and selected-send stops are removed in that
-control; the allocation target is 52. These are optimized-test diagnostics.
-Compact leaf construction and full S3 acceptance remain open.
+The compact source is published, with strict owning lint, independent reviews,
+affected semantic controls and the integrated gate passing. Its simplified
+gen-call diagnostic reports about 42.1 allocations per round, and the law now
+enforces the original ceiling of 52. These are optimized-test counts, separate
+from release timing. Full S3 transaction and resource acceptance remain open.
+
+The preceding [rootless process-BIF comparison](runs/selected-send-copy-2026-10-28.md#rootless-process-bif-results)
+qualifies its own frozen product: gen_server CPU decreases 11.037% and
+instructions 5.807% against its selected-send parent, with disjoint ranges.
+Its ring CPU ranges overlap. These gains are not multiplied into a current
+recovery claim; each product has its own direct comparison.
 
 ## Earlier selected-send comparison
 
@@ -84,12 +92,13 @@ matched historical controls still exceed the pre-C1/C3 CPU reference: ring
 and short append 5.91x. These describe that older frozen product, not the new
 collector. Command peak RSS is not parked-process density.
 
-The selected-send consumers and workspace repairs pass the integrated gate,
-focused checks and independent reviews. Workspace sweeps have run on the joined
-source; their failures pass focused reruns, including the final two controls
-under the workspace feature composition. A final green full sweep and
-ordinary-release measurement remain required, including final DREAM and erly
-preflights.
+The selected-send consumers, compact construction and workspace repairs pass
+the integrated gate, focused checks and independent reviews. The latest
+workspace sweep has one fixture failure; its scalar-builder correction passes
+the exact workspace feature composition and is published. Earlier failures
+also pass in that sweep. This is not a second full green run. Final DREAM and
+erly preflights, wider lifecycle qualification and original recovery remain
+required.
 
 ## Latest complete CPU screen
 
