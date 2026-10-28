@@ -7068,6 +7068,9 @@ mod original_process_dispatch_tests {
         ) -> Result<(), NativeCallBackendRejection> {
             Err(NativeCallBackendRejection::Invariant)
         }
+        fn install_return_nil(&mut self) -> bool {
+            true
+        }
         fn install_exception(
             &mut self,
             exception: ExceptionSpec,
@@ -7114,6 +7117,28 @@ mod original_process_dispatch_tests {
         process: &mut ProcessBifContext<'_>,
     ) -> NativeOutcome<'call> {
         process.select_yield().unwrap();
+        let owner = FutureOwner;
+        NativeOutcome::TrapFuture(Box::pin(async move {
+            let _owner = owner;
+            std::future::pending::<dreamvm_error::TrapCompletion>().await
+        }))
+    }
+    fn mismatched_apply_future<'call>(
+        _: &Pid,
+        call: &mut NativeCall<'call>,
+        args: BifArgs<'call>,
+        process: &mut ProcessBifContext<'_>,
+    ) -> NativeOutcome<'call> {
+        let _ = process
+            .apply(
+                call,
+                args,
+                erly_symbols::Atom::known("erlang"),
+                erly_symbols::Atom::known("self"),
+                Vec::new(),
+                |_| panic!("the rejected child must not resume"),
+            )
+            .unwrap();
         let owner = FutureOwner;
         NativeOutcome::TrapFuture(Box::pin(async move {
             let _owner = owner;
@@ -7227,6 +7252,40 @@ mod original_process_dispatch_tests {
         assert_eq!(debit, 0);
         assert_eq!(FUTURE_DROPS.with(Cell::get), 1);
         assert!(process.take_effect().is_none());
+    }
+
+    #[test]
+    fn mismatched_apply_keeps_future_until_effect_retirement() {
+        FUTURE_DROPS.with(|drops| drops.set(0));
+        let mut local = ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
+        let caller = local.identity_domain().mint_pid(1, 0).unwrap();
+        let mut ops = ResidentOps::bind(&mut local, None);
+        let mut process = ProcessBifContext::from_resident_ops(&mut ops);
+        let brand = NativeCallBrand::new();
+        let args_backend = NoArguments;
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &args_backend));
+        let mut terminal = Terminal::default();
+        let mut call = NativeCall::from_backend(&brand, &mut terminal);
+        let table = test_table(mismatched_apply_future, SelectedBifCostModel::Constant(1));
+        let row = table
+            .selected_row(ProcessBifIndex::from_validated_slot(0))
+            .unwrap();
+        let receipt = row.invoke(&caller, &mut call, args, &mut process);
+        assert_eq!(FUTURE_DROPS.with(Cell::get), 0);
+        let (outcome, _) = row.finish(receipt, &mut call, &mut process);
+        assert!(matches!(
+            outcome,
+            Err(crate::dispatch::StatelessDispatchFault::OutcomeContract {
+                outcome: "TrapFuture",
+                ..
+            })
+        ));
+        assert_eq!(FUTURE_DROPS.with(Cell::get), 0);
+        let effect = process
+            .take_effect()
+            .expect("the original Apply owns the rejected future");
+        drop(effect);
+        assert_eq!(FUTURE_DROPS.with(Cell::get), 1);
     }
 
     #[test]
