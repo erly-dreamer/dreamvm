@@ -108,6 +108,7 @@ mod runtime_observability;
 mod symbol;
 mod target;
 mod text_artifact;
+mod transaction_abi;
 mod vm_text_plan;
 mod wire;
 
@@ -180,6 +181,7 @@ pub use text_artifact::{
     TextArtifactSection, TextArtifactSectionOrdinal, TextArtifactSourceMapDisposition,
     TextArtifactUnavailableCost,
 };
+pub use transaction_abi::{TransactionOperationPhase, TransactionOperationResult};
 pub use vm_text_plan::{
     PartialRuntimeIdentity, VmNativeTextArtifactLimits, VmNativeTextBudgetDimension,
     VmNativeTextCapacityLimits, VmNativeTextLimitError, VmNativeTextLimits,
