@@ -3575,6 +3575,15 @@ struct NativeCodeServiceSnapshot {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(
+        feature = "execution-word-jit",
+        feature = "test-observability",
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri)
+    ))]
+    mod transaction_census;
+
     use std::collections::{BTreeMap, BTreeSet};
     use std::num::{NonZeroU64, NonZeroUsize};
     use std::sync::atomic::{AtomicUsize, Ordering};
