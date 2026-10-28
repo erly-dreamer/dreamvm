@@ -430,6 +430,8 @@ extern "C" fn transaction_operation<'outer, 'scope, 'dispatch, 'ctx, 'term_scope
         }
     }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(test)]
+        transaction_observation::pause_at_frontier(code.plan.fingerprint(), frontier);
         if runtime.code_epoch.load(Ordering::Acquire) != runtime.expected_epoch
             || runtime.trace_generation.load(Ordering::Acquire) != runtime.expected_trace_generation
             || runtime.debugger_attached.load(Ordering::Acquire)
@@ -487,6 +489,10 @@ extern "C" fn transaction_operation<'outer, 'scope, 'dispatch, 'ctx, 'term_scope
     #[cfg(test)]
     if generated_scalar && status == ResultCode::Completed {
         transaction_observation::scalar_publication(code.plan.fingerprint());
+    }
+    #[cfg(test)]
+    if status == ResultCode::Interrupt {
+        transaction_observation::interrupt(code.plan.fingerprint());
     }
     let (reductions, steps, preemptible, pressure, cap) = frame.lender.slot_observations();
     frame.source_ordinal = next;
@@ -669,12 +675,41 @@ pub(crate) mod transaction_observation {
         pub(crate) publications: u64,
         pub(crate) frontiers: u64,
         pub(crate) scalar_publications: u64,
+        pub(crate) interrupts: u64,
+    }
+    struct FrontierPause {
+        plan: [u8; 32],
+        ordinal: u32,
+        arrived: std::sync::mpsc::SyncSender<()>,
+        updated: std::sync::mpsc::Receiver<Result<(), String>>,
     }
     thread_local! {
         static REFUSE_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static COUNTS: RefCell<BTreeMap<[u8; 32], Counts>> = const { RefCell::new(BTreeMap::new()) };
         static COMPLETED_ENTRIES: RefCell<BTreeMap<([u8; 32], u32), u64>> = const { RefCell::new(BTreeMap::new()) };
         static SCHEDULED_ENTRIES: RefCell<BTreeMap<([u8; 32], u32), u64>> = const { RefCell::new(BTreeMap::new()) };
+        static FRONTIER_PAUSE: RefCell<Option<FrontierPause>> = const { RefCell::new(None) };
+    }
+    pub(crate) fn pause_on_frontier(plan: [u8; 32], ordinal: u32, arrived: std::sync::mpsc::SyncSender<()>, updated: std::sync::mpsc::Receiver<Result<(), String>>) {
+        FRONTIER_PAUSE.with(|slot| *slot.borrow_mut() = Some(FrontierPause { plan, ordinal, arrived, updated }));
+    }
+    pub(super) fn pause_at_frontier(plan: &[u8; 32], ordinal: u32) {
+        let pause = FRONTIER_PAUSE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().is_some_and(|pause| &pause.plan == plan && pause.ordinal == ordinal) {
+                slot.take()
+            } else {
+                None
+            }
+        });
+        if let Some(pause) = pause {
+            pause.arrived.send(()).expect("frontier observer remains available");
+            match pause.updated.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => panic!("frontier observer update failed: {error}"),
+                Err(error) => panic!("frontier observer update timed out: {error}"),
+            }
+        }
     }
     /// Refuse the next ready, generation-bound entry before the lender mutates state.
     pub(crate) fn refuse_entry_once() {
@@ -720,6 +755,9 @@ pub(crate) mod transaction_observation {
                 .or_default()
                 .scalar_publications += 1
         });
+    }
+    pub(super) fn interrupt(plan: &[u8; 32]) {
+        COUNTS.with(|counts| counts.borrow_mut().entry(*plan).or_default().interrupts += 1);
     }
     pub(super) fn operation(plan: &[u8; 32], phase: TransactionOperationPhase) {
         COUNTS.with(|counts| {
