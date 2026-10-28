@@ -145,14 +145,20 @@ completions, publication fences, captured labels, once-only copy debit and
 postlease retirement remain authoritative. Focused reset, refusal, request
 cancellation, mailbox and Fiber controls and independent source reviews pass.
 
-Complete the corrections exposed by the workspace milestone: ordinary signal
-service must preserve alias liveness and ordering across an internal same-slot
-continuation, and fitting self-alias delivery must meet the existing allocation
-law. Accepted RustHost sends now settle their receipt before yielding, retaining
-the original terminal authority across close. Keep the original assertions and resource ceilings.
-Measured Process stock and captured-token root assertions are reconciled in the
-owning tests and inventory. Bounded native map controls retain their original
-per-case deadlines under the existing isolated test policy.
+Internal same-slot continuations retain ordinary signals for actual receiver
+fold, preserving alias liveness and receive order. Fitting self-alias delivery
+uses the bounded canonical writer; oversized or unsupported shapes retain the
+existing detach path. Focused controls retain the original allocation law,
+copy-fee oracle and receiver-observed object identity. Accepted RustHost sends
+settle their receipt before yielding through the original terminal authority.
+Measured Process stock and captured-token root assertions match their owning
+tests and inventory. Bounded native map controls retain their original per-case
+deadlines under the existing isolated test policy.
+
+The workspace corrections are joined and independently reviewed. Complete the
+integrated gate and workspace qualification on this combined source, then
+measure ordinary-release delivery and complete request/reply workloads. The
+broader S3 allocation and settlement targets above remain separate acceptance.
 
 Combined validation must cover occurrence-expanded OTP sizing, literal
 exclusion, alternate alias and priority envelopes, tokenless self sharing and
@@ -161,9 +167,8 @@ literal claims across yields: changed eligibility needs actual replacement and
 repricing. A failed live lookup must not advance the token; an accepted copy
 keeps its obligation after receiver close. Include mailbox mode reversal,
 lazy ingress, earlier controls, suspended and native service, routed and alias
-imports, fenced heaps and the original retry source. Complete the integrated
-gate, workspace nextest and ordinary-release comparison before accepting the
-boundary. Owning process, GC, interpreter and reduction references must describe
+imports, fenced heaps and the original retry source. Integrated gate, workspace nextest and ordinary-release comparison remain
+required before accepting the boundary. Owning process, GC, interpreter and reduction references must describe
 the delivered behavior.
 
 ## Remaining native execution work
