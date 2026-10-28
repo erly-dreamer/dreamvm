@@ -444,6 +444,11 @@ fn bind_requested_transaction(
                 return None;
             }
         }
+        dreamvm_interp::NativeTransactionEntryOrigin::CompletedSource => {
+            if plan.source_entry(source) != Some(target) {
+                return None;
+            }
+        }
         dreamvm_interp::NativeTransactionEntryOrigin::Returning { call_ip } => {
             let site = plan
                 .execution()
@@ -590,7 +595,8 @@ impl SelectedNativeExecutor for Executor {
         let (plan, costs, operations) = binding.transaction_parts()?;
         let ordinal = plan.ordinal(request.source()?)?;
         let certificate = match request.origin() {
-            dreamvm_interp::NativeTransactionEntryOrigin::InitialHead { .. } => None,
+            dreamvm_interp::NativeTransactionEntryOrigin::InitialHead { .. }
+            | dreamvm_interp::NativeTransactionEntryOrigin::CompletedSource => None,
             dreamvm_interp::NativeTransactionEntryOrigin::Returning { call_ip } => {
                 let source = plan
                     .execution()
