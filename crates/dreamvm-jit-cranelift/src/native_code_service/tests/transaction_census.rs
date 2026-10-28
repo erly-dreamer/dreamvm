@@ -263,12 +263,28 @@ fn default_policy_native_transaction_census() {
                 "control reached natural nomination policy check"
             );
         }
+        // Service values are momentary because a native build may still run.
+        let service_before = (
+            before.counters.requests,
+            before.counters.build_successes,
+            before.counters.build_rejections,
+            before.building_entries,
+            before.owned_entries,
+        );
+        let service_after = (
+            after.counters.requests,
+            after.counters.build_successes,
+            after.counters.build_rejections,
+            after.building_entries,
+            after.owned_entries,
+        );
         eprintln!(
-            "{watched}:{function}/{arity} source_invocations={invocations:?} source_nomination_policy_checks={} source_ready_transfers={} source_ready_refusals={} source_retained_calls={} source_resumes={} head_cold_before={cold_before:?} head_cold_after_momentary={cold:?} head_status_skip_ready_momentary={head_status:?} vm_service_before={before:?} vm_service_after_momentary={after:?}",
+            "{watched}:{function}/{arity} source_native_calls={} source_native_resumes={} source_scoped_entries={} source_quiet_refills={} source_nomination_policy_checks={} source_external_control_resumes={} head_cold_before={cold_before:?} head_cold_after_momentary={cold:?} head_status_skip_ready_momentary={head_status:?} vm_service_requests_successes_rejections_building_owned_before={service_before:?} vm_service_requests_successes_rejections_building_owned_after_momentary={service_after:?}",
+            invocations.calls,
+            invocations.resumes,
+            invocations.scoped_entries,
+            invocations.quiet_refills,
             nominations.integer_nominations,
-            nominations.ready_transfers,
-            nominations.ready_refusals,
-            nominations.retained_calls,
             nominations.resumed,
         );
         if let Some(probe) = probe {
