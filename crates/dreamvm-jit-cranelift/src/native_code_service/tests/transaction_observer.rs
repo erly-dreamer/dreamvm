@@ -150,6 +150,7 @@ fn frontier_panic_retires_resource_payload_after_dispatch() {
     let bifs = dreamvm::build_bif_table();
     let plan = production_plan(&bifs);
     let module = lowered_fixture_module("soak_mailbox", &bifs);
+    let caller = lowered_fixture_module("fun_call_test", &bifs);
     let function = module.functions.iter().find(|function| {
         function.arity == 3 && module.atom(function.name).is_some_and(|name| name.as_str() == "producer")
     }).expect("real producer function");
@@ -178,12 +179,23 @@ fn frontier_panic_retires_resource_payload_after_dispatch() {
         &receiver,
         dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("prior_message")),
     ));
-    let owner = scheduler.activate_portable_module(module).expect("producer publication");
-    let producer = scheduler.atom_table().intern("producer").expect("producer atom");
-    let entry = scheduler.prepare_selected_direct_entry(producer, &[
-        Term::Integer(7), Term::Integer(1), Term::Pid(receiver.to_erly()),
-    ]).expect("real producer entry");
-    let pid = scheduler.try_spawn_activated_boot_driver(owner, entry).expect("real producer actor");
+    let producer = scheduler.activate_portable_module(module).expect("producer publication");
+    let caller = scheduler.activate_portable_module(caller).expect("real apply caller");
+    let apply = scheduler.atom_table().intern("apply_sequence").expect("apply atom");
+    let entry = scheduler.prepare_selected_direct_entry(apply, &[
+        Term::Export(erly_etf::Export {
+            module: erly_symbols::Atom::known("soak_mailbox"),
+            function: erly_symbols::Atom::known("producer"),
+            arity: 3,
+        }),
+        Term::List {
+            elements: vec![Term::Integer(7), Term::Integer(1), Term::Pid(receiver.to_erly())],
+            tail: Box::new(Term::Nil),
+        },
+        Term::SmallInteger(1),
+    ]).expect("real apply entry");
+    let pid = scheduler.try_spawn_activated_boot_driver(caller, entry).expect("real producer caller");
+    drop(producer);
     let drops = Arc::new(AtomicUsize::new(0));
     let process_context_present = Arc::new(AtomicBool::new(true));
     let resource = dreamvm_term::ResourceRef::from_erased(Arc::new(ResourceDrop {
@@ -198,6 +210,8 @@ fn frontier_panic_retires_resource_payload_after_dispatch() {
             break;
         }
     }
+    assert!(!transaction_observation::panic_frontier_is_armed(),
+        "the actual generated send frontier consumed the panic hook");
     assert_eq!(drops.load(Ordering::SeqCst), 1, "original panic payload retires once");
     assert!(!process_context_present.load(Ordering::SeqCst), "resource retirement follows cleared process context");
     assert!(!scheduler.test_contains_resident(&pid), "the incident closes the exact actor");
