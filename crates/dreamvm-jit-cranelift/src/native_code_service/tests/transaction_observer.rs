@@ -38,7 +38,7 @@ fn observer_change_interrupts_real_send_without_replay(change: ObserverChange) {
     let receiver = scheduler.test_admit_resident(Default::default());
     let reload_module = Arc::clone(&module);
     let sibling = match change {
-        ObserverChange::Reload => Some(scheduler.new_sibling(dreamvm_sched::SchedulerId(1))),
+        ObserverChange::Reload => Some(scheduler.new_sibling(dreamvm_sched::SchedulerId(2))),
         ObserverChange::Trace => None,
     };
     let owner = scheduler.activate_portable_module(module).expect("producer publication");
