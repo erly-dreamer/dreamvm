@@ -36,7 +36,7 @@ pub struct PreparedRegionSetSameOwnerMessageConversion {
     source_roots: [ExecutionWord; 2],
     source_root_count: usize,
     literal_roots: BuildBox<ExecutionWord>,
-    plan: PreparedTermBuild,
+    plan: PreparedGraphTermBuild,
     message_copy_words: Option<Box<[usize]>>,
 }
 
@@ -68,7 +68,7 @@ impl PreparedRegionSetSameOwnerMessageConversion {
 )]
 enum PreparedResidentGraphCopy {
     Graph {
-        plan: PreparedTermBuild,
+        plan: PreparedGraphTermBuild,
         stage: PreparedTermBuildTailStage,
     },
     ScalarTuple {
@@ -266,7 +266,7 @@ enum MessageExpansion {
     /// The expanded message does not fit the receiver's vacant tail.
     Overflow,
     Ready {
-        plan: PreparedTermBuild,
+        plan: PreparedGraphTermBuild,
         copy_words: Option<Box<[usize]>>,
     },
 }
@@ -902,7 +902,7 @@ fn finish_message_array<T: Copy>(
 }
 
 fn unchanged_message_outputs(
-    plan: &PreparedTermBuild,
+    plan: &PreparedGraphTermBuild,
     existing_roots: &[ExecutionWord],
 ) -> Result<Box<[ExecutionWord]>, RegionSetTermBuildRejection> {
     let invalid = || RegionSetTermBuildRejection::InvalidBuiltTerm;
@@ -1478,7 +1478,7 @@ fn expand_message_graph(
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
     output_words.resize(roots.len(), ExecutionWord::non_value());
     Ok(MessageExpansion::Ready {
-        plan: PreparedTermBuild {
+        plan: PreparedGraphTermBuild {
             cohort_outputs: Some(PreparedTermBuildCohortOutputScratch {
                 values: finish_exact_build_box(outputs, output_count)
                     .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
@@ -1495,7 +1495,6 @@ fn expand_message_graph(
             young_binary_words,
             message_purpose: TermBuildMessagePurpose::Ordinary,
             active_writable_alias: None,
-            _thread_bound: PhantomData,
         },
         copy_words: if signal_shapes {
             Some(
@@ -2088,7 +2087,7 @@ impl RegionSetOwner {
         let value_count = values.len();
         let placement_count = placements.len();
         let start_count = starts.len();
-        let mut plan = PreparedTermBuild {
+        let mut plan = PreparedGraphTermBuild {
             cohort_outputs: Some(PreparedTermBuildCohortOutputScratch {
                 values: finish_exact_build_box(output_values, roots.len())
                     .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
@@ -2191,7 +2190,7 @@ impl RegionSetOwner {
         enum PreparedConversion {
             NeedsInventory(PreparedRegionSetSameOwnerMessageConversion),
             Graph {
-                plan: PreparedTermBuild,
+                plan: PreparedGraphTermBuild,
                 stage: PreparedTermBuildTailStage,
                 copy_words: Option<Box<[usize]>>,
             },

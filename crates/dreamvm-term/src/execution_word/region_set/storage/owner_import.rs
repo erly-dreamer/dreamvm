@@ -2701,6 +2701,50 @@ impl RegionSetOwner {
                 ));
             }
         }
+        let plan = match plan.recipe {
+            PreparedTermBuildRecipe::Graph(graph) => graph,
+            PreparedTermBuildRecipe::Leaf(leaf) => {
+                if !roles.is_empty() || !shared.is_empty() {
+                    return Err(reject_sources(shared, FragmentHeapCopyRejection::InvalidReference));
+                }
+                let (mut commit, original_roots) = self.install_prepared_leaf_term_build_preserving_roots(
+                    lease,
+                    existing_roots,
+                    binary_vheap_base,
+                    leaf,
+                    reserve_fragment_slot,
+                    ref_events,
+                    first_tuple_child,
+                    flat_merge,
+                ).map_err(|rejection| RegionSetFragmentInstallFailure {
+                    rejection: map_fragment_install_rejection(map_term_build_fragment_rejection(rejection)),
+                    retirement_incident: false,
+                })?;
+                let rewritten_existing_roots = commit.rewritten_existing_roots.take().unwrap_or(original_roots);
+                let placed_in_fragment = commit.fragment_span.is_some();
+                return Ok(RegionSetImportedTermBuildCommit {
+                    cohort_outputs: commit.cohort_outputs,
+                    rewritten_existing_roots,
+                    exported_root: commit.exported_root,
+                    fragment_words: commit.fragment_words,
+                    fragment_span: commit.fragment_span,
+                    literal_area_admissions: Vec::new(),
+                    report: RegionSetFragmentInstallReport {
+                        imported_allocation_words: 0,
+                        exported_roots: 0,
+                        replacement_young_binary_words: commit.replacement_young_binary_words,
+                        replacement_old_binary_words: commit.replacement_old_binary_words,
+                        imported_young_binary_words: 0,
+                        imported_young_binary_leases: 0,
+                        placed_in_fragment,
+                    },
+                    constructed_objects: commit.constructed_objects,
+                    constructed_words: commit.constructed_words,
+                    allocation_words: commit.allocation_words,
+                    retirement_incident: commit.retirement_incident,
+                });
+            }
+        };
         if reserve_fragment_slot.is_some() && !plan.message_purpose.is_message()
             || first_tuple_child && plan.message_purpose.is_message()
         {
@@ -3731,7 +3775,7 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
         roles: &[PreparedImportedTermBuildRole],
-        plan: &PreparedTermBuild,
+        plan: &PreparedGraphTermBuild,
         binary_base: RegionSetFragmentInstallVHeapBase,
         import_faults: &OwnedTermImportBatchFaultSelector,
     ) -> Result<Option<RegionSetTermBuildCommit>, FragmentHeapCopyRejection> {

@@ -3184,7 +3184,7 @@ enum PreparedTermBuildValue {
 /// Reorder the actual recipe pairs so cold-slot remapping follows the same
 /// value associations after fitting publication chooses reusable slots.
 fn normalize_term_build_flat_atoms(
-    plan: &mut PreparedTermBuild,
+    plan: &mut PreparedGraphTermBuild,
     roots: &[ExecutionWord],
     imported: &[ExecutionWord],
 ) -> Result<(), RegionSetTermBuildRejection> {
@@ -6606,7 +6606,7 @@ enum MultiFragmentOutputPlan {
     },
     ImportedTermBuild {
         roles: Box<[PreparedImportedTermBuildRole]>,
-        plan: PreparedTermBuild,
+        plan: PreparedGraphTermBuild,
     },
     GetMapElements(GetMapElementsBuildPlan),
 }
@@ -9530,7 +9530,7 @@ fn remap_cold_append_word(
 
 fn remap_prepared_term_build_tail_slots(
     source: &LiveB5Source<'_>,
-    plan: &PreparedTermBuild,
+    plan: &PreparedGraphTermBuild,
     first_logical_slot: usize,
     slots: &[usize],
     words: &mut [ObjectStorageWord],
@@ -11679,6 +11679,9 @@ impl RegionSetOwner {
                 }
                 Err(TermBuildPlanPreparationRejection::AtomResolution(never)) => match never {},
             };
+            let PreparedTermBuildRecipe::Graph(mut plan) = plan.recipe else {
+                unreachable!("an active writable seed retains its graph recipe");
+            };
             let Some(replacement_young_binary_words) = binary_vheap_base
                 .young_binary_words
                 .checked_add(result_retained_words)
@@ -12018,7 +12021,7 @@ impl RegionSetOwner {
                 ));
             }
         };
-        let plan = PreparedTermBuild {
+        let plan = PreparedGraphTermBuild {
             cohort_outputs: None,
             values,
             nodes: BuildVec::new_in(allocator.clone()),
@@ -12044,7 +12047,6 @@ impl RegionSetOwner {
                     ObjectKind::BitBinary
                 },
             }),
-            _thread_bound: PhantomData,
         };
         let prepared = match self.prepare_term_build_candidate(
             lease,
@@ -16710,7 +16712,7 @@ fn map_term_build_fragment_rejection(
     reason = "cohort outputs share the exact existing graph writer qualification"
 )]
 fn resolve_term_build_cohort_outputs(
-    plan: &mut PreparedTermBuild,
+    plan: &mut PreparedGraphTermBuild,
     roots: &[ExecutionWord],
     imported_roots: &[ExecutionWord],
     source: &LiveB5Source<'_>,
@@ -16768,7 +16770,7 @@ fn resolve_term_build_cohort_outputs(
     reason = "value resolution keeps the sealed plan and exact relocation destination evidence explicit"
 )]
 fn resolve_term_build_value(
-    plan: &PreparedTermBuild,
+    plan: &PreparedGraphTermBuild,
     existing_roots: &[ExecutionWord],
     imported_module_literals: &[ExecutionWord],
     value: usize,
@@ -16850,7 +16852,7 @@ fn resolve_term_build_value(
 }
 
 fn resolve_immediate_term_build_value(
-    plan: &PreparedTermBuild,
+    plan: &PreparedGraphTermBuild,
     value: usize,
     existing_roots: &[ExecutionWord],
 ) -> Result<ExecutionWord, RegionSetTermBuildRejection> {
@@ -16882,7 +16884,7 @@ fn resolve_immediate_term_build_value(
 }
 
 fn resolve_term_build_atom(
-    plan: &PreparedTermBuild,
+    plan: &PreparedGraphTermBuild,
     value: usize,
 ) -> Result<AtomIndex, RegionSetTermBuildRejection> {
     let PreparedTermBuildValue::Inline(word) = plan
@@ -16910,7 +16912,7 @@ fn resolve_term_build_atom(
 )]
 fn qualify_term_build_binary_view_source_with_loan(
     source: &LiveB5Source<'_>,
-    plan: &PreparedTermBuild,
+    plan: &PreparedGraphTermBuild,
     roots: &[ExecutionWord],
     value: usize,
     expected: &BinaryViewSourceExpectation,
@@ -16964,7 +16966,7 @@ fn qualify_term_build_binary_view_source_with_loan(
 )]
 fn qualify_term_build_binary_view_source(
     source: &LiveB5Source<'_>,
-    plan: &PreparedTermBuild,
+    plan: &PreparedGraphTermBuild,
     roots: &[ExecutionWord],
     value: usize,
     expected: &BinaryViewSourceExpectation,
@@ -17047,7 +17049,7 @@ fn qualify_term_build_binary_view_source(
 
 fn prepare_match_lease_pins(
     source: &LiveB5Source<'_>,
-    plan: &PreparedTermBuild,
+    plan: &PreparedGraphTermBuild,
     roots: &[ExecutionWord],
     qualified: Option<&QualifiedBinaryMatchSource<'_, '_>>,
 ) -> Result<smallvec::SmallVec<[usize; 1]>, RegionSetTermBuildRejection> {
@@ -17087,7 +17089,7 @@ fn prepare_match_lease_pins(
 fn initialize_term_build_native_record(
     draft: &mut B5Draft,
     source: &LiveB5Source<'_>,
-    plan: &PreparedTermBuild,
+    plan: &PreparedGraphTermBuild,
     existing_roots: &[ExecutionWord],
     imported_module_literals: &[ExecutionWord],
     definition: usize,
@@ -17185,7 +17187,7 @@ fn initialize_term_build_native_record(
 )]
 fn term_build_binary_view_words(
     source: &LiveB5Source<'_>,
-    plan: &PreparedTermBuild,
+    plan: &PreparedGraphTermBuild,
     roots: &[ExecutionWord],
     value: usize,
     expected: &BinaryViewSourceExpectation,
@@ -17216,7 +17218,7 @@ fn term_build_binary_view_words(
 )]
 fn term_build_binary_view_words_with_loan(
     source: &LiveB5Source<'_>,
-    plan: &PreparedTermBuild,
+    plan: &PreparedGraphTermBuild,
     roots: &[ExecutionWord],
     value: usize,
     expected: &BinaryViewSourceExpectation,
@@ -17275,7 +17277,7 @@ fn term_build_binary_view_words_with_loan(
     reason = "the original context recipe qualifies one source edge in the actual destination"
 )]
 fn resolve_term_build_match_context_source(
-    plan: &PreparedTermBuild,
+    plan: &PreparedGraphTermBuild,
     roots: &[ExecutionWord],
     imported: &[ExecutionWord],
     value: usize,
@@ -17308,7 +17310,7 @@ fn resolve_term_build_match_context_source(
     reason = "the exact lexical source and original writer inputs stay explicit"
 )]
 fn resolve_term_build_match_context_source_with_loan(
-    plan: &PreparedTermBuild,
+    plan: &PreparedGraphTermBuild,
     roots: &[ExecutionWord],
     imported: &[ExecutionWord],
     value: usize,
@@ -17568,7 +17570,7 @@ fn install_initial_term_build_descriptor(
 fn initialize_term_build_match_context(
     draft: &mut B5Draft,
     source: &LiveB5Source<'_>,
-    plan: &PreparedTermBuild,
+    plan: &PreparedGraphTermBuild,
     existing_roots: &[ExecutionWord],
     imported_module_literals: &[ExecutionWord],
     context_source: usize,
@@ -17643,7 +17645,7 @@ fn initialized_draft_native_record(
 fn initialize_term_build_native_record_update(
     draft: &mut B5Draft,
     source: &LiveB5Source<'_>,
-    plan: &PreparedTermBuild,
+    plan: &PreparedGraphTermBuild,
     existing_roots: &[ExecutionWord],
     imported_module_literals: &[ExecutionWord],
     record_source: usize,
@@ -17742,7 +17744,7 @@ fn initialize_term_build_native_record_update(
 fn initialize_term_build_fun(
     draft: &mut B5Draft,
     source: &LiveB5Source<'_>,
-    plan: &PreparedTermBuild,
+    plan: &PreparedGraphTermBuild,
     existing_roots: &[ExecutionWord],
     imported_module_literals: &[ExecutionWord],
     module: usize,
@@ -17821,7 +17823,7 @@ fn initialize_term_build_fun(
 fn initialize_term_build_flat_map(
     draft: &mut B5Draft,
     source: &LiveB5Source<'_>,
-    plan: &PreparedTermBuild,
+    plan: &PreparedGraphTermBuild,
     existing_roots: &[ExecutionWord],
     imported_module_literals: &[ExecutionWord],
     pair_count: usize,
@@ -18011,7 +18013,7 @@ fn read_initialized_draft_direct_word(
 fn initialize_term_build_tuple_update(
     draft: &mut B5Draft,
     source: &LiveB5Source<'_>,
-    plan: &PreparedTermBuild,
+    plan: &PreparedGraphTermBuild,
     existing_roots: &[ExecutionWord],
     imported_module_literals: &[ExecutionWord],
     tuple_source: usize,
@@ -18191,7 +18193,7 @@ fn initialize_term_build_tuple_update(
 fn initialize_term_build_nodes(
     draft: &mut B5Draft,
     source: &LiveB5Source<'_>,
-    plan: &mut PreparedTermBuild,
+    plan: &mut PreparedGraphTermBuild,
     existing_roots: &[ExecutionWord],
     imported_module_literals: &[ExecutionWord],
     first_direct_index: usize,

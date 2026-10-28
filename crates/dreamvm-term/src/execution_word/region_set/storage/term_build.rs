@@ -66,7 +66,13 @@ impl<'build> TermBuilder<'build> {
     }
 
     pub(super) fn new(local_root_count: usize) -> Self {
-        Self { state: TermBuilderState::Empty { allocator: capture_allocator(), local_root_count } }
+        let allocator = capture_allocator();
+        let state = if local_root_count == 0 {
+            TermBuilderState::Empty { allocator, local_root_count }
+        } else {
+            TermBuilderState::Graph(GraphTermBuilder::new_in(local_root_count, allocator))
+        };
+        Self { state }
     }
 
     fn ensure_graph(&mut self) -> Result<&mut GraphTermBuilder<'build>, RegionSetTermBuildRejection> {
