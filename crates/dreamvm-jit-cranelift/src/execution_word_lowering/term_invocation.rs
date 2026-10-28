@@ -1,16 +1,23 @@
 //! Private ABI3 invocation under one original scoped term lender.
+#[cfg(feature = "scoped-term-control-jit")]
 use super::term_entry_adapter::*;
+#[cfg(feature = "scoped-term-control-jit")]
 use dreamvm_interp::{NativeTermControlInvocationEscape, NativeTermControlStep};
+#[cfg(feature = "scoped-term-control-jit")]
 use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, AbiVersion};
+#[cfg(feature = "scoped-term-control-jit")]
 use dreamvm_native_statepoint::{TermControlFlow, TermControlPlan};
+#[cfg(feature = "scoped-term-control-jit")]
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+#[cfg(feature = "scoped-term-control-jit")]
 pub(crate) struct TermInvocationResult {
     pub(crate) status: u32,
     pub(crate) resume_ip: Option<usize>,
     pub(crate) output: Option<NativeTermControlInvocationEscape>,
 }
 
+#[cfg(feature = "scoped-term-control-jit")]
 extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'term_scope, 'plan>(
     runtime: *mut TermRuntimePrefix<'outer>,
     code: *const TermCodePrefix<'plan>,
@@ -153,6 +160,7 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'ter
     clippy::too_many_arguments,
     reason = "retain the original scoped ABI lifetime extents"
 )]
+#[cfg(feature = "scoped-term-control-jit")]
 pub(crate) fn invoke<'services, 'scope, 'loan, 'heap, 'dispatch, 'term_scope, 'plan>(
     text: Option<&crate::safe_artifact_loader::TextArtifact>,
     packet: &'plan TermControlPlan,
@@ -236,7 +244,7 @@ pub(crate) fn invoke<'services, 'scope, 'loan, 'heap, 'dispatch, 'term_scope, 'p
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "scoped-term-control-jit"))]
 pub(crate) mod test_observation {
     use std::cell::Cell;
 

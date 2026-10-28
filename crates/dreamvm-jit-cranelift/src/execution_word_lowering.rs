@@ -138,5 +138,8 @@ fn byte_offset(word: u32) -> Result<i32, RecursiveCallPublicationError> {
         .ok_or(RecursiveCallPublicationError::Offset)
 }
 
-#[cfg(feature = "scoped-term-control-jit")]
+#[cfg(any(
+    feature = "scoped-term-control-jit",
+    feature = "scoped-transaction-jit"
+))]
 pub(crate) mod term_invocation;
