@@ -10,6 +10,7 @@ pub struct NativeTransactionInvocationScope<'scope, 'dispatch, 'ctx, 'term_scope
     plan: &'plan dreamvm_native_statepoint::TransactionPlan,
     operations: &'plan [Option<NativeTransactionOperation>],
     epoch: &'scope std::sync::atomic::AtomicU64,
+    observed_epoch: u64,
     ordinal: u32,
     escape: Option<Result<ProcessWord, InterpError>>,
 }
@@ -57,6 +58,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             plan,
             operations,
             epoch,
+            observed_epoch,
             ordinal,
             escape: None,
         })
@@ -156,6 +158,9 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             .bind(owner.module())
             .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
         for site in prefix {
+            if self.epoch.load(std::sync::atomic::Ordering::Acquire) != self.observed_epoch {
+                return Ok((ResultCode::Interrupt, self.ordinal));
+            }
             if self.dispatcher.process.ip != site.source.offset.index()
                 || self.dispatcher.process.gates.bits() != 0
             {
@@ -247,6 +252,119 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             self.dispatcher.process.fcalls = fcalls;
         }
         Ok((ResultCode::Completed, self.ordinal))
+    }
+
+    /// Publish a selected Small result at its original arithmetic source.
+    /// The result comes from the already-qualified selected native invocation.
+    #[doc(hidden)]
+    pub fn publish_scalar(
+        &mut self,
+        ordinal: u32,
+        value: i64,
+    ) -> Result<(dreamvm_native_code::TransactionOperationResult, u32), NativeLocalCallEntryRefusal>
+    {
+        use dreamvm_native_code::TransactionOperationResult as ResultCode;
+
+        if self.epoch.load(std::sync::atomic::Ordering::Acquire) != self.observed_epoch {
+            return Ok((ResultCode::Interrupt, self.ordinal));
+        }
+        if self.prepare_scalar(ordinal)?.is_none() {
+            return Ok((ResultCode::BeforeSourceDeopt, self.ordinal));
+        }
+        let owner = self.dispatcher.cur_module.owner().dispatch_borrow();
+        let binding = self
+            .plan
+            .execution()
+            .bind(owner.module())
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        let interval = self
+            .plan
+            .scalar_interval(&binding, ordinal)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let (success, end) = interval.successors();
+        let site = self
+            .plan
+            .sites()
+            .get(ordinal as usize)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let successor = self
+            .plan
+            .sites()
+            .get(success as usize)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        if site.source.offset.index().checked_add(1) != Some(successor.source.offset.index()) {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let instruction = binding
+            .resolve_instruction(site.source)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let gc_live = match instruction {
+            Instruction::GcBif2 { live, .. } => Some(*live),
+            Instruction::Bif2 { .. } => None,
+            _ => return Err(NativeLocalCallEntryRefusal::Publication),
+        };
+        let destination = interval.destination();
+        let destination_exists = match destination {
+            Register::X(index) => usize::from(index) < self.dispatcher.process.x_regs.len(),
+            Register::Y(index) => usize::from(index) < self.dispatcher.process.y_top,
+        };
+        let word = self
+            .dispatcher
+            .proc_ctx
+            .as_deref()
+            .and_then(|context| context.term_context)
+            .and_then(|terms| terms.small_word(value).ok());
+        let Some(word) = word.filter(|_| destination_exists) else {
+            return Ok((ResultCode::BeforeSourceDeopt, self.ordinal));
+        };
+        let cost = self.dispatcher.selected_instruction_cost(
+            instruction,
+            &owner,
+            site.source.offset.index(),
+        );
+        let before = self.dispatcher.process.fcalls;
+        let after = before.saturating_sub(cost as i32);
+        let steps = self.dispatcher.slot_steps.saturating_add(site.source_steps);
+        if self.dispatcher.preemptible
+            && LatencyPolicy::ALLOW_PREEMPTION
+            && ((cost != 0 && LatencyPolicy::should_yield(after))
+                || steps >= SLOT_STEP_CAP
+                || dreamvm_gc::young_alloc_pressure())
+        {
+            return Ok((ResultCode::BeforeSourceDeopt, self.ordinal));
+        }
+        if let Some(live) = gc_live {
+            self.dispatcher.process.record_gc_live(live);
+        }
+        self.dispatcher.process.fcalls = after;
+        self.dispatcher.slot_steps = steps;
+        if let Err(error) = self
+            .dispatcher
+            .process
+            .write_process_word(destination, word)
+        {
+            self.escape = Some(Err(error));
+            return Ok((ResultCode::Pending, ordinal));
+        }
+        self.ordinal = success;
+        self.dispatcher.process.ip = successor.source.offset.index();
+        let mut ip = self.dispatcher.process.ip;
+        let mut fcalls = self.dispatcher.process.fcalls;
+        if let Err(error) = self
+            .dispatcher
+            .finish_successful_instruction_postlude(&mut ip, &mut fcalls)
+        {
+            self.dispatcher.process.ip = ip;
+            self.dispatcher.process.fcalls = fcalls;
+            self.escape = Some(Err(error));
+            return Ok((ResultCode::Pending, self.ordinal));
+        }
+        self.dispatcher.process.ip = ip;
+        self.dispatcher.process.fcalls = fcalls;
+        if success != end {
+            return self.publish_pure_prefix(success);
+        }
+        Ok((ResultCode::Completed, success))
     }
 
     /// Observe the original slot state after a completed operation.
