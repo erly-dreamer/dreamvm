@@ -200,6 +200,16 @@ fn default_policy_native_transaction_census() {
             .and_then(Weak::upgrade)
             .expect("original service");
         let before = service.snapshot();
+        let cold_before = {
+            let state = lock(&service.inner.state);
+            state
+                .cold_entries
+                .iter()
+                .flatten()
+                .filter(|row| row.source == source && row.entry_ip == head_ip && row.arity == arity)
+                .map(|row| (row.count, cold_policy(row.policy)))
+                .collect::<Vec<_>>()
+        };
         execution_word_invocation::observation::begin(source, 256);
         execution_word_invocation::deep_external_observation::begin([source, source]);
         let mut actual = None;
@@ -250,7 +260,7 @@ fn default_policy_native_transaction_census() {
             );
         }
         eprintln!(
-            "{watched}:{function}/{arity} invocations={invocations:?} nominations={nominations:?} cold={cold:?} skip={skip:?} service_before={before:?} service_after={after:?}"
+            "{watched}:{function}/{arity} invocations={invocations:?} nominations={nominations:?} cold_before={cold_before:?} cold_after={cold:?} skip={skip:?} service_before={before:?} service_after={after:?}"
         );
         if let Some(probe) = probe {
             eprintln!("ping loop increment callsite: {:?}", probe.snapshot());
