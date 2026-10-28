@@ -378,7 +378,8 @@ mod selected_native_transaction;
 #[cfg(feature = "scoped-transaction-jit")]
 #[doc(hidden)]
 pub use selected_native_transaction::{
-    NativeTransactionOperation, bind_native_transaction_operation,
+    NativeTransactionInvocationScope, NativeTransactionOperation,
+    bind_native_transaction_operation,
 };
 #[doc(hidden)]
 pub use dreamvm_native_statepoint::TermControlPlan;

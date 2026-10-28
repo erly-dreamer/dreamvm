@@ -2,6 +2,65 @@
 use super::*;
 use dreamvm_native_statepoint::TransactionFrontier as Frontier;
 
+/// Original Dispatcher and generation-bound operations for one native entry.
+/// This lexical owner contains no alternate term roots or continuation.
+#[doc(hidden)]
+pub struct NativeTransactionInvocationScope<'scope, 'dispatch, 'ctx, 'term_scope, 'plan> {
+    dispatcher: &'scope mut Dispatcher<'dispatch, 'ctx, 'term_scope>,
+    plan: &'plan dreamvm_native_statepoint::TransactionPlan,
+    operations: &'plan [Option<NativeTransactionOperation>],
+    epoch: &'scope std::sync::atomic::AtomicU64,
+    ordinal: u32,
+}
+
+impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
+    NativeTransactionInvocationScope<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
+{
+    /// Qualify the exact current owner, source and frame before native entry.
+    /// Refusal leaves the original Dispatcher and source unchanged.
+    #[doc(hidden)]
+    pub fn new(
+        dispatcher: &'scope mut Dispatcher<'dispatch, 'ctx, 'term_scope>,
+        plan: &'plan dreamvm_native_statepoint::TransactionPlan,
+        operations: &'plan [Option<NativeTransactionOperation>],
+        epoch: &'scope std::sync::atomic::AtomicU64,
+        observed_epoch: u64,
+        ordinal: u32,
+    ) -> Result<Self, NativeLocalCallEntryRefusal> {
+        let context_matches = dispatcher.proc_ctx.as_deref().is_some_and(|ctx| {
+            let domain = ctx.services.identity_domain();
+            ctx.current_process.as_ref().is_some_and(|current| {
+                current.pid == &dispatcher.process.pid
+                    && current.key.matches(domain, &dispatcher.process.pid)
+            }) && dispatcher
+                .cur_module
+                .activated_module()
+                .belongs_to_vm(domain)
+                && ctx.resident_ops.identity_domain().same_vm(domain)
+                && ctx.term_context.is_some()
+                && ctx.lexical_semantics.is_some()
+        });
+        if operations.len() != plan.sites().len()
+            || !core::ptr::eq(epoch, dispatcher.process.code_load_epoch().as_atomic())
+            || epoch.load(std::sync::atomic::Ordering::Acquire) != observed_epoch
+            || dispatcher.process.native_local_call.active.is_some()
+            || dispatcher.process.gates.bits() != 0
+            || !context_matches
+            || plan.execution().bind(&dispatcher.cur_module).is_err()
+            || !dispatcher.transaction_source_shape_is_current(plan, ordinal)
+        {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        Ok(Self {
+            dispatcher,
+            plan,
+            operations,
+            epoch,
+            ordinal,
+        })
+    }
+}
+
 impl Dispatcher<'_, '_, '_> {
     /// Check the source-relative shape against the current canonical frame.
     /// An unprovable frame or handler keeps the original bytecode source.
