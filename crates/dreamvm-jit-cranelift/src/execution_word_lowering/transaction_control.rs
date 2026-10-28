@@ -336,6 +336,13 @@ impl TransactionFrontierDraft {
         use core::mem::offset_of;
         use cranelift_codegen::ir::condcodes::IntCC;
         type Frame = TransactionFramePrefix<'static, 'static, 'static, 'static, 'static, 'static>;
+        if self
+            .entry_branches
+            .first()
+            .is_none_or(|branch| function.layout.inst_block(*branch) != Some(entry))
+        {
+            return Err(TransactionPlanRejection::Semantic);
+        }
         if self.source_blocks.len() != plan.sites().len()
             || self.source_stores.len() != plan.sites().len()
             || self.entry_branches.len() != plan.sites().len()
