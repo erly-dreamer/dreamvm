@@ -8,6 +8,14 @@ per-row minima from incompatible products. The
 [historical baseline](runs/pre-c1-c3-baseline-summary.md) preserves its workloads
 and settings. Current pinned OTP separately owns semantic correctness.
 
+The unpromoted [scoped native transaction candidate](runs/scoped-transaction-2026-10-28.md)
+costs 1.520x CPU and 1.597x instructions on the original gen_server workload
+against its ordinary default baseline after removing repeated immutable entry
+qualification, with separated ranges in five pairs. The initial prototype
+costs 3.444x CPU and 4.451x instructions. It remains default off while remaining
+execution costs are investigated.
+This experiment does not replace the selected-product standing below.
+
 ## Latest focused comparison
 
 The [completed scheduler result comparison](runs/completed-slot-results-2026-10-28.md)

@@ -187,7 +187,31 @@ fingerprint and artifact-key domain; ABI 3.0 is not reinterpreted.
 The helper qualifies its sealed frontier and invokes the original typed
 `op_*` primitive directly, without `dispatch_instr` or another general opcode
 match. Original BIF settlement and successful-instruction postludes remain
-authoritative. Before a helper or cold exit, publish completed scalar writes,
+authoritative. Bound Rust primitives perform canonical settlement before
+returning compact control across their indirect call. A stopped outcome moves
+directly into the invocation's existing escape seat. Keep the small success
+path and one shared, noninlined stopped-outcome implementation; stateless BIF
+Direct/Replay can be routine work in that implementation. Return-frame
+nomination remains after the raw operation and before settlement, including
+pending calls. Fitting synchronous BIF completion retains its original
+continuation.
+
+Keep fresh-entry qualification and synchronized source checks. Remove an
+immediate repeated shape check only for the same ordinal with no intervening
+publication or mutation. Fused scalar/prefix publication can reach a different
+frontier and retains its qualification there. FrameTransfer::Preserve alone
+does not establish which semantic action ran or its successor initialization.
+After a committed operation, publish canonical IP, reductions and the resolved
+ordinal before successor qualification. A failed successor qualification or
+absent sealed successor hands off without replaying the operation.
+
+One complete Rust panic boundary inside the C helper covers synchronization,
+publication, execution, settlement, observation refresh and next-input
+preparation. Preserve an already seated pending outcome beside the panic for
+postlease retirement. A rejected duplicate panic payload remains bound until
+abort; it must not be destroyed inside the lender.
+
+Before a helper or cold exit, publish completed scalar writes,
 pure transfers, exact canonical X/Y geometry, source, steps and paid phase.
 Count every source instruction, including zero-cost instructions, and retain
 the original slot step cap, allocation pressure and preemption ordering.
@@ -221,9 +245,13 @@ sentinel return or exception discards the hint and continues through ordinary
 bytecode; count that interval as fallback. Refusal consumes the offer without
 probing again at the same instruction. Later genuine handoffs may offer
 again. Pending operations offer only through their canonical completion
-owner, after commit and postlude. An IP alone never authorizes replay or
-completion. Preserve existing ABI 3.0 attachments and integer bank/retirement
-owners until their complete supported boundaries are replaced.
+owner, after commit and postlude. When that completion requires same-slot
+source retirement, the exact one-shot source follows the existing resident
+continuation until retirement completes; qualification then runs afresh.
+An ordinary service or yield still discards the offer. An IP alone never
+authorizes replay or completion. Preserve existing ABI 3.0 attachments and
+integer bank/retirement owners until their complete supported boundaries are
+replaced.
 
 ### Complete consumer and qualification
 
