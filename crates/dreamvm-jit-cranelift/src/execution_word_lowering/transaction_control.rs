@@ -244,6 +244,10 @@ struct TransactionJumpReceipt {
 
 struct TransactionScalarReceipt {
     ordinal: u32,
+    source_clear: cranelift_codegen::ir::Inst,
+    prepare_input_clear: cranelift_codegen::ir::Inst,
+    prepare_result_clear: cranelift_codegen::ir::Inst,
+    publish_input_clear: cranelift_codegen::ir::Inst,
     ready: cranelift_codegen::ir::Value,
     ready_branch: cranelift_codegen::ir::Inst,
     prepared: cranelift_codegen::ir::Block,
@@ -555,6 +559,30 @@ impl TransactionFrontierDraft {
                     && function.dfg.inst_args(inst) == [left, right])
             };
             let source_block = self.source_blocks[receipt.ordinal as usize];
+            let clear_store = |inst, offset, block| {
+                matches!(function.dfg.insts[inst], InstructionData::Store { args, offset: actual, .. }
+                    if args[1] == parameters[2] && constant(args[0]) == Some(0) && i32::from(actual) == offset as i32)
+                    && function.layout.inst_block(inst) == Some(block)
+            };
+            if !clear_store(
+                receipt.source_clear,
+                offset_of!(Frame, result_mask),
+                source_block,
+            ) || !clear_store(
+                receipt.prepare_input_clear,
+                offset_of!(Frame, input_mask),
+                receipt.prepare,
+            ) || !clear_store(
+                receipt.prepare_result_clear,
+                offset_of!(Frame, result_mask),
+                receipt.prepare,
+            ) || !clear_store(
+                receipt.publish_input_clear,
+                offset_of!(Frame, input_mask),
+                receipt.publish,
+            ) {
+                return Err(TransactionPlanRejection::Semantic);
+            }
             let ready_check = |value, block| {
                 let Some(and) = value_inst(value) else {
                     return false;
@@ -606,6 +634,32 @@ impl TransactionFrontierDraft {
                         && blocks[1].block(&function.dfg.value_lists) == no)
                     && function.layout.inst_block(inst) == Some(block)
             };
+            let before = |block, earlier, later| {
+                function
+                    .layout
+                    .block_insts(block)
+                    .take_while(|inst| *inst != later)
+                    .any(|inst| inst == earlier)
+            };
+            if !before(source_block, receipt.source_clear, receipt.ready_branch)
+                || !before(
+                    receipt.prepare,
+                    receipt.prepare_input_clear,
+                    receipt.prepare_call,
+                )
+                || !before(
+                    receipt.prepare,
+                    receipt.prepare_result_clear,
+                    receipt.prepare_call,
+                )
+                || !before(
+                    receipt.publish,
+                    receipt.publish_input_clear,
+                    receipt.result_store,
+                )
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
             if !ready_check(receipt.ready, source_block)
                 || !branch_matches(
                     receipt.ready_branch,
@@ -1420,7 +1474,7 @@ pub(crate) fn lower_transaction_frontiers(
             use SelectedSmallArithmeticOperator as Op;
             use dreamvm_term::fixnum::{FIXNUM_MAX, FIXNUM_MIN};
             let clear_result = builder.ins().iconst(I32, 0);
-            builder.ins().store(
+            let source_clear = builder.ins().store(
                 MemFlagsData::new(),
                 clear_result,
                 frame,
@@ -1448,13 +1502,13 @@ pub(crate) fn lower_transaction_frontiers(
             let ready_branch = builder.ins().brif(ready, prepared, &[], prepare, &[]);
             builder.switch_to_block(prepare);
             let clear = builder.ins().iconst(I32, 0);
-            builder.ins().store(
+            let prepare_input_clear = builder.ins().store(
                 MemFlagsData::new(),
                 clear,
                 frame,
                 offset_of!(Frame, input_mask) as i32,
             );
-            builder.ins().store(
+            let prepare_result_clear = builder.ins().store(
                 MemFlagsData::new(),
                 clear,
                 frame,
@@ -1559,7 +1613,7 @@ pub(crate) fn lower_transaction_frontiers(
             let scalar_branch = builder.ins().brif(fits, publish, &[], deopt, &[]);
             builder.switch_to_block(publish);
             let clear = builder.ins().iconst(I32, 0);
-            builder.ins().store(
+            let publish_input_clear = builder.ins().store(
                 MemFlagsData::new(),
                 clear,
                 frame,
@@ -1580,6 +1634,10 @@ pub(crate) fn lower_transaction_frontiers(
             );
             scalars.push(TransactionScalarReceipt {
                 ordinal: ordinal as u32,
+                source_clear,
+                prepare_input_clear,
+                prepare_result_clear,
+                publish_input_clear,
                 ready,
                 ready_branch,
                 prepared,
