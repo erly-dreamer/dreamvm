@@ -1038,10 +1038,10 @@ fn role_name(role: NativeFunctionRole) -> &'static str {
         NativeFunctionRole::ScopedTermControlOperationThunk => {
             "scoped-term-control-operation-thunk"
         }
-    }
         NativeFunctionRole::ScopedTransactionEntry => "scoped-transaction-entry",
         NativeFunctionRole::ScopedTransactionBody => "scoped-transaction-body",
         NativeFunctionRole::ScopedTransactionOperationThunk => "scoped-transaction-operation-thunk",
+    }
 }
 
 fn object_format_name(format: ObjectFormat) -> &'static str {
