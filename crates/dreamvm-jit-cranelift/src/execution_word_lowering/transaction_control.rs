@@ -1018,6 +1018,81 @@ impl TransactionFrontierDraft {
                 ) {
                     return Err(TransactionPlanRejection::Semantic);
                 }
+                if opcode == Opcode::Brif {
+                    let known = self.entry_branches.contains(&inst)
+                        || self.jumps.iter().any(|receipt| receipt.branch == inst)
+                        || self.scalars.iter().any(|receipt| {
+                            [
+                                receipt.ready_branch,
+                                receipt.prepared_branch,
+                                receipt.escape_branch,
+                                receipt.check_branch,
+                                receipt.branch,
+                            ]
+                            .contains(&inst)
+                        })
+                        || self.outcomes.iter().any(|receipt| {
+                            receipt.completion_branch == inst
+                                || receipt.escape_branch == inst
+                                || receipt.target_branches.contains(&inst)
+                        });
+                    if !known {
+                        return Err(TransactionPlanRejection::Semantic);
+                    }
+                } else if opcode == Opcode::Jump {
+                    let known = self.jumps.iter().any(|receipt| receipt.jump == inst)
+                        || self
+                            .outcomes
+                            .iter()
+                            .any(|receipt| receipt.empty_jump == Some(inst));
+                    if !known {
+                        let source = self
+                            .source_blocks
+                            .iter()
+                            .position(|source| *source == block);
+                        let InstructionData::Jump { destination, .. } = &function.dfg.insts[inst]
+                        else {
+                            return Err(TransactionPlanRejection::Semantic);
+                        };
+                        if source.is_none_or(|source| {
+                            self.jumps
+                                .iter()
+                                .any(|receipt| receipt.ordinal as usize == source)
+                                || self
+                                    .outcomes
+                                    .iter()
+                                    .any(|receipt| receipt.source as usize == source)
+                        }) || destination.block(&function.dfg.value_lists) != self.deopt
+                        {
+                            return Err(TransactionPlanRejection::Semantic);
+                        }
+                    }
+                } else if opcode == Opcode::Return {
+                    let known = self
+                        .scalars
+                        .iter()
+                        .any(|receipt| receipt.return_inst == inst)
+                        || self
+                            .outcomes
+                            .iter()
+                            .any(|receipt| receipt.return_inst == inst);
+                    if !known {
+                        let expected = if block == self.deopt {
+                            Some(
+                                dreamvm_native_code::TransactionOperationResult::BeforeSourceDeopt
+                                    as i64,
+                            )
+                        } else if block == self.invalid {
+                            Some(u32::MAX as i64)
+                        } else {
+                            None
+                        };
+                        let args = function.dfg.inst_args(inst);
+                        if args.len() != 1 || expected.is_none() || constant(args[0]) != expected {
+                            return Err(TransactionPlanRejection::Semantic);
+                        }
+                    }
+                }
                 match function.dfg.insts[inst] {
                     InstructionData::Load { arg, offset, .. } => {
                         let offset = i32::from(offset);
