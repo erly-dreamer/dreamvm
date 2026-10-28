@@ -7232,6 +7232,9 @@ mod original_process_dispatch_tests {
         drop(call);
         assert_eq!(terminal.exception, Some(ExceptionSpec::Badarg));
 
+        let brand = NativeCallBrand::new();
+        let args_backend = NoArguments;
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &args_backend));
         FUTURE_DROPS.with(|drops| drops.set(0));
         let table = test_table(mismatched_future, SelectedBifCostModel::Constant(1));
         let row = table
