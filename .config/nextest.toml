@@ -123,7 +123,7 @@ filter = 'test(time_calendar_os_diff_matches_otp) | test(dream_mnesia_contended_
 threads-required = "num-test-threads"
 
 # These unchanged bounded workloads time out in the full sweep and pass
-# repeated quiet serial runs. Reserve the pool so their existing child and
+# quiet serial runs. Reserve the pool so their existing child and
 # per-case deadlines run without unrelated nextest work beside them.
 [[profile.default.overrides]]
 filter = '''
@@ -131,7 +131,11 @@ filter = '''
     test(=send_message_match_spec_association_removal_cases_a_and_b)
     | test(=send_message_match_spec_association_removal_case_c_divergence)
 ))
-| (package(dreamvm-sched) & test(=process_kernel::map_snapshot_source_tests::snapshot_association_exact_live_source_partition_and_major_gc))
+| (package(dreamvm-sched) & (
+    test(=process_kernel::map_snapshot_source_tests::snapshot_association_exact_live_source_partition_and_major_gc)
+    | test(=process_kernel::map_snapshot_source_tests::snapshot_association_runtime_persistent_value_native_send_materializes_direct_hamt_collision)
+    | test(=process_kernel::map_snapshot_source_tests::snapshot_association_runtime_persistent_value_native_send_materializes_direct_hamt_compound)
+))
 '''
 threads-required = "num-test-threads"
 
