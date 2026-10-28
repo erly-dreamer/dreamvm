@@ -10470,6 +10470,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     || steps >= SLOT_STEP_CAP
                     || dreamvm_gc::young_alloc_pressure())
             {
+                #[cfg(feature = "test-observability")]
+                if steps >= SLOT_STEP_CAP {
+                    dispatch_observation::note_step_cap_stop();
+                }
                 if !quantum_exhausted {
                     // Pressure and the step cap stop before this instruction
                     // executes or acquires a paid source. Its replay must pay

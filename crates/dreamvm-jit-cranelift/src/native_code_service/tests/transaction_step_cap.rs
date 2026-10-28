@@ -51,6 +51,7 @@ fn run_countdown(native: bool) -> (dreamvm_ir::InstructionSource, i32, Term, u32
     drop(target);
     assert!(scheduler.test_begin_beam_turn_with_allowance(&pid, 1_000_000));
     transaction_observation::clear();
+    dreamvm_interp::dispatch_observation::reset();
     let mut stop = None;
     let mut peak = 0;
     for _ in 0..10000 {
@@ -60,7 +61,8 @@ fn run_countdown(native: bool) -> (dreamvm_ir::InstructionSource, i32, Term, u32
                 .map_or(0, |count| count.max_steps));
         }
         match result {
-            RunResult::Yielded(owner) if owner == pid && stop.is_none() => {
+            RunResult::Yielded(owner) if owner == pid && stop.is_none()
+                && dreamvm_interp::dispatch_observation::snapshot().step_cap_stops > 0 => {
                 let observed = scheduler.test_beam_source_and_allowance(&pid).expect("stopped actor source");
                 if observed.0.function == function_source && observed.1 > 0 {
                     stop = Some(observed);

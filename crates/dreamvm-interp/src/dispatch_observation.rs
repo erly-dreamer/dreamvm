@@ -11,6 +11,8 @@ pub struct DispatchCounts {
     pub instructions: u64,
     /// Instructions whose prologue ran the per-instruction gate checks.
     pub gate_checks: u64,
+    /// Original instruction-step cap stops before their source executes.
+    pub step_cap_stops: u64,
     /// `put_list` and `put_tuple` instructions that fell back to a
     /// construction request instead of building in place.
     pub construction_requests: u64,
@@ -21,6 +23,7 @@ thread_local! {
         Cell::new(DispatchCounts {
             instructions: 0,
             gate_checks: 0,
+            step_cap_stops: 0,
             construction_requests: 0,
         })
     };
@@ -41,6 +44,14 @@ pub(crate) fn note_instruction() {
     COUNTS.with(|counts| {
         let mut value = counts.get();
         value.instructions += 1;
+        counts.set(value);
+    });
+}
+
+pub(crate) fn note_step_cap_stop() {
+    COUNTS.with(|counts| {
+        let mut value = counts.get();
+        value.step_cap_stops += 1;
         counts.set(value);
     });
 }
