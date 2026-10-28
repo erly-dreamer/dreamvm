@@ -13012,7 +13012,7 @@ impl RegionSetOwner {
         &self,
         lease: &SchedulerTermLease,
         existing_roots: &[ExecutionWord],
-        mut plan: PreparedTermBuild,
+        mut plan: PreparedGraphTermBuild,
         replacement_young_binary_words: usize,
         replacement_old_binary_words: usize,
     ) -> Result<PreparedRegionSetTermBuild, RegionSetTermBuildRejection> {
