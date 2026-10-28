@@ -5404,6 +5404,36 @@ impl Scheduler {
         self.kernel.resident_count()
     }
 
+    /// Begin one real actor turn with a test-selected reduction allowance.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_begin_beam_turn_with_allowance(&mut self, pid: &DreamPid, allowance: i32) -> bool {
+        assert!(allowance > dreamvm_interp::LatencyPolicy::SLOT_BUDGET);
+        self.claim_test_resident_home();
+        let metrics = Arc::clone(&self.env.vm_registries.runtime_metrics);
+        self.kernel.with_beam_task_mut(pid, |task| {
+            task.reduction_accounting.begin_turn(&mut task.interp, &metrics);
+            task.interp.fcalls = allowance;
+        }).is_some()
+    }
+
+    /// Inspect the actor's current original source and remaining reductions.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_beam_source_and_allowance(&self, pid: &DreamPid) -> Option<(dreamvm_ir::InstructionSource, i32)> {
+        self.kernel.with_beam_task(pid, |task| {
+            let module = task.interp.current_dispatch_activated_module().unwrap_or(task.module.as_ref()).module();
+            let function = module.function_at_ip(task.interp.ip)?;
+            Some((dreamvm_ir::InstructionSource {
+                function: dreamvm_ir::FunctionSourceIdentity {
+                    module: module.semantic_identity(),
+                    entry: function.entry,
+                },
+                offset: dreamvm_ir::InstructionOffset::new(task.interp.ip),
+            }, task.interp.fcalls))
+        }).flatten()
+    }
+
     /// Expire due process timers through the production state owner for a test.
     #[doc(hidden)]
     pub fn test_expire_timers(&mut self, now: u64) -> usize {

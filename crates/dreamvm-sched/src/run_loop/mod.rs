@@ -245,7 +245,7 @@ pub(crate) struct SlotReductionAccounting {
 }
 
 impl SlotReductionAccounting {
-    fn begin_turn(
+    pub(crate) fn begin_turn(
         &mut self,
         process: &mut ProcessImpl,
         metrics: &dreamvm_resources::runtime_metrics::RuntimeMetrics,
