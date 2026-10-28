@@ -1538,6 +1538,7 @@ impl RegionSetOwner {
             let (mut stage, words, outputs) = match self.prepare_scalar_tuple_copy(
                 &source,
                 &[root],
+                Some(&source),
                 Some(work_budget),
                 work_performed,
             )? {
@@ -1607,6 +1608,7 @@ impl RegionSetOwner {
         &self,
         source: &LiveB5Source<'_>,
         roots: &[ExecutionWord],
+        same_owner_target: Option<&LiveB5Source<'_>>,
         work_budget: Option<usize>,
         work_performed: &mut usize,
     ) -> Result<ScalarTupleCopyPreparation, RegionSetTermBuildRejection> {
@@ -1641,23 +1643,24 @@ impl RegionSetOwner {
                 if end > live_len {
                     return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                 }
-                let target = LiveB5Source::open_region_set_detach(self)
-                    .map_err(map_term_build_relocation_rejection)?;
-                if direct.source_span
-                    > target.descriptor.young_capacity - target.descriptor.young_len
-                {
-                    return Ok(ScalarTupleCopyPreparation::Miss);
-                }
-                if work_budget.is_some_and(|budget| {
-                    direct.source_span > budget.saturating_sub(*work_performed)
-                }) {
-                    return Ok(ScalarTupleCopyPreparation::Miss);
-                }
-                *work_performed = work_performed.saturating_add(direct.source_span);
-                let Some(stage) =
-                    Self::prepare_single_tuple_tail_in_source(&target, direct.source_span)?
-                else {
-                    return Ok(ScalarTupleCopyPreparation::Miss);
+                let stage = if let Some(target) = same_owner_target {
+                    if direct.source_span
+                        > target.descriptor.young_capacity - target.descriptor.young_len
+                        || work_budget.is_some_and(|budget| {
+                            direct.source_span > budget.saturating_sub(*work_performed)
+                        })
+                    {
+                        return Ok(ScalarTupleCopyPreparation::Miss);
+                    }
+                    *work_performed = work_performed.saturating_add(direct.source_span);
+                    let Some(stage) =
+                        Self::prepare_single_tuple_tail_in_source(target, direct.source_span)?
+                    else {
+                        return Ok(ScalarTupleCopyPreparation::Miss);
+                    };
+                    Some(stage)
+                } else {
+                    None
                 };
                 let mut scalar = true;
                 for index in start + 1..end {
@@ -1689,6 +1692,18 @@ impl RegionSetOwner {
                     }
                 }
                 if scalar {
+                    let stage = if let Some(stage) = stage {
+                        stage
+                    } else {
+                        let target = LiveB5Source::open_region_set_detach(self)
+                            .map_err(map_term_build_relocation_rejection)?;
+                        let Some(stage) =
+                            Self::prepare_single_tuple_tail_in_source(&target, direct.source_span)?
+                        else {
+                            return Ok(ScalarTupleCopyPreparation::Miss);
+                        };
+                        stage
+                    };
                     if work_budget.is_some_and(|budget| {
                         direct.source_span > budget.saturating_sub(*work_performed)
                     }) {
@@ -1805,7 +1820,7 @@ impl RegionSetOwner {
         }
         let source = LiveB5Source::open_region_set_detach(source_owner)
             .map_err(map_term_build_relocation_rejection)?;
-        match self.prepare_scalar_tuple_copy(&source, roots, None, &mut 0)? {
+        match self.prepare_scalar_tuple_copy(&source, roots, None, None, &mut 0)? {
             ScalarTupleCopyPreparation::OtherGraph => {}
             ScalarTupleCopyPreparation::Miss => return Ok(callback(None)),
             ScalarTupleCopyPreparation::Ready {
