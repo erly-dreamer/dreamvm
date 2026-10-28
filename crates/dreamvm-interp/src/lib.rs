@@ -10702,7 +10702,43 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 self.finish_successful_instruction_postlude(&mut ip, &mut fcalls)?;
                 Ok(DispatchInstructionOutcome::Continue { ip, fcalls })
             }
-            Err(DispatchStop::Step(step)) => {
+            Err(stop) => self.finish_stopped_instruction(
+                stop,
+                module_arc,
+                ip,
+                fcalls,
+                fcalls_before_instruction,
+                cost,
+                steps,
+                semantic_continuation,
+                deferred_saved_call_refresh,
+                native_trace_prebody,
+                consumed_native_debit,
+            ),
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the original instruction receipts stay explicit"
+    )]
+    #[inline(never)]
+    fn finish_stopped_instruction(
+        &mut self,
+        stop: DispatchStop,
+        module_arc: &ExecutionModuleDispatchBorrow,
+        mut ip: usize,
+        mut fcalls: i32,
+        fcalls_before_instruction: i32,
+        cost: u32,
+        steps: u32,
+        semantic_continuation: bool,
+        deferred_saved_call_refresh: bool,
+        native_trace_prebody: bool,
+        consumed_native_debit: Option<selected_native_entry::ConsumedNativeInstructionDebit>,
+    ) -> Result<DispatchInstructionOutcome, InterpError> {
+        match stop {
+            DispatchStop::Step(step) => {
                 // Boundary: a terminal step leaves the loop. The handler set
                 // any `resume_ip` it needs inside `step`; flush the locals so
                 // the canonical fields match before `finalize_step`.
@@ -10712,10 +10748,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     .map(DispatchInstructionOutcome::Finished)
             }
 
-            Err(DispatchStop::Error(
+            DispatchStop::Error(
                 e @ (InterpError::Yielded { resume_ip }
                 | InterpError::InstructionService { resume_ip }),
-            )) if deferred_saved_call_refresh
+            ) if deferred_saved_call_refresh
                 && !self.process.gates.saved_call_refresh_pending()
                 && resume_ip == ip
                 && module_arc.same_owner(self.cur_module.owner()) =>
@@ -10736,12 +10772,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 Err(e)
             }
 
-            Err(DispatchStop::Error(
+            DispatchStop::Error(
                 e @ InterpError::SelectedTraceSemanticService {
                     resume_ip,
                     allocation_retry: false,
                 },
-            )) if native_trace_prebody
+            ) if native_trace_prebody
                 && resume_ip == ip
                 && module_arc.same_owner(self.cur_module.owner())
                 && self.process.has_retained_native_callers()
@@ -10772,9 +10808,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 Err(e)
             }
 
-            Err(DispatchStop::Error(
+            DispatchStop::Error(
                 e @ InterpError::LexicalSemanticWorkspaceRequested { resume_ip },
-            )) => {
+            ) => {
                 self.process.ip = resume_ip;
                 // ETS admits its retained operation before requesting the
                 // lexical workspace. Its first call entry has already
@@ -10793,14 +10829,14 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 Err(e)
             }
 
-            Err(DispatchStop::Error(e @ InterpError::ResidentReceiveService { resume_ip, .. })) => {
+            DispatchStop::Error(e @ InterpError::ResidentReceiveService { resume_ip, .. }) => {
                 self.process.ip = resume_ip;
                 self.process.fcalls = fcalls_before_instruction;
                 self.save_dispatch_module();
                 Err(e)
             }
 
-            Err(DispatchStop::Error(e @ InterpError::ResidentSignalServiceBoundary)) => {
+            DispatchStop::Error(e @ InterpError::ResidentSignalServiceBoundary) => {
                 // The scheduler has not folded the resident signal prefix,
                 // so this instruction has not observed mailbox state or
                 // performed its body. Its same-IP service replay bears the
@@ -10811,10 +10847,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 Err(e)
             }
 
-            Err(DispatchStop::Error(
+            DispatchStop::Error(
                 e @ (InterpError::LexicalSemanticService { resume_ip, .. }
                 | InterpError::LexicalSemanticRootRequested { resume_ip, .. }),
-            )) => {
+            ) => {
                 // Hot guards advance loop-local IP without updating the
                 // canonical field. Child-root admission resumes that same
                 // instruction just like semantic Service does.
@@ -10824,14 +10860,14 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 Err(e)
             }
 
-            Err(DispatchStop::Error(e @ InterpError::LexicalSemanticFailure(_))) => {
+            DispatchStop::Error(e @ InterpError::LexicalSemanticFailure(_)) => {
                 self.process.ip = ip;
                 self.process.fcalls = fcalls;
                 self.save_dispatch_module();
                 Err(e)
             }
 
-            Err(DispatchStop::Error(e @ InterpError::OperandMaterializationRequested { .. })) => {
+            DispatchStop::Error(e @ InterpError::OperandMaterializationRequested { .. }) => {
                 // Materialization is preparation for this exact Move, not
                 // execution of it. Restore the pre-instruction budget so
                 // the same-IP ready-holder consumer bears the sole opcode
@@ -10841,7 +10877,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 Err(e)
             }
 
-            Err(DispatchStop::Error(e @ InterpError::SelectValMaterializationRequested { .. })) => {
+            DispatchStop::Error(e @ InterpError::SelectValMaterializationRequested { .. }) => {
                 // The source and cases have only been qualified. Restore
                 // the pre-instruction budget so the ready-target replay
                 // bears the sole SelectVal reduction and branch effect.
@@ -10850,31 +10886,29 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 Err(e)
             }
 
-            Err(DispatchStop::Error(e @ InterpError::PutRecordMaterializationRequested { .. })) => {
+            DispatchStop::Error(e @ InterpError::PutRecordMaterializationRequested { .. }) => {
                 self.process.fcalls = fcalls_before_instruction;
                 self.save_dispatch_module();
                 Err(e)
             }
 
-            Err(DispatchStop::Error(InterpError::BinaryMatchConstructionRequested {
-                mut request,
-            })) => {
+            DispatchStop::Error(InterpError::BinaryMatchConstructionRequested { mut request }) => {
                 request.opcode_debit = Some(cost);
                 self.process.fcalls = fcalls_before_instruction;
                 self.save_dispatch_module();
                 Err(InterpError::BinaryMatchConstructionRequested { request })
             }
 
-            Err(DispatchStop::Error(
+            DispatchStop::Error(
                 e @ (InterpError::PutListConstructionRequested { .. }
                 | InterpError::PutTupleConstructionRequested { .. }),
-            )) => {
+            ) => {
                 self.process.fcalls = fcalls_before_instruction;
                 self.save_dispatch_module();
                 Err(e)
             }
 
-            Err(DispatchStop::Error(InterpError::MapUpdateSettlementRequested { request })) => {
+            DispatchStop::Error(InterpError::MapUpdateSettlementRequested { request }) => {
                 self.process.fcalls = fcalls;
                 match self.try_settle_lexical_map_update(request) {
                     Ok(Ok(())) => {
@@ -10893,9 +10927,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 }
             }
 
-            Err(DispatchStop::Error(InterpError::GetMapElementsSettlementRequested {
-                request,
-            })) => {
+            DispatchStop::Error(InterpError::GetMapElementsSettlementRequested { request }) => {
                 self.process.fcalls = fcalls;
                 match self.try_settle_lexical_get_map_elements(request) {
                     Ok(Ok(())) => {
@@ -10914,9 +10946,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 }
             }
 
-            Err(DispatchStop::Error(InterpError::StatelessBifDispatchRequested {
-                mut request,
-            })) => {
+            DispatchStop::Error(InterpError::StatelessBifDispatchRequested { mut request }) => {
                 if !semantic_continuation
                     && !request.site.is_inline()
                     && self.call_prebody_stop_due()
@@ -10982,9 +11012,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 Err(InterpError::StatelessBifDispatchRequested { request })
             }
 
-            Err(DispatchStop::Error(
-                e @ InterpError::ModuleInfoMaterializationRequested { .. },
-            )) => {
+            DispatchStop::Error(e @ InterpError::ModuleInfoMaterializationRequested { .. }) => {
                 // The enclosing call has not executed. Immediate replay
                 // bears its sole reduction after the fused result commits.
                 self.process.fcalls = fcalls_before_instruction;
@@ -10992,7 +11020,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 Err(e)
             }
 
-            Err(DispatchStop::Error(e @ InterpError::PersistentTermSettlementRequested { .. })) => {
+            DispatchStop::Error(e @ InterpError::PersistentTermSettlementRequested { .. }) => {
                 // The table operation has not executed. Its same-IP
                 // terminal replay bears the sole opcode reduction charge.
                 self.process.fcalls = fcalls_before_instruction;
@@ -11000,9 +11028,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 Err(e)
             }
 
-            Err(DispatchStop::Error(
-                e @ InterpError::SelectedTracePatternSourceRequested { .. },
-            )) => {
+            DispatchStop::Error(e @ InterpError::SelectedTracePatternSourceRequested { .. }) => {
                 // Source detachment is preparation for this exact trace
                 // call. Same-IP replay bears the sole opcode reduction.
                 self.process.fcalls = fcalls_before_instruction;
@@ -11010,9 +11036,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 Err(e)
             }
 
-            Err(DispatchStop::Error(
+            DispatchStop::Error(
                 e @ InterpError::ResidentExceptionMaterializationRequested { .. },
-            )) => {
+            ) => {
                 // The faulting call has executed and bears this instruction's
                 // sole reduction charge. Materialization replaces the pending
                 // scalar fault with its process-resident exception before the
@@ -11021,7 +11047,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 self.save_dispatch_module();
                 Err(e)
             }
-            Err(DispatchStop::Error(e @ InterpError::ModuleActivationPending { .. })) => {
+            DispatchStop::Error(e @ InterpError::ModuleActivationPending { .. }) => {
                 // Reservation waiting is preparation for the exact direct
                 // runtime operation. The replayed instruction bears the
                 // only opcode charge.
@@ -11029,7 +11055,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 self.save_dispatch_module();
                 Err(e)
             }
-            Err(DispatchStop::Error(mut e @ InterpError::NativeLocalCallEntryRequested(_))) => {
+            DispatchStop::Error(mut e @ InterpError::NativeLocalCallEntryRequested(_)) => {
                 // A dispatcher-backed cold entry is completed by the scheduler while
                 // this exact Dispatcher and its ProcessBifCtx are still
                 // live. Declined entries resume ordinary dispatch with
@@ -11051,14 +11077,14 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 self.save_dispatch_module();
                 Err(e)
             }
-            Err(DispatchStop::Error(e @ InterpError::ProcessBifSettlementReady)) => {
+            DispatchStop::Error(e @ InterpError::ProcessBifSettlementReady) => {
                 // The completed original call owns its destination and
                 // continuation; it never re-executes this source opcode.
                 self.process.gates.clear_paid_call_source();
                 self.save_dispatch_module();
                 Err(e)
             }
-            Err(DispatchStop::Error(e)) => {
+            DispatchStop::Error(e) => {
                 // Boundary: a cold/call handler that returns an Err may have
                 // set `self.process.ip` itself (cross-module resume targets).
                 // Flush only `fcalls`; leave the handler's `self.process.ip`.
