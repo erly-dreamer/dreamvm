@@ -401,6 +401,9 @@ pub use selected_native_transaction::{
     NativeTransactionEntryOrigin, NativeTransactionEntryRequest, NativeTransactionInvocationScope,
     NativeTransactionOperation, NativeTransactionOutput, bind_native_transaction_operation,
 };
+#[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
+#[doc(hidden)]
+pub use selected_native_transaction::{refuse_transaction_successor_once, transaction_successor_was_refused};
 
 mod selected_atomic_load;
 mod selected_atomic_load_input;

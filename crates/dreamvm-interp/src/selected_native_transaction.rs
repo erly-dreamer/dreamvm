@@ -1,5 +1,39 @@
 //! Source-qualified operations for a scoped native transaction.
 use super::*;
+
+#[cfg(feature = "test-observability")]
+thread_local! {
+    static REFUSE_TRANSACTION_SUCCESSOR: std::cell::Cell<Option<dreamvm_ir::InstructionSource>> = const { std::cell::Cell::new(None) };
+    static REFUSED_TRANSACTION_SUCCESSOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Arm a single post-effect successor refusal for a real transaction control.
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub fn refuse_transaction_successor_once(source: dreamvm_ir::InstructionSource) {
+    REFUSE_TRANSACTION_SUCCESSOR.set(Some(source));
+    REFUSED_TRANSACTION_SUCCESSOR.set(false);
+}
+
+/// Report whether the exact armed post-effect refusal occurred.
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub fn transaction_successor_was_refused() -> bool {
+    REFUSED_TRANSACTION_SUCCESSOR.get()
+}
+
+#[cfg(feature = "test-observability")]
+fn refuse_transaction_successor(source: dreamvm_ir::InstructionSource) -> bool {
+    REFUSE_TRANSACTION_SUCCESSOR.with(|slot| {
+        if slot.get() == Some(source) {
+            slot.set(None);
+            REFUSED_TRANSACTION_SUCCESSOR.set(true);
+            true
+        } else {
+            false
+        }
+    })
+}
 use dreamvm_native_statepoint::TransactionFrontier as Frontier;
 
 /// One fresh return offer, valid only with its current Dispatcher loan.
@@ -1092,6 +1126,10 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
                     return Ok((ResultCode::Handoff, ordinal));
                 };
                 self.ordinal = next;
+                #[cfg(feature = "test-observability")]
+                if refuse_transaction_successor(self.plan.sites()[next as usize].source) {
+                    return Ok((ResultCode::Handoff, next));
+                }
                 if !self.source_qualifies(next) {
                     return Ok((ResultCode::Handoff, next));
                 }

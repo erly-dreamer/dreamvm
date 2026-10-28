@@ -478,6 +478,10 @@ extern "C" fn transaction_operation<'outer, 'scope, 'dispatch, 'ctx, 'term_scope
             ),
         };
         #[cfg(test)]
+        if status == ResultCode::Pending {
+            transaction_observation::panic_after_pending(code.plan.fingerprint(), frontier);
+        }
+        #[cfg(test)]
         if generated_scalar && status == ResultCode::Completed {
             transaction_observation::scalar_publication(code.plan.fingerprint());
         }
@@ -676,8 +680,32 @@ pub(crate) mod transaction_observation {
         static COUNTS: RefCell<BTreeMap<[u8; 32], Counts>> = const { RefCell::new(BTreeMap::new()) };
         static COMPLETED_ENTRIES: RefCell<BTreeMap<([u8; 32], u32), u64>> = const { RefCell::new(BTreeMap::new()) };
         static SCHEDULED_ENTRIES: RefCell<BTreeMap<([u8; 32], u32), u64>> = const { RefCell::new(BTreeMap::new()) };
+        static RETURN_ENTRIES: RefCell<BTreeMap<([u8; 32], usize, u32), u64>> = const { RefCell::new(BTreeMap::new()) };
         static FRONTIER_PAUSE: RefCell<Option<FrontierPause>> = const { RefCell::new(None) };
         static FRONTIER_PANIC: RefCell<Option<FrontierPanic>> = const { RefCell::new(None) };
+        static PENDING_PANIC: RefCell<Option<FrontierPanic>> = const { RefCell::new(None) };
+        static DISPLACED_PENDING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    pub(crate) fn record_displaced_pending() { DISPLACED_PENDING.with(|count| count.set(count.get() + 1)); }
+    pub(crate) fn displaced_pending() -> u32 { DISPLACED_PENDING.with(std::cell::Cell::get) }
+    pub(crate) fn panic_after_pending_once(plan: [u8; 32], ordinal: u32, payload: Box<dyn core::any::Any + Send>) {
+        PENDING_PANIC.with(|slot| *slot.borrow_mut() = Some(FrontierPanic { plan, ordinal, payload }));
+    }
+    pub(crate) fn pending_panic_is_armed() -> bool {
+        PENDING_PANIC.with(|slot| slot.borrow().is_some())
+    }
+    pub(super) fn panic_after_pending(plan: &[u8; 32], ordinal: u32) {
+        let panic = PENDING_PANIC.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().is_some_and(|panic| &panic.plan == plan && panic.ordinal == ordinal) {
+                slot.take()
+            } else {
+                None
+            }
+        });
+        if let Some(panic) = panic {
+            std::panic::resume_unwind(panic.payload);
+        }
     }
     pub(crate) fn panic_on_frontier(
         plan: [u8; 32],
@@ -763,9 +791,11 @@ pub(crate) mod transaction_observation {
     }
 
     pub(crate) fn clear() {
+        DISPLACED_PENDING.with(|count| count.set(0));
         COUNTS.with(|counts| counts.borrow_mut().clear());
         COMPLETED_ENTRIES.with(|counts| counts.borrow_mut().clear());
         SCHEDULED_ENTRIES.with(|counts| counts.borrow_mut().clear());
+        RETURN_ENTRIES.with(|counts| counts.borrow_mut().clear());
     }
     pub(crate) fn completed_entries() -> BTreeMap<([u8; 32], u32), u64> {
         COMPLETED_ENTRIES.with(|counts| counts.borrow().clone())
@@ -781,6 +811,14 @@ pub(crate) mod transaction_observation {
     pub(crate) fn scheduled_entry(plan: &[u8; 32], ordinal: u32) {
         SCHEDULED_ENTRIES.with(|counts| {
             *counts.borrow_mut().entry((*plan, ordinal)).or_default() += 1;
+        });
+    }
+    pub(crate) fn return_entries() -> BTreeMap<([u8; 32], usize, u32), u64> {
+        RETURN_ENTRIES.with(|counts| counts.borrow().clone())
+    }
+    pub(crate) fn return_entry(plan: &[u8; 32], call_ip: usize, ordinal: u32) {
+        RETURN_ENTRIES.with(|counts| {
+            *counts.borrow_mut().entry((*plan, call_ip, ordinal)).or_default() += 1;
         });
     }
     pub(crate) fn snapshot() -> BTreeMap<[u8; 32], Counts> {
