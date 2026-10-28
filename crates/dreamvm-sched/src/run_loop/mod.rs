@@ -6314,6 +6314,7 @@ impl Scheduler {
             u32,
             usize,
             Option<Option<SelectedSystemMonitorMfa>>,
+            Option<dreamvm_ir::InstructionSource>,
         );
         let mut same_slot: Option<SameSlotContinuation> = None;
         let mut same_slot_incident: Option<crate::PendingSelectedSlotIncident> = None;
@@ -7777,8 +7778,9 @@ impl Scheduler {
                 let mut saved_gc_state = None;
                 #[cfg(feature = "scoped-transaction-jit")]
                 let completed_source = std::cell::Cell::new(
-                    queued_service_resume.then(|| task.interp.completed_transaction_source()).flatten()
-                        .map(|source| (source, true)),
+                    resuming_slot.as_ref().and_then(|state| state.7).map(|source| (source, false))
+                        .or_else(|| queued_service_resume.then(|| task.interp.completed_transaction_source()).flatten()
+                            .map(|source| (source, true))),
                 );
                 let slot_steps = std::cell::Cell::new(resuming_slot.as_ref().map_or(0, |state| state.4));
                 #[cfg(feature = "scoped-transaction-jit")]
@@ -9009,6 +9011,12 @@ impl Scheduler {
                                                         &mut quiet_refill,
                                                     );
                                                     slot_steps.set(dispatcher.slot_steps());
+                                                    #[cfg(feature = "scoped-transaction-jit")]
+                                                    if matches!(&dispatch_result, DispatcherSlotOutcome::Interpreter(Err(InterpError::ResidentSourceRetirementRequired { .. }))) {
+                                                        if let Some(source) = dispatcher.take_retiring_completed_transaction_source() {
+                                                            completed_source.set(Some((source, false)));
+                                                        }
+                                                    }
                                                     match dispatch_result {
                                                         DispatcherSlotOutcome::Interpreter(
                                                             outcome,
@@ -9064,6 +9072,12 @@ impl Scheduler {
                                                 &mut quiet_refill,
                                             );
                                             slot_steps.set(dispatcher.slot_steps());
+                                            #[cfg(feature = "scoped-transaction-jit")]
+                                            if matches!(&dispatch_result, DispatcherSlotOutcome::Interpreter(Err(InterpError::ResidentSourceRetirementRequired { .. }))) {
+                                                if let Some(source) = dispatcher.take_retiring_completed_transaction_source() {
+                                                    completed_source.set(Some((source, false)));
+                                                }
+                                            }
                                             match dispatch_result {
                                                 DispatcherSlotOutcome::Interpreter(outcome) => {
                                                     outcome
@@ -11183,6 +11197,7 @@ impl Scheduler {
                         slot_steps,
                         zero_charge_lexical_root_admissions,
                         pre_long_schedule_mfa.clone(),
+                        None,
                     )));
                     restore_origin.set(true);
                     return (RunResult::Yielded(erl_pid), post_effect);
@@ -11220,6 +11235,12 @@ impl Scheduler {
                         slot_steps.get(),
                         zero_charge_lexical_root_admissions,
                         pre_long_schedule_mfa.clone(),
+                        {
+                            #[cfg(feature = "scoped-transaction-jit")]
+                            { completed_source.take().and_then(|(source, ready_only)| (!ready_only).then_some(source)) }
+                            #[cfg(not(feature = "scoped-transaction-jit"))]
+                            { None }
+                        },
                     )));
                     restore_origin.set(true);
                     return (RunResult::Yielded(erl_pid), post_effect);
