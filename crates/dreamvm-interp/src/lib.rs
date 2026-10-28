@@ -10198,21 +10198,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // Gates raised since the slot's owner last ran are rebuilt from the
         // live state, so a transfer or a settlement between slots is seen.
         self.process.refresh_dispatch_obligations();
-        #[cfg(feature = "scoped-transaction-jit")]
-        if let Some(NativeTransactionEntryHint::CompletedSource { ip: completed_ip }) =
-            self.transaction_entry_hint.take()
-            && completed_ip == ip
-            && self.process.gates.bits() == 0
-            && (!self.preemptible || !LatencyPolicy::ALLOW_PREEMPTION
-                || (!LatencyPolicy::should_yield(fcalls)
-                    && steps < SLOT_STEP_CAP
-                    && !dreamvm_gc::young_alloc_pressure()))
-        {
-            self.offer_completed_transaction_source(ip);
-            if let Some(request) = self.take_native_transaction_entry_request() {
-                return Err(InterpError::NativeTransactionEntryRequested(request));
-            }
-        }
         let result = (|| loop {
             // One word says whether any per-instruction obligation can hold.
             // The ordinary instruction takes the fast path through this test.
@@ -10405,6 +10390,27 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 };
                 (false, false, false, lexical_continuation, cost)
             };
+            #[cfg(feature = "scoped-transaction-jit")]
+            if matches!(&self.transaction_entry_hint,
+                Some(NativeTransactionEntryHint::CompletedSource { ip: candidate }) if *candidate == ip)
+            {
+                self.transaction_entry_hint = None;
+                if !gated && !resumed_local_entry && !paid_call_source
+                    && !paid_stateless_source && !semantic_continuation
+                    && (!self.preemptible || !LatencyPolicy::ALLOW_PREEMPTION
+                        || (!LatencyPolicy::should_yield(fcalls)
+                            && steps < SLOT_STEP_CAP
+                            && !dreamvm_gc::young_alloc_pressure()))
+                {
+                    self.process.ip = ip;
+                    self.process.fcalls = fcalls;
+                    self.slot_steps = steps;
+                    self.offer_completed_transaction_source(ip);
+                    if let Some(request) = self.take_native_transaction_entry_request() {
+                        return Err(InterpError::NativeTransactionEntryRequested(request));
+                    }
+                }
+            }
             fcalls = fcalls.saturating_sub(cost as i32);
             steps = steps.saturating_add(1);
             #[cfg(feature = "test-observability")]
@@ -10598,7 +10604,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                 && steps < SLOT_STEP_CAP
                                 && !dreamvm_gc::young_alloc_pressure()))
                     {
-                        self.offer_completed_transaction_source(ip);
+                        self.transaction_entry_hint = Some(NativeTransactionEntryHint::CompletedSource { ip });
+                    }
+                    #[cfg(feature = "scoped-transaction-jit")]
+                    if matches!(&self.transaction_entry_hint, Some(NativeTransactionEntryHint::CompletedSource { .. })) {
+                        continue;
                     }
                     #[cfg(feature = "scoped-transaction-jit")]
                     if self.transaction_entry_hint.is_some() {
