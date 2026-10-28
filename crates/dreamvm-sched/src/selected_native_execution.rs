@@ -647,6 +647,10 @@ impl<'scope, 'heap, 'dispatch, 'ctx> SelectedNativeRunScope<'scope, 'heap, 'disp
     /// # Errors
     /// Refuses a moved offer, non-Dispatcher source or stale original state.
     #[cfg(feature = "scoped-transaction-jit")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the lexical lender borrows each existing owner and proof without a new aggregate"
+    )]
     pub fn with_native_transaction_entry<'plan, R>(
         &mut self,
         request: &dreamvm_interp::NativeTransactionEntryRequest,

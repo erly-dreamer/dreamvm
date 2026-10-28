@@ -7545,11 +7545,11 @@ impl Scheduler {
                     && task.reduction_accounting.open
                     && task.pending_resident_materialization.is_none()
                     && task.pending_native_execution.is_none()
-                    && !active_kernel
+                    && active_kernel
                         .gc_seat()
                         .as_ref()
                         .and_then(|seat| seat[0].as_ref())
-                        .is_some_and(|pending| pending.post_dispatch().is_some());
+                        .is_none_or(|pending| pending.post_dispatch().is_none());
                 if resuming_slot.is_none() {
                     // Service resumes the original logical allowance. A retained
                     // post-dispatch GC finishes that original outcome before any
@@ -9033,10 +9033,10 @@ impl Scheduler {
                                                     );
                                                     slot_steps.set(dispatcher.slot_steps());
                                                     #[cfg(feature = "scoped-transaction-jit")]
-                                                    if matches!(&dispatch_result, DispatcherSlotOutcome::Interpreter(Err(InterpError::ResidentSourceRetirementRequired { .. }))) {
-                                                        if let Some(source) = dispatcher.take_retiring_completed_transaction_source() {
-                                                            completed_source.set(Some((source, false)));
-                                                        }
+                                                    if matches!(&dispatch_result, DispatcherSlotOutcome::Interpreter(Err(InterpError::ResidentSourceRetirementRequired { .. })))
+                                                        && let Some(source) = dispatcher.take_retiring_completed_transaction_source()
+                                                    {
+                                                        completed_source.set(Some((source, false)));
                                                     }
                                                     match dispatch_result {
                                                         DispatcherSlotOutcome::Interpreter(
@@ -9094,10 +9094,10 @@ impl Scheduler {
                                             );
                                             slot_steps.set(dispatcher.slot_steps());
                                             #[cfg(feature = "scoped-transaction-jit")]
-                                            if matches!(&dispatch_result, DispatcherSlotOutcome::Interpreter(Err(InterpError::ResidentSourceRetirementRequired { .. }))) {
-                                                if let Some(source) = dispatcher.take_retiring_completed_transaction_source() {
-                                                    completed_source.set(Some((source, false)));
-                                                }
+                                            if matches!(&dispatch_result, DispatcherSlotOutcome::Interpreter(Err(InterpError::ResidentSourceRetirementRequired { .. })))
+                                                && let Some(source) = dispatcher.take_retiring_completed_transaction_source()
+                                            {
+                                                completed_source.set(Some((source, false)));
                                             }
                                             match dispatch_result {
                                                 DispatcherSlotOutcome::Interpreter(outcome) => {
@@ -9188,12 +9188,10 @@ impl Scheduler {
                             #[cfg(not(feature = "scoped-transaction-jit"))]
                             let transaction = false;
                             #[cfg(feature = "scoped-transaction-jit")]
-                            if transaction {
-                                if let Some(elapsed) = iteration_elapsed {
-                                    operand_materialization_elapsed +=
-                                        elapsed.saturating_sub(native_elapsed);
-                                    transaction_timing = true;
-                                }
+                            if transaction && let Some(elapsed) = iteration_elapsed {
+                                operand_materialization_elapsed +=
+                                    elapsed.saturating_sub(native_elapsed);
+                                transaction_timing = true;
                             }
                             let step = selected_native_step_from_outcome(task, outcome);
                             debug_assert!(
