@@ -551,3 +551,168 @@ fn accepted_request_trace_prefix_finishes_before_cancel_or_timeout_cleanup() {
         );
     }
 }
+
+#[test]
+fn canceled_taskful_request_retires_its_bounded_send_source() {
+    #[derive(dreamvm_nif::Encode)]
+    #[term(tuple)]
+    struct LargeRequest {
+        payload: Vec<u32>,
+    }
+    impl dreamvm_messaging::Request for LargeRequest {
+        type Reply = u32;
+    }
+
+    for paid_phase in [false, true] {
+        let mut scheduler =
+            crate::Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new())
+                .unwrap();
+        let server = scheduler.kernel.spawn_resident(SpawnOpts::default());
+        let target = server.clone();
+        let future = dreamvm_fiber::FiberFuture::from_body(
+            dreamvm_fiber::FiberBuild {
+                label: "request-source-cancel".to_owned(),
+                stack_bytes: dreamvm_fiber::DEFAULT_STACK_BYTES,
+                on_init_ack: None,
+                on_pre_ack_fault: None,
+            },
+            move |fiber| {
+                let result = fiber.call(
+                    target.clone(),
+                    LargeRequest {
+                        payload: vec![7; 8192],
+                    },
+                    std::time::Duration::from_secs(30),
+                );
+                assert!(result.is_err(), "the canceled request returns an error");
+                fiber
+                    .send(target, 42_u32)
+                    .expect("the original caller remains usable");
+                dreamvm_fiber::selected_normal_completion()
+            },
+        )
+        .unwrap();
+        let caller = crate::fiber::spawn_fiber(&mut scheduler, future);
+        let mut selected = None;
+        for _ in 0..20_000 {
+            let _ = scheduler.run_one();
+            selected = scheduler
+                .kernel
+                .with_beam_task(&caller, |task| {
+                    use crate::task::{
+                        PendingResidentMaterialization as Materialization,
+                        PendingResidentSend as Send,
+                    };
+                    match task.pending_resident_materialization.as_ref() {
+                        Some(Materialization::Send(Send::NativeDetaching { preflight }))
+                            if !paid_phase =>
+                        {
+                            preflight.completion.native_source_detach()
+                        }
+                        Some(Materialization::Send(Send::NativePaidProgress {
+                            preflight, ..
+                        })) if paid_phase => preflight.completion.native_source_detach(),
+                        _ => None,
+                    }
+                })
+                .flatten();
+            if selected.is_some() {
+                break;
+            }
+        }
+        let request = selected.expect("the real request reaches its bounded source phase");
+        scheduler
+            .kernel
+            .with_beam_task_mut(&caller, |task| {
+                task.pending_process_requests
+                    .as_mut()
+                    .expect("request group remains owned")[0]
+                    .controls[0]
+                    .cancel();
+            })
+            .expect("the original task remains live");
+        assert!(
+            scheduler
+                .kernel
+                .cancel_unpublished_fiber_request_send(&caller)
+        );
+        assert_eq!(
+            scheduler.kernel.with_resident(&caller, |process| process
+                .resident_send_source_detach_installed(request)),
+            Some(false)
+        );
+        let mut completed = false;
+        for _ in 0..20_000 {
+            match scheduler.run_one() {
+                crate::RunResult::Exited(pid, crate::SchedulerExitReason::Normal, _)
+                    if pid == caller =>
+                {
+                    completed = true;
+                    break;
+                }
+                crate::RunResult::Exception(pid, error) if pid == caller => {
+                    panic!("the original caller raised: {error:?}")
+                }
+                _ => {}
+            }
+        }
+        if !completed {
+            let state = scheduler.kernel.with_resident(&caller, |process| {
+                format!(
+                    "status={:?} park={:?}",
+                    process.status,
+                    process.fiber_park()
+                )
+            });
+            let task_state = scheduler.kernel.with_beam_task(&caller, |task| {
+                let phase = match task.pending_resident_materialization.as_ref() {
+                    Some(crate::task::PendingResidentMaterialization::Send(
+                        crate::task::PendingResidentSend::NativeUnprepared { .. },
+                    )) => "native-unprepared",
+                    Some(crate::task::PendingResidentMaterialization::Send(
+                        crate::task::PendingResidentSend::NativePreparing { .. },
+                    )) => "native-preparing",
+                    Some(crate::task::PendingResidentMaterialization::Send(
+                        crate::task::PendingResidentSend::NativeDetaching { .. },
+                    )) => "native-detaching",
+                    Some(crate::task::PendingResidentMaterialization::Send(
+                        crate::task::PendingResidentSend::NativePaidProgress { .. },
+                    )) => "native-paid",
+                    Some(crate::task::PendingResidentMaterialization::Send(
+                        crate::task::PendingResidentSend::SourcesPrepared { .. },
+                    )) => "sources-prepared",
+                    Some(crate::task::PendingResidentMaterialization::Send(
+                        crate::task::PendingResidentSend::Prepared { .. },
+                    )) => "prepared",
+                    Some(_) => "other",
+                    None => "none",
+                };
+                format!(
+                    "phase={phase} group={}",
+                    task.pending_process_requests.is_some()
+                )
+            });
+            let depth = scheduler.kernel.resident_run_queue_observer().len();
+            panic!(
+                "the canceled caller resumes and sends again: {state:?} {task_state:?} queue={depth}"
+            );
+        }
+        let message = scheduler
+            .kernel
+            .test_take_mailbox_message(&server)
+            .expect("mailbox take succeeds")
+            .expect("the later send is delivered");
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(message).unwrap(),
+            erly_etf::Term::SmallInteger(42)
+        );
+        assert!(
+            scheduler
+                .kernel
+                .test_take_mailbox_message(&server)
+                .expect("mailbox take succeeds")
+                .is_none(),
+            "the canceled request is never delivered"
+        );
+    }
+}

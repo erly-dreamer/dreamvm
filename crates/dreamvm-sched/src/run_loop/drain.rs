@@ -16719,10 +16719,23 @@ impl Scheduler {
         {
             // The running Task still owns the issued effect. Preserve its
             // run-lane receipt until that Task publishes the Fiber outcome.
-            self.kernel.with_rescheduled_resident_mut(pid, |process| {
-                process.status = ProcessStatus::Runnable;
-            });
-            self.kernel.ensure_beam_queued(pid, false);
+            if !self.kernel.resident_has_pending_owner_exit(pid) {
+                let runnable = self.kernel.with_rescheduled_resident_mut(pid, |process| {
+                    if !process.has_pending_fatal_exit()
+                        && !process.has_suspend_hold()
+                        && !process.has_suspension_timer_custody()
+                        && matches!(process.status, ProcessStatus::Runnable | ProcessStatus::TrapWaiting | ProcessStatus::Waiting)
+                    {
+                        process.status = ProcessStatus::Runnable;
+                        true
+                    } else {
+                        false
+                    }
+                }).unwrap_or(false);
+                if runnable {
+                    self.kernel.ensure_beam_queued(pid, false);
+                }
+            }
             return;
         }
 
@@ -18083,10 +18096,23 @@ impl Scheduler {
             {
                 // Signal service cannot displace the Task's pending effect
                 // from its runnable lane before that effect has an outcome.
-                self.kernel.with_rescheduled_resident_mut(pid, |process| {
-                    process.status = ProcessStatus::Runnable;
-                });
-                self.kernel.ensure_beam_queued(pid, false);
+                if !self.kernel.resident_has_pending_owner_exit(pid) {
+                    let runnable = self.kernel.with_rescheduled_resident_mut(pid, |process| {
+                        if !process.has_pending_fatal_exit()
+                            && !process.has_suspend_hold()
+                            && !process.has_suspension_timer_custody()
+                            && matches!(process.status, ProcessStatus::Runnable | ProcessStatus::TrapWaiting | ProcessStatus::Waiting)
+                        {
+                            process.status = ProcessStatus::Runnable;
+                            true
+                        } else {
+                            false
+                        }
+                    }).unwrap_or(false);
+                    if runnable {
+                        self.kernel.ensure_beam_queued(pid, false);
+                    }
+                }
                 return;
             }
             // Link EXIT delivery can pre-flip a mailbox-waiting fiber to
