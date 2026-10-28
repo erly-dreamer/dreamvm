@@ -1,7 +1,8 @@
-//! Canonical per-source accounting joined to a transaction source plan.
+//! Source-bound authored costs and control certificates for transactions.
 //!
-//! The plan owns source and control facts. This consumer seals the actual
-//! interpreter cost of each bound instruction before code generation.
+//! The plan owns source and control facts. This consumer seals each bound
+//! instruction's canonical authored cost before code generation. The original
+//! Dispatcher still selects the actual dynamic debit at effect frontiers.
 
 use dreamvm_bif_erlang::{BifTable, SelectedSmallArithmeticOperator};
 use dreamvm_interp::StandardCost;
