@@ -9188,6 +9188,15 @@ impl Scheduler {
                                     Some(operand_materialization_elapsed),
                                 );
                             }
+                            if transaction {
+                                // The Yielded value only transports the scoped result
+                                // out of the Dispatcher. Settle its actual transaction
+                                // outcome at the top of this loop, before dispatch or
+                                // scheduling can observe a synthetic stop.
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                continue;
+                            }
                         }
 
                         // Only the original execution outcome can establish a
