@@ -3240,6 +3240,29 @@ impl ProcessImpl {
         self.pending_process_bif_completion.take()
     }
 
+    /// Restore a completed call after prepublication admission refuses it.
+    ///
+    /// The original invocation and effect remain together in the existing
+    /// completion seat. Dispatcher entry presents them to the scheduler again
+    /// before executing another instruction.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a completion is already retained.
+    #[doc(hidden)]
+    pub fn restore_process_bif_completion(
+        &mut self,
+        call: ResidentProcessBifCall,
+        invocation: ResidentStatelessBifInvocation,
+        effect: Option<dreamvm_process::SelectedProcessBifEffect>,
+    ) {
+        let _ = self.publish_process_bif_completion(ResidentProcessBifCompletion {
+            call,
+            invocation,
+            effect,
+        });
+    }
+
     /// Whether a selected direct tail process BIF return is pending.
     #[doc(hidden)]
     #[must_use]

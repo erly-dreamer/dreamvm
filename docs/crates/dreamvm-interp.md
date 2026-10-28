@@ -163,6 +163,12 @@ Extending an inline route to an effectful provider requires the same retained
 terminal law. Replay-safe providers can retry only within their declared
 pre-effect boundary.
 
+Direct Process BIF cost and body share one lexical term read loan. The
+selected outcome and any caught panic leave that loan before effect validation,
+terminal fitting, cleanup or settlement. A refused prepublication settlement
+retains the original completion for scheduler retry without invoking its body
+again.
+
 Callback-scoped term access ends before publication, collection or handoff.
 Source owners, futures, user continuations and resource-bearing outcomes retire
 after resident and heap loans end. Cleanup preserves the first incident while
