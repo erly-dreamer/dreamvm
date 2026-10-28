@@ -858,22 +858,12 @@ impl PreparedOwnerLocalDirectMessage {
         &mut self,
         built: dreamvm_gc::ProcessBuiltTerm,
     ) -> Result<(), dreamvm_gc::ProcessBuiltTerm> {
-        if built.cohort_len() != Some(1) {
-            return Err(built);
-        }
+        let built = built.into_single_publication()?;
         let semantic_words = built.fragment_words();
         self.fragment_words = u32::try_from(semantic_words).unwrap_or(u32::MAX);
-        let (cohort, source) = built
-            .into_cohort_and_fragment_span()
-            .expect("one root is an output cohort");
-        self.fragment_span = source;
-        let mut value = cohort
-            .into_values()
-            .next()
-            .expect("one copied payload has one output");
-        self.reservation.credit.literal_area_admissions =
-            value.take_literal_area_admission_custody();
-        value.publish_into(&mut self.payload);
+        let (fragment_span, admissions) = built.publish_into_with_fragment_span(&mut self.payload);
+        self.fragment_span = fragment_span;
+        self.reservation.credit.literal_area_admissions = admissions;
         self.installed = true;
         Ok(())
     }
@@ -942,12 +932,9 @@ impl PreparedOwnerLocalAliasSignal<'_> {
         self,
         built: dreamvm_gc::ProcessBuiltTerm,
     ) -> Result<(), dreamvm_gc::ProcessBuiltTerm> {
-        if built.cohort_len() != Some(1) {
-            return Err(built);
-        }
+        let built = built.into_single_publication()?;
         let fragment_words = u32::try_from(built.fragment_words())
             .expect("the owner-local alias Fragment words were admitted before commit");
-        let (cohort, fragment_span) = built.into_cohort_and_fragment_span()?;
         let Self {
             inbox,
             mut credit,
@@ -957,9 +944,8 @@ impl PreparedOwnerLocalAliasSignal<'_> {
             pending_fragment_spans: _,
         } = self;
         let mut root = dreamvm_term::execution_word_proof().non_value();
-        let mut value = cohort.into_values().next().expect("one copied output");
-        credit.literal_area_admissions = value.take_literal_area_admission_custody();
-        value.publish_into(&mut root);
+        let (fragment_span, admissions) = built.publish_into_with_fragment_span(&mut root);
+        credit.literal_area_admissions = admissions;
         assert!(
             fragment_words == 0 || fragment_span.is_some(),
             "fragment words retain their exact attached Fragment source"

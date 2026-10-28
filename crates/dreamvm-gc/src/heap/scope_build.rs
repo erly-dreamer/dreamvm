@@ -2587,6 +2587,25 @@ impl ProcessBuiltTerm {
         self.cohort_outputs.as_ref().map(|words| words.len())
     }
 
+    /// Normalize one unpublished output without losing its fragment or literal custody.
+    ///
+    /// A non-singleton cohort is returned unchanged.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the complete unpublished result"
+    )]
+    pub fn into_single_publication(mut self) -> Result<Self, Self> {
+        if let Some(outputs) = &self.cohort_outputs {
+            if outputs.len() != 1 {
+                return Err(self);
+            }
+            self.word = outputs[0];
+            self.cohort_outputs = None;
+        }
+        Ok(self)
+    }
+
     /// Transfer every ordered output of the same completed graph transaction.
     ///
     /// # Errors

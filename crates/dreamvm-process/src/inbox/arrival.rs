@@ -1070,18 +1070,11 @@ impl PreparedSameOwnerInboxArrival<'_> {
         self,
         built: dreamvm_gc::ProcessBuiltTerm,
     ) -> Result<(), dreamvm_gc::ProcessBuiltTerm> {
-        if built.cohort_len() != Some(1) {
-            return Err(built);
-        }
+        let built = built.into_single_publication()?;
         let fragment_words = u32::try_from(built.fragment_words())
             .expect("a committed same-owner copy was admitted against the Inbox word bound");
-        let (cohort, fragment_span) = built.into_cohort_and_fragment_span()?;
-        let mut value = cohort
-            .into_values()
-            .next()
-            .expect("one copied payload has one output");
-        let literal_area_admissions = value.take_literal_area_admission_custody();
-        value.publish_into(self.payload);
+        let (fragment_span, literal_area_admissions) =
+            built.publish_into_with_fragment_span(self.payload);
         *self.fragment_words = fragment_words;
         assert!(
             fragment_words == 0 || fragment_span.is_some(),

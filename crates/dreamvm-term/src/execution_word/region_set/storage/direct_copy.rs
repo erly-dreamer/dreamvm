@@ -74,8 +74,10 @@ enum PreparedResidentGraphCopy {
     },
     ScalarTuple {
         stage: PreparedSingleTupleTail,
-        words: BuildVec<ObjectStorageWord>,
-        outputs: Box<[ExecutionWord]>,
+        source_space: DirectSpace,
+        source_start: usize,
+        words: usize,
+        outputs: Option<Box<[ExecutionWord]>>,
         fragment_span: Option<RegionSetLiteralAreaFragmentSpan>,
     },
     Unchanged {
@@ -88,8 +90,9 @@ enum ScalarTupleCopyPreparation {
     Miss,
     Ready {
         stage: PreparedSingleTupleTail,
-        words: BuildVec<ObjectStorageWord>,
-        outputs: Box<[ExecutionWord]>,
+        source_space: DirectSpace,
+        source_start: usize,
+        words: usize,
     },
 }
 
@@ -109,7 +112,7 @@ impl RegionSetGraphCopyCommitLoan<'_> {
     pub fn message_copy_words(&self, role: usize) -> Option<usize> {
         match &self.prepared {
             PreparedResidentGraphCopy::ScalarTuple { words, .. } if role == 0 => {
-                Some(words.len().min(256_000))
+                Some((*words).min(256_000))
             }
             PreparedResidentGraphCopy::Unchanged { outputs } if role < outputs.len() => Some(0),
             _ => self.message_copy_words.as_ref()?.get(role).copied(),
@@ -140,7 +143,7 @@ impl RegionSetGraphCopyCommitLoan<'_> {
                 words,
                 fragment_span: Some(_),
                 ..
-            } => words.len(),
+            } => *words,
             PreparedResidentGraphCopy::Graph { .. }
             | PreparedResidentGraphCopy::ScalarTuple { .. }
             | PreparedResidentGraphCopy::Unchanged { .. } => 0,
@@ -176,14 +179,45 @@ impl RegionSetGraphCopyCommitLoan<'_> {
                 .finish_prepared_term_tail_stage(&mut plan, self.binary_base, stage),
             PreparedResidentGraphCopy::ScalarTuple {
                 stage,
+                source_space,
+                source_start,
                 words,
                 outputs,
                 fragment_span,
             } => {
-                let mut commit =
-                    self.destination
-                        .commit_single_tuple_tail(stage, words, self.binary_base);
-                commit.cohort_outputs = Some(outputs);
+                let peer = self._source;
+                let mut commit = self.destination.commit_single_tuple_tail_with(
+                    stage,
+                    words,
+                    self.binary_base,
+                    |core, destination| {
+                        if let Some(source) = peer {
+                            let source = source
+                                .core
+                                .as_ref()
+                                .expect("the source loan retains its owner");
+                            let source_words = match source_space {
+                                DirectSpace::Young => &source.young.words,
+                                DirectSpace::Old => &source.old.words,
+                            };
+                            core.young.words[destination..destination + words]
+                                .copy_from_slice(&source_words[source_start..source_start + words]);
+                        } else {
+                            match source_space {
+                                DirectSpace::Young => core
+                                    .young
+                                    .words
+                                    .copy_within(source_start..source_start + words, destination),
+                                DirectSpace::Old => core.young.words
+                                    [destination..destination + words]
+                                    .copy_from_slice(
+                                        &core.old.words[source_start..source_start + words],
+                                    ),
+                            }
+                        }
+                    },
+                );
+                commit.cohort_outputs = outputs;
                 commit.fragment_span = fragment_span;
                 commit
             }
@@ -1532,21 +1566,23 @@ impl RegionSetOwner {
             .map_err(RegionSetTermBuildRejection::TermDomain)?;
         self.shallow_validate_root_word(&identity, root)
             .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-        let (stage, words, outputs, fragment_span) = {
+        let (stage, source_space, source_start, words, fragment_span) = {
             let source = LiveB5Source::open_region_set_detach(self)
                 .map_err(map_term_build_relocation_rejection)?;
-            let (mut stage, words, outputs) = match self.prepare_scalar_tuple_copy(
-                &source,
-                &[root],
-                Some(&source),
-                Some(work_budget),
-                work_performed,
-            )? {
+            let (mut stage, source_space, source_start, words) = match self
+                .prepare_scalar_tuple_copy(
+                    &source,
+                    &[root],
+                    Some(&source),
+                    Some(work_budget),
+                    work_performed,
+                )? {
                 ScalarTupleCopyPreparation::Ready {
                     stage,
+                    source_space,
+                    source_start,
                     words,
-                    outputs,
-                } => (stage, words, outputs),
+                } => (stage, source_space, source_start, words),
                 ScalarTupleCopyPreparation::Miss => return Ok(callback(None)),
                 ScalarTupleCopyPreparation::OtherGraph => {
                     return self.with_prepared_same_owner_message_conversion_inner(
@@ -1569,7 +1605,7 @@ impl RegionSetOwner {
                 }
             };
             stage.placement = incoming.map_or(HeapObjectPlacement::Fragment, |allocation| {
-                allocation.placement(Some(words.len()))
+                allocation.placement(Some(words))
             });
             let fragment_span = if stage.placement == HeapObjectPlacement::Fragment {
                 let cold_loci = finish_exact_build_box(BuildVec::new_in(capture_allocator()), 0)
@@ -1584,7 +1620,7 @@ impl RegionSetOwner {
             } else {
                 None
             };
-            (stage, words, outputs, fragment_span)
+            (stage, source_space, source_start, words, fragment_span)
         };
         Ok(callback(Some(RegionSetGraphCopyCommitLoan {
             destination: self,
@@ -1592,8 +1628,10 @@ impl RegionSetOwner {
             lease,
             prepared: PreparedResidentGraphCopy::ScalarTuple {
                 stage,
+                source_space,
+                source_start,
                 words,
-                outputs,
+                outputs: None,
                 fragment_span,
             },
             binary_base,
@@ -1710,28 +1748,11 @@ impl RegionSetOwner {
                         return Ok(ScalarTupleCopyPreparation::Miss);
                     }
                     *work_performed = work_performed.saturating_add(direct.source_span);
-                    let mut words = BuildVec::new_in(capture_allocator());
-                    words
-                        .try_reserve_exact(direct.source_span)
-                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                    for index in start..end {
-                        words.push(
-                            source
-                                .word(space, index)
-                                .map_err(map_term_build_relocation_rejection)?,
-                        );
-                    }
-                    let mut outputs = Vec::new();
-                    outputs
-                        .try_reserve_exact(1)
-                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                    outputs.push(stage.result);
-                    let outputs = finish_exact_box(outputs, 1)
-                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
                     return Ok(ScalarTupleCopyPreparation::Ready {
                         stage,
-                        words,
-                        outputs,
+                        source_space: space,
+                        source_start: start,
+                        words: direct.source_span,
                     });
                 }
             }
@@ -1825,14 +1846,28 @@ impl RegionSetOwner {
             ScalarTupleCopyPreparation::Miss => return Ok(callback(None)),
             ScalarTupleCopyPreparation::Ready {
                 mut stage,
+                source_space,
+                source_start,
                 words,
-                outputs,
             } => {
+                let outputs = if matches!(purpose, ResidentGraphCopyPurpose::Ordinary) {
+                    let mut outputs = Vec::new();
+                    outputs
+                        .try_reserve_exact(1)
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    outputs.push(stage.result);
+                    Some(
+                        finish_exact_box(outputs, 1)
+                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+                    )
+                } else {
+                    None
+                };
                 let placement = match purpose {
                     ResidentGraphCopyPurpose::Ordinary => HeapObjectPlacement::Heap,
                     ResidentGraphCopyPurpose::Message(allocation) => allocation
                         .map_or(HeapObjectPlacement::Fragment, |allocation| {
-                            allocation.placement(Some(words.len()))
+                            allocation.placement(Some(words))
                         }),
                 };
                 stage.placement = placement;
@@ -1858,6 +1893,8 @@ impl RegionSetOwner {
                     lease,
                     prepared: PreparedResidentGraphCopy::ScalarTuple {
                         stage,
+                        source_space,
+                        source_start,
                         words,
                         outputs,
                         fragment_span,

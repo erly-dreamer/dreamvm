@@ -2608,7 +2608,18 @@ impl RegionSetOwner {
         binary_base: RegionSetFragmentInstallVHeapBase,
     ) -> RegionSetTermBuildCommit {
         let initialized = initialized.as_ref();
-        let words = initialized.len();
+        self.commit_single_tuple_tail_with(stage, initialized.len(), binary_base, |core, start| {
+            core.young.words[start..start + initialized.len()].copy_from_slice(initialized);
+        })
+    }
+
+    pub(super) fn commit_single_tuple_tail_with(
+        &mut self,
+        stage: PreparedSingleTupleTail,
+        words: usize,
+        binary_base: RegionSetFragmentInstallVHeapBase,
+        copy: impl FnOnce(&mut RegionSetCore, usize),
+    ) -> RegionSetTermBuildCommit {
         let core = self
             .core
             .as_mut()
@@ -2624,7 +2635,7 @@ impl RegionSetOwner {
         assert!(stage.end <= core.descriptor.young_capacity);
         core.validate_geometry()
             .expect("a staged tuple retains its admitted buffers");
-        core.young.words[stage.descriptor.young_len..stage.end].copy_from_slice(initialized);
+        copy(core, stage.descriptor.young_len);
         for index in stage.descriptor.young_len..stage.end {
             let shape = if index == stage.descriptor.young_len {
                 DirectStartShape::Boxed
