@@ -20761,6 +20761,25 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         Ok(DispatchStep::Continue)
     }
 
+    #[inline]
+    fn selected_small_arithmetic_ready(&self) -> bool {
+        let semantic = &self.process.resident_lexical_semantic;
+        self.process.gates.resident_stateless_bif().is_none()
+            && self.process.selected_call_trace.is_none()
+            && semantic.identity.is_none()
+            && semantic.roots.is_empty()
+            && semantic.semantic_root_admission.is_none()
+            && semantic.semantics.is_clear()
+            && self.proc_ctx.as_deref().is_some_and(|context| {
+                context.lexical_semantics.as_ref().is_none_or(|context| {
+                    context.workspace.is_clear() && !context.workspace.has_instruction_barrier()
+                }) && self
+                    .cur_module
+                    .activated_module()
+                    .belongs_to_vm(context.services.identity_domain())
+            })
+    }
+
     fn try_dispatch_small_arithmetic(
         &mut self,
         bif: BifRef,
@@ -20774,22 +20793,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let Some(operator) = self.bif_table.selected_small_arithmetic_operator(bif) else {
             return Ok(None);
         };
-        let semantic = &self.process.resident_lexical_semantic;
-        let clear = self.process.gates.resident_stateless_bif().is_none()
-            && self.process.selected_call_trace.is_none()
-            && semantic.identity.is_none()
-            && semantic.roots.is_empty()
-            && semantic.semantic_root_admission.is_none()
-            && semantic.semantics.is_clear()
-            && self.proc_ctx.as_deref().is_some_and(|context| {
-                context.lexical_semantics.as_ref().is_none_or(|context| {
-                    context.workspace.is_clear() && !context.workspace.has_instruction_barrier()
-                }) && self
-                    .cur_module
-                    .activated_module()
-                    .belongs_to_vm(context.services.identity_domain())
-            });
-        if clear
+        if self.selected_small_arithmetic_ready()
             && let Some(terms) = self
                 .proc_ctx
                 .as_deref()

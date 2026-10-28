@@ -80,12 +80,35 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
-        let Some(interval) = self
+        if !self.dispatcher.selected_small_arithmetic_ready() {
+            return Ok(None);
+        }
+        let owner = self.dispatcher.cur_module.owner().dispatch_borrow();
+        let binding = self
             .plan
-            .scalar_interval(&self.dispatcher.cur_module, ordinal)
-        else {
+            .execution()
+            .bind(owner.module())
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        let Some(interval) = self.plan.scalar_interval(&binding, ordinal) else {
             return Ok(None);
         };
+        let site = self
+            .plan
+            .sites()
+            .get(ordinal as usize)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let bif = match binding.resolve_instruction(site.source) {
+            Some(Instruction::Bif2 { bif, .. } | Instruction::GcBif2 { bif, .. }) => *bif,
+            _ => return Err(NativeLocalCallEntryRefusal::Publication),
+        };
+        if self
+            .dispatcher
+            .bif_table
+            .selected_small_arithmetic_operator(bif)
+            .is_none()
+        {
+            return Ok(None);
+        }
         let mut result = [0; 2];
         for (output, input) in result.iter_mut().zip(interval.inputs()) {
             *output = match input {
@@ -410,6 +433,12 @@ macro_rules! transaction_operations {
 }
 
 transaction_operations! {
+    Bif2, transaction_bif2, Instruction::Bif2 { fail, bif, a, b, dst } => |dispatcher, module, ip, fcalls, before| {
+        dispatcher.with_canonical_dispatch(ip, fcalls, |s| s.op_bif2(fail, bif, a, b, dst, module))
+    };
+    GcBif2, transaction_gc_bif2, Instruction::GcBif2 { fail, live, bif, a, b, dst } => |dispatcher, module, ip, fcalls, before| {
+        dispatcher.with_canonical_dispatch(ip, fcalls, |s| s.op_gc_bif2(fail, live, bif, a, b, dst, module))
+    };
     Label, transaction_label, Instruction::Label { .. } => |dispatcher, module, ip, fcalls, before| {
         dispatcher.op_label_local(module, ip, fcalls)
     };
