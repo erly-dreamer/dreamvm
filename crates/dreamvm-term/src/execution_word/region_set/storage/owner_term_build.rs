@@ -4,6 +4,43 @@
 
 use super::*;
 
+// Cold leaves share this source preparation whether the semantic recipe is a
+// single value or part of a graph. Guarded originals remain in the recipe.
+fn prepare_cold_leaf_input(
+    node: &TermBuildNode,
+) -> Result<ResidentDescriptorInput, RegionSetTermBuildRejection> {
+    match node {
+        TermBuildNode::Pid { identity } => {
+            Ok(ResidentDescriptorInput::Pid(ResidentPidDescriptor {
+                identity: identity.clone(),
+            }))
+        }
+        TermBuildNode::Ref { identity } => {
+            Ok(ResidentDescriptorInput::Ref(ResidentRefDescriptor {
+                identity: identity.clone(),
+            }))
+        }
+        TermBuildNode::Port { identity } => {
+            Ok(ResidentDescriptorInput::Port(ResidentPortDescriptor {
+                identity: identity.clone(),
+            }))
+        }
+        TermBuildNode::Float { bits } => Ok(ResidentDescriptorInput::Float(
+            ResidentFloatDescriptor::new(f64::from_bits(*bits))
+                .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+        )),
+        TermBuildNode::Resource { descriptor } => {
+            let resource = descriptor
+                .as_ref()
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            Ok(ResidentDescriptorInput::Resource(
+                ContainedResourceDescriptor::new(resource.get().resource.clone()),
+            ))
+        }
+        _ => Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+    }
+}
+
 impl RegionSetOwner {
     pub(super) fn visit_prepared_payload_refs(
         &self,
@@ -1117,16 +1154,13 @@ impl RegionSetOwner {
                 .get(node_index)
                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let record = match node {
-                TermBuildNode::Float { bits } => {
+                TermBuildNode::Float { .. } => {
                     if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal }
                         if ordinal == records.len())
                     {
                         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                     }
-                    Some(ResidentDescriptorInput::Float(
-                        ResidentFloatDescriptor::new(f64::from_bits(*bits))
-                            .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
-                    ))
+                    Some(prepare_cold_leaf_input(node)?)
                 }
                 TermBuildNode::BigInt { limbs, .. } => {
                     if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal }
@@ -1298,43 +1332,15 @@ impl RegionSetOwner {
                     pending_magic.push((records.len(), node_index));
                     None
                 }
-                TermBuildNode::Pid { identity } => {
+                TermBuildNode::Pid { .. }
+                | TermBuildNode::Ref { .. }
+                | TermBuildNode::Resource { .. } => {
                     if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal }
                         if ordinal == records.len())
                     {
                         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                     }
-                    Some(ResidentDescriptorInput::Pid(ResidentPidDescriptor {
-                        identity: identity.clone(),
-                    }))
-                }
-                TermBuildNode::Ref { identity } => {
-                    if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal }
-                        if ordinal == records.len())
-                    {
-                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-                    }
-                    Some(ResidentDescriptorInput::Ref(ResidentRefDescriptor {
-                        identity: identity.clone(),
-                    }))
-                }
-                TermBuildNode::Resource {
-                    descriptor: resource,
-                } => {
-                    if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal }
-                        if ordinal == records.len())
-                    {
-                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-                    }
-                    let resource = resource
-                        .as_ref()
-                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                    // Keep the plan's guarded original for any later refusal.
-                    // The staged clone carries the same ResourceRef allocation
-                    // and is itself contained until the canonical writer owns it.
-                    Some(ResidentDescriptorInput::Resource(
-                        ContainedResourceDescriptor::new(resource.get().resource.clone()),
-                    ))
+                    Some(prepare_cold_leaf_input(node)?)
                 }
                 TermBuildNode::Cons { head, tail } => {
                     if !matches!(*placement, TermBuildNodePlacement::Direct {
