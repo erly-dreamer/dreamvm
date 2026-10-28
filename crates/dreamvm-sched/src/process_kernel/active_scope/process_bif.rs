@@ -3435,22 +3435,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .state
                 .atom_table()
                 .intern(if exists { "true" } else { "false" });
-        let mut call = Some(call);
-        let mut reference = Some(reference);
-        let retry = |task: &mut crate::Task,
-                     call: &mut Option<dreamvm_interp::ResidentProcessBifCall>,
-                     reference: &mut Option<dreamvm_term::Ref>| {
+        let retry = |task: &mut crate::Task, call, reference| {
             task.interp.restore_process_bif_completion(
-                call.take()
-                    .expect("the original call remains before publication"),
+                call,
                 ResidentStatelessBifInvocation::Synchronous {
                     terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(placeholder),
                     retained_pins,
                 },
                 Some(dreamvm_process::SelectedProcessBifEffect::DistSpawnAbandon(
-                    reference
-                        .take()
-                        .expect("the original reference remains before publication"),
+                    reference,
                 )),
             );
             RunningSelectedProcessBifSettlement::Service {
@@ -3459,88 +3452,66 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         };
         let Ok(result_atom) = result_atom else {
-            return Ok(retry(task, &mut call, &mut reference));
+            return Ok(retry(task, call, reference));
         };
-        if task
-            .interp
-            .prepare_direct_process_bif_return_atom(
-                heap_scope,
-                call.as_ref().expect("original call"),
-                &result_atom,
-            )
-            .is_err()
-        {
-            return Ok(retry(task, &mut call, &mut reference));
-        }
+        let prepared =
+            match task
+                .interp
+                .prepare_owned_direct_process_bif_atom(heap_scope, call, &result_atom)
+            {
+                Ok(prepared) => prepared,
+                Err((call, _)) => return Ok(retry(task, call, reference)),
+            };
         if !exists {
-            task.interp.finish_direct_process_bif_return_atom(
-                heap_scope,
-                call.take().expect("original call"),
-                &result_atom,
-            )?;
+            task.interp
+                .finish_prepared_direct_process_bif_atom(prepared);
             return Ok(RunningSelectedProcessBifSettlement::Continue);
         }
-        let Ok(mut retirement) = self.context.state.prepare_dist_spawn_abandon_retirement(
-            &requester,
-            reference.as_ref().expect("original reference"),
-        ) else {
-            return Ok(retry(task, &mut call, &mut reference));
+        let Ok(retirement) = self
+            .context
+            .state
+            .prepare_dist_spawn_abandon_retirement(&requester, &reference)
+        else {
+            return Ok(retry(task, prepared.into_call(), reference));
         };
         if task
             .interp
-            .prepare_dist_spawn_abandon_retirement(call.as_ref().expect("original call"))
+            .prepare_dist_spawn_abandon_retirement(prepared.call())
             .is_err()
         {
-            return Ok(retry(task, &mut call, &mut reference));
+            return Ok(retry(task, prepared.into_call(), reference));
         }
-        task.interp.retain_dist_spawn_abandon_retirement(
-            call.as_ref().expect("original call"),
-            retirement,
-        );
+        task.interp
+            .retain_dist_spawn_abandon_retirement(prepared.call(), retirement);
         let context = &mut self.context;
         let process = match &mut context.residents {
             ResidentAccess::Current(resident) => resident.process_mut(),
             ResidentAccess::Unleased(_) => unreachable!("an active BEAM scope owns its process"),
         };
-        let committed = task.interp.with_dist_spawn_abandon_retirement(
-            call.as_ref().expect("original call"),
-            |interp, retirement| {
-                context.state.commit_selected_dist_spawn_abandon(
-                    process,
-                    reference.as_ref().expect("original reference"),
-                    retirement,
-                    |value| {
-                        assert!(value, "the prequalified reply remains present");
-                        interp
-                            .publish_prepared_direct_process_bif_atom(
-                                heap_scope,
-                                call.as_ref().expect("original call"),
-                                &result_atom,
-                            )
-                            .expect("the prequalified atom terminal remains valid");
-                        Ok::<(), std::convert::Infallible>(())
-                    },
-                )
-            },
-        );
+        let committed =
+            task.interp
+                .with_dist_spawn_abandon_retirement(prepared.call(), |retirement| {
+                    context
+                        .state
+                        .commit_selected_dist_spawn_abandon(process, &reference, retirement)
+                });
         match committed {
             Err(_) => {
-                drop(task.interp.take_empty_dist_spawn_abandon_retirement(
-                    call.as_ref().expect("original call"),
-                ));
-                Ok(retry(task, &mut call, &mut reference))
+                drop(
+                    task.interp
+                        .take_empty_dist_spawn_abandon_retirement(prepared.call()),
+                );
+                Ok(retry(task, prepared.into_call(), reference))
             }
-            Ok(Err(never)) => match never {},
-            Ok(Ok(true)) => {
+            Ok(true) => {
                 task.interp
-                    .finish_published_direct_process_bif_call(call.take().expect("original call"))
-                    .expect("the prequalified call continuation remains valid");
+                    .finish_prepared_direct_process_bif_atom(prepared);
                 Ok(RunningSelectedProcessBifSettlement::Service {
                     resume_ip: task.interp.ip,
                     retire_sources: true,
                 })
             }
-            Ok(Ok(false)) => unreachable!("the selected reply remains under the resident lease"),
+            Ok(false) => unreachable!("the selected reply remains under the resident lease"),
         }
     }
 

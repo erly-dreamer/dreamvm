@@ -573,6 +573,12 @@ Cancellation before establishment removes the pending request; after it,
 connection-owned demonitor cleanup remains. Terminal DOWN/node-down consumes
 the reply alias without redundant demonitor.
 
+Selected distributed-spawn abandonment admits its result and source
+retirement before removing the caller's reply state and every matching unsent
+request. It preserves the remaining outbox order and retains reply tags,
+request payloads and replaced cleanup for postlease retirement. A sent linked
+or monitored request retains the original connection epoch for late cleanup.
+
 Late distributed-spawn cleanup uses one bounded shared registry, with no
 expiry/eviction of existing entries. Capacity exhaustion quarantines the peer
 and node-down resolves its relationships. Default capacity is 4,096, with a

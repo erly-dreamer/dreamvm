@@ -14,7 +14,11 @@ or a supported Rustler normal/dirty callback. Process-aware `#[bif]` callbacks
 can select `ProcessBifContext::apply` for an MFA or `apply_fun` for an owned
 local or external fun, with owned arguments and a one-shot completion recipe. The child uses the same pid, dictionary, and resident
 mailbox, and the runtime restores the caller before running the continuation.
-A callback cannot retain a process heap borrow across that suspension. See
+A callback selects at most one process operation. The low-level
+`ProcessBifContext::select_dist_spawn_abandon` selects abandonment for the
+current process; its final boolean is supplied by the runtime when the
+operation settles. A callback cannot retain a process heap borrow across a
+suspension. See
 [owned callback calls](../../guides/native-functions.md#call-beam-from-a-process-aware-function).
 
 | Door | Start here when | Rust dependency |

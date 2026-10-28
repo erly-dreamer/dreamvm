@@ -1484,6 +1484,11 @@ pub struct PendingDistSpawnRequest {
     pub trace_token: Option<crate::OwnedSeqTraceToken>,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static REJECT_NEXT_DIST_SPAWN_ABANDON: Cell<bool> = const { Cell::new(false) };
+}
+
 /// Detached sources withdrawn by one selected spawn abandonment.
 ///
 /// Its preadmitted backing survives until the resident lease has ended.
@@ -11519,6 +11524,10 @@ impl ProcessState {
             .filter(|request| request.from == *requester && request.request_ref == *request_ref)
             .count();
         let mut requests = Vec::new();
+        #[cfg(test)]
+        if REJECT_NEXT_DIST_SPAWN_ABANDON.with(|reject| reject.replace(false)) {
+            requests.try_reserve_exact(usize::MAX)?;
+        }
         requests.try_reserve_exact(count)?;
         let mut sources = Vec::new();
         sources.try_reserve_exact(1)?;
@@ -11550,16 +11559,15 @@ impl ProcessState {
 
     /// Commit one selected abandonment after admitting all source custody.
     ///
-    /// The result callback must publish only the already prepared scalar
-    /// terminal. It runs before any request or reply state changes.
+    /// The caller admits the scalar terminal and original source custody
+    /// before entering this transaction.
     #[doc(hidden)]
-    pub fn commit_selected_dist_spawn_abandon<E>(
+    pub fn commit_selected_dist_spawn_abandon(
         &mut self,
         process: &mut Process,
         request_ref: &DreamRef,
         retirement: &mut DistSpawnAbandonRetirement,
-        publish_result: impl FnOnce(bool) -> Result<(), E>,
-    ) -> Result<Result<bool, E>, std::collections::TryReserveError> {
+    ) -> Result<bool, std::collections::TryReserveError> {
         let requester = process.pid.clone();
         let reply = if request_ref.local_parts(&self.identity_domain).is_some() {
             process
@@ -11569,7 +11577,7 @@ impl ProcessState {
             None
         };
         let Some(reply) = reply else {
-            return Ok(publish_result(false).map(|()| false));
+            return Ok(false);
         };
         let unsent = self
             .pending_dist_spawn_requests
@@ -11623,9 +11631,6 @@ impl ProcessState {
                 registry.entries.try_reserve(reserved)?;
             }
         }
-        if let Err(error) = publish_result(true) {
-            return Ok(Err(error));
-        }
         let reply = process
             .rare_opt_mut()
             .expect("the admitted reply remains present")
@@ -11653,7 +11658,7 @@ impl ProcessState {
                     .previous_cleanup = previous;
             }
         }
-        Ok(Ok(true))
+        Ok(true)
     }
 
     /// Withdraw one exact selected spawn request after its peer disconnects.
@@ -19126,18 +19131,13 @@ mod selected_tests {
             ));
         }
         let key = table.packed_local_pid_key(&requester).unwrap();
-        let mut retirement = table
-            .state
-            .prepare_dist_spawn_abandon_retirement(&requester, &wanted)
-            .unwrap();
-        let process = table.processes.get_mut_by_key(key).unwrap();
-        let refused = table
-            .state
-            .commit_selected_dist_spawn_abandon(process, &wanted, &mut retirement, |_| {
-                Err("refused")
-            })
-            .unwrap();
-        assert_eq!(refused, Err("refused"));
+        REJECT_NEXT_DIST_SPAWN_ABANDON.with(|reject| reject.set(true));
+        assert!(
+            table
+                .state
+                .prepare_dist_spawn_abandon_retirement(&requester, &wanted)
+                .is_err()
+        );
         assert!(table.has_dist_spawn_reply_state(&requester, &wanted));
         assert_eq!(
             table
@@ -19148,14 +19148,14 @@ mod selected_tests {
                 .collect::<Vec<_>>(),
             vec![&wanted, &survivor, &wanted]
         );
+        let mut retirement = table
+            .state
+            .prepare_dist_spawn_abandon_retirement(&requester, &wanted)
+            .unwrap();
         let process = table.processes.get_mut_by_key(key).unwrap();
         let accepted = table
             .state
-            .commit_selected_dist_spawn_abandon(process, &wanted, &mut retirement, |result| {
-                assert!(result);
-                Ok::<(), ()>(())
-            })
-            .unwrap()
+            .commit_selected_dist_spawn_abandon(process, &wanted, &mut retirement)
             .unwrap();
         assert!(accepted);
         assert!(!table.has_dist_spawn_reply_state(&requester, &wanted));
@@ -19249,10 +19249,7 @@ mod selected_tests {
             let process = table.processes.get_mut_by_key(key).unwrap();
             let result = table
                 .state
-                .commit_selected_dist_spawn_abandon(process, reference, &mut retirement, |_| {
-                    Ok::<(), ()>(())
-                })
-                .unwrap()
+                .commit_selected_dist_spawn_abandon(process, reference, &mut retirement)
                 .unwrap();
             assert_eq!(result, expected);
             retirement.retire().unwrap();

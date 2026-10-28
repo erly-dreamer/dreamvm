@@ -185,6 +185,11 @@ charges its logical work before surrendering physical allowance; private
 service slices retain anti-spin bounds. A successful process-BIF return or
 message removal honors the existing GC-desired yield before further bytecode.
 
+A selected distributed-spawn abandonment retains its original completion
+across prepublication refusal. Its source retirement is a Service boundary:
+it neither replays the callback nor turns an internal cleanup into an authored
+schedule-out.
+
 A Task retains its logical reduction allowance across positive-budget GC,
 materialization and signal Service returns. Its accounting phase records the
 ordinary prefix already published to Process and VM counters; running snapshots
