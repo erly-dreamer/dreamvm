@@ -7002,6 +7002,233 @@ impl Default for ProcessBifTable {
 mod original_process_dispatch_tests {
     use super::*;
 
+    use dreamvm_bif_traits::{
+        BifArgAccessRejection, NativeCallBackend, NativeCallBackendRejection, NativeCallBrand,
+        NativeOutcome, RegionTermRefPairVisitor, RegionTermRefVisitor, TermScope, TermScopeBackend,
+    };
+    use dreamvm_process::{ProcessTable, ResidentOps};
+    use std::cell::Cell;
+    use std::sync::Arc;
+
+    thread_local! {
+        static BODY_RUNS: Cell<u32> = const { Cell::new(0) };
+        static FUTURE_DROPS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    struct NoArguments;
+    impl TermScopeBackend for NoArguments {
+        fn argument_count(&self) -> usize {
+            0
+        }
+        fn with_argument(
+            &self,
+            index: usize,
+            _: &mut dyn RegionTermRefVisitor,
+        ) -> Result<(), BifArgAccessRejection> {
+            Err(BifArgAccessRejection::OutOfRange { index, len: 0 })
+        }
+        fn with_argument_pair(
+            &self,
+            left: usize,
+            _: usize,
+            _: &mut dyn RegionTermRefPairVisitor,
+        ) -> Result<(), BifArgAccessRejection> {
+            Err(BifArgAccessRejection::OutOfRange {
+                index: left,
+                len: 0,
+            })
+        }
+        fn argument_structural_len(&self, index: usize) -> Result<u32, BifArgAccessRejection> {
+            Err(BifArgAccessRejection::OutOfRange { index, len: 0 })
+        }
+    }
+
+    #[derive(Default)]
+    struct Terminal {
+        exception: Option<ExceptionSpec>,
+    }
+    impl NativeCallBackend for Terminal {
+        fn retain_pin(
+            &mut self,
+            _: dreamvm_term::RegionSetPinnedTerm,
+        ) -> Result<usize, NativeCallBackendRejection> {
+            Err(NativeCallBackendRejection::Invariant)
+        }
+        fn install_return_argument(&mut self, _: usize) -> bool {
+            false
+        }
+        fn install_return_term(&mut self, _: dreamvm_term::RegionSetPinnedTerm) -> bool {
+            false
+        }
+        fn install_return_build(
+            &mut self,
+            _: &[usize],
+            _: Vec<usize>,
+            _: dreamvm_term::PreparedTermBuildPlan,
+        ) -> Result<(), NativeCallBackendRejection> {
+            Err(NativeCallBackendRejection::Invariant)
+        }
+        fn install_exception(
+            &mut self,
+            exception: ExceptionSpec,
+            _: Option<dreamvm_term::RegionSetPinnedTerm>,
+        ) -> bool {
+            self.exception = Some(exception);
+            true
+        }
+    }
+
+    fn cost_panics(_: BifArgs<'_>) -> u32 {
+        std::panic::panic_any("cost payload")
+    }
+    fn body_panics<'call>(
+        _: &Pid,
+        call: &mut NativeCall<'call>,
+        _: BifArgs<'call>,
+        _: &mut ProcessBifContext<'_>,
+    ) -> NativeOutcome<'call> {
+        BODY_RUNS.with(|runs| runs.set(runs.get() + 1));
+        call.charge_extra_reductions(7);
+        panic!("body panic")
+    }
+    fn body_panics_after_terminal<'call>(
+        _: &Pid,
+        call: &mut NativeCall<'call>,
+        _: BifArgs<'call>,
+        _: &mut ProcessBifContext<'_>,
+    ) -> NativeOutcome<'call> {
+        call.charge_extra_reductions(9);
+        let _ = call.raise(ExceptionSpec::Badarg).unwrap();
+        panic!("after terminal")
+    }
+    struct FutureOwner;
+    impl Drop for FutureOwner {
+        fn drop(&mut self) {
+            FUTURE_DROPS.with(|drops| drops.set(drops.get() + 1));
+        }
+    }
+    fn mismatched_future<'call>(
+        _: &Pid,
+        _: &mut NativeCall<'call>,
+        _: BifArgs<'call>,
+        process: &mut ProcessBifContext<'_>,
+    ) -> NativeOutcome<'call> {
+        process.select_yield().unwrap();
+        let owner = FutureOwner;
+        NativeOutcome::TrapFuture(Box::pin(async move {
+            let _owner = owner;
+            std::future::pending::<dreamvm_error::TrapCompletion>().await
+        }))
+    }
+    fn test_table(body: SelectedProcessBifFn, cost_model: SelectedBifCostModel) -> ProcessBifTable {
+        let template = PROCESS_BIF_REGISTRY
+            .iter()
+            .find(|row| row.module == "erlang" && row.function == "process_info" && row.arity == 1)
+            .copied()
+            .unwrap();
+        ProcessBifTable::build(
+            [ProcessBifRegistration {
+                module: "process_receipt_test",
+                function: "run",
+                arity: 0,
+                func: body,
+                cost_model,
+                ..template
+            }],
+            EmbeddedBifCostOverlay::EMPTY,
+        )
+    }
+
+    #[test]
+    fn process_row_retains_cost_panic_and_body_failure_debits() {
+        BODY_RUNS.with(|runs| runs.set(0));
+        let table = test_table(
+            body_panics,
+            SelectedBifCostModel::NativeCallback {
+                callback: cost_panics,
+                expression: "panic",
+            },
+        );
+        let row = table
+            .selected_row(ProcessBifIndex::from_validated_slot(0))
+            .unwrap();
+        let brand = NativeCallBrand::new();
+        let args_backend = NoArguments;
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &args_backend));
+        let payload = row.cost(args).unwrap_err();
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"cost payload"));
+        assert_eq!(BODY_RUNS.with(Cell::get), 0);
+
+        let mut local = ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
+        let caller = local.identity_domain().mint_pid(1, 0).unwrap();
+        let mut ops = ResidentOps::bind(&mut local, None);
+        let mut process = ProcessBifContext::from_resident_ops(&mut ops);
+        let mut terminal = Terminal::default();
+        let mut call = NativeCall::from_backend(&brand, &mut terminal);
+        let receipt = row.invoke(&caller, &mut call, args, &mut process);
+        let (outcome, debit) = row.finish(receipt, &mut call, &mut process);
+        assert!(matches!(
+            outcome,
+            Ok(dreamvm_bif_traits::SelectedOwnedOutcome::Except)
+        ));
+        assert_eq!(debit, 7);
+        assert_eq!(call.take_extra_reductions(), 0);
+        drop(call);
+        assert_eq!(terminal.exception, Some(ExceptionSpec::RustPanic));
+        assert_eq!(BODY_RUNS.with(Cell::get), 1);
+    }
+
+    #[test]
+    fn process_row_preserves_terminal_and_retires_mismatched_future_after_invocation() {
+        let mut local = ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
+        let caller = local.identity_domain().mint_pid(1, 0).unwrap();
+        let mut ops = ResidentOps::bind(&mut local, None);
+        let mut process = ProcessBifContext::from_resident_ops(&mut ops);
+        let brand = NativeCallBrand::new();
+        let args_backend = NoArguments;
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &args_backend));
+        let mut terminal = Terminal::default();
+        let mut call = NativeCall::from_backend(&brand, &mut terminal);
+        let table = test_table(
+            body_panics_after_terminal,
+            SelectedBifCostModel::Constant(1),
+        );
+        let row = table
+            .selected_row(ProcessBifIndex::from_validated_slot(0))
+            .unwrap();
+        let receipt = row.invoke(&caller, &mut call, args, &mut process);
+        let (outcome, debit) = row.finish(receipt, &mut call, &mut process);
+        assert!(matches!(
+            outcome,
+            Err(crate::dispatch::StatelessDispatchFault::PanicAfterTerminal { .. })
+        ));
+        assert_eq!(debit, 9);
+        assert_eq!(call.take_extra_reductions(), 0);
+        drop(call);
+        assert_eq!(terminal.exception, Some(ExceptionSpec::Badarg));
+
+        FUTURE_DROPS.with(|drops| drops.set(0));
+        let table = test_table(mismatched_future, SelectedBifCostModel::Constant(1));
+        let row = table
+            .selected_row(ProcessBifIndex::from_validated_slot(0))
+            .unwrap();
+        let mut terminal = Terminal::default();
+        let mut call = NativeCall::from_backend(&brand, &mut terminal);
+        let receipt = row.invoke(&caller, &mut call, args, &mut process);
+        assert_eq!(FUTURE_DROPS.with(Cell::get), 0);
+        let (outcome, debit) = row.finish(receipt, &mut call, &mut process);
+        assert!(matches!(
+            outcome,
+            Err(crate::dispatch::StatelessDispatchFault::OutcomeContract {
+                outcome: "process_effect",
+                ..
+            })
+        ));
+        assert_eq!(debit, 0);
+        assert_eq!(FUTURE_DROPS.with(Cell::get), 1);
+        assert!(process.take_effect().is_none());
+    }
+
     #[test]
     fn process_info_self_target_requires_local_pid_provenance() {
         let identity_domain = dreamvm_term::VmIdentityDomain::new();
