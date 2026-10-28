@@ -171,10 +171,6 @@ impl Dispatcher<'_, '_, '_> {
         } else {
             probe.should_nominate_transaction(callable, head_ip, function.arity, self.bif_table)
         };
-        #[cfg(feature = "test-observability")]
-        if std::env::var_os("DREAM_TRANSACTION_SEND_DIAGNOSTIC").is_some() {
-            eprintln!("source probe: ip={ip} ready_only={ready_only} ready={ready}");
-        }
         if ready {
             let source = dreamvm_ir::InstructionSource {
                 function: dreamvm_ir::FunctionSourceIdentity {
