@@ -1107,7 +1107,10 @@ fn lower_artifact_definition(
     let standard = definition.calling_convention == ArtifactCallConvention::Standard;
 
     match &definition.recipe {
-        ArtifactEmissionRecipe::TermEntry { .. }
+        ArtifactEmissionRecipe::TransactionEntry { .. }
+        | ArtifactEmissionRecipe::TransactionBody { .. }
+        | ArtifactEmissionRecipe::TransactionThunk { .. }
+        | ArtifactEmissionRecipe::TermEntry { .. }
         | ArtifactEmissionRecipe::TermBody { .. }
         | ArtifactEmissionRecipe::TermThunk { .. }
         | ArtifactEmissionRecipe::IntegerBody { .. }

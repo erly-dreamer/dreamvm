@@ -37,6 +37,17 @@ pub(super) enum ArtifactCallConvention {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))] // Object emission activates this private AOT pipeline.
 pub(super) enum ArtifactEmissionRecipe {
+    TransactionEntry {
+        entry_label: u32,
+        body: NativeFunctionIdentity,
+    },
+    TransactionBody {
+        entry_label: u32,
+        thunk: NativeFunctionIdentity,
+    },
+    TransactionThunk {
+        entry_label: u32,
+    },
     TermEntry {
         entry_label: u32,
         body: NativeFunctionIdentity,
@@ -507,7 +518,10 @@ impl ArtifactEmissionRecipe {
             Self::RecursionBody {
                 calling_convention, ..
             } => *calling_convention,
-            Self::TermEntry { .. }
+            Self::TransactionEntry { .. }
+            | Self::TransactionBody { .. }
+            | Self::TransactionThunk { .. }
+            | Self::TermEntry { .. }
             | Self::TermBody { .. }
             | Self::TermThunk { .. }
             | Self::IntegerBody { .. }
@@ -799,7 +813,10 @@ fn prepared_recipe_members(recipe: &ArtifactEmissionRecipe) -> Option<&Vec<u32>>
         | ArtifactEmissionRecipe::FusedCall { members, .. }
         | ArtifactEmissionRecipe::FusedSharedBody { members }
         | ArtifactEmissionRecipe::FusedTail { members, .. } => Some(members),
-        ArtifactEmissionRecipe::TermEntry { .. }
+        ArtifactEmissionRecipe::TransactionEntry { .. }
+        | ArtifactEmissionRecipe::TransactionBody { .. }
+        | ArtifactEmissionRecipe::TransactionThunk { .. }
+        | ArtifactEmissionRecipe::TermEntry { .. }
         | ArtifactEmissionRecipe::TermBody { .. }
         | ArtifactEmissionRecipe::TermThunk { .. }
         | ArtifactEmissionRecipe::IntegerEntryWrapper { .. }
@@ -978,13 +995,19 @@ impl ArtifactModuleBindingArena {
             };
             let linkage = definition.linkage.cranelift();
             let signature = match &definition.recipe {
-                ArtifactEmissionRecipe::TermEntry { .. }
+                ArtifactEmissionRecipe::TransactionEntry { .. }
+                | ArtifactEmissionRecipe::TransactionBody { .. }
+                | ArtifactEmissionRecipe::TransactionThunk { .. }
+                | ArtifactEmissionRecipe::TermEntry { .. }
                 | ArtifactEmissionRecipe::TermBody { .. }
                 | ArtifactEmissionRecipe::TermThunk { .. } => {
                     let mut signature = module_backend.make_signature();
                     signature.call_conv = CallConv::SystemV;
                     let (pointers, scalars) = match definition.recipe {
-                        ArtifactEmissionRecipe::TermEntry { .. } => (3, 0),
+                        ArtifactEmissionRecipe::TransactionEntry { .. }
+                        | ArtifactEmissionRecipe::TermEntry { .. } => (3, 0),
+                        ArtifactEmissionRecipe::TransactionBody { .. }
+                        | ArtifactEmissionRecipe::TransactionThunk { .. } => (4, 1),
                         ArtifactEmissionRecipe::TermBody { .. } => (4, 1),
                         ArtifactEmissionRecipe::TermThunk { .. } => (4, 3),
                         _ => unreachable!(),
