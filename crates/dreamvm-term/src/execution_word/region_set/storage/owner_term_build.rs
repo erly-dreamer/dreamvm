@@ -48,12 +48,12 @@ impl RegionSetOwner {
         &mut self,
         lease: &SchedulerTermLease,
         node: &mut TermBuildNode,
+        allocation_words: usize,
         purpose: TermBuildMessagePurpose,
         binary_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
         self.root_scan_identity(lease)
             .map_err(RegionSetTermBuildRejection::TermDomain)?;
-        let allocation_words = node.allocation_words()?;
         let (
             descriptor,
             cold_end,
@@ -520,6 +520,7 @@ impl RegionSetOwner {
                     && let Some(commit) = self.try_install_cold_leaf_tail(
                         lease,
                         &mut node,
+                        leaf.allocation_words,
                         leaf.message_purpose,
                         base,
                     )?
@@ -533,6 +534,7 @@ impl RegionSetOwner {
                     lease,
                     existing_roots,
                     node,
+                    leaf.allocation_words,
                     leaf.message_purpose,
                     base,
                     reserve_fragment_slot,
@@ -550,6 +552,7 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         existing_roots: Box<[ExecutionWord]>,
         mut node: TermBuildNode,
+        allocation_words: usize,
         purpose: TermBuildMessagePurpose,
         base: RegionSetFragmentInstallVHeapBase,
         reserve_fragment_slot: Option<&mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>>,
@@ -557,7 +560,6 @@ impl RegionSetOwner {
         first_tuple_child: bool,
         flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
     ) -> Result<(RegionSetTermBuildCommit, Box<[ExecutionWord]>), RegionSetTermBuildRejection> {
-        let allocation_words = node.allocation_words()?;
         let (mut candidate, rewritten, exported_root, fragment_span, retirement) = {
             let source = LiveB5Source::open(self).map_err(map_term_build_relocation_rejection)?;
             retain_term_build_identities(&source, lease, core::slice::from_mut(&mut node))?;
@@ -3047,6 +3049,7 @@ impl RegionSetOwner {
                         let result = self.try_install_cold_leaf_tail(
                             lease,
                             &mut node,
+                            leaf.allocation_words,
                             leaf.message_purpose,
                             base,
                         );
