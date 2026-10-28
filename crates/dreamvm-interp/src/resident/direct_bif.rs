@@ -1512,10 +1512,30 @@ impl ProcessImpl {
         call: ResidentProcessBifCall,
         atom: &dreamvm_term::AtomIndex,
     ) -> Result<(), ResidentStatelessBifFailure> {
+        self.publish_prepared_direct_process_bif_atom(scope, &call, atom)?;
+        self.finish_published_direct_process_bif_call(call)
+    }
+
+    /// Publish a previously qualified atom before committing its process effect.
+    #[doc(hidden)]
+    pub fn publish_prepared_direct_process_bif_atom(
+        &mut self,
+        scope: &dreamvm_gc::ProcessTermScope<'_>,
+        call: &ResidentProcessBifCall,
+        atom: &dreamvm_term::AtomIndex,
+    ) -> Result<(), ResidentStatelessBifFailure> {
         let value = scope
             .atom(atom)
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-        self.publish_direct_process_bif_word(&call, value)?;
+        self.publish_direct_process_bif_word(call, value)
+    }
+
+    /// Advance the original call after its terminal and effect have committed.
+    #[doc(hidden)]
+    pub fn finish_published_direct_process_bif_call(
+        &mut self,
+        call: ResidentProcessBifCall,
+    ) -> Result<(), ResidentStatelessBifFailure> {
         self.advance_direct_process_bif_call(&call)?;
         Ok(())
     }

@@ -384,7 +384,32 @@ impl ProcessImpl {
     #[doc(hidden)]
     pub fn prepare_dist_spawn_abandon_retirement(
         &mut self,
+        call: &ResidentProcessBifCall,
     ) -> Result<(), NativeCallBackendRejection> {
+        self.validate_direct_process_bif_call(call)
+            .map_err(|_| NativeCallBackendRejection::Invariant)?;
+        if let Some(target) = call.materialized_target {
+            let holder = self
+                .gates
+                .resident_stateless_bif_mut()
+                .as_mut()
+                .filter(|holder| holder.generation == target.generation)
+                .ok_or(NativeCallBackendRejection::Invariant)?;
+            let retirement = holder
+                .retirement
+                .as_mut()
+                .ok_or(NativeCallBackendRejection::Invariant)?;
+            if retirement.0.is_empty() {
+                // Reserve both the abandonment source and the holder's later
+                // retirement before any original source is withdrawn.
+                retirement
+                    .0
+                    .try_reserve(2)
+                    .map_err(|_| NativeCallBackendRejection::Allocation)?;
+                retirement.0.push(StatelessSources::default());
+            }
+            return Ok(());
+        }
         let slot = self.gates.resident_code_mutation_retirement_mut();
         let present = matches!(&*slot, Some(ResidentCodeMutationRetirement::Stateless(_)))
             || matches!(&*slot, Some(ResidentCodeMutationRetirement::TraceCleanup(sources)) if sources.stateless.is_some());
@@ -408,15 +433,29 @@ impl ProcessImpl {
     #[doc(hidden)]
     pub fn retain_dist_spawn_abandon_retirement(
         &mut self,
+        call: &ResidentProcessBifCall,
         retirement: dreamvm_process::DistSpawnAbandonRetirement,
     ) {
-        let sources = match self.gates.resident_code_mutation_retirement_mut().as_mut() {
-            Some(ResidentCodeMutationRetirement::Stateless(sources)) => sources,
-            Some(ResidentCodeMutationRetirement::TraceCleanup(combined)) => combined
-                .stateless
+        let sources = if let Some(target) = call.materialized_target {
+            let holder = self
+                .gates
+                .resident_stateless_bif_mut()
                 .as_mut()
-                .expect("preadmitted stateless retirement"),
-            _ => panic!("preadmitted stateless retirement is missing"),
+                .filter(|holder| holder.generation == target.generation)
+                .expect("original materialized BIF owner");
+            holder
+                .retirement
+                .as_mut()
+                .expect("preadmitted holder retirement")
+        } else {
+            match self.gates.resident_code_mutation_retirement_mut().as_mut() {
+                Some(ResidentCodeMutationRetirement::Stateless(sources)) => sources,
+                Some(ResidentCodeMutationRetirement::TraceCleanup(combined)) => combined
+                    .stateless
+                    .as_mut()
+                    .expect("preadmitted stateless retirement"),
+                _ => panic!("preadmitted stateless retirement is missing"),
+            }
         };
         let source = sources.0.first_mut().expect("preadmitted stateless source");
         assert!(source.dist_spawn_abandon.is_none());
