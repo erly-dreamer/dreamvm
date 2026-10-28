@@ -135,7 +135,7 @@ pub(crate) fn transaction_provider_layout_fingerprint() -> dreamvm_native_code::
     digest.update(b"two-i64-inputs;one-i64-result;i32-reductions;u32-steps-and-masks\0");
     digest.update(b"poll:preemptible,allocation-pressure,step-cap\0");
     digest.update(b"phase:prepare=0,publish=1,frontier=2\0");
-    digest.update(b"result:completed=0,prepared=1,deopt=2,yield=3,interrupt=4,handoff=5,pending=6,terminal=7,panicked=8,entry-refused=9\0");
+    digest.update(b"result:completed=0,prepared=1,deopt=2,yield=3,interrupt=4,handoff=5,pending=6,terminal=7,panicked=8,entry-refused=9,protocol=4294967295\0");
     dreamvm_native_code::Fingerprint::new(digest.finalize().into())
 }
 
