@@ -195,7 +195,28 @@ pub(crate) fn prove_term_control_initialization_with_facts<'a>(
                 && candidate.arity == function.arity
         })
         .ok_or(IntegerRecursionInitializationRejection::Semantic)?;
-    let states = prove_initialization_dataflow(module, canonical, facts, true)?;
+    let states = prove_initialization_dataflow(module, canonical, facts, true, false)?;
+    Ok(BorrowedIntegerRecursionInitialization { execution, states })
+}
+
+/// Prove transaction source initialization with the shared CFG transfer engine.
+/// The fixed proof bank remains separate from the actual runtime register extents.
+pub(crate) fn prove_transaction_initialization_with_facts<'a>(
+    module: &DreamModule,
+    function: &FunctionIr,
+    facts: &FunctionFacts,
+    execution: &'a CompilerExecutionIr,
+) -> Result<BorrowedIntegerRecursionInitialization<'a>, IntegerRecursionInitializationRejection> {
+    let canonical = module
+        .functions
+        .iter()
+        .find(|candidate| {
+            candidate.entry == function.entry
+                && candidate.name == function.name
+                && candidate.arity == function.arity
+        })
+        .ok_or(IntegerRecursionInitializationRejection::Semantic)?;
+    let states = prove_initialization_dataflow(module, canonical, facts, true, true)?;
     Ok(BorrowedIntegerRecursionInitialization { execution, states })
 }
 
@@ -216,7 +237,7 @@ fn prove_initialization(
     let facts = module
         .analyze_function(canonical)
         .map_err(|_| IntegerRecursionInitializationRejection::Semantic)?;
-    let states = prove_initialization_dataflow(module, canonical, &facts, term_control)?;
+    let states = prove_initialization_dataflow(module, canonical, &facts, term_control, false)?;
     Ok(IntegerRecursionInitialization {
         execution: facts.compiler_execution_ir(),
         states,
@@ -228,6 +249,7 @@ fn prove_initialization_dataflow(
     function: &FunctionIr,
     facts: &FunctionFacts,
     term_control: bool,
+    transaction: bool,
 ) -> Result<Vec<Option<InitializedIntegerWords>>, IntegerRecursionInitializationRejection> {
     let range = facts.instruction_range();
     let start = range.start.index();
@@ -271,57 +293,58 @@ fn prove_initialization_dataflow(
         let before = states[local].expect("only initialized worklist nodes are queued");
         let source = InstructionOffset::new(start + local);
         let opcode = &module.instructions[source.index()];
-        if !(matches!(
-            opcode,
-            Instruction::Label { .. }
-                | Instruction::Line { .. }
-                | Instruction::DebugLine { .. }
-                | Instruction::FuncInfo { .. }
-                | Instruction::Move { .. }
-                | Instruction::Swap { .. }
-                | Instruction::Allocate { .. }
-                | Instruction::AllocateHeap { .. }
-                | Instruction::Deallocate { .. }
-                | Instruction::InitYregs { .. }
-                | Instruction::Call { .. }
-                | Instruction::CallOnly { .. }
-                | Instruction::CallExt { .. }
-                | Instruction::CallExtOnly { .. }
-                | Instruction::Return
-                | Instruction::IsInteger { .. }
-                | Instruction::IsEqExact { .. }
-                | Instruction::IsNeExact { .. }
-                | Instruction::IsGe { .. }
-                | Instruction::IsLt { .. }
-                | Instruction::GcBif2 { .. }
-                | Instruction::Bif2 { .. }
-                | Instruction::SelectVal { .. }
-                | Instruction::Jump { .. }
-                | Instruction::TestHeap { .. }
-                | Instruction::BsStartMatch3 { .. }
-                | Instruction::BsStartMatch4 { .. }
-                | Instruction::BsMatch { .. }
-        ) || (term_control
-            && matches!(
+        if !transaction
+            && !(matches!(
                 opcode,
-                Instruction::Trim { .. }
-                    | Instruction::IsMap { .. }
-                    | Instruction::IsTuple { .. }
-                    | Instruction::IsTaggedTuple { .. }
-                    | Instruction::TestArity { .. }
-                    | Instruction::GetTupleElement { .. }
-                    | Instruction::GetMapElements { .. }
-                    | Instruction::PutMapAssoc { .. }
-                    | Instruction::PutMapExact { .. }
-                    | Instruction::PutTuple { .. }
-                    | Instruction::Bif0 { .. }
-                    | Instruction::Send
-                    | Instruction::LoopRec { .. }
-                    | Instruction::LoopRecEnd { .. }
-                    | Instruction::RemoveMessage
-                    | Instruction::Wait { .. }
-                    | Instruction::Badmatch { .. }
-            )))
+                Instruction::Label { .. }
+                    | Instruction::Line { .. }
+                    | Instruction::DebugLine { .. }
+                    | Instruction::FuncInfo { .. }
+                    | Instruction::Move { .. }
+                    | Instruction::Swap { .. }
+                    | Instruction::Allocate { .. }
+                    | Instruction::AllocateHeap { .. }
+                    | Instruction::Deallocate { .. }
+                    | Instruction::InitYregs { .. }
+                    | Instruction::Call { .. }
+                    | Instruction::CallOnly { .. }
+                    | Instruction::CallExt { .. }
+                    | Instruction::CallExtOnly { .. }
+                    | Instruction::Return
+                    | Instruction::IsInteger { .. }
+                    | Instruction::IsEqExact { .. }
+                    | Instruction::IsNeExact { .. }
+                    | Instruction::IsGe { .. }
+                    | Instruction::IsLt { .. }
+                    | Instruction::GcBif2 { .. }
+                    | Instruction::Bif2 { .. }
+                    | Instruction::SelectVal { .. }
+                    | Instruction::Jump { .. }
+                    | Instruction::TestHeap { .. }
+                    | Instruction::BsStartMatch3 { .. }
+                    | Instruction::BsStartMatch4 { .. }
+                    | Instruction::BsMatch { .. }
+            ) || (term_control
+                && matches!(
+                    opcode,
+                    Instruction::Trim { .. }
+                        | Instruction::IsMap { .. }
+                        | Instruction::IsTuple { .. }
+                        | Instruction::IsTaggedTuple { .. }
+                        | Instruction::TestArity { .. }
+                        | Instruction::GetTupleElement { .. }
+                        | Instruction::GetMapElements { .. }
+                        | Instruction::PutMapAssoc { .. }
+                        | Instruction::PutMapExact { .. }
+                        | Instruction::PutTuple { .. }
+                        | Instruction::Bif0 { .. }
+                        | Instruction::Send
+                        | Instruction::LoopRec { .. }
+                        | Instruction::LoopRecEnd { .. }
+                        | Instruction::RemoveMessage
+                        | Instruction::Wait { .. }
+                        | Instruction::Badmatch { .. }
+                )))
         {
             return Err(IntegerRecursionInitializationRejection::UnsupportedInitialization);
         }
@@ -336,7 +359,7 @@ fn prove_initialization_dataflow(
             // The term clause product stops before this original tail call.
             // Its argument uses are checked against the incoming state by the
             // plan, but no callee or return initialization is inferred here.
-            if term_control && matches!(opcode, Instruction::CallOnly { .. }) {
+            if term_control && !transaction && matches!(opcode, Instruction::CallOnly { .. }) {
                 continue;
             }
             let Some(target) = edge.target else {
@@ -362,7 +385,7 @@ fn prove_initialization_dataflow(
                     after.y = [0; 2];
                 }
                 FrameTransfer::Close { .. } => after.y = [0; 2],
-                FrameTransfer::Trim { words, remaining } if term_control => {
+                FrameTransfer::Trim { words, remaining } if term_control || transaction => {
                     let slots = words
                         .checked_add(*remaining)
                         .ok_or(IntegerRecursionInitializationRejection::Semantic)?;
@@ -375,6 +398,18 @@ fn prove_initialization_dataflow(
                         return Err(IntegerRecursionInitializationRejection::Semantic);
                     }
                     after.y = before.trimmed_y(*words, *remaining)?.y;
+                }
+                FrameTransfer::Restore(restore) if transaction => {
+                    if usize::from(restore.restored_slots()) > REGISTER_LIMIT {
+                        return Err(IntegerRecursionInitializationRejection::ProofLimit);
+                    }
+                    after.y = [0; 2];
+                    for target in 0..restore.restored_slots() {
+                        let valid = restore
+                            .source_y(target)
+                            .is_some_and(|source| before.contains(Register::Y(source)));
+                        after.set(Register::Y(target), valid)?;
+                    }
                 }
                 _ => {
                     return Err(IntegerRecursionInitializationRejection::UnsupportedInitialization);
