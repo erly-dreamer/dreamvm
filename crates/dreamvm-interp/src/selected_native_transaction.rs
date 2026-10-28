@@ -402,6 +402,63 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         }
     }
 
+    /// Publish an optional sealed prefix before its exact next frontier.
+    /// A stop during publication never executes that frontier.
+    #[doc(hidden)]
+    pub fn execute_fused_frontier(
+        &mut self,
+        start: u32,
+        frontier: u32,
+        scalar_result: Option<i64>,
+    ) -> Result<(dreamvm_native_code::TransactionOperationResult, u32), NativeLocalCallEntryRefusal>
+    {
+        use dreamvm_native_code::TransactionOperationResult as ResultCode;
+
+        if self.ordinal != start {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        if let Some(value) = scalar_result {
+            let owner = self.dispatcher.cur_module.owner().dispatch_borrow();
+            let binding = self
+                .plan
+                .execution()
+                .bind(owner.module())
+                .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+            let interval = self
+                .plan
+                .scalar_interval(&binding, start)
+                .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+            if interval.successors().1 != frontier {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+            let (result, next) = self.publish_scalar(start, value)?;
+            if result != ResultCode::Completed {
+                return Ok((result, next));
+            }
+            if next != frontier {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+        } else if start != frontier {
+            let prefix = self
+                .plan
+                .pure_prefix(start)
+                .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+            let length = u32::try_from(prefix.len())
+                .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+            if start.checked_add(length) != Some(frontier) {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+            let (result, next) = self.publish_pure_prefix(start)?;
+            if result != ResultCode::Completed {
+                return Ok((result, next));
+            }
+            if next != frontier {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+        }
+        self.execute_frontier(frontier)
+    }
+
     fn execute_frontier_inner(
         &mut self,
         ordinal: u32,
