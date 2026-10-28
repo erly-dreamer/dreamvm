@@ -611,6 +611,9 @@ impl SelectedNativeExecutor for Executor {
                 },
             )
             .ok()?;
+        if result.status == 9 && result.output.is_none() && result.panic.is_none() {
+            return None;
+        }
         let outcome = finish_transaction_invocation(result);
         drop(binding);
         Some(SelectedNativeScopedRunResult::new(outcome, None))
