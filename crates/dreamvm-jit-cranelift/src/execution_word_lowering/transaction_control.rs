@@ -341,6 +341,13 @@ pub(crate) fn lower_transaction_frontiers(
         if let Some((interval, arithmetic)) = scalar {
             use SelectedSmallArithmeticOperator as Op;
             use dreamvm_term::fixnum::{FIXNUM_MAX, FIXNUM_MIN};
+            let clear_result = builder.ins().iconst(I32, 0);
+            builder.ins().store(
+                MemFlagsData::new(),
+                clear_result,
+                frame,
+                offset_of!(Frame, result_mask) as i32,
+            );
             let mask = builder.ins().load(
                 I32,
                 MemFlagsData::new(),
