@@ -1,0 +1,131 @@
+//! Real transaction control under the direct scoped backend feature.
+
+use super::*;
+use dreamvm_sched::{
+    RunResult, SchedulerExitReason, SelectedNativeServiceBackendFactory,
+    SelectedNativeServiceConstruction, SelectedNativeServiceFactory,
+};
+use erly_etf::Term;
+
+struct ObservedFactory;
+impl SelectedNativeServiceBackendFactory for ObservedFactory {
+    fn build(&self, plan: VmNativeTextPlan) -> SelectedNativeServiceConstruction {
+        execution_word_invocation::build_selected(plan).0
+    }
+}
+
+fn plan_fingerprint(module: &DreamModule, name: &str, arity: u32) -> [u8; 32] {
+    let function = module
+        .functions
+        .iter()
+        .find(|function| {
+            function.arity == arity
+                && module
+                    .atom(function.name)
+                    .is_some_and(|atom| atom.as_str() == name)
+        })
+        .expect("real transaction function");
+    *dreamvm_native_statepoint::prepare_transaction_plan(module, function)
+        .expect("original transaction source plan")
+        .fingerprint()
+}
+
+#[test]
+fn real_gen_server_transaction_enters_client_server_and_callback() {
+    use crate::execution_word_lowering::term_invocation::transaction_observation;
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let mut paths = otp.ebin_dirs().expect("pinned OTP ebin directories");
+    let fixture = dreamvm_test_fixtures::fixture_path("ring");
+    paths.insert(0, fixture.parent().expect("fixture directory").to_owned());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let bifs = dreamvm::build_bif_table();
+    let counter = lowered_fixture_module("g1_counter", &bifs);
+    let load_otp = |name: &str| {
+        let path = paths
+            .iter()
+            .map(|dir| dir.join(format!("{name}.beam")))
+            .find(|path| path.is_file())
+            .expect("pinned OTP module");
+        let bytes = std::fs::read(path).expect("OTP module bytes");
+        let beam = parse_beam(&bytes).expect("OTP module parses");
+        lower(&beam, &bifs).expect("OTP module lowers")
+    };
+    let gen_module = load_otp("gen");
+    let server = load_otp("gen_server");
+    let client_plan = plan_fingerprint(&gen_module, "do_call", 4);
+    let server_plans = [
+        plan_fingerprint(&server, "loop", 4),
+        plan_fingerprint(&server, "loop", 5),
+    ];
+    let callback_plan = plan_fingerprint(&counter, "handle_call", 3);
+    let identity = RuntimeIdentity {
+        otp_release: dreamvm_interp::pinned_otp_version().to_owned(),
+        runtime_profile: "minimal".to_owned(),
+        runtime_archives: BTreeMap::new(),
+        features: BTreeSet::new(),
+        capabilities: BTreeSet::new(),
+        helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+        bif_abi: Fingerprint::new(*bifs.abi_fingerprint().unwrap().as_bytes()),
+    };
+    let input = VmNativeTextPlanExpectation::new(identity, BTreeSet::new()).bind_runtime(
+        dreamvm_interp::pinned_otp_version(),
+        "minimal",
+        BTreeMap::new(),
+    );
+    let mut vm = dreamvm::Vm::new();
+    vm.configure_code_path(dreamvm_code_server::CodePath::from_dirs(paths));
+    vm.configure_native_code_service(input, SelectedNativeServiceFactory::new(ObservedFactory));
+    let mut scheduler = vm.build_persistent_scheduler().expect("real scheduler");
+    let driver = scheduler
+        .activate_portable_module(lowered_fixture_module("ping_pong_bench", &bifs))
+        .unwrap();
+    let run = scheduler.atom_table().intern("run").unwrap();
+    let entry = scheduler
+        .prepare_selected_direct_entry(run, &[Term::Integer(1024)])
+        .unwrap();
+    let pid = scheduler
+        .try_spawn_activated_boot_driver(driver, entry)
+        .unwrap();
+    transaction_observation::clear();
+    let mut actual = None;
+    for _ in 0..1_000_000 {
+        match scheduler.run_one() {
+            RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
+                actual = Some(dreamvm_etf::owned_to_etf(value).unwrap());
+                break;
+            }
+            RunResult::Exception(owner, error) => panic!("{owner:?}: {error:?}"),
+            RunResult::Drained => std::thread::yield_now(),
+            _ => {}
+        }
+    }
+    assert!(
+        matches!(actual, Some(Term::Integer(1024))),
+        "original request workload output: {actual:?}"
+    );
+    let counts = transaction_observation::snapshot();
+    let client = counts.get(&client_plan).copied().unwrap_or_default();
+    let callback = counts.get(&callback_plan).copied().unwrap_or_default();
+    let server_entered = server_plans.iter().any(|plan| {
+        counts
+            .get(plan)
+            .is_some_and(|count| count.entries > 0 && count.frontiers > 0)
+    });
+    assert!(
+        client.entries > 0 && client.frontiers > 0,
+        "client runs generated transaction work: {client:?}"
+    );
+    assert!(
+        server_entered,
+        "server loop runs generated transaction work: {counts:?}"
+    );
+    assert!(
+        callback.entries > 0 && callback.frontiers > 0 && callback.scalar_publications > 0,
+        "callback completes generated scalar work: {callback:?}"
+    );
+}

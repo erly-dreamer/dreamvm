@@ -3874,6 +3874,14 @@ mod tests {
     ))]
     mod transaction_census;
 
+    #[cfg(all(
+        feature = "scoped-transaction-jit",
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri)
+    ))]
+    mod transaction_execution;
+
     use std::collections::{BTreeMap, BTreeSet};
     use std::num::{NonZeroU64, NonZeroUsize};
     use std::sync::atomic::{AtomicUsize, Ordering};

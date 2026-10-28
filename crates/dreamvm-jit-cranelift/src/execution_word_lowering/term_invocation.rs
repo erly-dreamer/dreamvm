@@ -469,6 +469,8 @@ extern "C" fn transaction_operation<'outer, 'scope, 'dispatch, 'ctx, 'term_scope
             _ => Err(dreamvm_interp::NativeLocalCallEntryRefusal::Publication),
         }
     }));
+    #[cfg(test)]
+    let generated_scalar = frame.result_mask == 1;
     let (status, next) = match result {
         Ok(Ok(value)) => value,
         Ok(Err(_)) => (
@@ -482,6 +484,10 @@ extern "C" fn transaction_operation<'outer, 'scope, 'dispatch, 'ctx, 'term_scope
             return ResultCode::Panicked as u32;
         }
     };
+    #[cfg(test)]
+    if generated_scalar && status == ResultCode::Completed {
+        transaction_observation::scalar_publication(code.plan.fingerprint());
+    }
     let (reductions, steps, preemptible, pressure, cap) = frame.lender.slot_observations();
     frame.source_ordinal = next;
     frame.reductions = reductions;
@@ -662,6 +668,7 @@ pub(crate) mod transaction_observation {
         pub(crate) preparations: u64,
         pub(crate) publications: u64,
         pub(crate) frontiers: u64,
+        pub(crate) scalar_publications: u64,
     }
     thread_local! {
         static COUNTS: RefCell<BTreeMap<[u8; 32], Counts>> = const { RefCell::new(BTreeMap::new()) };
@@ -674,6 +681,15 @@ pub(crate) mod transaction_observation {
     }
     pub(super) fn entry(plan: &[u8; 32]) {
         COUNTS.with(|counts| counts.borrow_mut().entry(*plan).or_default().entries += 1);
+    }
+    pub(super) fn scalar_publication(plan: &[u8; 32]) {
+        COUNTS.with(|counts| {
+            counts
+                .borrow_mut()
+                .entry(*plan)
+                .or_default()
+                .scalar_publications += 1
+        });
     }
     pub(super) fn operation(plan: &[u8; 32], phase: TransactionOperationPhase) {
         COUNTS.with(|counts| {
