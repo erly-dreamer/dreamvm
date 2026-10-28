@@ -36,7 +36,8 @@ impl PreparedTransactionTextArtifactBuild {
     ) -> Result<Self, TransactionTextProviderError> {
         use TransactionTextProviderError as Error;
         let plan = prepare_transaction_plan(module, head).map_err(|_| Error::Source)?;
-        let costs = TransactionSourceCosts::join(module, &plan).map_err(|_| Error::Source)?;
+        let costs =
+            TransactionSourceCosts::join(module, &plan, bif_table).map_err(|_| Error::Source)?;
         runtime.helper_abi = dreamvm_native_code::helper_abi_fingerprint();
         runtime.bif_abi =
             crate::static_catalog::static_bif_abi_fingerprint(bif_table).map_err(|_| Error::Key)?;
