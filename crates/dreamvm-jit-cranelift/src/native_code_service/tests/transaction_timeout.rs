@@ -1,7 +1,10 @@
 //! Actual finite receive timeout and source-entry control.
 
 use super::*;
-use dreamvm_sched::{RunResult, SchedulerExitReason, SelectedNativeServiceBackendFactory, SelectedNativeServiceConstruction, SelectedNativeServiceFactory};
+use dreamvm_sched::{
+    RunResult, SchedulerExitReason, SelectedNativeServiceBackendFactory,
+    SelectedNativeServiceConstruction, SelectedNativeServiceFactory,
+};
 use erly_etf::Term;
 use std::sync::{Mutex, Weak};
 
@@ -23,21 +26,41 @@ fn expired_receive_enters_original_timeout_successor() {
     paths.insert(0, fixture.parent().expect("fixture directory").to_owned());
     let bifs = dreamvm::build_bif_table();
     let module = lowered_fixture_module("g6_statem_adv_stop_and_reply", &bifs);
-    let function = module.functions.iter().find(|function| {
-        function.arity == 0 && module.atom(function.name).is_some_and(|name| name.as_str() == "collect")
-    }).expect("real collect function");
+    let function = module
+        .functions
+        .iter()
+        .find(|function| {
+            function.arity == 0
+                && module
+                    .atom(function.name)
+                    .is_some_and(|name| name.as_str() == "collect")
+        })
+        .expect("real collect function");
     let source_plan = dreamvm_native_statepoint::prepare_transaction_plan(&module, function)
         .expect("real timeout plan");
-    let timeout = source_plan.sites().iter().find(|site| {
-        matches!(&module.instructions[site.source.offset.index()], dreamvm_ir::Instruction::Timeout)
-    }).expect("real timeout instruction").source;
+    let timeout = source_plan
+        .sites()
+        .iter()
+        .find(|site| {
+            matches!(
+                &module.instructions[site.source.offset.index()],
+                dreamvm_ir::Instruction::Timeout
+            )
+        })
+        .expect("real timeout instruction")
+        .source;
     let successor = dreamvm_ir::InstructionSource {
         function: timeout.function,
         offset: dreamvm_ir::InstructionOffset::new(timeout.offset.index() + 1),
     };
-    let ordinal = source_plan.source_entry(successor).expect("timeout successor source qualification");
+    let ordinal = source_plan
+        .source_entry(successor)
+        .expect("timeout successor source qualification");
     let key = (*source_plan.fingerprint(), ordinal);
-    let head = source_plan.sites()[source_plan.entry() as usize].source.offset.index();
+    let head = source_plan.sites()[source_plan.entry() as usize]
+        .source
+        .offset
+        .index();
     let identity = RuntimeIdentity {
         otp_release: dreamvm_interp::pinned_otp_version().to_owned(),
         runtime_profile: "minimal".to_owned(),
@@ -48,45 +71,90 @@ fn expired_receive_enters_original_timeout_successor() {
         bif_abi: Fingerprint::new(*bifs.abi_fingerprint().expect("BIF ABI").as_bytes()),
     };
     let input = VmNativeTextPlanExpectation::new(identity, BTreeSet::new()).bind_runtime(
-        dreamvm_interp::pinned_otp_version(), "minimal", BTreeMap::new(),
+        dreamvm_interp::pinned_otp_version(),
+        "minimal",
+        BTreeMap::new(),
     );
     let provider_slot = Arc::new(Mutex::new(None));
     let mut vm = dreamvm::Vm::new();
     vm.configure_code_path(dreamvm_code_server::CodePath::from_dirs(paths));
-    vm.configure_native_code_service(input, SelectedNativeServiceFactory::new(TimeoutFactory(Arc::clone(&provider_slot))));
+    vm.configure_native_code_service(
+        input,
+        SelectedNativeServiceFactory::new(TimeoutFactory(Arc::clone(&provider_slot))),
+    );
     let mut scheduler = vm.build_persistent_scheduler().expect("real scheduler");
-    let provider = provider_slot.lock().expect("test factory lock").as_ref().expect("service built").upgrade().expect("service owner");
-    let declaration = provider.inner.plan.limits().artifact().prebuild_declaration();
+    let provider = provider_slot
+        .lock()
+        .expect("test factory lock")
+        .as_ref()
+        .expect("service built")
+        .upgrade()
+        .expect("service owner");
+    let declaration = provider
+        .inner
+        .plan
+        .limits()
+        .artifact()
+        .prebuild_declaration();
     let waiter = pending(provider.request_transaction_head(&module, head, 0, &bifs, declaration));
     assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
     drop(waiter);
     drop(provider);
     let clock = scheduler.enable_virtual_clock();
     clock.freeze();
-    let owner = scheduler.activate_portable_module(module).expect("fixture publication");
+    let owner = scheduler
+        .activate_portable_module(module)
+        .expect("fixture publication");
     let run = scheduler.atom_table().intern("run").expect("run atom");
-    let entry = scheduler.prepare_selected_direct_entry(run, &[]).expect("fixture entry");
-    let pid = scheduler.try_spawn_activated_boot_driver(owner, entry).expect("real actor");
+    let entry = scheduler
+        .prepare_selected_direct_entry(run, &[])
+        .expect("fixture entry");
+    let pid = scheduler
+        .try_spawn_activated_boot_driver(owner, entry)
+        .expect("real actor");
     transaction_observation::clear();
     let mut expired = false;
     for _ in 0..1_000_000 {
         match scheduler.run_one() {
-            RunResult::Waiting(owner) if owner == pid && !expired
-                && scheduler.test_at_receive_boundary(&pid, "g6_statem_adv_stop_and_reply", "collect", 0) => {
-                    let remaining = scheduler.time_until_next_timer().expect("real receive timer armed");
-                    assert_eq!(remaining, std::time::Duration::from_millis(100),
-                        "the original collect receive timer is armed at its fixture deadline");
-                    clock.advance(remaining);
-                    assert!(scheduler.time_until_next_timer().is_some_and(|time| time.is_zero()),
-                        "the original receive timer reached its deadline");
-                    expired = true;
-                }
+            RunResult::Waiting(owner)
+                if owner == pid
+                    && !expired
+                    && scheduler.test_at_receive_boundary(
+                        &pid,
+                        "g6_statem_adv_stop_and_reply",
+                        "collect",
+                        0,
+                    ) =>
+            {
+                let remaining = scheduler
+                    .time_until_next_timer()
+                    .expect("real receive timer armed");
+                assert_eq!(
+                    remaining,
+                    std::time::Duration::from_millis(100),
+                    "the original collect receive timer is armed at its fixture deadline"
+                );
+                clock.advance(remaining);
+                assert!(
+                    scheduler
+                        .time_until_next_timer()
+                        .is_some_and(|time| time.is_zero()),
+                    "the original receive timer reached its deadline"
+                );
+                expired = true;
+            }
             RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
                 let result = dreamvm_etf::owned_to_etf(value).expect("fixture result");
                 assert_eq!(result, Term::Atom(erly_symbols::Atom::known("pass")));
                 assert!(expired, "the real receive timer was observed at expiry");
-                assert!(transaction_observation::completed_entries().get(&key).copied().unwrap_or(0) > 0,
-                    "the exact Timeout successor entered after expiry");
+                assert!(
+                    transaction_observation::completed_entries()
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(0)
+                        > 0,
+                    "the exact Timeout successor entered after expiry"
+                );
                 return;
             }
             RunResult::Exception(owner, error) => panic!("{owner:?}: {error:?}"),
