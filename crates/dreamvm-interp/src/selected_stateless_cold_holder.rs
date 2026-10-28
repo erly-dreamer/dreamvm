@@ -473,22 +473,33 @@ impl ProcessImpl {
         *slot = Some(retirement);
     }
 
-    /// Borrow the seated owner while the original sources are withdrawn.
+    /// Lend the seated owner while the original sources are withdrawn.
+    ///
+    /// The exact receipt returns to its preadmitted seat even if the visit
+    /// unwinds. The visit must not advance or remove the selected call.
     ///
     /// # Panics
     ///
+    /// Resumes a panic from the visit after restoring the original owner.
     /// Panics if the original receipt was not seated.
     #[doc(hidden)]
     pub fn with_dist_spawn_abandon_retirement<R>(
         &mut self,
         call: &ResidentProcessBifCall,
-        visit: impl FnOnce(&mut dreamvm_process::DistSpawnAbandonRetirement) -> R,
+        visit: impl FnOnce(&mut Self, &mut dreamvm_process::DistSpawnAbandonRetirement) -> R,
     ) -> R {
-        visit(
-            self.dist_spawn_abandon_retirement_slot(call)
-                .as_mut()
-                .expect("preadmitted spawn retirement"),
-        )
+        let mut retirement = self
+            .dist_spawn_abandon_retirement_slot(call)
+            .take()
+            .expect("preadmitted spawn retirement");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            visit(self, &mut retirement)
+        }));
+        self.retain_dist_spawn_abandon_retirement(call, retirement);
+        match result {
+            Ok(value) => value,
+            Err(incident) => std::panic::resume_unwind(incident),
+        }
     }
 
     /// Withdraw an empty receipt after prepublication refusal.
