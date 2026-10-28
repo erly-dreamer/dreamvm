@@ -271,6 +271,21 @@ struct TransactionScalarReceipt {
     mask_store: cranelift_codegen::ir::Inst,
 }
 
+struct TransactionOutcomeReceipt {
+    source: u32,
+    phase_store: cranelift_codegen::ir::Inst,
+    call: cranelift_codegen::ir::Inst,
+    completed: cranelift_codegen::ir::Block,
+    escaped: cranelift_codegen::ir::Block,
+    completion_branch: cranelift_codegen::ir::Inst,
+    escape_branch: cranelift_codegen::ir::Inst,
+    return_block: cranelift_codegen::ir::Block,
+    return_inst: cranelift_codegen::ir::Inst,
+    successor: cranelift_codegen::ir::Value,
+    target_branches: Vec<cranelift_codegen::ir::Inst>,
+    empty_jump: Option<cranelift_codegen::ir::Inst>,
+}
+
 pub(crate) struct TransactionFrontierDraft {
     pub(crate) context: cranelift_codegen::Context,
     calls: Vec<(u32, cranelift_codegen::ir::Inst)>,
@@ -279,6 +294,7 @@ pub(crate) struct TransactionFrontierDraft {
     entry_branches: Vec<cranelift_codegen::ir::Inst>,
     jumps: Vec<TransactionJumpReceipt>,
     scalars: Vec<TransactionScalarReceipt>,
+    outcomes: Vec<TransactionOutcomeReceipt>,
     invalid: cranelift_codegen::ir::Block,
     deopt: cranelift_codegen::ir::Block,
     thunk: cranelift_codegen::ir::FuncRef,
@@ -863,6 +879,10 @@ pub(crate) fn lower_transaction_frontiers(
     let mut entry_branches = Vec::new();
     let mut jumps = Vec::new();
     let mut scalars = Vec::new();
+    let mut outcomes = Vec::new();
+    outcomes
+        .try_reserve_exact(plan.sites().len())
+        .map_err(|_| TransactionPlanRejection::Storage)?;
     source_stores
         .try_reserve_exact(plan.sites().len())
         .map_err(|_| TransactionPlanRejection::Storage)?;
@@ -1187,7 +1207,7 @@ pub(crate) fn lower_transaction_frontiers(
                 TransactionOperationPhase::PublishPrefix
             };
             let phase = builder.ins().iconst(I32, phase as i64);
-            builder.ins().store(
+            let phase_store = builder.ins().store(
                 MemFlagsData::new(),
                 phase,
                 frame,
@@ -1199,47 +1219,6 @@ pub(crate) fn lower_transaction_frontiers(
                 &[operation, runtime, code, frame, call_ordinal_value],
             );
             calls.push((call_ordinal, call));
-            let result = builder.inst_results(call)[0];
-            let completed = builder.create_block();
-            let escaped = builder.create_block();
-            let is_complete = builder.ins().icmp_imm(
-                IntCC::Equal,
-                result,
-                TransactionOperationResult::Completed as i64,
-            );
-            builder
-                .ins()
-                .brif(is_complete, completed, &[], escaped, &[]);
-            builder.switch_to_block(escaped);
-            let valid_low = builder.ins().icmp_imm(
-                IntCC::UnsignedGreaterThanOrEqual,
-                result,
-                TransactionOperationResult::BeforeSourceDeopt as i64,
-            );
-            let valid_high = builder.ins().icmp_imm(
-                IntCC::UnsignedLessThanOrEqual,
-                result,
-                TransactionOperationResult::Panicked as i64,
-            );
-            let valid = builder.ins().band(valid_low, valid_high);
-            let return_result = builder.create_block();
-            builder.ins().brif(valid, return_result, &[], invalid, &[]);
-            builder.switch_to_block(return_result);
-            builder.ins().return_(&[result]);
-            builder.switch_to_block(completed);
-            let clear = builder.ins().iconst(I32, 0);
-            builder.ins().store(
-                MemFlagsData::new(),
-                clear,
-                frame,
-                offset_of!(Frame, result_mask) as i32,
-            );
-            let successor = builder.ins().load(
-                I32,
-                MemFlagsData::new(),
-                frame,
-                offset_of!(Frame, source_ordinal) as i32,
-            );
             let (_, end) = interval.successors();
             let targets: Vec<u32> = if let Some(frontier) = fused {
                 plan.successors(frontier)
@@ -1248,26 +1227,16 @@ pub(crate) fn lower_transaction_frontiers(
             } else {
                 vec![end]
             };
-            for (index, target) in targets.iter().enumerate() {
-                let Some(&destination) = blocks.get(*target as usize) else {
-                    return Err(TransactionPlanRejection::Semantic);
-                };
-                let next = if index + 1 == targets.len() {
-                    invalid
-                } else {
-                    builder.create_block()
-                };
-                let matches = builder
-                    .ins()
-                    .icmp_imm(IntCC::Equal, successor, i64::from(*target));
-                builder.ins().brif(matches, destination, &[], next, &[]);
-                if next != invalid {
-                    builder.switch_to_block(next);
-                }
-            }
-            if targets.is_empty() {
-                builder.ins().jump(invalid, &[]);
-            }
+            outcomes.push(emit_transaction_outcome(
+                &mut builder,
+                ordinal as u32,
+                phase_store,
+                call,
+                &targets,
+                &blocks,
+                invalid,
+                true,
+            )?);
             continue;
         }
         let fused_pure = pure_target.and_then(|end| frontier_at(plan, end));
@@ -1288,7 +1257,7 @@ pub(crate) fn lower_transaction_frontiers(
             TransactionOperationPhase::ExecuteFrontier
         };
         let phase = builder.ins().iconst(I32, operation_phase as i64);
-        builder.ins().store(
+        let phase_store = builder.ins().store(
             MemFlagsData::new(),
             phase,
             frame,
@@ -1301,41 +1270,6 @@ pub(crate) fn lower_transaction_frontiers(
             &[operation, runtime, code, frame, call_ordinal_value],
         );
         calls.push((call_ordinal, call));
-        let result = builder.inst_results(call)[0];
-        let completed = builder.create_block();
-        let escaped = builder.create_block();
-        let is_complete = builder.ins().icmp_imm(
-            IntCC::Equal,
-            result,
-            TransactionOperationResult::Completed as i64,
-        );
-        builder
-            .ins()
-            .brif(is_complete, completed, &[], escaped, &[]);
-        builder.switch_to_block(escaped);
-        // Prepared is legal only for the distinct scalar preparation phase.
-        let valid_low = builder.ins().icmp_imm(
-            IntCC::UnsignedGreaterThanOrEqual,
-            result,
-            TransactionOperationResult::BeforeSourceDeopt as i64,
-        );
-        let valid_high = builder.ins().icmp_imm(
-            IntCC::UnsignedLessThanOrEqual,
-            result,
-            TransactionOperationResult::Panicked as i64,
-        );
-        let valid = builder.ins().band(valid_low, valid_high);
-        let return_result = builder.create_block();
-        builder.ins().brif(valid, return_result, &[], invalid, &[]);
-        builder.switch_to_block(return_result);
-        builder.ins().return_(&[result]);
-        builder.switch_to_block(completed);
-        let successor = builder.ins().load(
-            I32,
-            MemFlagsData::new(),
-            frame,
-            offset_of!(Frame, source_ordinal) as i32,
-        );
         let targets: Vec<u32> = if let Some(frontier) = fused_pure {
             plan.successors(frontier)
                 .filter_map(|edge| edge.ordinal)
@@ -1347,26 +1281,16 @@ pub(crate) fn lower_transaction_frontiers(
                 .filter_map(|edge| edge.ordinal)
                 .collect()
         };
-        for (index, target) in targets.iter().enumerate() {
-            let Some(&destination) = blocks.get(*target as usize) else {
-                return Err(TransactionPlanRejection::Semantic);
-            };
-            let next = if index + 1 == targets.len() {
-                invalid
-            } else {
-                builder.create_block()
-            };
-            let matches = builder
-                .ins()
-                .icmp_imm(IntCC::Equal, successor, i64::from(*target));
-            builder.ins().brif(matches, destination, &[], next, &[]);
-            if next != invalid {
-                builder.switch_to_block(next);
-            }
-        }
-        if targets.is_empty() {
-            builder.ins().jump(invalid, &[]);
-        }
+        outcomes.push(emit_transaction_outcome(
+            &mut builder,
+            ordinal as u32,
+            phase_store,
+            call,
+            &targets,
+            &blocks,
+            invalid,
+            false,
+        )?);
     }
     builder.switch_to_block(deopt);
     let result = builder
@@ -1386,6 +1310,7 @@ pub(crate) fn lower_transaction_frontiers(
         entry_branches,
         jumps,
         scalars,
+        outcomes,
         invalid,
         deopt,
         thunk,
@@ -1436,4 +1361,111 @@ fn frontier_at(plan: &TransactionPlan, ordinal: u32) -> Option<u32> {
         dreamvm_native_statepoint::TransactionSiteKind::Frontier(_)
     )
     .then_some(ordinal)
+}
+
+fn emit_transaction_outcome(
+    builder: &mut cranelift_frontend::FunctionBuilder<'_>,
+    source: u32,
+    phase_store: cranelift_codegen::ir::Inst,
+    call: cranelift_codegen::ir::Inst,
+    targets: &[u32],
+    source_blocks: &[cranelift_codegen::ir::Block],
+    invalid: cranelift_codegen::ir::Block,
+    clear_result: bool,
+) -> Result<TransactionOutcomeReceipt, TransactionPlanRejection> {
+    use super::transaction_entry_adapter::TransactionFramePrefix;
+    use core::mem::offset_of;
+    use cranelift_codegen::ir::{InstBuilder, MemFlagsData, condcodes::IntCC, types::I32};
+    use dreamvm_native_code::TransactionOperationResult;
+    type Frame = TransactionFramePrefix<'static, 'static, 'static, 'static, 'static, 'static>;
+    let result = builder.inst_results(call)[0];
+    let completed = builder.create_block();
+    let escaped = builder.create_block();
+    let is_complete = builder.ins().icmp_imm(
+        IntCC::Equal,
+        result,
+        TransactionOperationResult::Completed as i64,
+    );
+    let completion_branch = builder
+        .ins()
+        .brif(is_complete, completed, &[], escaped, &[]);
+    builder.switch_to_block(escaped);
+    let valid_low = builder.ins().icmp_imm(
+        IntCC::UnsignedGreaterThanOrEqual,
+        result,
+        TransactionOperationResult::BeforeSourceDeopt as i64,
+    );
+    let valid_high = builder.ins().icmp_imm(
+        IntCC::UnsignedLessThanOrEqual,
+        result,
+        TransactionOperationResult::Panicked as i64,
+    );
+    let valid = builder.ins().band(valid_low, valid_high);
+    let return_block = builder.create_block();
+    let escape_branch = builder.ins().brif(valid, return_block, &[], invalid, &[]);
+    builder.switch_to_block(return_block);
+    let return_inst = builder.ins().return_(&[result]);
+    builder.switch_to_block(completed);
+    // The original frame is the third parameter of the source-bound body.
+    let entry = builder
+        .func
+        .layout
+        .entry_block()
+        .ok_or(TransactionPlanRejection::Semantic)?;
+    let frame = builder.block_params(entry)[2];
+    if clear_result {
+        let clear = builder.ins().iconst(I32, 0);
+        builder.ins().store(
+            MemFlagsData::new(),
+            clear,
+            frame,
+            offset_of!(Frame, result_mask) as i32,
+        );
+    }
+    let successor = builder.ins().load(
+        I32,
+        MemFlagsData::new(),
+        frame,
+        offset_of!(Frame, source_ordinal) as i32,
+    );
+    let mut target_branches = Vec::new();
+    target_branches
+        .try_reserve_exact(targets.len())
+        .map_err(|_| TransactionPlanRejection::Storage)?;
+    for (index, target) in targets.iter().enumerate() {
+        let destination = *source_blocks
+            .get(*target as usize)
+            .ok_or(TransactionPlanRejection::Semantic)?;
+        let next = if index + 1 == targets.len() {
+            invalid
+        } else {
+            builder.create_block()
+        };
+        let matches = builder
+            .ins()
+            .icmp_imm(IntCC::Equal, successor, i64::from(*target));
+        target_branches.push(builder.ins().brif(matches, destination, &[], next, &[]));
+        if next != invalid {
+            builder.switch_to_block(next);
+        }
+    }
+    let empty_jump = if targets.is_empty() {
+        Some(builder.ins().jump(invalid, &[]))
+    } else {
+        None
+    };
+    Ok(TransactionOutcomeReceipt {
+        source,
+        phase_store,
+        call,
+        completed,
+        escaped,
+        completion_branch,
+        escape_branch,
+        return_block,
+        return_inst,
+        successor,
+        target_branches,
+        empty_jump,
+    })
 }
