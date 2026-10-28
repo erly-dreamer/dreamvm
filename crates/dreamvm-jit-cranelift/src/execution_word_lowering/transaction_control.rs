@@ -140,7 +140,10 @@ impl TransactionFrontierDraft {
                 TransactionSiteKind::Frontier(_) | TransactionSiteKind::ArithmeticCandidate
             ) || pure_successor(plan, ordinal as u32).is_some()
             {
-                expected_calls.push(ordinal as u32);
+                let first = pure_successor(plan, ordinal as u32)
+                    .and_then(|end| frontier_at(plan, end))
+                    .unwrap_or(ordinal as u32);
+                expected_calls.push(first);
                 if let Some((interval, _)) = scalar_operator(module, plan, costs, ordinal as u32) {
                     expected_calls.push(fused_frontier(plan, interval).unwrap_or(ordinal as u32));
                 }
@@ -570,6 +573,7 @@ pub(crate) fn lower_transaction_frontiers(
             }
             continue;
         }
+        let fused_pure = pure_target.and_then(|end| frontier_at(plan, end));
         let operation_phase = if pure_target.is_some() {
             let clear = builder.ins().iconst(I32, 0);
             builder.ins().store(
@@ -578,7 +582,11 @@ pub(crate) fn lower_transaction_frontiers(
                 frame,
                 offset_of!(Frame, result_mask) as i32,
             );
-            TransactionOperationPhase::PublishPrefix
+            if fused_pure.is_some() {
+                TransactionOperationPhase::ExecuteFrontier
+            } else {
+                TransactionOperationPhase::PublishPrefix
+            }
         } else {
             TransactionOperationPhase::ExecuteFrontier
         };
@@ -589,10 +597,13 @@ pub(crate) fn lower_transaction_frontiers(
             frame,
             offset_of!(Frame, operation_phase) as i32,
         );
-        let call = builder
-            .ins()
-            .call(thunk, &[operation, runtime, code, frame, ordinal_value]);
-        calls.push((ordinal as u32, call));
+        let call_ordinal = fused_pure.unwrap_or(ordinal as u32);
+        let call_ordinal_value = builder.ins().iconst(I32, i64::from(call_ordinal));
+        let call = builder.ins().call(
+            thunk,
+            &[operation, runtime, code, frame, call_ordinal_value],
+        );
+        calls.push((call_ordinal, call));
         let result = builder.inst_results(call)[0];
         let completed = builder.create_block();
         let escaped = builder.create_block();
@@ -628,7 +639,11 @@ pub(crate) fn lower_transaction_frontiers(
             frame,
             offset_of!(Frame, source_ordinal) as i32,
         );
-        let targets: Vec<u32> = if let Some(target) = pure_target {
+        let targets: Vec<u32> = if let Some(frontier) = fused_pure {
+            plan.successors(frontier)
+                .filter_map(|edge| edge.ordinal)
+                .collect()
+        } else if let Some(target) = pure_target {
             vec![target]
         } else {
             plan.successors(ordinal as u32)
@@ -736,9 +751,13 @@ fn fused_frontier(
     interval: dreamvm_native_statepoint::TransactionScalarInterval,
 ) -> Option<u32> {
     let (_, end) = interval.successors();
+    frontier_at(plan, end)
+}
+
+fn frontier_at(plan: &TransactionPlan, ordinal: u32) -> Option<u32> {
     matches!(
-        plan.sites().get(end as usize)?.kind,
+        plan.sites().get(ordinal as usize)?.kind,
         dreamvm_native_statepoint::TransactionSiteKind::Frontier(_)
     )
-    .then_some(end)
+    .then_some(ordinal)
 }
