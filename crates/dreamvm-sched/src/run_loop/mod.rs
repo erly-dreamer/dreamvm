@@ -1659,7 +1659,9 @@ fn enter_transaction_offer_in_dispatcher(
             }
             return ran.then(|| {
                 crate::SelectedNativeScopedRunResult::new(
-                    crate::SelectedNativeOutcome::ContinueBytecode,
+                    crate::SelectedNativeOutcome::Transaction(
+                        crate::SelectedNativeTransactionOutcome::ContinueBytecode,
+                    ),
                     None,
                 )
             });
@@ -1667,12 +1669,19 @@ fn enter_transaction_offer_in_dispatcher(
         ran = true;
         let (outcome, retirement) = entered.into_parts();
         match (outcome, retirement) {
-            (crate::SelectedNativeOutcome::ContinueBytecode, None) => {
+            (
+                crate::SelectedNativeOutcome::Transaction(
+                    crate::SelectedNativeTransactionOutcome::ContinueBytecode,
+                ),
+                None,
+            ) => {
                 if let Some(next) = dispatcher.take_native_transaction_entry_request() {
                     request = next;
                 } else {
                     return Some(crate::SelectedNativeScopedRunResult::new(
-                        crate::SelectedNativeOutcome::ContinueBytecode,
+                        crate::SelectedNativeOutcome::Transaction(
+                            crate::SelectedNativeTransactionOutcome::ContinueBytecode,
+                        ),
                         None,
                     ));
                 }
@@ -1979,9 +1988,7 @@ fn selected_native_step_from_outcome(
             crate::process_kernel::NativeStepOutcome::Pending(error)
         }
         #[cfg(feature = "scoped-transaction-jit")]
-        crate::SelectedNativeOutcome::TransactionFinished => {
-            crate::process_kernel::NativeStepOutcome::TransactionFinished
-        }
+        crate::SelectedNativeOutcome::Transaction(outcome) => outcome.into_step(),
         crate::SelectedNativeOutcome::FrameworkPanic { payload, displaced } => {
             crate::process_kernel::NativeStepOutcome::FrameworkPanic { payload, displaced }
         }
@@ -8466,6 +8473,12 @@ impl Scheduler {
                                     },
                                 );
                             operand_materialization_elapsed += native_started.elapsed();
+                            #[cfg(feature = "scoped-transaction-jit")]
+                            let transaction = matches!(
+                                &outcome, crate::SelectedNativeOutcome::Transaction(_)
+                            );
+                            #[cfg(not(feature = "scoped-transaction-jit"))]
+                            let transaction = false;
                             let step = selected_native_step_from_outcome(task, outcome);
                             native_settlement = Some(step);
                             if retirement.is_some()
@@ -9038,9 +9051,15 @@ impl Scheduler {
                                 crate::SelectedNativeOutcome::Yield(_)
                                     | crate::SelectedNativeOutcome::ParkExternal(_)
                             );
+                            #[cfg(feature = "scoped-transaction-jit")]
+                            let transaction = matches!(
+                                &outcome, crate::SelectedNativeOutcome::Transaction(_)
+                            );
+                            #[cfg(not(feature = "scoped-transaction-jit"))]
+                            let transaction = false;
                             let step = selected_native_step_from_outcome(task, outcome);
                             debug_assert!(
-                                retirement.is_some() || retained_control,
+                                retirement.is_some() || retained_control || transaction,
                                 "scoped native control moves to Task or retires"
                             );
                             native_settlement = Some(step);

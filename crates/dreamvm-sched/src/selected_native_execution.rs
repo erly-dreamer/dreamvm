@@ -1090,9 +1090,9 @@ pub enum SelectedNativeOutcome {
     ContinueBytecode,
     /// Forward the original term-operation request to ordinary Task settlement.
     Pending(dreamvm_interp::InterpError),
-    /// Normal transaction termination remains rooted in canonical X0.
+    /// A scoped transaction retains its canonical interpreter and Task owners.
     #[cfg(feature = "scoped-transaction-jit")]
-    TransactionFinished,
+    Transaction(SelectedNativeTransactionOutcome),
     /// Exact caught framework incident retires only after owner restoration.
     FrameworkPanic {
         payload: Box<dyn core::any::Any + Send>,
@@ -1108,6 +1108,43 @@ pub enum SelectedNativeOutcome {
     ProtocolFailure {
         displaced: Option<dreamvm_interp::NativeTermControlResult>,
     },
+}
+
+/// Outcome of a transaction with no retained native continuation.
+#[cfg(feature = "scoped-transaction-jit")]
+#[doc(hidden)]
+pub enum SelectedNativeTransactionOutcome {
+    /// Continue at the canonical bytecode source.
+    ContinueBytecode,
+    /// Normal termination remains rooted in canonical X0.
+    Finished,
+    /// Settle the original interpreter request.
+    Pending(dreamvm_interp::InterpError),
+    /// Retire a caught incident after restoring the owner.
+    FrameworkPanic {
+        payload: Box<dyn core::any::Any + Send>,
+        displaced: Option<dreamvm_interp::NativeTermControlResult>,
+    },
+    /// Retire an invalid generated result after restoring the owner.
+    ProtocolFailure {
+        displaced: Option<dreamvm_interp::NativeTermControlResult>,
+    },
+}
+
+#[cfg(feature = "scoped-transaction-jit")]
+impl SelectedNativeTransactionOutcome {
+    pub(crate) fn into_step(self) -> crate::process_kernel::NativeStepOutcome {
+        use crate::process_kernel::NativeStepOutcome;
+        match self {
+            Self::ContinueBytecode => NativeStepOutcome::ContinueBytecode,
+            Self::Finished => NativeStepOutcome::TransactionFinished,
+            Self::Pending(error) => NativeStepOutcome::Pending(error),
+            Self::FrameworkPanic { payload, displaced } => {
+                NativeStepOutcome::FrameworkPanic { payload, displaced }
+            }
+            Self::ProtocolFailure { displaced } => NativeStepOutcome::ProtocolFailure { displaced },
+        }
+    }
 }
 
 impl<'store> SelectedNativeRunResult<'store> {
