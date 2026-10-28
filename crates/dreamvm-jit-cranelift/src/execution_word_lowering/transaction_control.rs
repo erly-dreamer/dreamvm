@@ -160,6 +160,25 @@ struct TransactionJumpReceipt {
     jump: cranelift_codegen::ir::Inst,
 }
 
+struct TransactionScalarReceipt {
+    ordinal: u32,
+    left: cranelift_codegen::ir::Value,
+    right: cranelift_codegen::ir::Value,
+    result: cranelift_codegen::ir::Value,
+    biased: cranelift_codegen::ir::Value,
+    range_fits: cranelift_codegen::ir::Value,
+    multiply_fits: Option<(
+        cranelift_codegen::ir::Value,
+        cranelift_codegen::ir::Value,
+        cranelift_codegen::ir::Value,
+    )>,
+    fits: cranelift_codegen::ir::Value,
+    branch: cranelift_codegen::ir::Inst,
+    publish: cranelift_codegen::ir::Block,
+    result_store: cranelift_codegen::ir::Inst,
+    mask_store: cranelift_codegen::ir::Inst,
+}
+
 pub(crate) struct TransactionFrontierDraft {
     pub(crate) context: cranelift_codegen::Context,
     calls: Vec<(u32, cranelift_codegen::ir::Inst)>,
@@ -167,6 +186,7 @@ pub(crate) struct TransactionFrontierDraft {
     source_stores: Vec<cranelift_codegen::ir::Inst>,
     entry_branches: Vec<cranelift_codegen::ir::Inst>,
     jumps: Vec<TransactionJumpReceipt>,
+    scalars: Vec<TransactionScalarReceipt>,
     invalid: cranelift_codegen::ir::Block,
     deopt: cranelift_codegen::ir::Block,
     thunk: cranelift_codegen::ir::FuncRef,
@@ -397,6 +417,133 @@ impl TransactionFrontierDraft {
                 return Err(TransactionPlanRejection::Semantic);
             }
         }
+        let scalar_count = (0..plan.sites().len())
+            .filter(|ordinal| scalar_operator(plan, costs, *ordinal as u32).is_some())
+            .count();
+        if self.scalars.len() != scalar_count {
+            return Err(TransactionPlanRejection::Semantic);
+        }
+        for receipt in &self.scalars {
+            use SelectedSmallArithmeticOperator as Op;
+            use dreamvm_term::fixnum::{FIXNUM_MAX, FIXNUM_MIN};
+            let (_, operator) = scalar_operator(plan, costs, receipt.ordinal)
+                .ok_or(TransactionPlanRejection::Semantic)?;
+            let value_inst = |value| match function.dfg.value_def(value) {
+                ValueDef::Result(inst, _) => Some(inst),
+                _ => None,
+            };
+            let instruction = |value, opcode, args: &[cranelift_codegen::ir::Value]| {
+                value_inst(value).is_some_and(|inst| {
+                    function.dfg.insts[inst].opcode() == opcode
+                        && function.dfg.inst_args(inst) == args
+                })
+            };
+            let comparison = |value, condition, left, right| {
+                value_inst(value).is_some_and(|inst| matches!(function.dfg.insts[inst], InstructionData::IntCompare { cond, .. } if cond == condition)
+                    && function.dfg.inst_args(inst) == [left, right])
+            };
+            for (value, offset) in [
+                (receipt.left, offset_of!(Frame, inputs)),
+                (receipt.right, offset_of!(Frame, inputs) + 8),
+            ] {
+                let inst = value_inst(value).ok_or(TransactionPlanRejection::Semantic)?;
+                if !matches!(function.dfg.insts[inst], InstructionData::Load { arg, offset: actual, .. }
+                    if arg == parameters[2] && i32::from(actual) == offset as i32)
+                    || function.dfg.value_type(value) != I64
+                {
+                    return Err(TransactionPlanRejection::Semantic);
+                }
+            }
+            let opcode = match operator {
+                Op::Add => Opcode::Iadd,
+                Op::Subtract => Opcode::Isub,
+                Op::Multiply => Opcode::Imul,
+                Op::BitAnd => Opcode::Band,
+                Op::BitOr => Opcode::Bor,
+                Op::BitXor => Opcode::Bxor,
+                Op::Divide | Op::Remainder => return Err(TransactionPlanRejection::Semantic),
+            };
+            if !instruction(receipt.result, opcode, &[receipt.left, receipt.right]) {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+            let biased_inst =
+                value_inst(receipt.biased).ok_or(TransactionPlanRejection::Semantic)?;
+            let biased_args = function.dfg.inst_args(biased_inst);
+            let range_inst =
+                value_inst(receipt.range_fits).ok_or(TransactionPlanRejection::Semantic)?;
+            let range_args = function.dfg.inst_args(range_inst);
+            if biased_args.len() != 2
+                || biased_args[0] != receipt.result
+                || constant(biased_args[1]) != Some(-FIXNUM_MIN)
+                || !instruction(receipt.biased, Opcode::Iadd, biased_args)
+                || range_args.len() != 2
+                || range_args[0] != receipt.biased
+                || constant(range_args[1]) != Some(FIXNUM_MAX - FIXNUM_MIN)
+                || !comparison(
+                    receipt.range_fits,
+                    IntCC::UnsignedLessThanOrEqual,
+                    range_args[0],
+                    range_args[1],
+                )
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+            match receipt.multiply_fits {
+                Some((high, sign, wide_fits)) if operator == Op::Multiply => {
+                    let sign_inst = value_inst(sign).ok_or(TransactionPlanRejection::Semantic)?;
+                    let sign_args = function.dfg.inst_args(sign_inst);
+                    if !instruction(high, Opcode::Smulhi, &[receipt.left, receipt.right])
+                        || sign_args.len() != 2
+                        || sign_args[0] != receipt.result
+                        || constant(sign_args[1]) != Some(63)
+                        || !instruction(sign, Opcode::Sshr, sign_args)
+                        || !comparison(wide_fits, IntCC::Equal, high, sign)
+                        || !instruction(
+                            receipt.fits,
+                            Opcode::Band,
+                            &[receipt.range_fits, wide_fits],
+                        )
+                    {
+                        return Err(TransactionPlanRejection::Semantic);
+                    }
+                }
+                None if operator != Op::Multiply && receipt.fits == receipt.range_fits => {}
+                _ => return Err(TransactionPlanRejection::Semantic),
+            }
+            let InstructionData::Brif { blocks, arg, .. } = &function.dfg.insts[receipt.branch]
+            else {
+                return Err(TransactionPlanRejection::Semantic);
+            };
+            if *arg != receipt.fits
+                || blocks[0].block(&function.dfg.value_lists) != receipt.publish
+                || blocks[1].block(&function.dfg.value_lists) != self.deopt
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+            let InstructionData::Store { args, offset, .. } =
+                function.dfg.insts[receipt.result_store]
+            else {
+                return Err(TransactionPlanRejection::Semantic);
+            };
+            if args != [receipt.result, parameters[2]]
+                || i32::from(offset) != offset_of!(Frame, result) as i32
+                || function.layout.inst_block(receipt.result_store) != Some(receipt.publish)
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+            let InstructionData::Store { args, offset, .. } =
+                function.dfg.insts[receipt.mask_store]
+            else {
+                return Err(TransactionPlanRejection::Semantic);
+            };
+            if constant(args[0]) != Some(1)
+                || args[1] != parameters[2]
+                || i32::from(offset) != offset_of!(Frame, result_mask) as i32
+                || function.layout.inst_block(receipt.mask_store) != Some(receipt.publish)
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+        }
         let actual_calls = function
             .layout
             .blocks()
@@ -518,10 +665,14 @@ pub(crate) fn lower_transaction_frontiers(
     let mut source_stores = Vec::new();
     let mut entry_branches = Vec::new();
     let mut jumps = Vec::new();
+    let mut scalars = Vec::new();
     source_stores
         .try_reserve_exact(plan.sites().len())
         .map_err(|_| TransactionPlanRejection::Storage)?;
     entry_branches
+        .try_reserve_exact(plan.sites().len())
+        .map_err(|_| TransactionPlanRejection::Storage)?;
+    scalars
         .try_reserve_exact(plan.sites().len())
         .map_err(|_| TransactionPlanRejection::Storage)?;
     jumps
@@ -768,19 +919,22 @@ pub(crate) fn lower_transaction_frontiers(
                 Op::Divide | Op::Remainder => unreachable!("scalar selection excludes division"),
             };
             let biased = builder.ins().iadd_imm(value, -FIXNUM_MIN);
-            let mut fits = builder.ins().icmp_imm(
+            let range_fits = builder.ins().icmp_imm(
                 IntCC::UnsignedLessThanOrEqual,
                 biased,
                 FIXNUM_MAX - FIXNUM_MIN,
             );
+            let mut fits = range_fits;
+            let mut multiply_fits = None;
             if arithmetic == Op::Multiply {
                 let high = builder.ins().smulhi(left, right);
                 let sign = builder.ins().sshr_imm(value, 63);
                 let wide_fits = builder.ins().icmp(IntCC::Equal, high, sign);
                 fits = builder.ins().band(fits, wide_fits);
+                multiply_fits = Some((high, sign, wide_fits));
             }
             let publish = builder.create_block();
-            builder.ins().brif(fits, publish, &[], deopt, &[]);
+            let scalar_branch = builder.ins().brif(fits, publish, &[], deopt, &[]);
             builder.switch_to_block(publish);
             let clear = builder.ins().iconst(I32, 0);
             builder.ins().store(
@@ -789,19 +943,33 @@ pub(crate) fn lower_transaction_frontiers(
                 frame,
                 offset_of!(Frame, input_mask) as i32,
             );
-            builder.ins().store(
+            let result_store = builder.ins().store(
                 MemFlagsData::new(),
                 value,
                 frame,
                 offset_of!(Frame, result) as i32,
             );
             let mask = builder.ins().iconst(I32, 1);
-            builder.ins().store(
+            let mask_store = builder.ins().store(
                 MemFlagsData::new(),
                 mask,
                 frame,
                 offset_of!(Frame, result_mask) as i32,
             );
+            scalars.push(TransactionScalarReceipt {
+                ordinal: ordinal as u32,
+                left,
+                right,
+                result: value,
+                biased,
+                range_fits,
+                multiply_fits,
+                fits,
+                branch: scalar_branch,
+                publish,
+                result_store,
+                mask_store,
+            });
             let fused = fused_frontier(plan, interval);
             let call_ordinal = fused.unwrap_or(ordinal as u32);
             let phase = if fused.is_some() {
@@ -1008,6 +1176,7 @@ pub(crate) fn lower_transaction_frontiers(
         source_stores,
         entry_branches,
         jumps,
+        scalars,
         invalid,
         deopt,
         thunk,
