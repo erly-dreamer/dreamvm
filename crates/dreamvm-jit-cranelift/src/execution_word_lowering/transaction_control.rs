@@ -38,6 +38,18 @@ impl TransactionSourceCosts {
         })
     }
 
+    pub(crate) fn fingerprint(&self, plan: &TransactionPlan) -> dreamvm_native_code::Fingerprint {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(b"DREAM.scoped-transaction.source-and-cost.v1\0");
+        digest.update(plan.fingerprint());
+        digest.update((self.debits.len() as u64).to_le_bytes());
+        for debit in &self.debits {
+            digest.update(debit.to_le_bytes());
+        }
+        dreamvm_native_code::Fingerprint::new(digest.finalize().into())
+    }
+
     pub(crate) fn debit(&self, ordinal: u32) -> Option<u32> {
         self.debits.get(ordinal as usize).copied()
     }
