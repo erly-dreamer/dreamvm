@@ -19,10 +19,11 @@ erly and pinned OTP 29.0.5. The parent is the product in the
 [completed scheduler result report](completed-slot-results-2026-10-28.md).
 
 Five A/A and five alternating A/B pairs ran each row, except ETF, which used
-nine of each. Complete expected stdout and exit status matched, and hardware
-counter coverage was 100%. CPU is whole-child user plus system time;
-instructions include the common wrapper. Ranges are observed minima and maxima,
-not confidence intervals.
+nine of each. Complete expected stdout matched, the comparator enforced exit
+status agreement, and hardware counter coverage was 100%. CPU is whole-child
+user plus system time; user-mode instructions include the common wrapper. The
+table reports leg medians and changes as the ratio of those medians. Ranges are
+observed minima and maxima, not confidence intervals.
 
 | Command | Parent CPU ms (range) | Experiment CPU ms (range) | CPU change | Instruction change |
 | --- | ---: | ---: | ---: | ---: |
@@ -30,7 +31,7 @@ not confidence intervals.
 | gen_server, 300K | 13,441.107 (13,375.163-13,678.084) | 13,502.227 (13,410.735-13,616.136) | +0.455% | +0.022% |
 | ETF, 500 | 4,437.746 (4,433.849-4,469.711) | 4,469.914 (4,451.581-4,480.200) | +0.725% | +0.0001% |
 | External call, 5M | 205.318 (201.887-206.714) | 204.150 (200.694-207.073) | -0.569% | +0.109% |
-| Short append, 5M | 174.133 (172.468-177.441) | 171.003 (168.115-174.273) | -1.798% | +0.0002% |
+| Short append, 5M | 174.133 (172.468-177.441) | 171.003 (168.115-174.273) | -1.797% | +0.0002% |
 
 All CPU ranges overlap. ETF was slower in every alternating pair despite the
 overlap; its A/A CPU median change was +0.050%, and sampled sibling activity
