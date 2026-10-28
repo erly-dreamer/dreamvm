@@ -702,6 +702,9 @@ pub(crate) mod transaction_observation {
     pub(crate) fn panic_on_frontier(plan: [u8; 32], ordinal: u32, payload: Box<dyn core::any::Any + Send>) {
         FRONTIER_PANIC.with(|slot| *slot.borrow_mut() = Some(FrontierPanic { plan, ordinal, payload }));
     }
+    pub(crate) fn panic_frontier_is_armed() -> bool {
+        FRONTIER_PANIC.with(|slot| slot.borrow().is_some())
+    }
     pub(super) fn panic_at_frontier(plan: &[u8; 32], ordinal: u32) {
         let panic = FRONTIER_PANIC.with(|slot| {
             let mut slot = slot.borrow_mut();
