@@ -7760,6 +7760,7 @@ impl Scheduler {
                         .is_some_and(|pending| pending.selected_native_fiber_wait);
 
                 let mut saved_gc_state = None;
+                let slot_steps = std::cell::Cell::new(resuming_slot.as_ref().map_or(0, |state| state.4));
                 let (result, wakeups, signal_wakeups, slot_elapsed) = if let Some(pending) =
                     gc_retry_seat.as_mut().expect("an admitted GC seat")[0]
                         .as_mut()
@@ -8857,9 +8858,7 @@ impl Scheduler {
                                                             &slot.env.bifs.bif_table,
                                                             Some(proc_ctx),
                                                         )
-                                                        .with_slot_steps(resuming_slot
-                                                            .as_ref()
-                                                            .map_or(0, |state| state.4));
+                                                        .with_slot_steps(slot_steps.get());
                                                         let result = dispatcher.with_native_resume(
                                                             |dispatcher| {
                                                                 continuation.resume_in_scope(
@@ -8882,9 +8881,7 @@ impl Scheduler {
                                                         &slot.env.bifs.bif_table,
                                                         Some(&mut proc_ctx),
                                                     )
-                                                    .with_slot_steps(resuming_slot
-                                                        .as_ref()
-                                                        .map_or(0, |state| state.4));
+                                                    .with_slot_steps(slot_steps.get());
                                                     let result = dispatcher.with_native_resume(|dispatcher| {
                                                         continuation.resume_in_scope(
                                                             crate::SelectedNativeRunScope::with_dispatcher(
@@ -8898,6 +8895,7 @@ impl Scheduler {
                                                     (result, dispatcher.slot_steps())
                                                 }
                                             };
+                                            slot_steps.set(result.1);
                                             context_native_result = Some((
                                                 result.0,
                                                 native_started.elapsed(),
@@ -8943,13 +8941,11 @@ impl Scheduler {
                                                         &slot.env.bifs.bif_table,
                                                         Some(proc_ctx),
                                                     )
-                                                    .with_slot_steps(resuming_slot
-                                                        .as_ref()
-                                                        .map_or(0, |state| state.4))
+                                                    .with_slot_steps(slot_steps.get())
                                                         .with_persistent_term_release_dependency(literal_dependency_generation);
                                                     #[cfg(all(feature = "beam", feature = "test-observability"))]
                                                     crate::effect_counters::record_dispatcher_run();
-                                                    match run_dispatcher_with_native_term_entry(
+                                                    let dispatch_result = run_dispatcher_with_native_term_entry(
                                                         &mut dispatcher,
                                                         slot.env.native_executor.as_deref(),
                                                         initial_native_request.take(),
@@ -8959,7 +8955,9 @@ impl Scheduler {
                                                             .selected_trace_pattern_generation,
                                                         slot.identity_runtime_owner,
                                                         &mut quiet_refill,
-                                                    ) {
+                                                    );
+                                                    slot_steps.set(dispatcher.slot_steps());
+                                                    match dispatch_result {
                                                         DispatcherSlotOutcome::Interpreter(
                                                             outcome,
                                                         ) => outcome,
@@ -8987,13 +8985,11 @@ impl Scheduler {
                                                 &slot.env.bifs.bif_table,
                                                 Some(&mut proc_ctx),
                                             )
-                                            .with_slot_steps(resuming_slot
-                                                .as_ref()
-                                                .map_or(0, |state| state.4))
+                                            .with_slot_steps(slot_steps.get())
                                                 .with_persistent_term_release_dependency(literal_dependency_generation);
                                             #[cfg(all(feature = "beam", feature = "test-observability"))]
                                             crate::effect_counters::record_dispatcher_run();
-                                            match run_dispatcher_with_lazy_native_term_workspace(
+                                            let dispatch_result = run_dispatcher_with_lazy_native_term_workspace(
                                                 &mut dispatcher,
                                                 slot.env.native_executor.as_deref(),
                                                 initial_native_request.take(),
@@ -9006,7 +9002,9 @@ impl Scheduler {
                                                 &mut zero_charge_lexical_root_admissions,
                                                 slot.identity_runtime_owner,
                                                 &mut quiet_refill,
-                                            ) {
+                                            );
+                                            slot_steps.set(dispatcher.slot_steps());
+                                            match dispatch_result {
                                                 DispatcherSlotOutcome::Interpreter(outcome) => {
                                                     outcome
                                                 }
@@ -11078,7 +11076,7 @@ impl Scheduler {
                                 .as_ref()
                                 .map(|(_, _, steps)| *steps)
                         })
-                        .unwrap_or_else(|| resuming_slot.as_ref().map_or(0, |state| state.4));
+                        .unwrap_or_else(|| slot_steps.get());
                     next_same_slot.replace(Some((
                         erl_pid.clone(),
                         active_kernel.schedule_resident_address(),
@@ -11124,7 +11122,7 @@ impl Scheduler {
                         active_kernel.schedule_resident_address(),
                         schedule_trace_armed,
                         prior_elapsed + slot_elapsed.unwrap_or_default(),
-                        resuming_slot.as_ref().map_or(0, |state| state.4),
+                        slot_steps.get(),
                         zero_charge_lexical_root_admissions,
                         pre_long_schedule_mfa.clone(),
                     )));

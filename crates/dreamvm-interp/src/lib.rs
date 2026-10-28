@@ -10556,8 +10556,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 consumed_native_debit,
             );
             #[cfg(feature = "scoped-transaction-jit")]
-            if settled.is_err() {
-                self.transaction_entry_hint = None;
+            if !matches!(&settled, Ok(DispatchInstructionOutcome::Continue { .. })) {
+                self.slot_steps = steps;
+                if settled.is_err() {
+                    self.transaction_entry_hint = None;
+                }
             }
             match settled? {
                 DispatchInstructionOutcome::Continue {
