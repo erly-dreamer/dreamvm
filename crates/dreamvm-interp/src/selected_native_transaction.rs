@@ -33,6 +33,41 @@ impl NativeTransactionEntryRequest {
 }
 
 impl Dispatcher<'_, '_, '_> {
+    /// Borrow the exact restored callable and existing binding services.
+    /// The callback ends before the mutable transaction invocation begins.
+    #[doc(hidden)]
+    pub fn with_native_transaction_binding<R>(
+        &mut self,
+        request: &NativeTransactionEntryRequest,
+        callback: impl FnOnce(
+            &CallableGenerationLease,
+            &mut dreamvm_code_server::CodeServer,
+            &dreamvm_bif_erlang::BifTable,
+        ) -> R,
+    ) -> Option<R> {
+        let source = request.source()?;
+        if source.offset.index() != self.process.ip
+            || request.steps() != self.slot_steps
+            || source.function.module != self.cur_module.semantic_identity()
+            || self
+                .cur_module
+                .function_at_ip(self.process.ip)
+                .is_none_or(|function| function.entry != source.function.entry)
+        {
+            return None;
+        }
+        let ExecutionModuleOwnerKind::Callable(callable) = &self.cur_module.owner().record.kind
+        else {
+            return None;
+        };
+        let context = self.proc_ctx.as_deref_mut()?;
+        let code_server = context.code_server?;
+        let mut server = code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(callback(callable, &mut server, self.bif_table))
+    }
+
     /// Withdraw the one-shot offer after the original return postlude.
     /// The offer is usable only with this still-borrowed Dispatcher.
     #[doc(hidden)]
@@ -83,7 +118,8 @@ pub struct NativeTransactionInvocationScope<'scope, 'dispatch, 'ctx, 'term_scope
     epoch: &'scope std::sync::atomic::AtomicU64,
     observed_epoch: u64,
     ordinal: u32,
-    escape: Option<Result<ProcessWord, InterpError>>,
+    escape: Option<InterpError>,
+    terminal: bool,
     panic: Option<Box<dyn core::any::Any + Send>>,
 }
 
@@ -133,6 +169,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             observed_epoch,
             ordinal,
             escape: None,
+            terminal: false,
             panic: None,
         })
     }
@@ -148,6 +185,8 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         use dreamvm_term::DecodedExecutionWord;
 
         if self.escape.is_some()
+            || self.terminal
+            || self.panic.is_some()
             || self.ordinal != ordinal
             || !self
                 .dispatcher
@@ -217,7 +256,8 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
     {
         use dreamvm_native_code::TransactionOperationResult as ResultCode;
 
-        if self.escape.is_some() || self.ordinal != ordinal {
+        if self.escape.is_some() || self.terminal || self.panic.is_some() || self.ordinal != ordinal
+        {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
         let prefix = self
@@ -300,12 +340,20 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             match result {
                 Ok(()) => {}
                 Err(DispatchStop::Error(error)) => {
-                    self.escape = Some(Err(error));
+                    self.escape = Some(error);
                     return Ok((ResultCode::Pending, self.ordinal));
                 }
                 Err(DispatchStop::Step(step)) => {
-                    self.escape = Some(self.dispatcher.finalize_step(step));
-                    return Ok((ResultCode::Pending, self.ordinal));
+                    return match self.dispatcher.finalize_step(step) {
+                        Ok(_) => {
+                            self.terminal = true;
+                            Ok((ResultCode::Terminal, self.ordinal))
+                        }
+                        Err(error) => {
+                            self.escape = Some(error);
+                            Ok((ResultCode::Pending, self.ordinal))
+                        }
+                    };
                 }
             }
             self.ordinal = self
@@ -318,7 +366,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             {
                 self.dispatcher.process.ip = ip;
                 self.dispatcher.process.fcalls = fcalls;
-                self.escape = Some(Err(error));
+                self.escape = Some(error);
                 return Ok((ResultCode::Pending, self.ordinal));
             }
             self.dispatcher.process.ip = ip;
@@ -416,7 +464,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             .process
             .write_process_word(destination, word)
         {
-            self.escape = Some(Err(error));
+            self.escape = Some(error);
             return Ok((ResultCode::Pending, ordinal));
         }
         self.ordinal = success;
@@ -429,7 +477,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         {
             self.dispatcher.process.ip = ip;
             self.dispatcher.process.fcalls = fcalls;
-            self.escape = Some(Err(error));
+            self.escape = Some(error);
             return Ok((ResultCode::Pending, self.ordinal));
         }
         self.dispatcher.process.ip = ip;
@@ -538,7 +586,8 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
     {
         use dreamvm_native_code::TransactionOperationResult as ResultCode;
 
-        if self.escape.is_some() || self.panic.is_some() || self.ordinal != ordinal {
+        if self.escape.is_some() || self.terminal || self.panic.is_some() || self.ordinal != ordinal
+        {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
         if self.epoch.load(std::sync::atomic::Ordering::Acquire) != self.observed_epoch {
@@ -667,14 +716,14 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
                     Ok((ResultCode::Handoff, ordinal))
                 }
             }
-            Ok(DispatchInstructionOutcome::Finished(word)) => {
+            Ok(DispatchInstructionOutcome::Finished(_)) => {
                 self.dispatcher.transaction_return_hint = None;
-                self.escape = Some(Ok(word));
+                self.terminal = true;
                 Ok((ResultCode::Terminal, ordinal))
             }
             Err(error) => {
                 self.dispatcher.transaction_return_hint = None;
-                self.escape = Some(Err(error));
+                self.escape = Some(error);
                 Ok((ResultCode::Pending, ordinal))
             }
         }
@@ -688,7 +737,12 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         Option<Result<ProcessWord, InterpError>>,
         Option<Box<dyn core::any::Any + Send>>,
     ) {
-        (self.escape, self.panic)
+        let output = if self.terminal {
+            Some(Ok(self.dispatcher.process.x_regs[0]))
+        } else {
+            self.escape.map(Err)
+        };
+        (output, self.panic)
     }
 }
 

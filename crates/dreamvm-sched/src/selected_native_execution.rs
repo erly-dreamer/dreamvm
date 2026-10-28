@@ -351,6 +351,25 @@ impl<'scope, 'heap, 'dispatch, 'ctx> SelectedNativeRunScope<'scope, 'heap, 'disp
         }
     }
 
+    /// Borrow the exact restored callable and its original binding services.
+    #[cfg(feature = "scoped-transaction-jit")]
+    pub fn with_native_transaction_binding<R>(
+        &mut self,
+        request: &dreamvm_interp::NativeTransactionEntryRequest,
+        callback: impl FnOnce(
+            &dreamvm_code_server::CallableGenerationLease,
+            &mut dreamvm_code_server::CodeServer,
+            &dreamvm_bif_erlang::BifTable,
+        ) -> R,
+    ) -> Option<R> {
+        match &mut self.source {
+            SelectedNativeRunScopeSource::Dispatcher { dispatcher, .. } => {
+                dispatcher.with_native_transaction_binding(request, callback)
+            }
+            SelectedNativeRunScopeSource::Direct { .. } => None,
+        }
+    }
+
     /// Observe the original code epoch for a cold scalar projection.
     #[doc(hidden)]
     pub fn observed_code_epoch(&self) -> u64 {
