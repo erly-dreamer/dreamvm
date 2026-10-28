@@ -90,7 +90,11 @@ scoped-term-control-jit = [
     "dreamvm-sched/scoped-term-control-jit",
 ]
 # Direct backend candidate for the complete scoped transaction.
-scoped-transaction-jit = ["execution-word-jit"]
+scoped-transaction-jit = [
+    "execution-word-jit",
+    "dreamvm-interp/scoped-transaction-jit",
+    "dreamvm-sched/scoped-transaction-jit",
+]
 # Retained feature forwarding for object inspection consumers. The interpreter
 # feature supplies no generated execution entry; safe lowering is the default.
 unsafe-jit = []
