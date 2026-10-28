@@ -10718,7 +10718,7 @@ impl ProcessState {
             .checked_sub(1)
             .expect("one selected cleanup consumes one global reservation");
         let key = (requester_key, request_ref_key);
-        if registry.entries.contains_key(&key)
+        if registry.entries.contains_key(key)
             || state.connection_epoch.is_none()
             || registry
                 .quarantined_peers
@@ -11598,9 +11598,9 @@ impl ProcessState {
                 && keys.is_some()
         });
         let quarantine = cleanup.as_ref().is_some_and(|value| {
-            let key = keys.expect("qualified cleanup keys");
+            let key = keys.as_ref().expect("qualified cleanup keys");
             let cohort = (value.peer_node.clone(), value.connection_epoch.clone());
-            !registry.entries.contains_key(&key)
+            !registry.entries.contains_key(key)
                 && (registry.quarantined_peers.contains_key(&cohort)
                     || registry
                         .entries
@@ -11609,7 +11609,7 @@ impl ProcessState {
                         .is_none_or(|needed| needed >= registry_owner.limit().get() as usize))
         });
         if let Some(value) = &cleanup {
-            let key = keys.expect("qualified cleanup keys");
+            let key = keys.as_ref().expect("qualified cleanup keys");
             if quarantine {
                 let cohort = (value.peer_node.clone(), value.connection_epoch.clone());
                 if !registry.quarantined_peers.contains_key(&cohort) {
@@ -11618,7 +11618,7 @@ impl ProcessState {
                 if !registry.pending_quarantines.contains(&cohort) {
                     registry.pending_quarantines.try_reserve(1)?;
                 }
-            } else if !registry.entries.contains_key(&key) {
+            } else if !registry.entries.contains_key(key) {
                 let reserved = registry.selected_reserved_entries.saturating_add(1);
                 registry.entries.try_reserve(reserved)?;
             }
