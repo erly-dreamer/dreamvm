@@ -5629,13 +5629,10 @@ impl YieldingBifContinuation for SelectedDistSpawnContinuation {
 /// without this BIF every `rpc`/`erpc` timeout raised `error:undefined` instead
 /// of `{badrpc, timeout}` / `error:{erpc, timeout}`.
 ///
-/// DREAM tracks an outstanding remote request by process-owned initiator reply
-/// state (recorded for every connected request), the as-yet-unflushed
-/// `pending_dist_spawn_requests` entry, or the origin monitor the confirming
-/// reply would key on. Abandoning removes the reply state and any not-yet-sent
-/// pending request, and leaves a process-owned abandonment marker so the inbound
-/// `DOP_SPAWN_REPLY` handlers drop the reply with no side effect. Both pieces
-/// remain with the fixed resident and disappear on requester exit.
+/// DREAM tracks the initiator's outstanding reply state and any queued request.
+/// Abandoning removes both. For a sent linked or monitored request, late reply
+/// cleanup retains the peer and connection epoch in the VM-shared registry so
+/// it can still settle after the requester exits.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `spawn_request_abandon/1`
 /// (~11451 doc, 11497 stub); `erts/emulator/beam/dist.c`
