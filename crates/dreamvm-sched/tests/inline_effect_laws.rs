@@ -299,7 +299,7 @@ fn an_on_heap_self_send_stays_inside_the_dispatcher() {
         Bound {
             dispatcher_runs: 0.2,
             settlement_stops: 0.2,
-            mallocs: 10.0,
+            mallocs: 5.0,
         },
     );
     assert!(
