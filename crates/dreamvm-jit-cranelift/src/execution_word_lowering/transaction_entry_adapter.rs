@@ -135,7 +135,7 @@ pub(crate) fn transaction_provider_layout_fingerprint() -> dreamvm_native_code::
     digest.update(b"two-i64-inputs;one-i64-result;i32-reductions;u32-steps-and-masks\0");
     digest.update(b"poll:preemptible,allocation-pressure,step-cap\0");
     digest.update(b"phase:prepare=0,publish=1,frontier=2\0");
-    digest.update(b"result:completed=0,prepared=1,deopt=2,yield=3,interrupt=4,handoff=5,pending=6,terminal=7,panicked=8\0");
+    digest.update(b"result:completed=0,prepared=1,deopt=2,yield=3,interrupt=4,handoff=5,pending=6,terminal=7,panicked=8,entry-refused=9\0");
     dreamvm_native_code::Fingerprint::new(digest.finalize().into())
 }
 
@@ -293,7 +293,7 @@ pub(crate) fn emit_transaction_entry_adapter(
     let result = builder.inst_results(call)[0];
     builder.ins().return_(&[result]);
     builder.switch_to_block(refused);
-    let result = builder.ins().iconst(I32, 7);
+    let result = builder.ins().iconst(I32, 9);
     builder.ins().return_(&[result]);
     builder.seal_all_blocks();
     builder.finalize();
