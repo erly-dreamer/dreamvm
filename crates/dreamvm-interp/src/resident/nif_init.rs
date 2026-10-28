@@ -159,8 +159,6 @@ pub enum ResidentCodeMutationRetirement {
     SendObservation(Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>),
     /// Inert native send owners released after the resident lease.
     SendSource(Vec<dreamvm_process::ResidentSendSourceRetirement>),
-    /// Abandoned distribution spawn sources, retired after the resident lease.
-    DistSpawnAbandon(dreamvm_process::DistSpawnAbandonRetirement),
     /// Partial Fragment owners from a refused synchronous detach.
     DetachCancellation(dreamvm_gc::ProcessOwnedTermCohortDetachCancellation),
     TraceAdmission(Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>),
@@ -197,7 +195,6 @@ pub struct ResidentTraceRetirement {
     /// One partial synchronous detach owner retained across the lease boundary.
     pub(crate) detach_cancellation: Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     pub(crate) send_source: Option<Vec<dreamvm_process::ResidentSendSourceRetirement>>,
-    pub(crate) dist_spawn_abandon: Option<dreamvm_process::DistSpawnAbandonRetirement>,
     pub(crate) deferred_monitor_messages: Option<dreamvm_process::DeferredMonitorFlushRetirement>,
     pub(crate) admissions: [Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>; 2],
     pub(crate) source: Option<ResidentTraceSource>,
@@ -258,7 +255,6 @@ impl ResidentTraceRetirement {
             send_observation: None,
             detach_cancellation: None,
             send_source: None,
-            dist_spawn_abandon: None,
             deferred_monitor_messages: None,
             admissions: [None, None],
             source: None,
@@ -317,10 +313,6 @@ impl ResidentTraceRetirement {
             ResidentCodeMutationRetirement::SendSource(source) => {
                 assert!(self.send_source.is_none());
                 self.send_source = Some(source);
-            }
-            ResidentCodeMutationRetirement::DistSpawnAbandon(retirement) => {
-                assert!(self.dist_spawn_abandon.is_none());
-                self.dist_spawn_abandon = Some(retirement);
             }
             ResidentCodeMutationRetirement::DetachCancellation(cancellation) => {
                 assert!(
@@ -445,9 +437,6 @@ impl ResidentTraceRetirement {
                 if let Some(source) = other.send_source {
                     self.absorb(ResidentCodeMutationRetirement::SendSource(source));
                 }
-                if let Some(retirement) = other.dist_spawn_abandon {
-                    self.absorb(ResidentCodeMutationRetirement::DistSpawnAbandon(retirement));
-                }
                 if let Some(cancellation) = other.detach_cancellation {
                     self.absorb(ResidentCodeMutationRetirement::DetachCancellation(
                         cancellation,
@@ -550,10 +539,6 @@ impl ResidentTraceRetirement {
                 self.send_source.map_or(Ok(()), retire_native_send_sources)
             }))
             .chain(std::iter::once_with(|| {
-                self.dist_spawn_abandon
-                    .map_or(Ok(()), |owner| owner.retire())
-            }))
-            .chain(std::iter::once_with(|| {
                 self.detach_cancellation
                     .map_or(Ok(()), |cancellation| cancellation.retire())
             }))
@@ -647,7 +632,6 @@ impl ResidentCodeMutationRetirement {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(delivery)))
             }
             Self::SendSource(source) => retire_native_send_sources(source),
-            Self::DistSpawnAbandon(retirement) => retirement.retire(),
             Self::DetachCancellation(cancellation) => cancellation.retire(),
             Self::OwnedTracePatternState(OwnedTracePatternStateRetirement::Holder(owner)) => {
                 owner.retire()

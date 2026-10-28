@@ -6836,7 +6836,19 @@ pub struct SelectedProcessBifRow<'table> {
     slot: &'table ProcessBifSlot,
 }
 
-impl SelectedProcessBifRow<'_> {
+/// A caught selected invocation tied to its original immutable row.
+///
+/// Only the row can construct this receipt. It keeps the exact terminal
+/// state and debit until post-loan validation consumes the outcome.
+#[doc(hidden)]
+pub struct SelectedProcessBifInvocation<'table> {
+    slot: &'table ProcessBifSlot,
+    outcome: std::thread::Result<dreamvm_bif_traits::SelectedOwnedOutcome>,
+    terminal_installed: bool,
+    extra_reductions: u32,
+}
+
+impl<'table> SelectedProcessBifRow<'table> {
     /// Charge only the body when the call instruction owns the entry.
     #[doc(hidden)]
     #[must_use]
@@ -6864,25 +6876,42 @@ impl SelectedProcessBifRow<'_> {
         call: &mut NativeCall<'call>,
         args: BifArgs<'call>,
         process: &mut ProcessBifContext<'_>,
-    ) -> std::thread::Result<dreamvm_bif_traits::SelectedOwnedOutcome> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    ) -> SelectedProcessBifInvocation<'table> {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let ProcessBifBody::Selected(body) = self.slot.body;
             body(caller, call, args, process).into_owned_outcome()
-        }))
+        }));
+        SelectedProcessBifInvocation {
+            slot: self.slot,
+            outcome,
+            terminal_installed: call.terminal_installed(),
+            extra_reductions: call.take_extra_reductions(),
+        }
     }
 
     /// Settle the body result after the argument loan has ended.
     #[doc(hidden)]
     pub fn finish(
         &self,
-        outcome: std::thread::Result<dreamvm_bif_traits::SelectedOwnedOutcome>,
-        terminal_installed: bool,
+        invocation: SelectedProcessBifInvocation<'table>,
         call: &mut NativeCall<'_>,
         process: &mut ProcessBifContext<'_>,
-    ) -> Result<dreamvm_bif_traits::SelectedOwnedOutcome, crate::dispatch::StatelessDispatchFault>
-    {
+    ) -> (
+        Result<dreamvm_bif_traits::SelectedOwnedOutcome, crate::dispatch::StatelessDispatchFault>,
+        u32,
+    ) {
+        assert!(
+            std::ptr::eq(self.slot, invocation.slot),
+            "selected BIF row changed before settlement"
+        );
+        let SelectedProcessBifInvocation {
+            outcome,
+            terminal_installed,
+            extra_reductions,
+            ..
+        } = invocation;
         use dreamvm_bif_traits::SelectedOwnedOutcome as Outcome;
-        match outcome {
+        let result = match outcome {
             Ok(outcome) => {
                 let (name, synchronous) = match &outcome {
                     Outcome::NotHandled => ("NotHandled", false),
@@ -6940,7 +6969,8 @@ impl SelectedProcessBifRow<'_> {
                     },
                 )
             }
-        }
+        };
+        (result, extra_reductions)
     }
 }
 

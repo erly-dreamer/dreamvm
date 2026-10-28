@@ -125,15 +125,10 @@ impl ProcessImpl {
                     Err(incident) => return Err(incident),
                 };
                 let mut native_call = NativeCall::from_backend(&brand, &mut call_backend);
-                let outcome = row.invoke(caller, &mut native_call, args, process);
-                Ok((
-                    raw_cost,
-                    outcome,
-                    native_call.terminal_installed(),
-                    native_call.take_extra_reductions(),
-                ))
+                let invocation = row.invoke(caller, &mut native_call, args, process);
+                Ok((raw_cost, invocation))
             });
-            let (raw_cost, outcome, terminal_installed, extra) =
+            let (raw_cost, invocation) =
                 result.map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
             // The call instruction owns the entry of an ordinary light BIF;
             // only its body is charged here.
@@ -154,14 +149,14 @@ impl ProcessImpl {
                 .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
                 .unwrap_or(0)
                 .min(i32::MAX as u32) as i32;
+            let brand = NativeCallBrand::new();
+            let mut native_call = NativeCall::from_backend(&brand, &mut call_backend);
+            let (dispatch, extra) = row.finish(invocation, &mut native_call, process);
             let scaled_extra = extra
                 .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
                 .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
                 .unwrap_or(0)
                 .min(i32::MAX as u32) as i32;
-            let brand = NativeCallBrand::new();
-            let mut native_call = NativeCall::from_backend(&brand, &mut call_backend);
-            let dispatch = row.finish(outcome, terminal_installed, &mut native_call, process);
             *fcalls = fcalls.saturating_sub(scaled_extra);
             let dispatch = dispatch.map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
             use dreamvm_bif_traits::SelectedOwnedOutcome as Outcome;

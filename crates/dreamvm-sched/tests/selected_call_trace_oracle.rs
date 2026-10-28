@@ -586,9 +586,9 @@ fn assert_foreign_pid_is_rejected_before_reference_or_effect() {
         let outcome = {
             let mut call = NativeCall::from_backend(&brand, &mut terminal);
             let row = table.selected_row(index).expect("selected row exists");
-            let outcome = row.invoke(&caller, &mut call, args, &mut process);
-            let terminal_installed = call.terminal_installed();
-            row.finish(outcome, terminal_installed, &mut call, &mut process)
+            let invocation = row.invoke(&caller, &mut call, args, &mut process);
+            row.finish(invocation, &mut call, &mut process)
+                .0
                 .expect("foreign PID reaches the selected trace_delivered body")
         };
         (outcome, process.take_effect())

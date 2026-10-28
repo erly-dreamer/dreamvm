@@ -203,6 +203,7 @@ impl ResidentStatelessBifOwner {
         cleanup.0.push(StatelessSources {
             trace_session_retirement: core::mem::take(&mut holder.trace_session_retirement),
             retirement_incident: holder.retirement_incident.take(),
+            dist_spawn_abandon: None,
             owner: Some(holder.owner),
             init_get_argument: holder.init_get_argument.take(),
             config_fd: holder
@@ -253,6 +254,7 @@ pub struct StatelessRetirement(Vec<StatelessSources>);
 pub(crate) struct StatelessSources {
     trace_session_retirement: Vec<dreamvm_trace::registry::SelectedTraceSessionRetirementSource>,
     retirement_incident: Option<Box<dyn core::any::Any + Send>>,
+    dist_spawn_abandon: Option<dreamvm_process::DistSpawnAbandonRetirement>,
     owner: Option<ExecutionModuleDispatchBorrow>,
     init_get_argument: Option<InitGetArgumentAnswer>,
     config_fd: Option<selected_config_fd::ConfigFdCancellation>,
@@ -314,6 +316,9 @@ impl StatelessRetirement {
             if let Some(incident) = sources.retirement_incident {
                 keep!(Err::<(), _>(incident));
             }
+            if let Some(owner) = sources.dist_spawn_abandon {
+                keep!(owner.retire());
+            }
             for source in sources.trace_session_retirement {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| source.retire())) {
                     Ok(result) => keep!(result),
@@ -371,6 +376,53 @@ impl StatelessRetirement {
     }
 }
 impl ProcessImpl {
+    /// Preadmit the existing cold retirement source before abandoning a spawn.
+    ///
+    /// # Errors
+    ///
+    /// Returns allocation failure before changing the existing retirement.
+    #[doc(hidden)]
+    pub fn prepare_dist_spawn_abandon_retirement(
+        &mut self,
+    ) -> Result<(), NativeCallBackendRejection> {
+        let slot = self.gates.resident_code_mutation_retirement_mut();
+        let present = matches!(&*slot, Some(ResidentCodeMutationRetirement::Stateless(_)))
+            || matches!(&*slot, Some(ResidentCodeMutationRetirement::TraceCleanup(sources)) if sources.stateless.is_some());
+        if !present {
+            let sources = StatelessRetirement::try_admit_trace_sources()?;
+            let mut combined = ResidentTraceRetirement::empty();
+            if let Some(previous) = slot.take() {
+                combined.absorb(previous);
+            }
+            combined.absorb(ResidentCodeMutationRetirement::Stateless(sources));
+            *slot = Some(ResidentCodeMutationRetirement::TraceCleanup(combined));
+        }
+        Ok(())
+    }
+
+    /// Retain the preadmitted inert spawn owners until the resident lease ends.
+    ///
+    /// # Panics
+    ///
+    /// Panics if admission was not performed or a previous owner is present.
+    #[doc(hidden)]
+    pub fn retain_dist_spawn_abandon_retirement(
+        &mut self,
+        retirement: dreamvm_process::DistSpawnAbandonRetirement,
+    ) {
+        let sources = match self.gates.resident_code_mutation_retirement_mut().as_mut() {
+            Some(ResidentCodeMutationRetirement::Stateless(sources)) => sources,
+            Some(ResidentCodeMutationRetirement::TraceCleanup(combined)) => combined
+                .stateless
+                .as_mut()
+                .expect("preadmitted stateless retirement"),
+            _ => panic!("preadmitted stateless retirement is missing"),
+        };
+        let source = sources.0.first_mut().expect("preadmitted stateless source");
+        assert!(source.dist_spawn_abandon.is_none());
+        source.dist_spawn_abandon = Some(retirement);
+    }
+
     pub(super) fn retire_stateless_owner(&mut self, owner: ResidentStatelessBifOwner) {
         self.retain_resident_code_mutation_retirement(ResidentCodeMutationRetirement::Stateless(
             owner.into_retirement(),
@@ -772,6 +824,7 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifRequest {
 pub(crate) struct StatelessSourcesOwnerFlight {
     trace_session_retirement: Vec<dreamvm_trace::registry::SelectedTraceSessionRetirementSource>,
     retirement_incident: Option<Box<dyn core::any::Any + Send>>,
+    dist_spawn_abandon: Option<dreamvm_process::DistSpawnAbandonRetirement>,
     owner: Option<ExecutionModuleDispatchBorrow>,
     init_get_argument: Option<InitGetArgumentAnswer>,
     config_fd:
@@ -885,6 +938,7 @@ impl crate::resident_owner_transfer::Custody for StatelessSources {
         let StatelessSources {
             trace_session_retirement,
             retirement_incident,
+            dist_spawn_abandon,
             owner,
             init_get_argument,
             config_fd,
@@ -903,7 +957,7 @@ impl crate::resident_owner_transfer::Custody for StatelessSources {
             future,
             yielding,
         } = self;
-        StatelessSourcesOwnerFlight { trace_session_retirement, retirement_incident, owner, init_get_argument, config_fd: <Option<selected_config_fd::ConfigFdCancellation> as crate::resident_owner_transfer::Custody>::withdraw(config_fd, config_fd_storage), code_atomic_load: <Option<selected_atomic_load::AtomicLoadCancellation> as crate::resident_owner_transfer::Custody>::withdraw(code_atomic_load, code_atomic_load_storage), remote_flag, system_info_sequential_tracer, system_logger_next, net_kernel_result, compatibility_build, init_notification, runtime_debugger_notify, make_fun3, binary_match, erl_debugger_breakpoint, once_terminal: <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::withdraw(once_terminal, once_terminal_storage), future, yielding: <Option<dreamvm_error::YieldingBifStart> as crate::resident_owner_transfer::Custody>::withdraw(yielding, yielding_storage) }
+        StatelessSourcesOwnerFlight { trace_session_retirement, retirement_incident, dist_spawn_abandon, owner, init_get_argument, config_fd: <Option<selected_config_fd::ConfigFdCancellation> as crate::resident_owner_transfer::Custody>::withdraw(config_fd, config_fd_storage), code_atomic_load: <Option<selected_atomic_load::AtomicLoadCancellation> as crate::resident_owner_transfer::Custody>::withdraw(code_atomic_load, code_atomic_load_storage), remote_flag, system_info_sequential_tracer, system_logger_next, net_kernel_result, compatibility_build, init_notification, runtime_debugger_notify, make_fun3, binary_match, erl_debugger_breakpoint, once_terminal: <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::withdraw(once_terminal, once_terminal_storage), future, yielding: <Option<dreamvm_error::YieldingBifStart> as crate::resident_owner_transfer::Custody>::withdraw(yielding, yielding_storage) }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
         let (config_fd_storage, code_atomic_load_storage, once_terminal_storage, yielding_storage) =
@@ -911,6 +965,7 @@ impl crate::resident_owner_transfer::Custody for StatelessSources {
         let StatelessSourcesOwnerFlight {
             trace_session_retirement,
             retirement_incident,
+            dist_spawn_abandon,
             owner,
             init_get_argument,
             config_fd,
@@ -929,7 +984,7 @@ impl crate::resident_owner_transfer::Custody for StatelessSources {
             future,
             yielding,
         } = source;
-        StatelessSources { trace_session_retirement, retirement_incident, owner, init_get_argument, config_fd: <Option<selected_config_fd::ConfigFdCancellation> as crate::resident_owner_transfer::Custody>::restore(config_fd, config_fd_storage), code_atomic_load: <Option<selected_atomic_load::AtomicLoadCancellation> as crate::resident_owner_transfer::Custody>::restore(code_atomic_load, code_atomic_load_storage), remote_flag, system_info_sequential_tracer, system_logger_next, net_kernel_result, compatibility_build, init_notification, runtime_debugger_notify, make_fun3, binary_match, erl_debugger_breakpoint, once_terminal: <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::restore(once_terminal, once_terminal_storage), future, yielding: <Option<dreamvm_error::YieldingBifStart> as crate::resident_owner_transfer::Custody>::restore(yielding, yielding_storage) }
+        StatelessSources { trace_session_retirement, retirement_incident, dist_spawn_abandon, owner, init_get_argument, config_fd: <Option<selected_config_fd::ConfigFdCancellation> as crate::resident_owner_transfer::Custody>::restore(config_fd, config_fd_storage), code_atomic_load: <Option<selected_atomic_load::AtomicLoadCancellation> as crate::resident_owner_transfer::Custody>::restore(code_atomic_load, code_atomic_load_storage), remote_flag, system_info_sequential_tracer, system_logger_next, net_kernel_result, compatibility_build, init_notification, runtime_debugger_notify, make_fun3, binary_match, erl_debugger_breakpoint, once_terminal: <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::restore(once_terminal, once_terminal_storage), future, yielding: <Option<dreamvm_error::YieldingBifStart> as crate::resident_owner_transfer::Custody>::restore(yielding, yielding_storage) }
     }
 }
 
