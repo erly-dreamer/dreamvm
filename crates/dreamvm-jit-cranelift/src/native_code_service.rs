@@ -3578,6 +3578,7 @@ mod tests {
     #[cfg(all(
         feature = "execution-word-jit",
         feature = "test-observability",
+        not(feature = "scoped-term-control-jit"),
         target_arch = "x86_64",
         target_os = "linux",
         not(miri)

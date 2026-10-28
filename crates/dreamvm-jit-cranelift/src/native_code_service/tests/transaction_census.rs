@@ -83,10 +83,6 @@ fn ping_callsite(module: &DreamModule) -> NativeBoundarySelector {
 #[test]
 #[ignore = "untimed native transaction diagnostic; run explicitly"]
 fn default_policy_native_transaction_census() {
-    assert!(
-        !cfg!(feature = "scoped-term-control-jit"),
-        "observe the default product"
-    );
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let mut paths = otp.ebin_dirs().expect("pinned OTP ebin directories");
     let fixture_path = dreamvm_test_fixtures::fixture_path("ring");
