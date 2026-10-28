@@ -7531,7 +7531,13 @@ impl Scheduler {
                 // signal-cap check.
 
                 #[cfg(feature = "scoped-transaction-jit")]
-                let queued_service_resume = resuming_slot.is_none() && task.reduction_accounting.open;
+                let queued_service_resume = resuming_slot.is_none()
+                    && task.reduction_accounting.open
+                    && task.pending_resident_materialization.is_none()
+                    && task.pending_native_execution.is_none()
+                    && !active_kernel.gc_seat().as_ref()
+                        .and_then(|seat| seat[0].as_ref())
+                        .is_some_and(|pending| pending.post_dispatch().is_some());
                 if resuming_slot.is_none() {
                     // Service resumes the original logical allowance. A retained
                     // post-dispatch GC finishes that original outcome before any
