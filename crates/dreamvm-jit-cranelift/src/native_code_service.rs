@@ -750,6 +750,19 @@ pub(crate) struct CodeBindingLease {
     binding: Arc<SelectedBinding>,
 }
 impl CodeBindingLease {
+    #[cfg(feature = "scoped-transaction-jit")]
+    fn transaction_parts(
+        &self,
+    ) -> Option<(
+        &dreamvm_native_statepoint::TransactionPlan,
+        &crate::execution_word_lowering::transaction_control::TransactionSourceCosts,
+        &[Option<dreamvm_interp::NativeTransactionOperation>],
+    )> {
+        let (plan, costs) = self.binding.artifact.as_ref()?.transaction_packet()?;
+        let operations = self.binding.transaction_operations.as_deref()?;
+        (operations.len() == plan.sites().len()).then_some((plan, costs, operations))
+    }
+
     pub(crate) fn matches_activation(
         &self,
         callable: &dreamvm_code_server::CallableGenerationLease,
