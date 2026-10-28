@@ -2107,7 +2107,6 @@ impl RegionSetOwner {
             young_binary_words,
             message_purpose: TermBuildMessagePurpose::Ordinary,
             active_writable_alias: None,
-            _thread_bound: PhantomData,
         };
         // Both immutable owners stay borrowed through complete staging. Only
         // the original tail writer mutates the target after all checks pass.

@@ -2704,7 +2704,10 @@ impl RegionSetOwner {
         let plan = match plan.recipe {
             PreparedTermBuildRecipe::Graph(graph) => graph,
             PreparedTermBuildRecipe::Leaf(leaf) => {
-                if !roles.is_empty() || !shared.is_empty() {
+                if !roles.is_empty() || !shared.is_empty()
+                    || reserve_fragment_slot.is_some() && !leaf.message_purpose.is_message()
+                    || first_tuple_child && leaf.message_purpose.is_message()
+                {
                     return Err(reject_sources(shared, FragmentHeapCopyRejection::InvalidReference));
                 }
                 let (mut commit, original_roots) = self.install_prepared_leaf_term_build_preserving_roots(
@@ -3033,11 +3036,12 @@ impl RegionSetOwner {
                 self.shallow_validate_root_word(&identity, *word)
                     .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
             }
+            let PreparedTermBuildRecipe::Graph(plan) = &prepared.imported.plan.recipe else { return Ok(None); };
             self.try_install_inline_imported_tuple_update(
                 lease,
                 roots,
                 &prepared.imported.roles,
-                &prepared.imported.plan,
+                plan,
                 base,
                 &OwnedTermImportBatchFaultSelector::default(),
             )
@@ -3140,7 +3144,7 @@ impl RegionSetOwner {
                 self.shallow_validate_root_word(&identity, *word)
                     .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
             }
-            let plan = &prepared.imported.plan;
+            let PreparedTermBuildRecipe::Graph(plan) = &prepared.imported.plan.recipe else { return Ok(None); };
             charge(
                 roots
                     .len()

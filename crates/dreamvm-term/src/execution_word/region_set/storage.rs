@@ -11648,7 +11648,7 @@ impl RegionSetOwner {
                     ));
                 }
             };
-            let mut plan = match plan.prepare_with_root_binding(
+            let plan = match plan.prepare_with_root_binding(
                 |_atom| -> Result<AtomIndex, core::convert::Infallible> {
                     unreachable!("the active writable seed contains no atoms")
                 },
