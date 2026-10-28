@@ -7951,6 +7951,9 @@ impl Scheduler {
                             match attempt {
                                 #[cfg(feature = "scoped-transaction-jit")]
                                 PendingResidentMaterializationAttempt::BeamSendContinue => {
+                                    if lifecycle_completion {
+                                        finish_slot!(RunResult::Yielded(erl_pid));
+                                    }
                                     if !active_kernel.process().is_gc_desired(&heap_scope.observation(), task.interp.stack_words) {
                                         completed_source.set(task.interp.completed_transaction_source());
                                     }
