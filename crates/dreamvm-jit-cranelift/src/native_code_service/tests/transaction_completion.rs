@@ -321,6 +321,12 @@ fn explicit_moving_gc_reenters_queued_original_source() {
         construction,
     )
     .expect("real scheduler");
+    scheduler
+        .activate_portable_module(lowered_fixture_module(
+            "otp/erlang",
+            &dreamvm::build_bif_table(),
+        ))
+        .expect("real erlang wrapper publication");
     let owner = scheduler
         .activate_portable_module(module)
         .expect("GC fixture publication");

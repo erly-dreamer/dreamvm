@@ -129,10 +129,13 @@ fn real_gen_server_transaction_enters_client_server_and_callback() {
                 _ => {}
             }
         }
-        panic!("original request workload did not complete")
+        panic!("original request workload did not complete (native={native})")
     };
     let interpreted = run_workload(false);
     transaction_observation::clear();
+    if std::env::var_os("DREAM_TRANSACTION_PROGRESS_DIAGNOSTIC").is_some() {
+        transaction_observation::diagnose_reentry();
+    }
     let actual = run_workload(true);
     assert_eq!(
         actual, interpreted,
