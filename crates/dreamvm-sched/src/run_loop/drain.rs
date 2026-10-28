@@ -16717,8 +16717,12 @@ impl Scheduler {
             .with_beam_task(pid, crate::Task::has_pending_fiber_slot_work)
             .unwrap_or(false)
         {
-            // The running Task still owns the issued effect. A service wake
-            // cannot resume the Fiber until that Task publishes its outcome.
+            // The running Task still owns the issued effect. Preserve its
+            // run-lane receipt until that Task publishes the Fiber outcome.
+            self.kernel.with_rescheduled_resident_mut(pid, |process| {
+                process.status = ProcessStatus::Runnable;
+            });
+            self.kernel.ensure_beam_queued(pid, false);
             return;
         }
 
@@ -17280,6 +17284,7 @@ impl Scheduler {
                 self.kernel.with_rescheduled_resident_mut(pid, |proc| {
                     proc.status = dreamvm_process::ProcessStatus::Runnable;
                 });
+                self.kernel.ensure_beam_queued(pid, false);
                 return false;
             }
 
@@ -18071,6 +18076,19 @@ impl Scheduler {
             .unwrap_or(false)
         {
             self.drain_native_process_signals(pid);
+            if self
+                .kernel
+                .with_beam_task(pid, crate::Task::has_pending_fiber_slot_work)
+                .unwrap_or(false)
+            {
+                // Signal service cannot displace the Task's pending effect
+                // from its runnable lane before that effect has an outcome.
+                self.kernel.with_rescheduled_resident_mut(pid, |process| {
+                    process.status = ProcessStatus::Runnable;
+                });
+                self.kernel.ensure_beam_queued(pid, false);
+                return;
+            }
             // Link EXIT delivery can pre-flip a mailbox-waiting fiber to
             // `Runnable` and install lane membership. The body is still a
             // parked trap: settle that transition before polling. The same

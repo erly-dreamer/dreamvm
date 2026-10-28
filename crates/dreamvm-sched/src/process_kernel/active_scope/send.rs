@@ -1855,6 +1855,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         })
     }
 
+    fn retire_admitted_taskful_native_source(
+        &mut self,
+        task: &mut crate::Task,
+        request: dreamvm_process::ResidentSendSourceDetachRequest,
+        admission: &mut PreparedSelectedSendAdmission,
+        completion: &mut crate::task::PendingResidentSendCompletion,
+    ) {
+        let source = self
+            .process_mut()
+            .take_resident_send_source_detach(request)
+            .expect("the admitted native source remains installed");
+        admission
+            .native_source_retirement
+            .push(source.into_retirement());
+        let source = std::mem::take(&mut admission.native_source_retirement);
+        task.interp.retain_resident_code_mutation_retirement(
+            dreamvm_interp::ResidentCodeMutationRetirement::SendSource(source),
+        );
+        completion.take_native_source_detach();
+    }
+
     fn retire_taskful_native_send_before_delivery(
         &mut self,
         task: &mut crate::Task,
@@ -1869,17 +1890,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 session.settle_native_copy_once()
             })
             .expect("the rejected native source remains installed");
-        let session = self
-            .process_mut()
-            .take_resident_send_source_detach(request)
-            .expect("the rejected native source remains installed");
-        admission
-            .native_source_retirement
-            .push(session.into_retirement());
-        let source = std::mem::take(&mut admission.native_source_retirement);
-        task.interp.retain_resident_code_mutation_retirement(
-            dreamvm_interp::ResidentCodeMutationRetirement::SendSource(source),
-        );
+        self.retire_admitted_taskful_native_source(task, request, admission, completion);
         let crate::task::PendingResidentSendPayload::Ready(delivery, observation) =
             std::mem::replace(payload, crate::task::PendingResidentSendPayload::Dropped)
         else {
@@ -1900,7 +1911,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task.interp.retain_resident_code_mutation_retirement(
             dreamvm_interp::ResidentCodeMutationRetirement::SendDelivery(deliveries),
         );
-        completion.take_native_source_detach();
     }
 
     fn retire_unpublished_taskful_native_source(
@@ -5669,6 +5679,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         match self.vm_registries {
             Some(_) => (),
             None => {
+                if let Some(request) = completion.native_source_detach() {
+                    if self
+                        .retire_unpublished_taskful_native_source(task, request)
+                        .is_err()
+                    {
+                        return RunningResidentSendSettlement::Retry(
+                            crate::task::PendingResidentSend::Prepared {
+                                admission,
+                                completion,
+                                ordinary,
+                                seq_trace,
+                                payload,
+                            },
+                        );
+                    }
+                    completion.take_native_source_detach();
+                }
                 let failure = self.abort_selected_send_completion(
                     task,
                     &mut completion,
@@ -5907,6 +5934,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     );
                 }
                 SelectedNativeFiberPrepublication::Fatal(failure) => {
+                    if let Some(request) = completion.native_source_detach() {
+                        self.retire_admitted_taskful_native_source(
+                            task,
+                            request,
+                            admission
+                                .as_mut()
+                                .expect("native retirement is preadmitted"),
+                            &mut completion,
+                        );
+                    }
                     let failure =
                         self.abort_selected_send_completion(task, &mut completion, failure);
                     task.pending_resident_materialization.set(Some(
@@ -5954,6 +5991,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 task.interp.retain_resident_code_mutation_retirement(
                     dreamvm_interp::ResidentCodeMutationRetirement::Incident(incident),
                 );
+                if let Some(request) = completion.native_source_detach() {
+                    self.retire_admitted_taskful_native_source(
+                        task,
+                        request,
+                        admission
+                            .as_mut()
+                            .expect("native retirement is preadmitted"),
+                        &mut completion,
+                    );
+                }
                 let failure = self.abort_selected_send_completion(
                     task,
                     &mut completion,
@@ -6572,6 +6619,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         if let Err(error) = result
                             && !crate::root_inventory::cohort_detach_allocation_failure(&error)
                         {
+                            self.retire_admitted_taskful_native_source(
+                                task,
+                                request,
+                                retained_admission
+                                    .as_mut()
+                                    .expect("native retirement is preadmitted"),
+                                &mut completion,
+                            );
+                            let failure = self.abort_selected_send_completion(
+                                task,
+                                &mut completion,
+                                Failure::Detach,
+                            );
                             let pending = crate::task::PendingResidentSend::Prepared {
                                 admission: PreparedSelectedSendAdmission::retain_for_retry(
                                     retained_admission,
@@ -6588,7 +6648,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             task.pending_resident_materialization.set(Some(
                                 crate::task::PendingResidentMaterialization::Send(pending),
                             ));
-                            return RunningResidentSendSettlement::Fatal(Failure::Detach);
+                            return RunningResidentSendSettlement::Fatal(failure);
                         }
                         return RunningResidentSendSettlement::Retry(
                             crate::task::PendingResidentSend::Prepared {
@@ -6663,6 +6723,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     Err(incident),
                                     &mut postpublication_containment.terminal.holder_drop_panic,
                                 );
+                                self.retire_admitted_taskful_native_source(
+                                    task,
+                                    request,
+                                    retained_admission
+                                        .as_mut()
+                                        .expect("native retirement is preadmitted"),
+                                    &mut completion,
+                                );
+                                task.interp.retain_resident_code_mutation_retirement(
+                                    dreamvm_interp::ResidentCodeMutationRetirement::SendObservation(
+                                        copy_observation,
+                                    ),
+                                );
                                 return self.finish_selected_beam_send_postpublication(
                                     task,
                                     heap_scope,
@@ -6676,6 +6749,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 dreamvm_term::SelectedSendLiteralAdmissionFailure::CounterOverflow
                             )
                         ) {
+                            self.retire_admitted_taskful_native_source(
+                                task,
+                                request,
+                                retained_admission
+                                    .as_mut()
+                                    .expect("native retirement is preadmitted"),
+                                &mut completion,
+                            );
+                            let failure = self.abort_selected_send_completion(
+                                task,
+                                &mut completion,
+                                Failure::Detach,
+                            );
                             let pending = crate::task::PendingResidentSend::Prepared {
                                 admission: PreparedSelectedSendAdmission::retain_for_retry(
                                     retained_admission,
@@ -6692,7 +6778,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             task.pending_resident_materialization.set(Some(
                                 crate::task::PendingResidentMaterialization::Send(pending),
                             ));
-                            return RunningResidentSendSettlement::Fatal(Failure::Detach);
+                            return RunningResidentSendSettlement::Fatal(failure);
                         }
                         if self
                             .context
@@ -6758,6 +6844,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 );
                             }
                             Err(_) => {
+                                self.retire_admitted_taskful_native_source(
+                                    task,
+                                    request,
+                                    retained_admission
+                                        .as_mut()
+                                        .expect("native retirement is preadmitted"),
+                                    &mut completion,
+                                );
+                                let failure = self.abort_selected_send_completion(
+                                    task,
+                                    &mut completion,
+                                    Failure::Detach,
+                                );
                                 let pending = crate::task::PendingResidentSend::Prepared {
                                     admission: PreparedSelectedSendAdmission::retain_for_retry(
                                         retained_admission,
@@ -6774,7 +6873,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 task.pending_resident_materialization.set(Some(
                                     crate::task::PendingResidentMaterialization::Send(pending),
                                 ));
-                                return RunningResidentSendSettlement::Fatal(Failure::Detach);
+                                return RunningResidentSendSettlement::Fatal(failure);
                             }
                         };
                         let admitted = retained_admission
