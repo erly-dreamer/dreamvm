@@ -158,13 +158,6 @@ pub(crate) fn lower_transaction_frontiers(
     }
     for (ordinal, site) in plan.sites().iter().enumerate() {
         builder.switch_to_block(blocks[ordinal]);
-        if !matches!(
-            site.kind,
-            TransactionSiteKind::Frontier(_) | TransactionSiteKind::ArithmeticCandidate
-        ) {
-            builder.ins().jump(deopt, &[]);
-            continue;
-        }
         let ordinal_value = builder.ins().iconst(I32, ordinal as i64);
         builder.ins().store(
             MemFlagsData::new(),
@@ -172,6 +165,13 @@ pub(crate) fn lower_transaction_frontiers(
             frame,
             offset_of!(Frame, source_ordinal) as i32,
         );
+        if !matches!(
+            site.kind,
+            TransactionSiteKind::Frontier(_) | TransactionSiteKind::ArithmeticCandidate
+        ) {
+            builder.ins().jump(deopt, &[]);
+            continue;
+        }
         let phase = builder
             .ins()
             .iconst(I32, TransactionOperationPhase::ExecuteFrontier as i64);
