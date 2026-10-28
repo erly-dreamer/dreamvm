@@ -640,6 +640,14 @@ impl SelectedNativeExecutor for Executor {
             return None;
         }
         #[cfg(test)]
+        if std::env::var_os("DREAM_TRANSACTION_PENDING_DIAGNOSTIC").is_some()
+            && ordinal == 21
+            && plan.fingerprint()[..4] == [211, 80, 155, 134]
+            && let Some(dreamvm_interp::NativeTransactionOutput::Pending(error)) = &result.output
+        {
+            panic!("repeated transaction pending owner: {error:?}");
+        }
+        #[cfg(test)]
         if matches!(
             request.origin(),
             dreamvm_interp::NativeTransactionEntryOrigin::CompletedSource
