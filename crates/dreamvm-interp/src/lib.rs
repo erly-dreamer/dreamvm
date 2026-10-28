@@ -9732,7 +9732,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         {
             // Only the scheduler's just-completed source crosses this prologue.
             if !allow_transaction_entry
-                || !matches!(self.transaction_entry_hint, Some(NativeTransactionEntryHint::CompletedSource { .. }))
+                || !matches!(&self.transaction_entry_hint, Some(NativeTransactionEntryHint::CompletedSource { .. }))
             {
                 self.transaction_entry_hint = None;
             }
