@@ -139,12 +139,20 @@ heap fit; fenced deferred imports preserve the selected cohort shape
 independently of forced Fragment placement. These checks do not establish an
 accepted S3 result or a performance gain.
 
-Finish the taskful Fiber, NativeRequest and MailboxAwait consumers through the
-same Process-owned bounded preparation. Preserve original Task completions,
-publication fences, rooted captured labels, once-only Task debit and postlease
-retirement. Qualify request completion, global reset, allocation refusal and
-terminal containment through their real consumers. The first Fiber copy-debit,
-receiver-close and original-resumption controls pass on the worker candidate.
+The taskful Fiber, NativeRequest and MailboxAwait consumers now join that
+Process-owned bounded preparation in integration. Their original Task
+completions, publication fences, captured labels, once-only copy debit and
+postlease retirement remain authoritative. Focused reset, refusal, request
+cancellation, mailbox and Fiber controls and independent source reviews pass.
+
+Complete the corrections exposed by the workspace milestone: ordinary signal
+service must preserve alias liveness and ordering across an internal same-slot
+continuation, and fitting self-alias delivery must meet the existing allocation
+law. Accepted RustHost sends now settle their receipt before yielding, retaining
+the original terminal authority across close. Keep the original assertions and resource ceilings.
+Measured Process stock and captured-token root assertions are reconciled in the
+owning tests and inventory. Bounded native map controls retain their original
+per-case deadlines under the existing isolated test policy.
 
 Combined validation must cover occurrence-expanded OTP sizing, literal
 exclusion, alternate alias and priority envelopes, tokenless self sharing and
