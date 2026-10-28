@@ -53,8 +53,11 @@ with OTP's observable results:
    trap only past it.
 4. **A minor collection preserves old storage.** One safe owner keeps
    independent young, old and cold storage. Minor promotes mature survivors
-   into the existing old tail and replaces only young storage. It reads no old
-   object words or cold children. Reached coordinates retain bounded start,
+   into the existing old tail. When Young capacity is unchanged and the final
+   Young extent is smaller than that capacity, Minor commits a live-sized
+   staged image into the retained buffer. A full extent or larger selected
+   floor uses replacement. Ordinary Minor reads no old object words
+   or cold children. Reached coordinates retain bounded start,
    kind and any explicit lease-generation checks. Heap sizes, GC counts and
    GC reductions follow one model of OTP's `erl_gc.c` arithmetic.
 5. **Module literals live in literal areas.** A literal is a word into an
@@ -981,9 +984,9 @@ producer and are removed. Detached and table Stores retain their separate
 owners. Full and Hibernate retain replacement collection.
 There are no promotion chunks or new per-node custody records.
 
-Young replacement never resizes the existing old buffers. Cold words name a
-slot and checked field offset, not a record address. Ordinary cold admission
-can therefore grow its vector after lexical loans end without rewriting old
+Young retention or replacement never resizes the existing old buffers. Cold
+words name a slot and checked field offset, not a record address. Ordinary
+cold admission can grow its vector after lexical loans end without rewriting old
 words. Minor needs no new cold slot and never grows that vector. Stable cold
 pages, a box per record, another owner and a range registry are unnecessary.
 Record packing remains private; an unmeasured density or speed improvement is
@@ -1054,11 +1057,15 @@ When Old direct capacity is zero, the first direct Old buffer is
 prepared only if a Young direct object is actually promoted. Every fallible
 step precedes mutation.
 
-Commit appends the prepared promotions to Old, installs the prepared Young
-buffer, applies the staged Young cold patches, and publishes cold age and
-Young/free-slot indexes. Dead Young cold records become generation-qualified
-vacancies; Old records do not move or become vacant during Minor. The original
-Old garbage and its semantic and binary-lease charges remain until a permitted
+Commit appends the prepared promotions to Old and installs the staged Young
+image into the original buffer when capacity is unchanged and the final
+Young extent is smaller than capacity. It clears obsolete used words and
+starts, preserving the initialized vacant suffix. A full extent or larger
+selected Young floor installs a replacement buffer. Commit applies the staged
+Young cold patches and publishes cold age and Young/free-slot indexes. Dead
+Young cold records become generation-qualified vacancies; Old records do not
+move or become vacant during Minor. The original Old garbage and its semantic
+and binary-lease charges remain until a permitted
 Full or Hibernate collection. Complete-root replacement remains the boundary
 for ordinary tail growth when Old's physical reservation is insufficient.
 
@@ -1077,9 +1084,12 @@ for ordinary tail growth when Old's physical reservation is insufficient.
   terminalizes the actual owner; a partially rewritten graph cannot resume.
   User destructors run only through the existing contained retirement path.
 - **Young workspace.** The forwarding plan and queue are bounded by the
-  current young graph, not old extents. The new young buffer belongs to the
-  process and retains its allocation-origin handle. Scheduler workspace is
-  only borrowed traversal scratch, never published process storage.
+  current young graph, not old extents. When capacity is unchanged and the
+  final Young extent is smaller, a live-sized staging buffer retains the
+  original allocation origin and the process retains its Young buffer. A
+  full extent or larger selected floor prepares a replacement buffer with
+  the full selected capacity. Scheduler workspace is only borrowed traversal
+  scratch, never published process storage.
 - **No hidden old walk.** Owner qualification, root admission, policy input,
   binary accounting, validation and retirement preparation must not call the
   current full-directory `LiveB5Source::open`, old reachability census,
@@ -1090,9 +1100,10 @@ for ordinary tail growth when Old's physical reservation is insufficient.
   independent full-graph property oracle stays test code.
 - **Publication.** Prepare every clock successor and writable root slot
   before commit. The same owner and complete inventory publish all rewritten
-  roots with the new geometry; segment qualification is invalidated normally.
-  Old prefixes retain their allocations, addresses and contents. Normal
-  allocation failure cannot select a different collection kind.
+  roots with the new geometry; publication epoch and layout qualification
+  advance even when the Young address is retained. Old prefixes retain their
+  allocations, addresses and contents. Normal allocation failure cannot select
+  a different collection kind.
 
 Graph tracing is bounded by the supplied root inventory plus live young
 storage. Enumerating the young cold index and reclaiming dead young payloads
@@ -1788,9 +1799,11 @@ Landed first at today's values, tightened per commit:
 - minor: zero old object words or cold payload children visited; shallow
   start and slot-metadata checks bounded by roots and reached young fields;
   zero complete B5 openings or typed-payload validation in admission;
-  copied words equal to the live young physical extent; zero old-storage
-  replacement allocations when old capacity suffices (young storage still
-  changes);
+  populated staging words equal the live young physical extent; zero
+  old-storage replacement allocations when old capacity suffices. Unchanged
+  Young capacity with a smaller final extent uses live-sized staging and
+  retains its buffer; a full extent or larger selected floor allocates its
+  full replacement capacity;
 - literal: zero heap words copied per literal operand use; zero literal-area
   payload words traced; one complete source-slot cohort per (process, area),
   reused after hint eviction and promotion.
@@ -1924,10 +1937,11 @@ lost reply.
 
 ### 8.6 Miri
 
-Existing tagged-word operations with pointers derived from each independent
-live buffer, young replacement while old-to-old words remain live, safe old
-tail initialization, cold-vector growth between loans, slot vacancy and reuse,
-the `ResidentLiteralArea` source cohort with its `Arc`, rejection of a word
+Existing `ExecutionWord` operations with pointers derived from each independent
+live buffer, retained Young commit and Young growth replacement while
+old-to-old words remain live, safe old tail initialization, cold-vector growth
+between loans, slot vacancy and reuse, the `ResidentLiteralArea` source cohort
+with its `Arc`, rejection of a word
 naming a vacant slot, and generation-bearing leases rejected after reuse.
 Complete-root rewriting must leave no legal ordinary word naming the retired
 object; no generation rejection is asserted for inert historical bits alone.
