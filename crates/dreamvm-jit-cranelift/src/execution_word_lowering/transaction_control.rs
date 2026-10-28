@@ -138,7 +138,8 @@ impl TransactionFrontierDraft {
             if matches!(
                 site.kind,
                 TransactionSiteKind::Frontier(_) | TransactionSiteKind::ArithmeticCandidate
-            ) {
+            ) || pure_successor(plan, ordinal as u32).is_some()
+            {
                 expected_calls.push(ordinal as u32);
                 if scalar_operator(module, plan, costs, ordinal as u32).is_some() {
                     expected_calls.push(ordinal as u32);
@@ -276,10 +277,12 @@ pub(crate) fn lower_transaction_frontiers(
             frame,
             offset_of!(Frame, source_ordinal) as i32,
         );
+        let pure_target = pure_successor(plan, ordinal as u32);
         if !matches!(
             site.kind,
             TransactionSiteKind::Frontier(_) | TransactionSiteKind::ArithmeticCandidate
-        ) {
+        ) && pure_target.is_none()
+        {
             builder.ins().jump(deopt, &[]);
             continue;
         }
@@ -454,9 +457,19 @@ pub(crate) fn lower_transaction_frontiers(
                 .brif(expected, blocks[end as usize], &[], invalid, &[]);
             continue;
         }
-        let phase = builder
-            .ins()
-            .iconst(I32, TransactionOperationPhase::ExecuteFrontier as i64);
+        let operation_phase = if pure_target.is_some() {
+            let clear = builder.ins().iconst(I32, 0);
+            builder.ins().store(
+                MemFlagsData::new(),
+                clear,
+                frame,
+                offset_of!(Frame, result_mask) as i32,
+            );
+            TransactionOperationPhase::PublishPrefix
+        } else {
+            TransactionOperationPhase::ExecuteFrontier
+        };
+        let phase = builder.ins().iconst(I32, operation_phase as i64);
         builder.ins().store(
             MemFlagsData::new(),
             phase,
@@ -502,10 +515,13 @@ pub(crate) fn lower_transaction_frontiers(
             frame,
             offset_of!(Frame, source_ordinal) as i32,
         );
-        let targets: Vec<u32> = plan
-            .successors(ordinal as u32)
-            .filter_map(|edge| edge.ordinal)
-            .collect();
+        let targets: Vec<u32> = if let Some(target) = pure_target {
+            vec![target]
+        } else {
+            plan.successors(ordinal as u32)
+                .filter_map(|edge| edge.ordinal)
+                .collect()
+        };
         for (index, target) in targets.iter().enumerate() {
             let Some(&destination) = blocks.get(*target as usize) else {
                 return Err(TransactionPlanRejection::Semantic);
@@ -566,4 +582,11 @@ fn scalar_operator(
         return None;
     }
     Some((interval, operation))
+}
+
+fn pure_successor(plan: &TransactionPlan, ordinal: u32) -> Option<u32> {
+    let prefix = plan.pure_prefix(ordinal)?;
+    let end = ordinal.checked_add(u32::try_from(prefix.len()).ok()?)?;
+    plan.sites().get(end as usize)?;
+    Some(end)
 }
