@@ -1064,7 +1064,10 @@ fn independently_enumerated_identity_dimensions(
             | ArtifactEmissionRecipe::FusedCall { members, .. }
             | ArtifactEmissionRecipe::FusedSharedBody { members }
             | ArtifactEmissionRecipe::FusedTail { members, .. } => Some(members),
-            ArtifactEmissionRecipe::TermEntry { .. }
+            ArtifactEmissionRecipe::TransactionEntry { .. }
+            | ArtifactEmissionRecipe::TransactionBody { .. }
+            | ArtifactEmissionRecipe::TransactionThunk { .. }
+            | ArtifactEmissionRecipe::TermEntry { .. }
             | ArtifactEmissionRecipe::TermBody { .. }
             | ArtifactEmissionRecipe::TermThunk { .. }
             | ArtifactEmissionRecipe::IntegerEntryWrapper { .. }
@@ -3178,6 +3181,9 @@ fn complete_product_emission_consumes_every_canonical_recipe_shape() {
                 ArtifactEmissionRecipe::FusedSharedBody { .. } => "fused-body",
                 ArtifactEmissionRecipe::FusedEntryWrapper { .. } => "fused-wrapper",
                 ArtifactEmissionRecipe::FusedTail { .. } => "fused-tail",
+                ArtifactEmissionRecipe::TransactionEntry { .. } => "transaction-entry",
+                ArtifactEmissionRecipe::TransactionBody { .. } => "transaction-body",
+                ArtifactEmissionRecipe::TransactionThunk { .. } => "transaction-thunk",
                 ArtifactEmissionRecipe::TermEntry { .. } => "term-entry",
                 ArtifactEmissionRecipe::TermBody { .. } => "term-body",
                 ArtifactEmissionRecipe::TermThunk { .. } => "term-thunk",
