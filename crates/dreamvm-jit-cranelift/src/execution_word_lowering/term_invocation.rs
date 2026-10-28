@@ -477,7 +477,7 @@ extern "C" fn transaction_operation<'outer, 'scope, 'dispatch, 'ctx, 'term_scope
                     frame.prepared_ordinal = next;
                 }
                 Ok(Ok(None)) => return ResultCode::BeforeSourceDeopt as u32,
-                Ok(Err(_)) => return u32::MAX,
+                Ok(Err(_)) => return ResultCode::BeforeSourceDeopt as u32,
                 Err(payload) => {
                     if frame.lender.retain_framework_panic(payload).is_err() {
                         std::process::abort();
