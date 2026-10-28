@@ -626,6 +626,18 @@ impl SelectedNativeExecutor for Executor {
         if result.status == 9 && result.output.is_none() && result.panic.is_none() {
             return None;
         }
+        #[cfg(test)]
+        if matches!(
+            request.origin(),
+            dreamvm_interp::NativeTransactionEntryOrigin::CompletedSource
+        ) && result.status != 9
+            && result.status != u32::MAX
+        {
+            crate::execution_word_lowering::term_invocation::transaction_observation::completed_entry(
+                plan.fingerprint(),
+                ordinal,
+            );
+        }
         let outcome = finish_transaction_invocation(result);
         drop(binding);
         Some(SelectedNativeScopedRunResult::new(outcome, None))
