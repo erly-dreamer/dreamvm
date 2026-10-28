@@ -629,7 +629,6 @@ impl ResidentCallbackContext<'_, '_> {
                 record_dist_spawn_reply_state: Self::record_dist_spawn_reply_state,
                 take_dist_spawn_reply_state: Self::take_dist_spawn_reply_state,
                 queue_dist_spawn_request: Self::queue_dist_spawn_request,
-                cancel_queued_dist_spawn_request: Self::cancel_queued_dist_spawn_request,
 
                 admit_next_selected_introspect: Self::admit_next_selected_introspect,
                 publish_pending_trap: Self::publish_pending_trap,
@@ -1129,15 +1128,6 @@ impl ResidentCallbackContext<'_, '_> {
 
     fn queue_dist_spawn_request(&mut self, request: dreamvm_process::PendingDistSpawnRequest) {
         self.state.queue_dist_spawn_request(request);
-    }
-
-    fn cancel_queued_dist_spawn_request(
-        &mut self,
-        requester: &DreamPid,
-        request_ref: &DreamRef,
-    ) -> bool {
-        self.state
-            .cancel_queued_dist_spawn_request(requester, request_ref)
     }
 
     pub(crate) fn admit_next_selected_introspect(

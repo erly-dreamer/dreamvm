@@ -11499,18 +11499,6 @@ impl ProcessState {
         self.pending_dist_spawn_requests.push(request);
     }
 
-    #[doc(hidden)]
-    pub fn cancel_queued_dist_spawn_request(
-        &mut self,
-        requester: &Pid,
-        request_ref: &DreamRef,
-    ) -> bool {
-        let before = self.pending_dist_spawn_requests.len();
-        self.pending_dist_spawn_requests
-            .retain(|request| request.request_ref != *request_ref || request.from != *requester);
-        self.pending_dist_spawn_requests.len() != before
-    }
-
     /// Preadmit custody for every queued request matching an abandonment.
     #[doc(hidden)]
     pub fn prepare_dist_spawn_abandon_retirement(
@@ -19270,11 +19258,16 @@ mod selected_tests {
         outbox.demonitor(&other);
         outbox.spawn_request("third");
 
-        assert!(
-            outbox
-                .state
-                .cancel_queued_dist_spawn_request(&watcher, &doomed)
-        );
+        let mut retirement = outbox
+            .state
+            .prepare_dist_spawn_abandon_retirement(&watcher, &doomed)
+            .unwrap();
+        assert!(outbox.state.withdraw_dist_spawn_abandon_requests(
+            &watcher,
+            &doomed,
+            &mut retirement,
+        ));
+        retirement.retire().unwrap();
         outbox
             .state
             .discard_pending_dist_demonitors_for(Some(&watcher));

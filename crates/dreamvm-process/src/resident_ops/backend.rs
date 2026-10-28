@@ -129,7 +129,6 @@ declare_resident_semantic_callbacks! {
             request_ref: &DreamRef
         ) -> Option<DistSpawnReplyState>;
         fn queue_dist_spawn_request(request: PendingDistSpawnRequest) -> ();
-        fn cancel_queued_dist_spawn_request(requester: &Pid, request_ref: &DreamRef) -> bool;
 
         fn admit_next_selected_introspect(
             pid: &Pid
@@ -888,14 +887,6 @@ impl ResidentSemanticBackend for ProcessTable {
 
     fn queue_dist_spawn_request(&mut self, request: PendingDistSpawnRequest) {
         crate::ProcessState::queue_dist_spawn_request(self, request);
-    }
-
-    fn cancel_queued_dist_spawn_request(
-        &mut self,
-        requester: &Pid,
-        request_ref: &DreamRef,
-    ) -> bool {
-        crate::ProcessState::cancel_queued_dist_spawn_request(self, requester, request_ref)
     }
 
     fn admit_next_selected_introspect(&mut self, pid: &Pid) -> SelectedSignalAdmission {

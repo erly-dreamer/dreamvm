@@ -109,16 +109,6 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         self.backend.queue_dist_spawn_request(request);
     }
 
-    /// Cancel one distributed-spawn request that has not left this scheduler.
-    pub fn cancel_queued_dist_spawn_request(
-        &mut self,
-        requester: &Pid,
-        request_ref: &DreamRef,
-    ) -> bool {
-        self.backend
-            .cancel_queued_dist_spawn_request(requester, request_ref)
-    }
-
     /// Apply an exit signal without exposing the resident or its link trees.
     #[allow(clippy::too_many_arguments)]
     /// Whether an outgoing process monitor still owns this reference.
