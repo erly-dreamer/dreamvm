@@ -68,6 +68,9 @@ impl RegionSetOwner {
             let source = LiveB5Source::open_region_set_detach(self)
                 .map_err(map_term_build_relocation_rejection)?;
             validate_term_build_identities(&source, core::slice::from_ref(node))?;
+            if !collection::direct_tail_fits(source.descriptor, source.descriptor.young_len) {
+                return Ok(None);
+            }
             let Some(cold_slots) =
                 prepare_cold_slot_append(&source, 1).map_err(map_term_build_build_rejection)?
             else {
@@ -440,20 +443,22 @@ impl RegionSetOwner {
                 first_tuple_child,
                 flat_merge,
             ),
-            PreparedTermBuildRecipe::Leaf(leaf) => self.install_prepared_leaf_term_build_inner(
-                lease,
-                existing_roots,
-                binary_vheap_base,
-                leaf,
-                reserve_fragment_slot,
-                ref_events,
-                first_tuple_child,
-                flat_merge,
-            ),
+            PreparedTermBuildRecipe::Leaf(leaf) => self
+                .install_prepared_leaf_term_build_preserving_roots(
+                    lease,
+                    existing_roots,
+                    binary_vheap_base,
+                    leaf,
+                    reserve_fragment_slot,
+                    ref_events,
+                    first_tuple_child,
+                    flat_merge,
+                )
+                .map(|(commit, _)| commit),
         }
     }
 
-    fn install_prepared_leaf_term_build_inner(
+    pub(super) fn install_prepared_leaf_term_build_preserving_roots(
         &mut self,
         lease: &SchedulerTermLease,
         existing_roots: Box<[ExecutionWord]>,
@@ -463,7 +468,7 @@ impl RegionSetOwner {
         mut ref_events: Option<&mut dyn FnMut([u32; 3])>,
         first_tuple_child: bool,
         flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
-    ) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
+    ) -> Result<(RegionSetTermBuildCommit, Box<[ExecutionWord]>), RegionSetTermBuildRejection> {
         if reserve_fragment_slot.is_some() && !leaf.message_purpose.is_message() {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
@@ -487,19 +492,22 @@ impl RegionSetOwner {
                 if let Some(refresh) = flat_merge {
                     refresh.refresh(self, lease, &existing_roots);
                 }
-                Ok(RegionSetTermBuildCommit {
-                    cohort_outputs: None,
-                    rewritten_existing_roots: None,
-                    exported_root: word,
-                    constructed_objects: 0,
-                    constructed_words: 0,
-                    allocation_words: 0,
-                    fragment_words: 0,
-                    fragment_span: None,
-                    replacement_young_binary_words: base.young_binary_words,
-                    replacement_old_binary_words: base.old_binary_words,
-                    retirement_incident: false,
-                })
+                Ok((
+                    RegionSetTermBuildCommit {
+                        cohort_outputs: None,
+                        rewritten_existing_roots: None,
+                        exported_root: word,
+                        constructed_objects: 0,
+                        constructed_words: 0,
+                        allocation_words: 0,
+                        fragment_words: 0,
+                        fragment_span: None,
+                        replacement_young_binary_words: base.young_binary_words,
+                        replacement_old_binary_words: base.old_binary_words,
+                        retirement_incident: false,
+                    },
+                    existing_roots,
+                ))
             }
             PreparedTermBuildLeafValue::Cold(cold) => {
                 let mut node = cold.into_node();
@@ -515,7 +523,7 @@ impl RegionSetOwner {
                     if let Some(refresh) = flat_merge {
                         refresh.refresh(self, lease, &existing_roots);
                     }
-                    return Ok(commit);
+                    return Ok((commit, existing_roots));
                 }
                 self.install_cold_leaf_growing(
                     lease,
@@ -544,7 +552,7 @@ impl RegionSetOwner {
         ref_events: Option<&mut dyn FnMut([u32; 3])>,
         first_tuple_child: bool,
         flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
-    ) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
+    ) -> Result<(RegionSetTermBuildCommit, Box<[ExecutionWord]>), RegionSetTermBuildRejection> {
         let allocation_words = node.allocation_words()?;
         let (mut candidate, rewritten, exported_root, fragment_span, retirement) = {
             let source = LiveB5Source::open(self).map_err(map_term_build_relocation_rejection)?;
@@ -558,6 +566,9 @@ impl RegionSetOwner {
                     copied
                         .try_reserve_exact(limbs.len())
                         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    if !has_exact_capacity(&copied, limbs.len()) {
+                        return Err(RegionSetTermBuildRejection::Allocation);
+                    }
                     copied.extend_from_slice(limbs);
                     (
                         DescriptorRecordKind::ResidentBigInt,
@@ -753,23 +764,26 @@ impl RegionSetOwner {
         if let Some(refresh) = flat_merge {
             refresh.refresh(self, lease, &rewritten);
         }
-        Ok(RegionSetTermBuildCommit {
-            cohort_outputs: None,
-            rewritten_existing_roots: Some(rewritten),
-            exported_root,
-            constructed_objects: 1,
-            constructed_words: 0,
-            allocation_words,
-            fragment_words: if fragment_span.is_some() {
-                allocation_words
-            } else {
-                0
+        Ok((
+            RegionSetTermBuildCommit {
+                cohort_outputs: None,
+                rewritten_existing_roots: Some(rewritten),
+                exported_root,
+                constructed_objects: 1,
+                constructed_words: 0,
+                allocation_words,
+                fragment_words: if fragment_span.is_some() {
+                    allocation_words
+                } else {
+                    0
+                },
+                fragment_span,
+                replacement_young_binary_words: base.young_binary_words,
+                replacement_old_binary_words: base.old_binary_words,
+                retirement_incident: incident.is_some(),
             },
-            fragment_span,
-            replacement_young_binary_words: base.young_binary_words,
-            replacement_old_binary_words: base.old_binary_words,
-            retirement_incident: incident.is_some(),
-        })
+            existing_roots,
+        ))
     }
 
     fn install_prepared_graph_term_build_inner(
