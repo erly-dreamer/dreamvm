@@ -17,6 +17,8 @@ pub enum NativeExecutionProduct {
     /// Scoped canonical term-control product with native ABI 3.0.
     /// Invocation remains gated independently from artifact inspection.
     ScopedTermControlAbi30,
+    /// Scoped canonical transaction product with native ABI 3.5.
+    ScopedTransactionAbi35,
 }
 
 impl NativeExecutionProduct {
@@ -28,6 +30,7 @@ impl NativeExecutionProduct {
             Self::LegacyOwningAbi12 => AbiVersion::new(1, 2),
             Self::ExecutionWordIntegerMachineChildAbi21 => AbiVersion::new(2, 1),
             Self::ScopedTermControlAbi30 => AbiVersion::new(3, 0),
+            Self::ScopedTransactionAbi35 => AbiVersion::new(3, 5),
         }
     }
 
@@ -40,6 +43,7 @@ impl NativeExecutionProduct {
             Self::LegacyOwningAbi12 => Self::LEGACY_OWNING_ABI12_DISCRIMINANT,
             Self::ExecutionWordIntegerMachineChildAbi21 => 10,
             Self::ScopedTermControlAbi30 => 3,
+            Self::ScopedTransactionAbi35 => 11,
         }
     }
 
@@ -48,6 +52,7 @@ impl NativeExecutionProduct {
             Self::LEGACY_OWNING_ABI12_DISCRIMINANT => Some(Self::LegacyOwningAbi12),
             10 => Some(Self::ExecutionWordIntegerMachineChildAbi21),
             3 => Some(Self::ScopedTermControlAbi30),
+            11 => Some(Self::ScopedTransactionAbi35),
             _ => None,
         }
     }
@@ -65,7 +70,8 @@ mod tests {
             NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
                 panic!("the historical product must remain selected")
             }
-            NativeExecutionProduct::ScopedTermControlAbi30 => {
+            NativeExecutionProduct::ScopedTermControlAbi30
+            | NativeExecutionProduct::ScopedTransactionAbi35 => {
                 panic!("historical identity changed")
             }
         }
@@ -112,6 +118,15 @@ mod tests {
             "the rejected ABI 3.3 product remains unrecognized"
         );
         assert_eq!(NativeExecutionProduct::from_artifact_discriminant(7), None);
+        assert_eq!(NativeExecutionProduct::from_artifact_discriminant(9), None);
+        assert_eq!(
+            NativeExecutionProduct::from_artifact_discriminant(11),
+            Some(NativeExecutionProduct::ScopedTransactionAbi35)
+        );
+        assert_eq!(
+            NativeExecutionProduct::ScopedTransactionAbi35.abi_version(),
+            AbiVersion::new(3, 5)
+        );
         assert_eq!(
             NativeExecutionProduct::from_artifact_discriminant(8),
             None,

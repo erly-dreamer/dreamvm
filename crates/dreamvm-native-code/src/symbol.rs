@@ -38,6 +38,12 @@ pub enum NativeFunctionRole {
     ScopedTermControlBody = 10,
     /// Sole local thunk calling the runtime-installed operation pointer.
     ScopedTermControlOperationThunk = 11,
+    /// Three-context entry of the scoped transaction product.
+    ScopedTransactionEntry = 24,
+    /// Source-bound transaction body.
+    ScopedTransactionBody = 25,
+    /// Sole transaction operation thunk.
+    ScopedTransactionOperationThunk = 26,
 }
 
 impl NativeFunctionRole {
@@ -61,6 +67,9 @@ impl NativeFunctionRole {
             9 => Self::ScopedTermControlEntry,
             10 => Self::ScopedTermControlBody,
             11 => Self::ScopedTermControlOperationThunk,
+            24 => Self::ScopedTransactionEntry,
+            25 => Self::ScopedTransactionBody,
+            26 => Self::ScopedTransactionOperationThunk,
             _ => return None,
         })
     }

@@ -4432,6 +4432,9 @@ fn load_parts_with_hooks(
                 return Err(SafeArtifactLoadError::IntegerProductCommitment);
             }
         }
+        NativeExecutionProduct::ScopedTransactionAbi35 => {
+            return Err(SafeArtifactLoadError::TermProductCommitment);
+        }
         NativeExecutionProduct::ScopedTermControlAbi30 => {
             use crate::execution_word_lowering::term_entry_adapter::{
                 term_provider_layout_fingerprint, term_provider_requirements,

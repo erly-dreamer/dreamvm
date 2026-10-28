@@ -2504,7 +2504,8 @@ impl NativeCodeService {
                             None
                         }
                     }
-                    dreamvm_native_code::NativeExecutionProduct::LegacyOwningAbi12 => None,
+                    dreamvm_native_code::NativeExecutionProduct::LegacyOwningAbi12
+                    | dreamvm_native_code::NativeExecutionProduct::ScopedTransactionAbi35 => None,
                 };
                 #[cfg(not(feature = "scoped-term-control-jit"))]
                 let source_slot = state

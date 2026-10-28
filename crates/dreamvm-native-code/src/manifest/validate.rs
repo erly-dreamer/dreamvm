@@ -175,7 +175,8 @@ impl ArtifactManifest {
             )
         };
         match self.key.dimensions().product {
-            NativeExecutionProduct::ScopedTermControlAbi30 => {}
+            NativeExecutionProduct::ScopedTermControlAbi30
+            | NativeExecutionProduct::ScopedTransactionAbi35 => {}
             NativeExecutionProduct::LegacyOwningAbi12 => {
                 if self
                     .definitions
@@ -263,6 +264,9 @@ impl ArtifactManifest {
                 NativeFunctionRole::ScopedTermControlEntry
                     | NativeFunctionRole::ScopedTermControlBody
                     | NativeFunctionRole::ScopedTermControlOperationThunk
+                    | NativeFunctionRole::ScopedTransactionEntry
+                    | NativeFunctionRole::ScopedTransactionBody
+                    | NativeFunctionRole::ScopedTransactionOperationThunk
             )
         };
         let (entry_role, body_role, thunk_role, graph_error, fixed_layouts) =
@@ -281,6 +285,18 @@ impl ArtifactManifest {
                             AbiLayout::new(32, 8),
                             AbiLayout::new(40, 8),
                         ]),
+                    )
+                }
+                crate::NativeExecutionProduct::ScopedTransactionAbi35 => {
+                    self.key
+                        .scoped_transaction_fingerprints()
+                        .map_err(|_| ArtifactManifestError::ScopedTransactionProductGraph)?;
+                    (
+                        NativeFunctionRole::ScopedTransactionEntry,
+                        NativeFunctionRole::ScopedTransactionBody,
+                        NativeFunctionRole::ScopedTransactionOperationThunk,
+                        ArtifactManifestError::ScopedTransactionProductGraph,
+                        None,
                     )
                 }
                 crate::NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {

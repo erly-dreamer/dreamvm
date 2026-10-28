@@ -528,6 +528,10 @@ enum PersistentProductInputs {
         plan: Fingerprint,
         layout: Fingerprint,
     },
+    ScopedTransaction {
+        plan: Fingerprint,
+        layout: Fingerprint,
+    },
     ExecutionWordInteger {
         reconstruction: Fingerprint,
         layout: Fingerprint,
@@ -606,7 +610,9 @@ impl PersistentArtifactKey {
                 reconstruction,
                 layout,
             } => Ok((reconstruction, layout)),
-            PersistentProductInputs::Legacy | PersistentProductInputs::ScopedTermControl { .. } => {
+            PersistentProductInputs::Legacy
+            | PersistentProductInputs::ScopedTermControl { .. }
+            | PersistentProductInputs::ScopedTransaction { .. } => {
                 Err(PersistentArtifactError::WrongProduct)
             }
         }
@@ -649,6 +655,42 @@ impl PersistentArtifactKey {
         }
     }
 
+    /// Construct a transaction key with its actual plan and provider commitments.
+    ///
+    /// # Errors
+    /// Rejects synthetic source or a different execution product.
+    pub fn try_new_scoped_transaction(
+        source: BeamSourceIdentity,
+        dimensions: ArtifactDimensions,
+        plan: Fingerprint,
+        layout: Fingerprint,
+    ) -> Result<Self, PersistentArtifactError> {
+        if dimensions.product != NativeExecutionProduct::ScopedTransactionAbi35 {
+            return Err(PersistentArtifactError::WrongProduct);
+        }
+        match source {
+            BeamSourceIdentity::RawBeam(beam) => Ok(Self {
+                beam,
+                dimensions,
+                inputs: PersistentProductInputs::ScopedTransaction { plan, layout },
+            }),
+            BeamSourceIdentity::Synthetic => Err(PersistentArtifactError::SyntheticSource),
+        }
+    }
+
+    /// Return the transaction product's mandatory plan and layout commitments.
+    ///
+    /// # Errors
+    /// Rejects every other execution product.
+    pub fn scoped_transaction_fingerprints(
+        &self,
+    ) -> Result<(Fingerprint, Fingerprint), PersistentArtifactError> {
+        match self.inputs {
+            PersistentProductInputs::ScopedTransaction { plan, layout } => Ok((plan, layout)),
+            _ => Err(PersistentArtifactError::WrongProduct),
+        }
+    }
+
     /// Return the exact raw BEAM identity.
     pub const fn beam(&self) -> RawBeamSha256 {
         self.beam
@@ -675,7 +717,8 @@ impl PersistentArtifactKey {
         out.fixed(self.beam.as_bytes());
         out.u8(self.dimensions.product.artifact_discriminant());
         match self.inputs {
-            PersistentProductInputs::ScopedTermControl { plan, layout } => {
+            PersistentProductInputs::ScopedTermControl { plan, layout }
+            | PersistentProductInputs::ScopedTransaction { plan, layout } => {
                 out.fixed(plan.as_bytes());
                 out.fixed(layout.as_bytes());
             }
@@ -790,6 +833,12 @@ impl PersistentArtifactKey {
         let inputs = match product {
             NativeExecutionProduct::ScopedTermControlAbi30 => {
                 PersistentProductInputs::ScopedTermControl {
+                    plan: Fingerprint::new(decoder.array()?),
+                    layout: Fingerprint::new(decoder.array()?),
+                }
+            }
+            NativeExecutionProduct::ScopedTransactionAbi35 => {
+                PersistentProductInputs::ScopedTransaction {
                     plan: Fingerprint::new(decoder.array()?),
                     layout: Fingerprint::new(decoder.array()?),
                 }

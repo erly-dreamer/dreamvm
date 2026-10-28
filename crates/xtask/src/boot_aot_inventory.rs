@@ -969,6 +969,9 @@ const fn function_role(role: NativeFunctionRole) -> &'static str {
             "scoped_term_control_operation_thunk"
         }
     }
+        NativeFunctionRole::ScopedTransactionEntry => "scoped_transaction_entry",
+        NativeFunctionRole::ScopedTransactionBody => "scoped_transaction_body",
+        NativeFunctionRole::ScopedTransactionOperationThunk => "scoped_transaction_operation_thunk",
 }
 
 const fn rejection_phase(phase: NativeRejectionPhase) -> &'static str {

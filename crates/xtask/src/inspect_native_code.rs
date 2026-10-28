@@ -689,6 +689,7 @@ fn render_dimensions(output: &mut String, prefix: &str, dimensions: &ArtifactDim
                 "ExecutionWordIntegerMachineChildAbi21"
             }
             NativeExecutionProduct::ScopedTermControlAbi30 => "ScopedTermControlAbi30",
+            NativeExecutionProduct::ScopedTransactionAbi35 => "ScopedTransactionAbi35",
         },
     );
     let provider_abi = dimensions.product.abi_version();
@@ -1038,6 +1039,9 @@ fn role_name(role: NativeFunctionRole) -> &'static str {
             "scoped-term-control-operation-thunk"
         }
     }
+        NativeFunctionRole::ScopedTransactionEntry => "scoped-transaction-entry",
+        NativeFunctionRole::ScopedTransactionBody => "scoped-transaction-body",
+        NativeFunctionRole::ScopedTransactionOperationThunk => "scoped-transaction-operation-thunk",
 }
 
 fn object_format_name(format: ObjectFormat) -> &'static str {
