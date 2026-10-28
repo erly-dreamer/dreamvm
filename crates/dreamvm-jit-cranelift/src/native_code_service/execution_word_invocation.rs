@@ -581,6 +581,10 @@ impl SelectedNativeExecutor for Executor {
                 bind_requested_transaction(&service, server, bifs, callable, request)
             })
             .flatten()?;
+        #[cfg(test)]
+        if crate::execution_word_lowering::term_invocation::transaction_observation::take_entry_refusal() {
+            return None;
+        }
         let (plan, costs, operations) = binding.transaction_parts()?;
         let ordinal = plan.ordinal(request.source()?)?;
         let certificate = match request.origin() {

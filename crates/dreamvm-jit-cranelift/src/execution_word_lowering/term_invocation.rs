@@ -671,8 +671,18 @@ pub(crate) mod transaction_observation {
         pub(crate) scalar_publications: u64,
     }
     thread_local! {
+        static REFUSE_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static COUNTS: RefCell<BTreeMap<[u8; 32], Counts>> = const { RefCell::new(BTreeMap::new()) };
     }
+    /// Refuse the next ready, generation-bound entry before the lender mutates state.
+    pub(crate) fn refuse_entry_once() {
+        REFUSE_ENTRY.set(true);
+    }
+
+    pub(crate) fn take_entry_refusal() -> bool {
+        REFUSE_ENTRY.replace(false)
+    }
+
     pub(crate) fn clear() {
         COUNTS.with(|counts| counts.borrow_mut().clear());
     }
