@@ -11918,7 +11918,14 @@ fn abandoned_spawn_sources_survive_unwind_until_postlease_retirement() {
         )
         .unwrap();
         assert!(!incident);
-        let mut state = dreamvm_process::ProcessTable::new_in_domain(Arc::clone(&atoms), domain);
+        let mut state = dreamvm_process::ProcessTable::new_with_runtime_limits_in_term_domain(
+            Arc::clone(&atoms),
+            Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+            Arc::new(dreamvm_process::PendingWorkDefaultsStore::new()),
+            dreamvm_process::ProcessLimit::DEFAULT,
+            domain,
+            activation._term_owner.acquire_scheduler_lease().unwrap(),
+        );
         let reference = state.mint_ref();
         state.queue_dist_spawn_request(dreamvm_process::PendingDistSpawnRequest {
             target_node: erly_symbols::NodeName::parse("peer@host").unwrap(),
