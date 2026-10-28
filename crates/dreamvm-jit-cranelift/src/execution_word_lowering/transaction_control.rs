@@ -756,6 +756,191 @@ impl TransactionFrontierDraft {
                 return Err(TransactionPlanRejection::Semantic);
             }
         }
+        let expected_outcomes = plan.sites().iter().enumerate().filter(|(ordinal, site)| {
+            matches!(
+                site.kind,
+                TransactionSiteKind::Frontier(_) | TransactionSiteKind::ArithmeticCandidate
+            ) || pure_successor(plan, *ordinal as u32).is_some()
+                || costs.conditional_catch_end(*ordinal as u32)
+        });
+        if expected_outcomes.clone().count() != self.outcomes.len() {
+            return Err(TransactionPlanRejection::Semantic);
+        }
+        for (receipt, (ordinal, _)) in self.outcomes.iter().zip(expected_outcomes) {
+            use dreamvm_native_code::{
+                TransactionOperationPhase as Phase, TransactionOperationResult as Outcome,
+            };
+            if receipt.source as usize != ordinal {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+            let scalar = scalar_operator(plan, costs, receipt.source);
+            let pure = pure_successor(plan, receipt.source);
+            let (phase, targets): (Phase, Vec<u32>) = if let Some((interval, _)) = scalar {
+                let (_, end) = interval.successors();
+                match fused_frontier(plan, interval) {
+                    Some(frontier) => (
+                        Phase::ExecuteFrontier,
+                        plan.successors(frontier)
+                            .filter_map(|edge| edge.ordinal)
+                            .collect(),
+                    ),
+                    None => (Phase::PublishPrefix, vec![end]),
+                }
+            } else if let Some(end) = pure {
+                match frontier_at(plan, end) {
+                    Some(frontier) => (
+                        Phase::ExecuteFrontier,
+                        plan.successors(frontier)
+                            .filter_map(|edge| edge.ordinal)
+                            .collect(),
+                    ),
+                    None => (Phase::PublishPrefix, vec![end]),
+                }
+            } else {
+                (
+                    Phase::ExecuteFrontier,
+                    plan.successors(receipt.source)
+                        .filter_map(|edge| edge.ordinal)
+                        .collect(),
+                )
+            };
+            let expected_call = if let Some((interval, _)) = scalar {
+                fused_frontier(plan, interval).unwrap_or(receipt.source)
+            } else {
+                pure.and_then(|end| frontier_at(plan, end))
+                    .unwrap_or(receipt.source)
+            };
+            if !self
+                .calls
+                .iter()
+                .any(|(ordinal, call)| *ordinal == expected_call && *call == receipt.call)
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+            let call_block = function
+                .layout
+                .inst_block(receipt.call)
+                .ok_or(TransactionPlanRejection::Semantic)?;
+            let InstructionData::Store { args, offset, .. } =
+                function.dfg.insts[receipt.phase_store]
+            else {
+                return Err(TransactionPlanRejection::Semantic);
+            };
+            if constant(args[0]) != Some(phase as i64)
+                || args[1] != parameters[2]
+                || i32::from(offset) != offset_of!(Frame, operation_phase) as i32
+                || function.layout.inst_block(receipt.phase_store) != Some(call_block)
+                || !function
+                    .layout
+                    .block_insts(call_block)
+                    .take_while(|inst| *inst != receipt.call)
+                    .any(|inst| inst == receipt.phase_store)
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+            let value_inst = |value| match function.dfg.value_def(value) {
+                ValueDef::Result(inst, _) => Some(inst),
+                _ => None,
+            };
+            let compare_const = |value, condition, left, expected| {
+                value_inst(value).is_some_and(|inst| matches!(function.dfg.insts[inst], InstructionData::IntCompare { cond, .. } if cond == condition)
+                    && { let args = function.dfg.inst_args(inst); args.len() == 2 && args[0] == left && constant(args[1]) == Some(expected) })
+            };
+            let result = function.dfg.first_result(receipt.call);
+            let InstructionData::Brif { blocks, arg, .. } =
+                &function.dfg.insts[receipt.completion_branch]
+            else {
+                return Err(TransactionPlanRejection::Semantic);
+            };
+            if !compare_const(*arg, IntCC::Equal, result, Outcome::Completed as i64)
+                || function.layout.inst_block(receipt.completion_branch) != Some(call_block)
+                || blocks[0].block(&function.dfg.value_lists) != receipt.completed
+                || blocks[1].block(&function.dfg.value_lists) != receipt.escaped
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+            let InstructionData::Brif { blocks, arg, .. } =
+                &function.dfg.insts[receipt.escape_branch]
+            else {
+                return Err(TransactionPlanRejection::Semantic);
+            };
+            let and = value_inst(*arg).ok_or(TransactionPlanRejection::Semantic)?;
+            let checks = function.dfg.inst_args(and);
+            if function.dfg.insts[and].opcode() != Opcode::Band
+                || checks.len() != 2
+                || !compare_const(
+                    checks[0],
+                    IntCC::UnsignedGreaterThanOrEqual,
+                    result,
+                    Outcome::BeforeSourceDeopt as i64,
+                )
+                || !compare_const(
+                    checks[1],
+                    IntCC::UnsignedLessThanOrEqual,
+                    result,
+                    Outcome::Panicked as i64,
+                )
+                || function.layout.inst_block(receipt.escape_branch) != Some(receipt.escaped)
+                || blocks[0].block(&function.dfg.value_lists) != receipt.return_block
+                || blocks[1].block(&function.dfg.value_lists) != self.invalid
+                || function.layout.inst_block(receipt.return_inst) != Some(receipt.return_block)
+                || function.dfg.insts[receipt.return_inst].opcode() != Opcode::Return
+                || function.dfg.inst_args(receipt.return_inst) != [result]
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+            if scalar.is_some() && !function.layout.block_insts(receipt.completed).take_while(|inst| Some(*inst) != value_inst(receipt.successor)).any(|inst| {
+                matches!(function.dfg.insts[inst], InstructionData::Store { args, offset, .. }
+                    if args[1] == parameters[2] && constant(args[0]) == Some(0)
+                        && i32::from(offset) == offset_of!(Frame, result_mask) as i32)
+            }) { return Err(TransactionPlanRejection::Semantic); }
+            let load = value_inst(receipt.successor).ok_or(TransactionPlanRejection::Semantic)?;
+            if !matches!(function.dfg.insts[load], InstructionData::Load { arg, offset, .. }
+                if arg == parameters[2] && i32::from(offset) == offset_of!(Frame, source_ordinal) as i32)
+                || function.layout.inst_block(load) != Some(receipt.completed)
+                || receipt.target_branches.len() != targets.len()
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+            for (index, (&branch, &target)) in
+                receipt.target_branches.iter().zip(&targets).enumerate()
+            {
+                let InstructionData::Brif { blocks, arg, .. } = &function.dfg.insts[branch] else {
+                    return Err(TransactionPlanRejection::Semantic);
+                };
+                let next = if index + 1 == targets.len() {
+                    self.invalid
+                } else {
+                    function
+                        .layout
+                        .inst_block(receipt.target_branches[index + 1])
+                        .ok_or(TransactionPlanRejection::Semantic)?
+                };
+                if !compare_const(*arg, IntCC::Equal, receipt.successor, i64::from(target))
+                    || blocks[0].block(&function.dfg.value_lists)
+                        != self.source_blocks[target as usize]
+                    || blocks[1].block(&function.dfg.value_lists) != next
+                    || (index == 0 && function.layout.inst_block(branch) != Some(receipt.completed))
+                {
+                    return Err(TransactionPlanRejection::Semantic);
+                }
+            }
+            match (targets.is_empty(), receipt.empty_jump) {
+                (true, Some(jump)) => {
+                    let InstructionData::Jump { destination, .. } = &function.dfg.insts[jump]
+                    else {
+                        return Err(TransactionPlanRejection::Semantic);
+                    };
+                    if function.layout.inst_block(jump) != Some(receipt.completed)
+                        || destination.block(&function.dfg.value_lists) != self.invalid
+                    {
+                        return Err(TransactionPlanRejection::Semantic);
+                    }
+                }
+                (false, None) => {}
+                _ => return Err(TransactionPlanRejection::Semantic),
+            }
+        }
         let actual_calls = function
             .layout
             .blocks()
