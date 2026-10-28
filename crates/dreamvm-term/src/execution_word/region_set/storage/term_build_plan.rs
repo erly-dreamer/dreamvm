@@ -364,8 +364,58 @@ impl TermBuildRootMap {
     }
 }
 
+impl TermBuildLeaf {
+    pub(super) fn allocation_words(&self) -> Result<usize, RegionSetTermBuildRejection> {
+        match self { Self::Cold(leaf) => leaf.allocation_words(), _ => Ok(0) }
+    }
+
+    fn resolve_scalar<E>(&self, resolve_atom: &mut impl AtomResolver<Error = E>) -> Result<Option<ExecutionWord>, TermBuildPlanPreparationRejection<E>> {
+        Ok(Some(match self {
+            Self::Small(value) => ExecutionWord::small(*value).map_err(TermBuildPlanPreparationRejection::ImmediateWord)?,
+            Self::Atom(atom) => {
+                let resolved = resolve_atom.resolve(atom.clone()).map_err(TermBuildPlanPreparationRejection::AtomResolution)?;
+                if resolved.atom() != atom || resolved.generation() != 0 || resolved.reserved() != 0 { return Err(TermBuildPlanPreparationRejection::AtomIdentity); }
+                ExecutionWord::atom(resolved.index()).map_err(TermBuildPlanPreparationRejection::ImmediateWord)?
+            }
+            Self::Nil => ExecutionWord::nil(),
+            Self::EmptyTuple => ExecutionWord::empty_tuple(),
+            Self::Cold(_) => return Ok(None),
+        }))
+    }
+
+    fn try_duplicate(&self) -> Result<Self, ()> {
+        Ok(match self {
+            Self::Small(value) => Self::Small(*value), Self::Atom(atom) => Self::Atom(atom.clone()), Self::Nil => Self::Nil, Self::EmptyTuple => Self::EmptyTuple,
+            Self::Cold(leaf) => Self::Cold(leaf.try_duplicate()?),
+        })
+    }
+}
+
 impl TermBuildColdLeaf {
-    fn into_node(self) -> TermBuildNode {
+    pub(super) fn allocation_words(&self) -> Result<usize, RegionSetTermBuildRejection> {
+        match self {
+            Self::Ref { identity } => usize::try_from(identity.beam_heap_words()).map_err(|_| RegionSetTermBuildRejection::Capacity),
+            Self::Port { identity } => usize::try_from(identity.beam_heap_words()).map_err(|_| RegionSetTermBuildRejection::Capacity),
+            Self::Pid { identity } => usize::try_from(identity.beam_heap_words()).map_err(|_| RegionSetTermBuildRejection::Capacity),
+            Self::Float { .. } => Ok(FLOAT_HEAP_WORDS),
+            Self::BigInt { limbs, .. } => normalized_bigint_heap_words(limbs.len()).ok_or(RegionSetTermBuildRejection::Capacity),
+            Self::MagicRef { .. } | Self::Resource { .. } => Ok(ERTS_MAGIC_REF_WORDS),
+        }
+    }
+
+    fn try_duplicate(&self) -> Result<Self, ()> {
+        Ok(match self {
+            Self::Ref { identity } => Self::Ref { identity: identity.clone() },
+            Self::Port { identity } => Self::Port { identity: identity.clone() },
+            Self::Pid { identity } => Self::Pid { identity: identity.clone() },
+            Self::Float { bits } => Self::Float { bits: *bits },
+            Self::BigInt { sign, limbs } => Self::BigInt { sign: *sign, limbs: exact_copy_box(limbs)? },
+            Self::Resource { descriptor } => Self::Resource { descriptor: descriptor.as_ref().map(|descriptor| ContainedResourceDescriptor::new(descriptor.get().resource.clone())) },
+            Self::MagicRef { descriptor } => Self::MagicRef { descriptor: descriptor.as_ref().map(|descriptor| { let descriptor = descriptor.get(); ContainedMagicRefDescriptor::new(descriptor.identity.clone(), descriptor.payload.clone()) }) },
+        })
+    }
+
+    pub(super) fn into_node(self) -> TermBuildNode {
         match self {
             Self::Ref { identity } => TermBuildNode::Ref { identity },
             Self::MagicRef { descriptor } => TermBuildNode::MagicRef { descriptor },
@@ -377,7 +427,7 @@ impl TermBuildColdLeaf {
         }
     }
 
-    fn from_node(node: TermBuildNode) -> Result<Self, TermBuildNode> {
+    pub(super) fn from_node(node: TermBuildNode) -> Result<Self, TermBuildNode> {
         Ok(match node {
             TermBuildNode::Ref { identity } => Self::Ref { identity },
             TermBuildNode::MagicRef { descriptor } => Self::MagicRef { descriptor },
@@ -398,61 +448,28 @@ impl PreparedTermBuild {
         mut self,
         allocation: Option<RegionSetIncomingMessageAllocation>,
     ) -> Self {
-        self.message_purpose = TermBuildMessagePurpose::Incoming(allocation);
+        match &mut self.recipe {
+            PreparedTermBuildRecipe::Leaf(leaf) => leaf.message_purpose = TermBuildMessagePurpose::Incoming(allocation),
+            PreparedTermBuildRecipe::Graph(graph) => graph.message_purpose = TermBuildMessagePurpose::Incoming(allocation),
+        }
         self
     }
 
     pub(super) fn direct_message_copy_words(&self) -> Option<usize> {
-        self.nodes
-            .iter()
-            .all(|node| {
-                matches!(
-                    node,
-                    TermBuildNode::Cons { .. }
-                        | TermBuildNode::Tuple { .. }
-                        | TermBuildNode::BigInt { .. }
-                        | TermBuildNode::Float { .. }
-                        | TermBuildNode::Ref { .. }
-                        | TermBuildNode::Port { .. }
-                        | TermBuildNode::Pid { .. }
-                )
-            })
-            .then_some(self.allocation_words)
+        match &self.recipe {
+            PreparedTermBuildRecipe::Leaf(leaf) => match leaf.value {
+                PreparedTermBuildLeafValue::Cold(TermBuildColdLeaf::Resource { .. } | TermBuildColdLeaf::MagicRef { .. }) => None,
+                _ => Some(leaf.allocation_words),
+            },
+            PreparedTermBuildRecipe::Graph(graph) => graph.direct_message_copy_words(),
+        }
     }
 
     /// Move the original resolved recipe without allocating or changing its bindings.
     /// The enclosing owner must qualify its complete pending receipt first.
     #[doc(hidden)]
     pub fn into_owner_transfer(self) -> PreparedTermBuildTransfer {
-        let Self {
-            cohort_outputs,
-            values,
-            nodes,
-            root,
-            node_placements,
-            direct_starts,
-            direct_words,
-            allocation_words,
-            cold_descriptors,
-            young_binary_words,
-            message_purpose,
-            active_writable_alias,
-            _thread_bound: _,
-        } = self;
-        PreparedTermBuildTransfer {
-            cohort_outputs,
-            values,
-            nodes,
-            root,
-            node_placements,
-            direct_starts,
-            direct_words,
-            allocation_words,
-            cold_descriptors,
-            young_binary_words,
-            message_purpose,
-            active_writable_alias,
-        }
+        PreparedTermBuildTransfer { recipe: self.recipe }
     }
 }
 
@@ -466,14 +483,16 @@ impl PreparedTermBuild {
         &mut self,
         prefix: usize,
     ) -> Result<(), RegionSetTermBuildRejection> {
-        for value in self.values.iter() {
+        let PreparedTermBuildRecipe::Graph(graph) = &mut self.recipe else { return Ok(()); };
+
+        for value in graph.values.iter() {
             if let PreparedTermBuildValue::ExistingRoot(ordinal) = value {
                 ordinal
                     .checked_add(prefix)
                     .ok_or(RegionSetTermBuildRejection::Capacity)?;
             }
         }
-        for value in self.values.iter_mut() {
+        for value in graph.values.iter_mut() {
             if let PreparedTermBuildValue::ExistingRoot(ordinal) = value {
                 *ordinal += prefix;
             }
@@ -1611,15 +1630,14 @@ impl PreparedTermBuildPlan {
     #[doc(hidden)]
     #[must_use]
     pub fn complete_heap_words(&self) -> Option<usize> {
-        self.nodes
-            .iter()
-            .all(|node| {
-                matches!(
-                    node,
-                    TermBuildNode::Cons { .. } | TermBuildNode::BigInt { .. }
-                )
-            })
-            .then_some(self.allocation_words)
+        match &self.recipe {
+            TermBuildPlanRecipe::Leaf(plan) => match &plan.leaf {
+                TermBuildLeaf::Cold(TermBuildColdLeaf::BigInt { .. }) => plan.leaf.allocation_words().ok(),
+                TermBuildLeaf::Cold(_) => None,
+                _ => Some(0),
+            },
+            TermBuildPlanRecipe::Graph(graph) => graph.complete_heap_words(),
+        }
     }
 
     /// Move this source-free recipe into inert custody without allocation.
@@ -1628,33 +1646,7 @@ impl PreparedTermBuildPlan {
     /// This operation grants no heap access or resident-transfer authority.
     #[doc(hidden)]
     pub fn into_transfer(self) -> PreparedTermBuildPlanTransfer {
-        let Self {
-            cohort_outputs,
-            values,
-            nodes,
-            root,
-            local_root_count,
-            node_placements,
-            direct_starts,
-            direct_words,
-            allocation_words,
-            cold_descriptors,
-            young_binary_words,
-            _thread_bound: _,
-        } = self;
-        PreparedTermBuildPlanTransfer {
-            cohort_outputs,
-            values,
-            nodes,
-            root,
-            local_root_count,
-            node_placements,
-            direct_starts,
-            direct_words,
-            allocation_words,
-            cold_descriptors,
-            young_binary_words,
-        }
+        PreparedTermBuildPlanTransfer { recipe: self.recipe }
     }
 
     /// Build one move-only semantic plan against an exact local root cohort.
@@ -1682,7 +1674,7 @@ impl PreparedTermBuildPlan {
                 _brand: PhantomData,
             },
         )?;
-        if builder.cohort_outputs.is_some() {
+        if builder.has_cohort_outputs() {
             return Err(RegionSetTermBuildRejection::ResultSelection);
         }
         builder.prepare()
@@ -1700,39 +1692,17 @@ impl PreparedTermBuildPlan {
         lease: &SchedulerTermLease,
         owned: &[OwnedTerm],
     ) -> bool {
-        if self.cohort_outputs.is_some()
-            || self.local_root_count != 1
-            || owned.len() != 1
-            || self.values.len() != 1
-            || self.root != 0
-            || !matches!(self.values[0], TermBuildValue::ExistingRoot(0))
-            || !self.nodes.is_empty()
-            || !self.node_placements.is_empty()
-            || !self.direct_starts.is_empty()
-            || self.direct_words != 0
-            || self.allocation_words != 0
-            || self.cold_descriptors != 0
-            || self.young_binary_words != 0
-            || lease.validate_region_set_detach_open().is_err()
-        {
-            return false;
+        match &self.recipe {
+            TermBuildPlanRecipe::Graph(graph) => graph.can_forward_single_fragment_role(lease, owned),
+            TermBuildPlanRecipe::Leaf(_) => false,
         }
-        owned[0]
-            .storage
-            .fragment_root()
-            .is_some_and(|root| lease.belongs_to_vm(root.vm()) && root.resolve().is_ok())
     }
 
     pub(super) fn has_rootless_scalar_shape(&self) -> bool {
-        !(self.cohort_outputs.is_some()
-            || self.local_root_count != 0
-            || !self.nodes.is_empty()
-            || self.direct_words != 0
-            || self.allocation_words != 0
-            || self.cold_descriptors != 0
-            || self.young_binary_words != 0
-            || self.values.len() != 1
-            || self.root != 0)
+        match &self.recipe {
+            TermBuildPlanRecipe::Leaf(plan) => plan.local_root_count == 0 && !matches!(plan.leaf, TermBuildLeaf::Cold(_)),
+            TermBuildPlanRecipe::Graph(graph) => graph.has_rootless_scalar_shape(),
+        }
     }
 
     /// Resolve one sealed rootless scalar without allocating destination scratch.
@@ -1746,28 +1716,11 @@ impl PreparedTermBuildPlan {
         &self,
         mut resolve_atom: impl AtomResolver<Error = ResolveError>,
     ) -> Result<Option<ExecutionWord>, TermBuildPlanPreparationRejection<ResolveError>> {
-        if !self.has_rootless_scalar_shape() {
-            return Ok(None);
+        match &self.recipe {
+            TermBuildPlanRecipe::Leaf(plan) if plan.local_root_count == 0 => plan.leaf.resolve_scalar(&mut resolve_atom),
+            TermBuildPlanRecipe::Leaf(_) => Ok(None),
+            TermBuildPlanRecipe::Graph(graph) => graph.prepare_rootless_scalar(resolve_atom),
         }
-        let word = match &self.values[0] {
-            TermBuildValue::Small(value) => ExecutionWord::small(*value)
-                .map_err(TermBuildPlanPreparationRejection::ImmediateWord)?,
-            TermBuildValue::Atom(atom) => {
-                let resolved = resolve_atom
-                    .resolve(atom.clone())
-                    .map_err(TermBuildPlanPreparationRejection::AtomResolution)?;
-                if resolved.atom() != atom || resolved.generation() != 0 || resolved.reserved() != 0
-                {
-                    return Err(TermBuildPlanPreparationRejection::AtomIdentity);
-                }
-                ExecutionWord::atom(resolved.index())
-                    .map_err(TermBuildPlanPreparationRejection::ImmediateWord)?
-            }
-            TermBuildValue::EmptyTuple => ExecutionWord::empty_tuple(),
-            TermBuildValue::Nil => ExecutionWord::nil(),
-            TermBuildValue::ExistingRoot(_) | TermBuildValue::Node(_) => return Ok(None),
-        };
-        Ok(Some(word))
     }
 
     /// Whether this sealed plan is a bounded construction of rooted conses.
@@ -1778,30 +1731,20 @@ impl PreparedTermBuildPlan {
     #[doc(hidden)]
     #[must_use]
     pub fn is_bounded_cons_build(&self) -> bool {
-        if self.cohort_outputs.is_some() {
-            return false;
+        match &self.recipe {
+            TermBuildPlanRecipe::Graph(graph) => graph.is_bounded_cons_build(),
+            TermBuildPlanRecipe::Leaf(_) => false,
         }
-        !self.nodes.is_empty()
-            && self.nodes.len() <= 64
-            && self.local_root_count <= 65
-            && self.cold_descriptors == 0
-            && self.young_binary_words == 0
-            && self
-                .nodes
-                .iter()
-                .all(|node| matches!(node, TermBuildNode::Cons { .. }))
     }
 
     /// Whether the complete result is one PID with no source roots.
     #[doc(hidden)]
     #[must_use]
     pub fn is_rootless_pid_build(&self) -> bool {
-        if self.cohort_outputs.is_some() {
-            return false;
+        match &self.recipe {
+            TermBuildPlanRecipe::Leaf(plan) => plan.local_root_count == 0 && matches!(plan.leaf, TermBuildLeaf::Cold(TermBuildColdLeaf::Pid { .. })),
+            TermBuildPlanRecipe::Graph(graph) => graph.is_rootless_pid_build(),
         }
-        self.local_root_count == 0
-            && matches!(self.nodes.as_slice(), [TermBuildNode::Pid { .. }])
-            && matches!(self.values.get(self.root), Some(TermBuildValue::Node(0)))
     }
 
     /// Resolve this semantic plan for one exact same-VM process install.
@@ -2119,8 +2062,12 @@ impl PreparedTermBuildPlan {
         let role_count = owned.len();
         // Available source roles need not occur in the selected result. Keep
         // their ordinals and original owners, but do not copy unused graphs.
-        if self.local_root_count != role_count {
-            let expected = self.local_root_count;
+        let local_root_count = match &self.recipe {
+            TermBuildPlanRecipe::Leaf(plan) => plan.local_root_count,
+            TermBuildPlanRecipe::Graph(plan) => plan.local_root_count,
+        };
+        if local_root_count != role_count {
+            let expected = local_root_count;
             return Err(reject(
                 owned,
                 self,
@@ -2146,18 +2093,19 @@ impl PreparedTermBuildPlan {
             ));
         }
         used.resize(role_count, false);
+        if let TermBuildPlanRecipe::Graph(graph) = &self.recipe {
         let mut mark = |value: usize| {
-            if let TermBuildValue::ExistingRoot(role) = self.values[value] {
+            if let TermBuildValue::ExistingRoot(role) = graph.values[value] {
                 used[role] = true;
             }
         };
-        mark(self.root);
-        if let Some(outputs) = &self.cohort_outputs {
+        mark(graph.root);
+        if let Some(outputs) = &graph.cohort_outputs {
             for value in outputs.values.iter().copied() {
                 mark(value);
             }
         }
-        for node in &self.nodes {
+        for node in &graph.nodes {
             let count = node
                 .selected_census_child_count()
                 .expect("a prepared node retains its checked child extent");
@@ -2167,6 +2115,7 @@ impl PreparedTermBuildPlan {
                         .expect("prepared node child count matches its fields"),
                 );
             }
+        }
         }
         for (source, used) in owned.iter().zip(used) {
             selected.push(if used {
@@ -2279,6 +2228,176 @@ impl PreparedTermBuildPlan {
         &self,
         owned: &[OwnedTerm],
     ) -> Result<(Self, Vec<OwnedTerm>), RegionSetTermBuildRejection> {
+        match &self.recipe {
+            TermBuildPlanRecipe::Leaf(plan) => {
+                if owned.len() != plan.local_root_count { return Err(RegionSetTermBuildRejection::InvalidBuiltTerm); }
+                let duplicate = self.try_duplicate_for_recoverable_preparation().map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                let mut duplicate = duplicate;
+                if let TermBuildPlanRecipe::Leaf(plan) = &mut duplicate.recipe { plan.local_root_count = 0; }
+                Ok((duplicate, Vec::new()))
+            }
+            TermBuildPlanRecipe::Graph(graph) => graph.prepare_incoming_message_copy(owned),
+        }
+    }
+
+    pub(super) fn try_duplicate_for_recoverable_preparation(&self) -> Result<Self, ()> {
+        let recipe = match &self.recipe {
+            TermBuildPlanRecipe::Leaf(plan) => TermBuildPlanRecipe::Leaf(TermBuildLeafPlan {
+                leaf: plan.leaf.try_duplicate()?,
+                local_root_count: plan.local_root_count,
+                allocator: plan.allocator.clone(),
+            }),
+            TermBuildPlanRecipe::Graph(graph) => TermBuildPlanRecipe::Graph(graph.try_duplicate_for_recoverable_preparation()?),
+        };
+        Ok(Self { recipe, _thread_bound: PhantomData })
+    }
+
+    pub(super) fn prepare_with_root_binding<ResolveError>(
+        self,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
+        root_binding: PreparedTermBuildRootBinding,
+    ) -> Result<PreparedTermBuild, TermBuildPlanPreparationRejection<ResolveError>> {
+        self.prepare_with_root_binding_recovering(resolve_atom, root_binding)
+            .map_err(|(_plan, rejection)| rejection)
+    }
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the unchanged move-only plan and source owners without another allocation"
+    )]
+    fn prepare_with_root_binding_recovering<ResolveError>(
+        self,
+        mut resolve_atom: impl AtomResolver<Error = ResolveError>,
+        root_binding: PreparedTermBuildRootBinding,
+    ) -> Result<PreparedTermBuild, (Self, TermBuildPlanPreparationRejection<ResolveError>)> {
+        match self.recipe {
+            TermBuildPlanRecipe::Graph(graph) => graph.prepare_with_root_binding_recovering(resolve_atom, root_binding).map_err(|(graph, rejection)| (Self { recipe: TermBuildPlanRecipe::Graph(graph), _thread_bound: PhantomData }, rejection)),
+            TermBuildPlanRecipe::Leaf(plan) => {
+                let resolved = (|| {
+                    if plan.local_root_count != root_binding.len() {
+                        return Err(TermBuildPlanPreparationRejection::RootMapArity { expected: plan.local_root_count, observed: root_binding.len() });
+                    }
+                    plan.leaf.resolve_scalar(&mut resolve_atom)
+                })();
+                let inline = match resolved {
+                    Ok(inline) => inline,
+                    Err(rejection) => return Err((Self { recipe: TermBuildPlanRecipe::Leaf(plan), _thread_bound: PhantomData }, rejection)),
+                };
+                let allocation_words = plan.leaf.allocation_words().expect("sealed leaf retains checked allocation words");
+                let value = match (inline, plan.leaf) {
+                    (Some(word), _) => PreparedTermBuildLeafValue::Inline(word),
+                    (None, TermBuildLeaf::Cold(leaf)) => PreparedTermBuildLeafValue::Cold(leaf),
+                    _ => unreachable!("a sealed scalar resolves to its inline value"),
+                };
+                Ok(PreparedTermBuild { recipe: PreparedTermBuildRecipe::Leaf(PreparedTermBuildLeaf { value, allocation_words, message_purpose: TermBuildMessagePurpose::Ordinary }), _thread_bound: PhantomData })
+            }
+        }
+    }
+}
+
+impl GraphTermBuildPlan {
+    pub fn complete_heap_words(&self) -> Option<usize> {
+        self.nodes
+            .iter()
+            .all(|node| {
+                matches!(
+                    node,
+                    TermBuildNode::Cons { .. } | TermBuildNode::BigInt { .. }
+                )
+            })
+            .then_some(self.allocation_words)
+    }
+    pub fn can_forward_single_fragment_role(
+        &self,
+        lease: &SchedulerTermLease,
+        owned: &[OwnedTerm],
+    ) -> bool {
+        if self.cohort_outputs.is_some()
+            || self.local_root_count != 1
+            || owned.len() != 1
+            || self.values.len() != 1
+            || self.root != 0
+            || !matches!(self.values[0], TermBuildValue::ExistingRoot(0))
+            || !self.nodes.is_empty()
+            || !self.node_placements.is_empty()
+            || !self.direct_starts.is_empty()
+            || self.direct_words != 0
+            || self.allocation_words != 0
+            || self.cold_descriptors != 0
+            || self.young_binary_words != 0
+            || lease.validate_region_set_detach_open().is_err()
+        {
+            return false;
+        }
+        owned[0]
+            .storage
+            .fragment_root()
+            .is_some_and(|root| lease.belongs_to_vm(root.vm()) && root.resolve().is_ok())
+    }
+    pub(super) fn has_rootless_scalar_shape(&self) -> bool {
+        !(self.cohort_outputs.is_some()
+            || self.local_root_count != 0
+            || !self.nodes.is_empty()
+            || self.direct_words != 0
+            || self.allocation_words != 0
+            || self.cold_descriptors != 0
+            || self.young_binary_words != 0
+            || self.values.len() != 1
+            || self.root != 0)
+    }
+    pub fn prepare_rootless_scalar<ResolveError>(
+        &self,
+        mut resolve_atom: impl AtomResolver<Error = ResolveError>,
+    ) -> Result<Option<ExecutionWord>, TermBuildPlanPreparationRejection<ResolveError>> {
+        if !self.has_rootless_scalar_shape() {
+            return Ok(None);
+        }
+        let word = match &self.values[0] {
+            TermBuildValue::Small(value) => ExecutionWord::small(*value)
+                .map_err(TermBuildPlanPreparationRejection::ImmediateWord)?,
+            TermBuildValue::Atom(atom) => {
+                let resolved = resolve_atom
+                    .resolve(atom.clone())
+                    .map_err(TermBuildPlanPreparationRejection::AtomResolution)?;
+                if resolved.atom() != atom || resolved.generation() != 0 || resolved.reserved() != 0
+                {
+                    return Err(TermBuildPlanPreparationRejection::AtomIdentity);
+                }
+                ExecutionWord::atom(resolved.index())
+                    .map_err(TermBuildPlanPreparationRejection::ImmediateWord)?
+            }
+            TermBuildValue::EmptyTuple => ExecutionWord::empty_tuple(),
+            TermBuildValue::Nil => ExecutionWord::nil(),
+            TermBuildValue::ExistingRoot(_) | TermBuildValue::Node(_) => return Ok(None),
+        };
+        Ok(Some(word))
+    }
+    pub fn is_bounded_cons_build(&self) -> bool {
+        if self.cohort_outputs.is_some() {
+            return false;
+        }
+        !self.nodes.is_empty()
+            && self.nodes.len() <= 64
+            && self.local_root_count <= 65
+            && self.cold_descriptors == 0
+            && self.young_binary_words == 0
+            && self
+                .nodes
+                .iter()
+                .all(|node| matches!(node, TermBuildNode::Cons { .. }))
+    }
+    pub fn is_rootless_pid_build(&self) -> bool {
+        if self.cohort_outputs.is_some() {
+            return false;
+        }
+        self.local_root_count == 0
+            && matches!(self.nodes.as_slice(), [TermBuildNode::Pid { .. }])
+            && matches!(self.values.get(self.root), Some(TermBuildValue::Node(0)))
+    }
+    pub fn prepare_incoming_message_copy(
+        &self,
+        owned: &[OwnedTerm],
+    ) -> Result<(PreparedTermBuildPlan, Vec<OwnedTerm>), RegionSetTermBuildRejection> {
         use RegionSetTermBuildRejection as Failure;
         if owned.len() != self.local_root_count || self.cohort_outputs.is_some() {
             return Err(Failure::InvalidBuiltTerm);
@@ -2331,7 +2450,7 @@ impl PreparedTermBuildPlan {
             extents.push(extent);
         }
         let extent = *extents.get(self.root).ok_or(Failure::InvalidBuiltTerm)?;
-        let mut builder = TermBuilder::new(extent.roles);
+        let mut builder = GraphTermBuilder::new(extent.roles);
         builder
             .values
             .try_reserve_exact(extent.values)
@@ -2417,7 +2536,6 @@ impl PreparedTermBuildPlan {
         builder.root = results.pop();
         Ok((builder.prepare()?, roles))
     }
-
     pub(super) fn try_duplicate_for_recoverable_preparation(&self) -> Result<Self, ()> {
         let mut values = BuildVec::new_in(self.values.allocator().clone());
         values
@@ -2467,23 +2585,8 @@ impl PreparedTermBuildPlan {
             allocation_words: self.allocation_words,
             cold_descriptors: self.cold_descriptors,
             young_binary_words: self.young_binary_words,
-            _thread_bound: PhantomData,
         })
     }
-
-    pub(super) fn prepare_with_root_binding<ResolveError>(
-        self,
-        resolve_atom: impl AtomResolver<Error = ResolveError>,
-        root_binding: PreparedTermBuildRootBinding,
-    ) -> Result<PreparedTermBuild, TermBuildPlanPreparationRejection<ResolveError>> {
-        self.prepare_with_root_binding_recovering(resolve_atom, root_binding)
-            .map_err(|(_plan, rejection)| rejection)
-    }
-
-    #[allow(
-        clippy::result_large_err,
-        reason = "rejection returns the unchanged move-only plan and source owners without another allocation"
-    )]
     fn prepare_with_root_binding_recovering<ResolveError>(
         self,
         mut resolve_atom: impl AtomResolver<Error = ResolveError>,
@@ -2577,7 +2680,6 @@ impl PreparedTermBuildPlan {
             allocation_words,
             cold_descriptors,
             young_binary_words,
-            _thread_bound: _,
         } = self;
         // All shape and storage admission precedes this in-place finalization.
         // Generated definitions keep ordinary tuple nodes; only their payload
@@ -2640,7 +2742,7 @@ impl PreparedTermBuildPlan {
                 *name = row.name;
             }
         }
-        Ok(PreparedTermBuild {
+        Ok(PreparedTermBuild { recipe: PreparedTermBuildRecipe::Graph(PreparedGraphTermBuild {
             cohort_outputs: cohort_outputs.map(|outputs| PreparedTermBuildCohortOutputScratch {
                 values: outputs.values,
                 words: cohort_words,
@@ -2656,8 +2758,7 @@ impl PreparedTermBuildPlan {
             young_binary_words,
             message_purpose: TermBuildMessagePurpose::Ordinary,
             active_writable_alias: None,
-            _thread_bound: PhantomData,
-        })
+        }), _thread_bound: PhantomData })
     }
 }
 
@@ -2727,19 +2828,22 @@ impl PreparedModuleLiteralTermBuild {
         map: TermBuildRootMap,
     ) -> Result<(), RegionSetTermBuildRejection> {
         let ordinals = map.complete_inventory_ordinals;
+        let PreparedTermBuildRecipe::Graph(graph) = &mut self.imported.plan.recipe else {
+            return if ordinals.len() == local.len() && ordinals.iter().zip(local).all(|(ordinal, word)| complete.get(*ordinal) == Some(word)) { Ok(()) } else { Err(RegionSetTermBuildRejection::InvalidBuiltTerm) };
+        };
         if ordinals.len() != local.len()
             || ordinals
                 .iter()
                 .zip(local)
                 .any(|(ordinal, word)| complete.get(*ordinal) != Some(word))
-            || self.imported.plan.values.iter().any(|value| {
+            || graph.values.iter().any(|value| {
                 matches!(value,
                 PreparedTermBuildValue::ExistingRoot(index) if *index >= ordinals.len())
             })
         {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
-        for value in self.imported.plan.values.iter_mut() {
+        for value in graph.values.iter_mut() {
             if let PreparedTermBuildValue::ExistingRoot(index) = value {
                 *index = ordinals[*index];
             }
@@ -2759,7 +2863,7 @@ impl PreparedOwnedTermTermBuild {
         mut self,
         allocation: Option<RegionSetIncomingMessageAllocation>,
     ) -> Self {
-        self.imported.plan.message_purpose = TermBuildMessagePurpose::Incoming(allocation);
+        self.imported.plan = self.imported.plan.with_incoming_message_allocation(allocation);
         self
     }
 
@@ -2871,7 +2975,7 @@ fn prepare_imported_term_build_sources<Source>(
 pub(super) fn prepare_term_build_hamt_words(
     source: &LiveB5Source<'_>,
     destination: &RegionSetCore,
-    plan: &PreparedTermBuild,
+    plan: &PreparedGraphTermBuild,
     existing_roots: &[ExecutionWord],
     imported_roots: &[ExecutionWord],
     children: &[usize],
@@ -2928,7 +3032,7 @@ pub(super) fn prepare_term_build_hamt_words(
 pub(super) fn initialize_term_build_hamt_map(
     draft: &mut B5Draft,
     source: &LiveB5Source<'_>,
-    plan: &PreparedTermBuild,
+    plan: &PreparedGraphTermBuild,
     existing_roots: &[ExecutionWord],
     imported_roots: &[ExecutionWord],
     children: &[usize],
@@ -2958,4 +3062,24 @@ pub(super) fn initialize_term_build_hamt_map(
             .map_err(map_term_build_relocation_rejection)?;
     }
     Ok(())
+}
+
+impl PreparedGraphTermBuild {
+    pub(super) fn direct_message_copy_words(&self) -> Option<usize> {
+        self.nodes
+            .iter()
+            .all(|node| {
+                matches!(
+                    node,
+                    TermBuildNode::Cons { .. }
+                        | TermBuildNode::Tuple { .. }
+                        | TermBuildNode::BigInt { .. }
+                        | TermBuildNode::Float { .. }
+                        | TermBuildNode::Ref { .. }
+                        | TermBuildNode::Port { .. }
+                        | TermBuildNode::Pid { .. }
+                )
+            })
+            .then_some(self.allocation_words)
+    }
 }
