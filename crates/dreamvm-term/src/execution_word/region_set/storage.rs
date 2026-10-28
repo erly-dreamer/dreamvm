@@ -13919,7 +13919,7 @@ impl RegionSetOwner {
         initialize_term_build_starts(
             &mut draft,
             &source,
-            &plan,
+            &plan.direct_starts,
             descriptor.young_capacity,
             descriptor.young_len,
             &faults,
@@ -18829,7 +18829,7 @@ fn initialize_term_build_nodes(
 fn initialize_term_build_starts(
     draft: &mut B5Draft,
     source: &LiveB5Source<'_>,
-    plan: &PreparedTermBuild,
+    direct_starts: &[PlannedDirectStart],
     young_capacity: usize,
     young_len: usize,
     faults: &RelocationFaultSelector,
@@ -18844,7 +18844,7 @@ fn initialize_term_build_starts(
                     .start_metadata(DirectSpace::Young, index)
                     .map_err(map_term_build_relocation_rejection)?
             } else if index < young_len {
-                plan.direct_starts
+                direct_starts
                     .get(index - source.descriptor.young_len)
                     .copied()
                     .map(|start| start.metadata(draft.new_object_placement))

@@ -429,6 +429,360 @@ impl RegionSetOwner {
         first_tuple_child: bool,
         flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
     ) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
+        match plan.recipe {
+            PreparedTermBuildRecipe::Graph(graph) => self.install_prepared_graph_term_build_inner(
+                lease,
+                existing_roots,
+                binary_vheap_base,
+                graph,
+                reserve_fragment_slot,
+                ref_events,
+                first_tuple_child,
+                flat_merge,
+            ),
+            PreparedTermBuildRecipe::Leaf(leaf) => self.install_prepared_leaf_term_build_inner(
+                lease,
+                existing_roots,
+                binary_vheap_base,
+                leaf,
+                reserve_fragment_slot,
+                ref_events,
+                first_tuple_child,
+                flat_merge,
+            ),
+        }
+    }
+
+    fn install_prepared_leaf_term_build_inner(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        base: RegionSetFragmentInstallVHeapBase,
+        leaf: PreparedTermBuildLeaf,
+        reserve_fragment_slot: Option<&mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>>,
+        mut ref_events: Option<&mut dyn FnMut([u32; 3])>,
+        first_tuple_child: bool,
+        flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
+    ) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
+        if reserve_fragment_slot.is_some() && !leaf.message_purpose.is_message() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let identity = self
+            .root_scan_identity(lease)
+            .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        if let Some(refresh) = &flat_merge {
+            refresh
+                .validate(self, &identity, &existing_roots)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        }
+        for (index, word) in existing_roots.iter().copied().enumerate() {
+            self.shallow_validate_root_word(&identity, word)
+                .map_err(|rejection| RegionSetTermBuildRejection::Root { index, rejection })?;
+        }
+        match leaf.value {
+            PreparedTermBuildLeafValue::Inline(word) => {
+                if let Some(visit) = ref_events.as_deref_mut() {
+                    self.visit_prepared_payload_refs(word, first_tuple_child, visit)?;
+                }
+                if let Some(refresh) = flat_merge {
+                    refresh.refresh(self, lease, &existing_roots);
+                }
+                Ok(RegionSetTermBuildCommit {
+                    cohort_outputs: None,
+                    rewritten_existing_roots: None,
+                    exported_root: word,
+                    constructed_objects: 0,
+                    constructed_words: 0,
+                    allocation_words: 0,
+                    fragment_words: 0,
+                    fragment_span: None,
+                    replacement_young_binary_words: base.young_binary_words,
+                    replacement_old_binary_words: base.old_binary_words,
+                    retirement_incident: false,
+                })
+            }
+            PreparedTermBuildLeafValue::Cold(cold) => {
+                let mut node = cold.into_node();
+                if !leaf.message_purpose.is_message()
+                    && ref_events.is_none()
+                    && let Some(commit) = self.try_install_cold_leaf_tail(
+                        lease,
+                        &mut node,
+                        leaf.message_purpose,
+                        base,
+                    )?
+                {
+                    if let Some(refresh) = flat_merge {
+                        refresh.refresh(self, lease, &existing_roots);
+                    }
+                    return Ok(commit);
+                }
+                self.install_cold_leaf_growing(
+                    lease,
+                    existing_roots,
+                    node,
+                    leaf.message_purpose,
+                    base,
+                    reserve_fragment_slot,
+                    ref_events,
+                    first_tuple_child,
+                    flat_merge,
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_cold_leaf_growing(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        mut node: TermBuildNode,
+        purpose: TermBuildMessagePurpose,
+        base: RegionSetFragmentInstallVHeapBase,
+        reserve_fragment_slot: Option<&mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>>,
+        ref_events: Option<&mut dyn FnMut([u32; 3])>,
+        first_tuple_child: bool,
+        flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
+    ) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
+        let allocation_words = node.allocation_words()?;
+        let (mut candidate, rewritten, exported_root, fragment_span, retirement) = {
+            let source = LiveB5Source::open(self).map_err(map_term_build_relocation_rejection)?;
+            retain_term_build_identities(&source, lease, core::slice::from_mut(&mut node))?;
+            let (kind, record) = match &node {
+                TermBuildNode::BigInt { sign, limbs } => {
+                    if !matches!(limbs.last(), Some(limb) if *limb != 0) {
+                        return Err(RegionSetTermBuildRejection::Capacity);
+                    }
+                    let mut copied = Vec::new();
+                    copied
+                        .try_reserve_exact(limbs.len())
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    copied.extend_from_slice(limbs);
+                    (
+                        DescriptorRecordKind::ResidentBigInt,
+                        ResidentDescriptorInput::BigInt(ResidentBigIntDescriptor {
+                            sign: *sign,
+                            limbs: copied.into_boxed_slice(),
+                        }),
+                    )
+                }
+                TermBuildNode::MagicRef {
+                    descriptor: Some(magic),
+                } => {
+                    magic
+                        .get()
+                        .validate_marker(source.marker())
+                        .map_err(|_| RegionSetTermBuildRejection::RefIdentity)?;
+                    (
+                        DescriptorRecordKind::ResidentMagicRef,
+                        ResidentDescriptorInput::MagicRef(ContainedMagicRefDescriptor::new(
+                            magic.get().identity.clone(),
+                            magic.get().payload.clone(),
+                        )),
+                    )
+                }
+                _ => {
+                    let record = prepare_cold_leaf_input(&node)?;
+                    (record.kind(), record)
+                }
+            };
+            let placement = match purpose {
+                TermBuildMessagePurpose::Ordinary => HeapObjectPlacement::Heap,
+                TermBuildMessagePurpose::Incoming(None) => HeapObjectPlacement::Fragment,
+                TermBuildMessagePurpose::Incoming(Some(allocation)) => {
+                    let words = matches!(
+                        node,
+                        TermBuildNode::Pid { .. }
+                            | TermBuildNode::Ref { .. }
+                            | TermBuildNode::Port { .. }
+                            | TermBuildNode::Float { .. }
+                            | TermBuildNode::BigInt { .. }
+                    )
+                    .then_some(allocation_words);
+                    allocation.placement(words)
+                }
+            };
+            let cold_len = source
+                .descriptor
+                .cold_len
+                .checked_add(1)
+                .ok_or(RegionSetTermBuildRejection::Capacity)?;
+            let descriptor = CanonicalDescriptor {
+                cold_len,
+                cold_capacity: Self::term_build_cold_capacity(source.descriptor, cold_len)?,
+                ..source.descriptor
+            };
+            validate_canonical_descriptor_for_build(descriptor)
+                .map_err(map_term_build_build_rejection)?;
+            let mut record_kinds = Vec::new();
+            record_kinds
+                .try_reserve_exact(cold_len)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            if !has_exact_capacity(&record_kinds, cold_len) {
+                return Err(RegionSetTermBuildRejection::Allocation);
+            }
+            record_kinds.extend(source.record_kinds());
+            record_kinds.push(kind);
+            let layout = B5LayoutPlan::prepare_descriptor(Some(descriptor), &record_kinds)
+                .map_err(map_term_build_build_rejection)?;
+            let faults = RelocationFaultSelector::default();
+            let mut draft = begin_stopped_replacement(
+                Some(lease),
+                &source,
+                Some(descriptor),
+                layout,
+                &faults,
+                None,
+                None,
+            )
+            .map_err(map_term_build_relocation_rejection)?;
+            draft.new_object_placement = placement;
+            let mut work = B5RelocationWork::default();
+            initialize_relocated_direct_space(
+                &mut draft,
+                &source,
+                DirectSpace::Young,
+                descriptor.young_capacity,
+                &faults,
+                &mut work,
+                DirectRelocationTail::AppendAtLiveEnd,
+            )
+            .map_err(map_term_build_relocation_rejection)?;
+            initialize_relocated_direct_space(
+                &mut draft,
+                &source,
+                DirectSpace::Old,
+                descriptor.old_capacity,
+                &faults,
+                &mut work,
+                DirectRelocationTail::PreserveCapacity,
+            )
+            .map_err(map_term_build_relocation_rejection)?;
+            let rewritten =
+                rewrite_stopped_roots(&existing_roots, &source, draft.core(), &faults, &mut work)
+                    .map_err(map_term_build_relocation_rejection)?;
+            initialize_relocated_descriptors(&mut draft, &source, None, &faults, &mut work)
+                .map_err(map_term_build_relocation_rejection)?;
+            install_initial_term_build_descriptor(
+                &mut draft,
+                source.descriptor.cold_len,
+                record,
+                &faults,
+            )?;
+            for index in descriptor.young_len..descriptor.young_capacity {
+                write_relocated_direct_word(
+                    &mut draft,
+                    DirectSpace::Young,
+                    index,
+                    ObjectStorageWord::uninitialized(),
+                    &faults,
+                )
+                .map_err(map_term_build_relocation_rejection)?;
+            }
+            initialize_term_build_starts(
+                &mut draft,
+                &source,
+                &[],
+                descriptor.young_capacity,
+                descriptor.young_len,
+                &faults,
+            )?;
+            let slot =
+                u32::try_from(cold_len).map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+            let exported_root = ExecutionWord::external(ExternalKind::Boxed, slot, 0)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            draft
+                .validate_before_publication(Some(descriptor))
+                .map_err(map_term_build_build_rejection)?;
+            let candidate = draft
+                .publish()
+                .map_err(map_term_build_relocation_rejection)?;
+            let candidate_source =
+                LiveB5Source::open(&candidate).map_err(map_term_build_relocation_rejection)?;
+            let reachability =
+                trace_b5_reachability(&candidate_source, core::slice::from_ref(&exported_root))
+                    .map_err(map_term_build_relocation_rejection)?;
+            if reachability.descriptors.get(source.descriptor.cold_len) != Some(&1) {
+                return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+            }
+            let fragment_span = if placement == HeapObjectPlacement::Fragment {
+                let (slot, _, _) = candidate_source
+                    .record_pointer(source.descriptor.cold_len)
+                    .map_err(map_term_build_relocation_rejection)?;
+                let mut loci = BuildVec::new_in(capture_allocator());
+                loci.try_reserve_exact(1)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                if !has_exact_build_capacity(&loci, 1) {
+                    return Err(RegionSetTermBuildRejection::Allocation);
+                }
+                loci.push((source.descriptor.cold_len, slot.generation));
+                let loci = finish_exact_build_box(loci, 1)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                Some(RegionSetLiteralAreaFragmentSpan::from_committed_tail(
+                    candidate_source.marker().generation(),
+                    candidate_source.core.layout_generation,
+                    source.descriptor.young_len,
+                    candidate_source.descriptor.young_len,
+                    loci,
+                )?)
+            } else {
+                None
+            };
+            (
+                candidate,
+                rewritten,
+                exported_root,
+                fragment_span,
+                source.retirement_plan(),
+            )
+        };
+        if fragment_span.is_some()
+            && let Some(reserve) = reserve_fragment_slot
+        {
+            reserve()?;
+        }
+        if let Some(visit) = ref_events {
+            candidate.visit_prepared_payload_refs(exported_root, first_tuple_child, visit)?;
+        }
+        let incident = self.commit_stopped_replacement(
+            &mut candidate,
+            retirement,
+            "a validated leaf term build publishes one handle",
+        );
+        if let Some(refresh) = flat_merge {
+            refresh.refresh(self, lease, &rewritten);
+        }
+        Ok(RegionSetTermBuildCommit {
+            cohort_outputs: None,
+            rewritten_existing_roots: Some(rewritten),
+            exported_root,
+            constructed_objects: 1,
+            constructed_words: 0,
+            allocation_words,
+            fragment_words: if fragment_span.is_some() {
+                allocation_words
+            } else {
+                0
+            },
+            fragment_span,
+            replacement_young_binary_words: base.young_binary_words,
+            replacement_old_binary_words: base.old_binary_words,
+            retirement_incident: incident.is_some(),
+        })
+    }
+
+    fn install_prepared_graph_term_build_inner(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+        mut plan: PreparedGraphTermBuild,
+        reserve_fragment_slot: Option<&mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>>,
+        mut ref_events: Option<&mut dyn FnMut([u32; 3])>,
+        first_tuple_child: bool,
+        flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
+    ) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
         if reserve_fragment_slot.is_some() && !plan.message_purpose.is_message() {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
@@ -544,7 +898,7 @@ impl RegionSetOwner {
                 .iter()
                 .all(|node| matches!(node, TermBuildNode::Cons { .. }))
         {
-            if let Some(commit) = self.try_install_prepared_cons_build(
+            if let Some(commit) = self.try_install_prepared_cons_graph(
                 lease,
                 &existing_roots,
                 &plan,
@@ -557,7 +911,7 @@ impl RegionSetOwner {
             }
             // The complete admitted cohort also serves the existing moving
             // cons writer. Its growth leaves spare capacity for later builds.
-            let (commit, _work) = self.install_prepared_cons_build_growing(
+            let (commit, _work) = self.install_prepared_cons_graph_growing(
                 lease,
                 existing_roots,
                 &plan,
@@ -1015,7 +1369,7 @@ impl RegionSetOwner {
         &mut self,
         lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
-        plan: &mut PreparedTermBuild,
+        plan: &mut PreparedGraphTermBuild,
         binary_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
         if !Self::term_tail_plan_supported(roots, plan) {
@@ -1037,7 +1391,7 @@ impl RegionSetOwner {
 
     pub(super) fn finish_prepared_term_tail_stage(
         &mut self,
-        plan: &mut PreparedTermBuild,
+        plan: &mut PreparedGraphTermBuild,
         binary_base: RegionSetFragmentInstallVHeapBase,
         stage: PreparedTermBuildTailStage,
     ) -> RegionSetTermBuildCommit {
@@ -1125,7 +1479,7 @@ impl RegionSetOwner {
         }
     }
 
-    fn term_tail_plan_supported(roots: &[ExecutionWord], plan: &PreparedTermBuild) -> bool {
+    fn term_tail_plan_supported(roots: &[ExecutionWord], plan: &PreparedGraphTermBuild) -> bool {
         !(plan.active_writable_alias.is_some()
             || !plan.nodes.iter().all(|node| {
                 matches!(
@@ -1169,7 +1523,7 @@ impl RegionSetOwner {
     pub(super) fn prepare_term_tail_in_source(
         lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
-        plan: &mut PreparedTermBuild,
+        plan: &mut PreparedGraphTermBuild,
         binary_base: RegionSetFragmentInstallVHeapBase,
         source: &LiveB5Source<'_>,
         qualified: Option<&QualifiedBinaryMatchSource<'_, '_>>,
@@ -2043,7 +2397,7 @@ impl RegionSetOwner {
     fn try_install_prepared_single_tuple(
         &mut self,
         roots: &[ExecutionWord],
-        plan: &PreparedTermBuild,
+        plan: &PreparedGraphTermBuild,
         binary_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
         if plan.cohort_outputs.is_some() {
@@ -2286,7 +2640,7 @@ impl RegionSetOwner {
     fn prepare_single_match_context_tail(
         &self,
         lease: &SchedulerTermLease,
-        plan: &PreparedTermBuildPlan,
+        plan: &GraphTermBuildPlan,
         qualified: &QualifiedBinaryMatchSource<'_, '_>,
         binary_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<
@@ -2548,8 +2902,9 @@ impl RegionSetOwner {
                 cursor,
             });
         if let Some(qualified) = qualified.as_ref()
+            && let TermBuildPlanRecipe::Graph(graph) = &portable.recipe
             && let Some((tail, commit)) =
-                self.prepare_single_match_context_tail(lease, &portable, qualified, base)?
+                self.prepare_single_match_context_tail(lease, graph, qualified, base)?
         {
             self.commit_prepared_term_tail(tail);
             return Ok(Ok(Some(Ok(commit))));
@@ -2635,32 +2990,74 @@ impl RegionSetOwner {
                     })?;
                 }
             }
-            if plan.active_writable_alias.is_some() {
+            let PreparedTermBuildRecipe::Graph(graph) = &mut plan.recipe else {
+                let PreparedTermBuildRecipe::Leaf(leaf) = &mut plan.recipe else {
+                    unreachable!()
+                };
+                return match core::mem::replace(
+                    &mut leaf.value,
+                    PreparedTermBuildLeafValue::Inline(ExecutionWord::nil()),
+                ) {
+                    PreparedTermBuildLeafValue::Inline(word) => {
+                        leaf.value = PreparedTermBuildLeafValue::Inline(word);
+                        Ok(Some(RegionSetTermBuildCommit {
+                            cohort_outputs: None,
+                            rewritten_existing_roots: None,
+                            exported_root: word,
+                            constructed_objects: 0,
+                            constructed_words: 0,
+                            allocation_words: 0,
+                            fragment_words: 0,
+                            fragment_span: None,
+                            replacement_young_binary_words: base.young_binary_words,
+                            replacement_old_binary_words: base.old_binary_words,
+                            retirement_incident: false,
+                        }))
+                    }
+                    PreparedTermBuildLeafValue::Cold(cold) => {
+                        let mut node = cold.into_node();
+                        let result = self.try_install_cold_leaf_tail(
+                            lease,
+                            &mut node,
+                            leaf.message_purpose,
+                            base,
+                        );
+                        leaf.value = PreparedTermBuildLeafValue::Cold(
+                            TermBuildColdLeaf::from_node(node).unwrap_or_else(|_| {
+                                unreachable!("the cold leaf retains its family")
+                            }),
+                        );
+                        result
+                    }
+                };
+            };
+            if graph.active_writable_alias.is_some() {
                 return Ok(None);
             }
             if let Some(commit) =
-                self.try_install_prepared_single_tuple(local_roots, &plan, base)?
+                self.try_install_prepared_single_tuple(local_roots, graph, base)?
             {
                 return Ok(Some(commit));
             }
-            if plan.cohort_outputs.is_none()
-                && !plan.nodes.is_empty()
-                && plan.nodes.len() <= 64
-                && plan.cold_descriptors == 0
-                && plan.young_binary_words == 0
-                && plan
+            if graph.cohort_outputs.is_none()
+                && !graph.nodes.is_empty()
+                && graph.nodes.len() <= 64
+                && graph.cold_descriptors == 0
+                && graph.young_binary_words == 0
+                && graph
                     .nodes
                     .iter()
                     .all(|node| matches!(node, TermBuildNode::Cons { .. }))
                 && let Some(commit) =
-                    self.try_install_prepared_cons_build(lease, local_roots, &plan, base)?
+                    self.try_install_prepared_cons_graph(lease, local_roots, graph, base)?
             {
                 return Ok(Some(commit));
             }
-            self.try_install_prepared_term_tail(lease, local_roots, &mut plan, base)
+            self.try_install_prepared_term_tail(lease, local_roots, graph, base)
         })();
         if !matches!(&attempt, Ok(Some(_)))
-            && let Some(words) = plan
+            && let PreparedTermBuildRecipe::Graph(graph) = &mut plan.recipe
+            && let Some(words) = graph
                 .cohort_outputs
                 .as_mut()
                 .and_then(|outputs| outputs.words.as_mut())
@@ -2695,36 +3092,51 @@ impl RegionSetOwner {
         Result<RegionSetTermBuildCommit, PreparedTermBuild>,
         (PreparedTermBuild, RegionSetTermBuildRejection),
     > {
+        if matches!(
+            &plan.recipe,
+            PreparedTermBuildRecipe::Leaf(PreparedTermBuildLeaf {
+                value: PreparedTermBuildLeafValue::Cold(TermBuildColdLeaf::Pid { .. }),
+                ..
+            })
+        ) {
+            return self.try_install_prepared_term_tail_build(lease, &[], plan, binary_base);
+        }
         let qualification = (|| {
             self.root_scan_identity(lease)
                 .map_err(RegionSetTermBuildRejection::TermDomain)?;
-            if plan.young_binary_words != 0
-                || plan.direct_words != 0
-                || plan.cold_descriptors != 1
-                || !matches!(plan.nodes.as_slice(), [TermBuildNode::Pid { .. }])
+            let PreparedTermBuildRecipe::Graph(graph) = &plan.recipe else {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            };
+            if graph.young_binary_words != 0
+                || graph.direct_words != 0
+                || graph.cold_descriptors != 1
+                || !matches!(graph.nodes.as_slice(), [TermBuildNode::Pid { .. }])
                 || !matches!(
-                    plan.values.get(plan.root),
+                    graph.values.get(graph.root),
                     Some(PreparedTermBuildValue::Node(0))
                 )
-                || plan.values.iter().any(|value| {
+                || graph.values.iter().any(|value| {
                     matches!(
                         value,
                         PreparedTermBuildValue::ExistingRoot(_)
                             | PreparedTermBuildValue::ImportedRole(_)
                     )
                 })
-                || plan.active_writable_alias.is_some()
+                || graph.active_writable_alias.is_some()
             {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
             let source = LiveB5Source::open_region_set_detach(self)
                 .map_err(map_term_build_relocation_rejection)?;
-            validate_term_build_identities(&source, &plan.nodes)
+            validate_term_build_identities(&source, &graph.nodes)
         })();
         if let Err(rejection) = qualification {
             return Err((plan, rejection));
         }
-        match self.try_install_prepared_term_tail(lease, &[], &mut plan, binary_base) {
+        let PreparedTermBuildRecipe::Graph(graph) = &mut plan.recipe else {
+            unreachable!()
+        };
+        match self.try_install_prepared_term_tail(lease, &[], graph, binary_base) {
             Ok(Some(commit)) => Ok(Ok(commit)),
             Ok(None) => Ok(Err(plan)),
             Err(rejection) => Err((plan, rejection)),
@@ -2743,6 +3155,19 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         local_roots: &[ExecutionWord],
         plan: &PreparedTermBuild,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
+        let PreparedTermBuildRecipe::Graph(graph) = &plan.recipe else {
+            return Ok(None);
+        };
+        self.try_install_prepared_cons_graph(lease, local_roots, graph, binary_vheap_base)
+    }
+
+    fn try_install_prepared_cons_graph(
+        &mut self,
+        lease: &SchedulerTermLease,
+        local_roots: &[ExecutionWord],
+        plan: &PreparedGraphTermBuild,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
         if plan.cohort_outputs.is_some() {
@@ -2809,6 +3234,19 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         existing_roots: Box<[ExecutionWord]>,
         plan: &PreparedTermBuild,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<(RegionSetTermBuildCommit, usize), RegionSetTermBuildRejection> {
+        let PreparedTermBuildRecipe::Graph(graph) = &plan.recipe else {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        };
+        self.install_prepared_cons_graph_growing(lease, existing_roots, graph, binary_vheap_base)
+    }
+
+    fn install_prepared_cons_graph_growing(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        plan: &PreparedGraphTermBuild,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<(RegionSetTermBuildCommit, usize), RegionSetTermBuildRejection> {
         if plan.cohort_outputs.is_some() {
@@ -2879,7 +3317,7 @@ impl RegionSetOwner {
         &'owner self,
         lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
-        plan: &PreparedTermBuild,
+        plan: &PreparedGraphTermBuild,
     ) -> Result<RegionSetRootAdmissionView<'owner>, RegionSetTermBuildRejection> {
         if plan.nodes.len() > 64
             || plan.cold_descriptors != 0
@@ -2947,7 +3385,7 @@ impl RegionSetOwner {
     fn resolve_cons_append_pairs(
         &self,
         roots: &[ExecutionWord],
-        plan: &PreparedTermBuild,
+        plan: &PreparedGraphTermBuild,
         pairs: &mut Vec<(ExecutionWord, ExecutionWord)>,
     ) -> Result<ExecutionWord, RegionSetTermBuildRejection> {
         let source = LiveB5Source::open_region_set_detach(self)
@@ -2958,7 +3396,7 @@ impl RegionSetOwner {
     fn resolve_cons_append_pairs_in_source(
         source: &LiveB5Source<'_>,
         roots: &[ExecutionWord],
-        plan: &PreparedTermBuild,
+        plan: &PreparedGraphTermBuild,
         pairs: &mut Vec<(ExecutionWord, ExecutionWord)>,
     ) -> Result<ExecutionWord, RegionSetTermBuildRejection> {
         let resolve = |value: usize| match plan.values[value] {
