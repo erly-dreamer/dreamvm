@@ -6314,11 +6314,12 @@ impl Scheduler {
             u32,
             usize,
             Option<Option<SelectedSystemMonitorMfa>>,
-            Option<dreamvm_ir::InstructionSource>,
         );
         let mut same_slot: Option<SameSlotContinuation> = None;
         let mut same_slot_incident: Option<crate::PendingSelectedSlotIncident> = None;
         let mut same_slot_native_settlement = None;
+        #[cfg(feature = "scoped-transaction-jit")]
+        let mut same_slot_completed_source = None;
 
         loop {
             if same_slot.is_none() {
@@ -6764,6 +6765,10 @@ impl Scheduler {
             let selected_turn_completion = std::cell::Cell::new(crate::BeamTurnCompletion::Service);
             let query_environment = slot.env;
             let resuming_slot = same_slot.take();
+            #[cfg(feature = "scoped-transaction-jit")]
+            let restored_completed_source = same_slot_completed_source.take();
+            #[cfg(feature = "scoped-transaction-jit")]
+            let retiring_completed_source = std::cell::Cell::new(None);
             let mut native_settlement = same_slot_native_settlement.take();
             let native_step = std::cell::RefCell::new(None);
             let native_retirement = std::cell::RefCell::new(None);
@@ -7778,7 +7783,7 @@ impl Scheduler {
                 let mut saved_gc_state = None;
                 #[cfg(feature = "scoped-transaction-jit")]
                 let completed_source = std::cell::Cell::new(
-                    resuming_slot.as_ref().and_then(|state| state.7).map(|source| (source, false))
+                    restored_completed_source.map(|source| (source, false))
                         .or_else(|| queued_service_resume.then(|| task.interp.completed_transaction_source()).flatten()
                             .map(|source| (source, true))),
                 );
@@ -11197,7 +11202,6 @@ impl Scheduler {
                         slot_steps,
                         zero_charge_lexical_root_admissions,
                         pre_long_schedule_mfa.clone(),
-                        None,
                     )));
                     restore_origin.set(true);
                     return (RunResult::Yielded(erl_pid), post_effect);
@@ -11235,13 +11239,11 @@ impl Scheduler {
                         slot_steps.get(),
                         zero_charge_lexical_root_admissions,
                         pre_long_schedule_mfa.clone(),
-                        {
-                            #[cfg(feature = "scoped-transaction-jit")]
-                            { completed_source.take().and_then(|(source, ready_only)| (!ready_only).then_some(source)) }
-                            #[cfg(not(feature = "scoped-transaction-jit"))]
-                            { None }
-                        },
                     )));
+                    #[cfg(feature = "scoped-transaction-jit")]
+                    retiring_completed_source.set(
+                        completed_source.take().and_then(|(source, ready_only)| (!ready_only).then_some(source)),
+                    );
                     restore_origin.set(true);
                     return (RunResult::Yielded(erl_pid), post_effect);
                 }
@@ -13031,6 +13033,10 @@ impl Scheduler {
                         continuation.0.clone(),
                         incident,
                     ));
+                }
+                #[cfg(feature = "scoped-transaction-jit")]
+                if same_slot_incident.is_none() {
+                    same_slot_completed_source = retiring_completed_source.take();
                 }
                 same_slot = Some(continuation);
                 continue;
