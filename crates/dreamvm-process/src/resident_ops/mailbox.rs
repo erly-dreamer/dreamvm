@@ -572,7 +572,42 @@ impl ResidentSendSourceRetirement {
     /// Release the withdrawn owners outside the resident lease.
     #[doc(hidden)]
     pub fn retire(self) -> std::thread::Result<()> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
+        let Self {
+            _detach,
+            _native_owned,
+            _payload,
+            _copy_seat,
+            _acceptance,
+            _token_metadata,
+            _ordinary_trace_messages,
+            _authored_trace_targets,
+        } = self;
+        let mut first = None;
+        for result in [
+            _detach.map_or(Ok(()), |owner| owner.retire()),
+            _native_owned.map_or(Ok(()), |owner| owner.retire()),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop((
+                    _payload,
+                    _copy_seat,
+                    _acceptance,
+                    _token_metadata,
+                    _ordinary_trace_messages,
+                    _authored_trace_targets,
+                ));
+            })),
+        ] {
+            if let Err(incident) = result {
+                if first.is_none() {
+                    first = Some(incident);
+                } else if let Err(nested) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                {
+                    std::mem::forget(nested);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
     }
 }
 

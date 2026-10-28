@@ -1307,6 +1307,46 @@ fn fiber_send_charges_the_copied_payload_once() {
     );
 }
 
+#[cfg(feature = "test-observability")]
+#[test]
+fn fiber_send_keeps_the_lookup_copy_decision_when_the_receiver_closes() {
+    for after_lookup in [false, true] {
+        let (mut sched, _sibling_mod) = build_fiber_sched();
+        let collector = sched.test_admit_resident(SpawnOpts::default());
+        let target = local_pid(&sched, &collector);
+        let fiber_pid = spawn_fiber(
+            &mut sched,
+            FiberFuture::from_body(build("copy-close"), move |fib: &mut Fiber| {
+                fib.send(target, vec![7_u32; 33]).expect("send completes");
+                normal_completion()
+            })
+            .expect("stack alloc"),
+        );
+        let _ = dreamvm_sched::effect_counters::take();
+        if after_lookup {
+            dreamvm_sched::effect_counters::pause_next_native_send_after_lookup();
+        } else {
+            dreamvm_sched::effect_counters::pause_next_native_send_before_lookup();
+        }
+        let mut paused = false;
+        for _ in 0..20_000 {
+            let _ = sched.run_one();
+            if dreamvm_sched::effect_counters::take().native_lookup_pauses == 1 {
+                paused = true;
+                break;
+            }
+        }
+        assert!(paused, "the Fiber send reaches the actual lookup boundary");
+        sched.terminate_process(&collector, ExitReason::Normal);
+        let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
+            .expect("the fiber resumes after the receiver closes");
+        assert!(matches!(reason, SchedulerExitReason::Normal));
+        let receipt = dreamvm_sched::effect_counters::take();
+        assert_eq!(receipt.native_copy_receipts, 1);
+        assert_eq!(receipt.native_copy_reductions, u64::from(after_lookup));
+    }
+}
+
 #[test]
 fn fiber_registered_send_routes_to_the_observed_pid_and_traces_the_name() {
     let (mut sched, sibling_mod) = build_fiber_sched();

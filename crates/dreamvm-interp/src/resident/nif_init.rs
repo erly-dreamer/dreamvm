@@ -229,6 +229,22 @@ impl ResidentTraceSource {
     }
 }
 
+fn retire_native_send_sources(
+    sources: Vec<dreamvm_process::ResidentSendSourceRetirement>,
+) -> std::thread::Result<()> {
+    let mut first = None;
+    for source in sources {
+        if let Err(incident) = source.retire() {
+            if first.is_none() {
+                first = Some(incident);
+            } else {
+                contain_inline_owned_drop(incident);
+            }
+        }
+    }
+    first.map_or(Ok(()), Err)
+}
+
 impl ResidentTraceRetirement {
     pub(crate) fn empty() -> Self {
         Self {
@@ -520,9 +536,7 @@ impl ResidentTraceRetirement {
                 self.port_sources.map_or(Ok(()), |sources| sources.retire())
             }))
             .chain(std::iter::once_with(|| {
-                self.send_source.map_or(Ok(()), |sources| {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(sources)))
-                })
+                self.send_source.map_or(Ok(()), retire_native_send_sources)
             }))
             .chain(std::iter::once_with(|| {
                 self.detach_cancellation
@@ -617,9 +631,7 @@ impl ResidentCodeMutationRetirement {
             Self::SendDelivery(delivery) => {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(delivery)))
             }
-            Self::SendSource(source) => {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)))
-            }
+            Self::SendSource(source) => retire_native_send_sources(source),
             Self::DetachCancellation(cancellation) => cancellation.retire(),
             Self::OwnedTracePatternState(OwnedTracePatternStateRetirement::Holder(owner)) => {
                 owner.retire()

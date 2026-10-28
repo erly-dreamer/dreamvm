@@ -1810,6 +1810,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         })
     }
 
+    fn retire_unpublished_taskful_native_source(
+        &mut self,
+        task: &mut crate::Task,
+        request: dreamvm_process::ResidentSendSourceDetachRequest,
+    ) -> Result<(), ()> {
+        let mut sources = Vec::new();
+        sources.try_reserve_exact(1).map_err(|_| ())?;
+        let source = self
+            .process_mut()
+            .take_resident_send_source_detach(request)?;
+        sources.push(source.into_retirement());
+        task.interp.retain_resident_code_mutation_retirement(
+            dreamvm_interp::ResidentCodeMutationRetirement::SendSource(sources),
+        );
+        Ok(())
+    }
+
     #[inline(never)]
     fn prepare_running_selected_send_native_detaching(
         &mut self,
@@ -1891,6 +1908,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 PendingResidentSend::NativeDetaching { preflight },
             )),
             Err(_) => {
+                if self
+                    .retire_unpublished_taskful_native_source(task, request)
+                    .is_err()
+                {
+                    return Err(RunningResidentSendSettlement::Retry(
+                        PendingResidentSend::NativeDetaching { preflight },
+                    ));
+                }
+                preflight.completion.take_native_source_detach();
                 let failure = self.abort_selected_send_completion(
                     task,
                     &mut preflight.completion,
@@ -2351,6 +2377,29 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 );
                 let request = match started {
                     Ok(Ok(request)) => request,
+                    Ok(Err(failure)) if !failure.failure.is_allocation_retry() => {
+                        let reason = self.abort_selected_send_completion(
+                            task,
+                            &mut completion,
+                            Failure::Detach,
+                        );
+                        Self::retain_failed_native_build(
+                            task,
+                            Some(crate::task::PendingNativeResidentSendSource::Owned(
+                                failure.source,
+                            )),
+                            crate::task::PendingNativeBuildPurpose::Send {
+                                destination,
+                                trace_target,
+                                seq_trace_receiver,
+                                operation,
+                                routes,
+                                ordinary,
+                                completion,
+                            },
+                        );
+                        return Err(RunningResidentSendSettlement::Fatal(reason));
+                    }
                     Ok(Err(failure)) => {
                         return Err(RunningResidentSendSettlement::Retry(
                             PendingResidentSend::NativePreparing {
@@ -6166,6 +6215,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &mut postpublication_containment.terminal.holder_drop_panic,
                 );
             }
+            #[cfg(feature = "test-observability")]
+            if crate::effect_counters::take_native_lookup_pause(false) {
+                return RunningResidentSendSettlement::Retry(
+                    crate::task::PendingResidentSend::Prepared {
+                        admission: PreparedSelectedSendAdmission::retain_for_retry(
+                            retained_admission,
+                            postpublication_containment,
+                        ),
+                        completion,
+                        ordinary: Default::default(),
+                        seq_trace,
+                        payload,
+                    },
+                );
+            }
             let previous = self
                 .process_mut()
                 .with_resident_send_source_detach_mut(request, |session| {
@@ -6214,6 +6278,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     retain_first_panic(
                         Err(incident),
                         &mut postpublication_containment.terminal.holder_drop_panic,
+                    );
+                }
+                #[cfg(feature = "test-observability")]
+                if crate::effect_counters::take_native_lookup_pause(true) {
+                    return RunningResidentSendSettlement::Retry(
+                        crate::task::PendingResidentSend::Prepared {
+                            admission: PreparedSelectedSendAdmission::retain_for_retry(
+                                retained_admission,
+                                postpublication_containment,
+                            ),
+                            completion,
+                            ordinary: Default::default(),
+                            seq_trace,
+                            payload,
+                        },
                     );
                 }
             } else {
