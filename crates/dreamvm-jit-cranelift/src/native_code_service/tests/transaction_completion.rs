@@ -44,7 +44,7 @@ fn parked_server_reenters_at_original_receive_successor() {
             .expect("server loop source plan");
         for site in plan.sites() {
             if matches!(
-                server.instructions[site.source.offset.index()],
+                &server.instructions[site.source.offset.index()],
                 dreamvm_ir::Instruction::LoopRec { .. }
             ) {
                 let successor = dreamvm_ir::InstructionSource {
