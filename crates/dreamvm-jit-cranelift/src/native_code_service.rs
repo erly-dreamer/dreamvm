@@ -476,11 +476,20 @@ impl OutcomeReceipt {
 struct AdmissionIdentity {
     source: RawBeamSha256,
     integer_head: Option<(usize, u32)>,
-    #[cfg(feature = "scoped-term-control-jit")]
+    #[cfg(any(
+        feature = "scoped-term-control-jit",
+        feature = "scoped-transaction-jit"
+    ))]
     canonical: Option<ArtifactKeyDigest>,
-    #[cfg(feature = "scoped-term-control-jit")]
+    #[cfg(any(
+        feature = "scoped-term-control-jit",
+        feature = "scoped-transaction-jit"
+    ))]
     term_head: Option<(usize, u32)>,
-    #[cfg(feature = "scoped-term-control-jit")]
+    #[cfg(any(
+        feature = "scoped-term-control-jit",
+        feature = "scoped-transaction-jit"
+    ))]
     product: Option<dreamvm_native_code::NativeExecutionProduct>,
 }
 impl AdmissionIdentity {
@@ -494,11 +503,20 @@ impl AdmissionIdentity {
         Self {
             source,
             integer_head: None,
-            #[cfg(feature = "scoped-term-control-jit")]
+            #[cfg(any(
+                feature = "scoped-term-control-jit",
+                feature = "scoped-transaction-jit"
+            ))]
             canonical: None,
-            #[cfg(feature = "scoped-term-control-jit")]
+            #[cfg(any(
+                feature = "scoped-term-control-jit",
+                feature = "scoped-transaction-jit"
+            ))]
             term_head: None,
-            #[cfg(feature = "scoped-term-control-jit")]
+            #[cfg(any(
+                feature = "scoped-term-control-jit",
+                feature = "scoped-transaction-jit"
+            ))]
             product: None,
         }
     }
@@ -913,7 +931,10 @@ struct StoreState {
     free_outcome_slots: Vec<usize>,
     source_index: HashMap<AdmissionIdentity, usize>,
     artifact_index: HashMap<ArtifactKeyDigest, usize>,
-    #[cfg(feature = "scoped-term-control-jit")]
+    #[cfg(any(
+        feature = "scoped-term-control-jit",
+        feature = "scoped-transaction-jit"
+    ))]
     occupied_term_entries: usize,
     initial_source_index_capacity: usize,
     initial_artifact_index_capacity: usize,
@@ -979,7 +1000,10 @@ impl StoreState {
             free_outcome_slots,
             source_index,
             artifact_index,
-            #[cfg(feature = "scoped-term-control-jit")]
+            #[cfg(any(
+                feature = "scoped-term-control-jit",
+                feature = "scoped-transaction-jit"
+            ))]
             occupied_term_entries: 0,
             initial_source_index_capacity,
             initial_artifact_index_capacity,
@@ -1070,7 +1094,10 @@ impl StoreState {
         )
     }
 
-    #[cfg(feature = "scoped-term-control-jit")]
+    #[cfg(any(
+        feature = "scoped-term-control-jit",
+        feature = "scoped-transaction-jit"
+    ))]
     fn find_product_head(
         &self,
         source: RawBeamSha256,
@@ -1154,7 +1181,10 @@ impl StoreState {
         let entry = self.entries[slot]
             .take()
             .expect("indexed entry slot remains populated");
-        #[cfg(feature = "scoped-term-control-jit")]
+        #[cfg(any(
+            feature = "scoped-term-control-jit",
+            feature = "scoped-transaction-jit"
+        ))]
         if entry.identity.term_head.is_some() {
             self.occupied_term_entries = self
                 .occupied_term_entries
@@ -1262,7 +1292,10 @@ impl StoreState {
                 outcome_slot,
             },
         });
-        #[cfg(feature = "scoped-term-control-jit")]
+        #[cfg(any(
+            feature = "scoped-term-control-jit",
+            feature = "scoped-transaction-jit"
+        ))]
         if identity.term_head.is_some() {
             self.occupied_term_entries = self
                 .occupied_term_entries
@@ -1355,7 +1388,10 @@ impl StoreState {
         if product.source != source {
             return Err(NativeTextTerminal::InvalidSourceIdentity);
         }
-        #[cfg(feature = "scoped-term-control-jit")]
+        #[cfg(any(
+            feature = "scoped-term-control-jit",
+            feature = "scoped-transaction-jit"
+        ))]
         if self
             .entry(index)
             .identity
@@ -1566,9 +1602,15 @@ impl StoreState {
     }
 
     fn finish_close(&mut self) {
-        #[cfg(feature = "scoped-term-control-jit")]
+        #[cfg(any(
+            feature = "scoped-term-control-jit",
+            feature = "scoped-transaction-jit"
+        ))]
         let term_entries_drained = self.occupied_term_entries == 0;
-        #[cfg(not(feature = "scoped-term-control-jit"))]
+        #[cfg(not(any(
+            feature = "scoped-term-control-jit",
+            feature = "scoped-transaction-jit"
+        )))]
         let term_entries_drained = true;
         if self.lifecycle == ServiceLifecycle::Closing
             && self.source_index.is_empty()
@@ -2009,6 +2051,11 @@ enum WorkerBuild {
         source: RawBeamSha256,
         prepared: crate::compiler::term_text_provider::PreparedTermTextArtifactBuild,
     },
+    #[cfg(feature = "scoped-transaction-jit")]
+    TransactionProduction {
+        source: RawBeamSha256,
+        prepared: crate::compiler::transaction_text_provider::PreparedTransactionTextArtifactBuild,
+    },
     #[cfg(test)]
     Test(TestBuild),
 }
@@ -2362,6 +2409,55 @@ impl NativeCodeService {
         state.term_entry_ready(index, module, entry_ip, arity)
     }
 
+    #[cfg(feature = "scoped-transaction-jit")]
+    fn request_transaction_head(
+        &self,
+        module: &DreamModule,
+        entry_ip: usize,
+        arity: u32,
+        bifs: &BifTable,
+        declaration: VmNativeTextPrebuildDeclaration,
+    ) -> NativeTextRequest {
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            return self.inner.reject_invalid_source();
+        };
+        {
+            let mut state = lock(&self.inner.state);
+            let existing = state
+                .find_product_head(
+                    source,
+                    entry_ip,
+                    arity,
+                    dreamvm_native_code::NativeExecutionProduct::ScopedTransactionAbi35,
+                )
+                .map(|index| state.entry(index).identity);
+            if let Some(identity) = existing
+                && let Some(request) = self.inner.join_identity_locked(&mut state, identity)
+            {
+                increment_counter!(state.counters, requests);
+                return request;
+            }
+            if state.lifecycle != ServiceLifecycle::Open {
+                return NativeTextRequest::Bypass(NativeTextTerminal::StoreClosed);
+            }
+        }
+        let Some(head) = module.function_at_ip(entry_ip) else {
+            return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
+        };
+        if head.arity != arity || module.label_offsets.get(&head.entry) != Some(&entry_ip) {
+            return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
+        }
+        let prepared = match crate::compiler::transaction_text_provider::PreparedTransactionTextArtifactBuild::prepare(module, head, bifs, self.inner.plan.runtime().clone()) {
+            Ok(prepared) => prepared,
+            Err(_) => return NativeTextRequest::Bypass(NativeTextTerminal::BackendRejected),
+        };
+        self.submit(
+            source,
+            declaration,
+            WorkerBuild::TransactionProduction { source, prepared },
+        )
+    }
+
     fn submit(
         &self,
         source: RawBeamSha256,
@@ -2382,6 +2478,14 @@ impl NativeCodeService {
                 canonical: Some(prepared.key().digest()),
                 term_head: Some(prepared.entry_shape()),
                 product: Some(dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30),
+            },
+            #[cfg(feature = "scoped-transaction-jit")]
+            WorkerBuild::TransactionProduction { prepared, .. } => AdmissionIdentity {
+                source,
+                integer_head: None,
+                canonical: Some(prepared.key().digest()),
+                term_head: Some(prepared.entry_shape()),
+                product: Some(dreamvm_native_code::NativeExecutionProduct::ScopedTransactionAbi35),
             },
             _ => AdmissionIdentity::integer(source),
         };
@@ -2908,7 +3012,7 @@ impl NativeCodeService {
             if state.lifecycle != ServiceLifecycle::Open {
                 return Err(Error::Closed);
             }
-            #[cfg(feature = "scoped-term-control-jit")]
+            #[cfg(any(feature = "scoped-term-control-jit", feature = "scoped-transaction-jit"))]
             let index = match product {
                 Some(product) => {
                     if product
@@ -2943,7 +3047,10 @@ impl NativeCodeService {
                 }
             }
             .ok_or(Error::Unavailable)?;
-            #[cfg(not(feature = "scoped-term-control-jit"))]
+            #[cfg(not(any(
+                feature = "scoped-term-control-jit",
+                feature = "scoped-transaction-jit"
+            )))]
             let index = {
                 let _ = product;
                 head.and_then(|(ip, arity)| state.find_integer_head(source, ip, arity))
@@ -3388,6 +3495,32 @@ fn build_product(
                 &key,
                 emitted.artifact,
                 SelectedPacket::Term(emitted.packet),
+                0,
+                None,
+            )
+        }
+        #[cfg(feature = "scoped-transaction-jit")]
+        WorkerBuild::TransactionProduction { source, prepared } => {
+            let inner = inner.upgrade().ok_or(NativeTextTerminal::StoreClosed)?;
+            let key = prepared.key().clone();
+            if key.beam() != source {
+                return Err(NativeTextTerminal::InvalidSourceIdentity);
+            }
+            let max = usize::try_from(declaration.object_bytes().get()).map_err(|_| {
+                NativeTextTerminal::Capacity(VmNativeTextBudgetDimension::ObjectBytes)
+            })?;
+            let emitted = prepared
+                .emit(max)
+                .map_err(|_| NativeTextTerminal::BackendRejected)?;
+            finish_selected_product(
+                &inner,
+                source,
+                &key,
+                emitted.artifact,
+                SelectedPacket::Transaction {
+                    plan: emitted.plan,
+                    costs: emitted.costs,
+                },
                 0,
                 None,
             )

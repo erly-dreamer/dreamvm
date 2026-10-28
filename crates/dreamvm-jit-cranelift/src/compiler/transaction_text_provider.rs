@@ -35,6 +35,20 @@ pub(crate) struct PreparedTransactionTextArtifactBuild {
 }
 
 impl PreparedTransactionTextArtifactBuild {
+    pub(crate) fn key(&self) -> &PersistentArtifactKey {
+        &self.key
+    }
+
+    pub(crate) fn entry_shape(&self) -> (usize, u32) {
+        (
+            self.plan.sites()[self.plan.entry() as usize]
+                .source
+                .offset
+                .index(),
+            self.plan.execution().function.arity,
+        )
+    }
+
     pub(crate) fn prepare(
         module: &DreamModule,
         head: &FunctionIr,
