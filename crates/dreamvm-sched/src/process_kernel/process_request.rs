@@ -1124,13 +1124,50 @@ impl ProcessKernel {
                     Some(Materialization::Send(Send::NativeUnprepared { completion, .. }
                         | Send::NativePreparing { completion, .. } | Send::Prepared { completion, .. })) =>
                             matches!(completion, Completion::NativeRequest { reference: actual, .. } if actual == reference),
-                    Some(Materialization::Send(Send::SourcesPrepared { preflight, .. })) =>
+                    Some(Materialization::Send(Send::SourcesPrepared { preflight, .. }
+                        | Send::NativeDetaching { preflight }
+                        | Send::NativePaidProgress { preflight, .. })) =>
                             matches!(&preflight.completion, Completion::NativeRequest { reference: actual, .. } if actual == reference),
                     _ => false,
                 };
                 if matches { task.pending_resident_materialization.take() } else { None }
             }).flatten();
             if let Some(crate::task::PendingResidentMaterialization::Send(pending)) = pending {
+                use crate::task::PendingResidentSend as Send;
+                let detach = match &pending {
+                    Send::NativeUnprepared { completion, .. }
+                    | Send::NativePreparing { completion, .. }
+                    | Send::Prepared { completion, .. } => completion.native_source_detach(),
+                    Send::SourcesPrepared { preflight, .. }
+                    | Send::NativeDetaching { preflight }
+                    | Send::NativePaidProgress { preflight, .. } => {
+                        preflight.completion.native_source_detach()
+                    }
+                    _ => None,
+                };
+                if let Some(detach) = detach {
+                    let session = self
+                        .with_resident_mut(caller, |process| {
+                            process.take_resident_send_source_detach(detach).ok()
+                        })
+                        .flatten();
+                    let Some(session) = session else {
+                        self.with_beam_task_mut(caller, |task| {
+                            assert!(
+                                task.pending_resident_materialization
+                                    .replace(crate::task::PendingResidentMaterialization::Send(
+                                        pending
+                                    ),)
+                                    .is_none()
+                            );
+                        })
+                        .expect("the original task retains the refused send");
+                        return false;
+                    };
+                    if let Err(incident) = session.into_retirement().retire() {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                }
                 if let Some(incident) = pending.retire_with_incident() {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
@@ -1749,7 +1786,8 @@ impl ProcessKernel {
                                             source.restore()
                                         ),
                                         completion: PendingResidentSendCompletion::NativeRequest {
-                                            reference, source_detach: None
+                                            reference,
+                                            source_detach: None
                                         },
                                     }
                                 ))

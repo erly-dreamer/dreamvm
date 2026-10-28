@@ -268,6 +268,10 @@ Receiver mode is captured at admission and remains the allocation policy for
 that message even after a later mode change. Trace copies do not alter the payload receipt.
 Final literal claims live only through the nonyielding publication boundary,
 and a changed literal admission retains the source for owning preparation.
+Taskful Fiber sends and their native request and mailbox-await continuations
+retain the same Process-owned source across bounded detachment, final lookup
+and copy settlement. Canceling an unpublished request withdraws that source
+and retires its owners after the resident lease.
 
 An Action or wake is a prompt to service the exact resident, not permission to
 run bytecode. General Service owns ordered signal folding and retained trace,

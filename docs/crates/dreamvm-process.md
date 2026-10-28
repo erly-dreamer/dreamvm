@@ -63,8 +63,10 @@ same-pid execution across Rust and BEAM, and the
 [mailbox design](../design/process/process-home-mailbox.md) owns native receive.
 Native mailbox and send detachment advance under the caller's bounded service
 allowance, retain the selected source across turns and report physical work even
-on refusal. Signal folding still revalidates the selected mailbox entry before
-each turn.
+on refusal. Running native sends keep their source in the Process through exact
+destination acceptance and copy settlement. Cancellation strips its root and
+continuation authority before retiring its remaining owners outside the lease.
+Signal folding still revalidates the selected mailbox entry before each turn.
 
 ## PID lifecycle and transfer
 

@@ -1670,6 +1670,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     if !crate::root_inventory::cohort_detach_allocation_failure(&error) =>
                 {
                     let sources = paid.restore(roles);
+                    if self
+                        .retire_unpublished_taskful_native_source(task, request)
+                        .is_err()
+                    {
+                        return Err(RunningResidentSendSettlement::Retry(
+                            PendingResidentSend::SourcesPrepared {
+                                preflight,
+                                sources,
+                                retirement_incident,
+                            },
+                        ));
+                    }
+                    let mut preflight = preflight;
+                    preflight.completion.take_native_source_detach();
+                    let failure = self.abort_selected_send_completion(
+                        task,
+                        &mut preflight.completion,
+                        Failure::Detach,
+                    );
                     task.pending_resident_materialization.set(Some(
                         crate::task::PendingResidentMaterialization::Send(
                             PendingResidentSend::SourcesPrepared {
@@ -1679,7 +1698,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             },
                         ),
                     ));
-                    return Err(RunningResidentSendSettlement::Fatal(Failure::Detach));
+                    return Err(RunningResidentSendSettlement::Fatal(failure));
                 }
                 _ => {
                     return Err(RunningResidentSendSettlement::Retry(
@@ -1742,19 +1761,45 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let seq_trace = match seq_trace {
             Ok(trace) => trace,
             Err(failure) => {
-                let (interp, original) =
-                    (&mut task.interp, &mut task.pending_resident_materialization);
                 let Some(crate::task::PendingResidentMaterialization::Send(
-                    PendingResidentSend::SourcesPrepared { preflight, .. },
-                )) = original.as_mut()
+                    PendingResidentSend::SourcesPrepared {
+                        mut preflight,
+                        sources,
+                        retirement_incident,
+                    },
+                )) = task.pending_resident_materialization.take()
                 else {
                     unreachable!("failed preparation retains its exact original Task owner");
                 };
+                if let Some(request) = preflight.completion.native_source_detach() {
+                    if self
+                        .retire_unpublished_taskful_native_source(task, request)
+                        .is_err()
+                    {
+                        return Err(RunningResidentSendSettlement::Retry(
+                            PendingResidentSend::SourcesPrepared {
+                                preflight,
+                                sources,
+                                retirement_incident,
+                            },
+                        ));
+                    }
+                    preflight.completion.take_native_source_detach();
+                }
                 let failure = self.abort_selected_send_completion_on_interp(
-                    interp,
+                    &mut task.interp,
                     &mut preflight.completion,
                     failure,
                 );
+                task.pending_resident_materialization.set(Some(
+                    crate::task::PendingResidentMaterialization::Send(
+                        PendingResidentSend::SourcesPrepared {
+                            preflight,
+                            sources,
+                            retirement_incident,
+                        },
+                    ),
+                ));
                 return Err(RunningResidentSendSettlement::Fatal(failure));
             }
         };
@@ -2090,21 +2135,37 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             Ok(Ok(Some((_, None)))) => unreachable!(),
             Ok(Err((error, roles))) => {
-                let pending = PendingResidentSend::SourcesPrepared {
-                    preflight,
-                    sources: sources.restore(roles),
-                    retirement_incident,
-                };
-                if crate::root_inventory::cohort_detach_allocation_failure(&error) {
-                    Err(RunningResidentSendSettlement::Retry(pending))
-                } else {
-                    task.pending_resident_materialization.set(Some(
-                        crate::task::PendingResidentMaterialization::Send(pending),
+                let sources = sources.restore(roles);
+                if crate::root_inventory::cohort_detach_allocation_failure(&error)
+                    || self
+                        .retire_unpublished_taskful_native_source(task, request)
+                        .is_err()
+                {
+                    return Err(RunningResidentSendSettlement::Retry(
+                        PendingResidentSend::SourcesPrepared {
+                            preflight,
+                            sources,
+                            retirement_incident,
+                        },
                     ));
-                    Err(RunningResidentSendSettlement::Fatal(
-                        dreamvm_interp::SelectedSendFailure::Detach,
-                    ))
                 }
+                let mut preflight = preflight;
+                preflight.completion.take_native_source_detach();
+                let failure = self.abort_selected_send_completion(
+                    task,
+                    &mut preflight.completion,
+                    dreamvm_interp::SelectedSendFailure::Detach,
+                );
+                task.pending_resident_materialization.set(Some(
+                    crate::task::PendingResidentMaterialization::Send(
+                        PendingResidentSend::SourcesPrepared {
+                            preflight,
+                            sources,
+                            retirement_incident,
+                        },
+                    ),
+                ));
+                Err(RunningResidentSendSettlement::Fatal(failure))
             }
         }
     }

@@ -16714,6 +16714,16 @@ impl Scheduler {
 
         if self
             .kernel
+            .with_beam_task(pid, crate::Task::has_pending_fiber_slot_work)
+            .unwrap_or(false)
+        {
+            // The running Task still owns the issued effect. A service wake
+            // cannot resume the Fiber until that Task publishes its outcome.
+            return;
+        }
+
+        if self
+            .kernel
             .with_resident(pid, |process| {
                 matches!(
                     process.fiber_park(),
