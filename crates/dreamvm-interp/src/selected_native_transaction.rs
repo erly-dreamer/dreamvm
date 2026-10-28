@@ -7,8 +7,39 @@ use dreamvm_native_statepoint::TransactionFrontier as Frontier;
 #[derive(Debug)]
 pub struct NativeTransactionEntryRequest {
     source: Option<dreamvm_ir::InstructionSource>,
-    call_ip: usize,
+    origin: NativeTransactionEntryOrigin,
     steps: u32,
+}
+
+/// Original handoff that permits this one transaction entry attempt.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeTransactionEntryOrigin {
+    /// Canonical callee entry and its call postlude have completed.
+    InitialHead,
+    /// A hinted original return frame restored this caller.
+    Returning { call_ip: usize },
+}
+
+/// Original terminal control after a transaction lender ends.
+#[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the original pending request leaves the lender without allocation"
+)]
+pub enum NativeTransactionOutput {
+    /// Normal termination retains its result in canonical X0.
+    Finished,
+    /// Original pending or terminal interpreter request.
+    Pending(InterpError),
+}
+
+impl ProcessImpl {
+    /// Read the normal terminal from the original canonical X0 root.
+    #[doc(hidden)]
+    pub fn native_transaction_terminal_word(&self) -> ProcessWord {
+        self.x_regs[0]
+    }
 }
 
 impl NativeTransactionEntryRequest {
@@ -17,9 +48,17 @@ impl NativeTransactionEntryRequest {
         self.source
     }
 
-    /// Original returning-call coordinate in the same function.
-    pub fn call_ip(&self) -> usize {
-        self.call_ip
+    /// Distinguish a real callee head from a restored returning call.
+    pub fn origin(&self) -> NativeTransactionEntryOrigin {
+        self.origin
+    }
+
+    /// Original returning-call coordinate, when this is a return offer.
+    pub fn call_ip(&self) -> Option<usize> {
+        match self.origin {
+            NativeTransactionEntryOrigin::InitialHead => None,
+            NativeTransactionEntryOrigin::Returning { call_ip } => Some(call_ip),
+        }
     }
 
     /// Source steps already charged in this slot.
@@ -71,38 +110,47 @@ impl Dispatcher<'_, '_, '_> {
     /// Withdraw the one-shot offer after the original return postlude.
     /// The offer is usable only with this still-borrowed Dispatcher.
     #[doc(hidden)]
-    pub fn take_native_transaction_return_request(
+    pub fn take_native_transaction_entry_request(
         &mut self,
     ) -> Option<NativeTransactionEntryRequest> {
-        let call_ip = self.transaction_return_hint.take()?;
+        let hint = self.transaction_entry_hint.take()?;
         let resume_ip = self.process.ip;
-        if call_ip.checked_add(1) != Some(resume_ip) {
-            return None;
-        }
-        let call = self.cur_module.instructions.get(call_ip)?;
-        if !matches!(
-            call,
-            Instruction::Call { .. }
-                | Instruction::CallExt { .. }
-                | Instruction::CallFun { .. }
-                | Instruction::CallFun2 { .. }
-        ) {
-            return None;
-        }
-        let caller = self.cur_module.function_at_ip(call_ip)?;
         let resume = self.cur_module.function_at_ip(resume_ip)?;
-        if caller.entry != resume.entry {
-            return None;
-        }
+        let origin = match hint {
+            NativeTransactionEntryHint::Head { ip } if ip == resume_ip => {
+                NativeTransactionEntryOrigin::InitialHead
+            }
+            NativeTransactionEntryHint::Return { call_ip } => {
+                if call_ip.checked_add(1) != Some(resume_ip) {
+                    return None;
+                }
+                let call = self.cur_module.instructions.get(call_ip)?;
+                if !matches!(
+                    call,
+                    Instruction::Call { .. }
+                        | Instruction::CallExt { .. }
+                        | Instruction::CallFun { .. }
+                        | Instruction::CallFun2 { .. }
+                ) || self
+                    .cur_module
+                    .function_at_ip(call_ip)
+                    .is_none_or(|caller| caller.entry != resume.entry)
+                {
+                    return None;
+                }
+                NativeTransactionEntryOrigin::Returning { call_ip }
+            }
+            _ => return None,
+        };
         Some(NativeTransactionEntryRequest {
             source: Some(dreamvm_ir::InstructionSource {
                 function: dreamvm_ir::FunctionSourceIdentity {
                     module: self.cur_module.semantic_identity(),
-                    entry: caller.entry,
+                    entry: resume.entry,
                 },
                 offset: dreamvm_ir::InstructionOffset::new(resume_ip),
             }),
-            call_ip,
+            origin,
             steps: self.slot_steps,
         })
     }
@@ -113,8 +161,12 @@ impl Dispatcher<'_, '_, '_> {
 #[doc(hidden)]
 pub struct NativeTransactionInvocationScope<'scope, 'dispatch, 'ctx, 'term_scope, 'plan> {
     dispatcher: &'scope mut Dispatcher<'dispatch, 'ctx, 'term_scope>,
+    owner: ExecutionModuleDispatchBorrow,
     plan: &'plan dreamvm_native_statepoint::TransactionPlan,
     operations: &'plan [Option<NativeTransactionOperation>],
+    scalars: &'plan [Option<dreamvm_native_statepoint::TransactionScalarInterval>],
+    return_path: Option<&'plan dreamvm_native_statepoint::TransactionReturnPath>,
+    return_kinds: Option<&'plan [Option<dreamvm_native_statepoint::TransactionSiteKind>]>,
     epoch: &'scope std::sync::atomic::AtomicU64,
     observed_epoch: u64,
     ordinal: u32,
@@ -131,8 +183,12 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
     #[doc(hidden)]
     pub fn new(
         dispatcher: &'scope mut Dispatcher<'dispatch, 'ctx, 'term_scope>,
+        request: &NativeTransactionEntryRequest,
         plan: &'plan dreamvm_native_statepoint::TransactionPlan,
         operations: &'plan [Option<NativeTransactionOperation>],
+        scalars: &'plan [Option<dreamvm_native_statepoint::TransactionScalarInterval>],
+        return_path: Option<&'plan dreamvm_native_statepoint::TransactionReturnPath>,
+        return_kinds: Option<&'plan [Option<dreamvm_native_statepoint::TransactionSiteKind>]>,
         epoch: &'scope std::sync::atomic::AtomicU64,
         observed_epoch: u64,
         ordinal: u32,
@@ -150,21 +206,70 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
                 && ctx.term_context.is_some()
                 && ctx.lexical_semantics.is_some()
         });
+        let return_matches = match (return_path, return_kinds) {
+            (Some(path), Some(kinds)) if kinds.len() == plan.sites().len() => {
+                let (call, landing) = path.endpoints();
+                landing == ordinal
+                    && plan
+                        .sites()
+                        .get(call as usize)
+                        .is_some_and(|site| Some(site.source.offset.index()) == request.call_ip())
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        let initial = match return_path {
+            Some(path) => path.source_initialization(plan, ordinal),
+            None => plan
+                .sites()
+                .get(ordinal as usize)
+                .and_then(|site| site.initialized),
+        };
+        let initial_kind = match return_kinds {
+            Some(kinds) => kinds.get(ordinal as usize).copied().flatten(),
+            None => plan.sites().get(ordinal as usize).and_then(|site| {
+                (plan.source_entry(site.source) == Some(ordinal)).then_some(site.kind)
+            }),
+        };
         if operations.len() != plan.sites().len()
+            || scalars.len() != plan.sites().len()
+            || !return_matches
+            || (request.origin() == NativeTransactionEntryOrigin::InitialHead
+                && ordinal != plan.entry())
+            || initial_kind.is_none()
+            || (matches!(
+                initial_kind,
+                Some(dreamvm_native_statepoint::TransactionSiteKind::ConditionalCatchEnd)
+            ) && dispatcher.process.caught_exception_pending)
+            || request
+                .source()
+                .is_none_or(|source| plan.ordinal(source) != Some(ordinal))
+            || request.steps() != dispatcher.slot_steps
             || !core::ptr::eq(epoch, dispatcher.process.code_load_epoch().as_atomic())
             || epoch.load(std::sync::atomic::Ordering::Acquire) != observed_epoch
             || dispatcher.process.native_local_call.active.is_some()
             || dispatcher.process.gates.bits() != 0
             || !context_matches
-            || plan.execution().bind(&dispatcher.cur_module).is_err()
-            || !dispatcher.transaction_source_shape_is_current(plan, ordinal)
+            || initial.is_none_or(|initialized| {
+                !dispatcher.transaction_source_shape_matches(
+                    plan,
+                    ordinal,
+                    dispatcher.process.ip,
+                    initialized,
+                )
+            })
         {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
+        let owner = dispatcher.cur_module.owner().dispatch_borrow();
         Ok(Self {
             dispatcher,
+            owner,
             plan,
             operations,
+            scalars,
+            return_path,
+            return_kinds,
             epoch,
             observed_epoch,
             ordinal,
@@ -174,7 +279,61 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         })
     }
 
-    /// Read the exact Small inputs without charging or publishing the source.
+    fn source_kind(&self, ordinal: u32) -> Option<dreamvm_native_statepoint::TransactionSiteKind> {
+        match self.return_kinds {
+            Some(kinds) => kinds.get(ordinal as usize).copied().flatten(),
+            None => {
+                let site = self.plan.sites().get(ordinal as usize)?;
+                (self.plan.source_entry(site.source) == Some(ordinal)).then_some(site.kind)
+            }
+        }
+    }
+
+    fn source_qualifies(&self, ordinal: u32) -> bool {
+        self.source_qualifies_at(ordinal, self.dispatcher.process.ip)
+    }
+
+    fn source_qualifies_at(&self, ordinal: u32, ip: usize) -> bool {
+        if !self.owner.same_owner(self.dispatcher.cur_module.owner()) {
+            return false;
+        }
+        let Some(kind) = self.source_kind(ordinal) else {
+            return false;
+        };
+        if matches!(
+            kind,
+            dreamvm_native_statepoint::TransactionSiteKind::ConditionalCatchEnd
+        ) && self.dispatcher.process.caught_exception_pending
+        {
+            return false;
+        }
+        let initialized = match self.return_path {
+            Some(path) => path.source_initialization(self.plan, ordinal),
+            None => self
+                .plan
+                .sites()
+                .get(ordinal as usize)
+                .and_then(|site| site.initialized),
+        };
+        initialized.is_some_and(|initialized| {
+            self.dispatcher
+                .transaction_source_shape_matches(self.plan, ordinal, ip, initialized)
+        })
+    }
+
+    /// Whether the retained binding contains a scalar certificate here.
+    #[doc(hidden)]
+    pub fn can_prepare_scalar(&self, ordinal: u32) -> bool {
+        self.scalars
+            .get(ordinal as usize)
+            .is_some_and(Option::is_some)
+            && matches!(
+                self.source_kind(ordinal),
+                Some(dreamvm_native_statepoint::TransactionSiteKind::ArithmeticCandidate)
+            )
+    }
+
+    /// Read both Small inputs without charging or publishing the source.
     /// A non-Small or unavailable input stays on its original bytecode path.
     #[doc(hidden)]
     pub fn prepare_scalar(
@@ -188,22 +347,15 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             || self.terminal
             || self.panic.is_some()
             || self.ordinal != ordinal
-            || !self
-                .dispatcher
-                .transaction_source_shape_is_current(self.plan, ordinal)
+            || !self.source_qualifies(ordinal)
         {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
         if !self.dispatcher.selected_small_arithmetic_ready() {
             return Ok(None);
         }
-        let owner = self.dispatcher.cur_module.owner().dispatch_borrow();
-        let binding = self
-            .plan
-            .execution()
-            .bind(owner.module())
-            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
-        let Some(interval) = self.plan.scalar_interval(&binding, ordinal) else {
+        let owner = &self.owner;
+        let Some(interval) = self.scalars.get(ordinal as usize).copied().flatten() else {
             return Ok(None);
         };
         let site = self
@@ -211,7 +363,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             .sites()
             .get(ordinal as usize)
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
-        let bif = match binding.resolve_instruction(site.source) {
+        let bif = match owner.module().instructions.get(site.source.offset.index()) {
             Some(Instruction::Bif2 { bif, .. } | Instruction::GcBif2 { bif, .. }) => *bif,
             _ => return Err(NativeLocalCallEntryRefusal::Publication),
         };
@@ -264,23 +416,21 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             .plan
             .pure_prefix(ordinal)
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
-        let owner = self.dispatcher.cur_module.owner().dispatch_borrow();
-        let binding = self
-            .plan
-            .execution()
-            .bind(owner.module())
-            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        let owner = &self.owner;
         for site in prefix {
             if self.epoch.load(std::sync::atomic::Ordering::Acquire) != self.observed_epoch {
                 return Ok((ResultCode::Interrupt, self.ordinal));
             }
             if self.dispatcher.process.ip != site.source.offset.index()
                 || self.dispatcher.process.gates.bits() != 0
+                || !self.owner.same_owner(self.dispatcher.cur_module.owner())
             {
                 return Ok((ResultCode::BeforeSourceDeopt, self.ordinal));
             }
-            let instruction = binding
-                .resolve_instruction(site.source)
+            let instruction = owner
+                .module()
+                .instructions
+                .get(site.source.offset.index())
                 .ok_or(NativeLocalCallEntryRefusal::Publication)?;
             let destination_exists = |register: Register| match register {
                 Register::X(index) => usize::from(index) < self.dispatcher.process.x_regs.len(),
@@ -300,7 +450,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             }
             let cost = self.dispatcher.selected_instruction_cost(
                 instruction,
-                &owner,
+                owner,
                 site.source.offset.index(),
             );
             let before = self.dispatcher.process.fcalls;
@@ -318,7 +468,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             let mut fcalls = after;
             let result = match instruction {
                 Instruction::Move { src, dst } if matches!(src, Operand::Register(_)) => {
-                    self.dispatcher.op_move_local(src, dst, &owner, &mut ip)
+                    self.dispatcher.op_move_local(src, dst, owner, &mut ip)
                 }
                 Instruction::Swap { a, b } => {
                     self.dispatcher
@@ -392,15 +542,12 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         if self.prepare_scalar(ordinal)?.is_none() {
             return Ok((ResultCode::BeforeSourceDeopt, self.ordinal));
         }
-        let owner = self.dispatcher.cur_module.owner().dispatch_borrow();
-        let binding = self
-            .plan
-            .execution()
-            .bind(owner.module())
-            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        let owner = &self.owner;
         let interval = self
-            .plan
-            .scalar_interval(&binding, ordinal)
+            .scalars
+            .get(ordinal as usize)
+            .copied()
+            .flatten()
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
         let (success, end) = interval.successors();
         let site = self
@@ -416,8 +563,10 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         if site.source.offset.index().checked_add(1) != Some(successor.source.offset.index()) {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
-        let instruction = binding
-            .resolve_instruction(site.source)
+        let instruction = owner
+            .module()
+            .instructions
+            .get(site.source.offset.index())
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
         let gc_live = match instruction {
             Instruction::GcBif2 { live, .. } => Some(*live),
@@ -440,7 +589,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         };
         let cost = self.dispatcher.selected_instruction_cost(
             instruction,
-            &owner,
+            owner,
             site.source.offset.index(),
         );
         let before = self.dispatcher.process.fcalls;
@@ -500,6 +649,97 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         )
     }
 
+    /// Borrow the original code epoch used by this invocation.
+    #[doc(hidden)]
+    pub fn code_epoch(&self) -> &'scope std::sync::atomic::AtomicU64 {
+        self.epoch
+    }
+
+    /// Observe the original trace generation and debugger attachment gate.
+    #[doc(hidden)]
+    pub fn trace_observations(
+        &self,
+    ) -> Option<(
+        *const std::sync::atomic::AtomicU64,
+        u64,
+        *const std::sync::atomic::AtomicBool,
+    )> {
+        let vm = self.dispatcher.proc_ctx.as_deref()?.vm_registries?;
+        let generation = &vm.selected_trace_pattern_generation;
+        Some((
+            generation,
+            generation.load(std::sync::atomic::Ordering::Acquire),
+            vm.debugger_attachment_gate_ptr(),
+        ))
+    }
+
+    /// Publish control produced by the selected, fully verified invocation.
+    /// Generated Jump leaves reductions and paid phase unchanged.
+    ///
+    /// # Errors
+    /// Refuses a stale source, budget, frame or observer before mutation.
+    #[doc(hidden)]
+    pub fn sync_verified_control(
+        &mut self,
+        ordinal: u32,
+        reductions: i32,
+        steps: u32,
+        paid_phase: u32,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
+        let current_steps = self.dispatcher.slot_steps;
+        if self.escape.is_some()
+            || self.terminal
+            || self.panic.is_some()
+            || paid_phase != 0
+            || reductions != self.dispatcher.process.fcalls
+            || steps < current_steps
+            || (ordinal != self.ordinal && steps == current_steps)
+            || (self.dispatcher.preemptible
+                && LatencyPolicy::ALLOW_PREEMPTION
+                && steps >= SLOT_STEP_CAP)
+        {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        let site = self
+            .plan
+            .sites()
+            .get(ordinal as usize)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let ip = site.source.offset.index();
+        let cold_exit = self.source_kind(ordinal).is_none()
+            || matches!(
+                self.source_kind(ordinal),
+                Some(dreamvm_native_statepoint::TransactionSiteKind::ColdExit)
+            );
+        let original_source = self.owner.same_owner(self.dispatcher.cur_module.owner())
+            && site.source.function.module == self.dispatcher.cur_module.semantic_identity()
+            && site.source.function == self.plan.execution().source;
+        if !original_source || (!cold_exit && !self.source_qualifies_at(ordinal, ip)) {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        self.dispatcher.process.ip = ip;
+        self.dispatcher.slot_steps = steps;
+        self.ordinal = ordinal;
+        Ok(())
+    }
+
+    /// Retain a caught helper panic until the original lender has ended.
+    ///
+    /// # Errors
+    /// Returns the original payload if another panic is already retained.
+    #[doc(hidden)]
+    pub fn retain_framework_panic(
+        &mut self,
+        payload: Box<dyn core::any::Any + Send>,
+    ) -> Result<(), Box<dyn core::any::Any + Send>> {
+        if self.panic.is_some() {
+            return Err(payload);
+        }
+        self.dispatcher.transaction_entry_hint = None;
+        self.panic = Some(payload);
+        Ok(())
+    }
+
     /// Execute one bound original primitive and settle its canonical outcome.
     /// A caught panic remains in this scope until the Dispatcher loan ends.
     #[doc(hidden)]
@@ -515,7 +755,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         })) {
             Ok(result) => result,
             Err(incident) => {
-                self.dispatcher.transaction_return_hint = None;
+                self.dispatcher.transaction_entry_hint = None;
                 self.panic = Some(incident);
                 Ok((ResultCode::Panicked, self.ordinal))
             }
@@ -538,15 +778,11 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
         if let Some(value) = scalar_result {
-            let owner = self.dispatcher.cur_module.owner().dispatch_borrow();
-            let binding = self
-                .plan
-                .execution()
-                .bind(owner.module())
-                .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
             let interval = self
-                .plan
-                .scalar_interval(&binding, start)
+                .scalars
+                .get(start as usize)
+                .copied()
+                .flatten()
                 .ok_or(NativeLocalCallEntryRefusal::Publication)?;
             if interval.successors().1 != frontier {
                 return Err(NativeLocalCallEntryRefusal::Publication);
@@ -593,11 +829,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         if self.epoch.load(std::sync::atomic::Ordering::Acquire) != self.observed_epoch {
             return Ok((ResultCode::Interrupt, ordinal));
         }
-        if self.dispatcher.process.gates.bits() != 0
-            || !self
-                .dispatcher
-                .transaction_source_shape_is_current(self.plan, ordinal)
-        {
+        if self.dispatcher.process.gates.bits() != 0 || !self.source_qualifies(ordinal) {
             return Ok((ResultCode::BeforeSourceDeopt, ordinal));
         }
         let site = self
@@ -611,19 +843,25 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             .copied()
             .flatten()
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
-        let owner = self.dispatcher.cur_module.owner().dispatch_borrow();
-        let binding = self
-            .plan
-            .execution()
-            .bind(owner.module())
-            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
-        let instruction = binding
-            .resolve_instruction(site.source)
+        let owner = &self.owner;
+        let instruction = owner
+            .module()
+            .instructions
+            .get(site.source.offset.index())
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
-        let expected_frontier = match site.kind {
-            dreamvm_native_statepoint::TransactionSiteKind::Frontier(frontier) => Some(frontier),
-            dreamvm_native_statepoint::TransactionSiteKind::ArithmeticCandidate => {
-                self.plan.arithmetic_fallback(&binding, ordinal)
+        let expected_frontier = match self.source_kind(ordinal) {
+            Some(dreamvm_native_statepoint::TransactionSiteKind::Frontier(frontier)) => {
+                Some(frontier)
+            }
+            Some(dreamvm_native_statepoint::TransactionSiteKind::ConditionalCatchEnd) => {
+                Some(Frontier::CatchEnd)
+            }
+            Some(dreamvm_native_statepoint::TransactionSiteKind::ArithmeticCandidate) => {
+                match instruction {
+                    Instruction::Bif2 { .. } => Some(Frontier::Bif2),
+                    Instruction::GcBif2 { .. } => Some(Frontier::GcBif2),
+                    _ => None,
+                }
             }
             _ => None,
         };
@@ -632,7 +870,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         }
         let cost = self.dispatcher.selected_instruction_cost(
             instruction,
-            &owner,
+            owner,
             site.source.offset.index(),
         );
         let before = self.dispatcher.process.fcalls;
@@ -666,7 +904,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         let result = operation.invoke(
             self.dispatcher,
             instruction,
-            &owner,
+            owner,
             &mut ip,
             &mut fcalls,
             before,
@@ -686,7 +924,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         }
         self.dispatcher.slot_steps = steps;
         let outcome = self.dispatcher.finish_original_instruction(
-            result, &owner, ip, fcalls, before, cost, steps, false, false, false, None,
+            result, owner, ip, fcalls, before, cost, steps, false, false, false, None,
         );
         match outcome {
             Ok(DispatchInstructionOutcome::Continue {
@@ -695,7 +933,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             }) => {
                 self.dispatcher.process.ip = next_ip;
                 self.dispatcher.process.fcalls = next_fcalls;
-                if self.dispatcher.transaction_return_hint.is_some() {
+                if self.dispatcher.transaction_entry_hint.is_some() {
                     return Ok((ResultCode::Handoff, ordinal));
                 }
                 if !owner.same_owner(self.dispatcher.cur_module.owner()) {
@@ -717,12 +955,12 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
                 }
             }
             Ok(DispatchInstructionOutcome::Finished(_)) => {
-                self.dispatcher.transaction_return_hint = None;
+                self.dispatcher.transaction_entry_hint = None;
                 self.terminal = true;
                 Ok((ResultCode::Terminal, ordinal))
             }
             Err(error) => {
-                self.dispatcher.transaction_return_hint = None;
+                self.dispatcher.transaction_entry_hint = None;
                 self.escape = Some(error);
                 Ok((ResultCode::Pending, ordinal))
             }
@@ -734,13 +972,13 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
     pub fn into_output(
         self,
     ) -> (
-        Option<Result<ProcessWord, InterpError>>,
+        Option<NativeTransactionOutput>,
         Option<Box<dyn core::any::Any + Send>>,
     ) {
         let output = if self.terminal {
-            Some(Ok(self.dispatcher.process.x_regs[0]))
+            Some(NativeTransactionOutput::Finished)
         } else {
-            self.escape.map(Err)
+            self.escape.map(NativeTransactionOutput::Pending)
         };
         (output, self.panic)
     }
@@ -749,26 +987,24 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
 impl Dispatcher<'_, '_, '_> {
     /// Check the source-relative shape against the current canonical frame.
     /// An unprovable frame or handler keeps the original bytecode source.
-    fn transaction_source_shape_is_current(
+    fn transaction_source_shape_matches(
         &self,
         plan: &dreamvm_native_statepoint::TransactionPlan,
         ordinal: u32,
+        ip: usize,
+        initialized: dreamvm_native_statepoint::InitializedIntegerWords,
     ) -> bool {
         use dreamvm_ir::FrameState;
 
         let Some(site) = plan.sites().get(ordinal as usize) else {
             return false;
         };
-        let (Some(state), Some(initialized)) = (site.state, site.initialized) else {
+        let Some(state) = site.state else {
             return false;
         };
-        if plan.source_entry(site.source) != Some(ordinal)
-            || site.source.offset.index() != self.process.ip
+        if site.source.offset.index() != ip
             || site.source.function.module != self.cur_module.semantic_identity()
-            || self
-                .cur_module
-                .function_at_ip(self.process.ip)
-                .is_none_or(|function| function.entry != site.source.function.entry)
+            || site.source.function != plan.execution().source
             || self.process.catch_stack.len() != self.process.module_catch_stack.len()
         {
             return false;

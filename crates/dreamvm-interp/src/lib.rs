@@ -395,8 +395,8 @@ pub use selected_native_entry::{
 #[cfg(feature = "scoped-transaction-jit")]
 #[doc(hidden)]
 pub use selected_native_transaction::{
-    NativeTransactionEntryRequest, NativeTransactionInvocationScope, NativeTransactionOperation,
-    bind_native_transaction_operation,
+    NativeTransactionEntryOrigin, NativeTransactionEntryRequest, NativeTransactionInvocationScope,
+    NativeTransactionOperation, NativeTransactionOutput, bind_native_transaction_operation,
 };
 
 mod selected_atomic_load;
@@ -9224,6 +9224,12 @@ impl UndefinedFunctionEntryMode {
     }
 }
 
+#[cfg(feature = "scoped-transaction-jit")]
+enum NativeTransactionEntryHint {
+    Head { ip: usize },
+    Return { call_ip: usize },
+}
+
 /// One scheduler slot's worth of bytecode dispatch over a single process.
 ///
 /// Borrows the running `ProcessImpl`, the current module, the BIF table, and
@@ -9239,9 +9245,11 @@ pub struct Dispatcher<'a, 'ctx, 'term_scope> {
     /// Source instructions already dispatched in this retained scheduler slot.
     /// Updated only at a selected native-entry handoff or callback.
     slot_steps: u32,
-    /// A completed hinted frame, kept only through this Dispatcher's postlude.
+    /// A fresh entry offer, kept only through this Dispatcher's postlude.
     #[cfg(feature = "scoped-transaction-jit")]
-    transaction_return_hint: Option<usize>,
+    transaction_entry_hint: Option<NativeTransactionEntryHint>,
+    #[cfg(feature = "scoped-transaction-jit")]
+    transaction_entry_enabled: bool,
     /// One exact persistent-term holder may finish before a retained literal
     /// release's signal prefix. This per-slot proof never outlives Dispatcher.
     persistent_term_release_dependency: Option<core::num::NonZeroU64>,
@@ -9524,7 +9532,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             preemptible: true,
             slot_steps: 0,
             #[cfg(feature = "scoped-transaction-jit")]
-            transaction_return_hint: None,
+            transaction_entry_hint: None,
+            #[cfg(feature = "scoped-transaction-jit")]
+            transaction_entry_enabled: false,
             persistent_term_release_dependency: None,
             #[cfg(test)]
             test_inline_stateless_bif_invocations: 0,
@@ -9709,7 +9719,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         #[cfg(feature = "scoped-transaction-jit")]
         {
             // Any earlier owner/slot handoff consumes its one-shot offer.
-            self.transaction_return_hint = None;
+            self.transaction_entry_hint = None;
+            self.transaction_entry_enabled = allow_transaction_entry;
         }
         if self.retained_external_caller_requires_materialization() {
             return Err(self.request_retained_external_materialization(false));
@@ -10201,7 +10212,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     {
                         // This gated trace completion does not use the
                         // ordinary successful-instruction postlude below.
-                        self.transaction_return_hint = None;
+                        self.transaction_entry_hint = None;
                     }
                     ip = self.process.ip;
                     fcalls = self.process.fcalls;
@@ -10528,7 +10539,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             );
             #[cfg(feature = "scoped-transaction-jit")]
             if settled.is_err() {
-                self.transaction_return_hint = None;
+                self.transaction_entry_hint = None;
             }
             match settled? {
                 DispatchInstructionOutcome::Continue {
@@ -10538,16 +10549,16 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     ip = next_ip;
                     fcalls = next_fcalls;
                     #[cfg(feature = "scoped-transaction-jit")]
-                    if self.transaction_return_hint.is_some() {
+                    if self.transaction_entry_hint.is_some() {
                         if allow_transaction_entry {
                             self.process.ip = ip;
                             self.process.fcalls = fcalls;
                             self.slot_steps = steps;
-                            if let Some(request) = self.take_native_transaction_return_request() {
+                            if let Some(request) = self.take_native_transaction_entry_request() {
                                 return Err(InterpError::NativeTransactionEntryRequested(request));
                             }
                         } else {
-                            self.transaction_return_hint = None;
+                            self.transaction_entry_hint = None;
                         }
                     }
                     continue;
@@ -13510,7 +13521,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     /// Opcode helper for [`Instruction::Return`].
     fn op_return(&mut self) -> Result<DispatchStep, InterpError> {
         #[cfg(feature = "scoped-transaction-jit")]
-        let mut transaction_return_hint = None;
+        let mut transaction_entry_hint = None;
         if let Some(bank) = self
             .process
             .call_stack
@@ -13613,7 +13624,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 }
                 #[cfg(feature = "scoped-transaction-jit")]
                 if frame.transaction_caller {
-                    transaction_return_hint = frame.return_ip.checked_sub(1);
+                    transaction_entry_hint = frame
+                        .return_ip
+                        .checked_sub(1)
+                        .map(|call_ip| NativeTransactionEntryHint::Return { call_ip });
                 }
                 // Per-Return trace (companion to `tail_return`). The tail trace
                 // fires from `tail_return_step` (BIF-tail-pop, call_ext_only
@@ -13714,7 +13728,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
         #[cfg(feature = "scoped-transaction-jit")]
         {
-            self.transaction_return_hint = transaction_return_hint;
+            self.transaction_entry_hint = transaction_entry_hint;
         }
         Ok(DispatchStep::Continue)
     }

@@ -1825,6 +1825,10 @@ fn selected_native_step_from_outcome(
         crate::SelectedNativeOutcome::Pending(error) => {
             crate::process_kernel::NativeStepOutcome::Pending(error)
         }
+        #[cfg(feature = "scoped-transaction-jit")]
+        crate::SelectedNativeOutcome::TransactionFinished => {
+            crate::process_kernel::NativeStepOutcome::TransactionFinished
+        }
         crate::SelectedNativeOutcome::FrameworkPanic { payload, displaced } => {
             crate::process_kernel::NativeStepOutcome::FrameworkPanic { payload, displaced }
         }
@@ -8359,6 +8363,19 @@ impl Scheduler {
                             active_kernel.install_running_resident_transaction_failure(
                                 task,
                                 &mut heap_scope,
+                            );
+                        }
+                        #[cfg(feature = "scoped-transaction-jit")]
+                        if matches!(
+                            native_settlement,
+                            Some(crate::process_kernel::NativeStepOutcome::TransactionFinished)
+                        ) {
+                            native_settlement.take();
+                            break (
+                                Ok(task.interp.native_transaction_terminal_word()),
+                                slot.take_default_message_wakes(),
+                                slot.take_default_signal_wakes(),
+                                Some(operand_materialization_elapsed),
                             );
                         }
                         if matches!(

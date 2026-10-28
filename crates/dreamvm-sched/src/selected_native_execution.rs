@@ -652,6 +652,9 @@ impl<'scope, 'heap, 'dispatch, 'ctx> SelectedNativeRunScope<'scope, 'heap, 'disp
         request: &dreamvm_interp::NativeTransactionEntryRequest,
         plan: &'plan dreamvm_native_statepoint::TransactionPlan,
         operations: &'plan [Option<dreamvm_interp::NativeTransactionOperation>],
+        scalars: &'plan [Option<dreamvm_native_statepoint::TransactionScalarInterval>],
+        return_path: Option<&'plan dreamvm_native_statepoint::TransactionReturnPath>,
+        return_kinds: Option<&'plan [Option<dreamvm_native_statepoint::TransactionSiteKind>]>,
         observed_epoch: u64,
         callback: impl for<'scope, 'dispatch, 'ctx, 'term_scope> FnOnce(
             dreamvm_interp::NativeTransactionInvocationScope<
@@ -675,8 +678,12 @@ impl<'scope, 'heap, 'dispatch, 'ctx> SelectedNativeRunScope<'scope, 'heap, 'disp
             SelectedNativeRunScopeSource::Dispatcher { dispatcher, .. } => {
                 let invocation = dreamvm_interp::NativeTransactionInvocationScope::new(
                     dispatcher,
+                    request,
                     plan,
                     operations,
+                    scalars,
+                    return_path,
+                    return_kinds,
                     self.epoch,
                     observed_epoch,
                     ordinal,
@@ -1085,6 +1092,9 @@ pub enum SelectedNativeOutcome {
     ContinueBytecode,
     /// Forward the original term-operation request to ordinary Task settlement.
     Pending(dreamvm_interp::InterpError),
+    /// Normal transaction termination remains rooted in canonical X0.
+    #[cfg(feature = "scoped-transaction-jit")]
+    TransactionFinished,
     /// Exact caught framework incident retires only after owner restoration.
     FrameworkPanic {
         payload: Box<dyn core::any::Any + Send>,

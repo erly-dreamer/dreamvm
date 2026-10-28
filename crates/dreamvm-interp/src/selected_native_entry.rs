@@ -126,6 +126,19 @@ pub trait NativeLocalCallEntryProbe: Send + Sync {
     ) -> bool {
         false
     }
+
+    /// Observe or nominate the distinct transaction product at its real head.
+    /// A cold or refused candidate returns false and leaves other products eligible.
+    #[cfg(feature = "scoped-transaction-jit")]
+    fn should_nominate_transaction(
+        &self,
+        _callable: &CallableGenerationLease,
+        _entry_ip: usize,
+        _arity: u32,
+        _bifs: &dreamvm_bif_erlang::BifTable,
+    ) -> bool {
+        false
+    }
 }
 
 /// Inert value carried by one selected bounded native slot.
@@ -2213,6 +2226,27 @@ impl Dispatcher<'_, '_, '_> {
             return Err(InterpError::Yielded {
                 resume_ip: target_ip,
             });
+        }
+        #[cfg(feature = "scoped-transaction-jit")]
+        if self.transaction_entry_enabled
+            && self.process.native_local_call.active.is_none()
+            && self.process.native_local_call.pending_external.is_none()
+            && let ExecutionModuleOwnerKind::Callable(callable) =
+                &self.cur_module.owner().record.kind
+            && !callable.module().is_coverage_instrumented()
+            && callable
+                .module()
+                .module()
+                .function_at_ip(target_ip)
+                .is_some_and(|function| function.arity == arity)
+            && let Some(probe) = self
+                .proc_ctx
+                .as_deref()
+                .and_then(|ctx| ctx.native_local_entry_probe)
+            && probe.should_nominate_transaction(callable, target_ip, arity, self.bif_table)
+        {
+            self.transaction_entry_hint = Some(NativeTransactionEntryHint::Head { ip: target_ip });
+            return Ok(DispatchStep::Continue);
         }
         let Some(entry) =
             self.prepare_native_local_call_entry(self.cur_module.owner(), arity, target_ip, kind)

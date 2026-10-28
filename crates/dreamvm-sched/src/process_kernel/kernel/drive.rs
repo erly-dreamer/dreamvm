@@ -118,6 +118,10 @@ impl ProcessKernel {
                     crate::SelectedNativeOutcome::Pending(error) => {
                         NativeStepOutcome::Pending(error)
                     }
+                    #[cfg(feature = "scoped-transaction-jit")]
+                    crate::SelectedNativeOutcome::TransactionFinished => {
+                        NativeStepOutcome::TransactionFinished
+                    }
                     crate::SelectedNativeOutcome::FrameworkPanic { payload, displaced } => {
                         NativeStepOutcome::FrameworkPanic { payload, displaced }
                     }

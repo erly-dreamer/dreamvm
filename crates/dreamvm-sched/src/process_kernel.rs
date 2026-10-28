@@ -2857,6 +2857,8 @@ pub(crate) struct DrivenBeam<R> {
 pub(crate) enum NativeStepOutcome {
     ContinueBytecode,
     Pending(dreamvm_interp::InterpError),
+    #[cfg(feature = "scoped-transaction-jit")]
+    TransactionFinished,
     FrameworkPanic {
         payload: Box<dyn core::any::Any + Send>,
         displaced: Option<dreamvm_interp::NativeTermControlResult>,
