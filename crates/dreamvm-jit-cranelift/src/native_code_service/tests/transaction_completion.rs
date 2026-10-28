@@ -122,7 +122,7 @@ fn parked_server_reenters_at_original_receive_successor() {
                 let value = dreamvm_etf::owned_to_etf(value).expect("request result");
                 assert!(matches!(
                     value,
-                    Term::SmallInteger(1024) | Term::Integer(1024)
+                    Term::Integer(1024)
                 ));
                 assert!(
                     confirmed_wake,
