@@ -653,6 +653,7 @@ pub(crate) mod transaction_observation {
     use dreamvm_native_code::TransactionOperationPhase;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
+    type ReturnEntries = BTreeMap<([u8; 32], usize, u32), u64>;
 
     #[derive(Clone, Copy, Debug, Default)]
     pub(crate) struct Counts {
@@ -680,7 +681,7 @@ pub(crate) mod transaction_observation {
         static COUNTS: RefCell<BTreeMap<[u8; 32], Counts>> = const { RefCell::new(BTreeMap::new()) };
         static COMPLETED_ENTRIES: RefCell<BTreeMap<([u8; 32], u32), u64>> = const { RefCell::new(BTreeMap::new()) };
         static SCHEDULED_ENTRIES: RefCell<BTreeMap<([u8; 32], u32), u64>> = const { RefCell::new(BTreeMap::new()) };
-        static RETURN_ENTRIES: RefCell<BTreeMap<([u8; 32], usize, u32), u64>> = const { RefCell::new(BTreeMap::new()) };
+        static RETURN_ENTRIES: RefCell<ReturnEntries> = const { RefCell::new(BTreeMap::new()) };
         static FRONTIER_PAUSE: RefCell<Option<FrontierPause>> = const { RefCell::new(None) };
         static FRONTIER_PANIC: RefCell<Option<FrontierPanic>> = const { RefCell::new(None) };
         static PENDING_PANIC: RefCell<Option<FrontierPanic>> = const { RefCell::new(None) };
@@ -830,7 +831,7 @@ pub(crate) mod transaction_observation {
             *counts.borrow_mut().entry((*plan, ordinal)).or_default() += 1;
         });
     }
-    pub(crate) fn return_entries() -> BTreeMap<([u8; 32], usize, u32), u64> {
+    pub(crate) fn return_entries() -> ReturnEntries {
         RETURN_ENTRIES.with(|counts| counts.borrow().clone())
     }
     pub(crate) fn return_entry(plan: &[u8; 32], call_ip: usize, ordinal: u32) {
