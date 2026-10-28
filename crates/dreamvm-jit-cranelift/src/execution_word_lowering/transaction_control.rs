@@ -89,3 +89,170 @@ impl TransactionSourceCosts {
         self.debits.get(ordinal as usize).copied()
     }
 }
+
+/// Lower canonical operation frontiers into a closed local-thunk CFG.
+///
+/// Sources without a sealed scalar interval still exit before their original
+/// instruction. This intermediate draft is not sufficient for activation.
+pub(crate) fn lower_transaction_frontiers(
+    object: &mut cranelift_object::ObjectModule,
+    plan: &TransactionPlan,
+    thunk: cranelift_module::FuncId,
+) -> Result<cranelift_codegen::Context, TransactionPlanRejection> {
+    use super::transaction_entry_adapter::TransactionFramePrefix;
+    use core::mem::offset_of;
+    use cranelift_codegen::ir::{
+        AbiParam, InstBuilder, MemFlagsData,
+        condcodes::IntCC,
+        types::{I32, I64},
+    };
+    use cranelift_codegen::isa::CallConv;
+    use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+    use cranelift_module::Module;
+    use dreamvm_native_code::{TransactionOperationPhase, TransactionOperationResult};
+    use dreamvm_native_statepoint::TransactionSiteKind;
+    type Frame = TransactionFramePrefix<'static, 'static, 'static, 'static, 'static, 'static>;
+
+    let mut context = object.make_context();
+    context.func.signature.call_conv = CallConv::SystemV;
+    context
+        .func
+        .signature
+        .params
+        .extend([AbiParam::new(I64); 4]);
+    context.func.signature.params.push(AbiParam::new(I32));
+    context.func.signature.returns.push(AbiParam::new(I32));
+    let thunk = object.declare_func_in_func(thunk, &mut context.func);
+    let mut frontend = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut context.func, &mut frontend);
+    let entry = builder.create_block();
+    let invalid = builder.create_block();
+    let deopt = builder.create_block();
+    let mut blocks = Vec::new();
+    blocks
+        .try_reserve_exact(plan.sites().len())
+        .map_err(|_| TransactionPlanRejection::Storage)?;
+    for _ in plan.sites() {
+        blocks.push(builder.create_block());
+    }
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    let runtime = builder.block_params(entry)[0];
+    let code = builder.block_params(entry)[1];
+    let frame = builder.block_params(entry)[2];
+    let operation = builder.block_params(entry)[3];
+    let selector = builder.block_params(entry)[4];
+    for (ordinal, &block) in blocks.iter().enumerate() {
+        let next = if ordinal + 1 == blocks.len() {
+            invalid
+        } else {
+            builder.create_block()
+        };
+        let matches = builder
+            .ins()
+            .icmp_imm(IntCC::Equal, selector, ordinal as i64);
+        builder.ins().brif(matches, block, &[], next, &[]);
+        if next != invalid {
+            builder.switch_to_block(next);
+        }
+    }
+    for (ordinal, site) in plan.sites().iter().enumerate() {
+        builder.switch_to_block(blocks[ordinal]);
+        if !matches!(
+            site.kind,
+            TransactionSiteKind::Frontier(_) | TransactionSiteKind::ArithmeticCandidate
+        ) {
+            builder.ins().jump(deopt, &[]);
+            continue;
+        }
+        let ordinal_value = builder.ins().iconst(I32, ordinal as i64);
+        builder.ins().store(
+            MemFlagsData::new(),
+            ordinal_value,
+            frame,
+            offset_of!(Frame, source_ordinal) as i32,
+        );
+        let phase = builder
+            .ins()
+            .iconst(I32, TransactionOperationPhase::ExecuteFrontier as i64);
+        builder.ins().store(
+            MemFlagsData::new(),
+            phase,
+            frame,
+            offset_of!(Frame, operation_phase) as i32,
+        );
+        let call = builder
+            .ins()
+            .call(thunk, &[operation, runtime, code, frame, ordinal_value]);
+        let result = builder.inst_results(call)[0];
+        let completed = builder.create_block();
+        let escaped = builder.create_block();
+        let is_complete = builder.ins().icmp_imm(
+            IntCC::Equal,
+            result,
+            TransactionOperationResult::Completed as i64,
+        );
+        builder
+            .ins()
+            .brif(is_complete, completed, &[], escaped, &[]);
+        builder.switch_to_block(escaped);
+        // Prepared is legal only for the distinct scalar preparation phase.
+        let valid_low = builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThanOrEqual,
+            result,
+            TransactionOperationResult::BeforeSourceDeopt as i64,
+        );
+        let valid_high = builder.ins().icmp_imm(
+            IntCC::UnsignedLessThanOrEqual,
+            result,
+            TransactionOperationResult::Panicked as i64,
+        );
+        let valid = builder.ins().band(valid_low, valid_high);
+        let return_result = builder.create_block();
+        builder.ins().brif(valid, return_result, &[], invalid, &[]);
+        builder.switch_to_block(return_result);
+        builder.ins().return_(&[result]);
+        builder.switch_to_block(completed);
+        let successor = builder.ins().load(
+            I32,
+            MemFlagsData::new(),
+            frame,
+            offset_of!(Frame, source_ordinal) as i32,
+        );
+        let targets: Vec<u32> = plan
+            .successors(ordinal as u32)
+            .filter_map(|edge| edge.ordinal)
+            .collect();
+        for (index, target) in targets.iter().enumerate() {
+            let Some(&destination) = blocks.get(*target as usize) else {
+                return Err(TransactionPlanRejection::Semantic);
+            };
+            let next = if index + 1 == targets.len() {
+                invalid
+            } else {
+                builder.create_block()
+            };
+            let matches = builder
+                .ins()
+                .icmp_imm(IntCC::Equal, successor, i64::from(*target));
+            builder.ins().brif(matches, destination, &[], next, &[]);
+            if next != invalid {
+                builder.switch_to_block(next);
+            }
+        }
+        if targets.is_empty() {
+            builder.ins().jump(invalid, &[]);
+        }
+    }
+    builder.switch_to_block(deopt);
+    let result = builder
+        .ins()
+        .iconst(I32, TransactionOperationResult::BeforeSourceDeopt as i64);
+    builder.ins().return_(&[result]);
+    builder.switch_to_block(invalid);
+    let result = builder.ins().iconst(I32, u32::MAX as i64);
+    builder.ins().return_(&[result]);
+    builder.seal_all_blocks();
+    builder.finalize();
+    Ok(context)
+}
