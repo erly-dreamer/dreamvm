@@ -338,6 +338,27 @@ pub(crate) fn lower_transaction_frontiers(
         if let Some((interval, arithmetic)) = scalar {
             use SelectedSmallArithmeticOperator as Op;
             use dreamvm_term::fixnum::{FIXNUM_MAX, FIXNUM_MIN};
+            let mask = builder.ins().load(
+                I32,
+                MemFlagsData::new(),
+                frame,
+                offset_of!(Frame, input_mask) as i32,
+            );
+            let prepared_ordinal = builder.ins().load(
+                I32,
+                MemFlagsData::new(),
+                frame,
+                offset_of!(Frame, prepared_ordinal) as i32,
+            );
+            let complete = builder.ins().icmp_imm(IntCC::Equal, mask, 3);
+            let exact_source = builder
+                .ins()
+                .icmp(IntCC::Equal, prepared_ordinal, ordinal_value);
+            let ready = builder.ins().band(complete, exact_source);
+            let prepared = builder.create_block();
+            let prepare = builder.create_block();
+            builder.ins().brif(ready, prepared, &[], prepare, &[]);
+            builder.switch_to_block(prepare);
             let clear = builder.ins().iconst(I32, 0);
             builder.ins().store(
                 MemFlagsData::new(),
@@ -365,7 +386,6 @@ pub(crate) fn lower_transaction_frontiers(
                 .call(thunk, &[operation, runtime, code, frame, ordinal_value]);
             calls.push((ordinal as u32, call));
             let result = builder.inst_results(call)[0];
-            let prepared = builder.create_block();
             let escaped = builder.create_block();
             let is_prepared = builder.ins().icmp_imm(
                 IntCC::Equal,
@@ -396,7 +416,17 @@ pub(crate) fn lower_transaction_frontiers(
                 frame,
                 offset_of!(Frame, input_mask) as i32,
             );
-            let valid = builder.ins().icmp_imm(IntCC::Equal, mask, 3);
+            let complete = builder.ins().icmp_imm(IntCC::Equal, mask, 3);
+            let prepared_ordinal = builder.ins().load(
+                I32,
+                MemFlagsData::new(),
+                frame,
+                offset_of!(Frame, prepared_ordinal) as i32,
+            );
+            let exact_source = builder
+                .ins()
+                .icmp(IntCC::Equal, prepared_ordinal, ordinal_value);
+            let valid = builder.ins().band(complete, exact_source);
             let calculate = builder.create_block();
             builder.ins().brif(valid, calculate, &[], invalid, &[]);
             builder.switch_to_block(calculate);
