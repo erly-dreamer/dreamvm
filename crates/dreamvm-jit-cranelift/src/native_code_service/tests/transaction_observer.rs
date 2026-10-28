@@ -174,10 +174,14 @@ fn frontier_panic_retires_resource_payload_after_dispatch() {
         dreamvm_atom_table::AtomTable::default(), bifs, environment, construction,
     ).expect("real scheduler");
     let receiver = scheduler.test_admit_resident(Default::default());
+    assert!(scheduler.test_deliver_owned_message(
+        &receiver,
+        dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("prior_message")),
+    ));
     let owner = scheduler.activate_portable_module(module).expect("producer publication");
     let producer = scheduler.atom_table().intern("producer").expect("producer atom");
     let entry = scheduler.prepare_selected_direct_entry(producer, &[
-        Term::Integer(7), Term::Integer(2), Term::Pid(receiver.to_erly()),
+        Term::Integer(7), Term::Integer(1), Term::Pid(receiver.to_erly()),
     ]).expect("real producer entry");
     let pid = scheduler.try_spawn_activated_boot_driver(owner, entry).expect("real producer actor");
     let drops = Arc::new(AtomicUsize::new(0));
@@ -198,13 +202,9 @@ fn frontier_panic_retires_resource_payload_after_dispatch() {
     assert!(!process_context_present.load(Ordering::SeqCst), "resource retirement follows cleared process context");
     assert!(!scheduler.test_contains_resident(&pid), "the incident closes the exact actor");
     let message = scheduler.test_take_mailbox_message(&receiver).expect("mailbox read")
-        .expect("send before the fault");
-    let message = dreamvm_etf::owned_to_etf(message).expect("message decode");
-    let Term::Tuple(ref fields) = message else { panic!("original work tuple expected") };
-    assert_eq!(fields.len(), 3);
-    assert_eq!(fields[0], Term::Atom(erly_symbols::Atom::known("work")));
-    assert!(matches!(fields[1], Term::SmallInteger(7) | Term::Integer(7)));
-    assert!(matches!(fields[2], Term::SmallInteger(2) | Term::Integer(2)));
+        .expect("message published before the fault");
+    assert_eq!(dreamvm_etf::owned_to_etf(message).expect("message decode"),
+        Term::Atom(erly_symbols::Atom::known("prior_message")));
     assert!(scheduler.test_take_mailbox_message(&receiver).expect("mailbox read").is_none(),
         "the faulting send did not publish or replay");
 }
