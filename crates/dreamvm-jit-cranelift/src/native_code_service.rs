@@ -864,11 +864,17 @@ impl SelectedPacket {
 struct SelectedArtifactOwner {
     text: Option<Arc<TextArtifact>>,
     packet: Option<SelectedPacket>,
+    #[cfg(feature = "scoped-transaction-jit")]
+    transaction_entry: Option<std::ops::Range<usize>>,
     actual: BuildActual,
     accounting: BuildProductAccounting,
     retirement: Mutex<Option<Arc<ServiceInner>>>,
 }
 impl SelectedArtifactOwner {
+    #[cfg(feature = "scoped-transaction-jit")]
+    fn transaction_entry(&self) -> Option<crate::safe_artifact_loader::QualifiedTransactionEntry<'_>> {
+        self.text.as_ref()?.transaction_entry(self.transaction_entry.clone()?)
+    }
     fn integer_packet(&self) -> Option<&OwnedIntegerRecursionStatepoints> {
         match self.packet.as_ref()? {
             SelectedPacket::Integer(packet) => Some(packet),
@@ -2461,9 +2467,7 @@ impl NativeCodeService {
         let Some(StoredArtifact::Production(artifact)) = &product.artifact else {
             return false;
         };
-        let (Some((plan, costs)), Some(text)) =
-            (artifact.transaction_packet(), artifact.text.as_ref())
-        else {
+        let Some((plan, _)) = artifact.transaction_packet() else {
             return false;
         };
         let Some(head) = module.function_at_ip(entry_ip) else {
@@ -2472,7 +2476,7 @@ impl NativeCodeService {
         head.arity == arity
             && module.label_offsets.get(&head.entry) == Some(&entry_ip)
             && plan.execution().source.entry == head.entry
-            && text.qualified_transaction_entry(plan, costs).is_some()
+            && artifact.transaction_entry().is_some()
     }
 
     #[cfg(feature = "scoped-transaction-jit")]
@@ -3658,6 +3662,14 @@ fn finish_selected_product(
     if text_artifact_digest(&artifact) != key.digest() {
         return Err(NativeTextTerminal::BackendRejected);
     }
+    #[cfg(feature = "scoped-transaction-jit")]
+    let transaction_entry = match &packet {
+        SelectedPacket::Transaction { plan, costs } => Some(
+            artifact.qualify_transaction_extent(plan, costs)
+                .ok_or(NativeTextTerminal::BackendRejected)?,
+        ),
+        _ => None,
+    };
     let actuals = budget_actuals(&artifact);
     let mut actual = build_actual(actuals)?;
     let packet_bytes = packet
@@ -3684,6 +3696,8 @@ fn finish_selected_product(
     let owner = Arc::new(SelectedArtifactOwner {
         text: Some(artifact),
         packet: Some(packet),
+        #[cfg(feature = "scoped-transaction-jit")]
+        transaction_entry,
         actual,
         accounting: inner.product_accounting.clone(),
         retirement: Mutex::new(None),

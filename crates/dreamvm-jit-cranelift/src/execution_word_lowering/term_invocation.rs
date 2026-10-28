@@ -534,9 +534,8 @@ extern "C" fn transaction_operation<'outer, 'scope, 'dispatch, 'ctx, 'term_scope
 /// Invoke only the proof-qualified text held by the exact generation binding.
 #[cfg(feature = "scoped-transaction-jit")]
 pub(crate) fn invoke_transaction<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>(
-    text: &crate::safe_artifact_loader::TextArtifact,
+    entry: crate::safe_artifact_loader::QualifiedTransactionEntry<'_>,
     plan: &'plan dreamvm_native_statepoint::TransactionPlan,
-    costs: &super::transaction_control::TransactionSourceCosts,
     mut scope: dreamvm_interp::NativeTransactionInvocationScope<
         'scope,
         'dispatch,
@@ -553,14 +552,6 @@ pub(crate) fn invoke_transaction<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>(
         AbiHeader, AbiKind, AbiLayout, AbiVersion, TransactionOperationResult as ResultCode,
     };
     use std::sync::atomic::Ordering;
-    let Some(entry) = text.qualified_transaction_entry(plan, costs) else {
-        let (output, panic) = scope.into_output();
-        return TransactionInvocationResult {
-            status: 9,
-            output,
-            panic,
-        };
-    };
     let Some((trace_ptr, expected_trace, debugger_ptr)) = scope.trace_observations() else {
         let (output, panic) = scope.into_output();
         return TransactionInvocationResult {
@@ -637,6 +628,8 @@ pub(crate) fn invoke_transaction<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>(
             ) -> u32 = core::mem::transmute(entry.as_ptr());
             entry(&mut runtime, &code, &mut frame)
         };
+        #[cfg(test)]
+        transaction_observation::observe_steps(plan.fingerprint(), frame.instruction_steps);
         if matches!(status, x if x == ResultCode::BeforeSourceDeopt as u32 || x == ResultCode::Yield as u32 || x == ResultCode::Interrupt as u32)
             && frame
                 .lender
@@ -679,6 +672,7 @@ pub(crate) mod transaction_observation {
         pub(crate) frontiers: u64,
         pub(crate) scalar_publications: u64,
         pub(crate) interrupts: u64,
+        pub(crate) max_steps: u32,
     }
     struct FrontierPause {
         plan: [u8; 32],
@@ -786,6 +780,13 @@ pub(crate) mod transaction_observation {
     }
     pub(super) fn interrupt(plan: &[u8; 32]) {
         COUNTS.with(|counts| counts.borrow_mut().entry(*plan).or_default().interrupts += 1);
+    }
+    pub(super) fn observe_steps(plan: &[u8; 32], steps: u32) {
+        COUNTS.with(|counts| {
+            let mut counts = counts.borrow_mut();
+            let counts = counts.entry(*plan).or_default();
+            counts.max_steps = counts.max_steps.max(steps);
+        });
     }
     pub(super) fn operation(plan: &[u8; 32], phase: TransactionOperationPhase) {
         COUNTS.with(|counts| {

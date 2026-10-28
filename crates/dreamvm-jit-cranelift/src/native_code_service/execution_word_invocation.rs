@@ -626,7 +626,7 @@ impl SelectedNativeExecutor for Executor {
                 Some(costs.return_certificate(plan.ordinal(source)?)?)
             }
         };
-        let text = binding.binding.artifact.as_ref()?.text.as_ref()?;
+        let entry = binding.binding.artifact.as_ref()?.transaction_entry()?;
         let epoch = scope.observed_code_epoch();
         let result = scope
             .with_native_transaction_entry(
@@ -639,7 +639,7 @@ impl SelectedNativeExecutor for Executor {
                 epoch,
                 |lender| {
                     crate::execution_word_lowering::term_invocation::invoke_transaction(
-                        text, plan, costs, lender, ordinal,
+                        entry, plan, lender, ordinal,
                     )
                 },
             )

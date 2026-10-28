@@ -1175,13 +1175,23 @@ impl TextArtifact {
 }
 
 #[cfg(feature = "scoped-transaction-jit")]
+pub(crate) struct QualifiedTransactionEntry<'text>(&'text [u8]);
+
+#[cfg(feature = "scoped-transaction-jit")]
+impl QualifiedTransactionEntry<'_> {
+    pub(crate) fn as_ptr(&self) -> *const u8 {
+        self.0.as_ptr()
+    }
+}
+
+#[cfg(feature = "scoped-transaction-jit")]
 impl TextArtifact {
-    /// Borrow an entry only after the exact producer proof, packet and layout join.
-    pub(super) fn qualified_transaction_entry(
+    /// Qualify the immutable entry extent against the exact producer packet once.
+    pub(super) fn qualify_transaction_extent(
         &self,
         plan: &dreamvm_native_statepoint::TransactionPlan,
         costs: &crate::execution_word_lowering::transaction_control::TransactionSourceCosts,
-    ) -> Option<&[u8]> {
+    ) -> Option<std::ops::Range<usize>> {
         use dreamvm_native_code::{
             NativeExecutionProduct, NativeFunctionIdentity, NativeFunctionRole,
             PersistentArtifactKey,
@@ -1216,7 +1226,17 @@ impl TextArtifact {
         if length == 0 {
             return None;
         }
-        self.text.bytes().get(start..start.checked_add(length)?)
+        let range = start..start.checked_add(length)?;
+        self.text.bytes().get(range.clone())?;
+        Some(range)
+    }
+
+    /// Lend an extent retained by the same sealed artifact owner.
+    pub(super) fn transaction_entry(
+        &self,
+        extent: std::ops::Range<usize>,
+    ) -> Option<QualifiedTransactionEntry<'_>> {
+        self.text.bytes().get(extent).map(QualifiedTransactionEntry)
     }
 }
 
