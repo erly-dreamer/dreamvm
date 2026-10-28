@@ -242,14 +242,6 @@ impl ClassicTcpAcceptRequest {
         self.timeout.take()
     }
 
-    /// Prepare the same read-half lender for the original current-role bank.
-    ///
-    /// # Errors
-    /// Returns the original backing or allocation refusal before host input.
-    pub fn prepare_input(&self) -> Result<crate::ClassicTcpInput, ClassicBirthFailure> {
-        crate::ClassicTcpInput::prepare(self.listener.clone(), self.context.handle.clone())
-    }
-
     /// Build the original accepted child after current-role input succeeds.
     /// Current parent soft options are read at this successful input boundary.
     ///
@@ -509,32 +501,15 @@ mod input_refusal_tests {
         let state = crate::resource::SocketState::new_with_role(
             crate::resource::AcceptedStream::External(descriptor),
             None,
-            accounting.clone(),
+            accounting,
             crate::TcpRole::Listening,
         )
         .unwrap();
         let source = Resource::new_unregistered(state);
-        let context = ClassicBirthContext {
-            tcp_callback: crate::ClassicTcpCallback::new(),
-            owner: None,
-            activity: None,
-            identity: None,
-            accounting,
-            deliveries: Arc::new(SocketDeliveryRegistry::new(
-                dreamvm_term::VmIdentityDomain::new(),
-            )),
-            handle: tokio::runtime::Handle::current(),
-        };
-        let request = ClassicTcpAcceptRequest::prepare(
-            source.clone(),
-            None,
-            context,
-            Arc::new(crate::TcpRegistry::new()),
-            ClassicTcpFamily::Inet,
-        );
         source.close();
         assert!(
-            matches!(request.prepare_input(), Err(ClassicBirthFailure::Error(reason))
+            matches!(crate::ClassicTcpInput::prepare(source, tokio::runtime::Handle::current()),
+                Err(ClassicBirthFailure::Error(reason))
             if reason.as_str() == "closed")
         );
     }
