@@ -1109,4 +1109,119 @@ mod tests {
             true,
         );
     }
+    #[test]
+    fn scalar_candidate_seals_original_aliases_and_declines_wrong_binding() {
+        let module = lower_fixture("g1_counter");
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.arity == 3 && module.atom(function.name).unwrap().as_str() == "handle_call"
+            })
+            .unwrap();
+        let plan = prepare_transaction_plan(&module, function).unwrap();
+        let other = prepare_transaction_plan(&module, function).unwrap();
+        let binding = plan.execution().bind(&module).unwrap();
+        let wrong_binding = other.execution().bind(&module).unwrap();
+        let interval = plan
+            .sites()
+            .iter()
+            .enumerate()
+            .find_map(|(ordinal, _)| plan.scalar_interval(&binding, ordinal as u32))
+            .expect("the original callback contains a qualified Small candidate");
+        assert_eq!(
+            interval.inputs(),
+            [
+                TransactionScalarInput::Register(Register::X(2)),
+                TransactionScalarInput::Small(1)
+            ]
+        );
+        assert_eq!(interval.destination(), Register::X(0));
+        assert!(
+            plan.scalar_interval(&wrong_binding, interval.source())
+                .is_none()
+        );
+        assert!(plan.scalar_interval(&binding, u32::MAX).is_none());
+        assert!(plan.scalar_interval(&binding, plan.entry()).is_none());
+        assert_eq!(
+            plan.arithmetic_fallback(&binding, interval.source()),
+            Some(TransactionFrontier::GcBif2)
+        );
+        assert!(
+            plan.arithmetic_fallback(&wrong_binding, interval.source())
+                .is_none()
+        );
+        let (success, end) = interval.successors();
+        assert_eq!(
+            success, end,
+            "the heap check remains the original next frontier"
+        );
+        assert_eq!(
+            plan.sites()[success as usize].kind,
+            TransactionSiteKind::Frontier(TransactionFrontier::TestHeap)
+        );
+    }
+
+    #[test]
+    fn ring_scalar_suffix_keeps_original_order_and_exit_source() {
+        let module = lower_fixture("ring");
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.arity == 3 && module.atom(function.name).unwrap().as_str() == "loop"
+            })
+            .unwrap();
+        let plan = prepare_transaction_plan(&module, function).unwrap();
+        let binding = plan.execution().bind(&module).unwrap();
+        let interval = plan
+            .sites()
+            .iter()
+            .enumerate()
+            .filter_map(|(ordinal, _)| plan.scalar_interval(&binding, ordinal as u32))
+            .find(|interval| interval.destination() == Register::X(2))
+            .expect("ring keeps the scalar source before its ordered moves");
+        assert_eq!(
+            interval.inputs(),
+            [
+                TransactionScalarInput::Register(Register::Y(0)),
+                TransactionScalarInput::Small(1)
+            ]
+        );
+        let (success, end) = interval.successors();
+        assert_eq!(end - success, 2);
+        let moves: Vec<_> = plan.sites()[success as usize..end as usize]
+            .iter()
+            .map(|site| binding.resolve_instruction(site.source).unwrap())
+            .collect();
+        assert!(matches!(
+            moves[0],
+            Instruction::Move {
+                src: Operand::Register(Register::Y(1)),
+                dst: Register::X(1)
+            }
+        ));
+        assert!(matches!(
+            moves[1],
+            Instruction::Move {
+                src: Operand::Register(Register::Y(2)),
+                dst: Register::X(0)
+            }
+        ));
+        let last = plan.successors(end - 1).next().unwrap();
+        assert!(matches!(
+            last.action.kind,
+            dreamvm_ir::ControlFlowEdgeKind::FallThrough
+        ));
+        assert_eq!(
+            last.ordinal,
+            Some(end),
+            "deoptimization after the prefix returns to the exact original successor"
+        );
+        assert_eq!(
+            plan.sites()[interval.source() as usize].source,
+            plan.execution().instructions()[interval.source() as usize].source,
+            "overflow or non-Small exits before the original arithmetic source"
+        );
+    }
 }
