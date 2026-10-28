@@ -277,6 +277,54 @@ pub(crate) fn lower_transaction_frontiers(
             frame,
             offset_of!(Frame, source_ordinal) as i32,
         );
+        if let Some(target) = jump_successor(module, plan, costs, ordinal as u32) {
+            let steps = builder.ins().load(
+                I32,
+                MemFlagsData::new(),
+                frame,
+                offset_of!(Frame, instruction_steps) as i32,
+            );
+            let limit = builder.ins().load(
+                I32,
+                MemFlagsData::new(),
+                frame,
+                offset_of!(Frame, step_cap) as i32,
+            );
+            let preemptible = builder.ins().load(
+                I32,
+                MemFlagsData::new(),
+                frame,
+                offset_of!(Frame, preemptible) as i32,
+            );
+            let pressure = builder.ins().load(
+                I32,
+                MemFlagsData::new(),
+                frame,
+                offset_of!(Frame, allocation_pressure) as i32,
+            );
+            let maximum = builder.ins().iconst(I32, u32::MAX as i64);
+            let is_maximum = builder.ins().icmp(IntCC::Equal, steps, maximum);
+            let incremented = builder.ins().iadd_imm(steps, 1);
+            let next_steps = builder.ins().select(is_maximum, maximum, incremented);
+            let at_cap = builder
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, next_steps, limit);
+            let under_pressure = builder.ins().icmp_imm(IntCC::NotEqual, pressure, 0);
+            let stop = builder.ins().bor(at_cap, under_pressure);
+            let can_preempt = builder.ins().icmp_imm(IntCC::NotEqual, preemptible, 0);
+            let stop = builder.ins().band(stop, can_preempt);
+            let execute = builder.create_block();
+            builder.ins().brif(stop, deopt, &[], execute, &[]);
+            builder.switch_to_block(execute);
+            builder.ins().store(
+                MemFlagsData::new(),
+                next_steps,
+                frame,
+                offset_of!(Frame, instruction_steps) as i32,
+            );
+            builder.ins().jump(blocks[target as usize], &[]);
+            continue;
+        }
         let pure_target = pure_successor(plan, ordinal as u32);
         if !matches!(
             site.kind,
@@ -589,4 +637,31 @@ fn pure_successor(plan: &TransactionPlan, ordinal: u32) -> Option<u32> {
     let end = ordinal.checked_add(u32::try_from(prefix.len()).ok()?)?;
     plan.sites().get(end as usize)?;
     Some(end)
+}
+
+fn jump_successor(
+    module: &DreamModule,
+    plan: &TransactionPlan,
+    costs: &TransactionSourceCosts,
+    ordinal: u32,
+) -> Option<u32> {
+    use dreamvm_ir::ControlFlowEdgeKind;
+    use dreamvm_native_statepoint::TransactionSiteKind;
+    let site = plan.sites().get(ordinal as usize)?;
+    if site.kind != TransactionSiteKind::Control || costs.debit(ordinal)? != 0 {
+        return None;
+    }
+    let binding = plan.execution().bind(module).ok()?;
+    if !matches!(
+        binding.resolve_instruction(site.source)?,
+        dreamvm_ir::Instruction::Jump { .. }
+    ) {
+        return None;
+    }
+    let mut edges = plan.successors(ordinal);
+    let edge = edges.next()?;
+    if !matches!(edge.action.kind, ControlFlowEdgeKind::Jump) || edges.next().is_some() {
+        return None;
+    }
+    edge.ordinal
 }
