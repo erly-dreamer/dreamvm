@@ -90,6 +90,98 @@ impl TransactionSourceCosts {
     }
 }
 
+pub(crate) struct TransactionFrontierDraft {
+    pub(crate) context: cranelift_codegen::Context,
+    calls: Vec<(u32, cranelift_codegen::ir::Inst)>,
+    thunk: cranelift_codegen::ir::FuncRef,
+}
+
+impl TransactionFrontierDraft {
+    /// Verify every emitted call is the exact direct edge to the local thunk.
+    pub(crate) fn verify_calls(
+        &self,
+        plan: &TransactionPlan,
+    ) -> Result<(), TransactionPlanRejection> {
+        use cranelift_codegen::ir::{
+            AbiParam, InstructionData, Opcode, ValueDef,
+            types::{I32, I64},
+        };
+        use cranelift_codegen::isa::CallConv;
+        use dreamvm_native_statepoint::TransactionSiteKind;
+        let function = &self.context.func;
+        let entry = function
+            .layout
+            .entry_block()
+            .ok_or(TransactionPlanRejection::Semantic)?;
+        let parameters = function.dfg.block_params(entry);
+        if parameters.len() != 5 || function.signature.call_conv != CallConv::SystemV {
+            return Err(TransactionPlanRejection::Semantic);
+        }
+        let actual_calls = function
+            .layout
+            .blocks()
+            .flat_map(|block| function.layout.block_insts(block))
+            .filter(|inst| {
+                matches!(
+                    function.dfg.insts[*inst].opcode(),
+                    Opcode::Call | Opcode::CallIndirect
+                )
+            })
+            .count();
+        if actual_calls != self.calls.len() {
+            return Err(TransactionPlanRejection::Semantic);
+        }
+        let sources = plan.sites().iter().enumerate().filter(|(_, site)| {
+            matches!(
+                site.kind,
+                TransactionSiteKind::Frontier(_) | TransactionSiteKind::ArithmeticCandidate
+            )
+        });
+        if sources.clone().count() != self.calls.len() {
+            return Err(TransactionPlanRejection::Semantic);
+        }
+        for ((ordinal, inst), (expected, _)) in self.calls.iter().zip(sources) {
+            if *ordinal as usize != expected {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+            let InstructionData::Call { func_ref, .. } = function.dfg.insts[*inst] else {
+                return Err(TransactionPlanRejection::Semantic);
+            };
+            if func_ref != self.thunk {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+            let signature = &function.dfg.signatures[function.dfg.ext_funcs[func_ref].signature];
+            if signature.call_conv != CallConv::SystemV
+                || signature.params
+                    != [
+                        AbiParam::new(I64),
+                        AbiParam::new(I64),
+                        AbiParam::new(I64),
+                        AbiParam::new(I64),
+                        AbiParam::new(I32),
+                    ]
+                || signature.returns != [AbiParam::new(I32)]
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+            let args = function.dfg.inst_args(*inst);
+            if args.len() != 5
+                || args[..4] != [parameters[3], parameters[0], parameters[1], parameters[2]]
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+            let ValueDef::Result(constant, _) = function.dfg.value_def(args[4]) else {
+                return Err(TransactionPlanRejection::Semantic);
+            };
+            if !matches!(function.dfg.insts[constant], InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } if imm.bits() == i64::from(*ordinal))
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Lower canonical operation frontiers into a closed local-thunk CFG.
 ///
 /// Sources without a sealed scalar interval still exit before their original
@@ -98,7 +190,7 @@ pub(crate) fn lower_transaction_frontiers(
     object: &mut cranelift_object::ObjectModule,
     plan: &TransactionPlan,
     thunk: cranelift_module::FuncId,
-) -> Result<cranelift_codegen::Context, TransactionPlanRejection> {
+) -> Result<TransactionFrontierDraft, TransactionPlanRejection> {
     use super::transaction_entry_adapter::TransactionFramePrefix;
     use core::mem::offset_of;
     use cranelift_codegen::ir::{
@@ -123,6 +215,10 @@ pub(crate) fn lower_transaction_frontiers(
     context.func.signature.params.push(AbiParam::new(I32));
     context.func.signature.returns.push(AbiParam::new(I32));
     let thunk = object.declare_func_in_func(thunk, &mut context.func);
+    let mut calls = Vec::new();
+    calls
+        .try_reserve_exact(plan.sites().len())
+        .map_err(|_| TransactionPlanRejection::Storage)?;
     let mut frontend = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut context.func, &mut frontend);
     let entry = builder.create_block();
@@ -184,6 +280,7 @@ pub(crate) fn lower_transaction_frontiers(
         let call = builder
             .ins()
             .call(thunk, &[operation, runtime, code, frame, ordinal_value]);
+        calls.push((ordinal as u32, call));
         let result = builder.inst_results(call)[0];
         let completed = builder.create_block();
         let escaped = builder.create_block();
@@ -254,5 +351,11 @@ pub(crate) fn lower_transaction_frontiers(
     builder.ins().return_(&[result]);
     builder.seal_all_blocks();
     builder.finalize();
-    Ok(context)
+    let draft = TransactionFrontierDraft {
+        context,
+        calls,
+        thunk,
+    };
+    draft.verify_calls(plan)?;
+    Ok(draft)
 }
