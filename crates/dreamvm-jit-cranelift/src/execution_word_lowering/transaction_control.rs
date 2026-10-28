@@ -244,6 +244,16 @@ struct TransactionJumpReceipt {
 
 struct TransactionScalarReceipt {
     ordinal: u32,
+    ready: cranelift_codegen::ir::Value,
+    ready_branch: cranelift_codegen::ir::Inst,
+    prepared: cranelift_codegen::ir::Block,
+    prepare: cranelift_codegen::ir::Block,
+    phase_store: cranelift_codegen::ir::Inst,
+    prepare_call: cranelift_codegen::ir::Inst,
+    prepared_branch: cranelift_codegen::ir::Inst,
+    prepared_check: cranelift_codegen::ir::Value,
+    check_branch: cranelift_codegen::ir::Inst,
+    calculate: cranelift_codegen::ir::Block,
     left: cranelift_codegen::ir::Value,
     right: cranelift_codegen::ir::Value,
     result: cranelift_codegen::ir::Value,
@@ -524,6 +534,109 @@ impl TransactionFrontierDraft {
                 value_inst(value).is_some_and(|inst| matches!(function.dfg.insts[inst], InstructionData::IntCompare { cond, .. } if cond == condition)
                     && function.dfg.inst_args(inst) == [left, right])
             };
+            let source_block = self.source_blocks[receipt.ordinal as usize];
+            let ready_check = |value, block| {
+                let Some(and) = value_inst(value) else {
+                    return false;
+                };
+                let args = function.dfg.inst_args(and);
+                if function.dfg.insts[and].opcode() != Opcode::Band
+                    || args.len() != 2
+                    || function.layout.inst_block(and) != Some(block)
+                {
+                    return false;
+                }
+                let Some(mask_compare) = value_inst(args[0]) else {
+                    return false;
+                };
+                let Some(source_compare) = value_inst(args[1]) else {
+                    return false;
+                };
+                let mask_args = function.dfg.inst_args(mask_compare);
+                let source_args = function.dfg.inst_args(source_compare);
+                if mask_args.len() != 2
+                    || source_args.len() != 2
+                    || constant(mask_args[1]) != Some(3)
+                    || constant(source_args[1]) != Some(i64::from(receipt.ordinal))
+                    || !comparison(args[0], IntCC::Equal, mask_args[0], mask_args[1])
+                    || !comparison(args[1], IntCC::Equal, source_args[0], source_args[1])
+                {
+                    return false;
+                }
+                for (value, offset) in [
+                    (mask_args[0], offset_of!(Frame, input_mask)),
+                    (source_args[0], offset_of!(Frame, prepared_ordinal)),
+                ] {
+                    let Some(inst) = value_inst(value) else {
+                        return false;
+                    };
+                    if !matches!(function.dfg.insts[inst], InstructionData::Load { arg, offset: actual, .. }
+                        if arg == parameters[2] && i32::from(actual) == offset as i32)
+                        || function.dfg.value_type(value) != I32
+                        || function.layout.inst_block(inst) != Some(block)
+                    {
+                        return false;
+                    }
+                }
+                true
+            };
+            let branch_matches = |inst, condition, yes, no, block| {
+                matches!(&function.dfg.insts[inst], InstructionData::Brif { blocks, arg, .. }
+                    if *arg == condition && blocks[0].block(&function.dfg.value_lists) == yes
+                        && blocks[1].block(&function.dfg.value_lists) == no)
+                    && function.layout.inst_block(inst) == Some(block)
+            };
+            if !ready_check(receipt.ready, source_block)
+                || !branch_matches(
+                    receipt.ready_branch,
+                    receipt.ready,
+                    receipt.prepared,
+                    receipt.prepare,
+                    source_block,
+                )
+                || !ready_check(receipt.prepared_check, receipt.prepared)
+                || !branch_matches(
+                    receipt.check_branch,
+                    receipt.prepared_check,
+                    receipt.calculate,
+                    self.invalid,
+                    receipt.prepared,
+                )
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+            let InstructionData::Store { args, offset, .. } =
+                function.dfg.insts[receipt.phase_store]
+            else {
+                return Err(TransactionPlanRejection::Semantic);
+            };
+            if constant(args[0])
+                != Some(dreamvm_native_code::TransactionOperationPhase::PrepareScalar as i64)
+                || args[1] != parameters[2]
+                || i32::from(offset) != offset_of!(Frame, operation_phase) as i32
+                || function.layout.inst_block(receipt.phase_store) != Some(receipt.prepare)
+                || function.layout.inst_block(receipt.prepare_call) != Some(receipt.prepare)
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+            let result = function.dfg.first_result(receipt.prepare_call);
+            let InstructionData::Brif { blocks, arg, .. } =
+                &function.dfg.insts[receipt.prepared_branch]
+            else {
+                return Err(TransactionPlanRejection::Semantic);
+            };
+            let compare_inst = value_inst(*arg).ok_or(TransactionPlanRejection::Semantic)?;
+            let compare_args = function.dfg.inst_args(compare_inst);
+            if compare_args.len() != 2
+                || compare_args[0] != result
+                || constant(compare_args[1])
+                    != Some(dreamvm_native_code::TransactionOperationResult::Prepared as i64)
+                || !comparison(*arg, IntCC::Equal, compare_args[0], compare_args[1])
+                || blocks[0].block(&function.dfg.value_lists) != receipt.prepared
+                || function.layout.inst_block(receipt.prepared_branch) != Some(receipt.prepare)
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
             for (value, offset) in [
                 (receipt.left, offset_of!(Frame, inputs)),
                 (receipt.right, offset_of!(Frame, inputs) + 8),
@@ -532,6 +645,7 @@ impl TransactionFrontierDraft {
                 if !matches!(function.dfg.insts[inst], InstructionData::Load { arg, offset: actual, .. }
                     if arg == parameters[2] && i32::from(actual) == offset as i32)
                     || function.dfg.value_type(value) != I64
+                    || function.layout.inst_block(inst) != Some(receipt.calculate)
                 {
                     return Err(TransactionPlanRejection::Semantic);
                 }
@@ -908,7 +1022,7 @@ pub(crate) fn lower_transaction_frontiers(
             let ready = builder.ins().band(complete, exact_source);
             let prepared = builder.create_block();
             let prepare = builder.create_block();
-            builder.ins().brif(ready, prepared, &[], prepare, &[]);
+            let ready_branch = builder.ins().brif(ready, prepared, &[], prepare, &[]);
             builder.switch_to_block(prepare);
             let clear = builder.ins().iconst(I32, 0);
             builder.ins().store(
@@ -926,7 +1040,7 @@ pub(crate) fn lower_transaction_frontiers(
             let phase = builder
                 .ins()
                 .iconst(I32, TransactionOperationPhase::PrepareScalar as i64);
-            builder.ins().store(
+            let phase_store = builder.ins().store(
                 MemFlagsData::new(),
                 phase,
                 frame,
@@ -943,7 +1057,7 @@ pub(crate) fn lower_transaction_frontiers(
                 result,
                 TransactionOperationResult::Prepared as i64,
             );
-            builder.ins().brif(is_prepared, prepared, &[], escaped, &[]);
+            let prepared_branch = builder.ins().brif(is_prepared, prepared, &[], escaped, &[]);
             builder.switch_to_block(escaped);
             let valid_low = builder.ins().icmp_imm(
                 IntCC::UnsignedGreaterThanOrEqual,
@@ -979,7 +1093,8 @@ pub(crate) fn lower_transaction_frontiers(
                 .icmp(IntCC::Equal, prepared_ordinal, ordinal_value);
             let valid = builder.ins().band(complete, exact_source);
             let calculate = builder.create_block();
-            builder.ins().brif(valid, calculate, &[], invalid, &[]);
+            let prepared_check = valid;
+            let check_branch = builder.ins().brif(valid, calculate, &[], invalid, &[]);
             builder.switch_to_block(calculate);
             let left = builder.ins().load(
                 I64,
@@ -1042,6 +1157,16 @@ pub(crate) fn lower_transaction_frontiers(
             );
             scalars.push(TransactionScalarReceipt {
                 ordinal: ordinal as u32,
+                ready,
+                ready_branch,
+                prepared,
+                prepare,
+                phase_store,
+                prepare_call: call,
+                prepared_branch,
+                prepared_check,
+                check_branch,
+                calculate,
                 left,
                 right,
                 result: value,
