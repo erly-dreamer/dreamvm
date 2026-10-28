@@ -517,6 +517,14 @@ Dispatcher-backed term-control entries use the Task's lexical workspace
 attachment before borrowing the original process-BIF context.
 Workspace admission remains fallible; refusal keeps ordinary bytecode in charge.
 
+The direct `scoped-transaction-jit` candidate uses the same selected Task,
+Dispatcher, lexical workspace and pending-operation owners. Its word-free
+outcomes settle through the ordinary scheduler paths after the loan closes.
+Completed source offers are one-shot and source-qualified; a queued Service
+can inspect a ready transaction without changing the existing scheduling or
+reduction allowance. The candidate remains default off while its complete
+consumer and failure controls are qualified.
+
 `BootExecutor` runs real boot directives through the embedded interpreter.
 Direct driver admission is fallible and unpublished until complete. Boot
 metadata records the owning script header, selected root and original init

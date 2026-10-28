@@ -242,6 +242,14 @@ Scoped term packets retain their authored debit as a static instruction proof,
 while the original Dispatcher selects the paid debit for CallExt and Send.
 Retries reuse that receipt, including a selected zero, without repricing.
 
+The direct `scoped-transaction-jit` candidate lends the original Dispatcher
+and canonical registers to one source-qualified native transaction. Its fixed
+Small-value exchange owns no terms. Typed operation frontiers use the same
+instruction postlude, costs, roots, mailbox and exception owners as bytecode.
+A pending operation or collection ends the loan; completion and fresh entry
+must qualify the original source and unpaid state. This experiment remains
+default off while the complete consumer and its controls are qualified.
+
 Pressure, instruction-cap and heap-reservation stops return instruction Service
 without authoring a call checkpoint. After GC spends an allowance, ordinary
 bytecode still performs zero-cost preparation and reaches its real call or
