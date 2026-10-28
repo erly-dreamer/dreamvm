@@ -263,8 +263,7 @@ fn selected_send_completion_reenters_its_original_successor_once() {
 }
 
 #[test]
-fn explicit_moving_gc_reenters_queued_original_source() {
-    use crate::execution_word_lowering::term_invocation::transaction_observation;
+fn explicit_moving_gc_preserves_transaction_roots() {
     use dreamvm_sched::Scheduler;
 
     let bifs = dreamvm::build_bif_table();
@@ -282,19 +281,6 @@ fn explicit_moving_gc_reenters_queued_original_source() {
         .expect("real GC function");
     let source_plan = dreamvm_native_statepoint::prepare_transaction_plan(&module, function)
         .expect("GC source plan");
-    let call = source_plan.sites().iter().find(|site| {
-        matches!(&module.instructions[site.source.offset.index()], dreamvm_ir::Instruction::CallExt { dest, .. }
-            if module.atom(dest.module).is_some_and(|atom| atom.as_str() == "erlang")
-                && module.atom(dest.function).is_some_and(|atom| atom.as_str() == "garbage_collect"))
-    }).expect("real explicit GC call").source;
-    let successor = dreamvm_ir::InstructionSource {
-        function: call.function,
-        offset: dreamvm_ir::InstructionOffset::new(call.offset.index() + 1),
-    };
-    let ordinal = source_plan
-        .source_entry(successor)
-        .expect("GC successor source qualification");
-    let key = (*source_plan.fingerprint(), ordinal);
     let head = source_plan.sites()[source_plan.entry() as usize]
         .source
         .offset
@@ -343,8 +329,124 @@ fn explicit_moving_gc_reenters_queued_original_source() {
         .expect("real GC actor");
     let before = scheduler.vm_registries().gc_accounting.totals().0;
     dreamvm_gc::reset_gc_observation();
-    transaction_observation::clear();
     let mut seen_collection = false;
+    for _ in 0..10000 {
+        let result = scheduler.run_one();
+        seen_collection |= scheduler.vm_registries().gc_accounting.totals().0 > before;
+        match result {
+            RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
+                let result = dreamvm_etf::owned_to_etf(value).expect("GC fixture result");
+                assert_eq!(
+                    result,
+                    Term::Tuple(vec![
+                        input.clone(),
+                        Term::Tuple(vec![
+                            Term::Atom(erly_symbols::Atom::known("retained")),
+                            input,
+                        ])
+                    ])
+                );
+                assert!(seen_collection, "explicit collection completed");
+                let observation = dreamvm_gc::take_gc_observation();
+                assert!(
+                    observation.major_full_sweep_passes > 0,
+                    "the real major collector ran"
+                );
+                return;
+            }
+            RunResult::Exception(owner, error) if owner == pid => {
+                panic!("GC actor failed: {error:?}")
+            }
+            RunResult::Drained => std::thread::yield_now(),
+            _ => {}
+        }
+    }
+    panic!("real GC actor did not finish");
+}
+
+#[test]
+fn queued_self_gc_reenters_original_source() {
+    use crate::execution_word_lowering::term_invocation::transaction_observation;
+    use dreamvm_sched::Scheduler;
+
+    let bifs = dreamvm::build_bif_table();
+    let plan = production_plan(&bifs);
+    let module = lowered_fixture_module("selected_self_gc_settlement", &bifs);
+    let function = module
+        .functions
+        .iter()
+        .find(|function| {
+            function.arity == 0
+                && module
+                    .atom(function.name)
+                    .is_some_and(|name| name.as_str() == "run")
+        })
+        .expect("real GC function");
+    let source_plan = dreamvm_native_statepoint::prepare_transaction_plan(&module, function)
+        .expect("GC source plan");
+    let call = source_plan.sites().iter().find(|site| {
+        matches!(&module.instructions[site.source.offset.index()], dreamvm_ir::Instruction::CallExt { dest, .. }
+            if module.atom(dest.module).is_some_and(|atom| atom.as_str() == "erts_internal")
+                && module.atom(dest.function).is_some_and(|atom| atom.as_str() == "garbage_collect"))
+    }).expect("real explicit GC call").source;
+    let successor = dreamvm_ir::InstructionSource {
+        function: call.function,
+        offset: dreamvm_ir::InstructionOffset::new(call.offset.index() + 1),
+    };
+    let ordinal = source_plan
+        .source_entry(successor)
+        .expect("GC successor source qualification");
+    let key = (*source_plan.fingerprint(), ordinal);
+    let head = source_plan.sites()[source_plan.entry() as usize]
+        .source
+        .offset
+        .index();
+    let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
+    let service = provider.upgrade().expect("original native service");
+    let waiter = pending(service.request_transaction_head(
+        &module,
+        head,
+        0,
+        &bifs,
+        declaration(plan.limits()),
+    ));
+    assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+    drop(waiter);
+    drop(service);
+    let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+        std::iter::empty::<(String, String)>(),
+    ));
+    let mut scheduler = Scheduler::with_environment_and_native_code_service(
+        dreamvm_atom_table::AtomTable::default(),
+        bifs,
+        environment,
+        construction,
+    )
+    .expect("real scheduler");
+    let owner = scheduler
+        .activate_portable_module(module)
+        .expect("GC fixture publication");
+    let run = scheduler.atom_table().intern("run").expect("run atom");
+    let entry = scheduler
+        .prepare_selected_direct_entry(run, &[])
+        .expect("real GC entry");
+    let pid = scheduler
+        .try_spawn_activated_boot_driver(owner, entry)
+        .expect("real GC actor");
+    let before = scheduler.vm_registries().gc_accounting.totals().0;
+    dreamvm_gc::reset_gc_observation();
+    transaction_observation::clear();
+    let first = scheduler.run_one();
+    assert!(
+        matches!(&first, RunResult::Yielded(owner) if owner == &pid),
+        "non-tail self-GC ends its original scheduler slot: {first:?}"
+    );
+    assert_eq!(
+        scheduler.vm_registries().gc_accounting.totals().0,
+        before + 1,
+        "major collection commits before the original continuation"
+    );
+    let mut seen_collection = true;
     let mut seen_entry_after_collection = false;
     for _ in 0..10000 {
         let result = scheduler.run_one();
@@ -364,11 +466,15 @@ fn explicit_moving_gc_reenters_queued_original_source() {
                 assert_eq!(
                     result,
                     Term::Tuple(vec![
-                        input.clone(),
                         Term::Tuple(vec![
-                            Term::Atom(erly_symbols::Atom::known("retained")),
-                            input,
-                        ])
+                            Term::Atom(erly_symbols::Atom::known("badarg")),
+                            Term::Atom(erly_symbols::Atom::known("badarg")),
+                            Term::List {
+                                elements: vec![Term::SmallInteger(11), Term::SmallInteger(13)],
+                                tail: Box::new(Term::Nil)
+                            },
+                        ]),
+                        Term::Atom(erly_symbols::Atom::known("true")),
                     ])
                 );
                 assert!(seen_collection, "explicit collection completed");
