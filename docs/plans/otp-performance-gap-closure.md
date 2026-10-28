@@ -167,6 +167,18 @@ native ingress/channel-alias path before selecting further cost removals.
 Local paid-copy requests, the broader S3 allocation and settlement targets,
 and original recovery remain separate acceptance.
 
+Synchronous rootless process-BIF returns now use the existing current-owner
+result installer. An empty current Action retires only through its guarded
+arrival-front claim, and a new local monitor can admit its caller-side origin
+without probing the target heap. The later message still publishes the target
+half in order. Original prepared results survive a fitting miss, bounded cons
+keeps its growth path, and successful builds refresh current Young occupancy.
+Affected tests, strict lint and independent reviews pass. The complete-call
+control has removed its recurring process-BIF and selected-send settlements;
+construction and copy allocations remain above target. Carry leaf-result
+construction through its real preparation, transfer, tail and growth consumers
+before introducing a new scalar shortcut or changing receipt storage.
+
 Combined validation must cover occurrence-expanded OTP sizing, literal
 exclusion, alternate alias and priority envelopes, tokenless self sharing and
 once-only settlement before virtual SEND. Bounded preparation retains no

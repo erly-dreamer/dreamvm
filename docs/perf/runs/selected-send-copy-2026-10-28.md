@@ -148,7 +148,7 @@ campaign refreshes two historical rows only.
 
 Existing operation laws pass with about 5.98 dispatcher runs, 3.87 owning
 settlements and 62.9 allocator calls per simplified gen-call round on the
-published source. Those diagnostic counts use the optimized test profile;
+frozen selected-send source above. Those diagnostic counts use the optimized test profile;
 they are not the ordinary CLI timings above or a matched allocation delta.
 The remaining complete-call target is two slots, zero requested settlements
 and at most 52 allocations. Attribute actual process-BIF and copy misses, then
@@ -161,3 +161,51 @@ workspace sweeps pass focused reruns, including the final two under workspace
 features. The native smoke target passes all ten rows. Final full green DREAM
 and erly preflights, broader request/heap/scaling qualification and original
 benchmark recovery remain required.
+
+## Rootless process-BIF results
+
+A later product completes eligible synchronous rootless process-BIF results
+inside the dispatcher. Its empty-Action retirement uses the existing guarded
+arrival claim; new local monitor origins keep target publication ordered with
+the later message. Fallback retains the original completed invocation, and
+successful construction refreshes Young occupancy. Specialized bounded-cons
+growth remains separate.
+
+The candidate is DREAM `80c1e367f7dfa6db56fd3459679174ecb7969202`, ordinary CLI
+SHA-256 `269f59047aa83c2f9362a2c14352a6f0ec62520ae9e5012064ad3bd51bb99c1f`.
+Its parent is the selected-send CLI above. Tools, features, frozen inputs,
+output checks and CPU method are unchanged. Five A/A and five alternating A/B
+pairs produce:
+
+| Original command | Parent CPU ms (range) | Candidate CPU ms (range) | CPU change | Instruction change |
+| --- | ---: | ---: | ---: | ---: |
+| `ring:run(1000,750000)` | 3,518.334 (3,512.454-3,531.498) | 3,550.327 (3,525.418-3,576.658) | +0.909% | +0.025% |
+| `ping_pong_bench:run(300000)` | 15,764.876 (15,416.373-15,807.207) | 14,024.875 (13,825.991-14,196.671) | -11.037% | -5.807% |
+
+Gen_server CPU and instruction ranges are disjoint in the improving direction;
+all five paired CPU observations improve. A/A CPU median drift is +0.350%.
+Ring CPU ranges overlap. A larger independent seven-pair ring repeat also
+has overlapping ranges: +0.566% CPU median, +0.028% instructions and -0.126%
+A/A CPU drift. There is no qualified ring CPU change. Its tiny instruction
+increase is consistent across the two comparisons.
+
+Command peak RSS medians in the first comparison are 208.60 to 216.95 MiB
+for ring and 178.66 to 189.67 MiB for gen_server. The earlier mapping probe
+compares different frozen products and does not establish the cause of this
+later product's RSS change. Density remains unqualified.
+
+A separate three-pair historical gen_server comparison costs 14,148.612 ms
+CPU against 2,979.495 ms, or 4.749x; instructions cost 3.720x. CPU and instruction
+ranges remain disjoint in the more expensive direction. The historical A/A
+CPU drift is -0.183%. This is a direct measurement of the later product, not a
+multiplication of gains from separate campaigns. No other historical row or
+native benchmark is refreshed for this product.
+
+The simplified gen-call test control now uses about 2.08 dispatcher entries,
+0.06 operand settlements and 60.6 allocations per round, with its recurring
+process-BIF and selected-send stops removed. These optimized-test counts are
+separate from the original CLI benchmark above. The cut passes 161 interpreter
+library tests, 56 affected scheduler controls, strict owning lint and both
+independent source reviews. Full S3 allocation/resource and final release
+acceptance remain open; compact leaf construction is the next implementation
+batch, not part of these frozen measurements.

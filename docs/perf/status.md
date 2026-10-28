@@ -10,6 +10,28 @@ and settings. Current pinned OTP separately owns semantic correctness.
 
 ## Latest focused comparison
 
+The [rootless process-BIF comparison](runs/selected-send-copy-2026-10-28.md#rootless-process-bif-results)
+lowers original gen_server whole-child CPU by 11.037% and instructions by
+5.807% against its selected-send parent, with disjoint ranges and all five
+paired CPU observations improving. Ring CPU ranges overlap in both the first
+screen and a larger repeat; no CPU change is qualified. Ring instructions
+increase about 0.028% in the repeat.
+
+A fresh historical gen_server comparison still costs 4.749x CPU and 3.720x
+instructions against the coherent reconstruction. Those are whole-child costs,
+not original startup-subtracted metrics. Other historical and native rows
+have not been refreshed for this later product. Command peak RSS rises; its
+cause and population density remain unqualified.
+
+The rootless result and monitor-origin cut passes affected interpreter and
+scheduler tests, strict lint and independent reviews. Its simplified gen-call
+law records about 2.08 dispatcher entries, 0.06 operand settlements and 60.6
+allocations. Recurring process-BIF and selected-send stops are removed in that
+control; the allocation target is 52. These are optimized-test diagnostics.
+Compact leaf construction and full S3 acceptance remain open.
+
+## Earlier selected-send comparison
+
 The [selected-send comparison](runs/selected-send-copy-2026-10-28.md) measures
 the copy-accounting and ordering cut against the borrowed-context parent.
 Independent repeats confirm higher whole-child CPU: ring +2.753% and gen_server
@@ -18,13 +40,12 @@ Command peak RSS rises by about 20 MiB. A held-startup probe attributes most of
 that difference to executable file-backed residency; it does not establish
 per-process heap growth or a cause in message storage.
 
-The native boundary comparison also finds separated, slower raw and typed
+This earlier native comparison also finds separated, slower raw and typed
 service rows and Fiber control. Other native ranges overlap; no native gain
-is qualified. The separate current historical CPU comparison remains at
-4.043x for ring and 5.362x for gen_server against the coherent reconstruction.
-Those are whole-child CPU observations, and only those two historical rows
-are refreshed. Full transaction, density, scaling and original-metric recovery
-remain required.
+is qualified. Its historical CPU comparison costs 4.043x for ring and 5.362x
+for gen_server against the reconstruction. The dated report preserves each
+product and method; full transaction, density, scaling and original-metric
+recovery remain required.
 
 ## Earlier focused comparisons
 
