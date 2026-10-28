@@ -6544,6 +6544,7 @@ struct PreparedB5Collection {
 
 struct PreparedB5Minor {
     descriptor: CanonicalDescriptor,
+    retained_young: Option<(usize, usize)>,
     promoted_words: Vec<ObjectStorageWord>,
     promoted_starts: Vec<DirectStartMetadata>,
     cold_word_patches: Vec<PreparedB5MinorColdWordPatch>,
@@ -6775,6 +6776,7 @@ struct B5CollectionPlan {
     literal_release: Option<LiteralReleaseSelection>,
     literal_area_forwarding: collection::LiteralAreaForwarding,
     preserve_old: bool,
+    retain_young: bool,
     retained_fragment_cold: Vec<u8>,
 }
 
@@ -8512,18 +8514,9 @@ impl<'owner> LiveB5Source<'owner> {
                             source_index,
                         },
                     )?;
-                let pointer = if collection.preserve_old
-                    && self.descriptor.old_capacity != 0
-                    && direct.destination_space == DirectSpace::Old
-                {
-                    destination_direct_pointer(self.core, DirectSpace::Old, destination_index)?
-                } else {
-                    destination_direct_pointer(
-                        destination_base,
-                        direct.destination_space,
-                        destination_index,
-                    )?
-                };
+                let pointer = collection.destination_pointer(
+                    self, destination_base, direct.destination_space, destination_index,
+                )?;
                 work.direct_references_rewritten = work
                     .direct_references_rewritten
                     .checked_add(1)

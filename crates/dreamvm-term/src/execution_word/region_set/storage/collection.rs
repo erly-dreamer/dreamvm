@@ -236,6 +236,7 @@ impl B5CollectionPlan {
             literal_release: None,
             literal_area_forwarding: LiteralAreaForwarding::default(),
             preserve_old: true,
+            retain_young: false,
             retained_fragment_cold: Vec::new(),
         })
     }
@@ -740,6 +741,12 @@ impl RegionSetOwner {
                 && source.marker.epoch() == retirement.publication.epoch(),
             "the prepared Minor names the unchanged publication"
         );
+        if let Some((capacity, old_len)) = minor.retained_young {
+            assert_eq!(source.descriptor.young_capacity, capacity);
+            assert_eq!(source.descriptor.young_len, old_len);
+            assert!(replacement.descriptor.young_len <= old_len);
+            assert_eq!(replacement.descriptor.young_capacity, replacement.descriptor.young_len);
+        }
         if source.descriptor.old_capacity != minor.descriptor.old_capacity {
             assert_eq!(source.descriptor.old_capacity, 0);
             assert_eq!(source.descriptor.old_len, 0);
@@ -763,9 +770,22 @@ impl RegionSetOwner {
                 .set_start(source.descriptor.old_len + offset, start)
                 .expect("the prepared promotion retains its Old reservation");
         }
-        // The candidate Young allocation is already fully initialized. Moving
-        // its Vec owner preserves the exact addresses used in staged words.
-        core::mem::swap(&mut source.young, &mut replacement.young);
+        if let Some((_, old_len)) = minor.retained_young {
+            let new_len = replacement.descriptor.young_len;
+            source.young.words[..new_len].copy_from_slice(&replacement.young.words[..new_len]);
+            for index in 0..new_len {
+                let start = replacement.young.start(index).expect("staged Young starts remain valid");
+                source.young.set_start(index, start).expect("retained Young starts remain valid");
+            }
+            for index in new_len..old_len {
+                source.young.words[index] = ObjectStorageWord::uninitialized();
+                source.young.set_start(index, DirectStartMetadata::heap(DirectStartShape::Vacant))
+                    .expect("the obsolete Young prefix remains in its original buffer");
+            }
+        } else {
+            // Growth publishes the fully initialized candidate buffer.
+            core::mem::swap(&mut source.young, &mut replacement.young);
+        }
         core::mem::swap(&mut source.marker, &mut replacement.marker);
 
         for patch in minor.cold_word_patches {
@@ -1489,7 +1509,7 @@ impl RegionSetOwner {
         let reachability = &trace.reachability;
         let excluded = trace.excluded;
         let traced_roots = roots;
-        let collection = B5CollectionPlan::prepare(
+        let mut collection = B5CollectionPlan::prepare(
             &source,
             reachability,
             &trace.retained_fragment_starts,
@@ -1502,6 +1522,7 @@ impl RegionSetOwner {
         let replacement_descriptor =
             collection.replacement_descriptor(&source, young_capacity_floor)?;
         if collection.preserve_old && mode == B5CollectionMode::Minor {
+            collection.retain_young = replacement_descriptor.young_capacity == source.descriptor.young_capacity;
             return Self::prepare_in_place_minor_collection(
                 lease,
                 &source,
@@ -1750,6 +1771,9 @@ impl RegionSetOwner {
             collection.expected_binary_vheap(source, &trace.reachability)?;
 
         let young_len = collection.destination_live_words(DirectSpace::Young)?;
+        if collection.retain_young && young_len > source.descriptor.young_len {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
         let promoted_words_len = collection.young_survivors.live_words;
         let candidate_old_capacity = if replacement.old_capacity == source.descriptor.old_capacity {
             0
@@ -1764,7 +1788,7 @@ impl RegionSetOwner {
                     .as_ref()
                     .map_or(0, |plan| plan.fragment_words),
             young_survivor_words: replacement.young_survivor_words,
-            young_capacity: replacement.young_capacity,
+            young_capacity: if collection.retain_young { young_len } else { replacement.young_capacity },
             old_capacity: candidate_old_capacity,
             old_len: 0,
             cold_len: 0,
@@ -1947,6 +1971,7 @@ impl RegionSetOwner {
             retirement: source.retirement_plan(),
             in_place_minor: Some(PreparedB5Minor {
                 descriptor: replacement,
+                retained_young: collection.retain_young.then_some((source.descriptor.young_capacity, source.descriptor.young_len)),
                 promoted_words,
                 promoted_starts,
                 cold_word_patches,
@@ -4741,20 +4766,8 @@ fn rewrite_collected_direct_map_field(
                                 source_index: target_view.start(),
                             },
                         )?;
-                    let target_core = if collection.preserve_old
-                        && source.descriptor.old_capacity != 0
-                        && direct.destination_space == DirectSpace::Old
-                    {
-                        source.core
-                    } else {
-                        destination
-                    };
                     (
-                        destination_direct_pointer(
-                            target_core,
-                            direct.destination_space,
-                            destination_index,
-                        )?,
+                        collection.destination_pointer(source, destination, direct.destination_space, destination_index)?,
                         direct_kind_for_map_allocation(kind),
                     )
                 }
@@ -5534,6 +5547,20 @@ fn collected_direct_destination(
 }
 
 impl B5CollectionPlan {
+    pub(super) fn destination_pointer(
+        &self,
+        source: &LiveB5Source<'_>,
+        candidate: &RegionSetCore,
+        space: DirectSpace,
+        index: usize,
+    ) -> Result<NonNull<ObjectStorageWord>, B5ProjectionRejection> {
+        let retain = match space {
+            DirectSpace::Young => self.retain_young,
+            DirectSpace::Old => self.preserve_old && source.descriptor.old_capacity != 0,
+        };
+        destination_direct_pointer(if retain { source.core } else { candidate }, space, index)
+    }
+
     pub(super) fn rewrite_match_context_source(
         &self,
         source: &LiveB5Source<'_>,
@@ -6273,6 +6300,7 @@ impl B5CollectionPlan {
             literal_release: release.map(|(selection, _, _)| selection),
             literal_area_forwarding: LiteralAreaForwarding::default(),
             preserve_old,
+            retain_young: false,
             retained_fragment_cold: selected_cold,
         };
         if let Some(released) = released_area {
