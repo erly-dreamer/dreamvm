@@ -395,7 +395,8 @@ pub use selected_native_entry::{
 #[cfg(feature = "scoped-transaction-jit")]
 #[doc(hidden)]
 pub use selected_native_transaction::{
-    NativeTransactionInvocationScope, NativeTransactionOperation, bind_native_transaction_operation,
+    NativeTransactionEntryRequest, NativeTransactionInvocationScope, NativeTransactionOperation,
+    bind_native_transaction_operation,
 };
 
 mod selected_atomic_load;

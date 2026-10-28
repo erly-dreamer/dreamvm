@@ -12,6 +12,11 @@ pub enum InterpError {
     /// Accepted local-call transition awaiting the actual scoped native consumer.
     #[error("accepted native local call entry requested")]
     NativeLocalCallEntryRequested(NativeLocalCallEntryRequest),
+    /// Fresh transaction entry offered by the current Dispatcher after return.
+    #[cfg(feature = "scoped-transaction-jit")]
+    #[doc(hidden)]
+    #[error("fresh native transaction entry requested")]
+    NativeTransactionEntryRequested(NativeTransactionEntryRequest),
     /// The instruction pointer moved out of bounds.
     #[error("instruction pointer out of range: ip={ip} module={module}")]
     InstructionPointerOutOfRange {
@@ -977,6 +982,8 @@ impl InterpError {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::NativeLocalCallEntryRequested(..) => "NativeLocalCallEntryRequested",
+            #[cfg(feature = "scoped-transaction-jit")]
+            Self::NativeTransactionEntryRequested(..) => "NativeTransactionEntryRequested",
             Self::InstructionPointerOutOfRange { .. } => "InstructionPointerOutOfRange",
             Self::UnsupportedInstruction { .. } => "UnsupportedInstruction",
             Self::ForeignActivatedOperand => "ForeignActivatedOperand",

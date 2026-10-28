@@ -2,6 +2,73 @@
 use super::*;
 use dreamvm_native_statepoint::TransactionFrontier as Frontier;
 
+/// One fresh return offer, valid only with its current Dispatcher loan.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct NativeTransactionEntryRequest {
+    source: dreamvm_ir::InstructionSource,
+    call_ip: usize,
+    steps: u32,
+}
+
+impl NativeTransactionEntryRequest {
+    /// Exact restored caller source.
+    pub fn source(&self) -> dreamvm_ir::InstructionSource {
+        self.source
+    }
+
+    /// Original returning-call coordinate in the same function.
+    pub fn call_ip(&self) -> usize {
+        self.call_ip
+    }
+
+    /// Source steps already charged in this slot.
+    pub fn steps(&self) -> u32 {
+        self.steps
+    }
+}
+
+impl Dispatcher<'_, '_, '_> {
+    /// Withdraw the one-shot offer after the original return postlude.
+    /// The offer is usable only with this still-borrowed Dispatcher.
+    #[doc(hidden)]
+    pub fn take_native_transaction_return_request(
+        &mut self,
+    ) -> Option<NativeTransactionEntryRequest> {
+        let call_ip = self.transaction_return_hint.take()?;
+        let resume_ip = self.process.ip;
+        if call_ip.checked_add(1) != Some(resume_ip) {
+            return None;
+        }
+        let call = self.cur_module.instructions.get(call_ip)?;
+        if !matches!(
+            call,
+            Instruction::Call { .. }
+                | Instruction::CallExt { .. }
+                | Instruction::CallFun { .. }
+                | Instruction::CallFun2 { .. }
+        ) {
+            return None;
+        }
+        let caller = self.cur_module.function_at_ip(call_ip)?;
+        let resume = self.cur_module.function_at_ip(resume_ip)?;
+        if caller.entry != resume.entry {
+            return None;
+        }
+        Some(NativeTransactionEntryRequest {
+            source: dreamvm_ir::InstructionSource {
+                function: dreamvm_ir::FunctionSourceIdentity {
+                    module: self.cur_module.semantic_identity(),
+                    entry: caller.entry,
+                },
+                offset: dreamvm_ir::InstructionOffset::new(resume_ip),
+            },
+            call_ip,
+            steps: self.slot_steps,
+        })
+    }
+}
+
 /// Original Dispatcher and generation-bound operations for one native entry.
 /// This lexical owner contains no alternate term roots or continuation.
 #[doc(hidden)]
