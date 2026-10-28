@@ -254,13 +254,19 @@ fn reply_for(request: BoundaryCall) -> BoundaryReply {
     }
 }
 
-fn assert_reply(reply: BoundaryReply, expected_sequence: u64) {
-    match reply {
-        BoundaryReply::Control { sequence } => assert_eq!(sequence, expected_sequence),
-        BoundaryReply::CopiedBinary { sequence, payload } => {
+fn assert_reply(reply: BoundaryReply, expected_shape: &Shape, expected_sequence: u64) {
+    match (expected_shape, reply) {
+        (Shape::Control, BoundaryReply::Control { sequence }) => {
             assert_eq!(sequence, expected_sequence);
-            assert_eq!(payload.as_slice().len(), BINARY_BYTES);
         }
+        (
+            Shape::CopiedBinary(expected_payload),
+            BoundaryReply::CopiedBinary { sequence, payload },
+        ) => {
+            assert_eq!(sequence, expected_sequence);
+            assert_eq!(payload.as_slice(), expected_payload.as_slice());
+        }
+        _ => panic!("benchmark reply has the wrong variant"),
     }
 }
 
@@ -517,7 +523,7 @@ async fn verify_service(handle: &ProcessHandle) {
             .call(shape.request(sequence), CALL_TIMEOUT)
             .await
             .expect("benchmark service answers its smoke call");
-        assert_reply(reply, sequence);
+        assert_reply(reply, &shape, sequence);
     }
 }
 
