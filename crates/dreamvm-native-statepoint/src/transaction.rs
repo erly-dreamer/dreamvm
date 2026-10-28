@@ -174,6 +174,53 @@ pub struct TransactionSite {
     pub source_steps: u32,
 }
 
+/// An immediate or canonical register input to a candidate Small operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionScalarInput {
+    /// The original canonical register.
+    Register(Register),
+    /// An already portable Small literal.
+    Small(i64),
+}
+
+/// One source-derived scalar operation and its ordered transfer suffix.
+///
+/// The exact BIF identity and arithmetic operation still require independent
+/// binding qualification. This certificate holds no runtime term or receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransactionScalarInterval {
+    /// Original arithmetic source ordinal, used for before-source deoptimization.
+    source: u32,
+    /// Original ordered operands, each read before the result is published.
+    inputs: [TransactionScalarInput; 2],
+    /// Original destination of the one outstanding arithmetic result.
+    destination: Register,
+    /// Original successful successor in the same function.
+    success: u32,
+    /// End of the ordered pure-transfer suffix, exclusive. Equal to success
+    /// when that successor is not a uniquely entered transfer.
+    transfer_end: u32,
+}
+
+impl TransactionScalarInterval {
+    /// Exact arithmetic source ordinal.
+    pub fn source(self) -> u32 {
+        self.source
+    }
+    /// Original ordered operand pair.
+    pub fn inputs(self) -> [TransactionScalarInput; 2] {
+        self.inputs
+    }
+    /// Original destination register.
+    pub fn destination(self) -> Register {
+        self.destination
+    }
+    /// Exact successful successor and exclusive ordered-transfer end.
+    pub fn successors(self) -> (u32, u32) {
+        (self.success, self.transfer_end)
+    }
+}
+
 /// One original ordered control action and its local source ordinal, if any.
 pub struct TransactionSuccessor<'a> {
     /// Original outcome, transfer and source/target identities.
@@ -190,6 +237,7 @@ pub struct TransactionPlan {
     x_extent: usize,
     y_extent: usize,
     prefix_ends: Vec<u32>,
+    predecessors: Vec<u8>,
     fingerprint: [u8; 32],
 }
 
@@ -233,13 +281,75 @@ impl TransactionPlan {
             })
     }
 
+    /// Derive the single-result arithmetic interval from its exact source.
+    ///
+    /// The caller must independently qualify the actual BIF binding and its
+    /// original costs. A failed qualification resumes before the source. The
+    /// original successful action retains all clobber and frame transfers;
+    /// publication must apply it and the ordered suffix at their source points.
+    pub fn scalar_interval(
+        &self,
+        module: &DreamModule,
+        ordinal: u32,
+    ) -> Option<TransactionScalarInterval> {
+        use dreamvm_ir::ControlFlowEdgeKind;
+        let site = self.sites.get(ordinal as usize)?;
+        if site.kind != TransactionSiteKind::ArithmeticCandidate
+            || self.source_entry(site.source) != Some(ordinal)
+        {
+            return None;
+        }
+        let binding = self.execution.bind(module).ok()?;
+        let node = self.execution.instruction(site.source.offset)?;
+        let instruction = binding.resolve_node(node)?;
+        let (a, b, destination) = match instruction {
+            Instruction::Bif2 { a, b, dst, .. } | Instruction::GcBif2 { a, b, dst, .. } => {
+                (a, b, *dst)
+            }
+            _ => return None,
+        };
+        let input = |operand: &Operand| match operand {
+            Operand::Register(register) => Some(TransactionScalarInput::Register(*register)),
+            Operand::Literal(value) => match value.as_ref() {
+                dreamvm_ir::ModuleValue::Small(value) => {
+                    Some(TransactionScalarInput::Small(*value))
+                }
+                _ => None,
+            },
+        };
+        let mut success = self
+            .successors(ordinal)
+            .filter(|edge| matches!(edge.action.kind, ControlFlowEdgeKind::FallThrough));
+        let successor = success.next()?.ordinal?;
+        if success.next().is_some() {
+            return None;
+        }
+        let next = usize::try_from(successor).ok()?;
+        let transfer_end = if self.predecessors.get(next) == Some(&1) {
+            self.prefix_ends
+                .get(next)
+                .copied()
+                .filter(|end| *end > successor)
+                .unwrap_or(successor)
+        } else {
+            successor
+        };
+        Some(TransactionScalarInterval {
+            source: ordinal,
+            inputs: [input(a)?, input(b)?],
+            destination,
+            success: successor,
+            transfer_end,
+        })
+    }
+
     /// Offer an exact proven source point; refusal keeps canonical bytecode.
     pub fn source_entry(&self, source: InstructionSource) -> Option<u32> {
         let ordinal = self.ordinal(source)?;
-        (!matches!(
-            self.sites.get(ordinal as usize)?.kind,
-            TransactionSiteKind::ColdExit
-        ))
+        let site = self.sites.get(ordinal as usize)?;
+        (site.state.is_some()
+            && site.initialized.is_some()
+            && !matches!(site.kind, TransactionSiteKind::ColdExit))
         .then_some(ordinal)
     }
 
@@ -471,6 +581,7 @@ pub fn prepare_transaction_plan(
         x_extent,
         y_extent,
         prefix_ends,
+        predecessors,
         fingerprint,
     })
 }
@@ -567,7 +678,13 @@ mod tests {
         dreamvm_ir::lower(&beam, &bifs).expect("validated fixture lowers")
     }
 
-    fn check_function(module: &DreamModule, name: &str, arity: u32) {
+    fn check_function(
+        module: &DreamModule,
+        name: &str,
+        arity: u32,
+        required: &[TransactionFrontier],
+        scalar: bool,
+    ) {
         let function = module
             .functions
             .iter()
@@ -584,9 +701,42 @@ mod tests {
             plan.source_entry(plan.sites()[plan.entry() as usize].source),
             Some(plan.entry())
         );
+        for frontier in required {
+            assert!(
+                plan.sites()
+                    .iter()
+                    .any(|site| site.kind == TransactionSiteKind::Frontier(*frontier)
+                        && plan.source_entry(site.source).is_some()),
+                "{name}/{arity} must qualify its original {frontier:?} source"
+            );
+        }
+        if scalar {
+            assert!(
+                plan.sites().iter().enumerate().any(|(ordinal, site)| {
+                    site.kind == TransactionSiteKind::ArithmeticCandidate
+                        && plan.scalar_interval(module, ordinal as u32).is_some()
+                }),
+                "{name}/{arity} must admit its original scalar source"
+            );
+        }
         for (ordinal, site) in plan.sites().iter().enumerate() {
             assert_eq!(plan.ordinal(site.source), Some(ordinal as u32));
             assert_eq!(site.source_steps, 1);
+            if let Some(interval) = plan.scalar_interval(module, ordinal as u32) {
+                assert_eq!(interval.source(), ordinal as u32);
+                let (success, end) = interval.successors();
+                assert!(success <= end && end as usize <= plan.sites().len());
+                assert!(
+                    plan.sites()[success as usize..end as usize]
+                        .iter()
+                        .all(|site| site.kind == TransactionSiteKind::PureTransfer)
+                );
+                assert!(plan.successors(interval.source()).any(|edge| matches!(
+                    edge.action.kind,
+                    dreamvm_ir::ControlFlowEdgeKind::FallThrough
+                ) && edge.ordinal
+                    == Some(success)));
+            }
             if let Some(prefix) = plan.pure_prefix(ordinal as u32) {
                 assert!(!prefix.is_empty());
                 assert!(
@@ -623,41 +773,106 @@ mod tests {
             &lower_fixture("native_gen_server_transaction"),
             "handle_call",
             3,
+            &[],
+            false,
         );
     }
 
     #[test]
     fn real_gen_client_source_plan() {
-        check_function(&lower_fixture("otp/gen"), "do_call", 4);
+        check_function(
+            &lower_fixture("otp/gen"),
+            "do_call",
+            4,
+            &[
+                TransactionFrontier::RecvMarkerReserve,
+                TransactionFrontier::RecvMarkerBind,
+                TransactionFrontier::RecvMarkerUse,
+                TransactionFrontier::LoopRec,
+                TransactionFrontier::WaitTimeout,
+            ],
+            false,
+        );
     }
 
     #[test]
     fn real_gen_server_client_handler_source_plan() {
-        check_function(&lower_fixture("otp/gen_server"), "call", 2);
+        check_function(
+            &lower_fixture("otp/gen_server"),
+            "call",
+            2,
+            &[TransactionFrontier::Catch, TransactionFrontier::CatchEnd],
+            false,
+        );
     }
 
     #[test]
     fn real_gen_server_loop_source_plan() {
-        check_function(&lower_fixture("otp/gen_server"), "loop", 5);
+        check_function(
+            &lower_fixture("otp/gen_server"),
+            "loop",
+            5,
+            &[
+                TransactionFrontier::LoopRec,
+                TransactionFrontier::WaitTimeout,
+            ],
+            false,
+        );
     }
 
     #[test]
     fn real_gen_server_fun_handler_source_plan() {
-        check_function(&lower_fixture("otp/gen_server"), "try_handle_call", 4);
+        check_function(
+            &lower_fixture("otp/gen_server"),
+            "try_handle_call",
+            4,
+            &[
+                TransactionFrontier::Try,
+                TransactionFrontier::CallFun2,
+                TransactionFrontier::TryEnd,
+            ],
+            false,
+        );
     }
 
     #[test]
     fn real_gen_server_decode_source_plan() {
-        check_function(&lower_fixture("otp/gen_server"), "decode_msg", 6);
+        check_function(
+            &lower_fixture("otp/gen_server"),
+            "decode_msg",
+            6,
+            &[],
+            false,
+        );
     }
 
     #[test]
     fn real_gen_server_handle_source_plan() {
-        check_function(&lower_fixture("otp/gen_server"), "handle_msg", 3);
+        check_function(
+            &lower_fixture("otp/gen_server"),
+            "handle_msg",
+            3,
+            &[],
+            false,
+        );
     }
 
     #[test]
     fn real_counter_callback_source_plan() {
-        check_function(&lower_fixture("g1_counter"), "handle_call", 3);
+        check_function(&lower_fixture("g1_counter"), "handle_call", 3, &[], true);
+    }
+    #[test]
+    fn real_ring_scalar_source_plan() {
+        check_function(
+            &lower_fixture("ring"),
+            "loop",
+            3,
+            &[
+                TransactionFrontier::LoopRec,
+                TransactionFrontier::RemoveMessage,
+                TransactionFrontier::Send,
+            ],
+            true,
+        );
     }
 }
