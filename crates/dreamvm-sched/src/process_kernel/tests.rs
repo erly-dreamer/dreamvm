@@ -13611,3 +13611,252 @@ fn ordinary_and_absent_origin_demonitor_flush_run_the_original_actor_and_erts_lo
         .join()
         .unwrap();
 }
+
+#[cfg(all(feature = "beam", feature = "test-observability"))]
+#[test]
+fn selected_spawn_abandon_retries_original_completion_and_retires_source() {
+    use erly_etf::Term;
+
+    struct SourceDrop(Arc<AtomicUsize>);
+    impl Drop for SourceDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    impl ErasedResource for SourceDrop {
+        fn is_closed(&self) -> bool {
+            false
+        }
+        fn force_close(&self) {}
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+    fn reply(scheduler: &mut crate::Scheduler, observer: &DreamPid) -> Term {
+        for _ in 0..128 {
+            scheduler.kernel.drain_native_process_signals(observer);
+            if let Some(message) = take_native_fixture_message(&mut scheduler.kernel, observer) {
+                return dreamvm_etf::owned_to_etf(message).unwrap();
+            }
+            if let crate::RunResult::Exception(pid, failure) = scheduler.run_one() {
+                panic!("actor {pid:?} failed: {failure:?}");
+            }
+        }
+        panic!("the original actor did not publish its result");
+    }
+
+    std::thread::Builder::new()
+        .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            for function_name in ["abandon", "abandon_apply"] {
+                for active in [false, true] {
+                    let mut bifs = dreamvm_bif_erlang::BifTable::new();
+                    bifs.extend_process_bif_resolver();
+                    let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+                    for fixture in ["otp/erlang", "process_bifs_selected"] {
+                        let beam = dreamvm_loader::parse_beam(
+                            dreamvm_test_fixtures::fixture_bytes(fixture),
+                        )
+                        .unwrap();
+                        let module = dreamvm_ir::lower(
+                            &beam,
+                            scheduler.arc_environment().bifs.bif_table.as_ref(),
+                        )
+                        .unwrap();
+                        let activated = scheduler
+                            .activate_portable_module(Arc::new(module))
+                            .unwrap();
+                        if fixture == "process_bifs_selected" {
+                            let observer = scheduler.kernel.spawn_resident(SpawnOpts::default());
+                            let function = scheduler.atom_table().intern(function_name).unwrap();
+                            let entry = scheduler
+                                .prepare_selected_direct_entry(
+                                    function,
+                                    &[Term::Pid(observer.to_erly())],
+                                )
+                                .unwrap();
+                            let actor = scheduler.spawn_activated_module(
+                                activated,
+                                entry,
+                                SpawnOpts::default(),
+                            );
+                            assert_eq!(
+                                reply(&mut scheduler, &observer),
+                                Term::Tuple(vec![
+                                    Term::Atom(erly_symbols::Atom::known("ready")),
+                                    Term::Pid(actor.to_erly()),
+                                ])
+                            );
+                            let reference = scheduler.kernel.state.mint_ref();
+                            let drops = Arc::new(AtomicUsize::new(0));
+                            if active {
+                                let resource = ResourceRef::from_erased(
+                                    Arc::new(SourceDrop(Arc::clone(&drops))),
+                                    "abandon_scheduler_source",
+                                );
+                                let plan = PreparedTermBuildPlan::build(0, move |builder, _| {
+                                    let value = builder.resource(resource)?;
+                                    builder.select_result(value)
+                                })
+                                .unwrap();
+                                let (tag, incident) =
+                                    dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                                        scheduler.kernel.state.term_domain_lease(),
+                                        plan,
+                                        |atom: erly_symbols::Atom| {
+                                            scheduler.kernel.atom_table.intern(atom.as_str())
+                                        },
+                                    )
+                                    .unwrap();
+                                assert!(!incident);
+                                let peer = erly_symbols::NodeName::parse("peer@host").unwrap();
+                                scheduler
+                                    .kernel
+                                    .with_resident_mut(&actor, |process| {
+                                        process.rare_mut().dist_spawn_reply_state.insert(
+                                            reference.clone(),
+                                            dreamvm_process::DistSpawnReplyState {
+                                                peer_node: peer.clone(),
+                                                connection_epoch: None,
+                                                reply_tag: tag,
+                                                no_smsg: false,
+                                                no_emsg: false,
+                                                link: false,
+                                                monitor: false,
+                                                monitor_tag: None,
+                                            },
+                                        );
+                                    })
+                                    .unwrap();
+                                scheduler.kernel.state.queue_dist_spawn_request(
+                                    dreamvm_process::PendingDistSpawnRequest {
+                                        target_node: peer,
+                                        connection_epoch: None,
+                                        from: actor.clone(),
+                                        group_leader: actor.clone(),
+                                        module: erly_symbols::Atom::known("erlang"),
+                                        function: erly_symbols::Atom::known("apply"),
+                                        arity: 0,
+                                        args: OwnedTerm::portable_nil(),
+                                        request_ref: reference.clone(),
+                                        options: OwnedTerm::portable_nil(),
+                                        trace_token: None,
+                                    },
+                                );
+                            }
+                            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                                let request = builder.atom(erly_symbols::Atom::known("request"))?;
+                                let reference = builder.reference(reference.clone())?;
+                                let command = builder.tuple(&[request, reference])?;
+                                builder.select_result(command)
+                            })
+                            .unwrap();
+                            let (command, incident) =
+                                dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                                    scheduler.kernel.state.term_domain_lease(),
+                                    plan,
+                                    |atom: erly_symbols::Atom| {
+                                        scheduler.kernel.atom_table.intern(atom.as_str())
+                                    },
+                                )
+                                .unwrap();
+                            assert!(!incident);
+                            scheduler
+                                .kernel
+                                .publish_selected_mailbox_payload(
+                                    &actor,
+                                    SelectedMailboxPayload::Owned(command),
+                                    dreamvm_process::InboxMessageTokenPurpose::Reset,
+                                    false,
+                                    true,
+                                    None,
+                                    None,
+                                )
+                                .unwrap()
+                                .expect("the original actor accepts its request");
+                            if active {
+                                ProcessState::reject_next_dist_spawn_abandon_admission();
+                                let mut retained = false;
+                                for _ in 0..64 {
+                                    if let crate::RunResult::Exception(pid, failure) =
+                                        scheduler.run_one()
+                                    {
+                                        panic!("actor {pid:?} failed: {failure:?}");
+                                    }
+                                    retained = scheduler
+                                        .kernel
+                                        .with_beam_task_mut(&actor, |task| {
+                                            task.interp.test_has_process_bif_completion()
+                                        })
+                                        .unwrap_or(false);
+                                    if retained {
+                                        break;
+                                    }
+                                }
+                                assert!(
+                                    retained,
+                                    "refusal retains the original completed invocation"
+                                );
+                                assert_eq!(drops.load(Ordering::SeqCst), 0);
+                                assert_eq!(
+                                    scheduler.kernel.with_resident(&actor, |process| process
+                                        .rare_opt()
+                                        .unwrap()
+                                        .dist_spawn_reply_state
+                                        .contains_key(&reference)),
+                                    Some(true)
+                                );
+                            }
+                            assert_eq!(
+                                reply(&mut scheduler, &observer),
+                                Term::Tuple(vec![
+                                    Term::Atom(erly_symbols::Atom::known("abandoned")),
+                                    Term::Atom(erly_symbols::Atom::known(if active {
+                                        "true"
+                                    } else {
+                                        "false"
+                                    })),
+                                ])
+                            );
+                            assert_eq!(drops.load(Ordering::SeqCst), usize::from(active));
+                            if active {
+                                assert_eq!(
+                                    scheduler.kernel.with_resident(&actor, |process| process
+                                        .rare_opt()
+                                        .unwrap()
+                                        .dist_spawn_reply_state
+                                        .contains_key(&reference)),
+                                    Some(false)
+                                );
+                            }
+                            assert!(
+                                take_native_fixture_message(&mut scheduler.kernel, &observer)
+                                    .is_none()
+                            );
+                            assert!(scheduler.kernel.test_deliver_owned_message(
+                                &actor,
+                                OwnedTerm::portable_atom(erly_symbols::Atom::known("stop")),
+                            ));
+                            let mut exited = false;
+                            for _ in 0..64 {
+                                match scheduler.run_one() {
+                                    crate::RunResult::Exited(pid, _, _) if pid == actor => {
+                                        exited = true;
+                                        break;
+                                    }
+                                    crate::RunResult::Exception(pid, failure) => {
+                                        panic!("actor {pid:?} failed: {failure:?}")
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            assert!(exited, "the original actor resumes and exits");
+                        }
+                    }
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

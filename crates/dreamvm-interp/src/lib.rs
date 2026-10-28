@@ -3265,6 +3265,14 @@ impl ProcessImpl {
         });
     }
 
+    /// Observe a completed process BIF retained for scheduler settlement.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn test_has_process_bif_completion(&self) -> bool {
+        self.pending_process_bif_completion.is_some()
+    }
+
     /// Whether a selected direct tail process BIF return is pending.
     #[doc(hidden)]
     #[must_use]

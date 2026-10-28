@@ -1,6 +1,6 @@
 %% Selected process BIF evidence keeps VM-local identities inside real BEAM.
 -module(process_bifs_selected).
--export([group/1, external_group/1, timer/1, display/1, info/1, gc/1, flush/1, io_case/1]).
+-export([group/1, external_group/1, timer/1, display/1, info/1, gc/1, flush/1, io_case/1, abandon/1, abandon_apply/1]).
 
 group(unset) -> group_leader() =:= self();
 group(set) ->
@@ -230,3 +230,19 @@ io_case(Case) ->
         true = group_leader(Original, self()),
         exit(Server, kill)
     end.
+
+%% Keep the caller alive so the scheduler can install an exact pending request.
+abandon(Parent) ->
+    Parent ! {ready, self()},
+    receive
+        {request, Ref} -> Parent ! {abandoned, spawn_request_abandon(Ref)}
+    end,
+    receive stop -> ok end.
+
+abandon_apply(Parent) ->
+    Parent ! {ready, self()},
+    receive
+        {request, Ref} ->
+            Parent ! {abandoned, apply(erlang, spawn_request_abandon, [Ref])}
+    end,
+    receive stop -> ok end.
