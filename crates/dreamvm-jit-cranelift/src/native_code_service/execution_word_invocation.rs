@@ -353,6 +353,66 @@ fn bind_requested_entry(
     }
 }
 
+#[cfg(feature = "scoped-transaction-jit")]
+fn bind_requested_transaction(
+    service: &NativeCodeService,
+    server: &mut dreamvm_code_server::CodeServer,
+    bifs: &BifTable,
+    callable: &dreamvm_code_server::CallableGenerationLease,
+    request: &dreamvm_interp::NativeTransactionEntryRequest,
+) -> Option<CodeBindingLease> {
+    let source = request.source()?;
+    let module = callable.module().module();
+    let head = module.function_at_ip(source.offset.index())?;
+    if head.entry != source.function.entry {
+        return None;
+    }
+    let head_ip = *module.label_offsets.get(&head.entry)?;
+    let product = dreamvm_native_code::NativeExecutionProduct::ScopedTransactionAbi35;
+    let bind = |server: &mut dreamvm_code_server::CodeServer| {
+        service.bind_callable_product_head(
+            server,
+            callable,
+            Some((head_ip, head.arity)),
+            Some(product),
+        )
+    };
+    let binding = match bind(server) {
+        Ok(binding) => binding,
+        Err(_) => {
+            let declaration = service
+                .inner
+                .plan
+                .limits()
+                .artifact()
+                .prebuild_declaration();
+            match service.request_transaction_head(module, head_ip, head.arity, bifs, declaration) {
+                NativeTextRequest::Owned => bind(server).ok()?,
+                NativeTextRequest::Pending(waiter) => {
+                    drop(waiter);
+                    return None;
+                }
+                NativeTextRequest::Bypass(_) => return None,
+            }
+        }
+    };
+    if !binding.matches_activation(callable) {
+        return None;
+    }
+    let (plan, costs, _) = binding.transaction_parts()?;
+    let site = plan
+        .execution()
+        .instruction(dreamvm_ir::InstructionOffset::new(request.call_ip()))?;
+    let call = plan.ordinal(site.source)?;
+    let target = plan.ordinal(source)?;
+    let (path, kinds) = costs.return_certificate(call)?;
+    if path.endpoints() != (call, target) || kinds.get(target as usize).copied().flatten().is_none()
+    {
+        return None;
+    }
+    Some(binding)
+}
+
 impl SelectedNativeExecutor for Executor {
     fn execution_available(&self) -> bool {
         if !cfg!(all(
