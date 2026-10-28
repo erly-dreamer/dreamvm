@@ -6272,8 +6272,13 @@ mod retained_bank_root_tests {
 }
 
 #[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
+type TransactionFallbackReceipt = (u32, u32, i32, i32);
+#[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
+type TransactionFallbackObservation = (dreamvm_ir::InstructionSource, Option<TransactionFallbackReceipt>);
+
+#[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
 std::thread_local! {
-    static TRANSACTION_FALLBACK_OBSERVATION: std::cell::Cell<Option<(dreamvm_ir::InstructionSource, Option<(u32, u32, i32, i32)>)>> = const { std::cell::Cell::new(None) };
+    static TRANSACTION_FALLBACK_OBSERVATION: std::cell::Cell<Option<TransactionFallbackObservation>> = const { std::cell::Cell::new(None) };
 }
 
 /// Observe the original committed fallback's steps and reductions once.
@@ -6283,7 +6288,7 @@ pub fn with_native_transaction_fallback_observation<R>(
     source: dreamvm_ir::InstructionSource,
     run: impl FnOnce() -> R,
 ) -> (R, Option<(u32, u32, i32, i32)>) {
-    struct Restore(Option<(dreamvm_ir::InstructionSource, Option<(u32, u32, i32, i32)>)>);
+    struct Restore(Option<TransactionFallbackObservation>);
     impl Drop for Restore {
         fn drop(&mut self) {
             TRANSACTION_FALLBACK_OBSERVATION.set(self.0);
