@@ -400,13 +400,34 @@ extern "C" fn transaction_operation<'outer, 'scope, 'dispatch, 'ctx, 'term_scope
         return u32::MAX;
     };
     let _caught = dreamvm_resources::CaughtDispatch::new();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let synchronization = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         frame.lender.sync_verified_control(
             frame.source_ordinal,
             frame.reductions,
             frame.instruction_steps,
             frame.paid_phase,
-        )?;
+        )
+    }));
+    match synchronization {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            if frame
+                .lender
+                .retain_framework_panic(Box::new("verified transaction control refused"))
+                .is_err()
+            {
+                std::process::abort();
+            }
+            return ResultCode::Panicked as u32;
+        }
+        Err(payload) => {
+            if frame.lender.retain_framework_panic(payload).is_err() {
+                std::process::abort();
+            }
+            return ResultCode::Panicked as u32;
+        }
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if runtime.code_epoch.load(Ordering::Acquire) != runtime.expected_epoch
             || runtime.trace_generation.load(Ordering::Acquire) != runtime.expected_trace_generation
             || runtime.debugger_attached.load(Ordering::Acquire)
@@ -448,7 +469,10 @@ extern "C" fn transaction_operation<'outer, 'scope, 'dispatch, 'ctx, 'term_scope
     }));
     let (status, next) = match result {
         Ok(Ok(value)) => value,
-        Ok(Err(_)) => return u32::MAX,
+        Ok(Err(_)) => (
+            ResultCode::BeforeSourceDeopt,
+            frame.lender.current_ordinal(),
+        ),
         Err(payload) => {
             if frame.lender.retain_framework_panic(payload).is_err() {
                 std::process::abort();
