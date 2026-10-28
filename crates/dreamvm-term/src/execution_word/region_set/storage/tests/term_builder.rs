@@ -5947,9 +5947,28 @@ fn unused_atom_and_root_roles_survive_leaf_promotion_and_transfer() {
         .unwrap();
     assert_resident_pid(&owner, commit.exported_root, &pid);
     let roots = commit.rewritten_existing_roots.unwrap();
+    assert_eq!(roots.len(), 2);
     let identity = owner.root_scan_identity(&domain.lease).unwrap();
     for root in roots.iter().copied() {
         owner.shallow_validate_root_word(&identity, root).unwrap();
     }
+    owner
+        .with_owner_term_ref(roots[0], |root| {
+            assert_eq!(root.tuple_arity().unwrap(), Some(1));
+            root.with_tuple_element(0, |element| assert!(element.is_nil()))
+                .unwrap()
+                .unwrap();
+        })
+        .unwrap();
+    owner
+        .with_owner_term_ref(roots[1], |root| {
+            root.with_cons(|head, tail| {
+                assert!(head.is_nil());
+                assert!(tail.is_nil());
+            })
+            .unwrap()
+            .unwrap();
+        })
+        .unwrap();
     owner.close();
 }
