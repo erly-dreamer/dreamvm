@@ -13,6 +13,7 @@ pub struct NativeTransactionInvocationScope<'scope, 'dispatch, 'ctx, 'term_scope
     observed_epoch: u64,
     ordinal: u32,
     escape: Option<Result<ProcessWord, InterpError>>,
+    panic: Option<Box<dyn core::any::Any + Send>>,
 }
 
 impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
@@ -61,6 +62,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             observed_epoch,
             ordinal,
             escape: None,
+            panic: None,
         })
     }
 
@@ -379,10 +381,166 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         )
     }
 
+    /// Execute one bound original primitive and settle its canonical outcome.
+    /// A caught panic remains in this scope until the Dispatcher loan ends.
+    #[doc(hidden)]
+    pub fn execute_frontier(
+        &mut self,
+        ordinal: u32,
+    ) -> Result<(dreamvm_native_code::TransactionOperationResult, u32), NativeLocalCallEntryRefusal>
+    {
+        use dreamvm_native_code::TransactionOperationResult as ResultCode;
+
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.execute_frontier_inner(ordinal)
+        })) {
+            Ok(result) => result,
+            Err(incident) => {
+                self.panic = Some(incident);
+                Ok((ResultCode::Panicked, self.ordinal))
+            }
+        }
+    }
+
+    fn execute_frontier_inner(
+        &mut self,
+        ordinal: u32,
+    ) -> Result<(dreamvm_native_code::TransactionOperationResult, u32), NativeLocalCallEntryRefusal>
+    {
+        use dreamvm_native_code::TransactionOperationResult as ResultCode;
+
+        if self.escape.is_some() || self.panic.is_some() || self.ordinal != ordinal {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        if self.epoch.load(std::sync::atomic::Ordering::Acquire) != self.observed_epoch {
+            return Ok((ResultCode::Interrupt, ordinal));
+        }
+        if self.dispatcher.process.gates.bits() != 0
+            || !self
+                .dispatcher
+                .transaction_source_shape_is_current(self.plan, ordinal)
+        {
+            return Ok((ResultCode::BeforeSourceDeopt, ordinal));
+        }
+        let site = self
+            .plan
+            .sites()
+            .get(ordinal as usize)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let operation = self
+            .operations
+            .get(ordinal as usize)
+            .copied()
+            .flatten()
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let owner = self.dispatcher.cur_module.owner().dispatch_borrow();
+        let binding = self
+            .plan
+            .execution()
+            .bind(owner.module())
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        let instruction = binding
+            .resolve_instruction(site.source)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let expected_frontier = match site.kind {
+            dreamvm_native_statepoint::TransactionSiteKind::Frontier(frontier) => Some(frontier),
+            dreamvm_native_statepoint::TransactionSiteKind::ArithmeticCandidate => {
+                self.plan.arithmetic_fallback(&binding, ordinal)
+            }
+            _ => None,
+        };
+        if expected_frontier != Some(operation.frontier) {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let cost = self.dispatcher.selected_instruction_cost(
+            instruction,
+            &owner,
+            site.source.offset.index(),
+        );
+        let before = self.dispatcher.process.fcalls;
+        let after = before.saturating_sub(cost as i32);
+        let steps = self.dispatcher.slot_steps.saturating_add(site.source_steps);
+        let call_or_return = matches!(
+            instruction,
+            Instruction::Call { .. }
+                | Instruction::CallOnly { .. }
+                | Instruction::CallExt { .. }
+                | Instruction::CallExtOnly { .. }
+                | Instruction::CallFun { .. }
+                | Instruction::CallFun2 { .. }
+                | Instruction::CallFunLast { .. }
+                | Instruction::CallFun2Last { .. }
+                | Instruction::Return
+        );
+        if self.dispatcher.preemptible
+            && LatencyPolicy::ALLOW_PREEMPTION
+            && ((cost != 0 && LatencyPolicy::should_yield(after))
+                || steps >= SLOT_STEP_CAP
+                || dreamvm_gc::young_alloc_pressure()
+                || (call_or_return && self.dispatcher.original_call_has_pending_controls()))
+        {
+            return Ok((ResultCode::BeforeSourceDeopt, ordinal));
+        }
+        let mut ip = self.dispatcher.process.ip;
+        let mut fcalls = after;
+        self.dispatcher.process.gates.expire_debugger_x_context();
+        let result = operation.invoke(
+            self.dispatcher,
+            instruction,
+            &owner,
+            &mut ip,
+            &mut fcalls,
+            before,
+        )?;
+        self.dispatcher.slot_steps = steps;
+        let outcome = self.dispatcher.finish_original_instruction(
+            result, &owner, ip, fcalls, before, cost, steps, false, false, false, None,
+        );
+        match outcome {
+            Ok(DispatchInstructionOutcome::Continue {
+                ip: next_ip,
+                fcalls: next_fcalls,
+            }) => {
+                self.dispatcher.process.ip = next_ip;
+                self.dispatcher.process.fcalls = next_fcalls;
+                if !owner.same_owner(self.dispatcher.cur_module.owner()) {
+                    return Ok((ResultCode::Handoff, ordinal));
+                }
+                let next = self.plan.successors(ordinal).find_map(|successor| {
+                    successor.ordinal.filter(|next| {
+                        self.plan
+                            .sites()
+                            .get(*next as usize)
+                            .is_some_and(|site| site.source.offset.index() == next_ip)
+                    })
+                });
+                if let Some(next) = next {
+                    self.ordinal = next;
+                    Ok((ResultCode::Completed, next))
+                } else {
+                    Ok((ResultCode::Handoff, ordinal))
+                }
+            }
+            Ok(DispatchInstructionOutcome::Finished(word)) => {
+                self.escape = Some(Ok(word));
+                Ok((ResultCode::Terminal, ordinal))
+            }
+            Err(error) => {
+                self.escape = Some(Err(error));
+                Ok((ResultCode::Pending, ordinal))
+            }
+        }
+    }
+
     /// Withdraw the original pending result while ending this lexical scope.
     #[doc(hidden)]
-    pub fn into_output(self) -> Option<Result<ProcessWord, InterpError>> {
-        self.escape
+    pub fn into_output(
+        self,
+    ) -> (
+        Option<Result<ProcessWord, InterpError>>,
+        Option<Box<dyn core::any::Any + Send>>,
+    ) {
+        (self.escape, self.panic)
     }
 }
 
@@ -501,7 +659,10 @@ type OperationFn =
 /// One original primitive selected while binding a transaction source.
 #[doc(hidden)]
 #[derive(Clone, Copy)]
-pub struct NativeTransactionOperation(OperationFn);
+pub struct NativeTransactionOperation {
+    frontier: Frontier,
+    run: OperationFn,
+}
 
 impl NativeTransactionOperation {
     fn invoke(
@@ -513,7 +674,7 @@ impl NativeTransactionOperation {
         fcalls: &mut i32,
         before: i32,
     ) -> Result<Result<(), DispatchStop>, NativeLocalCallEntryRefusal> {
-        (self.0)(dispatcher, instruction, module, ip, fcalls, before)
+        (self.run)(dispatcher, instruction, module, ip, fcalls, before)
     }
 }
 
@@ -542,10 +703,11 @@ macro_rules! transaction_operations {
         pub fn bind_native_transaction_operation(
             frontier: Frontier, instruction: &Instruction,
         ) -> Option<NativeTransactionOperation> {
-            Some(NativeTransactionOperation(match (frontier, instruction) {
+            let run: OperationFn = match (frontier, instruction) {
                 $((Frontier::$frontier, $pattern) => $name,)*
                 _ => return None,
-            }))
+            };
+            Some(NativeTransactionOperation { frontier, run })
         }
     }
 }

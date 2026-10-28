@@ -375,12 +375,6 @@ mod resident_owner_transfer;
 mod selected_native_entry;
 #[cfg(feature = "scoped-transaction-jit")]
 mod selected_native_transaction;
-#[cfg(feature = "scoped-transaction-jit")]
-#[doc(hidden)]
-pub use selected_native_transaction::{
-    NativeTransactionInvocationScope, NativeTransactionOperation,
-    bind_native_transaction_operation,
-};
 #[doc(hidden)]
 pub use dreamvm_native_statepoint::TermControlPlan;
 pub use selected_native_entry::NativeMachineChildSite;
@@ -397,6 +391,11 @@ pub use selected_native_entry::{
 #[doc(hidden)]
 pub use selected_native_entry::{
     with_native_call_trace_frontier, with_native_scoped_caller_admission_refusal,
+};
+#[cfg(feature = "scoped-transaction-jit")]
+#[doc(hidden)]
+pub use selected_native_transaction::{
+    NativeTransactionInvocationScope, NativeTransactionOperation, bind_native_transaction_operation,
 };
 
 mod selected_atomic_load;
@@ -1888,6 +1887,11 @@ pub(crate) enum NativeTermCallOnlyStep {
 // enforces this, but the explicit assert documents WHY the enum must stay
 // scalar.)
 const _: () = assert!(!std::mem::needs_drop::<DispatchStep>());
+
+enum DispatchInstructionOutcome {
+    Continue { ip: usize, fcalls: i32 },
+    Finished(ProcessWord),
+}
 
 #[allow(clippy::large_enum_variant)]
 enum DispatchStop {
@@ -10479,389 +10483,428 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             // The stopped view expires before the original register bank can
             // change. A later park must publish its own exact context.
             self.process.gates.expire_debugger_x_context();
-            match self.dispatch_instr(
+            let outcome = self.dispatch_instr(
                 instr,
                 &module_arc,
                 fcalls_before_instruction,
                 &mut ip,
                 &mut fcalls,
-            ) {
-                Ok(()) => {
-                    self.finish_successful_instruction_postlude(&mut ip, &mut fcalls)?;
+            );
+            match self.finish_original_instruction(
+                outcome,
+                &module_arc,
+                ip,
+                fcalls,
+                fcalls_before_instruction,
+                cost,
+                steps,
+                semantic_continuation,
+                deferred_saved_call_refresh,
+                native_trace_prebody,
+                consumed_native_debit,
+            )? {
+                DispatchInstructionOutcome::Continue {
+                    ip: next_ip,
+                    fcalls: next_fcalls,
+                } => {
+                    ip = next_ip;
+                    fcalls = next_fcalls;
                     continue;
                 }
-                Err(DispatchStop::Step(step)) => {
-                    // Boundary: a terminal step leaves the loop. The handler set
-                    // any `resume_ip` it needs inside `step`; flush the locals so
-                    // the canonical fields match before `finalize_step`.
-                    self.process.ip = ip;
-                    self.process.fcalls = fcalls;
-                    return self.finalize_step(step);
-                }
+                DispatchInstructionOutcome::Finished(word) => return Ok(word),
+            }
+        }
+    }
 
-                Err(DispatchStop::Error(
-                    e @ (InterpError::Yielded { resume_ip }
-                    | InterpError::InstructionService { resume_ip }),
-                )) if deferred_saved_call_refresh
-                    && !self.process.gates.saved_call_refresh_pending()
-                    && resume_ip == ip
-                    && module_arc.same_owner(self.cur_module.owner()) =>
-                {
-                    // This original call/receive checkpoint has not executed
-                    // its body or admitted history/trace work. Its replay pays
-                    // the sole opcode charge, as with other pre-body service.
-                    let restored = consumed_native_debit.is_none_or(|consumed| {
+    /// Settle the original dispatch outcome and its source-specific receipts.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the original instruction and its independent accounting receipts stay explicit"
+    )]
+    #[inline(always)]
+    fn finish_original_instruction(
+        &mut self,
+        outcome: Result<(), DispatchStop>,
+        module_arc: &ExecutionModuleDispatchBorrow,
+        mut ip: usize,
+        mut fcalls: i32,
+        fcalls_before_instruction: i32,
+        cost: u32,
+        steps: u32,
+        semantic_continuation: bool,
+        deferred_saved_call_refresh: bool,
+        native_trace_prebody: bool,
+        consumed_native_debit: Option<selected_native_entry::ConsumedNativeInstructionDebit>,
+    ) -> Result<DispatchInstructionOutcome, InterpError> {
+        match outcome {
+            Ok(()) => {
+                self.finish_successful_instruction_postlude(&mut ip, &mut fcalls)?;
+                return Ok(DispatchInstructionOutcome::Continue { ip, fcalls });
+            }
+            Err(DispatchStop::Step(step)) => {
+                // Boundary: a terminal step leaves the loop. The handler set
+                // any `resume_ip` it needs inside `step`; flush the locals so
+                // the canonical fields match before `finalize_step`.
+                self.process.ip = ip;
+                self.process.fcalls = fcalls;
+                return self
+                    .finalize_step(step)
+                    .map(DispatchInstructionOutcome::Finished);
+            }
+
+            Err(DispatchStop::Error(
+                e @ (InterpError::Yielded { resume_ip }
+                | InterpError::InstructionService { resume_ip }),
+            )) if deferred_saved_call_refresh
+                && !self.process.gates.saved_call_refresh_pending()
+                && resume_ip == ip
+                && module_arc.same_owner(self.cur_module.owner()) =>
+            {
+                // This original call/receive checkpoint has not executed
+                // its body or admitted history/trace work. Its replay pays
+                // the sole opcode charge, as with other pre-body service.
+                let restored = consumed_native_debit.is_none_or(|consumed| {
+                    consumed.restore(self.process, ip, self.cur_module.owner())
+                });
+                assert!(
+                    restored,
+                    "a pre-body checkpoint retains its original native debit"
+                );
+                self.process.ip = ip;
+                self.process.fcalls = fcalls_before_instruction;
+                self.save_dispatch_module();
+                return Err(e);
+            }
+
+            Err(DispatchStop::Error(
+                e @ InterpError::SelectedTraceSemanticService {
+                    resume_ip,
+                    allocation_retry: false,
+                },
+            )) if native_trace_prebody
+                && resume_ip == ip
+                && module_arc.same_owner(self.cur_module.owner())
+                && self.process.has_retained_native_callers()
+                && self
+                    .process
+                    .selected_call_trace
+                    .as_ref()
+                    .is_none_or(|holder| {
+                        holder.resume_ip == ip
+                            && matches!(holder.purpose, SelectedCallTracePurpose::Entry)
+                    })
+                && self.process.gates.admitted_beam_call_entry().is_none() =>
+            {
+                // Frame capture or an Entry source-building holder can
+                // request this service. The scheduler materializes retained
+                // callers before settling the source. That internal retry
+                // precedes the local call effect and preserves its native
+                // debit. Later source settlement keeps its ordinary costs.
+                assert!(
+                    consumed_native_debit.is_none_or(|consumed| {
                         consumed.restore(self.process, ip, self.cur_module.owner())
-                    });
-                    assert!(
-                        restored,
-                        "a pre-body checkpoint retains its original native debit"
-                    );
-                    self.process.ip = ip;
-                    self.process.fcalls = fcalls_before_instruction;
-                    self.save_dispatch_module();
-                    return Err(e);
-                }
+                    }),
+                    "frame capture retains its original native debit"
+                );
+                self.process.ip = ip;
+                self.process.fcalls = fcalls;
+                self.save_dispatch_module();
+                return Err(e);
+            }
 
-                Err(DispatchStop::Error(
-                    e @ InterpError::SelectedTraceSemanticService {
-                        resume_ip,
-                        allocation_retry: false,
-                    },
-                )) if native_trace_prebody
-                    && resume_ip == ip
-                    && module_arc.same_owner(self.cur_module.owner())
-                    && self.process.has_retained_native_callers()
-                    && self
-                        .process
-                        .selected_call_trace
-                        .as_ref()
-                        .is_none_or(|holder| {
-                            holder.resume_ip == ip
-                                && matches!(holder.purpose, SelectedCallTracePurpose::Entry)
-                        })
-                    && self.process.gates.admitted_beam_call_entry().is_none() =>
-                {
-                    // Frame capture or an Entry source-building holder can
-                    // request this service. The scheduler materializes retained
-                    // callers before settling the source. That internal retry
-                    // precedes the local call effect and preserves its native
-                    // debit. Later source settlement keeps its ordinary costs.
-                    assert!(
-                        consumed_native_debit.is_none_or(|consumed| {
-                            consumed.restore(self.process, ip, self.cur_module.owner())
-                        }),
-                        "frame capture retains its original native debit"
-                    );
-                    self.process.ip = ip;
-                    self.process.fcalls = fcalls;
-                    self.save_dispatch_module();
-                    return Err(e);
-                }
+            Err(DispatchStop::Error(
+                e @ InterpError::LexicalSemanticWorkspaceRequested { resume_ip },
+            )) => {
+                self.process.ip = resume_ip;
+                // ETS admits its retained operation before requesting the
+                // lexical workspace. Its first call entry has already
+                // been paid, and the retained same-IP replay skips that
+                // entry. Keep the debit across this service boundary.
+                let retained_ets_entry = self.process.resident_ets.as_ref().is_some_and(|holder| {
+                    holder.resume_ip == resume_ip
+                        && holder.owner.same_owner(self.cur_module.owner())
+                });
+                self.process.fcalls = if retained_ets_entry {
+                    fcalls
+                } else {
+                    fcalls_before_instruction
+                };
+                self.save_dispatch_module();
+                return Err(e);
+            }
 
-                Err(DispatchStop::Error(
-                    e @ InterpError::LexicalSemanticWorkspaceRequested { resume_ip },
-                )) => {
-                    self.process.ip = resume_ip;
-                    // ETS admits its retained operation before requesting the
-                    // lexical workspace. Its first call entry has already
-                    // been paid, and the retained same-IP replay skips that
-                    // entry. Keep the debit across this service boundary.
-                    let retained_ets_entry =
-                        self.process.resident_ets.as_ref().is_some_and(|holder| {
-                            holder.resume_ip == resume_ip
-                                && holder.owner.same_owner(self.cur_module.owner())
-                        });
-                    self.process.fcalls = if retained_ets_entry {
-                        fcalls
-                    } else {
-                        fcalls_before_instruction
-                    };
-                    self.save_dispatch_module();
-                    return Err(e);
-                }
+            Err(DispatchStop::Error(e @ InterpError::ResidentReceiveService { resume_ip, .. })) => {
+                self.process.ip = resume_ip;
+                self.process.fcalls = fcalls_before_instruction;
+                self.save_dispatch_module();
+                return Err(e);
+            }
 
-                Err(DispatchStop::Error(
-                    e @ InterpError::ResidentReceiveService { resume_ip, .. },
-                )) => {
-                    self.process.ip = resume_ip;
-                    self.process.fcalls = fcalls_before_instruction;
-                    self.save_dispatch_module();
-                    return Err(e);
-                }
+            Err(DispatchStop::Error(e @ InterpError::ResidentSignalServiceBoundary)) => {
+                // The scheduler has not folded the resident signal prefix,
+                // so this instruction has not observed mailbox state or
+                // performed its body. Its same-IP service replay bears the
+                // sole opcode charge after the owner service settles.
+                self.process.ip = ip;
+                self.process.fcalls = fcalls_before_instruction;
+                self.save_dispatch_module();
+                return Err(e);
+            }
 
-                Err(DispatchStop::Error(e @ InterpError::ResidentSignalServiceBoundary)) => {
-                    // The scheduler has not folded the resident signal prefix,
-                    // so this instruction has not observed mailbox state or
-                    // performed its body. Its same-IP service replay bears the
-                    // sole opcode charge after the owner service settles.
-                    self.process.ip = ip;
-                    self.process.fcalls = fcalls_before_instruction;
-                    self.save_dispatch_module();
-                    return Err(e);
-                }
+            Err(DispatchStop::Error(
+                e @ (InterpError::LexicalSemanticService { resume_ip, .. }
+                | InterpError::LexicalSemanticRootRequested { resume_ip, .. }),
+            )) => {
+                // Hot guards advance loop-local IP without updating the
+                // canonical field. Child-root admission resumes that same
+                // instruction just like semantic Service does.
+                self.process.ip = resume_ip;
+                self.process.fcalls = fcalls;
+                self.save_dispatch_module();
+                return Err(e);
+            }
 
-                Err(DispatchStop::Error(
-                    e @ (InterpError::LexicalSemanticService { resume_ip, .. }
-                    | InterpError::LexicalSemanticRootRequested { resume_ip, .. }),
-                )) => {
-                    // Hot guards advance loop-local IP without updating the
-                    // canonical field. Child-root admission resumes that same
-                    // instruction just like semantic Service does.
-                    self.process.ip = resume_ip;
-                    self.process.fcalls = fcalls;
-                    self.save_dispatch_module();
-                    return Err(e);
-                }
+            Err(DispatchStop::Error(e @ InterpError::LexicalSemanticFailure(_))) => {
+                self.process.ip = ip;
+                self.process.fcalls = fcalls;
+                self.save_dispatch_module();
+                return Err(e);
+            }
 
-                Err(DispatchStop::Error(e @ InterpError::LexicalSemanticFailure(_))) => {
-                    self.process.ip = ip;
-                    self.process.fcalls = fcalls;
-                    self.save_dispatch_module();
-                    return Err(e);
-                }
+            Err(DispatchStop::Error(e @ InterpError::OperandMaterializationRequested { .. })) => {
+                // Materialization is preparation for this exact Move, not
+                // execution of it. Restore the pre-instruction budget so
+                // the same-IP ready-holder consumer bears the sole opcode
+                // charge when the scheduler immediately re-enters us.
+                self.process.fcalls = fcalls_before_instruction;
+                self.save_dispatch_module();
+                return Err(e);
+            }
 
-                Err(DispatchStop::Error(
-                    e @ InterpError::OperandMaterializationRequested { .. },
-                )) => {
-                    // Materialization is preparation for this exact Move, not
-                    // execution of it. Restore the pre-instruction budget so
-                    // the same-IP ready-holder consumer bears the sole opcode
-                    // charge when the scheduler immediately re-enters us.
-                    self.process.fcalls = fcalls_before_instruction;
-                    self.save_dispatch_module();
-                    return Err(e);
-                }
+            Err(DispatchStop::Error(e @ InterpError::SelectValMaterializationRequested { .. })) => {
+                // The source and cases have only been qualified. Restore
+                // the pre-instruction budget so the ready-target replay
+                // bears the sole SelectVal reduction and branch effect.
+                self.process.fcalls = fcalls_before_instruction;
+                self.save_dispatch_module();
+                return Err(e);
+            }
 
-                Err(DispatchStop::Error(
-                    e @ InterpError::SelectValMaterializationRequested { .. },
-                )) => {
-                    // The source and cases have only been qualified. Restore
-                    // the pre-instruction budget so the ready-target replay
-                    // bears the sole SelectVal reduction and branch effect.
-                    self.process.fcalls = fcalls_before_instruction;
-                    self.save_dispatch_module();
-                    return Err(e);
-                }
+            Err(DispatchStop::Error(e @ InterpError::PutRecordMaterializationRequested { .. })) => {
+                self.process.fcalls = fcalls_before_instruction;
+                self.save_dispatch_module();
+                return Err(e);
+            }
 
-                Err(DispatchStop::Error(
-                    e @ InterpError::PutRecordMaterializationRequested { .. },
-                )) => {
-                    self.process.fcalls = fcalls_before_instruction;
-                    self.save_dispatch_module();
-                    return Err(e);
-                }
+            Err(DispatchStop::Error(InterpError::BinaryMatchConstructionRequested {
+                mut request,
+            })) => {
+                request.opcode_debit = Some(cost);
+                self.process.fcalls = fcalls_before_instruction;
+                self.save_dispatch_module();
+                return Err(InterpError::BinaryMatchConstructionRequested { request });
+            }
 
-                Err(DispatchStop::Error(InterpError::BinaryMatchConstructionRequested {
-                    mut request,
-                })) => {
-                    request.opcode_debit = Some(cost);
-                    self.process.fcalls = fcalls_before_instruction;
-                    self.save_dispatch_module();
-                    return Err(InterpError::BinaryMatchConstructionRequested { request });
-                }
+            Err(DispatchStop::Error(
+                e @ (InterpError::PutListConstructionRequested { .. }
+                | InterpError::PutTupleConstructionRequested { .. }),
+            )) => {
+                self.process.fcalls = fcalls_before_instruction;
+                self.save_dispatch_module();
+                return Err(e);
+            }
 
-                Err(DispatchStop::Error(
-                    e @ (InterpError::PutListConstructionRequested { .. }
-                    | InterpError::PutTupleConstructionRequested { .. }),
-                )) => {
-                    self.process.fcalls = fcalls_before_instruction;
-                    self.save_dispatch_module();
-                    return Err(e);
-                }
-
-                Err(DispatchStop::Error(InterpError::MapUpdateSettlementRequested { request })) => {
-                    self.process.fcalls = fcalls;
-                    match self.try_settle_lexical_map_update(request) {
-                        Ok(Ok(())) => {
-                            ip = self.process.ip;
-                            fcalls = self.process.fcalls;
-                            continue;
-                        }
-                        Ok(Err(failure)) => {
-                            self.save_dispatch_module();
-                            return Err(InterpError::MapUpdateSettlementFailed(failure));
-                        }
-                        Err(request) => {
-                            self.save_dispatch_module();
-                            return Err(InterpError::MapUpdateSettlementRequested { request });
-                        }
+            Err(DispatchStop::Error(InterpError::MapUpdateSettlementRequested { request })) => {
+                self.process.fcalls = fcalls;
+                match self.try_settle_lexical_map_update(request) {
+                    Ok(Ok(())) => {
+                        ip = self.process.ip;
+                        fcalls = self.process.fcalls;
+                        return Ok(DispatchInstructionOutcome::Continue { ip, fcalls });
                     }
-                }
-
-                Err(DispatchStop::Error(InterpError::GetMapElementsSettlementRequested {
-                    request,
-                })) => {
-                    self.process.fcalls = fcalls;
-                    match self.try_settle_lexical_get_map_elements(request) {
-                        Ok(Ok(())) => {
-                            ip = self.process.ip;
-                            fcalls = self.process.fcalls;
-                            continue;
-                        }
-                        Ok(Err(failure)) => {
-                            self.save_dispatch_module();
-                            return Err(InterpError::GetMapElementsSettlementFailed(failure));
-                        }
-                        Err(request) => {
-                            self.save_dispatch_module();
-                            return Err(InterpError::GetMapElementsSettlementRequested { request });
-                        }
-                    }
-                }
-
-                Err(DispatchStop::Error(InterpError::StatelessBifDispatchRequested {
-                    mut request,
-                })) => {
-                    if !semantic_continuation
-                        && !request.site.is_inline()
-                        && self.call_prebody_stop_due()
-                    {
-                        self.process
-                            .park_stateless_bif_prebody(request)
-                            .map_err(InterpError::StatelessBifDispatchFailed)?;
-                        self.process.gates.clear_paid_call_source();
+                    Ok(Err(failure)) => {
                         self.save_dispatch_module();
-                        return self.finalize_step(DispatchStep::Yield { resume_ip: ip });
+                        return Err(InterpError::MapUpdateSettlementFailed(failure));
                     }
-                    self.process.fcalls = fcalls_before_instruction;
-                    let inline =
-                        self.try_inline_stateless_bif_request(&mut request, !semantic_continuation);
-                    match inline {
-                        Ok(InlineStatelessBifSettlement::Direct) => {
-                            let opcode_debit = cost as i32;
-                            fcalls = self.process.fcalls.saturating_sub(opcode_debit);
-                            ip = ip
-                                .checked_add(1)
-                                .expect("a completed CallExt advances one instruction");
-                            self.process.ip = ip;
-                            self.process.fcalls = fcalls;
-                            // The direct terminal completes this original call,
-                            // including any admission debit retained on retry.
-                            self.process.gates.clear_paid_call_source();
+                    Err(request) => {
+                        self.save_dispatch_module();
+                        return Err(InterpError::MapUpdateSettlementRequested { request });
+                    }
+                }
+            }
 
-                            self.finish_successful_instruction_postlude(&mut ip, &mut fcalls)?;
-                            continue;
-                        }
-                        Ok(InlineStatelessBifSettlement::Replay) => {
-                            // Replay keeps the sole execution owner in this borrower.
-                            fcalls = self.process.fcalls;
-                            continue;
-                        }
-                        Ok(InlineStatelessBifSettlement::Pending(invocation)) => {
-                            self.save_dispatch_module();
-                            return Err(InterpError::StatelessBifSettlementReady {
-                                request,
-                                invocation,
-                            });
-                        }
-                        Err(error) => {
-                            self.process
-                                .publish_resident_stateless_bif_inline_admission(&mut request)
-                                .map_err(InterpError::StatelessBifDispatchFailed)?;
-                            self.save_dispatch_module();
-                            return Err(error);
-                        }
-                        Ok(InlineStatelessBifSettlement::Declined) => {}
+            Err(DispatchStop::Error(InterpError::GetMapElementsSettlementRequested {
+                request,
+            })) => {
+                self.process.fcalls = fcalls;
+                match self.try_settle_lexical_get_map_elements(request) {
+                    Ok(Ok(())) => {
+                        ip = self.process.ip;
+                        fcalls = self.process.fcalls;
+                        return Ok(DispatchInstructionOutcome::Continue { ip, fcalls });
                     }
+                    Ok(Err(failure)) => {
+                        self.save_dispatch_module();
+                        return Err(InterpError::GetMapElementsSettlementFailed(failure));
+                    }
+                    Err(request) => {
+                        self.save_dispatch_module();
+                        return Err(InterpError::GetMapElementsSettlementRequested { request });
+                    }
+                }
+            }
+
+            Err(DispatchStop::Error(InterpError::StatelessBifDispatchRequested {
+                mut request,
+            })) => {
+                if !semantic_continuation
+                    && !request.site.is_inline()
+                    && self.call_prebody_stop_due()
+                {
                     self.process
-                        .publish_resident_stateless_bif_inline_admission(&mut request)
+                        .park_stateless_bif_prebody(request)
                         .map_err(InterpError::StatelessBifDispatchFailed)?;
-                    // The holder is prepublication: no callback, retained BIF
-                    // effect, destination, or IP advance has committed. Restore
-                    // the lexical opcode cost so same-IP replay bears it exactly
-                    // once after terminal settlement.
-                    self.process.fcalls = fcalls_before_instruction;
-                    self.save_dispatch_module();
-                    return Err(InterpError::StatelessBifDispatchRequested { request });
-                }
-
-                Err(DispatchStop::Error(
-                    e @ InterpError::ModuleInfoMaterializationRequested { .. },
-                )) => {
-                    // The enclosing call has not executed. Immediate replay
-                    // bears its sole reduction after the fused result commits.
-                    self.process.fcalls = fcalls_before_instruction;
-                    self.save_dispatch_module();
-                    return Err(e);
-                }
-
-                Err(DispatchStop::Error(
-                    e @ InterpError::PersistentTermSettlementRequested { .. },
-                )) => {
-                    // The table operation has not executed. Its same-IP
-                    // terminal replay bears the sole opcode reduction charge.
-                    self.process.fcalls = fcalls_before_instruction;
-                    self.save_dispatch_module();
-                    return Err(e);
-                }
-
-                Err(DispatchStop::Error(
-                    e @ InterpError::SelectedTracePatternSourceRequested { .. },
-                )) => {
-                    // Source detachment is preparation for this exact trace
-                    // call. Same-IP replay bears the sole opcode reduction.
-                    self.process.fcalls = fcalls_before_instruction;
-                    self.save_dispatch_module();
-                    return Err(e);
-                }
-
-                Err(DispatchStop::Error(
-                    e @ InterpError::ResidentExceptionMaterializationRequested { .. },
-                )) => {
-                    // The faulting call has executed and bears this instruction's
-                    // sole reduction charge. Materialization replaces the pending
-                    // scalar fault with its process-resident exception before the
-                    // next dispatch entry, so no same-IP instruction replay occurs.
-                    self.process.fcalls = fcalls;
-                    self.save_dispatch_module();
-                    return Err(e);
-                }
-                Err(DispatchStop::Error(e @ InterpError::ModuleActivationPending { .. })) => {
-                    // Reservation waiting is preparation for the exact direct
-                    // runtime operation. The replayed instruction bears the
-                    // only opcode charge.
-                    self.process.fcalls = fcalls_before_instruction;
-                    self.save_dispatch_module();
-                    return Err(e);
-                }
-                Err(DispatchStop::Error(mut e @ InterpError::NativeLocalCallEntryRequested(_))) => {
-                    // A dispatcher-backed cold entry is completed by the scheduler while
-                    // this exact Dispatcher and its ProcessBifCtx are still
-                    // live. Declined entries resume ordinary dispatch with
-                    // the same owner and accepted call.
-                    self.process.fcalls = fcalls;
-                    let retains_dispatch = match &e {
-                        InterpError::NativeLocalCallEntryRequested(request) => {
-                            request.entry_mode().retains_dispatcher()
-                        }
-                        _ => false,
-                    };
-                    if retains_dispatch {
-                        if let InterpError::NativeLocalCallEntryRequested(request) = &mut e {
-                            request.set_slot_steps(steps);
-                        }
-                        self.slot_steps = steps;
-                        return Err(e);
-                    }
-                    self.save_dispatch_module();
-                    return Err(e);
-                }
-                Err(DispatchStop::Error(e @ InterpError::ProcessBifSettlementReady)) => {
-                    // The completed original call owns its destination and
-                    // continuation; it never re-executes this source opcode.
                     self.process.gates.clear_paid_call_source();
                     self.save_dispatch_module();
+                    return self
+                        .finalize_step(DispatchStep::Yield { resume_ip: ip })
+                        .map(DispatchInstructionOutcome::Finished);
+                }
+                self.process.fcalls = fcalls_before_instruction;
+                let inline =
+                    self.try_inline_stateless_bif_request(&mut request, !semantic_continuation);
+                match inline {
+                    Ok(InlineStatelessBifSettlement::Direct) => {
+                        let opcode_debit = cost as i32;
+                        fcalls = self.process.fcalls.saturating_sub(opcode_debit);
+                        ip = ip
+                            .checked_add(1)
+                            .expect("a completed CallExt advances one instruction");
+                        self.process.ip = ip;
+                        self.process.fcalls = fcalls;
+                        // The direct terminal completes this original call,
+                        // including any admission debit retained on retry.
+                        self.process.gates.clear_paid_call_source();
+
+                        self.finish_successful_instruction_postlude(&mut ip, &mut fcalls)?;
+                        return Ok(DispatchInstructionOutcome::Continue { ip, fcalls });
+                    }
+                    Ok(InlineStatelessBifSettlement::Replay) => {
+                        // Replay keeps the sole execution owner in this borrower.
+                        fcalls = self.process.fcalls;
+                        return Ok(DispatchInstructionOutcome::Continue { ip, fcalls });
+                    }
+                    Ok(InlineStatelessBifSettlement::Pending(invocation)) => {
+                        self.save_dispatch_module();
+                        return Err(InterpError::StatelessBifSettlementReady {
+                            request,
+                            invocation,
+                        });
+                    }
+                    Err(error) => {
+                        self.process
+                            .publish_resident_stateless_bif_inline_admission(&mut request)
+                            .map_err(InterpError::StatelessBifDispatchFailed)?;
+                        self.save_dispatch_module();
+                        return Err(error);
+                    }
+                    Ok(InlineStatelessBifSettlement::Declined) => {}
+                }
+                self.process
+                    .publish_resident_stateless_bif_inline_admission(&mut request)
+                    .map_err(InterpError::StatelessBifDispatchFailed)?;
+                // The holder is prepublication: no callback, retained BIF
+                // effect, destination, or IP advance has committed. Restore
+                // the lexical opcode cost so same-IP replay bears it exactly
+                // once after terminal settlement.
+                self.process.fcalls = fcalls_before_instruction;
+                self.save_dispatch_module();
+                return Err(InterpError::StatelessBifDispatchRequested { request });
+            }
+
+            Err(DispatchStop::Error(
+                e @ InterpError::ModuleInfoMaterializationRequested { .. },
+            )) => {
+                // The enclosing call has not executed. Immediate replay
+                // bears its sole reduction after the fused result commits.
+                self.process.fcalls = fcalls_before_instruction;
+                self.save_dispatch_module();
+                return Err(e);
+            }
+
+            Err(DispatchStop::Error(e @ InterpError::PersistentTermSettlementRequested { .. })) => {
+                // The table operation has not executed. Its same-IP
+                // terminal replay bears the sole opcode reduction charge.
+                self.process.fcalls = fcalls_before_instruction;
+                self.save_dispatch_module();
+                return Err(e);
+            }
+
+            Err(DispatchStop::Error(
+                e @ InterpError::SelectedTracePatternSourceRequested { .. },
+            )) => {
+                // Source detachment is preparation for this exact trace
+                // call. Same-IP replay bears the sole opcode reduction.
+                self.process.fcalls = fcalls_before_instruction;
+                self.save_dispatch_module();
+                return Err(e);
+            }
+
+            Err(DispatchStop::Error(
+                e @ InterpError::ResidentExceptionMaterializationRequested { .. },
+            )) => {
+                // The faulting call has executed and bears this instruction's
+                // sole reduction charge. Materialization replaces the pending
+                // scalar fault with its process-resident exception before the
+                // next dispatch entry, so no same-IP instruction replay occurs.
+                self.process.fcalls = fcalls;
+                self.save_dispatch_module();
+                return Err(e);
+            }
+            Err(DispatchStop::Error(e @ InterpError::ModuleActivationPending { .. })) => {
+                // Reservation waiting is preparation for the exact direct
+                // runtime operation. The replayed instruction bears the
+                // only opcode charge.
+                self.process.fcalls = fcalls_before_instruction;
+                self.save_dispatch_module();
+                return Err(e);
+            }
+            Err(DispatchStop::Error(mut e @ InterpError::NativeLocalCallEntryRequested(_))) => {
+                // A dispatcher-backed cold entry is completed by the scheduler while
+                // this exact Dispatcher and its ProcessBifCtx are still
+                // live. Declined entries resume ordinary dispatch with
+                // the same owner and accepted call.
+                self.process.fcalls = fcalls;
+                let retains_dispatch = match &e {
+                    InterpError::NativeLocalCallEntryRequested(request) => {
+                        request.entry_mode().retains_dispatcher()
+                    }
+                    _ => false,
+                };
+                if retains_dispatch {
+                    if let InterpError::NativeLocalCallEntryRequested(request) = &mut e {
+                        request.set_slot_steps(steps);
+                    }
+                    self.slot_steps = steps;
                     return Err(e);
                 }
-                Err(DispatchStop::Error(e)) => {
-                    // Boundary: a cold/call handler that returns an Err may have
-                    // set `self.process.ip` itself (cross-module resume targets).
-                    // Flush only `fcalls`; leave the handler's `self.process.ip`.
-                    self.process.fcalls = fcalls;
-                    self.save_dispatch_module();
-                    return Err(e);
-                }
+                self.save_dispatch_module();
+                return Err(e);
+            }
+            Err(DispatchStop::Error(e @ InterpError::ProcessBifSettlementReady)) => {
+                // The completed original call owns its destination and
+                // continuation; it never re-executes this source opcode.
+                self.process.gates.clear_paid_call_source();
+                self.save_dispatch_module();
+                return Err(e);
+            }
+            Err(DispatchStop::Error(e)) => {
+                // Boundary: a cold/call handler that returns an Err may have
+                // set `self.process.ip` itself (cross-module resume targets).
+                // Flush only `fcalls`; leave the handler's `self.process.ip`.
+                self.process.fcalls = fcalls;
+                self.save_dispatch_module();
+                return Err(e);
             }
         }
     }
