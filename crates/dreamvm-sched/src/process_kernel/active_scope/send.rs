@@ -1931,6 +1931,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     #[inline(never)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the original move-only preparation carrier without allocation"
+    )]
     fn prepare_running_selected_send_native_detaching(
         &mut self,
         task: &mut crate::Task,
@@ -2031,6 +2035,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     #[inline(never)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the original move-only preparation carrier without allocation"
+    )]
     fn prepare_running_selected_send_native_paid_progress(
         &mut self,
         task: &mut crate::Task,
@@ -5465,6 +5473,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(true)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the exact native source, delivery and trace owners advance together"
+    )]
     fn advance_taskful_native_send_reprice(
         &mut self,
         task: &mut crate::Task,
