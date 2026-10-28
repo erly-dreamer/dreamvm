@@ -1357,6 +1357,41 @@ mod tests {
     }
 
     #[test]
+    fn transaction_key_keeps_commitments_separate_from_term_control() {
+        let mut selected = dimensions(false);
+        selected.product = NativeExecutionProduct::ScopedTransactionAbi35;
+        let plan = Fingerprint::new([0x91; 32]);
+        let layout = Fingerprint::new([0x92; 32]);
+        assert_eq!(
+            PersistentArtifactKey::try_new(fixture_source(), selected.clone()),
+            Err(PersistentArtifactError::RequiredProductFingerprints)
+        );
+        let key = PersistentArtifactKey::try_new_scoped_transaction(
+            fixture_source(),
+            selected,
+            plan,
+            layout,
+        )
+        .unwrap();
+        assert_eq!(key.scoped_transaction_fingerprints(), Ok((plan, layout)));
+        assert_eq!(
+            key.scoped_term_control_fingerprints(),
+            Err(PersistentArtifactError::WrongProduct)
+        );
+        let bytes = key.canonical_bytes();
+        assert_eq!(bytes[42], 11);
+        assert_eq!(PersistentArtifactKey::decode_canonical(&bytes), Ok(key));
+        for end in 43..107 {
+            assert!(PersistentArtifactKey::decode_canonical(&bytes[..end]).is_err());
+        }
+        for retired in 4..=9 {
+            let mut invalid = bytes.clone();
+            invalid[42] = retired;
+            assert!(PersistentArtifactKey::decode_canonical(&invalid).is_err());
+        }
+    }
+
+    #[test]
     fn integer_product_key_requires_both_closed_fingerprint_fields() {
         let mut selected_dimensions = dimensions(false);
         selected_dimensions.product = NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21;
