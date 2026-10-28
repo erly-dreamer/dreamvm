@@ -375,6 +375,10 @@ mod resident_owner_transfer;
 mod selected_native_entry;
 mod selected_native_transaction;
 #[doc(hidden)]
+pub use selected_native_transaction::{
+    NativeTransactionOperation, bind_native_transaction_operation,
+};
+#[doc(hidden)]
 pub use dreamvm_native_statepoint::TermControlPlan;
 pub use selected_native_entry::NativeMachineChildSite;
 pub use selected_native_entry::{
