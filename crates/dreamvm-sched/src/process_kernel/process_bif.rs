@@ -221,6 +221,11 @@ pub(crate) type IndexedSelectedTraceEventLoan = Result<
 pub(crate) struct PreparedSelectedSendAdmission {
     pub(crate) containment: Vec<PreparedRunningProcessBifContainment>,
     pub(crate) native_prepublication_complete: bool,
+    pub(crate) native_source_retirement: Vec<dreamvm_process::ResidentSendSourceRetirement>,
+    pub(crate) native_delivery_retirement: Vec<(
+        dreamvm_process::PreparedResidentSignalDelivery,
+        Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>,
+    )>,
 }
 
 #[cfg(feature = "beam")]
@@ -240,7 +245,23 @@ impl PreparedSelectedSendAdmission {
         Ok(Self {
             containment: receipt,
             native_prepublication_complete: false,
+            native_source_retirement: Vec::new(),
+            native_delivery_retirement: Vec::new(),
         })
+    }
+
+    pub(crate) fn reserve_native_source_retirement(&mut self) -> Result<(), ()> {
+        if self.native_source_retirement.capacity() == 0 {
+            self.native_source_retirement
+                .try_reserve_exact(1)
+                .map_err(|_| ())?;
+        }
+        if self.native_delivery_retirement.capacity() < 2 {
+            self.native_delivery_retirement
+                .try_reserve_exact(2)
+                .map_err(|_| ())?;
+        }
+        Ok(())
     }
 
     pub(crate) fn take_containment(&mut self) -> PreparedRunningProcessBifContainment {

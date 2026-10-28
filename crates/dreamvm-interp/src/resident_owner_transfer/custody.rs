@@ -3216,6 +3216,7 @@ pub(crate) struct ResidentTraceRetirementOwnerFlight {
     send_payload: Option<Vec<dreamvm_process::ResidentOwnedSendPayload>>,
     send_observation: Option<Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>>,
     detach_cancellation: Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
+    send_source: Option<Vec<dreamvm_process::ResidentSendSourceRetirement>>,
     // Canceled sources are inert Drop owners, never destination root inputs.
     deferred_monitor_messages: Option<dreamvm_process::DeferredMonitorFlushRetirement>,
     admissions: [Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>; 2],
@@ -3343,6 +3344,7 @@ impl crate::resident_owner_transfer::Custody for ResidentTraceRetirement {
             send_payload,
             send_observation,
             detach_cancellation,
+            send_source,
             deferred_monitor_messages,
             admissions,
             source,
@@ -3359,7 +3361,7 @@ impl crate::resident_owner_transfer::Custody for ResidentTraceRetirement {
             permission,
             attempt,
         } = self;
-        ResidentTraceRetirementOwnerFlight { stateless: <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::withdraw(stateless, stateless_storage), port_sources, send_delivery, send_payload, send_observation, detach_cancellation, deferred_monitor_messages, admissions, source, incident, notification, meta_callback, call_routes, call_holder: <Option<SelectedCallTraceRetirement> as crate::resident_owner_transfer::Custody>::withdraw(call_holder, call_holder_storage), meta_pattern, meta_tracer, owned_trace_pattern: <Option<OwnedTracePatternStateRetirement> as crate::resident_owner_transfer::Custody>::withdraw(owned_trace_pattern, owned_trace_pattern_storage), owned_build_recipe: <Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::withdraw(owned_build_recipe, owned_build_recipe_storage), yielding_continuation, permission, attempt }
+        ResidentTraceRetirementOwnerFlight { stateless: <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::withdraw(stateless, stateless_storage), port_sources, send_delivery, send_payload, send_observation, detach_cancellation, send_source, deferred_monitor_messages, admissions, source, incident, notification, meta_callback, call_routes, call_holder: <Option<SelectedCallTraceRetirement> as crate::resident_owner_transfer::Custody>::withdraw(call_holder, call_holder_storage), meta_pattern, meta_tracer, owned_trace_pattern: <Option<OwnedTracePatternStateRetirement> as crate::resident_owner_transfer::Custody>::withdraw(owned_trace_pattern, owned_trace_pattern_storage), owned_build_recipe: <Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::withdraw(owned_build_recipe, owned_build_recipe_storage), yielding_continuation, permission, attempt }
     }
 
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
@@ -3376,6 +3378,7 @@ impl crate::resident_owner_transfer::Custody for ResidentTraceRetirement {
             send_payload,
             send_observation,
             detach_cancellation,
+            send_source,
             deferred_monitor_messages,
             admissions,
             source,
@@ -3392,7 +3395,7 @@ impl crate::resident_owner_transfer::Custody for ResidentTraceRetirement {
             permission,
             attempt,
         } = source;
-        ResidentTraceRetirement { stateless: <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::restore(stateless, stateless_storage), port_sources, send_delivery, send_payload, send_observation, detach_cancellation, deferred_monitor_messages, admissions, source, incident, notification, meta_callback, call_routes, call_holder: <Option<SelectedCallTraceRetirement> as crate::resident_owner_transfer::Custody>::restore(call_holder, call_holder_storage), meta_pattern, meta_tracer, owned_trace_pattern: <Option<OwnedTracePatternStateRetirement> as crate::resident_owner_transfer::Custody>::restore(owned_trace_pattern, owned_trace_pattern_storage), owned_build_recipe: <Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::restore(owned_build_recipe, owned_build_recipe_storage), yielding_continuation, permission, attempt }
+        ResidentTraceRetirement { stateless: <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::restore(stateless, stateless_storage), port_sources, send_delivery, send_payload, send_observation, detach_cancellation, send_source, deferred_monitor_messages, admissions, source, incident, notification, meta_callback, call_routes, call_holder: <Option<SelectedCallTraceRetirement> as crate::resident_owner_transfer::Custody>::restore(call_holder, call_holder_storage), meta_pattern, meta_tracer, owned_trace_pattern: <Option<OwnedTracePatternStateRetirement> as crate::resident_owner_transfer::Custody>::restore(owned_trace_pattern, owned_trace_pattern_storage), owned_build_recipe: <Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::restore(owned_build_recipe, owned_build_recipe_storage), yielding_continuation, permission, attempt }
     }
 }
 
@@ -4742,6 +4745,7 @@ pub(crate) enum ResidentCodeMutationRetirementOwnerFlight {
     SendPayload(Vec<dreamvm_process::ResidentOwnedSendPayload>),
     SendObservation(Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>),
     DetachCancellation(dreamvm_gc::ProcessOwnedTermCohortDetachCancellation),
+    SendSource(Vec<dreamvm_process::ResidentSendSourceRetirement>),
     TraceAdmission(Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>),
     TraceCleanup(crate::resident_owner_transfer::Flight<ResidentTraceRetirement>),
     MetaCallback(Box<dyn dreamvm_bif_traits::SelectedMetaTraceCallbackOwner>),
@@ -4774,6 +4778,7 @@ pub(crate) enum ResidentCodeMutationRetirementOwnerForwardStorage {
     SendPayload {},
     SendObservation {},
     DetachCancellation {},
+    SendSource {},
     TraceAdmission {},
     TraceCleanup {
         f0: crate::resident_owner_transfer::Forward<ResidentTraceRetirement>,
@@ -4806,6 +4811,7 @@ pub(crate) enum ResidentCodeMutationRetirementOwnerInverseStorage {
     SendPayload {},
     SendObservation {},
     DetachCancellation {},
+    SendSource {},
     TraceAdmission {},
     TraceCleanup {
         f0: crate::resident_owner_transfer::Inverse<ResidentTraceRetirement>,
@@ -4870,6 +4876,10 @@ impl crate::resident_owner_transfer::Custody for ResidentCodeMutationRetirement 
             ResidentCodeMutationRetirement::SendDelivery(_) => Ok((
                 ResidentCodeMutationRetirementOwnerForwardStorage::SendDelivery {},
                 ResidentCodeMutationRetirementOwnerInverseStorage::SendDelivery {},
+            )),
+            ResidentCodeMutationRetirement::SendSource(_) => Ok((
+                ResidentCodeMutationRetirementOwnerForwardStorage::SendSource {},
+                ResidentCodeMutationRetirementOwnerInverseStorage::SendSource {},
             )),
             ResidentCodeMutationRetirement::DetachCancellation(_) => Ok((
                 ResidentCodeMutationRetirementOwnerForwardStorage::DetachCancellation {},
@@ -4989,6 +4999,9 @@ impl crate::resident_owner_transfer::Custody for ResidentCodeMutationRetirement 
             ResidentCodeMutationRetirementOwnerFlight::DetachCancellation(_) => {
                 Ok(ResidentCodeMutationRetirementOwnerInverseStorage::DetachCancellation {})
             }
+            ResidentCodeMutationRetirementOwnerFlight::SendSource(_) => {
+                Ok(ResidentCodeMutationRetirementOwnerInverseStorage::SendSource {})
+            }
             ResidentCodeMutationRetirementOwnerFlight::TraceAdmission(_) => {
                 Ok(ResidentCodeMutationRetirementOwnerInverseStorage::TraceAdmission {})
             }
@@ -5064,6 +5077,7 @@ impl crate::resident_owner_transfer::Custody for ResidentCodeMutationRetirement 
             ResidentCodeMutationRetirementOwnerFlight::SendPayload(_) => Ok(()),
             ResidentCodeMutationRetirementOwnerFlight::SendDelivery(_) => Ok(()),
             ResidentCodeMutationRetirementOwnerFlight::DetachCancellation(_) => Ok(()),
+            ResidentCodeMutationRetirementOwnerFlight::SendSource(_) => Ok(()),
             ResidentCodeMutationRetirementOwnerFlight::TraceAdmission(_) => Ok(()),
             ResidentCodeMutationRetirementOwnerFlight::TraceCleanup(f0) => {
                 <ResidentTraceRetirement as crate::resident_owner_transfer::Custody>::validate_restore(f0, scope, lease)?;
@@ -5108,6 +5122,9 @@ impl crate::resident_owner_transfer::Custody for ResidentCodeMutationRetirement 
             }
             (ResidentCodeMutationRetirement::SendDelivery(f0), ResidentCodeMutationRetirementOwnerForwardStorage::SendDelivery { }) => {
                 ResidentCodeMutationRetirementOwnerFlight::SendDelivery(f0)
+            }
+            (ResidentCodeMutationRetirement::SendSource(f0), ResidentCodeMutationRetirementOwnerForwardStorage::SendSource { }) => {
+                ResidentCodeMutationRetirementOwnerFlight::SendSource(f0)
             }
             (ResidentCodeMutationRetirement::DetachCancellation(f0), ResidentCodeMutationRetirementOwnerForwardStorage::DetachCancellation {  }) => {
                 ResidentCodeMutationRetirementOwnerFlight::DetachCancellation(f0)
@@ -5171,6 +5188,9 @@ impl crate::resident_owner_transfer::Custody for ResidentCodeMutationRetirement 
             }
             (ResidentCodeMutationRetirementOwnerFlight::SendDelivery(f0), ResidentCodeMutationRetirementOwnerInverseStorage::SendDelivery { }) => {
                 ResidentCodeMutationRetirement::SendDelivery(f0)
+            }
+            (ResidentCodeMutationRetirementOwnerFlight::SendSource(f0), ResidentCodeMutationRetirementOwnerInverseStorage::SendSource { }) => {
+                ResidentCodeMutationRetirement::SendSource(f0)
             }
             (ResidentCodeMutationRetirementOwnerFlight::DetachCancellation(f0), ResidentCodeMutationRetirementOwnerInverseStorage::DetachCancellation {  }) => {
                 ResidentCodeMutationRetirement::DetachCancellation(f0)

@@ -87,7 +87,7 @@ pub use mailbox::{
     ResidentSendAuthoredTargetSource, ResidentSendSeqTraceEffect, ResidentSendSourceDetachProgress,
     ResidentSendSourceDetachRequest, ResidentSendSourceDetachSession,
     ResidentSendSourceDetachSessionTransfer, ResidentSendSourceDetachStep,
-    ResidentSendSourcePreparationFailure, ResidentSendSources,
+    ResidentSendSourcePreparationFailure, ResidentSendSourceRetirement, ResidentSendSources,
 };
 mod backend;
 use backend::ResidentSemanticBackend;

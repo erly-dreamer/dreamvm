@@ -465,10 +465,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .prepare_running_selected_send_runtime_debugger_preparing(
                     task, heap_scope, port_table, pending, vm,
                 ),
-            pending @ PendingResidentSend::NativeDetaching { .. } => self
-                .prepare_running_selected_send_native_detaching(task, heap_scope, pending),
-            pending @ PendingResidentSend::NativePaidProgress { .. } => self
-                .prepare_running_selected_send_native_paid_progress(task, heap_scope, pending),
+            pending @ PendingResidentSend::NativeDetaching { .. } => {
+                self.prepare_running_selected_send_native_detaching(task, heap_scope, pending)
+            }
+            pending @ PendingResidentSend::NativePaidProgress { .. } => {
+                self.prepare_running_selected_send_native_paid_progress(task, heap_scope, pending)
+            }
             pending @ PendingResidentSend::NativePreparing { .. } => self
                 .prepare_running_selected_send_native_preparing(
                     task, heap_scope, port_table, pending, vm,
@@ -1589,39 +1591,105 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             if preflight.completion.native_source_detach().is_some()
                 && !sources.has_selected_send_copy_observation())
         {
-            let PendingResidentSend::SourcesPrepared { preflight, sources, retirement_incident } = pending else {
+            let PendingResidentSend::SourcesPrepared {
+                preflight,
+                sources,
+                retirement_incident,
+            } = pending
+            else {
                 unreachable!();
             };
-            let request = preflight.completion.native_source_detach().expect("the native request remains retained");
+            let request = preflight
+                .completion
+                .native_source_detach()
+                .expect("the native request remains retained");
             let (mut roles, paid) = match sources.into_native_paid_roles() {
                 Ok(parts) => parts,
-                Err(sources) => return Err(RunningResidentSendSettlement::Retry(PendingResidentSend::SourcesPrepared { preflight, sources, retirement_incident })),
+                Err(sources) => {
+                    return Err(RunningResidentSendSettlement::Retry(
+                        PendingResidentSend::SourcesPrepared {
+                            preflight,
+                            sources,
+                            retirement_incident,
+                        },
+                    ));
+                }
             };
             let mut purposes = Vec::new();
             if purposes.try_reserve_exact(roles.len()).is_err() {
-                return Err(RunningResidentSendSettlement::Retry(PendingResidentSend::SourcesPrepared { preflight, sources: paid.restore(roles), retirement_incident }));
+                return Err(RunningResidentSendSettlement::Retry(
+                    PendingResidentSend::SourcesPrepared {
+                        preflight,
+                        sources: paid.restore(roles),
+                        retirement_incident,
+                    },
+                ));
             }
             purposes.push(dreamvm_term::SelectedSendCopyRole::PayloadLitopt);
-            if paid.has_label() { purposes.push(dreamvm_term::SelectedSendCopyRole::Ordinary); }
+            if paid.has_label() {
+                purposes.push(dreamvm_term::SelectedSendCopyRole::Ordinary);
+            }
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-            let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent, task.parked_apply_task());
+            let root_plan = RootCountPlan::running(
+                self.process(),
+                &task.interp,
+                x_extent,
+                y_extent,
+                task.parked_apply_task(),
+            );
             let context = dreamvm_process::ProcessTermContext::new(heap_scope);
-            let started = self.with_running_root_inventory(task, x_extent, y_extent, root_plan, |lease, inventory| {
-                inventory.with_native_send_process(|process| {
-                    let preparation = context.start_selected_owned_send_preparation(lease, &mut roles, purposes)?;
-                    process.with_resident_send_source_detach_mut(request, |session| session.install_native_owned_preparation(preparation))
-                        .expect("the native source retains its Process slot");
-                    Ok::<_, dreamvm_gc::ProcessOwnedTermCohortDetachFailure>(())
-                })
-            });
+            let started = self.with_running_root_inventory(
+                task,
+                x_extent,
+                y_extent,
+                root_plan,
+                |lease, inventory| {
+                    inventory.with_native_send_process(|process| {
+                        let preparation = context
+                            .start_selected_owned_send_preparation(lease, &mut roles, purposes)?;
+                        process
+                            .with_resident_send_source_detach_mut(request, |session| {
+                                session.install_native_owned_preparation(preparation)
+                            })
+                            .expect("the native source retains its Process slot");
+                        Ok::<_, dreamvm_gc::ProcessOwnedTermCohortDetachFailure>(())
+                    })
+                },
+            );
             match started {
-                Ok(Ok(())) => return Err(RunningResidentSendSettlement::Retry(PendingResidentSend::NativePaidProgress { preflight, sources: paid, retirement_incident })),
-                Ok(Err(error)) if !crate::root_inventory::cohort_detach_allocation_failure(&error) => {
+                Ok(Ok(())) => {
+                    return Err(RunningResidentSendSettlement::Retry(
+                        PendingResidentSend::NativePaidProgress {
+                            preflight,
+                            sources: paid,
+                            retirement_incident,
+                        },
+                    ));
+                }
+                Ok(Err(error))
+                    if !crate::root_inventory::cohort_detach_allocation_failure(&error) =>
+                {
                     let sources = paid.restore(roles);
-                    task.pending_resident_materialization.set(Some(crate::task::PendingResidentMaterialization::Send(PendingResidentSend::SourcesPrepared { preflight, sources, retirement_incident })));
+                    task.pending_resident_materialization.set(Some(
+                        crate::task::PendingResidentMaterialization::Send(
+                            PendingResidentSend::SourcesPrepared {
+                                preflight,
+                                sources,
+                                retirement_incident,
+                            },
+                        ),
+                    ));
                     return Err(RunningResidentSendSettlement::Fatal(Failure::Detach));
                 }
-                _ => return Err(RunningResidentSendSettlement::Retry(PendingResidentSend::SourcesPrepared { preflight, sources: paid.restore(roles), retirement_incident })),
+                _ => {
+                    return Err(RunningResidentSendSettlement::Retry(
+                        PendingResidentSend::SourcesPrepared {
+                            preflight,
+                            sources: paid.restore(roles),
+                            retirement_incident,
+                        },
+                    ));
+                }
             }
         }
         // Keep the original phase in its existing Task seat while selected
@@ -1749,25 +1817,40 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         pending: crate::task::PendingResidentSend,
     ) -> Result<crate::task::PendingResidentSend, RunningResidentSendSettlement> {
-        use crate::task::PendingResidentSend;
         use crate::root_inventory::RustHostResidentSendDetachOutcome;
+        use crate::task::PendingResidentSend;
         let PendingResidentSend::NativeDetaching { mut preflight } = pending else {
             unreachable!("the native source phase retains its preflight");
         };
-        let request = preflight.completion.native_source_detach()
+        let request = preflight
+            .completion
+            .native_source_detach()
             .expect("the running native source retains its Process request");
         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
         let root_plan = RootCountPlan::running(
-            self.process(), &task.interp, x_extent, y_extent, task.parked_apply_task(),
+            self.process(),
+            &task.interp,
+            x_extent,
+            y_extent,
+            task.parked_apply_task(),
         );
         let budget = task.interp.resident_detach_work_allowance();
         let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
         let mut retirement = None;
         let step = self.with_running_root_inventory(
-            task, x_extent, y_extent, root_plan,
-            |term_lease, inventory| inventory.advance_owned_send_source_detach(
-                &term_context, term_lease, request, budget, &mut retirement,
-            ),
+            task,
+            x_extent,
+            y_extent,
+            root_plan,
+            |term_lease, inventory| {
+                inventory.advance_owned_send_source_detach(
+                    &term_context,
+                    term_lease,
+                    request,
+                    budget,
+                    &mut retirement,
+                )
+            },
         );
         if let Some(cancellation) = retirement {
             task.interp.retain_resident_code_mutation_retirement(
@@ -1776,20 +1859,43 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         let step = match step {
             Ok(step) => step,
-            Err(_) => return Err(RunningResidentSendSettlement::Retry(PendingResidentSend::NativeDetaching { preflight })),
+            Err(_) => {
+                return Err(RunningResidentSendSettlement::Retry(
+                    PendingResidentSend::NativeDetaching { preflight },
+                ));
+            }
         };
         task.interp.charge_resident_detach_work(step.work_performed);
         match step.result {
-            Ok(RustHostResidentSendDetachOutcome::Retry) => Err(RunningResidentSendSettlement::Retry(PendingResidentSend::NativeDetaching { preflight })),
+            Ok(RustHostResidentSendDetachOutcome::Retry) => {
+                Err(RunningResidentSendSettlement::Retry(
+                    PendingResidentSend::NativeDetaching { preflight },
+                ))
+            }
             Ok(RustHostResidentSendDetachOutcome::Ready { sources }) => {
-                if matches!(preflight.destination, crate::task::PendingResidentSendDestination::Dead) {
+                if matches!(
+                    preflight.destination,
+                    crate::task::PendingResidentSendDestination::Dead
+                ) {
                     preflight.completion.take_native_source_detach();
                 }
-                Ok(PendingResidentSend::SourcesPrepared { preflight, sources, retirement_incident: false })
+                Err(RunningResidentSendSettlement::Retry(
+                    PendingResidentSend::SourcesPrepared {
+                        preflight,
+                        sources,
+                        retirement_incident: false,
+                    },
+                ))
             }
-            Err(error) if error.is_allocation_retry() => Err(RunningResidentSendSettlement::Retry(PendingResidentSend::NativeDetaching { preflight })),
+            Err(error) if error.is_allocation_retry() => Err(RunningResidentSendSettlement::Retry(
+                PendingResidentSend::NativeDetaching { preflight },
+            )),
             Err(_) => {
-                let failure = self.abort_selected_send_completion(task, &mut preflight.completion, dreamvm_interp::SelectedSendFailure::Detach);
+                let failure = self.abort_selected_send_completion(
+                    task,
+                    &mut preflight.completion,
+                    dreamvm_interp::SelectedSendFailure::Detach,
+                );
                 Err(RunningResidentSendSettlement::Fatal(failure))
             }
         }
@@ -1804,65 +1910,126 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     ) -> Result<crate::task::PendingResidentSend, RunningResidentSendSettlement> {
         use crate::task::PendingResidentSend;
         use dreamvm_gc::ProcessOwnedTermCohortDetachProgress;
-        let PendingResidentSend::NativePaidProgress { preflight, mut sources, retirement_incident } = pending else { unreachable!() };
-        let request = preflight.completion.native_source_detach().expect("paid sources retain their Process request");
+        let PendingResidentSend::NativePaidProgress {
+            preflight,
+            mut sources,
+            retirement_incident,
+        } = pending
+        else {
+            unreachable!()
+        };
+        let request = preflight
+            .completion
+            .native_source_detach()
+            .expect("paid sources retain their Process request");
         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-        let plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent, task.parked_apply_task());
+        let plan = RootCountPlan::running(
+            self.process(),
+            &task.interp,
+            x_extent,
+            y_extent,
+            task.parked_apply_task(),
+        );
         let budget = task.interp.resident_detach_work_allowance();
         let context = dreamvm_process::ProcessTermContext::new(heap_scope);
         let mut work = 0;
         let mut retirement = None;
-        let progressed = self.with_running_root_inventory(task, x_extent, y_extent, plan, |lease, inventory| {
-            inventory.with_native_send_process(|process| {
-                let step = process.with_resident_send_source_detach_mut(request, |session| context.advance_selected_owned_send_preparation_with_budget(
-                    lease, session.native_owned_preparation_mut().expect("the paid child remains installed"), budget,
-                )).expect("the original Process source remains installed");
-                work = step.work_performed;
-                let result = match step.result {
-                    Ok(ProcessOwnedTermCohortDetachProgress::Pending) => return Ok(None),
-                    Ok(ProcessOwnedTermCohortDetachProgress::Ready) => {
-                        let finish = process.with_resident_send_source_detach_mut(request, |session| context.finish_selected_owned_send_preparation(
-                            lease, session.native_owned_preparation_mut().expect("the paid child remains installed"),
-                        )).expect("the original Process source remains installed");
-                        work = work.saturating_add(finish.work_performed);
-                        finish.result
+        let progressed =
+            self.with_running_root_inventory(task, x_extent, y_extent, plan, |lease, inventory| {
+                inventory.with_native_send_process(|process| {
+                    let step = process
+                        .with_resident_send_source_detach_mut(request, |session| {
+                            context.advance_selected_owned_send_preparation_with_budget(
+                                lease,
+                                session
+                                    .native_owned_preparation_mut()
+                                    .expect("the paid child remains installed"),
+                                budget,
+                            )
+                        })
+                        .expect("the original Process source remains installed");
+                    work = step.work_performed;
+                    let result = match step.result {
+                        Ok(ProcessOwnedTermCohortDetachProgress::Pending) => return Ok(None),
+                        Ok(ProcessOwnedTermCohortDetachProgress::Ready) => {
+                            let finish = process
+                                .with_resident_send_source_detach_mut(request, |session| {
+                                    context.finish_selected_owned_send_preparation(
+                                        lease,
+                                        session
+                                            .native_owned_preparation_mut()
+                                            .expect("the paid child remains installed"),
+                                    )
+                                })
+                                .expect("the original Process source remains installed");
+                            work = work.saturating_add(finish.work_performed);
+                            finish.result
+                        }
+                        Err(error) => Err(error),
+                    };
+                    let child = process
+                        .with_resident_send_source_detach_mut(request, |session| {
+                            session.take_native_owned_preparation()
+                        })
+                        .expect("the original Process source remains installed")
+                        .expect("the paid child remains installed");
+                    match result {
+                        Ok((roles, observation)) => {
+                            retirement = Some(child.into_cancellation());
+                            Ok(Some((roles, Some(observation))))
+                        }
+                        Err(error) => {
+                            let (roles, previous, cancellation) = child.into_retry();
+                            assert!(
+                                previous.is_none(),
+                                "initial paid preparation has no previous observation"
+                            );
+                            retirement = Some(cancellation);
+                            Err((error, roles))
+                        }
                     }
-                    Err(error) => Err(error),
-                };
-                let child = process.with_resident_send_source_detach_mut(request, |session| session.take_native_owned_preparation())
-                    .expect("the original Process source remains installed").expect("the paid child remains installed");
-                match result {
-                    Ok((roles, observation)) => {
-                        retirement = Some(child.into_cancellation());
-                        Ok(Some((roles, Some(observation))))
-                    }
-                    Err(error) => {
-                        let (roles, previous, cancellation) = child.into_retry();
-                        assert!(previous.is_none(), "initial paid preparation has no previous observation");
-                        retirement = Some(cancellation);
-                        Err((error, roles))
-                    }
-                }
-            })
-        });
+                })
+            });
         task.interp.charge_resident_detach_work(work);
         if let Some(cancellation) = retirement {
-            task.interp.retain_resident_code_mutation_retirement(dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(cancellation));
+            task.interp.retain_resident_code_mutation_retirement(
+                dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(cancellation),
+            );
         }
         match progressed {
-            Err(_) | Ok(Ok(None)) => Err(RunningResidentSendSettlement::Retry(PendingResidentSend::NativePaidProgress { preflight, sources, retirement_incident })),
+            Err(_) | Ok(Ok(None)) => Err(RunningResidentSendSettlement::Retry(
+                PendingResidentSend::NativePaidProgress {
+                    preflight,
+                    sources,
+                    retirement_incident,
+                },
+            )),
             Ok(Ok(Some((roles, Some(observation))))) => {
                 sources.set_observation(observation);
-                Ok(PendingResidentSend::SourcesPrepared { preflight, sources: sources.restore(roles), retirement_incident })
+                Err(RunningResidentSendSettlement::Retry(
+                    PendingResidentSend::SourcesPrepared {
+                        preflight,
+                        sources: sources.restore(roles),
+                        retirement_incident,
+                    },
+                ))
             }
             Ok(Ok(Some((_, None)))) => unreachable!(),
             Ok(Err((error, roles))) => {
-                let pending = PendingResidentSend::SourcesPrepared { preflight, sources: sources.restore(roles), retirement_incident };
+                let pending = PendingResidentSend::SourcesPrepared {
+                    preflight,
+                    sources: sources.restore(roles),
+                    retirement_incident,
+                };
                 if crate::root_inventory::cohort_detach_allocation_failure(&error) {
                     Err(RunningResidentSendSettlement::Retry(pending))
                 } else {
-                    task.pending_resident_materialization.set(Some(crate::task::PendingResidentMaterialization::Send(pending)));
-                    Err(RunningResidentSendSettlement::Fatal(dreamvm_interp::SelectedSendFailure::Detach))
+                    task.pending_resident_materialization.set(Some(
+                        crate::task::PendingResidentMaterialization::Send(pending),
+                    ));
+                    Err(RunningResidentSendSettlement::Fatal(
+                        dreamvm_interp::SelectedSendFailure::Detach,
+                    ))
                 }
             }
         }
@@ -2150,7 +2317,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 crate::task::PendingResidentSendDestination::LocalPid { .. }
                     | crate::task::PendingResidentSendDestination::LocalAlias { .. }
             );
-            let known_dead = matches!(destination, crate::task::PendingResidentSendDestination::Dead);
+            let known_dead = matches!(
+                destination,
+                crate::task::PendingResidentSendDestination::Dead
+            );
             let taskful_native = matches!(
                 completion,
                 crate::task::PendingResidentSendCompletion::NativeFiber(..)
@@ -2164,30 +2334,62 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     dreamvm_process::ResidentSendSeqTraceEffect::SuppressBeforeDelivery
                 };
                 let started = self.with_running_root_inventory(
-                    task, x_extent, y_extent, root_plan,
-                    |term_lease, inventory| inventory.start_owned_send_source_detach(
-                        &term_context, term_lease, source, routes.len(), selected_local, seq_effect,
-                    ),
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        inventory.start_owned_send_source_detach(
+                            &term_context,
+                            term_lease,
+                            source,
+                            routes.len(),
+                            selected_local,
+                            seq_effect,
+                        )
+                    },
                 );
                 let request = match started {
                     Ok(Ok(request)) => request,
                     Ok(Err(failure)) => {
-                        return Err(RunningResidentSendSettlement::Retry(PendingResidentSend::NativePreparing {
-                            destination, trace_target, seq_trace_receiver, operation, routes,
-                            ordinary, source: crate::task::PendingNativeResidentSendSource::Owned(failure.source), completion,
-                        }));
+                        return Err(RunningResidentSendSettlement::Retry(
+                            PendingResidentSend::NativePreparing {
+                                destination,
+                                trace_target,
+                                seq_trace_receiver,
+                                operation,
+                                routes,
+                                ordinary,
+                                source: crate::task::PendingNativeResidentSendSource::Owned(
+                                    failure.source,
+                                ),
+                                completion,
+                            },
+                        ));
                     }
                     Err(_) => {
-                        let failure = self.abort_selected_send_completion(task, &mut completion, Failure::Detach);
+                        let failure = self.abort_selected_send_completion(
+                            task,
+                            &mut completion,
+                            Failure::Detach,
+                        );
                         return Err(RunningResidentSendSettlement::Fatal(failure));
                     }
                 };
                 completion.set_native_source_detach(request);
-                return Err(RunningResidentSendSettlement::Retry(PendingResidentSend::NativeDetaching {
-                    preflight: crate::task::PendingResidentSendPreflight {
-                        completion, destination, trace_target, seq_trace_receiver, operation, routes, ordinary,
+                return Err(RunningResidentSendSettlement::Retry(
+                    PendingResidentSend::NativeDetaching {
+                        preflight: crate::task::PendingResidentSendPreflight {
+                            completion,
+                            destination,
+                            trace_target,
+                            seq_trace_receiver,
+                            operation,
+                            routes,
+                            ordinary,
+                        },
                     },
-                }));
+                ));
             }
             let mut detach_retirement = None;
             let sources = self.with_running_root_inventory(
@@ -5095,6 +5297,160 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(true)
     }
 
+    fn advance_taskful_native_send_reprice(
+        &mut self,
+        task: &mut crate::Task,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: dreamvm_process::ResidentSendSourceDetachRequest,
+        delivery: &mut dreamvm_process::PreparedResidentSignalDelivery,
+        observation: &mut Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>,
+        seq_trace: &mut Option<crate::task::PendingResidentSeqTraceSend>,
+        stale_token: bool,
+    ) -> Result<bool, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+        use dreamvm_gc::{
+            ProcessOwnedTermCohortDetachFailure as Failure, ProcessOwnedTermCohortDetachProgress,
+        };
+        use dreamvm_term::SelectedSendCopyRole;
+        let lease = self.context.state.term_domain_lease();
+        let ResidentAccess::Current(resident) = &mut self.context.residents else {
+            unreachable!("taskful send retains the running resident");
+        };
+        let installed = resident
+            .process_mut()
+            .with_resident_send_source_detach_mut(request, |session| {
+                session.native_owned_preparation_mut().is_some()
+            })
+            .expect("native source remains installed");
+        if !installed {
+            let has_token = delivery.selected_send_has_token();
+            let mut purposes = Vec::new();
+            purposes
+                .try_reserve_exact(1 + usize::from(has_token && !stale_token))
+                .map_err(|_| Failure::Scratch)?;
+            purposes.push(SelectedSendCopyRole::PayloadLitopt);
+            if has_token && !stale_token {
+                purposes.push(SelectedSendCopyRole::Ordinary);
+            }
+            let mut retired_label = Vec::new();
+            let mut retired_event = Vec::new();
+            if stale_token {
+                retired_label
+                    .try_reserve_exact(1)
+                    .map_err(|_| Failure::Scratch)?;
+                retired_event
+                    .try_reserve_exact(1)
+                    .map_err(|_| Failure::Scratch)?;
+            }
+            let mut roles = delivery.take_selected_send_roles();
+            let label = stale_token.then(|| roles.pop().expect("stale token retains its label"));
+            let mut child = match heap_scope
+                .start_selected_owned_send_preparation(lease, &mut roles, purposes)
+            {
+                Ok(child) => child,
+                Err(error) => {
+                    if let Some(label) = label {
+                        roles.push(label);
+                    }
+                    delivery.restore_selected_send_roles(roles);
+                    return Err(error);
+                }
+            };
+            child.retain_previous_observation(
+                observation
+                    .pop()
+                    .expect("native send retains its observation"),
+            );
+            resident
+                .process_mut()
+                .with_resident_send_source_detach_mut(request, |session| {
+                    session.install_native_owned_preparation(child)
+                })
+                .expect("native source remains installed");
+            if let Some(label) = label {
+                delivery.reset_selected_send_token();
+                retired_label
+                    .push(dreamvm_process::ResidentOwnedSendPayload::from_owned_message(label));
+                task.interp.retain_resident_code_mutation_retirement(
+                    dreamvm_interp::ResidentCodeMutationRetirement::SendPayload(retired_label),
+                );
+                if let Some(event) = seq_trace.take() {
+                    let crate::task::PendingResidentSeqTraceSend::Ready(event) = event else {
+                        unreachable!()
+                    };
+                    retired_event.push((event, Vec::new()));
+                    task.interp.retain_resident_code_mutation_retirement(
+                        dreamvm_interp::ResidentCodeMutationRetirement::SendDelivery(retired_event),
+                    );
+                }
+            }
+            return Ok(false);
+        }
+        let budget = task.interp.resident_detach_work_allowance();
+        let step = resident
+            .process_mut()
+            .with_resident_send_source_detach_mut(request, |session| {
+                heap_scope.advance_selected_owned_send_preparation_with_budget(
+                    lease,
+                    session
+                        .native_owned_preparation_mut()
+                        .expect("native paid child remains installed"),
+                    budget,
+                )
+            })
+            .expect("native source remains installed");
+        task.interp.charge_resident_detach_work(step.work_performed);
+        let result = match step.result {
+            Ok(ProcessOwnedTermCohortDetachProgress::Pending) => return Ok(false),
+            Ok(ProcessOwnedTermCohortDetachProgress::Ready) => {
+                let finish = resident
+                    .process_mut()
+                    .with_resident_send_source_detach_mut(request, |session| {
+                        heap_scope.finish_selected_owned_send_preparation(
+                            lease,
+                            session
+                                .native_owned_preparation_mut()
+                                .expect("native paid child remains installed"),
+                        )
+                    })
+                    .expect("native source remains installed");
+                task.interp
+                    .charge_resident_detach_work(finish.work_performed);
+                finish.result
+            }
+            Err(error) => Err(error),
+        };
+        let child = resident
+            .process_mut()
+            .with_resident_send_source_detach_mut(request, |session| {
+                session.take_native_owned_preparation()
+            })
+            .expect("native source remains installed")
+            .expect("native child remains installed");
+        match result {
+            Ok((roles, replacement)) => {
+                delivery.restore_selected_send_roles(roles);
+                observation.push(replacement);
+                task.interp.retain_resident_code_mutation_retirement(
+                    dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
+                        child.into_cancellation(),
+                    ),
+                );
+                Ok(true)
+            }
+            Err(error) => {
+                let (roles, previous, cancellation) = child.into_retry();
+                delivery.restore_selected_send_roles(roles);
+                observation.push(previous.expect("reprice retains the original observation"));
+                task.interp.retain_resident_code_mutation_retirement(
+                    dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
+                        cancellation,
+                    ),
+                );
+                Err(error)
+            }
+        }
+    }
+
     fn recover_selected_owned_send_preparation(
         task: &mut crate::Task,
         request: &dreamvm_interp::SelectedSendRequest,
@@ -5323,6 +5679,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             };
             if needs_callback_loan
+                || completion.native_source_detach().is_some()
                 || matches!(payload, PendingResidentSendPayload::ChannelAlias { .. })
                 || (seq_trace.is_some()
                     && matches!(
@@ -5352,6 +5709,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             } else {
                 local_containment = Some(containment);
             }
+        }
+        if completion.native_source_detach().is_some()
+            && admission
+                .as_mut()
+                .expect("taskful native send retains its admission")
+                .reserve_native_source_retirement()
+                .is_err()
+        {
+            return RunningResidentSendSettlement::Retry(
+                crate::task::PendingResidentSend::Prepared {
+                    admission,
+                    completion,
+                    ordinary,
+                    seq_trace,
+                    payload,
+                },
+            );
         }
         if !admission
             .as_ref()
@@ -5783,6 +6157,107 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     );
                 }
             }
+        } else if let Some(request) = completion.native_source_detach() {
+            if let Err(incident) =
+                self.commit_prepared_selected_send_traces(std::mem::take(&mut ordinary), None)
+            {
+                retain_first_panic(
+                    Err(incident),
+                    &mut postpublication_containment.terminal.holder_drop_panic,
+                );
+            }
+            let previous = self
+                .process_mut()
+                .with_resident_send_source_detach_mut(request, |session| {
+                    session.native_send_acceptance().map(|(_, token)| token)
+                })
+                .expect("the native send retains its Process source");
+            let token_accepted = if let Some(token) = previous {
+                Some(token)
+            } else {
+                let PendingResidentSendPayload::Ready(delivery, _) = &payload else {
+                    unreachable!("taskful local send retains its delivery");
+                };
+                match self
+                    .context
+                    .state
+                    .pid_directory_handle()
+                    .prepare_send_copy_acceptance(delivery.destination_pid())
+                {
+                    Ok(Some(receipt)) => Some(
+                        self.process_mut()
+                            .accept_native_send_copy(request, receipt)
+                            .expect("the native source remains installed"),
+                    ),
+                    Ok(None) => None,
+                    Err(_) => {
+                        return RunningResidentSendSettlement::Retry(
+                            crate::task::PendingResidentSend::Prepared {
+                                admission: PreparedSelectedSendAdmission::retain_for_retry(
+                                    retained_admission,
+                                    postpublication_containment,
+                                ),
+                                completion,
+                                ordinary: Default::default(),
+                                seq_trace,
+                                payload,
+                            },
+                        );
+                    }
+                }
+            };
+            if let Some(token_accepted) = token_accepted {
+                if token_accepted
+                    && let Err(incident) = self
+                        .commit_prepared_selected_send_traces(Default::default(), seq_trace.take())
+                {
+                    retain_first_panic(
+                        Err(incident),
+                        &mut postpublication_containment.terminal.holder_drop_panic,
+                    );
+                }
+            } else {
+                self.process_mut()
+                    .with_resident_send_source_detach_mut(request, |session| {
+                        session.settle_native_copy_once()
+                    })
+                    .expect("the rejected native source remains installed");
+                let session = self
+                    .process_mut()
+                    .take_resident_send_source_detach(request)
+                    .expect("the rejected native source remains installed");
+                let admitted = retained_admission
+                    .as_mut()
+                    .expect("native retirement is preadmitted");
+                admitted
+                    .native_source_retirement
+                    .push(session.into_retirement());
+                let source = std::mem::take(&mut admitted.native_source_retirement);
+                task.interp.retain_resident_code_mutation_retirement(
+                    dreamvm_interp::ResidentCodeMutationRetirement::SendSource(source),
+                );
+                let PendingResidentSendPayload::Ready(delivery, observation) =
+                    std::mem::replace(&mut payload, PendingResidentSendPayload::Dropped)
+                else {
+                    unreachable!()
+                };
+                admitted
+                    .native_delivery_retirement
+                    .push((delivery, observation));
+                if let Some(event) = seq_trace.take() {
+                    let crate::task::PendingResidentSeqTraceSend::Ready(event) = event else {
+                        unreachable!()
+                    };
+                    admitted
+                        .native_delivery_retirement
+                        .push((event, Vec::new()));
+                }
+                let deliveries = std::mem::take(&mut admitted.native_delivery_retirement);
+                task.interp.retain_resident_code_mutation_retirement(
+                    dreamvm_interp::ResidentCodeMutationRetirement::SendDelivery(deliveries),
+                );
+                completion.take_native_source_detach();
+            }
         } else if let Err(incident) =
             self.commit_prepared_selected_send_traces(ordinary, seq_trace.take())
         {
@@ -5888,7 +6363,282 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let mut remote_fiber_receipt = None;
         match payload {
             PendingResidentSendPayload::Ready(mut delivery, mut copy_observation) => {
-                if let crate::task::PendingResidentSendCompletion::Beam(request) = &completion
+                if let Some(request) = completion.native_source_detach() {
+                    let token_accepted = self
+                        .process_mut()
+                        .with_resident_send_source_detach_mut(request, |session| {
+                            session.native_send_acceptance().map(|(_, token)| token)
+                        })
+                        .expect("native source remains installed")
+                        .expect("native lookup precedes publication");
+                    let stale = !token_accepted && delivery.selected_send_has_token();
+                    let preparing = self
+                        .process_mut()
+                        .with_resident_send_source_detach_mut(request, |session| {
+                            session.native_owned_preparation_mut().is_some()
+                        })
+                        .expect("native source remains installed");
+                    if stale
+                        || preparing
+                        || copy_observation
+                            .first()
+                            .and_then(|value| value.paid_copy_words())
+                            .is_none()
+                    {
+                        let result = self.advance_taskful_native_send_reprice(
+                            task,
+                            heap_scope,
+                            request,
+                            &mut delivery,
+                            &mut copy_observation,
+                            &mut seq_trace,
+                            stale,
+                        );
+                        if let Err(error) = result
+                            && !crate::root_inventory::cohort_detach_allocation_failure(&error)
+                        {
+                            let pending = crate::task::PendingResidentSend::Prepared {
+                                admission: PreparedSelectedSendAdmission::retain_for_retry(
+                                    retained_admission,
+                                    postpublication_containment,
+                                ),
+                                completion,
+                                ordinary: Default::default(),
+                                seq_trace,
+                                payload: PendingResidentSendPayload::Ready(
+                                    delivery,
+                                    copy_observation,
+                                ),
+                            };
+                            task.pending_resident_materialization.set(Some(
+                                crate::task::PendingResidentMaterialization::Send(pending),
+                            ));
+                            return RunningResidentSendSettlement::Fatal(Failure::Detach);
+                        }
+                        return RunningResidentSendSettlement::Retry(
+                            crate::task::PendingResidentSend::Prepared {
+                                admission: PreparedSelectedSendAdmission::retain_for_retry(
+                                    retained_admission,
+                                    postpublication_containment,
+                                ),
+                                completion,
+                                ordinary: Default::default(),
+                                seq_trace,
+                                payload: PendingResidentSendPayload::Ready(
+                                    delivery,
+                                    copy_observation,
+                                ),
+                            },
+                        );
+                    }
+                    let observation = &mut copy_observation[0];
+                    let (mut words, label) = observation
+                        .paid_copy_words()
+                        .expect("all paid native roles are ready");
+                    let (alias, priority) = delivery.selected_send_copy_shape();
+                    let alias = alias.cloned();
+                    if (alias.is_some() || priority) && token_accepted {
+                        words = words
+                            .saturating_add(7)
+                            .saturating_add(label.expect("accepted token has paid label"));
+                    }
+                    let mut accepted = None;
+                    let mut claim_failure = None;
+                    let committed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.context.commit_selected_message_with_pending_monitor(
+                            delivery,
+                            pending_monitor,
+                            alias.is_some() || priority,
+                            || match observation.try_admit_literal_areas() {
+                                Ok(claims) => Some(claims),
+                                Err(error) => {
+                                    claim_failure = Some(error);
+                                    None
+                                }
+                            },
+                            &mut accepted,
+                        )
+                    }))
+                    .and_then(|result| result);
+                    let debit = if let Some(mode) = accepted {
+                        if let Err(incident) = committed {
+                            retain_first_panic(
+                                Err(incident),
+                                &mut postpublication_containment.terminal.holder_drop_panic,
+                            );
+                        }
+                        task.interp.retain_resident_code_mutation_retirement(
+                            dreamvm_interp::ResidentCodeMutationRetirement::SendObservation(
+                                copy_observation,
+                            ),
+                        );
+                        crate::process_kernel::send::selected_message_copy_debit(
+                            words,
+                            alias.as_ref(),
+                            priority,
+                            mode == dreamvm_process::InboxMessageDataMode::OffHeap,
+                            true,
+                        )
+                    } else {
+                        let delivery = match committed {
+                            Ok(Err(delivery)) => delivery,
+                            Ok(Ok(_)) => unreachable!("accepted delivery records its mode"),
+                            Err(incident) => {
+                                retain_first_panic(
+                                    Err(incident),
+                                    &mut postpublication_containment.terminal.holder_drop_panic,
+                                );
+                                return self.finish_selected_beam_send_postpublication(
+                                    task,
+                                    heap_scope,
+                                    postpublication_containment,
+                                );
+                            }
+                        };
+                        if matches!(
+                            claim_failure,
+                            Some(
+                                dreamvm_term::SelectedSendLiteralAdmissionFailure::CounterOverflow
+                            )
+                        ) {
+                            let pending = crate::task::PendingResidentSend::Prepared {
+                                admission: PreparedSelectedSendAdmission::retain_for_retry(
+                                    retained_admission,
+                                    postpublication_containment,
+                                ),
+                                completion,
+                                ordinary: Default::default(),
+                                seq_trace,
+                                payload: PendingResidentSendPayload::Ready(
+                                    delivery,
+                                    copy_observation,
+                                ),
+                            };
+                            task.pending_resident_materialization.set(Some(
+                                crate::task::PendingResidentMaterialization::Send(pending),
+                            ));
+                            return RunningResidentSendSettlement::Fatal(Failure::Detach);
+                        }
+                        if self
+                            .context
+                            .monitor_target_is_live(delivery.destination_pid())
+                            || claim_failure.is_some()
+                        {
+                            return RunningResidentSendSettlement::Retry(
+                                crate::task::PendingResidentSend::Prepared {
+                                    admission: PreparedSelectedSendAdmission::retain_for_retry(
+                                        retained_admission,
+                                        postpublication_containment,
+                                    ),
+                                    completion,
+                                    ordinary: Default::default(),
+                                    seq_trace,
+                                    payload: PendingResidentSendPayload::Ready(
+                                        delivery,
+                                        copy_observation,
+                                    ),
+                                },
+                            );
+                        }
+                        let off_heap = self
+                            .process_mut()
+                            .with_resident_send_source_detach_mut(request, |session| {
+                                session
+                                    .native_send_acceptance()
+                                    .map(|(receipt, _)| receipt.effective_off_heap())
+                            })
+                            .expect("native source remains installed")
+                            .expect("the closed send retains its accepted cell");
+                        let qualified = match observation.try_admit_literal_areas() {
+                            Ok(_claims) => {
+                                Ok(crate::process_kernel::send::selected_message_copy_debit(
+                                    words,
+                                    alias.as_ref(),
+                                    priority,
+                                    off_heap,
+                                    true,
+                                ))
+                            }
+                            Err(error) => Err(error),
+                        };
+                        let debit = match qualified {
+                            Ok(debit) => debit,
+                            Err(
+                                dreamvm_term::SelectedSendLiteralAdmissionFailure::NeedsReprice,
+                            ) => {
+                                return RunningResidentSendSettlement::Retry(
+                                    crate::task::PendingResidentSend::Prepared {
+                                        admission: PreparedSelectedSendAdmission::retain_for_retry(
+                                            retained_admission,
+                                            postpublication_containment,
+                                        ),
+                                        completion,
+                                        ordinary: Default::default(),
+                                        seq_trace,
+                                        payload: PendingResidentSendPayload::Ready(
+                                            delivery,
+                                            copy_observation,
+                                        ),
+                                    },
+                                );
+                            }
+                            Err(_) => {
+                                let pending = crate::task::PendingResidentSend::Prepared {
+                                    admission: PreparedSelectedSendAdmission::retain_for_retry(
+                                        retained_admission,
+                                        postpublication_containment,
+                                    ),
+                                    completion,
+                                    ordinary: Default::default(),
+                                    seq_trace,
+                                    payload: PendingResidentSendPayload::Ready(
+                                        delivery,
+                                        copy_observation,
+                                    ),
+                                };
+                                task.pending_resident_materialization.set(Some(
+                                    crate::task::PendingResidentMaterialization::Send(pending),
+                                ));
+                                return RunningResidentSendSettlement::Fatal(Failure::Detach);
+                            }
+                        };
+                        let admitted = retained_admission
+                            .as_mut()
+                            .expect("native delivery retirement is preadmitted");
+                        admitted
+                            .native_delivery_retirement
+                            .push((delivery, copy_observation));
+                        let retired = std::mem::take(&mut admitted.native_delivery_retirement);
+                        task.interp.retain_resident_code_mutation_retirement(
+                            dreamvm_interp::ResidentCodeMutationRetirement::SendDelivery(retired),
+                        );
+                        debit
+                    };
+                    self.process_mut()
+                        .with_resident_send_source_detach_mut(request, |session| {
+                            session.settle_native_copy_once()
+                        })
+                        .expect("native source remains installed");
+                    task.interp.charge_reductions(debit);
+                    let session = self
+                        .process_mut()
+                        .take_resident_send_source_detach(request)
+                        .expect("native source remains installed");
+                    let admitted = retained_admission
+                        .as_mut()
+                        .expect("native retirement is preadmitted");
+                    admitted
+                        .native_source_retirement
+                        .push(session.into_retirement());
+                    let retired = std::mem::take(&mut admitted.native_source_retirement);
+                    task.interp.retain_resident_code_mutation_retirement(
+                        dreamvm_interp::ResidentCodeMutationRetirement::SendSource(retired),
+                    );
+                    completion.take_native_source_detach();
+                    #[cfg(feature = "test-observability")]
+                    crate::effect_counters::record_native_copy_receipt(debit);
+                } else if let crate::task::PendingResidentSendCompletion::Beam(request) =
+                    &completion
                     && (!copy_observation.is_empty()
                         || task
                             .interp
@@ -6222,7 +6972,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if matches!(
                     &completion,
                     crate::task::PendingResidentSendCompletion::NativeFiber(
-                        crate::task::PendingNativeFiberSendContinuation::EffectDone, _
+                        crate::task::PendingNativeFiberSendContinuation::EffectDone,
+                        _
                     )
                 ) {
                     let receipt = self.context.state.mint_ref();
@@ -6237,6 +6988,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .commit_owned_dist_send(admission, payload);
             }
             PendingResidentSendPayload::Dropped => {
+                #[cfg(feature = "test-observability")]
+                if matches!(
+                    completion,
+                    crate::task::PendingResidentSendCompletion::NativeFiber(..)
+                        | crate::task::PendingResidentSendCompletion::NativeRequest { .. }
+                        | crate::task::PendingResidentSendCompletion::MailboxAwait(..)
+                ) {
+                    crate::effect_counters::record_native_copy_receipt(0);
+                }
                 if !self_shared
                     && let crate::task::PendingResidentSendCompletion::Beam(request) = &completion
                 {
@@ -6253,6 +7013,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             | PendingResidentSendPayload::Port { .. } => {
                 unreachable!("the selected local payload prepares before publication")
             }
+        }
+        if postpublication_containment
+            .terminal
+            .holder_drop_panic
+            .is_some()
+            && matches!(
+                completion,
+                crate::task::PendingResidentSendCompletion::NativeFiber(..)
+                    | crate::task::PendingResidentSendCompletion::NativeRequest { .. }
+                    | crate::task::PendingResidentSendCompletion::MailboxAwait(..)
+            )
+        {
+            return self.finish_selected_beam_send_postpublication(
+                task,
+                heap_scope,
+                postpublication_containment,
+            );
         }
         match completion {
             crate::task::PendingResidentSendCompletion::Beam(request) => {

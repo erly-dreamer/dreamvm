@@ -554,6 +554,28 @@ pub struct ResidentSendSourceDetachSession {
     pub(super) authored_trace_targets: Vec<OwnedTerm>,
 }
 
+/// Inert owners withdrawn from a native send for post-lease retirement.
+#[doc(hidden)]
+#[must_use = "retire after leaving the resident lease"]
+pub struct ResidentSendSourceRetirement {
+    _detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
+    _native_owned: Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
+    _payload: Option<OwnedTerm>,
+    _copy_seat: Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>,
+    _acceptance: Option<crate::PreparedResidentSendCopyAcceptance>,
+    _token_metadata: Option<crate::ResidentSeqTraceMetadata>,
+    _ordinary_trace_messages: Vec<OwnedTerm>,
+    _authored_trace_targets: Vec<OwnedTerm>,
+}
+
+impl ResidentSendSourceRetirement {
+    /// Release the withdrawn owners outside the resident lease.
+    #[doc(hidden)]
+    pub fn retire(self) -> std::thread::Result<()> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
+    }
+}
+
 /// Inert custody of the original bounded source transaction and its outputs.
 /// Moving this carrier grants no root projection or destination authority.
 #[doc(hidden)]
@@ -577,6 +599,39 @@ pub struct ResidentSendSourceDetachSessionTransfer {
 }
 
 impl ResidentSendSourceDetachSession {
+    /// Strip root and continuation authority before post-lease retirement.
+    #[doc(hidden)]
+    pub fn into_retirement(self) -> ResidentSendSourceRetirement {
+        let Self {
+            detach,
+            copy_seat,
+            payload,
+            prepared_token,
+            native_acceptance,
+            native_owned,
+            ordinary_trace_messages,
+            authored_trace_targets,
+            ..
+        } = self;
+        let token_metadata = prepared_token
+            .as_ref()
+            .map(|token| token.selected_metadata());
+        let payload = match payload {
+            ResidentSendDetachPayload::Owned(payload) => Some(payload),
+            ResidentSendDetachPayload::Resident | ResidentSendDetachPayload::Port { .. } => None,
+        };
+        ResidentSendSourceRetirement {
+            _detach: detach.map(|session| session.into_cancellation()),
+            _native_owned: native_owned.map(|session| session.into_cancellation()),
+            _payload: payload,
+            _copy_seat: copy_seat,
+            _acceptance: native_acceptance,
+            _token_metadata: token_metadata,
+            _ordinary_trace_messages: ordinary_trace_messages,
+            _authored_trace_targets: authored_trace_targets,
+        }
+    }
+
     /// Whether an owned source must restart its failed resident-label detach.
     #[doc(hidden)]
     pub fn native_label_restart_needed(&self) -> bool {

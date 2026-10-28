@@ -401,7 +401,8 @@ pub use resident_ops::{
     ResidentSendSourceDetachRequest, ResidentSendSourceDetachSession,
     ResidentSendSourceDetachSessionOwnerRestoreStorage,
     ResidentSendSourceDetachSessionOwnerTransferStorage, ResidentSendSourceDetachSessionTransfer,
-    ResidentSendSourceDetachStep, ResidentSendSourcePreparationFailure, ResidentSendSources,
+    ResidentSendSourceDetachStep, ResidentSendSourcePreparationFailure,
+    ResidentSendSourceRetirement, ResidentSendSources,
 };
 
 #[doc(hidden)]

@@ -446,6 +446,11 @@ impl PreparedRunningProcessBifContainmentFlight {
 pub(crate) struct PreparedSelectedSendAdmissionFlight {
     containment: Vec<PreparedRunningProcessBifContainmentFlight>,
     native_prepublication_complete: bool,
+    native_source_retirement: Vec<dreamvm_process::ResidentSendSourceRetirement>,
+    native_delivery_retirement: Vec<(
+        dreamvm_process::PreparedResidentSignalDelivery,
+        Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>,
+    )>,
 }
 
 #[cfg(feature = "beam")]
@@ -585,6 +590,8 @@ impl PreparedSelectedSendAdmission {
         let Self {
             mut containment,
             native_prepublication_complete,
+            native_source_retirement,
+            native_delivery_retirement,
         } = self;
         assert!(values.is_empty() && values.capacity() >= containment.len());
         assert_eq!(forward.len(), containment.len());
@@ -601,6 +608,8 @@ impl PreparedSelectedSendAdmission {
         PreparedSelectedSendAdmissionFlight {
             containment: values,
             native_prepublication_complete,
+            native_source_retirement,
+            native_delivery_retirement,
         }
     }
 }
@@ -656,6 +665,8 @@ impl PreparedSelectedSendAdmissionFlight {
         PreparedSelectedSendAdmission {
             containment: values,
             native_prepublication_complete: self.native_prepublication_complete,
+            native_source_retirement: self.native_source_retirement,
+            native_delivery_retirement: self.native_delivery_retirement,
         }
     }
 

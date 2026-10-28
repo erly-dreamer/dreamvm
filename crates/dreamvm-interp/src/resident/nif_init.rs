@@ -157,6 +157,8 @@ pub enum ResidentCodeMutationRetirement {
     SendPayload(Vec<dreamvm_process::ResidentOwnedSendPayload>),
     /// Selected copy observation, retired after the resident lease.
     SendObservation(Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>),
+    /// Inert native send owners released after the resident lease.
+    SendSource(Vec<dreamvm_process::ResidentSendSourceRetirement>),
     /// Partial Fragment owners from a refused synchronous detach.
     DetachCancellation(dreamvm_gc::ProcessOwnedTermCohortDetachCancellation),
     TraceAdmission(Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>),
@@ -192,6 +194,7 @@ pub struct ResidentTraceRetirement {
     pub(crate) send_observation: Option<Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>>,
     /// One partial synchronous detach owner retained across the lease boundary.
     pub(crate) detach_cancellation: Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
+    pub(crate) send_source: Option<Vec<dreamvm_process::ResidentSendSourceRetirement>>,
     pub(crate) deferred_monitor_messages: Option<dreamvm_process::DeferredMonitorFlushRetirement>,
     pub(crate) admissions: [Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>; 2],
     pub(crate) source: Option<ResidentTraceSource>,
@@ -235,6 +238,7 @@ impl ResidentTraceRetirement {
             send_payload: None,
             send_observation: None,
             detach_cancellation: None,
+            send_source: None,
             deferred_monitor_messages: None,
             admissions: [None, None],
             source: None,
@@ -289,6 +293,10 @@ impl ResidentTraceRetirement {
                     "one port close retires before the next lexical operation"
                 );
                 self.port_sources = Some(sources);
+            }
+            ResidentCodeMutationRetirement::SendSource(source) => {
+                assert!(self.send_source.is_none());
+                self.send_source = Some(source);
             }
             ResidentCodeMutationRetirement::DetachCancellation(cancellation) => {
                 assert!(
@@ -410,6 +418,9 @@ impl ResidentTraceRetirement {
                 if let Some(sources) = other.port_sources {
                     self.absorb(ResidentCodeMutationRetirement::PortSources(sources));
                 }
+                if let Some(source) = other.send_source {
+                    self.absorb(ResidentCodeMutationRetirement::SendSource(source));
+                }
                 if let Some(cancellation) = other.detach_cancellation {
                     self.absorb(ResidentCodeMutationRetirement::DetachCancellation(
                         cancellation,
@@ -509,6 +520,11 @@ impl ResidentTraceRetirement {
                 self.port_sources.map_or(Ok(()), |sources| sources.retire())
             }))
             .chain(std::iter::once_with(|| {
+                self.send_source.map_or(Ok(()), |sources| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(sources)))
+                })
+            }))
+            .chain(std::iter::once_with(|| {
                 self.detach_cancellation
                     .map_or(Ok(()), |cancellation| cancellation.retire())
             }))
@@ -600,6 +616,9 @@ impl ResidentCodeMutationRetirement {
             }
             Self::SendDelivery(delivery) => {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(delivery)))
+            }
+            Self::SendSource(source) => {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)))
             }
             Self::DetachCancellation(cancellation) => cancellation.retire(),
             Self::OwnedTracePatternState(OwnedTracePatternStateRetirement::Holder(owner)) => {
