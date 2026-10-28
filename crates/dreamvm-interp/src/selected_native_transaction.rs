@@ -1049,24 +1049,9 @@ impl Dispatcher<'_, '_, '_> {
             return false;
         }
 
-        let (x_extent, y_extent) = plan.register_extents();
-        for index in 0..x_extent {
-            let Ok(index) = u16::try_from(index) else {
-                return false;
-            };
-            if initialized.contains(Register::X(index))
-                && self.process.x_regs.get(usize::from(index)).is_none()
-            {
-                return false;
-            }
-        }
-        for index in 0..y_extent {
-            let Ok(index) = u16::try_from(index) else {
-                return false;
-            };
-            if initialized.contains(Register::Y(index)) && usize::from(index) >= frame_words {
-                return false;
-            }
+        let (required_x, required_y) = initialized.required_register_extents();
+        if required_x > self.process.x_regs.len() || required_y > frame_words {
+            return false;
         }
 
         let depth = self.process.call_stack.len();
