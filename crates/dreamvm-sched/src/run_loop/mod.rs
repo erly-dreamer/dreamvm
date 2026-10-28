@@ -1638,9 +1638,25 @@ fn enter_transaction_offer_in_dispatcher(
             )
             .with_trace_generation(trace_generation)
             .with_quiet_refill(quiet_refill),
-            request,
+            &request,
         );
         let Some(entered) = entered else {
+            if let Some(fallback) = dispatcher.fallback_native_transaction_head(&request) {
+                let entered = executor.enter_in_scope(
+                    crate::SelectedNativeRunScope::with_dispatcher(
+                        dispatcher,
+                        epoch,
+                        Some(identity_runtime_owner),
+                        parked_native_callers,
+                    )
+                    .with_trace_generation(trace_generation)
+                    .with_quiet_refill(quiet_refill),
+                    fallback,
+                );
+                if entered.is_some() {
+                    return entered;
+                }
+            }
             return ran.then(|| {
                 crate::SelectedNativeScopedRunResult::new(
                     crate::SelectedNativeOutcome::ContinueBytecode,

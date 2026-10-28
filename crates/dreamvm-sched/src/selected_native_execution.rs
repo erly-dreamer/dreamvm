@@ -828,7 +828,7 @@ pub trait SelectedNativeExecutor: dreamvm_interp::NativeLocalCallEntryProbe {
     fn enter_transaction_in_scope(
         &self,
         _scope: SelectedNativeRunScope<'_, '_, '_, '_>,
-        _request: dreamvm_interp::NativeTransactionEntryRequest,
+        _request: &dreamvm_interp::NativeTransactionEntryRequest,
     ) -> Option<SelectedNativeScopedRunResult> {
         None
     }

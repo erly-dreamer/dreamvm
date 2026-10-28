@@ -2245,7 +2245,11 @@ impl Dispatcher<'_, '_, '_> {
                 .and_then(|ctx| ctx.native_local_entry_probe)
             && probe.should_nominate_transaction(callable, target_ip, arity, self.bif_table)
         {
-            self.transaction_entry_hint = Some(NativeTransactionEntryHint::Head { ip: target_ip });
+            self.transaction_entry_hint = Some(NativeTransactionEntryHint::Head {
+                ip: target_ip,
+                arity,
+                kind,
+            });
             return Ok(DispatchStep::Continue);
         }
         let Some(entry) =
@@ -2256,6 +2260,44 @@ impl Dispatcher<'_, '_, '_> {
         let PreparedNativeLocalCallEntry { request, commit } = entry;
         self.commit_native_local_call_entry(&request, commit);
         Err(InterpError::NativeLocalCallEntryRequested(request))
+    }
+
+    /// Reuse the original committed call entry after a transaction refusal.
+    /// This never repeats the call, trace or successful-instruction postlude.
+    #[cfg(feature = "scoped-transaction-jit")]
+    #[doc(hidden)]
+    pub fn fallback_native_transaction_head(
+        &mut self,
+        request: &NativeTransactionEntryRequest,
+    ) -> Option<NativeLocalCallEntryRequest> {
+        let NativeTransactionEntryOrigin::InitialHead { arity, kind } = request.origin() else {
+            return None;
+        };
+        let source = request.source()?;
+        if source.offset.index() != self.process.ip
+            || source.function.module != self.cur_module.semantic_identity()
+            || request.steps() != self.slot_steps
+            || self
+                .cur_module
+                .function_at_ip(self.process.ip)
+                .is_none_or(|function| {
+                    function.entry != source.function.entry || function.arity != arity
+                })
+        {
+            return None;
+        }
+        let PreparedNativeLocalCallEntry {
+            mut request,
+            commit,
+        } = self.prepare_native_local_call_entry(
+            self.cur_module.owner(),
+            arity,
+            self.process.ip,
+            kind,
+        )?;
+        request.slot_steps = self.slot_steps;
+        self.commit_native_local_call_entry(&request, commit);
+        Some(request)
     }
 
     fn prepare_native_local_call_entry(

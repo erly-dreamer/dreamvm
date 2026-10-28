@@ -16,7 +16,10 @@ pub struct NativeTransactionEntryRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeTransactionEntryOrigin {
     /// Canonical callee entry and its call postlude have completed.
-    InitialHead,
+    InitialHead {
+        arity: u32,
+        kind: NativeLocalCallKind,
+    },
     /// A hinted original return frame restored this caller.
     Returning { call_ip: usize },
 }
@@ -56,7 +59,7 @@ impl NativeTransactionEntryRequest {
     /// Original returning-call coordinate, when this is a return offer.
     pub fn call_ip(&self) -> Option<usize> {
         match self.origin {
-            NativeTransactionEntryOrigin::InitialHead => None,
+            NativeTransactionEntryOrigin::InitialHead { .. } => None,
             NativeTransactionEntryOrigin::Returning { call_ip } => Some(call_ip),
         }
     }
@@ -123,8 +126,8 @@ impl Dispatcher<'_, '_, '_> {
         let resume_ip = self.process.ip;
         let resume = self.cur_module.function_at_ip(resume_ip)?;
         let origin = match hint {
-            NativeTransactionEntryHint::Head { ip } if ip == resume_ip => {
-                NativeTransactionEntryOrigin::InitialHead
+            NativeTransactionEntryHint::Head { ip, arity, kind } if ip == resume_ip => {
+                NativeTransactionEntryOrigin::InitialHead { arity, kind }
             }
             NativeTransactionEntryHint::Return { call_ip } => {
                 if call_ip.checked_add(1) != Some(resume_ip) {
@@ -244,8 +247,10 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         if operations.len() != plan.sites().len()
             || scalars.len() != plan.sites().len()
             || !return_matches
-            || (request.origin() == NativeTransactionEntryOrigin::InitialHead
-                && ordinal != plan.entry())
+            || (matches!(
+                request.origin(),
+                NativeTransactionEntryOrigin::InitialHead { .. }
+            ) && ordinal != plan.entry())
             || initial_kind.is_none()
             || (matches!(
                 initial_kind,

@@ -9226,8 +9226,14 @@ impl UndefinedFunctionEntryMode {
 
 #[cfg(feature = "scoped-transaction-jit")]
 enum NativeTransactionEntryHint {
-    Head { ip: usize },
-    Return { call_ip: usize },
+    Head {
+        ip: usize,
+        arity: u32,
+        kind: NativeLocalCallKind,
+    },
+    Return {
+        call_ip: usize,
+    },
 }
 
 /// One scheduler slot's worth of bytecode dispatch over a single process.
