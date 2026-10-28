@@ -145,6 +145,11 @@ impl TransactionSourceCosts {
 pub(crate) struct TransactionFrontierDraft {
     pub(crate) context: cranelift_codegen::Context,
     calls: Vec<(u32, cranelift_codegen::ir::Inst)>,
+    source_blocks: Vec<cranelift_codegen::ir::Block>,
+    source_stores: Vec<cranelift_codegen::ir::Inst>,
+    entry_branches: Vec<cranelift_codegen::ir::Inst>,
+    jumps: Vec<(u32, cranelift_codegen::ir::Inst)>,
+    invalid: cranelift_codegen::ir::Block,
     thunk: cranelift_codegen::ir::FuncRef,
 }
 
@@ -169,6 +174,90 @@ impl TransactionFrontierDraft {
         let parameters = function.dfg.block_params(entry);
         if parameters.len() != 5 || function.signature.call_conv != CallConv::SystemV {
             return Err(TransactionPlanRejection::Semantic);
+        }
+        use super::transaction_entry_adapter::TransactionFramePrefix;
+        use core::mem::offset_of;
+        use cranelift_codegen::ir::condcodes::IntCC;
+        type Frame = TransactionFramePrefix<'static, 'static, 'static, 'static, 'static, 'static>;
+        if self.source_blocks.len() != plan.sites().len()
+            || self.source_stores.len() != plan.sites().len()
+            || self.entry_branches.len() != plan.sites().len()
+        {
+            return Err(TransactionPlanRejection::Semantic);
+        }
+        let constant = |value| match function.dfg.value_def(value) {
+            ValueDef::Result(inst, _) => match function.dfg.insts[inst] {
+                InstructionData::UnaryImm {
+                    opcode: Opcode::Iconst,
+                    imm,
+                } => Some(imm.bits()),
+                _ => None,
+            },
+            _ => None,
+        };
+        for (ordinal, (&block, (&store, &branch))) in self
+            .source_blocks
+            .iter()
+            .zip(self.source_stores.iter().zip(&self.entry_branches))
+            .enumerate()
+        {
+            let InstructionData::Store { args, offset, .. } = function.dfg.insts[store] else {
+                return Err(TransactionPlanRejection::Semantic);
+            };
+            if function.layout.inst_block(store) != Some(block)
+                || args[1] != parameters[2]
+                || i32::from(offset) != offset_of!(Frame, source_ordinal) as i32
+                || constant(args[0]) != Some(ordinal as i64)
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+            let InstructionData::Brif { blocks, arg, .. } = &function.dfg.insts[branch] else {
+                return Err(TransactionPlanRejection::Semantic);
+            };
+            let ValueDef::Result(compare, _) = function.dfg.value_def(*arg) else {
+                return Err(TransactionPlanRejection::Semantic);
+            };
+            let InstructionData::IntCompareImm {
+                cond: IntCC::Equal,
+                imm,
+                ..
+            } = function.dfg.insts[compare]
+            else {
+                return Err(TransactionPlanRejection::Semantic);
+            };
+            let next = if ordinal + 1 == self.entry_branches.len() {
+                self.invalid
+            } else {
+                function
+                    .layout
+                    .inst_block(self.entry_branches[ordinal + 1])
+                    .ok_or(TransactionPlanRejection::Semantic)?
+            };
+            if function.dfg.inst_args(compare) != [parameters[4]]
+                || imm.bits() != ordinal as i64
+                || blocks[0].block(&function.dfg.value_lists) != block
+                || blocks[1].block(&function.dfg.value_lists) != next
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+        }
+        let expected_jumps = costs.jumps.iter().filter(|target| target.is_some()).count();
+        if self.jumps.len() != expected_jumps {
+            return Err(TransactionPlanRejection::Semantic);
+        }
+        for (ordinal, jump) in &self.jumps {
+            let target = costs
+                .jumps
+                .get(*ordinal as usize)
+                .copied()
+                .flatten()
+                .ok_or(TransactionPlanRejection::Semantic)?;
+            let InstructionData::Jump { destination, .. } = &function.dfg.insts[*jump] else {
+                return Err(TransactionPlanRejection::Semantic);
+            };
+            if destination.block(&function.dfg.value_lists) != self.source_blocks[target as usize] {
+                return Err(TransactionPlanRejection::Semantic);
+            }
         }
         let actual_calls = function
             .layout
@@ -288,6 +377,18 @@ pub(crate) fn lower_transaction_frontiers(
                 .ok_or(TransactionPlanRejection::Storage)?,
         )
         .map_err(|_| TransactionPlanRejection::Storage)?;
+    let mut source_stores = Vec::new();
+    let mut entry_branches = Vec::new();
+    let mut jumps = Vec::new();
+    source_stores
+        .try_reserve_exact(plan.sites().len())
+        .map_err(|_| TransactionPlanRejection::Storage)?;
+    entry_branches
+        .try_reserve_exact(plan.sites().len())
+        .map_err(|_| TransactionPlanRejection::Storage)?;
+    jumps
+        .try_reserve_exact(plan.sites().len())
+        .map_err(|_| TransactionPlanRejection::Storage)?;
     let mut frontend = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut context.func, &mut frontend);
     let entry = builder.create_block();
@@ -316,7 +417,7 @@ pub(crate) fn lower_transaction_frontiers(
         let matches = builder
             .ins()
             .icmp_imm(IntCC::Equal, selector, ordinal as i64);
-        builder.ins().brif(matches, block, &[], next, &[]);
+        entry_branches.push(builder.ins().brif(matches, block, &[], next, &[]));
         if next != invalid {
             builder.switch_to_block(next);
         }
@@ -324,12 +425,12 @@ pub(crate) fn lower_transaction_frontiers(
     for (ordinal, site) in plan.sites().iter().enumerate() {
         builder.switch_to_block(blocks[ordinal]);
         let ordinal_value = builder.ins().iconst(I32, ordinal as i64);
-        builder.ins().store(
+        source_stores.push(builder.ins().store(
             MemFlagsData::new(),
             ordinal_value,
             frame,
             offset_of!(Frame, source_ordinal) as i32,
-        );
+        ));
         if let Some(target) = costs.jumps.get(ordinal).copied().flatten() {
             let steps = builder.ins().load(
                 I32,
@@ -375,7 +476,8 @@ pub(crate) fn lower_transaction_frontiers(
                 frame,
                 offset_of!(Frame, instruction_steps) as i32,
             );
-            builder.ins().jump(blocks[target as usize], &[]);
+            let jump = builder.ins().jump(blocks[target as usize], &[]);
+            jumps.push((ordinal as u32, jump));
             continue;
         }
         let pure_target = pure_successor(plan, ordinal as u32);
@@ -748,6 +850,11 @@ pub(crate) fn lower_transaction_frontiers(
     let draft = TransactionFrontierDraft {
         context,
         calls,
+        source_blocks: blocks,
+        source_stores,
+        entry_branches,
+        jumps,
+        invalid,
         thunk,
     };
     draft.verify_calls(plan, costs)?;
