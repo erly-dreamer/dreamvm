@@ -1810,6 +1810,54 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         })
     }
 
+    fn retire_taskful_native_send_before_delivery(
+        &mut self,
+        task: &mut crate::Task,
+        request: dreamvm_process::ResidentSendSourceDetachRequest,
+        admission: &mut PreparedSelectedSendAdmission,
+        completion: &mut crate::task::PendingResidentSendCompletion,
+        payload: &mut crate::task::PendingResidentSendPayload,
+        seq_trace: &mut Option<crate::task::PendingResidentSeqTraceSend>,
+    ) {
+        self.process_mut()
+            .with_resident_send_source_detach_mut(request, |session| {
+                session.settle_native_copy_once()
+            })
+            .expect("the rejected native source remains installed");
+        let session = self
+            .process_mut()
+            .take_resident_send_source_detach(request)
+            .expect("the rejected native source remains installed");
+        admission
+            .native_source_retirement
+            .push(session.into_retirement());
+        let source = std::mem::take(&mut admission.native_source_retirement);
+        task.interp.retain_resident_code_mutation_retirement(
+            dreamvm_interp::ResidentCodeMutationRetirement::SendSource(source),
+        );
+        let crate::task::PendingResidentSendPayload::Ready(delivery, observation) =
+            std::mem::replace(payload, crate::task::PendingResidentSendPayload::Dropped)
+        else {
+            unreachable!("the native send retains its delivery")
+        };
+        admission
+            .native_delivery_retirement
+            .push((delivery, observation));
+        if let Some(event) = seq_trace.take() {
+            let crate::task::PendingResidentSeqTraceSend::Ready(event) = event else {
+                unreachable!("the seq event is prepared")
+            };
+            admission
+                .native_delivery_retirement
+                .push((event, Vec::new()));
+        }
+        let deliveries = std::mem::take(&mut admission.native_delivery_retirement);
+        task.interp.retain_resident_code_mutation_retirement(
+            dreamvm_interp::ResidentCodeMutationRetirement::SendDelivery(deliveries),
+        );
+        completion.take_native_source_detach();
+    }
+
     fn retire_unpublished_taskful_native_source(
         &mut self,
         task: &mut crate::Task,
@@ -6214,6 +6262,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Err(incident),
                     &mut postpublication_containment.terminal.holder_drop_panic,
                 );
+                self.retire_taskful_native_send_before_delivery(
+                    task,
+                    request,
+                    retained_admission
+                        .as_mut()
+                        .expect("native retirement is preadmitted"),
+                    &mut completion,
+                    &mut payload,
+                    &mut seq_trace,
+                );
+                #[cfg(feature = "test-observability")]
+                crate::effect_counters::record_native_copy_receipt(0);
+                return self.finish_selected_beam_send_postpublication(
+                    task,
+                    heap_scope,
+                    postpublication_containment,
+                );
             }
             #[cfg(feature = "test-observability")]
             if crate::effect_counters::take_native_lookup_pause(false) {
@@ -6296,46 +6361,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     );
                 }
             } else {
-                self.process_mut()
-                    .with_resident_send_source_detach_mut(request, |session| {
-                        session.settle_native_copy_once()
-                    })
-                    .expect("the rejected native source remains installed");
-                let session = self
-                    .process_mut()
-                    .take_resident_send_source_detach(request)
-                    .expect("the rejected native source remains installed");
-                let admitted = retained_admission
-                    .as_mut()
-                    .expect("native retirement is preadmitted");
-                admitted
-                    .native_source_retirement
-                    .push(session.into_retirement());
-                let source = std::mem::take(&mut admitted.native_source_retirement);
-                task.interp.retain_resident_code_mutation_retirement(
-                    dreamvm_interp::ResidentCodeMutationRetirement::SendSource(source),
+                self.retire_taskful_native_send_before_delivery(
+                    task,
+                    request,
+                    retained_admission
+                        .as_mut()
+                        .expect("native retirement is preadmitted"),
+                    &mut completion,
+                    &mut payload,
+                    &mut seq_trace,
                 );
-                let PendingResidentSendPayload::Ready(delivery, observation) =
-                    std::mem::replace(&mut payload, PendingResidentSendPayload::Dropped)
-                else {
-                    unreachable!()
-                };
-                admitted
-                    .native_delivery_retirement
-                    .push((delivery, observation));
-                if let Some(event) = seq_trace.take() {
-                    let crate::task::PendingResidentSeqTraceSend::Ready(event) = event else {
-                        unreachable!()
-                    };
-                    admitted
-                        .native_delivery_retirement
-                        .push((event, Vec::new()));
-                }
-                let deliveries = std::mem::take(&mut admitted.native_delivery_retirement);
-                task.interp.retain_resident_code_mutation_retirement(
-                    dreamvm_interp::ResidentCodeMutationRetirement::SendDelivery(deliveries),
-                );
-                completion.take_native_source_detach();
             }
         } else if let Err(incident) =
             self.commit_prepared_selected_send_traces(ordinary, seq_trace.take())
