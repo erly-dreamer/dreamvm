@@ -202,6 +202,12 @@ impl TransactionSourceCosts {
         self.arithmetic.get(ordinal as usize).copied().flatten()
     }
 
+    pub(crate) fn scalar_certificates(
+        &self,
+    ) -> &[Option<dreamvm_native_statepoint::TransactionScalarInterval>] {
+        &self.scalar
+    }
+
     pub(crate) fn conditional_catch_end(&self, ordinal: u32) -> bool {
         self.conditional_catch_end
             .get(ordinal as usize)
