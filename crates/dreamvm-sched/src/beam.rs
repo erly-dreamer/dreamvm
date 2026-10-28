@@ -5449,6 +5449,19 @@ impl Scheduler {
             .flatten()
     }
 
+    /// Read the exact resident receive timer through its original timer owner.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_receive_timer_remaining(&self, pid: &DreamPid) -> Option<(usize, Duration)> {
+        let (reference, ip) = self.kernel.with_resident(pid, |process| {
+            Some((process.receive_timer.clone()?, process.receive_timeout_ip?))
+        })??;
+        let now = u64::try_from(self.env.vm_registries.virtual_clock.mono_ns().max(0) / 1_000_000)
+            .unwrap_or(u64::MAX);
+        let remaining = self.kernel.state().timers().read(&reference, now)?;
+        Some((ip, Duration::from_millis(remaining)))
+    }
+
     /// Expire due process timers through the production state owner for a test.
     #[doc(hidden)]
     pub fn test_expire_timers(&mut self, now: u64) -> usize {
