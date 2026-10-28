@@ -74,12 +74,16 @@ fn canonical_integer_build_reports_boxed_heap_words() {
             builder.select_result(integer)
         })
         .unwrap()
+        .into_transfer()
+        .restore()
         .prepare_same_vm_process_term_build_with_transient_pins(
             |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
             0,
             0,
         )
-        .unwrap();
+        .unwrap()
+        .into_owner_transfer()
+        .restore();
         let commit = owner
             .install_prepared_term_build(
                 &domain.lease,
@@ -3036,6 +3040,8 @@ fn rootless_pid_append_preserves_capacity_miss_and_exact_domain() {
             0,
         )
         .unwrap()
+        .into_owner_transfer()
+        .restore()
     }
     let domain = Domain::new();
     let foreign = Domain::new();
@@ -3308,11 +3314,15 @@ fn direct_identity_builders_preserve_otp_shapes_aliases_and_resource_identity() 
         builder.select_result(result)
     })
     .unwrap()
+    .into_transfer()
+    .restore()
     .prepare_same_vm_process_term_build(
         |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
         TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
     )
-    .unwrap();
+    .unwrap()
+    .into_owner_transfer()
+    .restore();
     let commit = owner
         .install_prepared_term_build(
             &domain.lease,
@@ -4776,11 +4786,15 @@ fn resource_magic_reference_produces_reference_class_and_recovers_same_vm() {
         builder.select_result(tuple)
     })
     .unwrap()
+    .into_transfer()
+    .restore()
     .prepare_same_vm_process_term_build(
         |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
         TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
     )
-    .unwrap();
+    .unwrap()
+    .into_owner_transfer()
+    .restore();
 
     let commit = owner
         .install_prepared_term_build(
@@ -5864,4 +5878,78 @@ fn same_owner_zero_stock_message_values_keep_original_words() {
         }
         owner.close();
     }
+}
+
+#[test]
+fn unused_atom_and_root_roles_survive_leaf_promotion_and_transfer() {
+    let domain = Domain::new();
+    let pid = domain.vm.mint_pid(47, 9).unwrap();
+    let plan = PreparedTermBuildPlan::build(2, |builder, _roots| {
+        let _unused = builder.atom(Atom::known("unused_leaf_atom"))?;
+        let selected = builder.pid(pid.clone())?;
+        builder.select_result(selected)
+    })
+    .unwrap()
+    .into_transfer()
+    .restore();
+    assert_eq!(plan.complete_heap_words(), None);
+
+    let (plan, rejection) = plan
+        .prepare_same_vm_process_term_build_with_transient_pins_recovering(
+            |_| -> Result<AtomIndex, &'static str> { Err("unused atom refused") },
+            0,
+            2,
+        )
+        .err()
+        .expect("even an unselected atom must resolve");
+    assert!(matches!(
+        rejection,
+        TermBuildPlanPreparationRejection::AtomResolution("unused atom refused")
+    ));
+    let (plan, rejection) = plan
+        .prepare_same_vm_process_term_build_with_transient_pins_recovering(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            0,
+            1,
+        )
+        .err()
+        .expect("unused declared roots still require their exact arity");
+    assert!(matches!(
+        rejection,
+        TermBuildPlanPreparationRejection::RootMapArity {
+            expected: 2,
+            observed: 1
+        }
+    ));
+    let resolved = plan
+        .prepare_same_vm_process_term_build_with_transient_pins(
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            0,
+            2,
+        )
+        .unwrap()
+        .into_owner_transfer()
+        .restore();
+    let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+    let first = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    let second = owner
+        .direct_execution_word_for_test(DirectSpace::Old, 0, DirectKind::Cons)
+        .unwrap();
+    let commit = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([first, second]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            resolved,
+        )
+        .unwrap();
+    assert_resident_pid(&owner, commit.exported_root, &pid);
+    let roots = commit.rewritten_existing_roots.unwrap();
+    let identity = owner.root_scan_identity(&domain.lease).unwrap();
+    for root in roots.iter().copied() {
+        owner.shallow_validate_root_word(&identity, root).unwrap();
+    }
+    owner.close();
 }
