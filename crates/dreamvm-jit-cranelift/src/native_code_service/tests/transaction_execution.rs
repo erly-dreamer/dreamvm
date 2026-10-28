@@ -146,6 +146,26 @@ fn real_gen_server_transaction_enters_client_server_and_callback() {
     let callback_source =
         dreamvm_native_statepoint::prepare_transaction_plan(&counter, callback_function)
             .expect("callback source plan");
+    let callback_binding = callback_source
+        .execution()
+        .bind(&counter)
+        .expect("callback binding");
+    let fused_source = callback_source
+        .sites()
+        .iter()
+        .enumerate()
+        .find_map(|(ordinal, _)| {
+            let interval = callback_source.scalar_interval(&callback_binding, ordinal as u32)?;
+            let frontier = interval.successors().1;
+            let site = callback_source.sites().get(frontier as usize)?;
+            matches!(
+                site.kind,
+                dreamvm_native_statepoint::TransactionSiteKind::Frontier(_)
+            )
+            .then_some(site.source)
+        })
+        .expect("callback scalar interval reaches a real frontier");
+    dreamvm_interp::observe_fused_scalar_frontier(fused_source);
     let refusal_source = callback_source
         .sites()
         .iter()
@@ -178,6 +198,10 @@ fn real_gen_server_transaction_enters_client_server_and_callback() {
     assert!(
         dreamvm_interp::transaction_successor_was_refused(),
         "the completed callback tuple handed off at its exact refused successor"
+    );
+    assert!(
+        dreamvm_interp::fused_scalar_qualifications() > 0,
+        "the different original frontier is qualified after fused scalar publication"
     );
     let counts = transaction_observation::snapshot();
     let client = counts.get(&client_plan).copied().unwrap_or_default();

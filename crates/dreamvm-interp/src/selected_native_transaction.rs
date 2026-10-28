@@ -5,6 +5,23 @@ use super::*;
 thread_local! {
     static REFUSE_TRANSACTION_SUCCESSOR: std::cell::Cell<Option<dreamvm_ir::InstructionSource>> = const { std::cell::Cell::new(None) };
     static REFUSED_TRANSACTION_SUCCESSOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FUSED_SCALAR_FRONTIER: std::cell::Cell<Option<dreamvm_ir::InstructionSource>> = const { std::cell::Cell::new(None) };
+    static FUSED_SCALAR_QUALIFICATIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Observe qualification of one original frontier after scalar publication.
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub fn observe_fused_scalar_frontier(source: dreamvm_ir::InstructionSource) {
+    FUSED_SCALAR_FRONTIER.set(Some(source));
+    FUSED_SCALAR_QUALIFICATIONS.set(0);
+}
+
+/// Count qualifications of the selected fused frontier.
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub fn fused_scalar_qualifications() -> u32 {
+    FUSED_SCALAR_QUALIFICATIONS.get()
 }
 
 /// Arm a single post-effect successor refusal for a real transaction control.
@@ -952,7 +969,11 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         ordinal: u32,
     ) -> Result<(dreamvm_native_code::TransactionOperationResult, u32), NativeLocalCallEntryRefusal>
     {
-        self.execute_frontier_inner(ordinal)
+        self.execute_frontier_inner(
+            ordinal,
+            #[cfg(feature = "test-observability")]
+            false,
+        )
     }
 
     /// Publish an optional sealed prefix before its exact next frontier.
@@ -967,6 +988,8 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
     {
         use dreamvm_native_code::TransactionOperationResult as ResultCode;
 
+        #[cfg(feature = "test-observability")]
+        let fused_scalar = scalar_result.is_some() && start != frontier;
         if self.ordinal != start {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
@@ -1005,12 +1028,17 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
                 return Err(NativeLocalCallEntryRefusal::Publication);
             }
         }
-        self.execute_frontier(frontier)
+        self.execute_frontier_inner(
+            frontier,
+            #[cfg(feature = "test-observability")]
+            fused_scalar,
+        )
     }
 
     fn execute_frontier_inner(
         &mut self,
         ordinal: u32,
+        #[cfg(feature = "test-observability")] fused_scalar: bool,
     ) -> Result<(dreamvm_native_code::TransactionOperationResult, u32), NativeLocalCallEntryRefusal>
     {
         use dreamvm_native_code::TransactionOperationResult as ResultCode;
@@ -1024,6 +1052,12 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         }
         if self.dispatcher.process.gates.bits() != 0 || !self.source_qualifies(ordinal) {
             return Ok((ResultCode::BeforeSourceDeopt, ordinal));
+        }
+        #[cfg(feature = "test-observability")]
+        if fused_scalar
+            && FUSED_SCALAR_FRONTIER.get() == Some(self.plan.sites()[ordinal as usize].source)
+        {
+            FUSED_SCALAR_QUALIFICATIONS.set(FUSED_SCALAR_QUALIFICATIONS.get() + 1);
         }
         let site = self
             .plan
