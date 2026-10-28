@@ -585,8 +585,10 @@ fn assert_foreign_pid_is_rejected_before_reference_or_effect() {
         let mut process = ProcessBifContext::from_resident_ops(&mut ops);
         let outcome = {
             let mut call = NativeCall::from_backend(&brand, &mut terminal);
-            table
-                .dispatch_selected(index, &caller, &mut call, args, &mut process)
+            let row = table.selected_row(index).expect("selected row exists");
+            let outcome = row.invoke(&caller, &mut call, args, &mut process);
+            let terminal_installed = call.terminal_installed();
+            row.finish(outcome, terminal_installed, &mut call, &mut process)
                 .expect("foreign PID reaches the selected trace_delivered body")
         };
         (outcome, process.take_effect())
@@ -594,7 +596,7 @@ fn assert_foreign_pid_is_rejected_before_reference_or_effect() {
     let after = dreamvm_term::next_ref_counter();
     assert!(matches!(
         outcome,
-        dreamvm_bif_traits::NativeOutcome::Except(_)
+        dreamvm_bif_traits::SelectedOwnedOutcome::Except
     ));
     assert_eq!(terminal.exception, Some(ExceptionSpec::Badarg));
     assert_eq!(terminal.return_builds, 0, "badarg precedes return building");

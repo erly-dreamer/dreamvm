@@ -110,65 +110,76 @@ impl ProcessImpl {
             }
         };
         let transaction = (|| {
-            let asynchronous = {
-                let term_backend = DirectProcessBifTermBackend { arguments, context };
-                let brand = NativeCallBrand::new();
-                let term_scope = TermScope::from_backend(&brand, &term_backend);
-                let args = BifArgs::from_scope(term_scope);
-                let raw_cost = table
-                    .selected_cost(call.bif, args)
-                    .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
-                // The call instruction (or, for the in-place `bif` and
-                // `gc_bif` opcodes, OTP's lack of any bump) owns the entry of
-                // an ordinary light BIF; only its body is charged here.
-                let raw_cost = if matches!(
-                    call.site,
-                    ResidentStatelessBifSite::CallExt
-                        | ResidentStatelessBifSite::CallExtOnly
-                        | ResidentStatelessBifSite::TailApply
-                        | ResidentStatelessBifSite::Bif
-                        | ResidentStatelessBifSite::GcBif
-                ) {
-                    table.external_call_body_cost(call.bif, raw_cost)
-                } else {
-                    raw_cost
+            let row = table
+                .selected_row(call.bif)
+                .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+            let result = context.with_term_read_loan(|loan| {
+                let term_backend = DirectProcessBifTermBackend {
+                    arguments,
+                    context: loan,
                 };
-                let scaled = raw_cost
-                    .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
-                    .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
-                    .unwrap_or(0)
-                    .min(i32::MAX as u32) as i32;
+                let brand = NativeCallBrand::new();
+                let args = BifArgs::from_scope(TermScope::from_backend(&brand, &term_backend));
+                let raw_cost = match row.cost(args) {
+                    Ok(cost) => cost,
+                    Err(incident) => return Err(incident),
+                };
                 let mut native_call = NativeCall::from_backend(&brand, &mut call_backend);
-                let dispatch =
-                    table.dispatch_selected(call.bif, caller, &mut native_call, args, process);
-                let extra = native_call.take_extra_reductions();
-                let scaled_extra = extra
-                    .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
-                    .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
-                    .unwrap_or(0)
-                    .min(i32::MAX as u32) as i32;
-                *fcalls = fcalls.saturating_sub(scaled_extra);
-                let dispatch = dispatch.map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
-                if matches!(dispatch, SelectedNativeOutcome::NotHandled) {
-                    return Ok((ResidentStatelessBifInvocation::NotHandled, None));
+                let outcome = row.invoke(caller, &mut native_call, args, process);
+                Ok((
+                    raw_cost,
+                    outcome,
+                    native_call.terminal_installed(),
+                    native_call.take_extra_reductions(),
+                ))
+            });
+            let (raw_cost, outcome, terminal_installed, extra) =
+                result.map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+            // The call instruction owns the entry of an ordinary light BIF;
+            // only its body is charged here.
+            let raw_cost = if matches!(
+                call.site,
+                ResidentStatelessBifSite::CallExt
+                    | ResidentStatelessBifSite::CallExtOnly
+                    | ResidentStatelessBifSite::TailApply
+                    | ResidentStatelessBifSite::Bif
+                    | ResidentStatelessBifSite::GcBif
+            ) {
+                table.external_call_body_cost(call.bif, raw_cost)
+            } else {
+                raw_cost
+            };
+            let scaled = raw_cost
+                .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
+                .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
+                .unwrap_or(0)
+                .min(i32::MAX as u32) as i32;
+            let scaled_extra = extra
+                .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
+                .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
+                .unwrap_or(0)
+                .min(i32::MAX as u32) as i32;
+            let brand = NativeCallBrand::new();
+            let mut native_call = NativeCall::from_backend(&brand, &mut call_backend);
+            let dispatch = row.finish(outcome, terminal_installed, &mut native_call, process);
+            *fcalls = fcalls.saturating_sub(scaled_extra);
+            let dispatch = dispatch.map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+            use dreamvm_bif_traits::SelectedOwnedOutcome as Outcome;
+            if matches!(dispatch, Outcome::NotHandled) {
+                return Ok((ResidentStatelessBifInvocation::NotHandled, None));
+            }
+            *fcalls = fcalls.saturating_sub(scaled);
+            let asynchronous = match dispatch {
+                Outcome::NotHandled => unreachable!("handled above"),
+                Outcome::Return | Outcome::Except => None,
+                Outcome::TrapFuture(future) => Some(ResidentStatelessBifInvocation::Trap(future)),
+                Outcome::YieldingBifStart(start) => {
+                    Some(ResidentStatelessBifInvocation::Yielding(start))
                 }
-                *fcalls = fcalls.saturating_sub(scaled);
-                match dispatch {
-                    SelectedNativeOutcome::NotHandled => unreachable!("handled above"),
-                    SelectedNativeOutcome::Return(_) | SelectedNativeOutcome::Except(_) => None,
-                    SelectedNativeOutcome::TrapFuture(future) => {
-                        Some(ResidentStatelessBifInvocation::Trap(future))
-                    }
-                    SelectedNativeOutcome::YieldingBifStart(start) => {
-                        Some(ResidentStatelessBifInvocation::Yielding(start))
-                    }
-                    SelectedNativeOutcome::MailboxAwaitStart(start) => {
-                        Some(ResidentStatelessBifInvocation::MailboxAwait(start))
-                    }
-                    SelectedNativeOutcome::ExitBuild(build) => {
-                        Some(ResidentStatelessBifInvocation::ExitBuild(build))
-                    }
+                Outcome::MailboxAwaitStart(start) => {
+                    Some(ResidentStatelessBifInvocation::MailboxAwait(start))
                 }
+                Outcome::ExitBuild(build) => Some(ResidentStatelessBifInvocation::ExitBuild(build)),
             };
             let invocation = match asynchronous {
                 Some(invocation) => invocation,
