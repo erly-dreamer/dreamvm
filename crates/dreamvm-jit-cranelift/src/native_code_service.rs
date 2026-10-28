@@ -3889,6 +3889,15 @@ mod tests {
         target_os = "linux",
         not(miri)
     ))]
+    mod transaction_completion;
+
+    #[cfg(all(
+        feature = "scoped-transaction-jit",
+        feature = "test-observability",
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri)
+    ))]
     mod transaction_refusal;
 
     use std::collections::{BTreeMap, BTreeSet};
