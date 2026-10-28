@@ -11,6 +11,7 @@ pub struct NativeTransactionInvocationScope<'scope, 'dispatch, 'ctx, 'term_scope
     operations: &'plan [Option<NativeTransactionOperation>],
     epoch: &'scope std::sync::atomic::AtomicU64,
     ordinal: u32,
+    escape: Option<Result<ProcessWord, InterpError>>,
 }
 
 impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
@@ -57,7 +58,143 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             operations,
             epoch,
             ordinal,
+            escape: None,
         })
+    }
+
+    /// Publish a proven nonallocating prefix in its original source order.
+    /// A preemption leaves the next source unpaid for canonical dispatch.
+    #[doc(hidden)]
+    pub fn publish_pure_prefix(
+        &mut self,
+        ordinal: u32,
+    ) -> Result<(dreamvm_native_code::TransactionOperationResult, u32), NativeLocalCallEntryRefusal>
+    {
+        use dreamvm_native_code::TransactionOperationResult as ResultCode;
+
+        if self.escape.is_some() || self.ordinal != ordinal {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        let prefix = self
+            .plan
+            .pure_prefix(ordinal)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let owner = self.dispatcher.cur_module.owner().dispatch_borrow();
+        let binding = self
+            .plan
+            .execution()
+            .bind(owner.module())
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        for site in prefix {
+            if self.dispatcher.process.ip != site.source.offset.index()
+                || self.dispatcher.process.gates.bits() != 0
+            {
+                return Ok((ResultCode::BeforeSourceDeopt, self.ordinal));
+            }
+            let instruction = binding
+                .resolve_instruction(site.source)
+                .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+            let destination_exists = |register: Register| match register {
+                Register::X(index) => usize::from(index) < self.dispatcher.process.x_regs.len(),
+                Register::Y(index) => usize::from(index) < self.dispatcher.process.y_top,
+            };
+            let nonallocating = match instruction {
+                Instruction::Move {
+                    src: Operand::Register(_),
+                    dst,
+                } => destination_exists(*dst),
+                Instruction::Swap { a, b } => destination_exists(*a) && destination_exists(*b),
+                Instruction::InitYregs { .. } => true,
+                _ => return Err(NativeLocalCallEntryRefusal::Publication),
+            };
+            if !nonallocating {
+                return Ok((ResultCode::BeforeSourceDeopt, self.ordinal));
+            }
+            let cost = self.dispatcher.selected_instruction_cost(
+                instruction,
+                &owner,
+                site.source.offset.index(),
+            );
+            let before = self.dispatcher.process.fcalls;
+            let after = before.saturating_sub(cost as i32);
+            let steps = self.dispatcher.slot_steps.saturating_add(site.source_steps);
+            if self.dispatcher.preemptible
+                && LatencyPolicy::ALLOW_PREEMPTION
+                && ((cost != 0 && LatencyPolicy::should_yield(after))
+                    || steps >= SLOT_STEP_CAP
+                    || dreamvm_gc::young_alloc_pressure())
+            {
+                return Ok((ResultCode::BeforeSourceDeopt, self.ordinal));
+            }
+            let mut ip = self.dispatcher.process.ip;
+            let mut fcalls = after;
+            let result = match instruction {
+                Instruction::Move { src, dst } if matches!(src, Operand::Register(_)) => {
+                    self.dispatcher.op_move_local(src, dst, &owner, &mut ip)
+                }
+                Instruction::Swap { a, b } => {
+                    self.dispatcher
+                        .with_canonical_dispatch(&mut ip, &mut fcalls, |s| {
+                            s.op_swap(a, b, owner.module())
+                        })
+                }
+                Instruction::InitYregs { regs } => {
+                    self.dispatcher
+                        .with_canonical_dispatch(&mut ip, &mut fcalls, |s| {
+                            s.op_init_yregs(regs, owner.module())
+                        })
+                }
+                _ => return Err(NativeLocalCallEntryRefusal::Publication),
+            };
+            self.dispatcher.slot_steps = steps;
+            self.dispatcher.process.ip = ip;
+            self.dispatcher.process.fcalls = fcalls;
+            match result {
+                Ok(()) => {}
+                Err(DispatchStop::Error(error)) => {
+                    self.escape = Some(Err(error));
+                    return Ok((ResultCode::Pending, self.ordinal));
+                }
+                Err(DispatchStop::Step(step)) => {
+                    self.escape = Some(self.dispatcher.finalize_step(step));
+                    return Ok((ResultCode::Pending, self.ordinal));
+                }
+            }
+            self.ordinal = self
+                .ordinal
+                .checked_add(1)
+                .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+            if let Err(error) = self
+                .dispatcher
+                .finish_successful_instruction_postlude(&mut ip, &mut fcalls)
+            {
+                self.dispatcher.process.ip = ip;
+                self.dispatcher.process.fcalls = fcalls;
+                self.escape = Some(Err(error));
+                return Ok((ResultCode::Pending, self.ordinal));
+            }
+            self.dispatcher.process.ip = ip;
+            self.dispatcher.process.fcalls = fcalls;
+        }
+        Ok((ResultCode::Completed, self.ordinal))
+    }
+
+    /// Observe the original slot state after a completed operation.
+    #[doc(hidden)]
+    pub fn slot_observations(&self) -> (i32, u32, bool, bool, u32) {
+        (
+            self.dispatcher.process.fcalls,
+            self.dispatcher.slot_steps,
+            self.dispatcher.preemptible && LatencyPolicy::ALLOW_PREEMPTION,
+            dreamvm_gc::young_alloc_pressure(),
+            SLOT_STEP_CAP,
+        )
+    }
+
+    /// Withdraw the original pending result while ending this lexical scope.
+    #[doc(hidden)]
+    pub fn into_output(self) -> Option<Result<ProcessWord, InterpError>> {
+        self.escape
     }
 }
 
