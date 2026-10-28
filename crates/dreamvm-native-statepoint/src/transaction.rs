@@ -317,9 +317,14 @@ impl TransactionPlan {
                 _ => None,
             },
         };
-        let mut success = self
-            .successors(ordinal)
-            .filter(|edge| matches!(edge.action.kind, ControlFlowEdgeKind::FallThrough));
+        let mut success = self.successors(ordinal).filter(|edge| {
+            matches!(
+                edge.action.kind,
+                ControlFlowEdgeKind::Resume {
+                    kind: dreamvm_ir::ResumeKind::RuntimeCompletion,
+                }
+            )
+        });
         let successor = success.next()?.ordinal?;
         if success.next().is_some() {
             return None;
@@ -740,7 +745,9 @@ mod tests {
                 );
                 assert!(plan.successors(interval.source()).any(|edge| matches!(
                     edge.action.kind,
-                    dreamvm_ir::ControlFlowEdgeKind::FallThrough
+                    dreamvm_ir::ControlFlowEdgeKind::Resume {
+                        kind: dreamvm_ir::ResumeKind::RuntimeCompletion,
+                    }
                 ) && edge.ordinal
                     == Some(success)));
             }
