@@ -40,7 +40,7 @@ fn real_gen_server_transaction_enters_client_server_and_callback() {
     let oracle = std::process::Command::new("timeout")
         .arg("30s")
         .arg(otp.root().join("bin/erl"))
-        .args(["+S", "1:1", "-noshell", "-pa"])
+        .args(["+S", "1:1", "-noshell", "-pz"])
         .arg(fixture.parent().expect("fixture directory"))
         .args([
             "-eval",
