@@ -35,7 +35,7 @@ pub use selected::{
     LexicalBoundedMapField, LexicalMagicRef, LexicalNodeContainer, MapLookupRejection, MapValueRef,
     NativeBuild, NativeBuilt, NativeCall, NativeCallBackend, NativeCallBackendRejection,
     NativeCallBrand, NativeCallInstallRejection, NativeCallRetirementIncidentRejection,
-    NativeExitBuild, NativeOutcome, NativePinned, NativeSocketRegistrySender,
+    NativeExitBuild, NativeOutcome, NativePinned, NativeSocketRegistrySender, SelectedOwnedOutcome,
     RegionSetBoundedMapProjection, RegionSetIntegerSignMagnitude, RegionSetListVisit,
     RegionSetTermWalkControl, RegionSetTermWalkEdge, RegionSetTermWalkVisit,
     RegionTermRefPairVisitor, RegionTermRefVisitor, RegisterCause, ResolvedBifCost, TermNumber,

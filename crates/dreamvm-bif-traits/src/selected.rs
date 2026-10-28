@@ -3021,6 +3021,45 @@ pub enum NativeOutcome<'call> {
     ExitBuild(NativeExitBuild),
 }
 
+/// Source-free result of a selected call after its lexical term scope ends.
+///
+/// Synchronous values are already staged in the original call backend. The
+/// owned asynchronous recipes retain their original custody.
+#[doc(hidden)]
+pub enum SelectedOwnedOutcome {
+    /// No provider handled the call.
+    NotHandled,
+    /// A return was staged.
+    Return,
+    /// An exception was staged.
+    Except,
+    /// An owned asynchronous completion.
+    TrapFuture(TrapFuture),
+    /// An owned yielding admission.
+    YieldingBifStart(YieldingBifStart),
+    /// An owned mailbox admission.
+    MailboxAwaitStart(dreamvm_error::MailboxAwaitStart),
+    /// An exit recipe over the original roots.
+    ExitBuild(NativeExitBuild),
+}
+
+impl NativeOutcome<'_> {
+    /// End the lexical proof while retaining all owned completion recipes.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn into_owned_outcome(self) -> SelectedOwnedOutcome {
+        match self {
+            Self::NotHandled => SelectedOwnedOutcome::NotHandled,
+            Self::Return(_) => SelectedOwnedOutcome::Return,
+            Self::Except(_) => SelectedOwnedOutcome::Except,
+            Self::TrapFuture(value) => SelectedOwnedOutcome::TrapFuture(value),
+            Self::YieldingBifStart(value) => SelectedOwnedOutcome::YieldingBifStart(value),
+            Self::MailboxAwaitStart(value) => SelectedOwnedOutcome::MailboxAwaitStart(value),
+            Self::ExitBuild(value) => SelectedOwnedOutcome::ExitBuild(value),
+        }
+    }
+}
+
 impl core::fmt::Debug for NativeOutcome<'_> {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
