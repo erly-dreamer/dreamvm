@@ -379,7 +379,10 @@ fn explicit_moving_gc_reenters_queued_original_source() {
                 );
                 assert!(
                     seen_entry_after_collection,
-                    "the queued GC service entered its exact original successor"
+                    "the queued GC service entered its exact original successor: \
+                     expected {key:?}, scheduled {:?}, completed {:?}",
+                    transaction_observation::scheduled_entries(),
+                    transaction_observation::completed_entries(),
                 );
                 return;
             }
