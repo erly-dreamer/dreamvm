@@ -37,6 +37,27 @@ fn real_gen_server_transaction_enters_client_server_and_callback() {
     let mut paths = otp.ebin_dirs().expect("pinned OTP ebin directories");
     let fixture = dreamvm_test_fixtures::fixture_path("ring");
     paths.insert(0, fixture.parent().expect("fixture directory").to_owned());
+    let oracle = std::process::Command::new("timeout")
+        .arg("30s")
+        .arg(otp.root().join("bin/erl"))
+        .args(["+S", "1:1", "-noshell", "-pa"])
+        .arg(fixture.parent().expect("fixture directory"))
+        .args([
+            "-eval",
+            "io:format(\"~p\", [ping_pong_bench:run(1024)]), halt().",
+        ])
+        .output()
+        .expect("pinned OTP oracle starts");
+    assert!(
+        oracle.status.success(),
+        "OTP oracle failed: {}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    assert_eq!(
+        oracle.stdout, b"1024",
+        "pinned OTP original workload output"
+    );
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
