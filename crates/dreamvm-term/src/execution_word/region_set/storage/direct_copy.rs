@@ -2156,7 +2156,7 @@ impl RegionSetOwner {
                             stage.placement =
                                 incoming.map_or(HeapObjectPlacement::Fragment, |allocation| {
                                     allocation.map_or(HeapObjectPlacement::Fragment, |allocation| {
-                                    allocation.placement(Some(words))
+                                        allocation.placement(Some(words))
                                     })
                                 });
                             if stage.placement != HeapObjectPlacement::Fragment {

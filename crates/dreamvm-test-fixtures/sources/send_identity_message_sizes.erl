@@ -6,7 +6,7 @@
 %% total_heap_size after taking the first copy, and a second copy sent after
 %% that report must compare equal to the first.
 -module(send_identity_message_sizes).
--export([run/0, receiver/1, send_copy_boundary/0, send_copy_shapes/0, send_copy_destinations/0, send_copy_traced_self/0, send_copy_self_gates/0, send_copy_self_gates_unconstrained/0, send_copy_global_fun_two_hops/0, fiber_alias_copy/1, fiber_alias_copy_oracle/0, send_copy_seq_boundaries/0]).
+-export([run/0, receiver/1, send_copy_boundary/0, send_copy_shapes/0, send_copy_destinations/0, send_copy_self_alias/0, send_copy_traced_self/0, send_copy_self_gates/0, send_copy_self_gates_unconstrained/0, send_copy_global_fun_two_hops/0, fiber_alias_copy/1, fiber_alias_copy_oracle/0, send_copy_seq_boundaries/0]).
 
 run() ->
     P = self(),
@@ -161,6 +161,31 @@ send_copy_destinations() ->
     process_flag(message_queue_data, on_heap),
     erase_copy_messages(),
     [Active, Priority, Inactive, DeadAlias, DeadPid, SelfOn, SeqSelf, SelfOff].
+
+%% Exercise fitting same-owner alias copies in both queue modes. Shared
+%% subgraphs are copied by occurrence, while literal payloads stay literal.
+send_copy_self_alias() ->
+    process_flag(min_heap_size, 65536),
+    erlang:garbage_collect(),
+    Tuple = list_to_tuple(lists:duplicate(64, 42)),
+    Shared = lists:duplicate(40, 42),
+    Alias = alias([priority]),
+    OnTuple = send_copy_delta(Alias, Tuple),
+    OnShared = send_copy_delta(Alias, {Shared, Shared}),
+    OnLiteral = send_copy_delta(Alias, copy_literal()),
+    erase_copy_messages(),
+    Alias ! Tuple,
+    OnSame = receive OnValue when is_tuple(OnValue) -> erts_debug:same(Tuple, OnValue) end,
+    process_flag(message_queue_data, off_heap),
+    self() ! send_copy_barrier,
+    receive send_copy_barrier -> ok end,
+    OffTuple = send_copy_delta(Alias, Tuple),
+    OffShared = send_copy_priority_delta(Alias, {Shared, Shared}),
+    erase_copy_messages(),
+    Alias ! Tuple,
+    OffSame = receive OffValue when is_tuple(OffValue) -> erts_debug:same(Tuple, OffValue) end,
+    true = unalias(Alias),
+    [OnTuple, OnShared, OnLiteral, OffTuple, OffShared, OnSame, OffSame].
 
 %% A forwarded list of external funs retains their global identity. Its
 %% seventeen cons cells occupy 34 copied words on both hops.

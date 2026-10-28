@@ -1268,6 +1268,10 @@ Off-heap message purpose remains explicit without an on-heap fit receipt.
 Unsupported message families retain the original detached path. This boundary
 does not establish complete cold, literal or zero-word identity copy geometry.
 
+Fitting same-owner sends reuse the same graph expansion and vacant-tail writer,
+with placement selected from the actual incoming allocation budget. An
+unsupported graph or capacity miss retains the original send fallback.
+
 Queued same-owner on-heap to Fragment conversion uses that lexical copy on a
 fit. On a miss, its already expanded payload and separate label stay in an
 opaque pending copy while the scheduler admits its complete Process and Task

@@ -1144,7 +1144,6 @@ pub(super) fn try_dispatcher_self_send(
     let process = resident.process_mut();
     if process.effective_message_queue_data_off_heap()
         || process.has_selected_receive_trace_holder()
-        || process.has_pending_signals()
         || process.trap_wants_mailbox
         || process.has_staged_arrival()
     {
@@ -1158,6 +1157,11 @@ pub(super) fn try_dispatcher_self_send(
         Err(()) => return Outcome::Miss,
     };
     let has_receive_trace = !routes.is_empty();
+    // The direct message appends after existing signals without folding them.
+    // A receive trace must instead follow the receiver's ordered signal fold.
+    if has_receive_trace && process.has_pending_signals() {
+        return Outcome::Miss;
+    }
     if has_receive_trace && resident.prepare_general_service(target).is_err() {
         return Outcome::Miss;
     }

@@ -168,6 +168,11 @@ fn send_copy_reductions_follow_live_alias_and_self_placement() {
 }
 
 #[test]
+fn self_alias_copy_reductions_match_otp_in_both_queue_modes() {
+    assert_send_copy_oracle("send_copy_self_alias", "[1,2,0,1,2,false,false]");
+}
+
+#[test]
 fn send_copy_retains_global_fun_identity_across_two_hops() {
     assert_send_copy_oracle("send_copy_global_fun_two_hops", "[0,0,true]");
 }

@@ -259,6 +259,11 @@ the original ingress is quiet. Its producer lock stays held through Inbox
 publication, and the stopped receiver must also have an empty arrival-owner
 frontier. An outstanding arrival or wake keeps the ordered staged path.
 An unrelated pending monitor does not disable copying to another target.
+An untraced self-alias send can copy through the running owner's fitting
+message writer while the exact ingress frontier is quiet. It publishes an
+alias signal, whose lifetime and priority remain subject to the receiver's
+later ordered fold. A postlease continuation retains the same logical slot
+and does not itself fold ordinary arrivals.
 Accepted publication is never replayed after peer restoration or sender
 settlement refuses. A selected local send retains its occurrence-expanded copy
 observation with the original sender payload until final admission. The actual

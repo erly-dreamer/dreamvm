@@ -731,6 +731,72 @@ fn lexical_peer_graph_copy_preserves_aliases_and_miss_owners() {
 }
 
 #[test]
+fn same_owner_message_copy_preserves_occurrences_and_strict_fit() {
+    let domain = Domain::new();
+    for (shared, words) in [(false, 3), (true, 43)] {
+        for free in [words, words + 1] {
+            let mut young = FreshDirectInput::empty();
+            young.capacity = 128;
+            let mut owner = RegionSetOwner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young,
+                    old: FreshDirectInput::empty(),
+                    resident_descriptors: Box::new([]),
+                    descriptor_capacity: 0,
+                },
+            )
+            .unwrap();
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let item = builder.small(7)?;
+                let value = if shared {
+                    let mut list = builder.nil()?;
+                    for _ in 0..10 {
+                        list = builder.cons(item, list)?;
+                    }
+                    builder.tuple(&[list, list])?
+                } else {
+                    builder.tuple(&[item, item])?
+                };
+                builder.select_result(value)
+            })
+            .unwrap()
+            .prepare_same_vm_process_term_build_with_transient_pins(
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                0,
+                0,
+            )
+            .unwrap();
+            let base = RegionSetFragmentInstallVHeapBase::default();
+            let root = owner
+                .install_prepared_term_build(&domain.lease, Box::new([]), base, plan)
+                .unwrap()
+                .exported_root;
+            let allocation =
+                RegionSetIncomingMessageAllocation::new(free + 7).with_reserved_copy_words(7);
+            let result = owner
+                .with_prepared_same_owner_message_copy(
+                    &domain.lease,
+                    root,
+                    base,
+                    Some(allocation),
+                    |loan| {
+                        let loan = loan.unwrap();
+                        assert_eq!(loan.message_copy_words(0), Some(words));
+                        assert_eq!(loan.requires_fragment_slot(), free == words);
+                        loan.commit().unwrap()
+                    },
+                )
+                .unwrap();
+            assert_eq!(result.allocation_words, words);
+            assert_eq!(result.fragment_words, if free == words { words } else { 0 });
+            assert_ne!(root, result.exported_root);
+            owner.close();
+        }
+    }
+}
+
+#[test]
 fn lexical_peer_message_copy_uses_repeated_edges_and_strict_fit() {
     let domain = Domain::new();
     let build = |capacity| {
