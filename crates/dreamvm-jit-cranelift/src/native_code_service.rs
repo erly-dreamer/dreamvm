@@ -3487,7 +3487,7 @@ fn build_product(
                 artifact,
                 SelectedPacket::Integer(statepoints),
                 0,
-                Some(emitted.machine_child_proof),
+                SelectedProductProof::Integer(emitted.machine_child_proof),
             )
         }
         #[cfg(feature = "scoped-term-control-jit")]
@@ -3510,7 +3510,7 @@ fn build_product(
                 emitted.artifact,
                 SelectedPacket::Term(emitted.packet),
                 0,
-                None,
+                SelectedProductProof::None,
             )
         }
         #[cfg(feature = "scoped-transaction-jit")]
@@ -3536,7 +3536,7 @@ fn build_product(
                     costs: emitted.costs,
                 },
                 0,
-                None,
+                SelectedProductProof::Transaction(emitted.proof),
             )
         }
         #[cfg(test)]
@@ -3547,6 +3547,14 @@ fn build_product(
     }
 }
 
+enum SelectedProductProof {
+    #[cfg(feature = "scoped-term-control-jit")]
+    None,
+    Integer(crate::compiler::integer_machine_child_proof::IntegerMachineChildObjectProof),
+    #[cfg(feature = "scoped-transaction-jit")]
+    Transaction(crate::compiler::transaction_text_provider::TransactionObjectProof),
+}
+
 fn finish_selected_product(
     inner: &Arc<ServiceInner>,
     source: RawBeamSha256,
@@ -3554,22 +3562,32 @@ fn finish_selected_product(
     artifact: crate::StaticModuleArtifact,
     packet: SelectedPacket,
     transient_input_bytes: u64,
-    machine_child_proof: Option<
-        crate::compiler::integer_machine_child_proof::IntegerMachineChildObjectProof,
-    >,
+    proof: SelectedProductProof,
 ) -> Result<(BuildProduct, bool), NativeTextTerminal> {
-    let artifact = match machine_child_proof {
-        Some(proof) => crate::safe_artifact_loader::load_machine_child_artifact_for_store(
-            artifact,
-            proof,
-            &inner.accounting,
-        ),
-        None if key.dimensions().product
-            != crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT =>
+    let artifact = match proof {
+        SelectedProductProof::Integer(proof) => {
+            crate::safe_artifact_loader::load_machine_child_artifact_for_store(
+                artifact,
+                proof,
+                &inner.accounting,
+            )
+        }
+        #[cfg(feature = "scoped-transaction-jit")]
+        SelectedProductProof::Transaction(proof) => {
+            crate::safe_artifact_loader::load_transaction_artifact_for_store(
+                artifact,
+                proof,
+                &inner.accounting,
+            )
+        }
+        SelectedProductProof::None
+            if key.dimensions().product
+                != crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT =>
         {
             load_static_module_artifact_for_store(artifact, &inner.accounting)
         }
-        None => return Err(NativeTextTerminal::BackendRejected),
+        #[cfg(feature = "scoped-term-control-jit")]
+        SelectedProductProof::None => return Err(NativeTextTerminal::BackendRejected),
     }
     .map_err(|_| NativeTextTerminal::BackendRejected)?;
     if text_artifact_digest(&artifact) != key.digest() {

@@ -192,6 +192,8 @@ enum SafeArtifactLoadError {
     IntegerProductCommitment,
     #[error("selected term artifact ABI or layout differs from this physical provider")]
     TermProductCommitment,
+    #[error("selected transaction artifact proof, ABI or layout differs from this provider")]
+    TransactionProductCommitment,
     #[error("artifact target is not the exact baseline x86_64 Linux target")]
     UnsupportedTarget,
     #[error("artifact object cannot be parsed: {0}")]
@@ -1079,6 +1081,11 @@ impl Drop for FinalOwnerTerminal {
 /// ```
 pub(super) struct TextArtifact {
     descriptor: TextArtifactDescriptor,
+    #[cfg(feature = "scoped-transaction-jit")]
+    transaction_commitment: Option<(
+        dreamvm_native_code::ArtifactKeyDigest,
+        dreamvm_native_code::Fingerprint,
+    )>,
     machine_child_commitment: Option<(
         dreamvm_native_code::ArtifactKeyDigest,
         dreamvm_native_code::Fingerprint,
@@ -1156,6 +1163,52 @@ impl TextArtifact {
         if definition.entry_ordinal().is_some()
             != (role == dreamvm_native_code::NativeFunctionRole::ExecutionWordIntegerEntry)
         {
+            return None;
+        }
+        let start = usize::try_from(definition.text_offset()).ok()?;
+        let length = usize::try_from(definition.code_size()).ok()?;
+        if length == 0 {
+            return None;
+        }
+        self.text.bytes().get(start..start.checked_add(length)?)
+    }
+}
+
+#[cfg(feature = "scoped-transaction-jit")]
+impl TextArtifact {
+    /// Borrow an entry only after the exact producer proof, packet and layout join.
+    pub(super) fn qualified_transaction_entry(
+        &self,
+        plan: &dreamvm_native_statepoint::TransactionPlan,
+        costs: &crate::execution_word_lowering::transaction_control::TransactionSourceCosts,
+    ) -> Option<&[u8]> {
+        use dreamvm_native_code::{
+            NativeExecutionProduct, NativeFunctionIdentity, NativeFunctionRole,
+            PersistentArtifactKey,
+        };
+        if self.descriptor.product() != NativeExecutionProduct::ScopedTransactionAbi35
+            || self
+                .transaction_commitment
+                .as_ref()
+                .is_none_or(|(key, _)| *key != text_artifact_digest(self))
+        {
+            return None;
+        }
+        let key = PersistentArtifactKey::decode_canonical(self.descriptor.canonical_key()).ok()?;
+        if key.scoped_transaction_fingerprints().ok()? != (
+            costs.fingerprint(plan),
+            crate::execution_word_lowering::transaction_entry_adapter::transaction_provider_layout_fingerprint(),
+        ) { return None; }
+        let identity = NativeFunctionIdentity::new(
+            plan.execution().source.entry.0,
+            NativeFunctionRole::ScopedTransactionEntry,
+        );
+        let definition = self
+            .descriptor
+            .definitions()
+            .iter()
+            .find(|definition| definition.identity() == identity)?;
+        if definition.entry_ordinal().is_none() {
             return None;
         }
         let start = usize::try_from(definition.text_offset()).ok()?;
@@ -4141,6 +4194,8 @@ fn seal_artifact_draft_with_join_mutation(
         None
     };
     let artifact = Arc::new(TextArtifact {
+        #[cfg(feature = "scoped-transaction-jit")]
+        transaction_commitment: None,
         machine_child_commitment: None,
         #[cfg(feature = "scoped-term-control-jit")]
         term_commitment,
@@ -4186,8 +4241,39 @@ pub(super) fn load_static_module_artifact_for_store(
     artifact: StaticModuleArtifact,
     accounting: &ArtifactAccountingScope,
 ) -> Result<Arc<TextArtifact>, StoreArtifactLoadError> {
+    if artifact.manifest().key().dimensions().product
+        == NativeExecutionProduct::ScopedTransactionAbi35
+    {
+        return Err(StoreArtifactLoadError {
+            error: SafeArtifactLoadError::TransactionProductCommitment,
+        });
+    }
     load_static_module_artifact(artifact, accounting)
         .map_err(|error| StoreArtifactLoadError { error })
+}
+
+#[cfg(feature = "scoped-transaction-jit")]
+pub(super) fn load_transaction_artifact_for_store(
+    artifact: StaticModuleArtifact,
+    proof: crate::compiler::transaction_text_provider::TransactionObjectProof,
+    accounting: &ArtifactAccountingScope,
+) -> Result<Arc<TextArtifact>, StoreArtifactLoadError> {
+    if artifact.manifest().key().dimensions().product
+        != NativeExecutionProduct::ScopedTransactionAbi35
+        || !proof.matches(&artifact)
+    {
+        return Err(StoreArtifactLoadError {
+            error: SafeArtifactLoadError::TransactionProductCommitment,
+        });
+    }
+    let commitment = proof.commitment();
+    let mut loaded = load_static_module_artifact(artifact, accounting)
+        .map_err(|error| StoreArtifactLoadError { error })?;
+    let sealed = Arc::get_mut(&mut loaded).ok_or(StoreArtifactLoadError {
+        error: SafeArtifactLoadError::TransactionProductCommitment,
+    })?;
+    sealed.transaction_commitment = Some(commitment);
+    Ok(loaded)
 }
 
 pub(super) fn load_machine_child_artifact_for_store(
@@ -4433,7 +4519,23 @@ fn load_parts_with_hooks(
             }
         }
         NativeExecutionProduct::ScopedTransactionAbi35 => {
-            return Err(SafeArtifactLoadError::TermProductCommitment);
+            #[cfg(feature = "scoped-transaction-jit")]
+            {
+                use crate::execution_word_lowering::transaction_entry_adapter::{
+                    transaction_provider_layout_fingerprint, transaction_provider_requirements,
+                };
+                let (_, layout) = manifest
+                    .key()
+                    .scoped_transaction_fingerprints()
+                    .map_err(|_| SafeArtifactLoadError::TransactionProductCommitment)?;
+                if layout != transaction_provider_layout_fingerprint()
+                    || manifest.abi() != transaction_provider_requirements()
+                {
+                    return Err(SafeArtifactLoadError::TransactionProductCommitment);
+                }
+            }
+            #[cfg(not(feature = "scoped-transaction-jit"))]
+            return Err(SafeArtifactLoadError::TransactionProductCommitment);
         }
         NativeExecutionProduct::ScopedTermControlAbi30 => {
             use crate::execution_word_lowering::term_entry_adapter::{
