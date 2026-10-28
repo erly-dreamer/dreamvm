@@ -669,7 +669,10 @@ impl<'scope, 'heap, 'dispatch, 'ctx> SelectedNativeRunScope<'scope, 'heap, 'disp
                 dreamvm_interp::NativeLocalCallEntryRefusal::Stale,
             ))?;
         match &mut self.source {
-            SelectedNativeRunScopeSource::Dispatcher { dispatcher, .. } => {
+            SelectedNativeRunScopeSource::Dispatcher {
+                dispatcher,
+                identity_runtime_owner,
+            } => {
                 let invocation = dreamvm_interp::NativeTransactionInvocationScope::new(
                     dispatcher,
                     request,
@@ -678,6 +681,7 @@ impl<'scope, 'heap, 'dispatch, 'ctx> SelectedNativeRunScope<'scope, 'heap, 'disp
                     scalars,
                     return_path,
                     return_kinds,
+                    *identity_runtime_owner,
                     self.epoch,
                     observed_epoch,
                     ordinal,

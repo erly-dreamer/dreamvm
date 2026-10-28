@@ -195,6 +195,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         scalars: &'plan [Option<dreamvm_native_statepoint::TransactionScalarInterval>],
         return_path: Option<&'plan dreamvm_native_statepoint::TransactionReturnPath>,
         return_kinds: Option<&'plan [Option<dreamvm_native_statepoint::TransactionSiteKind>]>,
+        identity_runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
         epoch: &'scope std::sync::atomic::AtomicU64,
         observed_epoch: u64,
         ordinal: u32,
@@ -203,7 +204,10 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             let domain = ctx.services.identity_domain();
             ctx.current_process.as_ref().is_some_and(|current| {
                 current.pid == &dispatcher.process.pid
-                    && current.key.matches(domain, &dispatcher.process.pid)
+                    && identity_runtime_owner.map_or_else(
+                        || current.key.matches(domain, &dispatcher.process.pid),
+                        |owner| owner.belongs_to_vm(domain),
+                    )
             }) && dispatcher
                 .cur_module
                 .activated_module()
