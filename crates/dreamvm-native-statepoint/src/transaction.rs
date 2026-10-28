@@ -261,6 +261,9 @@ impl TransactionReturnPath {
         let before = self.states.get(ordinal as usize)?.as_ref()?;
         let site = plan.sites.get(ordinal as usize)?;
         let node = plan.execution.instruction(site.source.offset)?;
+        if !matches!(node.reachability, InstructionReachability::Reachable(_)) {
+            return None;
+        }
         let instruction = binding.resolve_node(node)?;
         if matches!(instruction, Instruction::CatchEnd { .. }) {
             return before
