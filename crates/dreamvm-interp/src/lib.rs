@@ -378,9 +378,6 @@ mod selected_native_transaction;
 #[doc(hidden)]
 pub use dreamvm_native_statepoint::TermControlPlan;
 pub use selected_native_entry::NativeMachineChildSite;
-#[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
-#[doc(hidden)]
-pub use selected_native_entry::with_native_transaction_fallback_observation;
 pub use selected_native_entry::{
     NativeArgumentForwardingBinding, NativeArgumentForwardingProjection, NativeBinaryStep,
     NativeExternalCallerRetirement, NativeIntegerBank, NativeIntegerBankResume, NativeIntegerFrame,
@@ -395,6 +392,9 @@ pub use selected_native_entry::{
 pub use selected_native_entry::{
     with_native_call_trace_frontier, with_native_scoped_caller_admission_refusal,
 };
+#[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
+#[doc(hidden)]
+pub use selected_native_entry::with_native_transaction_fallback_observation;
 #[cfg(feature = "scoped-transaction-jit")]
 #[doc(hidden)]
 pub use selected_native_transaction::{
@@ -9735,13 +9735,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         {
             // Only the scheduler's just-completed source crosses this prologue.
             if !allow_transaction_entry
-                || !matches!(
-                    &self.transaction_entry_hint,
-                    Some(
-                        NativeTransactionEntryHint::CompletedSource { .. }
-                            | NativeTransactionEntryHint::ScheduledSource { .. }
-                    )
-                )
+                || !matches!(&self.transaction_entry_hint, Some(NativeTransactionEntryHint::CompletedSource { .. } | NativeTransactionEntryHint::ScheduledSource { .. }))
             {
                 self.transaction_entry_hint = None;
             }
@@ -9756,10 +9750,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .resident_code_mutation_retirement()
             .is_some()
         {
-            #[cfg(feature = "test-observability")]
-            if std::env::var_os("DREAM_TRANSACTION_SEND_DIAGNOSTIC").is_some() {
-                eprintln!("resident retirement at prologue: ip={}", self.process.ip);
-            }
             self.save_dispatch_module();
             return Err(InterpError::ResidentSourceRetirementRequired {
                 resume_ip: self.process.ip,
@@ -10222,10 +10212,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     .resident_code_mutation_retirement()
                     .is_some()
                 {
-                    #[cfg(feature = "test-observability")]
-                    if std::env::var_os("DREAM_TRANSACTION_SEND_DIAGNOSTIC").is_some() {
-                        eprintln!("resident retirement before source: ip={ip}");
-                    }
                     self.process.ip = ip;
                     self.process.fcalls = fcalls;
                     self.save_dispatch_module();
@@ -10408,13 +10394,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 (false, false, false, lexical_continuation, cost)
             };
             #[cfg(feature = "scoped-transaction-jit")]
-            if matches!(
-                &self.transaction_entry_hint,
-                Some(
-                    NativeTransactionEntryHint::CompletedSource { .. }
-                        | NativeTransactionEntryHint::ScheduledSource { .. }
-                )
-            ) {
+            if matches!(&self.transaction_entry_hint,
+                Some(NativeTransactionEntryHint::CompletedSource { .. } | NativeTransactionEntryHint::ScheduledSource { .. }))
+            {
                 let (source, ready_only) = match self.transaction_entry_hint.take() {
                     Some(NativeTransactionEntryHint::CompletedSource { source }) => (source, false),
                     Some(NativeTransactionEntryHint::ScheduledSource { source }) => (source, true),
@@ -10422,17 +10404,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 };
                 if source.offset.index() == ip
                     && source.function.module == self.cur_module.semantic_identity()
-                    && self
-                        .cur_module
-                        .function_at_ip(ip)
-                        .is_some_and(|function| function.entry == source.function.entry)
-                    && !gated
-                    && !resumed_local_entry
-                    && !paid_call_source
-                    && !paid_stateless_source
-                    && !semantic_continuation
-                    && (!self.preemptible
-                        || !LatencyPolicy::ALLOW_PREEMPTION
+                    && self.cur_module.function_at_ip(ip).is_some_and(|function| function.entry == source.function.entry)
+                    && !gated && !resumed_local_entry && !paid_call_source
+                    && !paid_stateless_source && !semantic_continuation
+                    && (!self.preemptible || !LatencyPolicy::ALLOW_PREEMPTION
                         || (!LatencyPolicy::should_yield(fcalls)
                             && steps < SLOT_STEP_CAP
                             && !dreamvm_gc::young_alloc_pressure()))
@@ -10634,30 +10609,25 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         })
                         && self.transaction_entry_hint.is_none()
                         && self.process.gates.bits() == 0
-                        && (!self.preemptible
-                            || !LatencyPolicy::ALLOW_PREEMPTION
+                        && (!self.preemptible || !LatencyPolicy::ALLOW_PREEMPTION
                             || (!LatencyPolicy::should_yield(fcalls)
                                 && steps < SLOT_STEP_CAP
                                 && !dreamvm_gc::young_alloc_pressure()))
                     {
                         if let Some(function) = self.cur_module.function_at_ip(ip) {
-                            self.transaction_entry_hint =
-                                Some(NativeTransactionEntryHint::CompletedSource {
-                                    source: dreamvm_ir::InstructionSource {
-                                        function: dreamvm_ir::FunctionSourceIdentity {
-                                            module: self.cur_module.semantic_identity(),
-                                            entry: function.entry,
-                                        },
-                                        offset: dreamvm_ir::InstructionOffset::new(ip),
+                            self.transaction_entry_hint = Some(NativeTransactionEntryHint::CompletedSource {
+                                source: dreamvm_ir::InstructionSource {
+                                    function: dreamvm_ir::FunctionSourceIdentity {
+                                        module: self.cur_module.semantic_identity(),
+                                        entry: function.entry,
                                     },
-                                });
+                                    offset: dreamvm_ir::InstructionOffset::new(ip),
+                                },
+                            });
                         }
                     }
                     #[cfg(feature = "scoped-transaction-jit")]
-                    if matches!(
-                        &self.transaction_entry_hint,
-                        Some(NativeTransactionEntryHint::CompletedSource { .. })
-                    ) {
+                    if matches!(&self.transaction_entry_hint, Some(NativeTransactionEntryHint::CompletedSource { .. })) {
                         continue;
                     }
                     #[cfg(feature = "scoped-transaction-jit")]
@@ -15730,6 +15700,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 self.offer_native_transaction_head(argument_arity, entry_ip, None);
                 Ok(DispatchStep::Continue)
             }
+
         }
     }
 
@@ -24336,14 +24307,9 @@ pub fn with_forced_selected_send_request<R>(
 ) -> (R, bool) {
     struct Restore(Option<(dreamvm_ir::InstructionSource, bool)>);
     impl Drop for Restore {
-        fn drop(&mut self) {
-            FORCED_SELECTED_SEND_REQUEST.set(self.0);
-        }
+        fn drop(&mut self) { FORCED_SELECTED_SEND_REQUEST.set(self.0); }
     }
     let _restore = Restore(FORCED_SELECTED_SEND_REQUEST.replace(Some((source, false))));
     let result = run();
-    (
-        result,
-        FORCED_SELECTED_SEND_REQUEST.get() == Some((source, true)),
-    )
+    (result, FORCED_SELECTED_SEND_REQUEST.get() == Some((source, true)))
 }
