@@ -264,7 +264,7 @@ fn default_policy_native_transaction_census() {
             );
         }
         eprintln!(
-            "{watched}:{function}/{arity} source_invocations={invocations:?} source_nomination_policy_checks={} source_ready_transfers={} source_ready_refusals={} source_retained_calls={} source_resumes={} head_cold_before={cold_before:?} head_cold_after={cold:?} head_status_skip_ready={head_status:?} vm_service_before={before:?} vm_service_after_momentary={after:?}",
+            "{watched}:{function}/{arity} source_invocations={invocations:?} source_nomination_policy_checks={} source_ready_transfers={} source_ready_refusals={} source_retained_calls={} source_resumes={} head_cold_before={cold_before:?} head_cold_after_momentary={cold:?} head_status_skip_ready_momentary={head_status:?} vm_service_before={before:?} vm_service_after_momentary={after:?}",
             nominations.integer_nominations,
             nominations.ready_transfers,
             nominations.ready_refusals,
