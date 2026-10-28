@@ -10718,7 +10718,7 @@ impl ProcessState {
             .checked_sub(1)
             .expect("one selected cleanup consumes one global reservation");
         let key = (requester_key, request_ref_key);
-        if registry.entries.contains_key(key)
+        if registry.entries.contains_key(&key)
             || state.connection_epoch.is_none()
             || registry
                 .quarantined_peers
