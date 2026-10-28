@@ -4,11 +4,43 @@ use super::*;
 use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
 use erly_etf::Term;
 
+fn interpreted_producer_reductions() -> u64 {
+    let bifs = dreamvm::build_bif_table();
+    let module = lowered_fixture_module("soak_mailbox", &bifs);
+    let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+        std::iter::empty::<(String, String)>(),
+    ));
+    let mut scheduler = Scheduler::with_environment(
+        dreamvm_atom_table::AtomTable::default(), bifs, environment,
+    ).expect("independent interpreter scheduler");
+    let receiver = scheduler.test_admit_resident(Default::default());
+    let owner = scheduler.activate_portable_module(module).expect("producer publication");
+    let producer = scheduler.atom_table().intern("producer").expect("producer atom");
+    let entry = scheduler.prepare_selected_direct_entry(producer, &[
+        Term::Integer(7), Term::Integer(2), Term::Pid(receiver.to_erly()),
+    ]).expect("interpreter producer entry");
+    let pid = scheduler.try_spawn_activated_boot_driver(owner, entry).expect("interpreter actor");
+    for _ in 0..10000 {
+        match scheduler.run_one() {
+            RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
+                assert_eq!(dreamvm_etf::owned_to_etf(value).expect("interpreter result"),
+                    Term::Atom(erly_symbols::Atom::known("ok")));
+                return scheduler.vm_registries().runtime_metrics.reductions_total();
+            }
+            RunResult::Exception(owner, error) if owner == pid => panic!("interpreter failed: {error:?}"),
+            RunResult::Drained => std::thread::yield_now(),
+            _ => {}
+        }
+    }
+    panic!("independent interpreter producer did not finish");
+}
+
 #[derive(Clone, Copy)]
 enum ObserverChange { Trace, Reload }
 
 fn observer_change_interrupts_real_send_without_replay(change: ObserverChange) {
     use crate::execution_word_lowering::term_invocation::transaction_observation;
+    let interpreter_reductions = interpreted_producer_reductions();
     let bifs = dreamvm::build_bif_table();
     let plan = production_plan(&bifs);
     let module = lowered_fixture_module("soak_mailbox", &bifs);
@@ -98,6 +130,8 @@ fn observer_change_interrupts_real_send_without_replay(change: ObserverChange) {
         ),
     }
     assert_eq!(result, Term::Atom(erly_symbols::Atom::known("ok")));
+    assert_eq!(scheduler.vm_registries().runtime_metrics.reductions_total(), interpreter_reductions,
+        "observer interruption preserves the original producer debit");
     assert!(transaction_observation::snapshot().get(&fingerprint).is_some_and(|count| count.interrupts > 0),
         "the active transaction observed the generation change");
     for sequence in [2, 1] {
