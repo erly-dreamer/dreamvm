@@ -9438,7 +9438,17 @@ struct PreparedSingleTupleTail {
     result: ExecutionWord,
 }
 
-struct PreparedTermBuildTail<'plan, Words = BuildVec<ObjectStorageWord>> {
+type PreparedTermTailRecord = (
+    DescriptorRecordPlan,
+    Option<PreparedTermBuildTailRecord>,
+    ColdDescriptorSlot,
+);
+
+struct PreparedTermBuildTail<
+    'plan,
+    Words = BuildVec<ObjectStorageWord>,
+    Records = BuildVec<PreparedTermTailRecord>,
+> {
     placement: HeapObjectPlacement,
     publication: PublicationTargetReceipt,
     descriptor: CanonicalDescriptor,
@@ -9446,11 +9456,7 @@ struct PreparedTermBuildTail<'plan, Words = BuildVec<ObjectStorageWord>> {
     cold_end: usize,
     words: Words,
     starts: PreparedTermTailStarts<'plan>,
-    records: BuildVec<(
-        DescriptorRecordPlan,
-        Option<PreparedTermBuildTailRecord>,
-        ColdDescriptorSlot,
-    )>,
+    records: Records,
 }
 
 fn remap_cold_append_word(
@@ -12376,9 +12382,12 @@ impl RegionSetOwner {
         core.direct_mut(space).words[index] = ObjectStorageWord::execution(copied);
     }
 
-    fn try_commit_prepared_term_tail<Words: AsRef<[ObjectStorageWord]>>(
+    fn try_commit_prepared_term_tail<
+        Words: AsRef<[ObjectStorageWord]>,
+        Records: AsMut<[PreparedTermTailRecord]>,
+    >(
         &mut self,
-        tail: PreparedTermBuildTail<'_, Words>,
+        tail: PreparedTermBuildTail<'_, Words, Records>,
     ) -> Result<(), (B5RelocationRejection, bool)> {
         let PreparedTermBuildTail {
             placement,
@@ -12390,6 +12399,7 @@ impl RegionSetOwner {
             starts,
             mut records,
         } = tail;
+        let records = records.as_mut();
         // An all-inline or wholly reused graph has no physical tail to
         // publish. Its initialized core and buffer geometry remain unchanged.
         if words.as_ref().is_empty() && starts.is_empty() && records.is_empty() {

@@ -2077,9 +2077,12 @@ impl RegionSetOwner {
     }
 
     /// Publish an already checked tail with no allocation or refusal afterward.
-    pub(super) fn commit_prepared_term_tail<Words: AsRef<[ObjectStorageWord]>>(
+    pub(super) fn commit_prepared_term_tail<
+        Words: AsRef<[ObjectStorageWord]>,
+        Records: AsMut<[PreparedTermTailRecord]>,
+    >(
         &mut self,
-        tail: PreparedTermBuildTail<'_, Words>,
+        tail: PreparedTermBuildTail<'_, Words, Records>,
     ) {
         self.try_commit_prepared_term_tail(tail)
             .expect("a prepared tail retains its admitted geometry");
