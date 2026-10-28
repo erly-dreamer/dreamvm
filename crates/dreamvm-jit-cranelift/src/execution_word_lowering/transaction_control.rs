@@ -142,14 +142,33 @@ impl TransactionSourceCosts {
     }
 }
 
+struct TransactionJumpReceipt {
+    ordinal: u32,
+    loads: [cranelift_codegen::ir::Value; 4],
+    maximum: cranelift_codegen::ir::Value,
+    is_maximum: cranelift_codegen::ir::Value,
+    incremented: cranelift_codegen::ir::Value,
+    next_steps: cranelift_codegen::ir::Value,
+    at_cap: cranelift_codegen::ir::Value,
+    under_pressure: cranelift_codegen::ir::Value,
+    either_stop: cranelift_codegen::ir::Value,
+    can_preempt: cranelift_codegen::ir::Value,
+    stop: cranelift_codegen::ir::Value,
+    branch: cranelift_codegen::ir::Inst,
+    execute: cranelift_codegen::ir::Block,
+    step_store: cranelift_codegen::ir::Inst,
+    jump: cranelift_codegen::ir::Inst,
+}
+
 pub(crate) struct TransactionFrontierDraft {
     pub(crate) context: cranelift_codegen::Context,
     calls: Vec<(u32, cranelift_codegen::ir::Inst)>,
     source_blocks: Vec<cranelift_codegen::ir::Block>,
     source_stores: Vec<cranelift_codegen::ir::Inst>,
     entry_branches: Vec<cranelift_codegen::ir::Inst>,
-    jumps: Vec<(u32, cranelift_codegen::ir::Inst)>,
+    jumps: Vec<TransactionJumpReceipt>,
     invalid: cranelift_codegen::ir::Block,
+    deopt: cranelift_codegen::ir::Block,
     thunk: cranelift_codegen::ir::FuncRef,
 }
 
@@ -245,17 +264,136 @@ impl TransactionFrontierDraft {
         if self.jumps.len() != expected_jumps {
             return Err(TransactionPlanRejection::Semantic);
         }
-        for (ordinal, jump) in &self.jumps {
+        for receipt in &self.jumps {
             let target = costs
                 .jumps
-                .get(*ordinal as usize)
+                .get(receipt.ordinal as usize)
                 .copied()
                 .flatten()
                 .ok_or(TransactionPlanRejection::Semantic)?;
-            let InstructionData::Jump { destination, .. } = &function.dfg.insts[*jump] else {
+            let source_block = self.source_blocks[receipt.ordinal as usize];
+            let value_inst = |value| match function.dfg.value_def(value) {
+                ValueDef::Result(inst, _) => Some(inst),
+                _ => None,
+            };
+            let instruction = |value, opcode, args: &[cranelift_codegen::ir::Value]| {
+                value_inst(value).is_some_and(|inst| {
+                    function.dfg.insts[inst].opcode() == opcode
+                        && function.dfg.inst_args(inst) == args
+                        && function.layout.inst_block(inst) == Some(source_block)
+                })
+            };
+            let comparison = |value, condition, left, right| {
+                value_inst(value).is_some_and(|inst| {
+                    matches!(function.dfg.insts[inst],
+                    InstructionData::IntCompare { cond, .. } if cond == condition)
+                        && function.dfg.inst_args(inst) == [left, right]
+                        && function.layout.inst_block(inst) == Some(source_block)
+                })
+            };
+            for (value, offset) in receipt.loads.into_iter().zip([
+                offset_of!(Frame, instruction_steps),
+                offset_of!(Frame, step_cap),
+                offset_of!(Frame, preemptible),
+                offset_of!(Frame, allocation_pressure),
+            ]) {
+                let inst = value_inst(value).ok_or(TransactionPlanRejection::Semantic)?;
+                if !matches!(function.dfg.insts[inst], InstructionData::Load { arg, offset: actual, .. }
+                    if arg == parameters[2] && i32::from(actual) == offset as i32)
+                    || function.dfg.value_type(value) != I32
+                    || function.layout.inst_block(inst) != Some(source_block)
+                {
+                    return Err(TransactionPlanRejection::Semantic);
+                }
+            }
+            let [steps, limit, preemptible, pressure] = receipt.loads;
+            let inc_inst =
+                value_inst(receipt.incremented).ok_or(TransactionPlanRejection::Semantic)?;
+            let inc_args = function.dfg.inst_args(inc_inst);
+            let pressure_inst =
+                value_inst(receipt.under_pressure).ok_or(TransactionPlanRejection::Semantic)?;
+            let pressure_args = function.dfg.inst_args(pressure_inst);
+            let preempt_inst =
+                value_inst(receipt.can_preempt).ok_or(TransactionPlanRejection::Semantic)?;
+            let preempt_args = function.dfg.inst_args(preempt_inst);
+            if constant(receipt.maximum) != Some(u32::MAX as i64)
+                || !comparison(receipt.is_maximum, IntCC::Equal, steps, receipt.maximum)
+                || inc_args.len() != 2
+                || inc_args[0] != steps
+                || constant(inc_args[1]) != Some(1)
+                || !instruction(receipt.incremented, Opcode::Iadd, inc_args)
+                || !instruction(
+                    receipt.next_steps,
+                    Opcode::Select,
+                    &[receipt.is_maximum, receipt.maximum, receipt.incremented],
+                )
+                || !comparison(
+                    receipt.at_cap,
+                    IntCC::UnsignedGreaterThanOrEqual,
+                    receipt.next_steps,
+                    limit,
+                )
+                || pressure_args.len() != 2
+                || pressure_args[0] != pressure
+                || constant(pressure_args[1]) != Some(0)
+                || !comparison(
+                    receipt.under_pressure,
+                    IntCC::NotEqual,
+                    pressure_args[0],
+                    pressure_args[1],
+                )
+                || !instruction(
+                    receipt.either_stop,
+                    Opcode::Bor,
+                    &[receipt.at_cap, receipt.under_pressure],
+                )
+                || preempt_args.len() != 2
+                || preempt_args[0] != preemptible
+                || constant(preempt_args[1]) != Some(0)
+                || !comparison(
+                    receipt.can_preempt,
+                    IntCC::NotEqual,
+                    preempt_args[0],
+                    preempt_args[1],
+                )
+                || !instruction(
+                    receipt.stop,
+                    Opcode::Band,
+                    &[receipt.either_stop, receipt.can_preempt],
+                )
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+            let InstructionData::Brif { blocks, arg, .. } = &function.dfg.insts[receipt.branch]
+            else {
                 return Err(TransactionPlanRejection::Semantic);
             };
-            if destination.block(&function.dfg.value_lists) != self.source_blocks[target as usize] {
+            if *arg != receipt.stop
+                || function.layout.inst_block(receipt.branch) != Some(source_block)
+                || blocks[0].block(&function.dfg.value_lists) != self.deopt
+                || blocks[1].block(&function.dfg.value_lists) != receipt.execute
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+            let InstructionData::Store { args, offset, .. } =
+                function.dfg.insts[receipt.step_store]
+            else {
+                return Err(TransactionPlanRejection::Semantic);
+            };
+            if args != [receipt.next_steps, parameters[2]]
+                || i32::from(offset) != offset_of!(Frame, instruction_steps) as i32
+                || function.layout.inst_block(receipt.step_store) != Some(receipt.execute)
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+            let InstructionData::Jump { destination, .. } = &function.dfg.insts[receipt.jump]
+            else {
+                return Err(TransactionPlanRejection::Semantic);
+            };
+            if function.layout.inst_block(receipt.jump) != Some(receipt.execute)
+                || destination.block(&function.dfg.value_lists)
+                    != self.source_blocks[target as usize]
+            {
                 return Err(TransactionPlanRejection::Semantic);
             }
         }
@@ -464,20 +602,36 @@ pub(crate) fn lower_transaction_frontiers(
                 .ins()
                 .icmp(IntCC::UnsignedGreaterThanOrEqual, next_steps, limit);
             let under_pressure = builder.ins().icmp_imm(IntCC::NotEqual, pressure, 0);
-            let stop = builder.ins().bor(at_cap, under_pressure);
+            let either_stop = builder.ins().bor(at_cap, under_pressure);
             let can_preempt = builder.ins().icmp_imm(IntCC::NotEqual, preemptible, 0);
-            let stop = builder.ins().band(stop, can_preempt);
+            let stop = builder.ins().band(either_stop, can_preempt);
             let execute = builder.create_block();
-            builder.ins().brif(stop, deopt, &[], execute, &[]);
+            let branch = builder.ins().brif(stop, deopt, &[], execute, &[]);
             builder.switch_to_block(execute);
-            builder.ins().store(
+            let step_store = builder.ins().store(
                 MemFlagsData::new(),
                 next_steps,
                 frame,
                 offset_of!(Frame, instruction_steps) as i32,
             );
             let jump = builder.ins().jump(blocks[target as usize], &[]);
-            jumps.push((ordinal as u32, jump));
+            jumps.push(TransactionJumpReceipt {
+                ordinal: ordinal as u32,
+                loads: [steps, limit, preemptible, pressure],
+                maximum,
+                is_maximum,
+                incremented,
+                next_steps,
+                at_cap,
+                under_pressure,
+                either_stop,
+                can_preempt,
+                stop,
+                branch,
+                execute,
+                step_store,
+                jump,
+            });
             continue;
         }
         let pure_target = pure_successor(plan, ordinal as u32);
@@ -855,6 +1009,7 @@ pub(crate) fn lower_transaction_frontiers(
         entry_branches,
         jumps,
         invalid,
+        deopt,
         thunk,
     };
     draft.verify_calls(plan, costs)?;
