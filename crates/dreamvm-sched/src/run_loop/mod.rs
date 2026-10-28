@@ -8473,12 +8473,6 @@ impl Scheduler {
                                     },
                                 );
                             operand_materialization_elapsed += native_started.elapsed();
-                            #[cfg(feature = "scoped-transaction-jit")]
-                            let transaction = matches!(
-                                &outcome, crate::SelectedNativeOutcome::Transaction(_)
-                            );
-                            #[cfg(not(feature = "scoped-transaction-jit"))]
-                            let transaction = false;
                             let step = selected_native_step_from_outcome(task, outcome);
                             native_settlement = Some(step);
                             if retirement.is_some()
