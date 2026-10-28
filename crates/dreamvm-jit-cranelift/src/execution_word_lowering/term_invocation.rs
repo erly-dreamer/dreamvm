@@ -680,7 +680,6 @@ pub(crate) mod transaction_observation {
         static COUNTS: RefCell<BTreeMap<[u8; 32], Counts>> = const { RefCell::new(BTreeMap::new()) };
         static COMPLETED_ENTRIES: RefCell<BTreeMap<([u8; 32], u32), u64>> = const { RefCell::new(BTreeMap::new()) };
         static SCHEDULED_ENTRIES: RefCell<BTreeMap<([u8; 32], u32), u64>> = const { RefCell::new(BTreeMap::new()) };
-        static RETURN_ENTRIES: RefCell<ReturnEntries> = const { RefCell::new(BTreeMap::new()) };
         static FRONTIER_PAUSE: RefCell<Option<FrontierPause>> = const { RefCell::new(None) };
         static FRONTIER_PANIC: RefCell<Option<FrontierPanic>> = const { RefCell::new(None) };
         static PENDING_PANIC: RefCell<Option<FrontierPanic>> = const { RefCell::new(None) };
