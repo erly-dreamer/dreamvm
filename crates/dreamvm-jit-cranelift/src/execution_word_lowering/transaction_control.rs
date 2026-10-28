@@ -13,6 +13,7 @@ pub(crate) struct TransactionSourceCosts {
     arithmetic: Box<[Option<SelectedSmallArithmeticOperator>]>,
     scalar: Box<[Option<dreamvm_native_statepoint::TransactionScalarInterval>]>,
     jumps: Box<[Option<u32>]>,
+    return_paths: Vec<dreamvm_native_statepoint::TransactionReturnPath>,
 }
 
 impl TransactionSourceCosts {
@@ -35,6 +36,25 @@ impl TransactionSourceCosts {
             .map_err(|_| TransactionPlanRejection::Storage)?;
         let mut scalar = Vec::new();
         let mut jumps = Vec::new();
+        let mut return_paths = Vec::new();
+        return_paths
+            .try_reserve_exact(
+                plan.sites()
+                    .iter()
+                    .filter(|site| {
+                        matches!(
+                            site.kind,
+                            dreamvm_native_statepoint::TransactionSiteKind::Frontier(
+                                dreamvm_native_statepoint::TransactionFrontier::Call
+                                    | dreamvm_native_statepoint::TransactionFrontier::CallExt
+                                    | dreamvm_native_statepoint::TransactionFrontier::CallFun
+                                    | dreamvm_native_statepoint::TransactionFrontier::CallFun2
+                            )
+                        )
+                    })
+                    .count(),
+            )
+            .map_err(|_| TransactionPlanRejection::Storage)?;
         scalar
             .try_reserve_exact(plan.sites().len())
             .map_err(|_| TransactionPlanRejection::Storage)?;
@@ -75,12 +95,30 @@ impl TransactionSourceCosts {
                 None
             };
             jumps.push(target);
+            if matches!(
+                site.kind,
+                dreamvm_native_statepoint::TransactionSiteKind::Frontier(
+                    dreamvm_native_statepoint::TransactionFrontier::Call
+                        | dreamvm_native_statepoint::TransactionFrontier::CallExt
+                        | dreamvm_native_statepoint::TransactionFrontier::CallFun
+                        | dreamvm_native_statepoint::TransactionFrontier::CallFun2
+                )
+            ) {
+                match plan.normal_return_path(&binding, ordinal as u32) {
+                    Ok(path) => return_paths.push(path),
+                    Err(TransactionPlanRejection::Storage) => {
+                        return Err(TransactionPlanRejection::Storage);
+                    }
+                    Err(_) => {}
+                }
+            }
         }
         Ok(Self {
             debits: debits.into_boxed_slice(),
             arithmetic: arithmetic.into_boxed_slice(),
             scalar: scalar.into_boxed_slice(),
             jumps: jumps.into_boxed_slice(),
+            return_paths,
         })
     }
 
@@ -97,13 +135,22 @@ impl TransactionSourceCosts {
             .jumps
             .len()
             .checked_mul(core::mem::size_of::<Option<u32>>())?;
-        u64::try_from(
-            debits
-                .checked_add(arithmetic)?
-                .checked_add(scalar)?
-                .checked_add(jumps)?,
-        )
-        .ok()
+        let paths = self
+            .return_paths
+            .capacity()
+            .checked_mul(core::mem::size_of::<
+                dreamvm_native_statepoint::TransactionReturnPath,
+            >())?;
+        let local = debits
+            .checked_add(arithmetic)?
+            .checked_add(scalar)?
+            .checked_add(jumps)?
+            .checked_add(paths)?;
+        self.return_paths
+            .iter()
+            .try_fold(u64::try_from(local).ok()?, |bytes, path| {
+                bytes.checked_add(path.retained_heap_bytes()?)
+            })
     }
 
     pub(crate) fn fingerprint(&self, plan: &TransactionPlan) -> dreamvm_native_code::Fingerprint {
@@ -130,11 +177,25 @@ impl TransactionSourceCosts {
             };
             digest.update([tag]);
         }
+        digest.update((self.return_paths.len() as u64).to_le_bytes());
+        for path in &self.return_paths {
+            digest.update(path.fingerprint());
+        }
         dreamvm_native_code::Fingerprint::new(digest.finalize().into())
     }
 
     pub(crate) fn arithmetic(&self, ordinal: u32) -> Option<SelectedSmallArithmeticOperator> {
         self.arithmetic.get(ordinal as usize).copied().flatten()
+    }
+
+    pub(crate) fn return_path(
+        &self,
+        call: u32,
+    ) -> Option<&dreamvm_native_statepoint::TransactionReturnPath> {
+        self.return_paths
+            .binary_search_by_key(&call, |path| path.endpoints().0)
+            .ok()
+            .and_then(|index| self.return_paths.get(index))
     }
 
     pub(crate) fn debit(&self, ordinal: u32) -> Option<u32> {
