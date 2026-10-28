@@ -307,3 +307,48 @@ pub(crate) fn emit_transaction_entry_adapter(
     builder.finalize();
     Ok((context, function))
 }
+
+/// Define the only indirect call in the closed transaction graph.
+pub(crate) fn emit_transaction_operation_thunk(
+    object: &mut cranelift_object::ObjectModule,
+    name: &str,
+) -> Result<cranelift_module::FuncId, cranelift_module::ModuleError> {
+    use cranelift_codegen::ir::{
+        AbiParam, InstBuilder, Signature,
+        types::{I32, I64},
+    };
+    use cranelift_codegen::isa::CallConv;
+    use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+    use cranelift_module::{Linkage, Module};
+
+    let mut context = object.make_context();
+    context.func.signature.call_conv = CallConv::SystemV;
+    context
+        .func
+        .signature
+        .params
+        .extend([AbiParam::new(I64); 4]);
+    context.func.signature.params.push(AbiParam::new(I32));
+    context.func.signature.returns.push(AbiParam::new(I32));
+    let function = object.declare_function(name, Linkage::Local, &context.func.signature)?;
+    let mut signature = Signature::new(CallConv::SystemV);
+    signature.params.extend([AbiParam::new(I64); 3]);
+    signature.params.push(AbiParam::new(I32));
+    signature.returns.push(AbiParam::new(I32));
+    let signature = context.func.import_signature(signature);
+    let mut frontend = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut context.func, &mut frontend);
+    let entry = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    let params = builder.block_params(entry).to_vec();
+    let call = builder
+        .ins()
+        .call_indirect(signature, params[0], &params[1..]);
+    let result = builder.inst_results(call)[0];
+    builder.ins().return_(&[result]);
+    builder.seal_all_blocks();
+    builder.finalize();
+    object.define_function(function, &mut context)?;
+    Ok(function)
+}
