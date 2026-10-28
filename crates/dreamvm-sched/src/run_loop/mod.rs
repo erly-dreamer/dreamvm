@@ -7781,6 +7781,7 @@ impl Scheduler {
                         .map(|source| (source, true)),
                 );
                 let slot_steps = std::cell::Cell::new(resuming_slot.as_ref().map_or(0, |state| state.4));
+                #[cfg(feature = "scoped-transaction-jit")]
                 let mut transaction_timing = false;
                 let (result, wakeups, signal_wakeups, slot_elapsed) = if let Some(pending) =
                     gc_retry_seat.as_mut().expect("an admitted GC seat")[0]
@@ -8681,7 +8682,12 @@ impl Scheduler {
                                 Err(error),
                                 slot.take_default_message_wakes(),
                                 slot.take_default_signal_wakes(),
-                                transaction_timing.then_some(std::time::Duration::ZERO),
+                                {
+                                    #[cfg(feature = "scoped-transaction-jit")]
+                                    { transaction_timing.then_some(std::time::Duration::ZERO) }
+                                    #[cfg(not(feature = "scoped-transaction-jit"))]
+                                    { None }
+                                },
                             )
                         } else {
                             // Settlement or an inline native continuation may
@@ -9147,6 +9153,7 @@ impl Scheduler {
                             );
                             #[cfg(not(feature = "scoped-transaction-jit"))]
                             let transaction = false;
+                            #[cfg(feature = "scoped-transaction-jit")]
                             if transaction {
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed.saturating_sub(native_elapsed);
