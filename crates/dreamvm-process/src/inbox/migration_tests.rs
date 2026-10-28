@@ -1250,6 +1250,10 @@ fn nil_word() -> ExecutionWord {
 }
 
 #[test]
+#[allow(
+    clippy::result_large_err,
+    reason = "refusal returns the original owned alias recipe without allocation"
+)]
 fn selected_alias_fragment_refusal_retains_source_and_accepted_mode() {
     use dreamvm_term::{OwnedTermCohort, PreparedTermBuildPlan, TermBuildRootMap};
     let atoms = std::sync::Arc::new(dreamvm_atom_table::AtomTable::default());

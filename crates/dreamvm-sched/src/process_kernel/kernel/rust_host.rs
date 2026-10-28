@@ -2687,6 +2687,10 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the original host purpose, route and source session survive each bounded step "
+    )]
     fn drive_rust_host_send_reprice(
         &mut self,
         pid: DreamPid,

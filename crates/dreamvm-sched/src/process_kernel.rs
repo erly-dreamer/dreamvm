@@ -2311,6 +2311,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Copy a fitting alias payload while retaining receiver-side signal order.
     #[allow(clippy::result_large_err)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the exact route, copy source and lexical receipt commit under one receiver loan "
+    )]
     fn try_running_same_owner_alias_copy(
         &mut self,
         containment: &mut PreparedRunningProcessBifContainment,

@@ -4750,7 +4750,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     // Rebuild the actual paid sources under the original selected holder.
     // The delivery keeps its route and monitor prefix while its roles are
-    // withdrawn, and each bounded retry retains the same lower session.
+    // withdrawn. Pending retains the session; allocation refusal recovers
+    // original roles and retires the failed traversal before restarting.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the source, trace and rooted caller remain distinct loans of one transaction "
+    )]
     fn advance_selected_owned_send_preparation(
         &mut self,
         task: &mut crate::Task,
@@ -5553,15 +5558,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     });
                 task.interp
                     .install_selected_send_copy_acceptance(request, receipt, token_accepted);
-                if token_accepted {
-                    if let Err(incident) = self
+                if token_accepted
+                    && let Err(incident) = self
                         .commit_prepared_selected_send_traces(Default::default(), seq_trace.take())
-                    {
-                        retain_first_panic(
-                            Err(incident),
-                            &mut postpublication_containment.terminal.holder_drop_panic,
-                        );
-                    }
+                {
+                    retain_first_panic(
+                        Err(incident),
+                        &mut postpublication_containment.terminal.holder_drop_panic,
+                    );
                 }
             }
         } else if let Err(incident) =
