@@ -129,26 +129,34 @@ in part. Preserve receiver-side alias decisions, prior-signal ordering,
 fenced heaps, trace effects, refusal and once-only terminal retirement.
 
 The active correctness cut is selected-send copy accounting. The integration
-candidate passes focused real BEAM controls for the 63/64/65-word boundary,
-shared payloads, aliases, sequence tokens and traced on-heap self identity.
-It also preserves zero-stock external-fun carriers across forwarding and joins
-receiver mode conversion to the original admission owner. These focused checks
-do not establish an accepted S3 result.
+candidate joins bounded resident and immutable preparation, actual owning
+replacement, live-owner lookup before sequential effects, captured token roots,
+reset handling and accepted-then-closed copy billing for BEAM and RustHost
+senders. Focused controls cover the 63/64/65-word boundary, shared and literal
+payloads, aliases, tokens, traced on-heap self identity and zero-stock external
+fun forwarding. Ordinary PID/name sends retain admission mode while allowing
+heap fit; fenced deferred imports preserve the selected cohort shape
+independently of forced Fragment placement. These checks do not establish an
+accepted S3 result or a performance gain.
 
-Complete the sender receipt from actual copy preparation and accepted placement.
-Preserve occurrence-expanded OTP sizing, literal exclusion, alternate alias and
-priority envelopes, tokenless self sharing, and once-only settlement before
-virtual SEND. Bounded preparation must not hold literal admission claims across
-yields: changed eligibility requires actual owning replacement and repricing,
-not just a different charge. Finish the exact live-owner lookup after ordinary
-trace publication and before sequential effects. A successful lookup must
-retain its copy obligation through later receiver close; a failed lookup must
-not advance the token. Pending clock receipts must retain no unrefreshed label
-word across collection. Qualify the joined mailbox mode and conversion
-controls, retaining lazy ingress, earlier controls, suspended and native
-service, and the original retry source. Finish routed, alias and fenced
-deferred consumers together. The owning process, GC and interpreter
-contracts and reduction reference must describe the completed boundary.
+Finish the taskful Fiber, NativeRequest and MailboxAwait consumers through the
+same Process-owned bounded preparation. Preserve original Task completions,
+publication fences, rooted captured labels, once-only Task debit and postlease
+retirement. Qualify request completion, global reset, allocation refusal and
+terminal containment through their real consumers. The first Fiber copy-debit,
+receiver-close and original-resumption controls pass on the worker candidate.
+
+Combined validation must cover occurrence-expanded OTP sizing, literal
+exclusion, alternate alias and priority envelopes, tokenless self sharing and
+once-only settlement before virtual SEND. Bounded preparation retains no
+literal claims across yields: changed eligibility needs actual replacement and
+repricing. A failed live lookup must not advance the token; an accepted copy
+keeps its obligation after receiver close. Include mailbox mode reversal,
+lazy ingress, earlier controls, suspended and native service, routed and alias
+imports, fenced heaps and the original retry source. Complete the integrated
+gate, workspace nextest and ordinary-release comparison before accepting the
+boundary. Owning process, GC, interpreter and reduction references must describe
+the delivered behavior.
 
 ## Remaining native execution work
 
