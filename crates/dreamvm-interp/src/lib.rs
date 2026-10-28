@@ -201,6 +201,8 @@ pub use resident::data_ops::{
     UpdateRecordMaterializationRequest,
 };
 use resident::data_ops::{PutRecordBuildRecipe, PutRecordMaterializationKind};
+#[doc(hidden)]
+pub use resident::direct_bif::PreparedDirectProcessBifAtom;
 pub use resident::ets::{
     ResidentEtsAction, ResidentEtsClearRetirementOwner, ResidentEtsClearRetirementState,
     ResidentEtsCounterCommitProgress, ResidentEtsDetachSource, ResidentEtsFailure,

@@ -2,6 +2,28 @@
 
 use crate::*;
 
+/// One exact call and its prequalified immediate atom result.
+#[doc(hidden)]
+#[must_use = "a prepared process BIF terminal must publish or return its call"]
+pub struct PreparedDirectProcessBifAtom {
+    call: ResidentProcessBifCall,
+    value: ProcessWord,
+}
+
+impl PreparedDirectProcessBifAtom {
+    /// Borrow the original call for prepublication effect admission.
+    #[doc(hidden)]
+    pub fn call(&self) -> &ResidentProcessBifCall {
+        &self.call
+    }
+
+    /// Recover the unchanged call when an effect refuses before publication.
+    #[doc(hidden)]
+    pub fn into_call(self) -> ResidentProcessBifCall {
+        self.call
+    }
+}
+
 impl ResidentProcessBifCall {
     /// Original heavy external tail calls retain OTP's wrapper Return.
     /// Inline calls, synthetic entries and custom providers own no such debit.
@@ -1504,6 +1526,46 @@ impl ProcessImpl {
         }
     }
 
+    /// Prepare one exact atom terminal before its process effect commits.
+    ///
+    /// # Errors
+    ///
+    /// Returns the unchanged call and its qualification failure.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn prepare_owned_direct_process_bif_atom(
+        &self,
+        scope: &dreamvm_gc::ProcessTermScope<'_>,
+        call: ResidentProcessBifCall,
+        atom: &dreamvm_term::AtomIndex,
+    ) -> Result<PreparedDirectProcessBifAtom, (ResidentProcessBifCall, ResidentStatelessBifFailure)>
+    {
+        if let Err(error) = self.prepare_direct_process_bif_return_atom(scope, &call, atom) {
+            return Err((call, error));
+        }
+        let value = scope
+            .atom(atom)
+            .expect("the prequalified atom remains in the same scope");
+        Ok(PreparedDirectProcessBifAtom { call, value })
+    }
+
+    /// Publish a prepared atom and advance its original call after the effect.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the prequalified call or destination changed during the
+    /// nonyielding effect transaction.
+    #[doc(hidden)]
+    pub fn finish_prepared_direct_process_bif_atom(
+        &mut self,
+        prepared: PreparedDirectProcessBifAtom,
+    ) {
+        self.publish_validated_direct_process_bif_word(&prepared.call, prepared.value)
+            .expect("the prequalified result destination remains valid");
+        self.advance_validated_direct_process_bif_call(&prepared.call)
+            .expect("the prequalified continuation remains valid");
+    }
+
     /// Publish one owner-local canonical atom without opening a root inventory.
     #[doc(hidden)]
     pub fn finish_direct_process_bif_return_atom(
@@ -1512,38 +1574,10 @@ impl ProcessImpl {
         call: ResidentProcessBifCall,
         atom: &dreamvm_term::AtomIndex,
     ) -> Result<(), ResidentStatelessBifFailure> {
-        self.publish_prepared_direct_process_bif_atom(scope, &call, atom)?;
-        self.finish_published_direct_process_bif_call(call)
-    }
-
-    /// Publish a previously qualified atom before committing its process effect.
-    ///
-    /// # Errors
-    ///
-    /// Returns a stale-call or terminal-install failure without an effect.
-    #[doc(hidden)]
-    pub fn publish_prepared_direct_process_bif_atom(
-        &mut self,
-        scope: &dreamvm_gc::ProcessTermScope<'_>,
-        call: &ResidentProcessBifCall,
-        atom: &dreamvm_term::AtomIndex,
-    ) -> Result<(), ResidentStatelessBifFailure> {
         let value = scope
             .atom(atom)
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-        self.publish_direct_process_bif_word(call, value)
-    }
-
-    /// Advance the original call after its terminal and effect have committed.
-    ///
-    /// # Errors
-    ///
-    /// Returns a stale-call failure if the original continuation changed.
-    #[doc(hidden)]
-    pub fn finish_published_direct_process_bif_call(
-        &mut self,
-        call: ResidentProcessBifCall,
-    ) -> Result<(), ResidentStatelessBifFailure> {
+        self.publish_direct_process_bif_word(&call, value)?;
         self.advance_direct_process_bif_call(&call)?;
         Ok(())
     }
