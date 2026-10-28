@@ -282,6 +282,8 @@ struct TransactionScalarReceipt {
 struct TransactionOutcomeReceipt {
     source: u32,
     phase_store: cranelift_codegen::ir::Inst,
+    prefix_clear: Option<cranelift_codegen::ir::Inst>,
+    completed_clear: Option<cranelift_codegen::ir::Inst>,
     call: cranelift_codegen::ir::Inst,
     completed: cranelift_codegen::ir::Block,
     escaped: cranelift_codegen::ir::Block,
@@ -993,11 +995,33 @@ impl TransactionFrontierDraft {
             {
                 return Err(TransactionPlanRejection::Semantic);
             }
-            if scalar.is_some() && !function.layout.block_insts(receipt.completed).take_while(|inst| Some(*inst) != value_inst(receipt.successor)).any(|inst| {
+            let clear_store = |inst, block| {
                 matches!(function.dfg.insts[inst], InstructionData::Store { args, offset, .. }
-                    if args[1] == parameters[2] && constant(args[0]) == Some(0)
-                        && i32::from(offset) == offset_of!(Frame, result_mask) as i32)
-            }) { return Err(TransactionPlanRejection::Semantic); }
+                if args[1] == parameters[2] && constant(args[0]) == Some(0) && i32::from(offset) == offset_of!(Frame, result_mask) as i32)
+                    && function.layout.inst_block(inst) == Some(block)
+            };
+            match (scalar.is_some(), receipt.completed_clear) {
+                (true, Some(inst))
+                    if clear_store(inst, receipt.completed)
+                        && function
+                            .layout
+                            .block_insts(receipt.completed)
+                            .take_while(|item| Some(*item) != value_inst(receipt.successor))
+                            .any(|item| item == inst) => {}
+                (false, None) => {}
+                _ => return Err(TransactionPlanRejection::Semantic),
+            }
+            match (pure.is_some(), receipt.prefix_clear) {
+                (true, Some(inst))
+                    if clear_store(inst, self.source_blocks[ordinal])
+                        && function
+                            .layout
+                            .block_insts(self.source_blocks[ordinal])
+                            .take_while(|item| *item != receipt.call)
+                            .any(|item| item == inst) => {}
+                (false, None) => {}
+                _ => return Err(TransactionPlanRejection::Semantic),
+            }
             let load = value_inst(receipt.successor).ok_or(TransactionPlanRejection::Semantic)?;
             if !matches!(function.dfg.insts[load], InstructionData::Load { arg, offset, .. }
                 if arg == parameters[2] && i32::from(offset) == offset_of!(Frame, source_ordinal) as i32)
@@ -1194,14 +1218,19 @@ impl TransactionFrontierDraft {
                                     .iter()
                                     .any(|receipt| receipt.phase_store == inst)
                         } else if offset == offset_of!(Frame, input_mask) as i32 {
-                            constant(args[0]) == Some(0)
+                            self.scalars.iter().any(|receipt| {
+                                receipt.prepare_input_clear == inst
+                                    || receipt.publish_input_clear == inst
+                            })
                         } else if offset == offset_of!(Frame, result_mask) as i32 {
-                            constant(args[0]) == Some(0)
-                                || (constant(args[0]) == Some(1)
-                                    && self
-                                        .scalars
-                                        .iter()
-                                        .any(|receipt| receipt.mask_store == inst))
+                            self.scalars.iter().any(|receipt| {
+                                receipt.source_clear == inst
+                                    || receipt.prepare_result_clear == inst
+                                    || receipt.mask_store == inst
+                            }) || self.outcomes.iter().any(|receipt| {
+                                receipt.prefix_clear == Some(inst)
+                                    || receipt.completed_clear == Some(inst)
+                            })
                         } else {
                             false
                         };
@@ -1696,6 +1725,7 @@ pub(crate) fn lower_transaction_frontiers(
                 &mut builder,
                 ordinal as u32,
                 phase_store,
+                None,
                 call,
                 &targets,
                 &blocks,
@@ -1705,14 +1735,15 @@ pub(crate) fn lower_transaction_frontiers(
             continue;
         }
         let fused_pure = pure_target.and_then(|end| frontier_at(plan, end));
+        let mut prefix_clear = None;
         let operation_phase = if pure_target.is_some() {
             let clear = builder.ins().iconst(I32, 0);
-            builder.ins().store(
+            prefix_clear = Some(builder.ins().store(
                 MemFlagsData::new(),
                 clear,
                 frame,
                 offset_of!(Frame, result_mask) as i32,
-            );
+            ));
             if fused_pure.is_some() {
                 TransactionOperationPhase::ExecuteFrontier
             } else {
@@ -1750,6 +1781,7 @@ pub(crate) fn lower_transaction_frontiers(
             &mut builder,
             ordinal as u32,
             phase_store,
+            prefix_clear,
             call,
             &targets,
             &blocks,
@@ -1828,10 +1860,15 @@ fn frontier_at(plan: &TransactionPlan, ordinal: u32) -> Option<u32> {
     .then_some(ordinal)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "retain exact source and emitted control receipts"
+)]
 fn emit_transaction_outcome(
     builder: &mut cranelift_frontend::FunctionBuilder<'_>,
     source: u32,
     phase_store: cranelift_codegen::ir::Inst,
+    prefix_clear: Option<cranelift_codegen::ir::Inst>,
     call: cranelift_codegen::ir::Inst,
     targets: &[u32],
     source_blocks: &[cranelift_codegen::ir::Block],
@@ -1878,15 +1915,17 @@ fn emit_transaction_outcome(
         .entry_block()
         .ok_or(TransactionPlanRejection::Semantic)?;
     let frame = builder.block_params(entry)[2];
-    if clear_result {
+    let completed_clear = if clear_result {
         let clear = builder.ins().iconst(I32, 0);
-        builder.ins().store(
+        Some(builder.ins().store(
             MemFlagsData::new(),
             clear,
             frame,
             offset_of!(Frame, result_mask) as i32,
-        );
-    }
+        ))
+    } else {
+        None
+    };
     let successor = builder.ins().load(
         I32,
         MemFlagsData::new(),
@@ -1922,6 +1961,8 @@ fn emit_transaction_outcome(
     Ok(TransactionOutcomeReceipt {
         source,
         phase_store,
+        prefix_clear,
+        completed_clear,
         call,
         completed,
         escaped,
