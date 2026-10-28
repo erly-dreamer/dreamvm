@@ -196,10 +196,6 @@ refusal, drains to zero once, and never retains a process root or runtime
 owner. The interpreter scales and charges that receipt before handling the
 selected outcome; terminal installation retries do not repeat its charge.
 
-A completed selected Process BIF can end its lexical synchronous proof
-while retaining its owned asynchronous outcome. The existing terminal backend
-keeps the staged return or exception until post-loan validation and settlement.
-
 The selected callback signature is intentionally distinct from Rustler's
 external ABI. The Rustler bridge converts source-free documents and native
 resource leases at its own boundary; this crate grants it no process-owner

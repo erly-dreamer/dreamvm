@@ -391,10 +391,6 @@ decoder retains its active export-entry fallback: a trusted decode may stage a
 private helper's external-fun entry, and a later code-index commit makes that
 entry safe-decodable without making the helper callable or exported.
 
-A selected Process BIF row supplies its original cost and body under the
-same lexical term loan. Its owned outcome and caught panic are classified
-only after the loan ends, before effect settlement or cleanup.
-
 Process BIF bodies cannot recover ProcessState or the resident Store. `ResidentOps`
 offers only the semantic operation needed by each BIF and returns owned
 snapshots for observation. The capability is exclusive to one call, is neither
