@@ -567,11 +567,17 @@ impl TransactionPlan {
     /// Offer an exact proven source point; refusal keeps canonical bytecode.
     pub fn source_entry(&self, source: InstructionSource) -> Option<u32> {
         let ordinal = self.ordinal(source)?;
+        self.entry_kind(ordinal)?;
+        Some(ordinal)
+    }
+
+    /// Return the proven entry kind for an ordinal already resolved in this plan.
+    pub fn entry_kind(&self, ordinal: u32) -> Option<TransactionSiteKind> {
         let site = self.sites.get(ordinal as usize)?;
         (site.state.is_some()
             && site.initialized.is_some()
             && !matches!(site.kind, TransactionSiteKind::ColdExit))
-        .then_some(ordinal)
+        .then_some(site.kind)
     }
 
     /// Return a sealed source-ordered transfer prefix starting at this ordinal.
@@ -930,6 +936,14 @@ mod tests {
             plan.source_entry(plan.sites()[plan.entry() as usize].source),
             Some(plan.entry())
         );
+        for (ordinal, site) in plan.sites().iter().enumerate() {
+            let ordinal = ordinal as u32;
+            assert_eq!(
+                plan.entry_kind(ordinal),
+                plan.source_entry(site.source).map(|_| site.kind),
+            );
+        }
+        assert_eq!(plan.entry_kind(u32::MAX), None);
         for frontier in required {
             assert!(
                 plan.sites()

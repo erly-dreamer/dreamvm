@@ -432,10 +432,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
     fn source_kind(&self, ordinal: u32) -> Option<dreamvm_native_statepoint::TransactionSiteKind> {
         match self.return_kinds {
             Some(kinds) => kinds.get(ordinal as usize).copied().flatten(),
-            None => {
-                let site = self.plan.sites().get(ordinal as usize)?;
-                (self.plan.source_entry(site.source) == Some(ordinal)).then_some(site.kind)
-            }
+            None => self.plan.entry_kind(ordinal),
         }
     }
 
@@ -450,6 +447,15 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         let Some(kind) = self.source_kind(ordinal) else {
             return false;
         };
+        self.source_kind_qualifies_at(ordinal, ip, kind)
+    }
+
+    fn source_kind_qualifies_at(
+        &self,
+        ordinal: u32,
+        ip: usize,
+        kind: dreamvm_native_statepoint::TransactionSiteKind,
+    ) -> bool {
         if matches!(
             kind,
             dreamvm_native_statepoint::TransactionSiteKind::ConditionalCatchEnd
@@ -866,15 +872,20 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             .get(ordinal as usize)
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
         let ip = site.source.offset.index();
-        let cold_exit = self.source_kind(ordinal).is_none()
-            || matches!(
-                self.source_kind(ordinal),
-                Some(dreamvm_native_statepoint::TransactionSiteKind::ColdExit)
-            );
+        let kind = self.source_kind(ordinal);
+        let cold_exit = kind.is_none_or(|kind| {
+            matches!(
+                kind,
+                dreamvm_native_statepoint::TransactionSiteKind::ColdExit
+            )
+        });
         let original_source = self.owner.same_owner(self.dispatcher.cur_module.owner())
             && site.source.function.module == self.dispatcher.cur_module.semantic_identity()
             && site.source.function == self.plan.execution().source;
-        if !original_source || (!cold_exit && !self.source_qualifies_at(ordinal, ip)) {
+        if !original_source
+            || (!cold_exit
+                && !kind.is_some_and(|kind| self.source_kind_qualifies_at(ordinal, ip, kind)))
+        {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
         self.dispatcher.process.ip = ip;
