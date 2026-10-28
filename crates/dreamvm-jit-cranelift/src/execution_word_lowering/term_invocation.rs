@@ -432,6 +432,7 @@ extern "C" fn transaction_operation<'outer, 'scope, 'dispatch, 'ctx, 'term_scope
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         #[cfg(test)]
         if phase == Phase::ExecuteFrontier {
+            transaction_observation::panic_at_frontier(code.plan.fingerprint(), frontier);
             transaction_observation::pause_at_frontier(code.plan.fingerprint(), frontier);
         }
         if runtime.code_epoch.load(Ordering::Acquire) != runtime.expected_epoch
@@ -685,12 +686,34 @@ pub(crate) mod transaction_observation {
         arrived: std::sync::mpsc::SyncSender<()>,
         updated: std::sync::mpsc::Receiver<Result<(), String>>,
     }
+    struct FrontierPanic {
+        plan: [u8; 32],
+        ordinal: u32,
+        payload: Box<dyn core::any::Any + Send>,
+    }
     thread_local! {
         static REFUSE_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static COUNTS: RefCell<BTreeMap<[u8; 32], Counts>> = const { RefCell::new(BTreeMap::new()) };
         static COMPLETED_ENTRIES: RefCell<BTreeMap<([u8; 32], u32), u64>> = const { RefCell::new(BTreeMap::new()) };
         static SCHEDULED_ENTRIES: RefCell<BTreeMap<([u8; 32], u32), u64>> = const { RefCell::new(BTreeMap::new()) };
         static FRONTIER_PAUSE: RefCell<Option<FrontierPause>> = const { RefCell::new(None) };
+        static FRONTIER_PANIC: RefCell<Option<FrontierPanic>> = const { RefCell::new(None) };
+    }
+    pub(crate) fn panic_on_frontier(plan: [u8; 32], ordinal: u32, payload: Box<dyn core::any::Any + Send>) {
+        FRONTIER_PANIC.with(|slot| *slot.borrow_mut() = Some(FrontierPanic { plan, ordinal, payload }));
+    }
+    pub(super) fn panic_at_frontier(plan: &[u8; 32], ordinal: u32) {
+        let panic = FRONTIER_PANIC.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().is_some_and(|panic| &panic.plan == plan && panic.ordinal == ordinal) {
+                slot.take()
+            } else {
+                None
+            }
+        });
+        if let Some(panic) = panic {
+            std::panic::resume_unwind(panic.payload);
+        }
     }
     pub(crate) fn pause_on_frontier(plan: [u8; 32], ordinal: u32, arrived: std::sync::mpsc::SyncSender<()>, updated: std::sync::mpsc::Receiver<Result<(), String>>) {
         FRONTIER_PAUSE.with(|slot| *slot.borrow_mut() = Some(FrontierPause { plan, ordinal, arrived, updated }));
