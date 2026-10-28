@@ -941,6 +941,10 @@ fn unchanged_message_outputs(
 // packed start shapes and allocation words accumulated as it is created. The
 // walk validates every object it reads with the same coordinate and extent
 // checks the detach trace makes, and refuses before any destination write.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the copy retains its source, limits and work receipt"
+)]
 fn expand_message_graph(
     source: &LiveB5Source<'_>,
     reader: &RegionSetTermReadLoan<'_>,
@@ -1507,6 +1511,10 @@ fn expand_message_graph(
 impl RegionSetOwner {
     /// Prepare a fitting message copy within its original owner.
     #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the lexical copy retains its placement and work receipt"
+    )]
     pub fn with_prepared_same_owner_message_copy<R>(
         &mut self,
         lease: &SchedulerTermLease,
@@ -1540,7 +1548,6 @@ impl RegionSetOwner {
                 } => (stage, words, outputs),
                 ScalarTupleCopyPreparation::Miss => return Ok(callback(None)),
                 ScalarTupleCopyPreparation::OtherGraph => {
-                    drop(source);
                     return self.with_prepared_same_owner_message_conversion_inner(
                         lease,
                         root,
@@ -2139,6 +2146,10 @@ impl RegionSetOwner {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "conversion and send share the original copy preparation"
+    )]
     fn with_prepared_same_owner_message_conversion_inner<R>(
         &mut self,
         lease: &SchedulerTermLease,

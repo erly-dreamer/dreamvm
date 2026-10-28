@@ -733,6 +733,10 @@ impl ProcessTermScope<'_> {
 
     /// Prepare a fitting send within the original process heap.
     #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the copy retains its placement and work receipt"
+    )]
     pub fn with_prepared_same_owner_message_copy<R>(
         &mut self,
         lease: &SchedulerTermLease,
