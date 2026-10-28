@@ -617,7 +617,10 @@ enum ColdEntryPolicy {
 }
 #[cfg(feature = "execution-word-jit")]
 struct ColdEntryObservation {
-    #[cfg(feature = "scoped-term-control-jit")]
+    #[cfg(any(
+        feature = "scoped-term-control-jit",
+        feature = "scoped-transaction-jit"
+    ))]
     product: dreamvm_native_code::NativeExecutionProduct,
     generation: dreamvm_code_server::CallableGenerationObserver,
     source: RawBeamSha256,
@@ -629,11 +632,17 @@ struct ColdEntryObservation {
 #[cfg(feature = "execution-word-jit")]
 impl ColdEntryObservation {
     fn product(&self) -> dreamvm_native_code::NativeExecutionProduct {
-        #[cfg(feature = "scoped-term-control-jit")]
+        #[cfg(any(
+            feature = "scoped-term-control-jit",
+            feature = "scoped-transaction-jit"
+        ))]
         {
             self.product
         }
-        #[cfg(not(feature = "scoped-term-control-jit"))]
+        #[cfg(not(any(
+            feature = "scoped-term-control-jit",
+            feature = "scoped-transaction-jit"
+        )))]
         {
             crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT
         }
@@ -2423,6 +2432,49 @@ impl NativeCodeService {
     }
 
     #[cfg(feature = "scoped-transaction-jit")]
+    fn transaction_entry_ready(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+    ) -> bool {
+        let module = callable.module().module();
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            return false;
+        };
+        let state = lock(&self.inner.state);
+        if state.lifecycle != ServiceLifecycle::Open {
+            return false;
+        }
+        let Some(index) = state.find_product_head(
+            source,
+            entry_ip,
+            arity,
+            dreamvm_native_code::NativeExecutionProduct::ScopedTransactionAbi35,
+        ) else {
+            return false;
+        };
+        let EntryState::Owned { product, .. } = &state.entry(index).state else {
+            return false;
+        };
+        let Some(StoredArtifact::Production(artifact)) = &product.artifact else {
+            return false;
+        };
+        let (Some((plan, costs)), Some(text)) =
+            (artifact.transaction_packet(), artifact.text.as_ref())
+        else {
+            return false;
+        };
+        let Some(head) = module.function_at_ip(entry_ip) else {
+            return false;
+        };
+        head.arity == arity
+            && module.label_offsets.get(&head.entry) == Some(&entry_ip)
+            && plan.execution().source.entry == head.entry
+            && text.qualified_transaction_entry(plan, costs).is_some()
+    }
+
+    #[cfg(feature = "scoped-transaction-jit")]
     fn request_transaction_head(
         &self,
         module: &DreamModule,
@@ -2639,7 +2691,10 @@ impl NativeCodeService {
                 ColdEntryPolicy::Pending
             );
             let source_status = if pending {
-                #[cfg(feature = "scoped-term-control-jit")]
+                #[cfg(any(
+                    feature = "scoped-term-control-jit",
+                    feature = "scoped-transaction-jit"
+                ))]
                 let source_slot = match product {
                     crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT => {
                         state
@@ -2656,10 +2711,15 @@ impl NativeCodeService {
                             None
                         }
                     }
-                    dreamvm_native_code::NativeExecutionProduct::LegacyOwningAbi12
-                    | dreamvm_native_code::NativeExecutionProduct::ScopedTransactionAbi35 => None,
+                    dreamvm_native_code::NativeExecutionProduct::ScopedTransactionAbi35 => {
+                        state.find_product_head(source, entry_ip, arity, product)
+                    }
+                    dreamvm_native_code::NativeExecutionProduct::LegacyOwningAbi12 => None,
                 };
-                #[cfg(not(feature = "scoped-term-control-jit"))]
+                #[cfg(not(any(
+                    feature = "scoped-term-control-jit",
+                    feature = "scoped-transaction-jit"
+                )))]
                 let source_slot = state
                     .find_integer_head(source, entry_ip, arity)
                     .or_else(|| state.find_entry(source));
@@ -2701,7 +2761,10 @@ impl NativeCodeService {
             cold_product_range(&state.cold_entries, source, entry_ip, arity, product).end;
         state.cold_entries[insertion..=live].rotate_right(1);
         state.cold_entries[insertion] = Some(ColdEntryObservation {
-            #[cfg(feature = "scoped-term-control-jit")]
+            #[cfg(any(
+                feature = "scoped-term-control-jit",
+                feature = "scoped-transaction-jit"
+            ))]
             product,
             generation: callable.observe(),
             source,
