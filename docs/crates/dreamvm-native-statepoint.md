@@ -89,6 +89,30 @@ member or offset. It grants no liveness exclusion, runtime root loan, native
 entry or persistent identity. The independent current-frame join must still
 verify actual stores, reloads and the exact paid reduction phase.
 
+## Scoped transaction source planning
+
+The transaction plan owns the original compiler execution IR, exact source
+ordinals, frame and initialization facts, typed canonical frontiers and
+ordered transfer prefixes. Prefix boundaries and predecessor counts are
+derived once. Scalar interval proofs retain original operands, destination,
+success action and ordered suffix; the JIT separately qualifies the BIF
+operator and canonical runtime cost. Logical X clobber is not permission to
+clear physical registers.
+
+A normal-return proof starts at an exact CallReturn action and stops at
+exceptional or later-call boundaries. Conditional CatchEnd admission requires
+that origin, the original live caught-exception guard and canonical frame
+qualification. It does not treat NON_VALUE as an initialized term. Proofs
+reuse an exact compiler binding and report their retained heap capacity for
+artifact accounting. Transaction encoding has a separate domain; integer and
+ABI 3.0 admission and encoding retain their existing contracts.
+
+Real client, server-loop, callback, handler and scalar fixture controls
+qualify this source component. The [S4 transaction contract](../design/s4-native-frames-and-links.md#scoped-transaction-implementation)
+still requires joined emission, runtime publication, lifetime and ordinary
+release qualification. A source plan grants no generated entry or effect
+authority.
+
 ## Integer recursion parked-parent component
 
 The actual integer recursion compiler now joins its emitted two-word parent
