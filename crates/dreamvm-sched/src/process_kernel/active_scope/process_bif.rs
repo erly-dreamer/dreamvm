@@ -1894,6 +1894,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
                     retained_pins,
                 },
+                Some(dreamvm_process::SelectedProcessBifEffect::DistSpawnAbandon(reference)),
+            ) if atom.as_str() == "true" && retained_pins.is_empty() => {
+                return self.settle_running_selected_dist_spawn_abandon(
+                    task,
+                    heap_scope,
+                    call,
+                    reference,
+                    atom,
+                    retained_pins,
+                );
+            }
+            (
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                    retained_pins,
+                },
                 Some(dreamvm_process::SelectedProcessBifEffect::ProcessInfo {
                     target,
                     request,
@@ -3331,8 +3347,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 // OTP's accepted process_info trap schedules before dispatching
                 // await_result's body. The ordered SaveEnd marker must reach
                 // its Inbox before that helper can scan the old inner prefix.
-                Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield {
+                Ok(RunningSelectedProcessBifSettlement::Service {
                     resume_ip: task.interp.ip,
+                    retire_sources: true,
                 })
             }
             Ok(Commit::Rejected(_)) => {
@@ -3392,6 +3409,139 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task.interp
             .finish_direct_process_bif_return_atom(heap_scope, call, &atom)?;
         Ok(RunningSelectedProcessBifSettlement::Continue)
+    }
+
+    fn settle_running_selected_dist_spawn_abandon(
+        &mut self,
+        task: &mut crate::Task,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        reference: dreamvm_term::Ref,
+        placeholder: erly_symbols::Atom,
+        retained_pins: Vec<Option<dreamvm_term::RegionSetPinnedTerm>>,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use dreamvm_interp::{ResidentStatelessBifInvocation, ResidentStatelessBifStagedTerminal};
+        let requester = self.process().pid.clone();
+        let exists = reference
+            .local_parts(self.context.state.identity_domain())
+            .is_some()
+            && self
+                .process()
+                .rare_opt()
+                .is_some_and(|rare| rare.dist_spawn_reply_state.get(&reference).is_some());
+        let result_atom =
+            self.context
+                .state
+                .atom_table()
+                .intern(if exists { "true" } else { "false" });
+        let mut call = Some(call);
+        let mut reference = Some(reference);
+        let retry = |task: &mut crate::Task,
+                     call: &mut Option<dreamvm_interp::ResidentProcessBifCall>,
+                     reference: &mut Option<dreamvm_term::Ref>| {
+            task.interp.restore_process_bif_completion(
+                call.take()
+                    .expect("the original call remains before publication"),
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(placeholder),
+                    retained_pins,
+                },
+                Some(dreamvm_process::SelectedProcessBifEffect::DistSpawnAbandon(
+                    reference
+                        .take()
+                        .expect("the original reference remains before publication"),
+                )),
+            );
+            RunningSelectedProcessBifSettlement::Service {
+                resume_ip: task.interp.ip,
+                retire_sources: false,
+            }
+        };
+        let Ok(result_atom) = result_atom else {
+            return Ok(retry(task, &mut call, &mut reference));
+        };
+        if task
+            .interp
+            .prepare_direct_process_bif_return_atom(
+                heap_scope,
+                call.as_ref().expect("original call"),
+                &result_atom,
+            )
+            .is_err()
+        {
+            return Ok(retry(task, &mut call, &mut reference));
+        }
+        if !exists {
+            task.interp.finish_direct_process_bif_return_atom(
+                heap_scope,
+                call.take().expect("original call"),
+                &result_atom,
+            )?;
+            return Ok(RunningSelectedProcessBifSettlement::Continue);
+        }
+        let Ok(mut retirement) = self.context.state.prepare_dist_spawn_abandon_retirement(
+            &requester,
+            reference.as_ref().expect("original reference"),
+        ) else {
+            return Ok(retry(task, &mut call, &mut reference));
+        };
+        if task
+            .interp
+            .prepare_dist_spawn_abandon_retirement(call.as_ref().expect("original call"))
+            .is_err()
+        {
+            return Ok(retry(task, &mut call, &mut reference));
+        }
+        task.interp.retain_dist_spawn_abandon_retirement(
+            call.as_ref().expect("original call"),
+            retirement,
+        );
+        let context = &mut self.context;
+        let process = match &mut context.residents {
+            ResidentAccess::Current(resident) => resident.process_mut(),
+            ResidentAccess::Unleased(_) => unreachable!("an active BEAM scope owns its process"),
+        };
+        let committed = task.interp.with_dist_spawn_abandon_retirement(
+            call.as_ref().expect("original call"),
+            |interp, retirement| {
+                context.state.commit_selected_dist_spawn_abandon(
+                    process,
+                    reference.as_ref().expect("original reference"),
+                    retirement,
+                    |value| {
+                        assert!(value, "the prequalified reply remains present");
+                        interp
+                            .publish_prepared_direct_process_bif_atom(
+                                heap_scope,
+                                call.as_ref().expect("original call"),
+                                &result_atom,
+                            )
+                            .expect("the prequalified atom terminal remains valid");
+                        Ok::<(), std::convert::Infallible>(())
+                    },
+                )
+            },
+        );
+        match committed {
+            Err(_) => {
+                drop(task.interp.take_empty_dist_spawn_abandon_retirement(
+                    call.as_ref().expect("original call"),
+                ));
+                Ok(retry(task, &mut call, &mut reference))
+            }
+            Ok(Err(never)) => match never {},
+            Ok(Ok(true)) => {
+                task.interp
+                    .finish_published_direct_process_bif_call(call.take().expect("original call"))
+                    .expect("the prequalified call continuation remains valid");
+                Ok(RunningSelectedProcessBifSettlement::Service {
+                    resume_ip: task.interp.ip,
+                    retire_sources: true,
+                })
+            }
+            Ok(Ok(false)) => unreachable!("the selected reply remains under the resident lease"),
+        }
     }
 
     fn prepare_running_selected_process_bif_effect(
@@ -4125,6 +4275,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         relationship: None,
                     }),
                 }
+            }
+            dreamvm_process::SelectedProcessBifEffect::DistSpawnAbandon(_) => {
+                Err(ResidentStatelessBifFailure::Dispatch)
             }
             dreamvm_process::SelectedProcessBifEffect::DistSpawnRequest(ticket) => {
                 // The validated yielding pair is consumed before generic effect

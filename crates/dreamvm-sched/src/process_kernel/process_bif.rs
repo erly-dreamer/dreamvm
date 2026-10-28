@@ -345,6 +345,11 @@ pub(crate) enum RunningSelectedProcessBifSettlement {
         start: dreamvm_error::MailboxAwaitStart,
     },
     Yield,
+    /// Continue the same logical turn after a private service boundary.
+    Service {
+        resume_ip: usize,
+        retire_sources: bool,
+    },
     /// A synchronous rootless ProcessBIF terminal committed and must reach the
     /// ordinary yielded-slot epilogue before the process is re-enqueued.
     DirectProcessBifYield {

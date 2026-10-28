@@ -10274,6 +10274,21 @@ impl Scheduler {
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::Yield) => {
                                 finish_slot!(RunResult::Yielded(erl_pid));
                             }
+                            Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::Service {
+                                resume_ip, retire_sources,
+                            }) => {
+                                let stop = if retire_sources {
+                                    InterpError::ResidentSourceRetirementRequired { resume_ip }
+                                } else {
+                                    InterpError::Yielded { resume_ip }
+                                };
+                                break (
+                                    Err(stop),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::DirectProcessBifYield {
                                 resume_ip,
                             }) => {

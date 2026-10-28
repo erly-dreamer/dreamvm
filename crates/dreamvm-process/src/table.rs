@@ -1497,6 +1497,17 @@ struct DistSpawnAbandonSources {
 }
 
 impl DistSpawnAbandonRetirement {
+    /// Whether no source has been withdrawn into this admitted owner.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|sources| {
+            sources.reply.is_none()
+                && sources.requests.is_empty()
+                && sources.previous_cleanup.is_none()
+        })
+    }
+
     /// Retain the exact withdrawn reply state in the admitted seat.
     #[doc(hidden)]
     pub fn retain_reply(&mut self, reply: DistSpawnReplyState) {
@@ -1510,22 +1521,48 @@ impl DistSpawnAbandonRetirement {
     pub fn retire(self) -> std::thread::Result<()> {
         let mut first = None;
         for sources in self.0 {
-            retain_first_selected_incident(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(sources.reply))),
-                &mut first,
-            );
-            for request in sources.requests {
+            if let Some(reply) = sources.reply {
+                let DistSpawnReplyState {
+                    reply_tag,
+                    monitor_tag,
+                    ..
+                } = reply;
                 retain_first_selected_incident(
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(request))),
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reply_tag))),
+                    &mut first,
+                );
+                retain_first_selected_incident(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(monitor_tag))),
                     &mut first,
                 );
             }
-            retain_first_selected_incident(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    drop(sources.previous_cleanup)
-                })),
-                &mut first,
-            );
+            for request in sources.requests {
+                let PendingDistSpawnRequest {
+                    args,
+                    options,
+                    trace_token,
+                    ..
+                } = request;
+                retain_first_selected_incident(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(args))),
+                    &mut first,
+                );
+                retain_first_selected_incident(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(options))),
+                    &mut first,
+                );
+                retain_first_selected_incident(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(trace_token))),
+                    &mut first,
+                );
+            }
+            if let Some(cleanup) = sources.previous_cleanup {
+                let DistSpawnCleanupState { exit_reason, .. } = cleanup;
+                retain_first_selected_incident(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(exit_reason))),
+                    &mut first,
+                );
+            }
         }
         first.map_or(Ok(()), Err)
     }
@@ -19049,6 +19086,165 @@ mod selected_tests {
             drained_kinds(&mut outbox.state),
             ["link", "noproc", "link_exit", "demonitor"]
         );
+    }
+
+    #[test]
+    fn spawn_abandon_refusal_preserves_all_sources_and_fifo() {
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let reserved = table
+            .reserve_direct_process(crate::SpawnOpts::default())
+            .unwrap();
+        let requester = reserved.pid().clone();
+        reserved.publish(&mut table);
+        let wanted = table.state.mint_ref();
+        let survivor = table.state.mint_ref();
+        let peer = NodeName::parse("peer@host").unwrap();
+        assert!(table.record_dist_spawn_reply_state(
+            &requester,
+            wanted.clone(),
+            DistSpawnReplyState {
+                peer_node: peer.clone(),
+                connection_epoch: None,
+                reply_tag: OwnedTerm::portable_atom(Atom::known("spawn_reply")),
+                no_smsg: false,
+                no_emsg: false,
+                link: false,
+                monitor: false,
+                monitor_tag: None,
+            },
+        ));
+        for (reference, marker) in [
+            (&wanted, "first"),
+            (&survivor, "survivor"),
+            (&wanted, "second"),
+        ] {
+            table.state.queue_dist_spawn_request(selected_spawn_request(
+                peer.clone(),
+                requester.clone(),
+                reference.clone(),
+                marker,
+            ));
+        }
+        let key = table.packed_local_pid_key(&requester).unwrap();
+        let mut retirement = table
+            .state
+            .prepare_dist_spawn_abandon_retirement(&requester, &wanted)
+            .unwrap();
+        let process = table.processes.get_mut_by_key(key).unwrap();
+        let refused = table
+            .state
+            .commit_selected_dist_spawn_abandon(process, &wanted, &mut retirement, |_| {
+                Err("refused")
+            })
+            .unwrap();
+        assert_eq!(refused, Err("refused"));
+        assert!(table.has_dist_spawn_reply_state(&requester, &wanted));
+        assert_eq!(
+            table
+                .state
+                .pending_dist_spawn_requests
+                .iter()
+                .map(|entry| &entry.request_ref)
+                .collect::<Vec<_>>(),
+            vec![&wanted, &survivor, &wanted]
+        );
+        let process = table.processes.get_mut_by_key(key).unwrap();
+        let accepted = table
+            .state
+            .commit_selected_dist_spawn_abandon(process, &wanted, &mut retirement, |result| {
+                assert!(result);
+                Ok::<(), ()>(())
+            })
+            .unwrap()
+            .unwrap();
+        assert!(accepted);
+        assert!(!table.has_dist_spawn_reply_state(&requester, &wanted));
+        assert_eq!(
+            table
+                .state
+                .pending_dist_spawn_requests
+                .iter()
+                .map(|entry| &entry.request_ref)
+                .collect::<Vec<_>>(),
+            vec![&survivor]
+        );
+        let sources = retirement.0.first().unwrap();
+        assert_eq!(sources.requests.len(), 2);
+        assert!(
+            sources
+                .requests
+                .iter()
+                .all(|entry| entry.request_ref == wanted)
+        );
+        retirement.retire().unwrap();
+    }
+
+    #[test]
+    fn sent_link_request_moves_from_reply_owner_to_late_cleanup() {
+        let mut table =
+            crate::ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
+        let reserved = table
+            .reserve_direct_process(crate::SpawnOpts::default())
+            .expect("requester reserves a resident seat");
+        let requester = reserved.pid().clone();
+        reserved.publish(&mut table);
+        let request_ref = table
+            .identity_domain()
+            .mint_ref([19, 0, 0])
+            .expect("request reference is local");
+        let unknown_ref = table
+            .identity_domain()
+            .mint_ref([20, 0, 0])
+            .expect("unknown reference is local");
+        let peer_node = erly_symbols::NodeName::parse("peer@host").expect("peer name");
+        // A sent request retains the exact original physical connection epoch.
+        let connection = table
+            .identity_domain()
+            .prepare_node_entry(peer_node.as_atom().clone())
+            .expect("peer node entry")
+            .commit_pending()
+            .publish_connection(1, dreamvm_term::VmNodeVisibility::Visible)
+            .expect("peer connection");
+        assert!(table.record_dist_spawn_reply_state(
+            &requester,
+            request_ref.clone(),
+            crate::DistSpawnReplyState {
+                peer_node,
+                connection_epoch: Some(connection.epoch()),
+                reply_tag: dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                    "spawn_reply",
+                )),
+                no_smsg: false,
+                no_emsg: false,
+                link: true,
+                monitor: false,
+                monitor_tag: None,
+            },
+        ));
+
+        let key = table.packed_local_pid_key(&requester).unwrap();
+        for (reference, expected) in [
+            (&unknown_ref, false),
+            (&request_ref, true),
+            (&request_ref, false),
+        ] {
+            let mut retirement = table
+                .state
+                .prepare_dist_spawn_abandon_retirement(&requester, reference)
+                .unwrap();
+            let process = table.processes.get_mut_by_key(key).unwrap();
+            let result = table
+                .state
+                .commit_selected_dist_spawn_abandon(process, reference, &mut retirement, |_| {
+                    Ok::<(), ()>(())
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(result, expected);
+            retirement.retire().unwrap();
+        }
+        assert!(!table.has_dist_spawn_reply_state(&requester, &request_ref));
+        assert!(table.has_dist_spawn_cleanup(&requester, &request_ref));
     }
 
     #[test]
