@@ -21445,6 +21445,27 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         &mut self,
         request: SelectedSendRequest,
     ) -> Result<DispatchStep, InterpError> {
+        #[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
+        if let Some(function) = self.cur_module.function_at_ip(self.process.ip) {
+            let source = dreamvm_ir::InstructionSource {
+                function: dreamvm_ir::FunctionSourceIdentity {
+                    module: self.cur_module.semantic_identity(),
+                    entry: function.entry,
+                },
+                offset: dreamvm_ir::InstructionOffset::new(self.process.ip),
+            };
+            let force = FORCED_SELECTED_SEND_REQUEST.with(|seat| {
+                if seat.get() == Some((source, false)) {
+                    seat.set(Some((source, true)));
+                    true
+                } else {
+                    false
+                }
+            });
+            if force {
+                return Err(InterpError::SelectedSendRequested { request });
+            }
+        }
         let (target, priority) = {
             let holder = self.process.validate_selected_send_request(&request)?;
             // Ready send/3 holders have already validated and charged options.
@@ -24271,3 +24292,24 @@ dreamvm_resources::inventory::submit! {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
+std::thread_local! {
+    static FORCED_SELECTED_SEND_REQUEST: std::cell::Cell<Option<(dreamvm_ir::InstructionSource, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Force one exact real selected send through its original scheduler request.
+#[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
+#[doc(hidden)]
+pub fn with_forced_selected_send_request<R>(
+    source: dreamvm_ir::InstructionSource,
+    run: impl FnOnce() -> R,
+) -> (R, bool) {
+    struct Restore(Option<(dreamvm_ir::InstructionSource, bool)>);
+    impl Drop for Restore {
+        fn drop(&mut self) { FORCED_SELECTED_SEND_REQUEST.set(self.0); }
+    }
+    let _restore = Restore(FORCED_SELECTED_SEND_REQUEST.replace(Some((source, false))));
+    let result = run();
+    (result, FORCED_SELECTED_SEND_REQUEST.get() == Some((source, true)))
+}
