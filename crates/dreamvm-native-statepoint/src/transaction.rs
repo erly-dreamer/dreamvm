@@ -33,6 +33,12 @@ pub enum TransactionSiteKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 pub enum TransactionFrontier {
+    /// Original Label marker.
+    Label,
+    /// Original Line marker.
+    Line,
+    /// Original DebugLine marker.
+    DebugLine,
     /// Original Allocate operation.
     Allocate,
     /// Original AllocateHeap operation.
@@ -183,7 +189,7 @@ pub struct TransactionPlan {
     entry: u32,
     x_extent: usize,
     y_extent: usize,
-    predecessors: Vec<u8>,
+    prefix_ends: Vec<u32>,
     fingerprint: [u8; 32],
 }
 
@@ -242,37 +248,9 @@ impl TransactionPlan {
     /// source and each following source has one incoming CFG action. A join,
     /// branch, handler edge, frontier or cold source ends the prefix.
     pub fn pure_prefix(&self, ordinal: u32) -> Option<&[TransactionSite]> {
-        use dreamvm_ir::{ControlFlowEdgeKind, InstructionSubsite};
         let start = usize::try_from(ordinal).ok()?;
-        let first = self.sites.get(start)?;
-        if first.kind != TransactionSiteKind::PureTransfer {
-            return None;
-        }
-        let mut end = start + 1;
-        while end < self.sites.len() {
-            let previous = &self.sites[end - 1];
-            let next = &self.sites[end];
-            if next.kind != TransactionSiteKind::PureTransfer {
-                break;
-            }
-            if self.predecessors[end] != 1 {
-                break;
-            }
-            let node = self.execution.instruction(previous.source.offset)?;
-            let [action] = node.actions() else {
-                break;
-            };
-            if !matches!(action.kind, ControlFlowEdgeKind::FallThrough)
-                || action.target.is_none_or(|target| {
-                    target.source() != next.source
-                        || target.subsite() != InstructionSubsite::Instruction
-                })
-            {
-                break;
-            }
-            end += 1;
-        }
-        Some(&self.sites[start..end])
+        let end = usize::try_from(*self.prefix_ends.get(start)?).ok()?;
+        (end > start).then(|| &self.sites[start..end])
     }
 
     /// Resolve only an exact source in this function's original directory.
@@ -426,6 +404,33 @@ pub fn prepare_transaction_plan(
     if sites.get(entry as usize).is_none() {
         return Err(TransactionPlanRejection::Semantic);
     }
+    let mut prefix_ends = Vec::new();
+    prefix_ends
+        .try_reserve_exact(sites.len())
+        .map_err(|_| TransactionPlanRejection::Storage)?;
+    prefix_ends.resize(sites.len(), 0u32);
+    for start in (0..sites.len()).rev() {
+        if sites[start].kind != TransactionSiteKind::PureTransfer {
+            continue;
+        }
+        let next = start + 1;
+        let mut end = next;
+        if next < sites.len() && predecessors[next] == 1 && prefix_ends[next] != 0 {
+            let node = execution
+                .instruction(sites[start].source.offset)
+                .ok_or(TransactionPlanRejection::Semantic)?;
+            if let [action] = node.actions()
+                && matches!(action.kind, dreamvm_ir::ControlFlowEdgeKind::FallThrough)
+                && action.target.is_some_and(|target| {
+                    target.source() == sites[next].source
+                        && target.subsite() == dreamvm_ir::InstructionSubsite::Instruction
+                })
+            {
+                end = prefix_ends[next] as usize;
+            }
+        }
+        prefix_ends[start] = u32::try_from(end).map_err(|_| TransactionPlanRejection::Storage)?;
+    }
     drop(binding);
     drop(initialization);
     use sha2::{Digest, Sha256};
@@ -465,7 +470,7 @@ pub fn prepare_transaction_plan(
         entry,
         x_extent,
         y_extent,
-        predecessors,
+        prefix_ends,
         fingerprint,
     })
 }
@@ -480,10 +485,10 @@ fn classify(instruction: &Instruction) -> TransactionSiteKind {
         }
         | Instruction::Swap { .. }
         | Instruction::InitYregs { .. } => K::PureTransfer,
-        Instruction::Label { .. }
-        | Instruction::Line { .. }
-        | Instruction::DebugLine { .. }
-        | Instruction::Jump { .. } => K::Control,
+        Instruction::Jump { .. } => K::Control,
+        Instruction::Label { .. } => K::Frontier(F::Label),
+        Instruction::Line { .. } => K::Frontier(F::Line),
+        Instruction::DebugLine { .. } => K::Frontier(F::DebugLine),
         Instruction::Bif2 { .. } | Instruction::GcBif2 { .. } => K::ArithmeticCandidate,
         Instruction::Allocate { .. } => K::Frontier(F::Allocate),
         Instruction::AllocateHeap { .. } => K::Frontier(F::AllocateHeap),
@@ -553,7 +558,10 @@ mod tests {
     use super::*;
 
     fn lower_fixture(name: &str) -> DreamModule {
-        let bifs = dreamvm_bif_erlang::BifTable::new();
+        let _ = dreamvm_bif_erlang::process::selected_process_bif_link_anchor();
+        let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+        let mut bifs = dreamvm_bif_erlang::BifTable::new();
+        bifs.extend_process_bif_resolver();
         let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("committed BEAM fixture");
         dreamvm_ir::lower(&beam, &bifs).expect("validated fixture lowers")
@@ -610,13 +618,46 @@ mod tests {
     }
 
     #[test]
-    fn real_client_server_and_callback_have_source_bound_plans() {
-        let callback = lower_fixture("native_gen_server_transaction");
-        check_function(&callback, "handle_call", 3);
-        let gen_module = lower_fixture("otp/gen");
-        check_function(&gen_module, "do_call", 4);
-        let server = lower_fixture("otp/gen_server");
-        check_function(&server, "decode_msg", 6);
-        check_function(&server, "handle_msg", 3);
+    fn real_callback_source_plan() {
+        check_function(
+            &lower_fixture("native_gen_server_transaction"),
+            "handle_call",
+            3,
+        );
+    }
+
+    #[test]
+    fn real_gen_client_source_plan() {
+        check_function(&lower_fixture("otp/gen"), "do_call", 4);
+    }
+
+    #[test]
+    fn real_gen_server_client_handler_source_plan() {
+        check_function(&lower_fixture("otp/gen_server"), "call", 2);
+    }
+
+    #[test]
+    fn real_gen_server_loop_source_plan() {
+        check_function(&lower_fixture("otp/gen_server"), "loop", 5);
+    }
+
+    #[test]
+    fn real_gen_server_fun_handler_source_plan() {
+        check_function(&lower_fixture("otp/gen_server"), "try_handle_call", 4);
+    }
+
+    #[test]
+    fn real_gen_server_decode_source_plan() {
+        check_function(&lower_fixture("otp/gen_server"), "decode_msg", 6);
+    }
+
+    #[test]
+    fn real_gen_server_handle_source_plan() {
+        check_function(&lower_fixture("otp/gen_server"), "handle_msg", 3);
+    }
+
+    #[test]
+    fn real_counter_callback_source_plan() {
+        check_function(&lower_fixture("g1_counter"), "handle_call", 3);
     }
 }
