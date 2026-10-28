@@ -313,7 +313,7 @@ pub(crate) fn emit_term_entry_adapter(
 }
 
 // All header coordinates originate in the single owning ABI types.
-fn check_header(
+pub(super) fn check_header(
     builder: &mut FunctionBuilder<'_>,
     address: Value,
     kind: AbiKind,

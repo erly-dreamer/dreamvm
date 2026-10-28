@@ -144,3 +144,164 @@ pub(crate) fn transaction_provider_layout_fingerprint() -> dreamvm_native_code::
     digest.update(b"two-i64-inputs;one-i64-result;i32-reductions;u32-steps-and-masks\0");
     dreamvm_native_code::Fingerprint::new(digest.finalize().into())
 }
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum TransactionEntryAdapterError {
+    #[error("transaction entry requires a closed SystemV body on the selected target")]
+    UnsupportedSignature,
+    #[error(transparent)]
+    Module(#[from] cranelift_module::ModuleError),
+}
+
+/// Emit the closed three-context entry after validating the actual ABI prefixes.
+pub(crate) fn emit_transaction_entry_adapter(
+    object: &mut cranelift_object::ObjectModule,
+    body: cranelift_module::FuncId,
+    name: &str,
+) -> Result<(cranelift_codegen::Context, cranelift_module::FuncId), TransactionEntryAdapterError> {
+    use cranelift_codegen::ir::{
+        AbiParam, InstBuilder, MemFlagsData,
+        condcodes::IntCC,
+        types::{I32, I64},
+    };
+    use cranelift_codegen::isa::CallConv;
+    use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+    use cranelift_module::{Linkage, Module};
+    let declaration = object.declarations().get_function_decl(body);
+    if object.target_config().pointer_type() != I64
+        || declaration.signature.call_conv != CallConv::SystemV
+        || declaration.signature.params
+            != [
+                AbiParam::new(I64),
+                AbiParam::new(I64),
+                AbiParam::new(I64),
+                AbiParam::new(I64),
+                AbiParam::new(I32),
+            ]
+        || declaration.signature.returns != [AbiParam::new(I32)]
+        || declaration.linkage != Linkage::Local
+        || object.isa().endianness() != cranelift_codegen::ir::Endianness::Little
+    {
+        return Err(TransactionEntryAdapterError::UnsupportedSignature);
+    }
+    let mut context = object.make_context();
+    context.func.signature.call_conv = CallConv::SystemV;
+    context
+        .func
+        .signature
+        .params
+        .extend([AbiParam::new(I64); 3]);
+    context.func.signature.returns.push(AbiParam::new(I32));
+    let function = object.declare_function(name, Linkage::Export, &context.func.signature)?;
+    let body_ref = object.declare_func_in_func(body, &mut context.func);
+    let mut frontend = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut context.func, &mut frontend);
+    let entry = builder.create_block();
+    let headers = builder.create_block();
+    let load = builder.create_block();
+    let call = builder.create_block();
+    let refused = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    let runtime = builder.block_params(entry)[0];
+    let code = builder.block_params(entry)[1];
+    let frame = builder.block_params(entry)[2];
+    let mut present = builder.ins().icmp_imm(IntCC::NotEqual, runtime, 0);
+    for address in [code, frame] {
+        let next = builder.ins().icmp_imm(IntCC::NotEqual, address, 0);
+        present = builder.ins().band(present, next);
+    }
+    builder.ins().brif(present, headers, &[], refused, &[]);
+    builder.switch_to_block(headers);
+    let requirements = transaction_provider_requirements();
+    let mut valid = super::term_entry_adapter::check_header(
+        &mut builder,
+        runtime,
+        AbiKind::RUNTIME_CTX,
+        AbiVersion::new(3, 5),
+        requirements.runtime_ctx().minimum_layout,
+    );
+    for (address, kind, layout) in [
+        (
+            code,
+            AbiKind::CODE_CTX,
+            requirements.code_ctx().minimum_layout,
+        ),
+        (
+            frame,
+            AbiKind::NATIVE_FRAME,
+            requirements.native_frame().minimum_layout,
+        ),
+    ] {
+        let next = super::term_entry_adapter::check_header(
+            &mut builder,
+            address,
+            kind,
+            AbiVersion::new(3, 5),
+            layout,
+        );
+        valid = builder.ins().band(valid, next);
+    }
+    builder.ins().brif(valid, load, &[], refused, &[]);
+    builder.switch_to_block(load);
+    let operation = builder.ins().load(
+        I64,
+        MemFlagsData::new(),
+        runtime,
+        offset_of!(TransactionRuntimePrefix<'static>, operation) as i32,
+    );
+    let epoch = builder.ins().load(
+        I64,
+        MemFlagsData::new(),
+        runtime,
+        offset_of!(TransactionRuntimePrefix<'static>, code_epoch) as i32,
+    );
+    let trace = builder.ins().load(
+        I64,
+        MemFlagsData::new(),
+        runtime,
+        offset_of!(TransactionRuntimePrefix<'static>, trace_generation) as i32,
+    );
+    let debugger = builder.ins().load(
+        I64,
+        MemFlagsData::new(),
+        runtime,
+        offset_of!(TransactionRuntimePrefix<'static>, debugger_attached) as i32,
+    );
+    let plan = builder.ins().load(
+        I64,
+        MemFlagsData::new(),
+        code,
+        offset_of!(TransactionCodePrefix<'static>, plan) as i32,
+    );
+    let lender = builder.ins().load(
+        I64,
+        MemFlagsData::new(),
+        frame,
+        offset_of!(ConcreteFrame, lender) as i32,
+    );
+    let ordinal = builder.ins().load(
+        I32,
+        MemFlagsData::new(),
+        frame,
+        offset_of!(ConcreteFrame, source_ordinal) as i32,
+    );
+    let mut present = builder.ins().icmp_imm(IntCC::NotEqual, operation, 0);
+    for address in [epoch, trace, debugger, plan, lender] {
+        let next = builder.ins().icmp_imm(IntCC::NotEqual, address, 0);
+        present = builder.ins().band(present, next);
+    }
+    builder.ins().brif(present, call, &[], refused, &[]);
+    builder.switch_to_block(call);
+    let call = builder
+        .ins()
+        .call(body_ref, &[runtime, code, frame, operation, ordinal]);
+    let result = builder.inst_results(call)[0];
+    builder.ins().return_(&[result]);
+    builder.switch_to_block(refused);
+    let result = builder.ins().iconst(I32, 7);
+    builder.ins().return_(&[result]);
+    builder.seal_all_blocks();
+    builder.finalize();
+    Ok((context, function))
+}
