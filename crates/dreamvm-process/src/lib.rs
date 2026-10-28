@@ -449,10 +449,10 @@ pub use dist_signal::{DistOutboxClaim, DistSignal, DistSignalSeq, Stamped};
 #[doc(hidden)]
 pub use table::remove_process_halted;
 pub use table::{
-    BadSpawnOpt, DistExitTarget, DistMonitorTarget, DistSendTarget, DistSpawnCleanupRegistry,
-    DistSpawnCleanupState, DistSpawnLinkOutcome, DistSpawnOptions, DistSpawnReplyAction,
-    DistSpawnReplyInput, DistSpawnReplyOutcome, DistSpawnReplyResult, DistSpawnReplyState,
-    LocalPidKey, NameRegError, NameRegistrationFailure, OffVmRemoteAction,
+    BadSpawnOpt, DistExitTarget, DistMonitorTarget, DistSendTarget, DistSpawnAbandonRetirement,
+    DistSpawnCleanupRegistry, DistSpawnCleanupState, DistSpawnLinkOutcome, DistSpawnOptions,
+    DistSpawnReplyAction, DistSpawnReplyInput, DistSpawnReplyOutcome, DistSpawnReplyResult,
+    DistSpawnReplyState, LocalPidKey, NameRegError, NameRegistrationFailure, OffVmRemoteAction,
     OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistExit, PendingDistLink,
     PendingDistLinkExit, PendingDistMonitor, PendingDistNameMonitorBind,
     PendingDistRelationshipNoproc, PendingDistSpawnLink, PendingDistSpawnMonitor,

@@ -1484,6 +1484,45 @@ pub struct PendingDistSpawnRequest {
     pub trace_token: Option<crate::OwnedSeqTraceToken>,
 }
 
+/// Detached sources withdrawn by one selected spawn abandonment.
+///
+/// Its preadmitted backing survives until the resident lease has ended.
+#[doc(hidden)]
+pub struct DistSpawnAbandonRetirement(Vec<DistSpawnAbandonSources>);
+
+struct DistSpawnAbandonSources {
+    reply: Option<DistSpawnReplyState>,
+    requests: Vec<PendingDistSpawnRequest>,
+    previous_cleanup: Option<DistSpawnCleanupState>,
+}
+
+impl DistSpawnAbandonRetirement {
+    /// Retire every original source while containing the first incident.
+    #[doc(hidden)]
+    pub fn retire(self) -> std::thread::Result<()> {
+        let mut first = None;
+        for sources in self.0 {
+            retain_first_selected_incident(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(sources.reply))),
+                &mut first,
+            );
+            for request in sources.requests {
+                retain_first_selected_incident(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(request))),
+                    &mut first,
+                );
+            }
+            retain_first_selected_incident(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop(sources.previous_cleanup)
+                })),
+                &mut first,
+            );
+        }
+        first.map_or(Ok(()), Err)
+    }
+}
+
 impl PendingDistSpawnRequest {
     /// This pending request owns detached arguments and has no process-GC roots.
     /// Exhaustive destructure matches the pending-send proof and preserves the
@@ -11420,6 +11459,54 @@ impl ProcessState {
         self.pending_dist_spawn_requests
             .retain(|request| request.request_ref != *request_ref || request.from != *requester);
         self.pending_dist_spawn_requests.len() != before
+    }
+
+    /// Preadmit custody for every queued request matching an abandonment.
+    #[doc(hidden)]
+    pub fn prepare_dist_spawn_abandon_retirement(
+        &self,
+        requester: &Pid,
+        request_ref: &DreamRef,
+    ) -> Result<DistSpawnAbandonRetirement, std::collections::TryReserveError> {
+        let count = self
+            .pending_dist_spawn_requests
+            .iter()
+            .filter(|request| request.from == *requester && request.request_ref == *request_ref)
+            .count();
+        let mut requests = Vec::new();
+        requests.try_reserve_exact(count)?;
+        let mut sources = Vec::new();
+        sources.try_reserve_exact(1)?;
+        sources.push(DistSpawnAbandonSources {
+            reply: None,
+            requests,
+            previous_cleanup: None,
+        });
+        Ok(DistSpawnAbandonRetirement(sources))
+    }
+
+    /// Withdraw all matching queued requests into their preadmitted owner.
+    #[doc(hidden)]
+    pub fn withdraw_dist_spawn_abandon_requests(
+        &mut self,
+        requester: &Pid,
+        request_ref: &DreamRef,
+        retirement: &mut DistSpawnAbandonRetirement,
+    ) -> bool {
+        let sources = retirement.0.first_mut().expect("one admitted abandonment");
+        let mut index = 0;
+        while index < self.pending_dist_spawn_requests.len() {
+            let request = &self.pending_dist_spawn_requests[index];
+            if request.from == *requester && request.request_ref == *request_ref {
+                assert!(sources.requests.len() < sources.requests.capacity());
+                sources
+                    .requests
+                    .push(self.pending_dist_spawn_requests.remove(index).into_entry());
+            } else {
+                index += 1;
+            }
+        }
+        !sources.requests.is_empty()
     }
 
     /// Withdraw one exact selected spawn request after its peer disconnects.
