@@ -301,6 +301,10 @@ name = "trace_matchspec_oracle"
 required-features = ["test-observability"]
 
 [[test]]
+name = "fiber_send_reset"
+required-features = ["test-observability"]
+
+[[test]]
 name = "fiber_effects"
 required-features = ["test-observability"]
 

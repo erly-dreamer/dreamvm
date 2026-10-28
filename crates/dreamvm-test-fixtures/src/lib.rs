@@ -274,6 +274,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "native_sys_service",
     "net_kernel_value_probe",
     "node_eval_probe",
+    "fiber_send_reset",
     // Live two-node host-call probe. The bytecode supplies process-context BIF
     // calls that cannot be invoked directly through the off-VM eval facade.
     "remote_call_probe_helper",
