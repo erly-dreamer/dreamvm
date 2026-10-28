@@ -110,6 +110,17 @@ impl Dispatcher<'_, '_, '_> {
     /// Preserve a completed scheduler-owned source through this dispatch prologue.
     #[doc(hidden)]
     pub fn prepare_completed_transaction_source(&mut self, source: dreamvm_ir::InstructionSource) {
+        #[cfg(feature = "test-observability")]
+        if std::env::var_os("DREAM_TRANSACTION_SEND_DIAGNOSTIC").is_some() {
+            eprintln!(
+                "prepare completed: source={source:?} ip={} owner={:?} function={:?}",
+                self.process.ip,
+                self.cur_module.semantic_identity(),
+                self.cur_module
+                    .function_at_ip(self.process.ip)
+                    .map(|function| function.entry)
+            );
+        }
         if source.offset.index() == self.process.ip
             && source.function.module == self.cur_module.semantic_identity()
             && self
