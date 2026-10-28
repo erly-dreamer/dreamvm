@@ -439,7 +439,7 @@ fn bind_requested_transaction(
     let (plan, costs, _) = binding.transaction_parts()?;
     let target = plan.ordinal(source)?;
     match request.origin() {
-        dreamvm_interp::NativeTransactionEntryOrigin::InitialHead => {
+        dreamvm_interp::NativeTransactionEntryOrigin::InitialHead { .. } => {
             if target != plan.entry() || plan.source_entry(source) != Some(target) {
                 return None;
             }
@@ -573,18 +573,18 @@ impl SelectedNativeExecutor for Executor {
     fn enter_transaction_in_scope(
         &self,
         mut scope: SelectedNativeRunScope<'_, '_, '_, '_>,
-        request: dreamvm_interp::NativeTransactionEntryRequest,
+        request: &dreamvm_interp::NativeTransactionEntryRequest,
     ) -> Option<SelectedNativeScopedRunResult> {
         let service = self.service.upgrade()?;
         let binding = scope
-            .with_native_transaction_binding(&request, |callable, server, bifs| {
-                bind_requested_transaction(&service, server, bifs, callable, &request)
+            .with_native_transaction_binding(request, |callable, server, bifs| {
+                bind_requested_transaction(&service, server, bifs, callable, request)
             })
             .flatten()?;
         let (plan, costs, operations) = binding.transaction_parts()?;
         let ordinal = plan.ordinal(request.source()?)?;
         let certificate = match request.origin() {
-            dreamvm_interp::NativeTransactionEntryOrigin::InitialHead => None,
+            dreamvm_interp::NativeTransactionEntryOrigin::InitialHead { .. } => None,
             dreamvm_interp::NativeTransactionEntryOrigin::Returning { call_ip } => {
                 let source = plan
                     .execution()
@@ -597,7 +597,7 @@ impl SelectedNativeExecutor for Executor {
         let epoch = scope.observed_code_epoch();
         let result = scope
             .with_native_transaction_entry(
-                &request,
+                request,
                 plan,
                 operations,
                 costs.scalar_certificates(),
