@@ -261,6 +261,18 @@ That move deoptimizes immediately, adding admission and publication without
 native work. Other wrappers remain eligible because a projected callee can
 perform arithmetic in the same native invocation.
 
+The ignored `default_policy_native_transaction_census` test runs the real
+ring, gen_server and integer-control fixtures through the selected factory
+and scheduler without forced artifacts or changed cold thresholds. Its
+minimal test-runtime identity differs from the CLI bundle. Source-wide
+policy checks and invocation counts, exact-head cold/readiness snapshots and
+the selected interpreter callsite are distinct observations. Compiler
+completion is asynchronous, so final snapshots are momentary. Run it with
+`cargo test --locked --no-fail-fast -p dreamvm-jit-cranelift --lib --features test-observability
+default_policy_native_transaction_census -- --ignored --nocapture
+--test-threads=1`. This diagnostic establishes neither release timing nor
+complete transaction coverage.
+
 ADR 0054 selects the scoped term-control product and its distinct ABI 3.0.
 Its prepared producer emits a closed entry, clause body and operation thunk
 from the native-statepoint owner's exact tuple/map and bounded loop plans.
