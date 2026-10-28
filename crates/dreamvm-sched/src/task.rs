@@ -1383,7 +1383,9 @@ impl PendingResidentSend {
             Self::NativeUnprepared { completion, .. }
             | Self::NativePreparing { completion, .. }
             | Self::Prepared { completion, .. } => completion.reject_rustler_nif(),
-            Self::SourcesPrepared { preflight, .. } => {
+            Self::NativeDetaching { preflight }
+            | Self::NativePaidProgress { preflight, .. }
+            | Self::SourcesPrepared { preflight, .. } => {
                 preflight.completion.reject_rustler_nif();
             }
             Self::ClassicDatagram(_)
