@@ -119,6 +119,10 @@ impl TransactionFrontierDraft {
         };
         use cranelift_codegen::isa::CallConv;
         use dreamvm_native_statepoint::TransactionSiteKind;
+        let binding = plan
+            .execution()
+            .bind(module)
+            .map_err(|_| TransactionPlanRejection::Semantic)?;
         let function = &self.context.func;
         let entry = function
             .layout
@@ -153,7 +157,8 @@ impl TransactionFrontierDraft {
                     .and_then(|end| frontier_at(plan, end))
                     .unwrap_or(ordinal as u32);
                 expected_calls.push(first);
-                if let Some((interval, _)) = scalar_operator(module, plan, costs, ordinal as u32) {
+                if let Some((interval, _)) = scalar_operator(&binding, plan, costs, ordinal as u32)
+                {
                     expected_calls.push(fused_frontier(plan, interval).unwrap_or(ordinal as u32));
                 }
             }
@@ -228,6 +233,10 @@ pub(crate) fn lower_transaction_frontiers(
     use dreamvm_native_statepoint::TransactionSiteKind;
     type Frame = TransactionFramePrefix<'static, 'static, 'static, 'static, 'static, 'static>;
 
+    let binding = plan
+        .execution()
+        .bind(module)
+        .map_err(|_| TransactionPlanRejection::Semantic)?;
     let mut context = object.make_context();
     context.func.signature.call_conv = CallConv::SystemV;
     context
@@ -289,7 +298,7 @@ pub(crate) fn lower_transaction_frontiers(
             frame,
             offset_of!(Frame, source_ordinal) as i32,
         );
-        if let Some(target) = jump_successor(module, plan, costs, ordinal as u32) {
+        if let Some(target) = jump_successor(&binding, plan, costs, ordinal as u32) {
             let steps = builder.ins().load(
                 I32,
                 MemFlagsData::new(),
@@ -346,7 +355,7 @@ pub(crate) fn lower_transaction_frontiers(
             builder.ins().jump(deopt, &[]);
             continue;
         }
-        let scalar = scalar_operator(module, plan, costs, ordinal as u32);
+        let scalar = scalar_operator(&binding, plan, costs, ordinal as u32);
         if let Some((interval, arithmetic)) = scalar {
             use SelectedSmallArithmeticOperator as Op;
             use dreamvm_term::fixnum::{FIXNUM_MAX, FIXNUM_MIN};
@@ -707,7 +716,7 @@ pub(crate) fn lower_transaction_frontiers(
 }
 
 fn scalar_operator(
-    module: &DreamModule,
+    binding: &dreamvm_ir::CompilerExecutionBinding<'_, '_>,
     plan: &TransactionPlan,
     costs: &TransactionSourceCosts,
     ordinal: u32,
@@ -720,7 +729,7 @@ fn scalar_operator(
     if matches!(operation, Op::Divide | Op::Remainder) {
         return None;
     }
-    let interval = plan.scalar_interval(module, ordinal)?;
+    let interval = plan.scalar_interval(binding, ordinal)?;
     let (_, end) = interval.successors();
     if plan.sites().get(end as usize).is_none() {
         return None;
@@ -736,7 +745,7 @@ fn pure_successor(plan: &TransactionPlan, ordinal: u32) -> Option<u32> {
 }
 
 fn jump_successor(
-    module: &DreamModule,
+    binding: &dreamvm_ir::CompilerExecutionBinding<'_, '_>,
     plan: &TransactionPlan,
     costs: &TransactionSourceCosts,
     ordinal: u32,
@@ -747,7 +756,6 @@ fn jump_successor(
     if site.kind != TransactionSiteKind::Control || costs.debit(ordinal)? != 0 {
         return None;
     }
-    let binding = plan.execution().bind(module).ok()?;
     if !matches!(
         binding.resolve_instruction(site.source)?,
         dreamvm_ir::Instruction::Jump { .. }
