@@ -10530,8 +10530,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             // change. A later park must publish its own exact context.
             self.process.gates.expire_debugger_x_context();
             #[cfg(feature = "scoped-transaction-jit")]
-            let completed_receive_source = matches!(instr, Instruction::LoopRec { .. } | Instruction::Timeout)
-                .then_some(ip);
+            let completed_receive_source = match instr {
+                Instruction::LoopRec { .. } => Some((ip, true)),
+                Instruction::Timeout => Some((ip, false)),
+                _ => None,
+            };
             let outcome = self.dispatch_instr(
                 instr,
                 &module_arc,
@@ -10565,7 +10568,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     fcalls = next_fcalls;
                     #[cfg(feature = "scoped-transaction-jit")]
                     if allow_transaction_entry
-                        && completed_receive_source.is_some_and(|source| source.checked_add(1) == Some(ip))
+                        && completed_receive_source.is_some_and(|(source, scan)| {
+                            source.checked_add(1) == Some(ip)
+                                && (!scan || self.process.has_active_resident_receive_candidate())
+                        })
                         && self.transaction_entry_hint.is_none()
                         && self.process.gates.bits() == 0
                         && (!self.preemptible || !LatencyPolicy::ALLOW_PREEMPTION
