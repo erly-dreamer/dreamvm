@@ -8,7 +8,7 @@ use thiserror::Error;
 
 pub(crate) const REGISTER_LIMIT: usize = 128;
 const INSTRUCTION_LIMIT: usize = 4096;
-const WORK_LIMIT: usize = 1_000_000;
+pub(crate) const WORK_LIMIT: usize = 1_000_000;
 
 /// Why the actual CFG cannot prove the selected initialized term roles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -537,22 +537,21 @@ pub(crate) fn apply_transaction_initialization_transfer(
 /// Follow one admitted CallReturn through the original nonexceptional CFG.
 /// Exceptional and later call-return edges end this one invocation's proof.
 pub(crate) fn prove_transaction_return_path(
-    module: &DreamModule,
-    execution: &CompilerExecutionIr,
+    binding: &dreamvm_ir::CompilerExecutionBinding<'_, '_>,
     call: usize,
     before: InitializedIntegerWords,
+    work_remaining: &mut usize,
     known: impl Fn(usize) -> bool,
 ) -> Result<(usize, Vec<Option<InitializedIntegerWords>>), IntegerRecursionInitializationRejection>
 {
     use dreamvm_ir::{ControlFlowEdgeKind, InstructionReachability, InstructionSubsite};
-    let binding = execution
-        .bind(module)
-        .map_err(|_| IntegerRecursionInitializationRejection::Semantic)?;
+    let execution = binding.execution();
     let nodes = execution.instructions();
     let start = execution.instruction_range().start.index();
     let call_node = nodes
         .get(call)
         .ok_or(IntegerRecursionInitializationRejection::Semantic)?;
+    charge_return_path_work(work_remaining, call_node.actions().len() + 1)?;
     let instruction = binding
         .resolve_node(call_node)
         .ok_or(IntegerRecursionInitializationRejection::Semantic)?;
@@ -579,8 +578,16 @@ pub(crate) fn prove_transaction_return_path(
         InstructionReachability::Reachable(state) => Some(state),
         _ => None,
     };
+    charge_return_path_work(work_remaining, return_transfer_work(&action.transfer)?)?;
     let initial =
         apply_transaction_initialization_transfer(before, instruction, &action.transfer, state)?;
+    // Reserve the state, queue and fingerprint scans before allocating their
+    // full-function stocks. All call origins share the caller's remaining work.
+    let scans = nodes
+        .len()
+        .checked_mul(3)
+        .ok_or(IntegerRecursionInitializationRejection::ProofLimit)?;
+    charge_return_path_work(work_remaining, scans)?;
     let mut states = Vec::new();
     states
         .try_reserve_exact(nodes.len())
@@ -598,11 +605,11 @@ pub(crate) fn prove_transaction_return_path(
     states[target] = Some(initial);
     queued[target] = true;
     queue.push_back(target);
-    let mut work = 0usize;
     while let Some(local) = queue.pop_front() {
         queued[local] = false;
         let before = states[local].expect("queued return path has a state");
         let node = &nodes[local];
+        charge_return_path_work(work_remaining, node.term_uses().len() + 1)?;
         if !known(local) {
             continue;
         }
@@ -626,10 +633,7 @@ pub(crate) fn prove_transaction_return_path(
             continue;
         }
         for edge in node.actions() {
-            work = work
-                .checked_add(1)
-                .filter(|work| *work <= WORK_LIMIT)
-                .ok_or(IntegerRecursionInitializationRejection::ProofLimit)?;
+            charge_return_path_work(work_remaining, return_transfer_work(&edge.transfer)?)?;
             if matches!(
                 edge.kind,
                 ControlFlowEdgeKind::ExceptionToHandler { .. }
@@ -665,6 +669,44 @@ pub(crate) fn prove_transaction_return_path(
         }
     }
     Ok((target, states))
+}
+
+fn charge_return_path_work(
+    remaining: &mut usize,
+    units: usize,
+) -> Result<(), IntegerRecursionInitializationRejection> {
+    match remaining.checked_sub(units) {
+        Some(next) => {
+            *remaining = next;
+            Ok(())
+        }
+        None => {
+            *remaining = 0;
+            Err(IntegerRecursionInitializationRejection::ProofLimit)
+        }
+    }
+}
+
+fn return_transfer_work(
+    transfer: &dreamvm_ir::LogicalRegisterTransfer,
+) -> Result<usize, IntegerRecursionInitializationRejection> {
+    let x = match transfer.x_clobber {
+        XRegisterClobber::From(first) => REGISTER_LIMIT.saturating_sub(
+            usize::try_from(first)
+                .map_err(|_| IntegerRecursionInitializationRejection::ProofLimit)?,
+        ),
+        _ => 0,
+    };
+    let y = match &transfer.frame {
+        FrameTransfer::Open { .. } | FrameTransfer::Close { .. } => 2,
+        FrameTransfer::Trim { remaining, .. } => usize::from(*remaining),
+        FrameTransfer::Restore(restore) => usize::from(restore.restored_slots()),
+        _ => 0,
+    };
+    x.checked_add(y)
+        .and_then(|units| units.checked_add(transfer.term_definitions().len()))
+        .and_then(|units| units.checked_add(1))
+        .ok_or(IntegerRecursionInitializationRejection::ProofLimit)
 }
 
 #[cfg(test)]

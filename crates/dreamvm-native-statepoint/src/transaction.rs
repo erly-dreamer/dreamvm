@@ -13,6 +13,10 @@ use crate::integer_recursion_initialization::{
     prove_transaction_initialization_with_facts, prove_transaction_return_path,
 };
 
+/// Shared work ceiling for all normal-return proofs of one function artifact.
+pub const TRANSACTION_RETURN_PATH_WORK_LIMIT: usize =
+    crate::integer_recursion_initialization::WORK_LIMIT;
+
 /// The source-bound kind of one transaction instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransactionSiteKind {
@@ -398,7 +402,9 @@ impl TransactionPlan {
     /// Prove one exact successful returning call within its original function.
     /// Exceptional edges and later calls end this proof rather than inheriting it.
     /// The binding must belong to this exact plan and can be reused for all
-    /// call sites during artifact preparation.
+    /// call sites during artifact preparation. Share one remaining-work counter
+    /// across those calls; it is clamped to the existing preparation ceiling.
+    /// Exhaustion leaves zero and refuses before further proof construction.
     ///
     /// # Errors
     /// Returns the original source, initialization, work or storage refusal.
@@ -406,6 +412,7 @@ impl TransactionPlan {
         &self,
         binding: &dreamvm_ir::CompilerExecutionBinding<'_, '_>,
         call: u32,
+        work_remaining: &mut usize,
     ) -> Result<TransactionReturnPath, TransactionPlanRejection> {
         if !core::ptr::eq(binding.execution(), &self.execution) {
             return Err(TransactionPlanRejection::Semantic);
@@ -420,11 +427,12 @@ impl TransactionPlan {
         let before = site
             .initialized
             .ok_or(TransactionPlanRejection::Initialization)?;
+        *work_remaining = (*work_remaining).min(TRANSACTION_RETURN_PATH_WORK_LIMIT);
         let (landing, states) = prove_transaction_return_path(
-            binding.module(),
-            &self.execution,
+            binding,
             call as usize,
             before,
+            work_remaining,
             |ordinal| {
                 self.execution
                     .instructions()
@@ -1053,11 +1061,15 @@ mod tests {
                 )
             })
             .unwrap() as u32;
+        let mut work_remaining = TRANSACTION_RETURN_PATH_WORK_LIMIT;
         let path = plan
             .sites()
             .iter()
             .enumerate()
-            .filter_map(|(ordinal, _)| plan.normal_return_path(&binding, ordinal as u32).ok())
+            .filter_map(|(ordinal, _)| {
+                plan.normal_return_path(&binding, ordinal as u32, &mut work_remaining)
+                    .ok()
+            })
             .find(|path| {
                 path.site_kind(&plan, &binding, catch)
                     == Some(TransactionSiteKind::ConditionalCatchEnd)
@@ -1086,7 +1098,7 @@ mod tests {
         let other = prepare_transaction_plan(&module, function).unwrap();
         let other_binding = other.execution().bind(&module).unwrap();
         assert!(
-            plan.normal_return_path(&other_binding, path.endpoints().0)
+            plan.normal_return_path(&other_binding, path.endpoints().0, &mut work_remaining)
                 .is_err(),
             "return proof preparation requires the original plan's binding"
         );
@@ -1111,6 +1123,21 @@ mod tests {
         let foreign_plan = prepare_transaction_plan(&foreign_module, foreign_function).unwrap();
         assert!(path.source_initialization(&foreign_plan, catch).is_none());
         assert_ne!(path.fingerprint(), plan.fingerprint());
+
+        let mut ample = TRANSACTION_RETURN_PATH_WORK_LIMIT;
+        plan.normal_return_path(&binding, path.endpoints().0, &mut ample)
+            .unwrap();
+        let charged = TRANSACTION_RETURN_PATH_WORK_LIMIT - ample;
+        assert!(charged > 0);
+        let mut shared = charged;
+        plan.normal_return_path(&binding, path.endpoints().0, &mut shared)
+            .unwrap();
+        assert_eq!(shared, 0);
+        assert!(matches!(
+            plan.normal_return_path(&binding, path.endpoints().0, &mut shared),
+            Err(TransactionPlanRejection::Initialization)
+        ));
+        assert_eq!(shared, 0, "a new proof cannot reset the shared work budget");
     }
 
     #[test]
