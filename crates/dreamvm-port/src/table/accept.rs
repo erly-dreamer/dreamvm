@@ -20,7 +20,6 @@ pub struct PendingClassicAsyncAccept {
     pub(super) state: ClassicAsyncAcceptState,
     deadline: ClassicAcceptDeadline,
     queue: ClassicAcceptQueue,
-    prepared_input: Option<dreamvm_bif_inet::ClassicTcpInput>,
     pub(super) completion_credit: Option<PendingPortDeliveryCredit>,
     wake: Arc<ClassicAsyncAcceptWake>,
 }
@@ -132,7 +131,6 @@ impl PendingClassicAsyncAccept {
         generation: dreamvm_process::DirectoryGeneration,
         admission: PreparedClassicPortAdmission,
         mut plan: dreamvm_bif_inet::ClassicTcpAcceptRequest,
-        prepared_input: Option<dreamvm_bif_inet::ClassicTcpInput>,
         notify: Arc<Notify>,
         lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
         completion_credit: PendingPortDeliveryCredit,
@@ -158,7 +156,6 @@ impl PendingClassicAsyncAccept {
             state: ClassicAsyncAcceptState::Pending(plan),
             deadline,
             queue: ClassicAcceptQueue::Unadmitted,
-            prepared_input,
             completion_credit: Some(completion_credit),
             wake: Arc::new(ClassicAsyncAcceptWake {
                 nominated: std::sync::atomic::AtomicBool::new(true),
@@ -424,7 +421,6 @@ impl PendingClassicAsyncAccept {
             state,
             deadline,
             queue: _,
-            prepared_input,
             completion_credit,
             listener,
             caller,
@@ -461,10 +457,6 @@ impl PendingClassicAsyncAccept {
         PortTable::retain_first_incident(
             &mut first,
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(state))),
-        );
-        PortTable::retain_first_incident(
-            &mut first,
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(prepared_input))),
         );
         // The admission owns independent observer and backing sources. Use
         // its original contained retirement instead of composite field Drop.
@@ -1375,10 +1367,24 @@ impl PreparedClassicPortAdmission {
 // Failed ACCEPT preparation retains its original sources in the existing
 // selected retirement carrier. No future, lifecycle credit or admission drops
 // while the Port table is borrowed.
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static REJECT_NEXT_ACCEPT_CORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) enum ClassicAcceptPreparation {
+    Incoming {
+        directory: Option<Arc<dreamvm_process::PidDirectory>>,
+        handle: Option<tokio::runtime::Handle>,
+    },
+    Admitted(
+        allocator_api2::boxed::Box<ClassicAcceptPreparationBody, dreamvm_alloc::OriginAllocator>,
+    ),
+}
+
 #[derive(Default)]
-pub(super) struct ClassicAcceptPreparation {
+pub(super) struct ClassicAcceptPreparationBody {
     pub(super) plan: Option<dreamvm_bif_inet::ClassicTcpAcceptRequest>,
-    input: Option<dreamvm_bif_inet::ClassicTcpInput>,
     pub(super) lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
     pub(super) slot: Option<PreparedClassicAsyncAcceptSlot>,
     pub(super) admission: Option<PreparedClassicPortAdmission>,
@@ -1389,25 +1395,30 @@ pub(super) struct ClassicAcceptPreparation {
 }
 
 impl ClassicAcceptPreparation {
+    fn admit(&mut self) -> Result<&mut ClassicAcceptPreparationBody, ()> {
+        #[cfg(test)]
+        if REJECT_NEXT_ACCEPT_CORE.with(|reject| reject.replace(false)) {
+            return Err(());
+        }
+        let mut body = allocator_api2::boxed::Box::try_new_in(
+            ClassicAcceptPreparationBody::default(),
+            dreamvm_alloc::capture_allocator(),
+        )
+        .map_err(|_| ())?;
+        let Self::Incoming { directory, handle } = self else {
+            unreachable!("an accept preparation is admitted once");
+        };
+        body.directory = directory.take();
+        body.handle = handle.take();
+        *self = Self::Admitted(body);
+        let Self::Admitted(body) = self else {
+            unreachable!()
+        };
+        Ok(body)
+    }
+
     pub(super) fn retire(self) -> std::thread::Result<()> {
-        let Self {
-            plan,
-            input,
-            lifecycle,
-            slot,
-            admission,
-            operation,
-            directory,
-            handle,
-            completion_credit,
-        } = self;
         let mut first = None;
-        if let Some(operation) = operation {
-            PortTable::retain_first_incident(&mut first, operation.retire());
-        }
-        if let Some(admission) = admission {
-            PortTable::retain_first_incident(&mut first, admission.retire());
-        }
         macro_rules! retire {
             ($source:expr) => {
                 PortTable::retain_first_incident(
@@ -1416,13 +1427,27 @@ impl ClassicAcceptPreparation {
                 );
             };
         }
-        retire!(plan);
-        retire!(input);
-        retire!(lifecycle);
-        retire!(slot);
-        retire!(directory);
-        retire!(handle);
-        retire!(completion_credit);
+        match self {
+            Self::Incoming { directory, handle } => {
+                retire!(directory);
+                retire!(handle);
+            }
+            Self::Admitted(mut body) => {
+                if let Some(operation) = body.operation.take() {
+                    PortTable::retain_first_incident(&mut first, operation.retire());
+                }
+                if let Some(admission) = body.admission.take() {
+                    PortTable::retain_first_incident(&mut first, admission.retire());
+                }
+                retire!(body.plan.take());
+                retire!(body.lifecycle.take());
+                retire!(body.slot.take());
+                retire!(body.directory.take());
+                retire!(body.handle.take());
+                retire!(body.completion_credit.take());
+                retire!(body);
+            }
+        }
         first.map_or(Ok(()), Err)
     }
 }
@@ -1976,10 +2001,9 @@ impl PortTable {
         SelectedPortRetirement,
     ) {
         use crate::ResidentPortControlError as Error;
-        let mut sources = ClassicAcceptPreparation {
+        let mut sources = ClassicAcceptPreparation::Incoming {
             directory: Some(directory),
             handle: Some(handle),
-            ..Default::default()
         };
         let outcome = (|| {
             let key = self
@@ -2001,6 +2025,7 @@ impl PortTable {
                 reply.extend_from_slice(b"einval");
                 return Ok(Some(reply));
             }
+            let sources = sources.admit().map_err(|_| Error::SystemLimit)?;
             let raw_timeout = u32::from_be_bytes(data.try_into().expect("validated timeout bytes"));
             let timeout = (raw_timeout != u32::MAX).then_some(u64::from(raw_timeout));
             let (plan, monitors) = match resource.prepare_async_accept(
@@ -2090,24 +2115,6 @@ impl PortTable {
                 .expect("original child rollback");
                 return Err(Error::SystemLimit);
             }
-            let needs_input = matches!(
-                self.classic_ports.get(&key),
-                Some(ClassicPortSeat::Live { accepts: Some(bank), .. })
-                    if bank.tcp_input.is_none()
-            );
-            if needs_input {
-                sources.input = Some(
-                    sources
-                        .plan
-                        .as_ref()
-                        .expect("original request")
-                        .prepare_input()
-                        .map_err(|failure| match failure {
-                            dreamvm_bif_inet::ClassicBirthFailure::Raise(_) => Error::SystemLimit,
-                            dreamvm_bif_inet::ClassicBirthFailure::Error(_) => Error::Badarg,
-                        })?,
-                );
-            }
             let reference = sources.slot.as_ref().expect("original slot").reference;
             let operation = PendingClassicAsyncAccept::bind(
                 listener.clone(),
@@ -2116,7 +2123,6 @@ impl PortTable {
                 generation,
                 sources.admission.take().expect("original child"),
                 sources.plan.take().expect("original plan"),
-                sources.input.take(),
                 Arc::clone(&self.data_notify),
                 sources.lifecycle.take(),
                 sources
@@ -2246,17 +2252,11 @@ impl PortTable {
             let input = accepts
                 .tcp_input
                 .as_mut()
-                .or(operation.prepared_input.as_mut())
-                .expect("first ACCEPT retains the original prepared input");
+                .expect("the live TCP listener retains its prepared input");
             let previous = match input.admit_accept() {
                 Ok(previous) => previous,
                 Err(_) => return Err((slot, operation)),
             };
-            if let Some(input) = operation.prepared_input.take() {
-                assert!(accepts.tcp_input.is_none(), "one original input lender");
-                accepts.tcp_callback = input.callback();
-                accepts.tcp_input = Some(input);
-            }
             if let Some(wake) = &accepts.tcp_wake {
                 operation.wake = Arc::clone(wake);
             } else {

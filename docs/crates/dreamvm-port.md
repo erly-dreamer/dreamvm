@@ -68,6 +68,12 @@ wait for its actual descriptor attempt. A new Listening request starts its own
 first attempt; old selected readiness remains authoritative across FDOPEN for
 an already pending request.
 
+ACCEPT preparation keeps its incoming directory and runtime handles until a
+valid request admits one origin-allocated cold owner. Admission precedes host
+plan, child, lifecycle and slot preparation. A refusal retains those handles
+for postlease retirement. The live TCP bank already owns its input lender;
+an unavailable bank declines admission without creating another input.
+
 A detached cohort carries its input, alarm, original requests and capacities.
 Foreign or stale restoration returns that same cohort; withdrawal retires each
 request, unused child admission and input source after the table loan ends.

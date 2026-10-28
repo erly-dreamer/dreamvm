@@ -391,6 +391,83 @@ fn installed_accept_count_preserves_refused_preparation_and_caller_cancellation(
 }
 
 #[test]
+fn accept_core_refusal_preserves_sources_and_original_listener_state() {
+    let mut f = Fixture::new();
+    let caller = f.caller();
+    let directory = f.processes.pid_directory_handle();
+    let directory_owners = Arc::strong_count(&directory);
+    let key = f.listener.local_parts(f.table.identity_domain()).unwrap();
+    let listener_state = |table: &PortTable| {
+        let Some(ClassicPortSeat::Live {
+            accepts: Some(bank),
+            ..
+        }) = table.classic_ports.get(&key)
+        else {
+            panic!("the original listener and operation bank remain live");
+        };
+        (bank.next_reference, bank.reserved.load(Ordering::Acquire))
+    };
+    let before = listener_state(&f.table);
+    let ports_before = f.table.classic_ports.len();
+    let credits_before = f
+        .table
+        .pending_port_delivery_credits
+        .load(Ordering::Acquire);
+    accept::REJECT_NEXT_ACCEPT_CORE.with(|reject| reject.set(true));
+
+    let (invalid, retirement) = f.table.prepare_classic_async_accept(
+        &f.listener,
+        &caller,
+        &[1, 2, 3],
+        Arc::clone(&directory),
+        f.runtime.handle().clone(),
+    );
+    assert_eq!(invalid.unwrap().unwrap(), b"\0einval");
+    assert!(accept::REJECT_NEXT_ACCEPT_CORE.with(|reject| reject.get()));
+    retirement.retire().unwrap();
+
+    let (refused, retirement) = f.table.prepare_classic_async_accept(
+        &f.listener,
+        &caller,
+        &u32::MAX.to_be_bytes(),
+        Arc::clone(&directory),
+        f.runtime.handle().clone(),
+    );
+    assert!(matches!(
+        refused,
+        Err(crate::ResidentPortControlError::SystemLimit)
+    ));
+    assert!(!accept::REJECT_NEXT_ACCEPT_CORE.with(|reject| reject.get()));
+    let Some(SelectedPortDriverRetirement::ClassicAcceptPreparation(
+        ClassicAcceptPreparation::Incoming {
+            directory: Some(retained),
+            handle: Some(handle),
+        },
+    )) = &retirement.driver_retirement
+    else {
+        panic!("refusal retains both original sources for postlease retirement");
+    };
+    assert!(Arc::ptr_eq(retained, &directory));
+    assert_eq!(handle.runtime_flavor(), f.runtime.handle().runtime_flavor());
+    assert_eq!(Arc::strong_count(&directory), directory_owners + 1);
+    assert_eq!(listener_state(&f.table), before);
+    assert_eq!(f.table.classic_ports.len(), ports_before);
+    assert_eq!(
+        f.table
+            .pending_port_delivery_credits
+            .load(Ordering::Acquire),
+        credits_before
+    );
+    count(&f.table, 0);
+    retirement.retire().unwrap();
+    assert_eq!(Arc::strong_count(&directory), directory_owners);
+
+    f.install(&caller);
+    count(&f.table, 1);
+    f.close();
+}
+
+#[test]
 fn accepted_deadline_completes_the_original_operation_and_credit() {
     let mut f = Fixture::new();
     let caller = f.caller();

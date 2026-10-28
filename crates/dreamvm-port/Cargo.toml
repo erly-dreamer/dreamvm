@@ -12,6 +12,8 @@ default = []
 fault-inject = []
 
 [dependencies]
+allocator-api2 = "0.2.21"
+dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
 dreamvm-error = { path = "../dreamvm-error" }
