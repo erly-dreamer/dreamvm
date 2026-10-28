@@ -399,6 +399,8 @@ extern "C" fn transaction_operation<'outer, 'scope, 'dispatch, 'ctx, 'term_scope
     let Some(phase) = Phase::from_wire(frame.operation_phase) else {
         return u32::MAX;
     };
+    #[cfg(test)]
+    transaction_observation::operation(code.plan.fingerprint(), phase);
     let _caught = dreamvm_resources::CaughtDispatch::new();
     let synchronization = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         frame.lender.sync_verified_control(
@@ -636,10 +638,52 @@ pub(crate) fn invoke_transaction<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>(
             status
         }
     };
+    #[cfg(test)]
+    if status != 9 && status != u32::MAX {
+        transaction_observation::entry(plan.fingerprint());
+    }
     let (output, panic) = scope.into_output();
     TransactionInvocationResult {
         status,
         output,
         panic,
+    }
+}
+
+#[cfg(all(test, feature = "scoped-transaction-jit"))]
+pub(crate) mod transaction_observation {
+    use dreamvm_native_code::TransactionOperationPhase;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct Counts {
+        pub(crate) entries: u64,
+        pub(crate) preparations: u64,
+        pub(crate) publications: u64,
+        pub(crate) frontiers: u64,
+    }
+    thread_local! {
+        static COUNTS: RefCell<BTreeMap<[u8; 32], Counts>> = const { RefCell::new(BTreeMap::new()) };
+    }
+    pub(crate) fn clear() {
+        COUNTS.with(|counts| counts.borrow_mut().clear());
+    }
+    pub(crate) fn snapshot() -> BTreeMap<[u8; 32], Counts> {
+        COUNTS.with(|counts| counts.borrow().clone())
+    }
+    pub(super) fn entry(plan: &[u8; 32]) {
+        COUNTS.with(|counts| counts.borrow_mut().entry(*plan).or_default().entries += 1);
+    }
+    pub(super) fn operation(plan: &[u8; 32], phase: TransactionOperationPhase) {
+        COUNTS.with(|counts| {
+            let mut counts = counts.borrow_mut();
+            let counts = counts.entry(*plan).or_default();
+            match phase {
+                TransactionOperationPhase::PrepareScalar => counts.preparations += 1,
+                TransactionOperationPhase::PublishPrefix => counts.publications += 1,
+                TransactionOperationPhase::ExecuteFrontier => counts.frontiers += 1,
+            }
+        });
     }
 }
