@@ -19170,6 +19170,20 @@ mod selected_tests {
         );
         let sources = retirement.0.first().unwrap();
         assert_eq!(sources.requests.len(), 2);
+        assert_eq!(
+            sources.requests[0].args.as_portable_atom(),
+            Some(&Atom::known("first"))
+        );
+        assert_eq!(
+            sources.requests[1].args.as_portable_atom(),
+            Some(&Atom::known("second"))
+        );
+        assert_eq!(
+            table.state.pending_dist_spawn_requests[0]
+                .args
+                .as_portable_atom(),
+            Some(&Atom::known("survivor"))
+        );
         assert!(
             sources
                 .requests
