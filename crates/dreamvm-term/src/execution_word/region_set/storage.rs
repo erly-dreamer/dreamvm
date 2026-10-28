@@ -6949,7 +6949,7 @@ struct DescriptorRecordPlan {
 }
 
 struct ColdSlotAppendPlan {
-    indices: Vec<usize>,
+    indices: smallvec::SmallVec<[usize; 1]>,
     cold_len: usize,
 }
 
@@ -6973,7 +6973,7 @@ fn prepare_cold_slot_append(
         .len()
         .checked_add(appended)
         .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
-    let mut indices = Vec::new();
+    let mut indices = smallvec::SmallVec::<[usize; 1]>::new();
     indices
         .try_reserve_exact(count)
         .map_err(|_| B5BuildRejection::AllocationFailure)?;

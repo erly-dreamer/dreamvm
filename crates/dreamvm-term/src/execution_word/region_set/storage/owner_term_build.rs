@@ -1037,7 +1037,7 @@ impl RegionSetOwner {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
         let cold_slots = if let Some((fragment_records, generated_slots)) = imported_layout {
-            let mut indices = Vec::new();
+            let mut indices = smallvec::SmallVec::<[usize; 1]>::new();
             indices
                 .try_reserve_exact(record_count)
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
