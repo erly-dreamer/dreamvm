@@ -594,6 +594,13 @@ pub(crate) fn lower_transaction_frontiers(
             builder.switch_to_block(return_result);
             builder.ins().return_(&[result]);
             builder.switch_to_block(completed);
+            let clear = builder.ins().iconst(I32, 0);
+            builder.ins().store(
+                MemFlagsData::new(),
+                clear,
+                frame,
+                offset_of!(Frame, result_mask) as i32,
+            );
             let successor = builder.ins().load(
                 I32,
                 MemFlagsData::new(),
