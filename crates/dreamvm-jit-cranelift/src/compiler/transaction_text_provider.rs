@@ -25,13 +25,13 @@ pub(crate) enum TransactionTextProviderError {
 }
 
 pub(crate) struct PreparedTransactionTextArtifactBuild {
-    pub(crate) prepared: PreparedTextArtifactBuild,
-    pub(crate) key: PersistentArtifactKey,
-    pub(crate) plan: TransactionPlan,
-    pub(crate) costs: TransactionSourceCosts,
-    pub(crate) entry: NativeFunctionIdentity,
-    pub(crate) body: NativeFunctionIdentity,
-    pub(crate) thunk: NativeFunctionIdentity,
+    prepared: PreparedTextArtifactBuild,
+    key: PersistentArtifactKey,
+    plan: TransactionPlan,
+    costs: TransactionSourceCosts,
+    entry: NativeFunctionIdentity,
+    body: NativeFunctionIdentity,
+    thunk: NativeFunctionIdentity,
 }
 
 impl PreparedTransactionTextArtifactBuild {
