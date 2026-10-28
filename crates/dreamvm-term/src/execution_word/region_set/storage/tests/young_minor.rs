@@ -319,8 +319,7 @@ fn young_minor_fragment_receipt_does_not_certify_an_old_descendant() {
     }
 }
 
-// This ignored owning-TERM consumer is a fixed-geometry attribution tool, not
-// an ordinary CLI benchmark. Each timed call uses the real Minor transaction.
+// Private fixed-geometry attribution, not an ordinary CLI benchmark.
 #[test]
 #[ignore = "fixed-geometry Minor capacity attribution"]
 fn measure_minor_young_capacity() {
@@ -332,100 +331,144 @@ fn measure_minor_young_capacity() {
             .unwrap_or(default)
     }
 
+    fn content_digest(owner: &RegionSetOwner, roots: &[ExecutionWord], old_words: usize, live: usize) -> usize {
+        let mut current = roots[0];
+        let mut digest = 0usize;
+        for index in 0..old_words / 2 {
+            let (head, tail) = owner.with_owner_term_ref(current, |term| {
+                term.with_cons(|head, tail| (head.as_small(), tail.word)).unwrap().unwrap()
+            }).unwrap();
+            assert_eq!(head, Some(index as i64));
+            digest = digest.wrapping_add(index + 1);
+            current = tail;
+        }
+        assert_eq!(current, ExecutionWord::nil());
+        if live != 0 {
+            owner.with_owner_term_ref(roots[1], |tuple| {
+                assert_eq!(tuple.tuple_arity().unwrap(), Some(live - 1));
+                for index in 0..live - 1 {
+                    assert_eq!(tuple.with_tuple_element(index, |field| field.as_small()).unwrap(), Some(Some(7)));
+                    digest = digest.wrapping_add(7);
+                }
+            }).unwrap();
+        }
+        digest
+    }
+
     let case = std::env::var("DREAMVM_MINOR_CAPACITY_CASE").unwrap_or_else(|_| "empty".into());
     let young_capacity = parameter("DREAMVM_MINOR_YOUNG_CAPACITY", 4096);
     let old_capacity = parameter("DREAMVM_MINOR_OLD_CAPACITY", 4096);
     let old_words = parameter("DREAMVM_MINOR_OLD_WORDS", 2);
-    let young_words = parameter("DREAMVM_MINOR_YOUNG_WORDS", 256);
+    let young_used = parameter("DREAMVM_MINOR_YOUNG_USED", if case == "empty" { 0 } else { 256 });
+    let young_live = parameter("DREAMVM_MINOR_YOUNG_LIVE", if case == "empty" { 0 } else { 128 });
     let rounds = parameter("DREAMVM_MINOR_ROUNDS", 16);
     assert!(matches!(case.as_str(), "empty" | "fresh" | "survivor"));
     assert!(old_words >= 2 && old_words.is_multiple_of(2));
-    assert!(young_capacity <= 1_048_576 && old_capacity <= 1_048_576);
-    assert!(rounds <= 1024);
-    let used_young = if case == "empty" { 0 } else { young_words };
-    assert!(used_young == 0 || used_young >= 2);
-    assert!(used_young <= young_capacity);
-    assert!(old_words.checked_add(used_young).is_some_and(|n| n <= old_capacity));
+    assert!(young_capacity <= 1_048_576 && old_capacity <= 1_048_576 && rounds <= 1024);
+    assert!(young_used <= young_capacity && young_live <= young_used);
+    assert!(if case == "empty" { young_used == 0 && young_live == 0 } else { young_live >= 2 });
+    let dead = young_used - young_live;
+    assert!(dead == 0 || dead >= 2);
+    assert!(old_words.checked_add(young_used).is_some_and(|n| n <= old_capacity));
     let owner_count = if case == "empty" { 1 } else { rounds.max(1) };
-    assert!(young_capacity
-        .checked_add(old_capacity)
-        .and_then(|n| n.checked_mul(owner_count))
-        .is_some_and(|n| n <= 8_388_608));
+    assert!(young_capacity.checked_add(old_capacity).and_then(|n| n.checked_mul(owner_count)).is_some_and(|n| n <= 8_388_608));
+    assert!(old_words.checked_add(young_live).and_then(|n| n.checked_mul(rounds)).is_some_and(|n| n <= 8_388_608));
 
     let domain = Domain::new();
     let setup = Instant::now();
     let mut owners = Vec::with_capacity(owner_count);
     for _ in 0..owner_count {
-        let young = direct_input_with_capacity(used_young, young_capacity, DirectStartShape::Boxed);
+        let mut young = direct_input_with_capacity(young_live, young_capacity, DirectStartShape::Boxed);
+        if young_live != 0 {
+            let mut words = young.words.into_vec();
+            for word in &mut words[1..] {
+                *word = ObjectStorageWord::execution(ExecutionWord::small(7).unwrap());
+            }
+            young.words = words.into_boxed_slice();
+        }
+        if case == "fresh" && dead != 0 {
+            let mut object = vec![ObjectStorageWord::header(ObjectKind::Tuple, (dead - 1) as u64).unwrap()];
+            object.resize(dead, ObjectStorageWord::execution(ExecutionWord::small(8).unwrap()));
+            append_direct_object(&mut young, object);
+        }
         let old = direct_input_with_capacity(old_words, old_capacity, DirectStartShape::Cons);
-        let mut owner = RegionSetOwner::build(
-            &domain.lease,
-            FreshB5Input {
-                young,
-                old,
-                resident_descriptors: Box::new([]),
-                descriptor_capacity: 0,
-            },
-        )
-        .unwrap();
-        let old_root = owner
-            .direct_execution_word_for_test(DirectSpace::Old, 0, DirectKind::Cons)
-            .unwrap();
+        let mut owner = RegionSetOwner::build(&domain.lease, FreshB5Input {
+            young, old, resident_descriptors: Box::new([]), descriptor_capacity: 0,
+        }).unwrap();
+        for index in 0..old_words / 2 {
+            let tail = if index + 1 == old_words / 2 { ExecutionWord::nil() } else {
+                owner.direct_execution_word_for_test(DirectSpace::Old, (index + 1) * 2, DirectKind::Cons).unwrap()
+            };
+            owner.overwrite_direct_execution_for_test(DirectSpace::Old, index * 2, ExecutionWord::small(index as i64).unwrap()).unwrap();
+            owner.overwrite_direct_execution_for_test(DirectSpace::Old, index * 2 + 1, tail).unwrap();
+        }
+        let old_root = owner.direct_execution_word_for_test(DirectSpace::Old, 0, DirectKind::Cons).unwrap();
         let mut roots = vec![old_root];
-        if used_young != 0 {
+        if young_live != 0 {
             roots.push(owner.direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed).unwrap());
         }
         if case == "survivor" {
             owner.compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots).unwrap();
+            if dead != 0 {
+                let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                    let value = builder.small(8)?;
+                    let tuple = builder.tuple(&vec![value; dead - 1])?;
+                    builder.select_result(tuple)
+                }).unwrap();
+                install(&mut owner, &domain, &mut roots, prepare(plan, 0, Box::new([])));
+            }
         }
         let source = LiveB5Source::open(&owner).unwrap();
-        assert_eq!(source.descriptor.young_capacity, young_capacity);
-        assert_eq!(source.descriptor.young_len, used_young);
-        assert_eq!(source.descriptor.young_survivor_words, if case == "survivor" { used_young } else { 0 });
-        assert_eq!(source.descriptor.old_capacity, old_capacity);
-        assert_eq!(source.descriptor.old_len, old_words);
-        assert_eq!(source.descriptor.cold_len, 0);
-        assert_eq!(source.descriptor.cold_capacity, 0);
-        assert_eq!(roots.len(), if used_young == 0 { 1 } else { 2 });
+        assert_eq!((source.descriptor.young_capacity, source.descriptor.young_len), (young_capacity, young_used));
+        assert_eq!(source.descriptor.young_survivor_words, if case == "survivor" { young_live } else { 0 });
+        assert_eq!((source.descriptor.old_capacity, source.descriptor.old_len), (old_capacity, old_words));
+        assert_eq!((source.descriptor.cold_len, source.descriptor.cold_capacity), (0, 0));
+        assert_eq!(roots.len(), if young_live == 0 { 1 } else { 2 });
         let old_address = source.core.old.words.as_ptr().addr();
-        owners.push((owner, roots, old_address));
+        let original_digest = content_digest(&owner, &roots, old_words, young_live);
+        owners.push((owner, roots, old_address, original_digest));
     }
     let setup_wall = setup.elapsed();
     let mut collection_wall = Duration::ZERO;
     let mut digest = 0usize;
     for round in 0..rounds {
         let index = if case == "empty" { 0 } else { round };
-        let (owner, roots, old_address) = &mut owners[index];
+        let (owner, roots, old_address, original_digest) = &mut owners[index];
         let start = Instant::now();
         let commit = owner.compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, roots).unwrap();
         collection_wall += start.elapsed();
         assert!(!commit.retirement_incident);
-        assert_eq!(commit.report.reachable_young_words, used_young);
+        assert_eq!(commit.report.reachable_young_words, young_live);
         assert_eq!(commit.report.reachable_old_words, old_words);
         assert_eq!(commit.report.roots_rewritten, roots.len());
         let source = LiveB5Source::open(owner).unwrap();
         assert_eq!(source.descriptor.young_capacity, young_capacity);
         assert_eq!(source.descriptor.old_capacity, old_capacity);
         assert_eq!(source.core.old.words.as_ptr().addr(), *old_address);
-        let promoted = if case == "survivor" { used_young } else { 0 };
+        let promoted = if case == "survivor" { young_live } else { 0 };
         assert_eq!(source.descriptor.old_len, old_words + promoted);
-        assert_eq!(source.descriptor.young_len, used_young - promoted);
-        assert_eq!(source.descriptor.young_survivor_words, used_young - promoted);
+        assert_eq!(source.descriptor.young_len, young_live - promoted);
+        assert_eq!(source.descriptor.young_survivor_words, young_live - promoted);
         assert_eq!(source.descriptor.cold_len, 0);
         assert_eq!(roots[0], owner.direct_execution_word_for_test(DirectSpace::Old, 0, DirectKind::Cons).unwrap());
-        if used_young != 0 {
-            let arity = owner.with_owner_term_ref(roots[1], |tuple| tuple.tuple_arity().unwrap().unwrap()).unwrap();
-            assert_eq!(arity, used_young - 1);
+        if young_live != 0 {
+            let DecodedExecutionWord::Direct(reference) = roots[1].decode().unwrap() else {
+                panic!("the live tuple remains direct");
+            };
+            let (space, _, kind) = source.direct_coordinate(reference, RelocationWordLocation::Root(1)).unwrap();
+            assert_eq!(space, if case == "survivor" { DirectSpace::Old } else { DirectSpace::Young });
+            assert_eq!(kind, DirectKind::Boxed);
         }
-        digest = digest.wrapping_add(commit.report.reachable_young_words + commit.report.reachable_old_words + roots.len());
+        let actual_digest = content_digest(owner, roots, old_words, young_live);
+        assert_eq!(actual_digest, *original_digest);
+        digest = digest.wrapping_add(actual_digest);
     }
-    let root_count = if used_young == 0 { 1 } else { 2 };
-    assert_eq!(digest, rounds * (used_young + old_words + root_count));
-    println!("minor_capacity case={case} rounds={rounds} owners={owner_count} young_capacity={young_capacity} young_used={used_young} young_survivors={} old_capacity={old_capacity} old_used={old_words} cold=0 roots={root_count} digest={digest}",
-        if case == "survivor" { used_young } else { 0 });
-    eprintln!("minor_capacity_wall_ns setup={} collection={} (per-call clock included)",
-        setup_wall.as_nanos(), collection_wall.as_nanos());
-    for (mut owner, _, _) in owners {
-        owner.close();
-    }
+    println!("minor_capacity case={case} rounds={rounds} owners={owner_count} young_capacity={young_capacity} young_used={young_used} young_live={young_live} young_survivors={} old_capacity={old_capacity} old_live={old_words} cold=0 roots={} work_digest={digest}",
+        if case == "survivor" { young_live } else { 0 }, roots_per_case(young_live));
+    eprintln!("minor_capacity_wall_ns setup={} collection={} (per-call clock included)", setup_wall.as_nanos(), collection_wall.as_nanos());
+    for (mut owner, _, _, _) in owners { owner.close(); }
+}
+
+fn roots_per_case(young_live: usize) -> usize {
+    if young_live == 0 { 1 } else { 2 }
 }
