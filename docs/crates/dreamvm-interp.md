@@ -163,8 +163,9 @@ Extending an inline route to an effectful provider requires the same retained
 terminal law. Replay-safe providers can retry only within their declared
 pre-effect boundary.
 
-A refused prepublication Process BIF settlement retains the original completion
-for scheduler retry without invoking its body again.
+A refused prepublication distributed-spawn abandonment settlement retains its
+original Process BIF completion for scheduler retry without invoking its body
+again.
 
 Callback-scoped term access ends before publication, collection or handoff.
 Source owners, futures, user continuations and resource-bearing outcomes retire

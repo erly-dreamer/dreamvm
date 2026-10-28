@@ -581,9 +581,9 @@ Eligible dispatcher consumers for peer and self sends, alias replies, and
 same-owner monitor/demonitor effects are integrated. The direct copier maps
 supported `ResidentLiteralArea` values through receiver slots. Legacy
 `literal_origins` values and unsupported payload families still use their
-existing detached or settlement paths. A refused prepublication Process BIF
-effect keeps the original completed invocation for settlement without body
-replay.
+existing detached or settlement paths. A refused prepublication
+distributed-spawn abandonment keeps its original completed Process BIF
+invocation for settlement without body replay.
 
 The S1 run lease and S2 typed segment remain the ownership authorities. Native
 execution uses the same dispatcher effect interface when it needs these
