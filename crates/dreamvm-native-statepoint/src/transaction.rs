@@ -387,7 +387,7 @@ impl TransactionPlan {
     /// Returns the original source, initialization, work or storage refusal.
     pub fn normal_return_path(
         &self,
-        binding: &CompilerExecutionBinding<'_, '_>,
+        binding: &dreamvm_ir::CompilerExecutionBinding<'_, '_>,
         call: u32,
     ) -> Result<TransactionReturnPath, TransactionPlanRejection> {
         if !core::ptr::eq(binding.execution(), &self.execution) {
@@ -1064,7 +1064,8 @@ mod tests {
         let other = prepare_transaction_plan(&module, function).unwrap();
         let other_binding = other.execution().bind(&module).unwrap();
         assert!(
-            plan.normal_return_path(&other_binding, path.endpoints().0).is_err(),
+            plan.normal_return_path(&other_binding, path.endpoints().0)
+                .is_err(),
             "return proof preparation requires the original plan's binding"
         );
         assert!(
