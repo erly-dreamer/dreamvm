@@ -1020,7 +1020,7 @@ fn exit_interrupt_delivers_completed_trap_exception() {
         match scheduler.run_one() {
             RunResult::Exception(
                 done,
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) if done == receiver => {
                 let (class, _, reason, _) = exception.into_parts();
                 assert_eq!(class, dreamvm_error::Class::Exit);

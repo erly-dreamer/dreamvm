@@ -42,7 +42,7 @@ use dreamvm_ir::{DreamModule, Instruction, lower};
 #[cfg(feature = "test-observability")]
 use dreamvm_process::ProcessPriority;
 use dreamvm_process::{ProcessExecutionRootKind, ProcessStatus, SpawnOpts};
-use dreamvm_sched::{InterpError, RunResult, Scheduler, SchedulerExitReason, SchedulerSet};
+use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason, SchedulerRunError, SchedulerSet};
 #[cfg(feature = "test-observability")]
 use dreamvm_term::RegionSetTermBuildRejection;
 use dreamvm_term::{
@@ -787,7 +787,7 @@ impl Scenario {
                     }
                     RunResult::Exception(
                         pid,
-                        dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                        dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
                     ) if awaited.iter().any(|awaited| awaited == &pid) => {
                         let (class, flags, reason, stacktrace) = exception.into_parts();
                         panic!(
@@ -830,7 +830,7 @@ impl Scenario {
                 }
                 RunResult::Exception(
                     pid,
-                    dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                    dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
                 ) if awaited.iter().any(|awaited| awaited == &pid) => {
                     let (class, flags, reason, stacktrace) = exception.into_parts();
                     panic!(
@@ -864,7 +864,7 @@ impl Scenario {
         &mut self,
         home: usize,
         awaited: &DreamPid,
-    ) -> dreamvm_interp::InterpError {
+    ) -> dreamvm_sched::SchedulerRunError {
         for _ in 0..DRIVE_BUDGET {
             match self.schedulers[home].run_one() {
                 RunResult::Exception(pid, error) if &pid == awaited => return error,
@@ -1474,7 +1474,7 @@ fn assert_parked_direct_process_bif_terminal(completion: TrapCompletion, expecte
         .expect("the real ProcessBIF trap retains its original pending future");
     drop(parked);
     let error = scenario.drive_home_until_exception(CALLER_HOME, &requester);
-    let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error else {
+    let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) = error else {
         panic!("direct ProcessBIF completion installed the wrong failure: {error:?}");
     };
     let (class, _flags, reason, _stacktrace) = exception.into_parts();
@@ -2267,7 +2267,7 @@ fn selected_save_calls_records_real_external_calls_in_process_info() {
             RunResult::Exited(exit, SchedulerExitReason::Normal, value) if exit == pid => {
                 Some(value)
             }
-            RunResult::Exception(exit, InterpError::OwnedUncaughtException(error))
+            RunResult::Exception(exit, SchedulerRunError::OwnedUncaughtException(error))
                 if exit == pid =>
             {
                 let (_, flags, reason, _) = error.into_parts();

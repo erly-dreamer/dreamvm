@@ -280,9 +280,9 @@ fn diagnostic_owned_shape(value: &dreamvm_term::OwnedTerm) -> String {
     }
 }
 
-fn exception_diagnostic(error: &dreamvm_interp::InterpError) -> String {
+fn exception_diagnostic(error: &dreamvm_sched::SchedulerRunError) -> String {
     let (reason, top_frame) = match error {
-        dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+        dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) => {
             let head = dreamvm_term::OwnedTermRolePath::root()
                 .cons_head()
                 .expect("stacktrace head path");
@@ -315,7 +315,7 @@ fn exception_diagnostic(error: &dreamvm_interp::InterpError) -> String {
         _ => (None, None),
     };
     let shapes = match error {
-        dreamvm_interp::InterpError::OwnedUncaughtException(exception) => format!(
+        dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) => format!(
             "reason={},stack={}",
             diagnostic_owned_shape(exception.reason()),
             diagnostic_owned_shape(exception.stacktrace()),
@@ -348,7 +348,7 @@ fn drive_dream_function(
             // uncaught reason through DOWN before inspecting its trace stream.
             RunResult::Exception(
                 _,
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) if function == "running_termination"
                 && exception.class() == dreamvm_error::Class::Error
                 && exception
@@ -409,7 +409,7 @@ fn assert_dream_entry_badarg(
         match scheduler.run_one() {
             RunResult::Exception(
                 pid,
-                dreamvm_interp::InterpError::OwnedUncaughtException(error),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(error),
             ) if &pid == entry => {
                 assert_eq!(
                     error.reason().as_portable_atom().map(Atom::as_str),

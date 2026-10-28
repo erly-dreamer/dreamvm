@@ -96,8 +96,10 @@ fn activate_erlang_wrappers(sched: &mut Scheduler) {
         .expect("activate public erlang wrappers");
 }
 
-fn exception_projection(error: dreamvm_interp::InterpError) -> (dreamvm_error::Class, Term, Term) {
-    let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error else {
+fn exception_projection(
+    error: dreamvm_sched::SchedulerRunError,
+) -> (dreamvm_error::Class, Term, Term) {
+    let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) = error else {
         panic!("unexpected interpreter failure: {error:?}");
     };
     let (class, _, reason, stack) = exception.into_parts();

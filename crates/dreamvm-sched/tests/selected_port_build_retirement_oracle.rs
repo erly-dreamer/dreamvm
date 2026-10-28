@@ -240,7 +240,9 @@ impl Scenario {
                     panic!("selected port-retirement probe exited abnormally: {reason:?}")
                 }
                 RunResult::Exception(pid, error) if &pid == entry => {
-                    if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error {
+                    if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) =
+                        error
+                    {
                         let (class, _, reason, stacktrace) = exception.into_parts();
                         panic!(
                             "selected port-retirement probe raised {class:?}: reason={:?}, stacktrace={:?}",

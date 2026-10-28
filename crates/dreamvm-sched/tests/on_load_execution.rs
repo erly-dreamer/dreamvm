@@ -432,7 +432,7 @@ fn auto_load_non_ok_hook_aborts_candidate_and_resumes_caller_with_undef() {
         .find_map(|_| match sched.run_one() {
             RunResult::Exception(
                 pid,
-                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) if pid == entry_pid => Some(exception),
             RunResult::Exception(pid, error) if pid == entry_pid => {
                 panic!("caller raised an unexpected interpreter error: {error:?}")
@@ -738,7 +738,7 @@ fn native_backed_call_fails_loud_when_wrapper_is_missing() {
         .find_map(|_| match sched.run_one() {
             RunResult::Exception(
                 pid,
-                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) if pid == entry_pid => Some(exception),
             RunResult::Exception(pid, error) if pid == entry_pid => {
                 panic!("entry pid raised an unexpected interpreter error: {error:?}")

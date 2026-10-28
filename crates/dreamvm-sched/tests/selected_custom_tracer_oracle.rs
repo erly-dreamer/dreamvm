@@ -151,7 +151,7 @@ fn run(
             }
             RunResult::Exception(
                 pid,
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) => {
                 let (class, flags, reason, stack) = exception.into_parts();
                 panic!(
@@ -407,7 +407,7 @@ run_with_nif() ->\n\
                 for out in [out0, out1] {
                     if let RunResult::Exception(
                         pid,
-                        dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                        dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
                     ) = out
                     {
                         let (class, flags, reason, stack) = exception.into_parts();

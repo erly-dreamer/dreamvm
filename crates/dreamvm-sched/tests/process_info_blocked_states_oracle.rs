@@ -92,7 +92,7 @@ fn run_fixture(fixture_name: &str) -> Term {
                 panic!("fixture {fixture_name}: peer {pid:?} exits abnormally: {reason:?}");
             }
             RunResult::Exception(pid, err) => {
-                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &err {
+                if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) = &err {
                     panic!(
                         "fixture {fixture_name}: pid {pid:?} raised {:?}, reason {:?}, stacktrace {:?}; {}",
                         exception.class(),

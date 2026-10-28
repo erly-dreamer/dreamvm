@@ -165,7 +165,7 @@ fn run_link_close(trapping: bool, priority: bool) {
             }
             crate::RunResult::Exception(
                 pid,
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                crate::SchedulerRunError::OwnedUncaughtException(exception),
             ) if pid == caller && !trapping => {
                 assert_eq!(exception.class(), dreamvm_error::Class::Exit);
                 assert_eq!(

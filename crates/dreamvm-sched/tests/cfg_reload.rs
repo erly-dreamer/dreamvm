@@ -54,10 +54,10 @@ fn atom(s: &str) -> Atom {
 
 fn report_process_exception(
     pid: dreamvm_term::Pid,
-    error: dreamvm_interp::InterpError,
+    error: dreamvm_sched::SchedulerRunError,
     scheduler: &Scheduler,
 ) {
-    if let dreamvm_interp::InterpError::OwnedUncaughtException(error) = error {
+    if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(error) = error {
         let (class, _, reason, stacktrace) = error.into_parts();
         let reason = dreamvm_etf::owned_to_etf(reason).expect("portable exception reason");
         // The application master's helper exits normally during stop.

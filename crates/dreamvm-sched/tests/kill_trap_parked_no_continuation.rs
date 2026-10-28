@@ -215,7 +215,8 @@ fn drive_and_watch(sched: &mut Scheduler, watcher: &dreamvm_term::Pid) -> bool {
             // leave no runnable bytecode before their accepted wake arrives.
             RunResult::Drained => sched.park_for_io_public(1),
             RunResult::Exception(pid, error) => {
-                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &error {
+                if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) = &error
+                {
                     panic!(
                         "process {pid:?} raised {:?}, reason {:?}, stack {:?}",
                         exception.class(),

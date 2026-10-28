@@ -7154,7 +7154,9 @@ impl Scenario {
                     panic!("selected get_map_elements fixture exited abnormally: {reason:?}")
                 }
                 RunResult::Exception(pid, error) if pid == *entry => {
-                    if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &error {
+                    if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) =
+                        &error
+                    {
                         panic!(
                             "selected fixture raised {:?}: {:?}, stack {:?}",
                             exception.class(),

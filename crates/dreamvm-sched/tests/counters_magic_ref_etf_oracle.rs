@@ -253,7 +253,7 @@ impl Scenario {
                 }
                 RunResult::Exception(
                     exited,
-                    dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                    dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
                 ) if &exited == pid => {
                     let (class, _, reason, stack) = exception.into_parts();
                     panic!(

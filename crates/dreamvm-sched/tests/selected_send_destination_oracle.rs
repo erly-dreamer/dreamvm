@@ -257,7 +257,7 @@ impl Scenario {
 
                 RunResult::Exception(
                     pid,
-                    dreamvm_interp::InterpError::OwnedUncaughtException(error),
+                    dreamvm_sched::SchedulerRunError::OwnedUncaughtException(error),
                 ) => {
                     let (class, _, reason, _) = error.into_parts();
                     let completion = Completion::Raised {

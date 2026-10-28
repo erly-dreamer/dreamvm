@@ -283,7 +283,7 @@ fn run_fixture_function(fixture_name: &str, function: &str) -> FixtureTerm {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == entry_pid => return value,
             RunResult::Exception(pid, err) if pid == entry_pid => match err {
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) => {
                     let (class, flags, reason, stacktrace) = exception.into_parts();
                     panic!(
                         "fixture {fixture_name}:{function}/0 entry pid raised: class={class:?} flags={flags:?} reason={:?} stacktrace={:?}",
@@ -497,7 +497,7 @@ fn assert_selected_binary_policy_case(
             }
             RunResult::Exception(
                 exited,
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) if exited == pid => {
                 let (class, flags, reason, stacktrace) = exception.into_parts();
                 panic!(
@@ -625,7 +625,7 @@ fn max_heap_size_off_heap_mailbox_flood_survives() {
             }
             RunResult::Exception(
                 exited,
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) if exited == pid => {
                 let (class, flags, reason, stacktrace) = exception.into_parts();
                 panic!(
@@ -684,7 +684,7 @@ fn selected_off_heap_mailbox_semantic_reservation_ignores_physical_storage() {
             }
             RunResult::Exception(
                 exited,
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) if exited == pid => {
                 let (class, flags, reason, stacktrace) = exception.into_parts();
                 panic!(

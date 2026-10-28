@@ -72,7 +72,7 @@ fn run_fixture_with_cap(fixture_name: &str, cap: u64) -> EtfTerm {
                 return dreamvm_etf::owned_to_etf(value).expect("project owned fixture result");
             }
             RunResult::Exception(pid, err) if pid == entry_pid => match err {
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) => {
                     let (class, _, reason, stack) = exception.into_parts();
                     let stack = format!("{:?}", dreamvm_etf::owned_to_etf(stack));
                     panic!(

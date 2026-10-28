@@ -242,7 +242,9 @@ impl Scenario {
                         .expect("selected fixture result projects to ETF");
                 }
                 RunResult::Exception(pid, error) if &pid == target => {
-                    if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error {
+                    if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) =
+                        error
+                    {
                         let (class, _, reason, stack) = exception.into_parts();
                         panic!(
                             "selected warning fixture raised {class:?}: reason={:?} stack={:?}",

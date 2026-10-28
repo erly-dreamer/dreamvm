@@ -242,7 +242,7 @@ fn drive_dirty_admission(scheduler: &mut Scheduler, pid: &dreamvm_term::Pid) {
             }
             RunResult::Exception(
                 ref failed,
-                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) if failed == pid => {
                 let (class, flags, reason, stacktrace) = exception.into_parts();
                 panic!(

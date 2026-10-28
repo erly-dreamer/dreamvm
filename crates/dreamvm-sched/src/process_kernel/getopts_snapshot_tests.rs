@@ -178,7 +178,7 @@ fn actual_selected_getopts_query_retains_snapshot_across_direct_publication_refu
             }
             crate::RunResult::Exception(target, failure) if target == pid => {
                 let probe = PROBE.with(|probe| format!("{:?}", probe.borrow()));
-                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &failure {
+                if let crate::SchedulerRunError::OwnedUncaughtException(exception) = &failure {
                     panic!(
                         "selected Query failed: reason={:?}, trace={:?}, probe={probe}",
                         dreamvm_etf::owned_to_etf(exception.reason().clone()),

@@ -310,7 +310,7 @@ fn selected_receive_removal_ignores_an_overwritten_match_register() {
                 panic!("dynamic system-task requester exited abnormally: {reason:?}")
             }
             RunResult::Exception(pid, error) if pid == requester => match error {
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) => {
                     let (class, flags, reason, stacktrace) = exception.into_parts();
                     panic!(
                         "dynamic system-task requester raised: class={class:?} flags={flags:?} reason={:?} stacktrace={:?}",

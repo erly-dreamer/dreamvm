@@ -221,7 +221,7 @@ fn spawn_parked(sched: &mut Scheduler) -> DreamPid {
             ),
             RunResult::Exception(
                 exited,
-                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) if exited == pid => {
                 let (class, _, reason, stacktrace) = exception.into_parts();
                 panic!(
@@ -420,7 +420,7 @@ fn run_dbg_smoke() -> Vec<String> {
             }
             RunResult::Exception(
                 pid,
-                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) => {
                 let (class, flags, reason, stacktrace) = exception.into_parts();
                 panic!(
@@ -538,7 +538,7 @@ fn run_fixture_result(fixture: &str, entry_fn: &str) -> Vec<String> {
             }
             RunResult::Exception(
                 pid,
-                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) => {
                 let (class, flags, reason, stacktrace) = exception.into_parts();
                 panic!(

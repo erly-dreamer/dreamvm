@@ -106,7 +106,7 @@ fn spawn_tracer_process(sched: &mut Scheduler) -> dreamvm_term::Pid {
             ),
             RunResult::Exception(
                 exited,
-                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) if exited == pid => {
                 let (class, _, reason, stacktrace) = exception.into_parts();
                 panic!(
@@ -1451,7 +1451,7 @@ fn deliver_token_message(
             ),
             RunResult::Exception(
                 exited,
-                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) if &exited == target => {
                 let (class, _, reason, stacktrace) = exception.into_parts();
                 panic!(

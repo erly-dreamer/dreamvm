@@ -321,7 +321,7 @@ fn proc_lib_crash_report_surfaces_real_reason_on_stack() {
         SpawnOpts::default(),
     );
 
-    let mut exit_result: Option<dreamvm_interp::InterpError> = None;
+    let mut exit_result: Option<dreamvm_sched::SchedulerRunError> = None;
     let mut returned_result = None;
     let mut parked_ms = 0u32;
     for _ in 0..20_000 {
@@ -358,15 +358,16 @@ fn proc_lib_crash_report_surfaces_real_reason_on_stack() {
     // - The reason must contain `test_init_crash_reason`.
     // - It must NOT be a bare `badarg` (logger ETS absence symptom).
     if let Some(ref err) = exit_result {
-        let err_str = if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = err {
-            format!(
-                "{:?}",
-                dreamvm_etf::owned_to_etf(exception.reason().clone())
-                    .expect("project crash reason")
-            )
-        } else {
-            format!("{err:?}")
-        };
+        let err_str =
+            if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) = err {
+                format!(
+                    "{:?}",
+                    dreamvm_etf::owned_to_etf(exception.reason().clone())
+                        .expect("project crash reason")
+                )
+            } else {
+                format!("{err:?}")
+            };
         assert!(
             err_str.contains("test_init_crash_reason"),
             "exit reason must contain `test_init_crash_reason`; got: {err_str}\n\
@@ -400,10 +401,12 @@ fn proc_lib_crash_report_surfaces_real_reason_on_stack() {
 /// The logger ETS badarg propagates as an `error` class exception with reason
 /// `badarg`.  A real init/1 crash reason (like `test_init_crash_reason`) has
 /// class `exit` or carries the custom reason atom.
-fn is_badarg_from_logger_ets(err: &dreamvm_interp::InterpError) -> bool {
-    use dreamvm_interp::InterpError;
+fn is_badarg_from_logger_ets(err: &dreamvm_sched::SchedulerRunError) -> bool {
+    use dreamvm_sched::SchedulerRunError;
     match err {
-        InterpError::OwnedUncaughtException(exc) if exc.class() == dreamvm_error::Class::Error => {
+        SchedulerRunError::OwnedUncaughtException(exc)
+            if exc.class() == dreamvm_error::Class::Error =>
+        {
             let reason_str = format!(
                 "{:?}",
                 dreamvm_etf::owned_to_etf(exc.reason().clone()).expect("project logger failure")

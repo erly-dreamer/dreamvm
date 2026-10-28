@@ -60,7 +60,8 @@ fn parked_remote_send_survives_slot_boundary_gc() {
                 break;
             }
             RunResult::Exception(p, error) if p == pid => {
-                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &error {
+                if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) = &error
+                {
                     panic!(
                         "remote-send fixture raised {:?}: {:?}, stack {:?}",
                         exception.class(),

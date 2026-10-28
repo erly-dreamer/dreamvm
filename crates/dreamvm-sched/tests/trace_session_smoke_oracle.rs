@@ -59,8 +59,8 @@ use erly_etf::Term;
 // Harness (same shape as dbg_trace_smoke_oracle.rs)
 // ---------------------------------------------------------------------------
 
-fn exception_failure(pid: dreamvm_term::Pid, error: dreamvm_interp::InterpError) -> ! {
-    if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error {
+fn exception_failure(pid: dreamvm_term::Pid, error: dreamvm_sched::SchedulerRunError) -> ! {
+    if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) = error {
         let (class, flags, reason, stacktrace) = exception.into_parts();
         panic!(
             "trace-session process {pid:?} raised class={class:?} flags={flags:?} reason={:?} stacktrace={:?}",

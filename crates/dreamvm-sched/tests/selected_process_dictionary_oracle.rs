@@ -221,7 +221,7 @@ fn selected_process_dictionary_matches_exact_otp_semantics() {
                     .position(|candidate| *candidate == pid)
                     .expect("the raising process is an entrypoint")];
                 match error {
-                    dreamvm_sched::InterpError::OwnedUncaughtException(exception) => {
+                    dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) => {
                         let (class, flags, reason, stacktrace) = exception.into_parts();
                         let reason = dreamvm_etf::owned_to_etf(reason);
                         let stacktrace = dreamvm_etf::owned_to_etf(stacktrace);

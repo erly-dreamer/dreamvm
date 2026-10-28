@@ -138,7 +138,7 @@ fn run_dream_two_home() -> EtfTerm {
                     return dreamvm_etf::owned_to_etf(value).expect("project exact fixture result");
                 }
                 RunResult::Exception(pid, error) if pid == watcher => match error {
-                    dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                    dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) => {
                         let (class, _, reason, stack) = exception.into_parts();
                         let stack = format!("{:?}", dreamvm_etf::owned_to_etf(stack));
                         panic!(

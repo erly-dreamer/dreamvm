@@ -97,7 +97,7 @@ fn selected_hibernate_fixture_preserves_zero_arity_behavior() {
             }
             RunResult::Exception(
                 pid,
-                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) if pid == entry => {
                 let (class, _, reason, stacktrace) = exception.into_parts();
                 let reason = owned_to_etf(reason).expect("portable hibernate exception reason");
@@ -110,7 +110,7 @@ fn selected_hibernate_fixture_preserves_zero_arity_behavior() {
             }
             RunResult::Exception(
                 pid,
-                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) => {
                 let (class, _, reason, stacktrace) = exception.into_parts();
                 panic!(

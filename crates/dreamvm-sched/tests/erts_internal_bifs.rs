@@ -94,7 +94,7 @@ fn drive_caller(dir: &Path, caller: &str, debugger_enabled: bool) -> Term {
                 panic!("purge caller exits abnormally: {reason:?}")
             }
             RunResult::Exception(pid, err) if pid == entry => {
-                if let dreamvm_sched::InterpError::OwnedUncaughtException(exception) = err {
+                if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) = err {
                     let (class, flags, reason, stacktrace) = exception.into_parts();
                     panic!(
                         "purge caller raised class={class:?} flags={flags:?} reason={:?} stacktrace={:?}",

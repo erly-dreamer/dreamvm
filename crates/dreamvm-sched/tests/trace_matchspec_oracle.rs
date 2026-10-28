@@ -192,7 +192,7 @@ fn run_scenario_with_flags(ms_term: Term, flags: u32) -> Vec<Term> {
             }
             RunResult::Exception(
                 pid,
-                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) if pid == tracee_pid => {
                 let (class, _, reason, stacktrace) = exception.into_parts();
                 panic!(
@@ -251,7 +251,7 @@ fn spawn_parked(sched: &mut Scheduler) -> Pid {
             ),
             RunResult::Exception(
                 exited,
-                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) if exited == pid => {
                 let (class, _, reason, stacktrace) = exception.into_parts();
                 panic!(

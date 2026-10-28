@@ -40,7 +40,8 @@ use dreamvm_ir::lower;
 use dreamvm_process::{ExitReason, FiberPark, ProcessPriority, ProcessStatus, SpawnOpts};
 use dreamvm_sched::fiber::spawn_fiber;
 use dreamvm_sched::{
-    ChildConfig, ChildPlan, EntryPoint, InterpError, RunResult, Scheduler, SchedulerExitReason,
+    ChildConfig, ChildPlan, EntryPoint, RunResult, Scheduler, SchedulerExitReason,
+    SchedulerRunError,
 };
 use dreamvm_term::OwnedTerm;
 use erly_etf::Term as EtfTerm;
@@ -580,7 +581,9 @@ fn fiber_body_panic_is_isolated_as_rust_panic_exit() {
             RunResult::Exited(p, reason, _) if p == fiber_pid => {
                 panic!("fiber panic must exit ABNORMALLY, got {reason:?}");
             }
-            RunResult::Exception(p, InterpError::OwnedUncaughtException(exc)) if p == fiber_pid => {
+            RunResult::Exception(p, SchedulerRunError::OwnedUncaughtException(exc))
+                if p == fiber_pid =>
+            {
                 reason_term = Some(project(exc.into_parts().2));
                 break;
             }
@@ -624,7 +627,9 @@ fn fiber_missing_park_desire_is_isolated_as_process_exit() {
             RunResult::Exited(p, reason, _) if p == fiber_pid => {
                 panic!("malformed fiber must exit abnormally, got {reason:?}");
             }
-            RunResult::Exception(p, InterpError::OwnedUncaughtException(exc)) if p == fiber_pid => {
+            RunResult::Exception(p, SchedulerRunError::OwnedUncaughtException(exc))
+                if p == fiber_pid =>
+            {
                 reason_term = Some(project(exc.into_parts().2));
                 break;
             }

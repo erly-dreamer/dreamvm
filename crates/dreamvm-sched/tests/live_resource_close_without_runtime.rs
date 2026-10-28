@@ -32,7 +32,7 @@ fn drive_readiness(
         let result = match scheduler.run_one() {
             RunResult::Exception(
                 _,
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) => {
                 let (class, _, reason, stacktrace) = exception.into_parts();
                 panic!(

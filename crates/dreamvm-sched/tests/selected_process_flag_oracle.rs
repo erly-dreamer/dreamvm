@@ -516,7 +516,7 @@ fn drive_to_exit(scheduler: &mut Scheduler, entry: &DreamPid) -> Value {
                 panic!("process_flag fixture exited abnormally: {reason:?}")
             }
             RunResult::Exception(pid, error) if &pid == entry => match error {
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) => {
                     let (class, flags, reason, stacktrace) = exception.into_parts();
                     panic!(
                         "process_flag fixture raised: class={class:?} flags={flags:?} reason={:?} stacktrace={:?}",
@@ -814,7 +814,7 @@ fn selected_process_flag_bif2_no_fail_owns_exact_badarg_frame() {
         .find_map(|_| match scenario.scheduler.run_one() {
             RunResult::Exception(
                 exited,
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) if exited == pid => {
                 let (_class, _flags, reason, stacktrace) = exception.into_parts();
                 Some((decode(reason), decode(stacktrace)))

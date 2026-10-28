@@ -101,7 +101,7 @@ fn drive_caller(dir: &Path, caller: &str) -> (Scheduler, Term) {
                 );
             }
             RunResult::Exception(pid, err) if pid == entry => {
-                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &err {
+                if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) = &err {
                     panic!(
                         "entry raised {:?}: {:?}, stack {:?}",
                         exception.class(),

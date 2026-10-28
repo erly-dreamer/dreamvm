@@ -148,7 +148,7 @@ fn run_checked_probe_with_fault(
             }
             RunResult::Exception(
                 exited,
-                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) if exited == pid => {
                 let (_, _, reason, stack) = exception.into_parts();
                 panic!(

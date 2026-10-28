@@ -643,7 +643,7 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                         break dreamvm_etf::owned_to_etf(value).unwrap();
                     }
                     crate::RunResult::Exception(pid, failure) => {
-                        if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) =
+                        if let crate::SchedulerRunError::OwnedUncaughtException(exception) =
                             &failure
                         {
                             panic!(
@@ -1126,8 +1126,7 @@ fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_
                         }
                     }
                     crate::RunResult::Exception(pid, failure) => {
-                        if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) =
-                            failure
+                        if let crate::SchedulerRunError::OwnedUncaughtException(exception) = failure
                         {
                             let (class, _, reason, stacktrace) = exception.into_parts();
                             assert!(

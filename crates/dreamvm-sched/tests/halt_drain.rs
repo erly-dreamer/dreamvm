@@ -44,9 +44,9 @@ fn fixture_scheduler() -> Scheduler {
     scheduler
 }
 
-fn exception_description(error: dreamvm_interp::InterpError) -> String {
+fn exception_description(error: dreamvm_sched::SchedulerRunError) -> String {
     match error {
-        dreamvm_interp::InterpError::OwnedUncaughtException(exception) => format!(
+        dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) => format!(
             "class={:?}, reason_atom={:?}, exception={exception:?}",
             exception.class(),
             exception

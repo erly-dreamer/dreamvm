@@ -129,7 +129,9 @@ impl Scenario {
                     panic!("selected maps iterator fixture exited abnormally: {reason:?}")
                 }
                 RunResult::Exception(pid, error) if pid == entry => {
-                    if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &error {
+                    if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) =
+                        &error
+                    {
                         panic!(
                             "selected maps iterator fixture raised {:?}: {:?}, stack {:?}",
                             exception.class(),

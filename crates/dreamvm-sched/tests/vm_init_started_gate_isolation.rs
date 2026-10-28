@@ -66,7 +66,8 @@ fn run_to_value(scheduler: &mut Scheduler, expected_pid: &Pid) -> Term {
                 return dreamvm_etf::owned_to_etf(result).expect("project notifier result");
             }
             RunResult::Exception(pid, error) if &pid == expected_pid => {
-                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &error {
+                if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) = &error
+                {
                     panic!(
                         "notifier raised {:?}, reason {:?}, stack {:?}",
                         exception.class(),

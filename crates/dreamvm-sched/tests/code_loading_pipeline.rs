@@ -208,7 +208,7 @@ fn drive_caller_with_bif_table(
                 return owned_to_etf(value).expect("decode selected caller result");
             }
             RunResult::Exception(pid, err) if pid == entry => match err {
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) => {
                     let (class, _, reason, stack) = exception.into_parts();
                     let stack = format!("{:?}", owned_to_etf(stack));
                     panic!(

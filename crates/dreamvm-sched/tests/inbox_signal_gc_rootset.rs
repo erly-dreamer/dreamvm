@@ -274,7 +274,7 @@ fn run_inbox_backlog_lifetime() -> OwnedTerm {
             }
             RunResult::Exception(
                 exited,
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) if exited == receiver => {
                 let (class, flags, reason, stacktrace) = exception.into_parts();
                 panic!(

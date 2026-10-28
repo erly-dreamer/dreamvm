@@ -24,7 +24,7 @@
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! use dreamvm_atom_table::AtomTable;
 //! use dreamvm_bif_erlang::BifTable;
-//! use dreamvm_sched::{RunResult, Scheduler, SchedulerSet};
+//! use dreamvm_sched::{RunResult, Scheduler, SchedulerRunError, SchedulerSet};
 //!
 //! let primary = Scheduler::new(AtomTable::default(), BifTable::default())?;
 //! let set = SchedulerSet::build(primary, 4);
@@ -34,6 +34,12 @@
 //! loop {
 //!     match sched.run_one() {
 //!         RunResult::Drained | RunResult::HaltRequested(_) => break,
+//!         RunResult::Exception(pid, SchedulerRunError::OwnedUncaughtException(error)) => {
+//!             eprintln!("process {pid:?} raised: {error:?}");
+//!         }
+//!         RunResult::Exception(pid, error) => {
+//!             eprintln!("process {pid:?} could not complete: {error}");
+//!         }
 //!         _ => {}
 //!     }
 //! }

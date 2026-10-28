@@ -165,7 +165,7 @@ fn run_fixture_entry(function: &str, expected: &str) {
                 panic!("fixture entry {function} exited abnormally: {reason:?}")
             }
             RunResult::Exception(pid, err) if pid == entry => match err {
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) => {
                     let (class, _, reason, stack) = exception.into_parts();
                     let reason = dreamvm_etf::owned_to_etf(reason);
                     let stack = dreamvm_etf::owned_to_etf(stack);

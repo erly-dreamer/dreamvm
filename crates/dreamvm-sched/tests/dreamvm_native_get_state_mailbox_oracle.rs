@@ -241,7 +241,7 @@ impl Scenario {
                 }
                 RunResult::Exception(
                     pid,
-                    dreamvm_interp::InterpError::OwnedUncaughtException(error),
+                    dreamvm_sched::SchedulerRunError::OwnedUncaughtException(error),
                 ) if &pid == target => {
                     let (class, _, reason, _) = error.into_parts();
                     return Completion::Raised {
@@ -347,7 +347,7 @@ impl Scenario {
 
                 RunResult::Exception(
                     pid,
-                    dreamvm_interp::InterpError::OwnedUncaughtException(error),
+                    dreamvm_sched::SchedulerRunError::OwnedUncaughtException(error),
                 ) if &pid == observed => {
                     let (class, _, reason, _) = error.into_parts();
                     return Some(Completion::Raised {

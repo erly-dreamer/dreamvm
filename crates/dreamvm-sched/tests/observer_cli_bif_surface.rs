@@ -158,7 +158,7 @@ fn drive_on_scheduler_stack(dir: &Path, name: &str, max_slots: usize) -> Term {
                 return dreamvm_etf::owned_to_etf(value).expect("project observer probe result");
             }
             RunResult::Exception(pid, err) if pid == entry => {
-                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &err {
+                if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) = &err {
                     panic!(
                         "selected probe raised {:?}: {:?}, stack {:?}",
                         exception.class(),

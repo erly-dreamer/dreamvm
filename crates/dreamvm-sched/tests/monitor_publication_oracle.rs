@@ -37,7 +37,7 @@ fn run_dream(schedulers: usize) -> erly_etf::Term {
                     return dreamvm_etf::owned_to_etf(result).unwrap();
                 }
                 RunResult::Exception(pid, error) if pid == entry => match error {
-                    dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                    dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) => {
                         let (class, _, reason, stack) = exception.into_parts();
                         panic!(
                             "monitor publication raised {class:?}: {:?}; stack={:?}",

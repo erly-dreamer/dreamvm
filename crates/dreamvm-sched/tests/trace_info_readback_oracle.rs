@@ -99,7 +99,7 @@ fn run_fixture() -> EtfTerm {
                 panic!("trace_info_readback:run/0 exited abnormally: {reason:?}");
             }
             RunResult::Exception(pid, err) if pid == entry => {
-                if let dreamvm_interp::InterpError::OwnedUncaughtException(error) = err {
+                if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(error) = err {
                     panic!(
                         "trace_info_readback raised: reason={:?} stack={:?}",
                         dreamvm_etf::owned_to_etf(error.reason().clone()),

@@ -264,7 +264,8 @@ fn exit_owned_port(scheduler: &mut Scheduler, owner: &Pid) -> dreamvm_term::Port
                 return port;
             }
             RunResult::Exception(pid, error) if pid == caller => {
-                let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error else {
+                let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) = error
+                else {
                     panic!("port-exit framework failure: {error:?}")
                 };
                 let (class, _, reason, stack) = exception.into_parts();

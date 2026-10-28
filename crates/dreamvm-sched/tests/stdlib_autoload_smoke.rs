@@ -209,7 +209,7 @@ fn drive_smoke(dir: &Path, name: &str, extra_paths: &[PathBuf], max_slots: usize
             }
             RunResult::Exception(pid, err) if pid == entry => {
                 return Outcome::Raised(match err {
-                    dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                    dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) => {
                         let (class, flags, reason, stacktrace) = exception.into_parts();
                         format!(
                             "class={class:?} flags={flags:?} reason={:?} stacktrace={:?}",

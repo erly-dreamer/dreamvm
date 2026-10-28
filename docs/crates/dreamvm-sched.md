@@ -1,5 +1,11 @@
 # dreamvm-sched
 
+A completed BEAM scheduler result exposes `SchedulerRunError`: an uncaught
+exception carries its detached reason and stacktrace after process close, while
+operand, select-value and activation-retry failures retain their typed cause
+and the process remains resident. `run_entry` converts these to the existing
+interpreter error at its entry boundary.
+
 ## Purpose
 
 `dreamvm-sched` owns BEAM scheduling and native process runtime coordination.

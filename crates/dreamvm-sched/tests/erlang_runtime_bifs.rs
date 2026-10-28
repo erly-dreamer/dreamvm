@@ -38,8 +38,8 @@ fn runtime_scheduler() -> Scheduler {
     scheduler
 }
 
-fn entry_exception(error: dreamvm_interp::InterpError) -> ! {
-    if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error {
+fn entry_exception(error: dreamvm_sched::SchedulerRunError) -> ! {
+    if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) = error {
         let (class, flags, reason, stacktrace) = exception.into_parts();
         panic!(
             "entry raised: class={class:?} flags={flags:?} reason={:?} stacktrace={:?}",

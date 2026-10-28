@@ -44,7 +44,7 @@ use dreamvm_process::ProcessStatus;
 
 use erly_symbols::Atom;
 
-use crate::{InterpError, RunResult, Scheduler};
+use crate::{RunResult, Scheduler};
 
 struct BootReasonDisplay<'reason>(&'reason OwnedTerm);
 
@@ -1332,7 +1332,7 @@ fn drive_until_exit(
                 return DriveOutcome::Abnormal(reason);
             }
 
-            RunResult::Exception(pid, InterpError::OwnedUncaughtException(exc))
+            RunResult::Exception(pid, crate::SchedulerRunError::OwnedUncaughtException(exc))
                 if pid == *target =>
             {
                 return DriveOutcome::Abnormal(exc.reason().clone());
@@ -1401,8 +1401,7 @@ fn drive_until_exit(
                                 }
                             }
                             BootDrainBudget::SiblingWait => {
-                                let next_timer_deadline =
-                                    scheduler.next_process_timer_deadline();
+                                let next_timer_deadline = scheduler.next_process_timer_deadline();
                                 if !scheduler.port_table_mut().is_empty()
                                     || next_timer_deadline.is_some()
                                 {
@@ -1959,7 +1958,9 @@ mod tests {
         BootExecutor::new(&mut sched)
             .with_apply_slot_budget(2_000_000)
             .run(&apply_script("init_unadmitted", "go"))
-            .unwrap_or_else(|error| panic!("an unadmitted init sink must fail its caller: {error}"));
+            .unwrap_or_else(|error| {
+                panic!("an unadmitted init sink must fail its caller: {error}")
+            });
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3466,8 +3467,8 @@ mod tests {
 
     #[test]
     fn classify_boot_drain_attributes_specific_waiter_when_hosted_ingress_latched() {
-        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new())
-            .expect("qualified test VM clock");
+        let mut sched =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         sched
             .kernel
             .claim_resident_home()
@@ -3479,7 +3480,8 @@ mod tests {
         let mut observed_node_waiter = None;
 
         // 1. Unwakeable resident with no trap, sibling, or port classifies as HostedIngress.
-        let disposition = classify_boot_drain(&mut sched, &target, &mut observed_node_waiter, false);
+        let disposition =
+            classify_boot_drain(&mut sched, &target, &mut observed_node_waiter, false);
         assert_eq!(
             disposition,
             BootDrainDisposition::Wait {
@@ -3500,7 +3502,8 @@ mod tests {
             .expect("target resident exists");
         assert!(sched.has_trap_waiting_resident());
 
-        let disposition = classify_boot_drain(&mut sched, &target, &mut observed_node_waiter, false);
+        let disposition =
+            classify_boot_drain(&mut sched, &target, &mut observed_node_waiter, false);
         assert_eq!(
             disposition,
             BootDrainDisposition::Wait {
@@ -3531,7 +3534,8 @@ mod tests {
             .expect("open ram file port");
         assert!(!sched.port_table_mut().is_empty());
 
-        let disposition = classify_boot_drain(&mut sched, &target, &mut observed_node_waiter, false);
+        let disposition =
+            classify_boot_drain(&mut sched, &target, &mut observed_node_waiter, false);
         assert_eq!(
             disposition,
             BootDrainDisposition::Wait {

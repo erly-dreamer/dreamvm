@@ -122,7 +122,7 @@ fn run_dream() -> EtfTerm {
         match result {
             RunResult::Exception(
                 exited,
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) if exited == pid => {
                 let (class, _flags, reason, stack) = exception.into_parts();
                 assert_eq!(class, Class::Error);

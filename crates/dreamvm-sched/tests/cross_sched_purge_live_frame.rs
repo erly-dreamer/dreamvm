@@ -30,8 +30,8 @@ fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> Loc
         .expect("the placement and baseline directories only track pids owned by this VM")
 }
 
-fn reject_peer_exception(pid: &DreamPid, error: &dreamvm_interp::InterpError) -> ! {
-    if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error {
+fn reject_peer_exception(pid: &DreamPid, error: &dreamvm_sched::SchedulerRunError) -> ! {
+    if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) = error {
         panic!(
             "fixture pid {pid:?} raised {:?}, reason {:?}, stacktrace {:?}",
             exception.class(),

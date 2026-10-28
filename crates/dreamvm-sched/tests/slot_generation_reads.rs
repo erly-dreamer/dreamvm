@@ -95,7 +95,7 @@ fn custody_counts(module_name: &str, rounds: i32) -> (u64, u64, u64) {
             }
             RunResult::Exception(
                 exited,
-                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) if exited == pid => {
                 let (_, _, reason, stack) = exception.into_parts();
                 panic!(

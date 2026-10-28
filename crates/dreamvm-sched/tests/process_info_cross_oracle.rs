@@ -106,7 +106,7 @@ fn run_fixture_on_beam_stack(fixture_name: &str, function: &str) -> Term {
                 return dreamvm_etf::owned_to_etf(value).expect("project exact snapshot result");
             }
             RunResult::Exception(pid, err) if pid == entry_pid => match err {
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) => {
                     let (class, _, reason, stack) = exception.into_parts();
                     panic!(
                         "fixture {fixture_name}: {class:?}, reason={:?}, stack={:?}",

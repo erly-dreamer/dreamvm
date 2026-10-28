@@ -572,7 +572,7 @@ fn claim_remote_calls(
             ),
             RunResult::Exception(
                 pid,
-                dreamvm_interp::InterpError::OwnedUncaughtException(error),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(error),
             ) if pid == *caller => {
                 let (class, flags, reason, stacktrace) = error.into_parts();
                 panic!(
@@ -749,7 +749,8 @@ fn fiber_apply_waits_for_unread_queue_mode_conversion() {
                 break;
             }
             RunResult::Exception(pid, error) if pid == fiber => {
-                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &error {
+                if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) = &error
+                {
                     panic!(
                         "Fiber conversion raised {:?}, stack {:?}",
                         dreamvm_etf::owned_to_etf(exception.reason().clone()),
@@ -1046,7 +1047,8 @@ fn beam_send_prices_native_fiber_alias_and_resumes_original_call() {
     for _ in 0..20_000 {
         match sched.run_one() {
             RunResult::Exception(pid, error) if pid == sender || pid == client => {
-                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &error {
+                if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) = &error
+                {
                     panic!(
                         "selected sender or Fiber {pid:?} raised: reason={:?}, stack={:?}",
                         dreamvm_etf::owned_to_etf(exception.reason().clone()),
@@ -2286,7 +2288,7 @@ fn fiber_remote_registered_send_uses_the_distribution_queue() {
                     "registered sender exits before queue publication: reason={reason:?}, value={:?}",
                     dreamvm_etf::owned_to_etf(value)
                 ),
-                RunResult::Exception(pid, dreamvm_interp::InterpError::OwnedUncaughtException(error))
+                RunResult::Exception(pid, dreamvm_sched::SchedulerRunError::OwnedUncaughtException(error))
                     if pid == fiber_pid =>
                 {
                     let (class, flags, reason, stacktrace) = error.into_parts();
@@ -3755,7 +3757,7 @@ fn fiber_foreign_owned_resource_build_terminates_without_replay() {
                 match scheduler.run_one() {
                     RunResult::Exception(
                         pid,
-                        dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                        dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
                     ) if pid == fiber => {
                         assert_eq!(exception.class(), dreamvm_error::Class::Exit);
                         assert!(

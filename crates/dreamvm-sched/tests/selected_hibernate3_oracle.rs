@@ -96,7 +96,7 @@ fn dream_hibernate_three_preserves_ordered_args_and_queued_wake() {
             }
             RunResult::Exception(
                 pid,
-                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) if pid == entry => {
                 let (class, _, reason, stacktrace) = exception.into_parts();
                 let reason = owned_to_etf(reason).expect("portable hibernate exception reason");
@@ -109,7 +109,7 @@ fn dream_hibernate_three_preserves_ordered_args_and_queued_wake() {
             }
             RunResult::Exception(
                 pid,
-                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) => {
                 let (class, _, reason, stacktrace) = exception.into_parts();
                 panic!(

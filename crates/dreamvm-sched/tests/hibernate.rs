@@ -75,7 +75,7 @@ fn drive_until_exception(scheduler: &mut Scheduler, pid: &dreamvm_term::Pid, slo
         match scheduler.run_one() {
             RunResult::Exception(
                 exited,
-                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
             ) if &exited == pid => {
                 let (_, _, reason, _) = exception.into_parts();
                 return dreamvm_etf::owned_to_etf(reason).expect("hibernate exception exports");

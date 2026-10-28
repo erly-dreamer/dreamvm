@@ -132,7 +132,7 @@ fn demonitor_flush_scrubs_already_fired_monitor() {
                 panic!("entry exited abnormally: {reason:?}")
             }
             RunResult::Exception(pid, err) if pid == entry => {
-                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &err {
+                if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) = &err {
                     panic!(
                         "entry raised {:?}: {:?}, stack {:?}",
                         exception.class(),

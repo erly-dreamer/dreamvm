@@ -107,7 +107,9 @@ impl ScalarHarness {
                     return atom.as_str().to_owned();
                 }
                 RunResult::Exception(raised, error) if raised == pid => {
-                    if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &error {
+                    if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) =
+                        &error
+                    {
                         panic!(
                             "selected probe raised {:?}: {:?}, stack {:?}",
                             exception.class(),

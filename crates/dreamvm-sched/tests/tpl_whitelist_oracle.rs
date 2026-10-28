@@ -116,7 +116,7 @@ fn run_entry() -> Vec<Term> {
                 panic!("tpl whitelist peer {pid:?} exited abnormally: {reason:?}");
             }
             RunResult::Exception(pid, err) => {
-                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &err {
+                if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) = &err {
                     panic!(
                         "tpl whitelist peer {pid:?} raised {:?}, reason {:?}, stacktrace {:?}",
                         exception.class(),

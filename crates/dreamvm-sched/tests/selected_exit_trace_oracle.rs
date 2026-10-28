@@ -144,7 +144,7 @@ fn run_fixture_exit(
             RunResult::Exited(pid, reason, _) if pid == tracee => Some(reason),
             RunResult::Exception(
                 pid,
-                dreamvm_interp::InterpError::OwnedUncaughtException(error),
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(error),
             ) if pid == tracee => {
                 assert_eq!(error.class(), dreamvm_error::Class::Exit);
                 assert!(

@@ -232,7 +232,7 @@ fn main() {
                 }
                 RunResult::Exception(
                     pid_out,
-                    dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+                    dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
                 ) if pid_out == pid => {
                     let (class, flags, reason, stacktrace) = exception.into_parts();
                     let snapshot = scheduler.render_process_snapshot();
@@ -258,7 +258,7 @@ fn main() {
                 }
                 RunResult::Exception(
                     pid_out,
-                    dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+                    dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception),
                 ) => {
                     let (class, flags, reason, stacktrace) = exception.into_parts();
                     let snapshot = scheduler.render_process_snapshot();

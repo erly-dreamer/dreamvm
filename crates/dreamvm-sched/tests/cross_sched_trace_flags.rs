@@ -202,7 +202,9 @@ fn run_trace_fixture(
                     return dreamvm_etf::owned_to_etf(value).expect("project trace count");
                 }
                 RunResult::Exception(pid, error) => {
-                    if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &error {
+                    if let dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) =
+                        &error
+                    {
                         panic!(
                             "trace caller or peer {pid:?} raised {:?}, reason {:?}, stack {:?}",
                             exception.class(),

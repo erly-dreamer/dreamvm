@@ -119,7 +119,7 @@ impl Worker {
             }
             crate::RunResult::Exception(
                 pid,
-                dreamvm_interp::InterpError::OwnedUncaughtException(error),
+                crate::SchedulerRunError::OwnedUncaughtException(error),
             ) if self.expected_normal_exit.as_ref() == Some(&pid) => {
                 let (class, _, reason, _) = error.into_parts();
                 assert_eq!(class, dreamvm_error::Class::Exit);

@@ -568,7 +568,7 @@ fn selected_persistent_term_detaches_one_hybrid_cohort_across_major_gc() {
                 panic!("persistent-term fixture exited abnormally: {reason:?}")
             }
             RunResult::Exception(pid, error) if pid == entry => match error {
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                dreamvm_sched::SchedulerRunError::OwnedUncaughtException(exception) => {
                     let (class, flags, reason, stacktrace) = exception.into_parts();
                     panic!(
                         "persistent-term fixture raised {class:?} {flags:?}: reason={:?}, stacktrace={:?}",
