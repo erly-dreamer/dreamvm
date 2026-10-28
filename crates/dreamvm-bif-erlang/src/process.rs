@@ -5677,12 +5677,12 @@ fn bif_spawn_request_abandon_1_selected<'call>(
             .raise(ExceptionSpec::RustPanic)
             .expect("one process BIF call has one current resident");
     }
-    let Some(abandoned) = process.abandon_dist_spawn_request(&reference) else {
+    if process.select_dist_spawn_abandon(reference).is_err() {
         return call
-            .raise(ExceptionSpec::RustPanic)
-            .expect("one process BIF call has one current resident");
-    };
-    call.return_bool(args, abandoned).unwrap_or_else(|_| {
+            .raise(ExceptionSpec::SystemLimit)
+            .expect("a refused selected effect leaves the exception terminal available");
+    }
+    call.return_bool(args, true).unwrap_or_else(|_| {
         call.raise(ExceptionSpec::SystemLimit)
             .expect("a rejected boolean leaves the exception terminal available")
     })

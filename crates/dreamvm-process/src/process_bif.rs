@@ -876,6 +876,8 @@ pub enum SelectedProcessBifEffect {
     ),
     /// Observe every actual normal home before completing an allocator request.
     Allocator(SelectedAllocatorRequest),
+    /// Abandon one distributed spawn request after its result is prepared.
+    DistSpawnAbandon(dreamvm_term::Ref),
     /// End the caller's current scheduler slot after publishing `true`.
     Yield,
     /// Collect the exact caller before its next BEAM instruction executes.
@@ -1468,11 +1470,6 @@ trait SelectedProcessBifResidents {
         cursor: u32,
     ) -> Result<Vec<Pid>, std::collections::TryReserveError>;
     fn monitor_active(&self, reference: &dreamvm_term::Ref) -> bool;
-    fn abandon_dist_spawn_request(
-        &mut self,
-        requester: &Pid,
-        reference: &dreamvm_term::Ref,
-    ) -> bool;
     fn trace_info_function_exists(
         &self,
         module: &erly_symbols::Atom,
@@ -1575,43 +1572,6 @@ impl SelectedProcessBifResidents for ResidentOps<'_, '_> {
         ResidentOps::current_pid(self).is_some_and(|caller| {
             ResidentOps::outgoing_monitor_target(self, caller, reference).is_some()
         })
-    }
-
-    fn abandon_dist_spawn_request(
-        &mut self,
-        requester: &Pid,
-        reference: &dreamvm_term::Ref,
-    ) -> bool {
-        if reference
-            .local_parts(ResidentOps::identity_domain(self))
-            .is_none()
-        {
-            return false;
-        }
-        let Some(reply_state) =
-            ResidentOps::take_dist_spawn_reply_state(self, requester, reference)
-        else {
-            return false;
-        };
-        let unsent = ResidentOps::cancel_queued_dist_spawn_request(self, requester, reference);
-        if !unsent && (reply_state.link || reply_state.monitor) {
-            // A saturated cleanup registry quarantines the peer and closes it
-            // through the transport owner for this exact connection epoch.
-            ResidentOps::record_dist_spawn_cleanup(
-                self,
-                requester.clone(),
-                reference.clone(),
-                crate::DistSpawnCleanupState {
-                    peer_node: reply_state.peer_node,
-                    connection_epoch: reply_state.connection_epoch,
-                    link: reply_state.link,
-                    monitor: reply_state.monitor,
-                    abandoned: true,
-                    exit_reason: None,
-                },
-            );
-        }
-        true
     }
 
     fn trace_info_function_exists(
@@ -2303,17 +2263,21 @@ impl<'resident> ProcessBifContext<'resident> {
         ProcessBifLiveness::Await(wait)
     }
 
-    /// Abandon one outstanding distributed spawn request owned by this caller.
-    /// A foreign or stale reference is a valid reference with no outstanding
-    /// request. Late link and monitor cleanup remains in the VM registry after
-    /// the process-owned reply state is consumed.
-    #[must_use]
-    pub fn abandon_dist_spawn_request(&mut self, reference: &dreamvm_term::Ref) -> Option<bool> {
-        let requester = self.residents.current_pid()?.clone();
-        Some(
-            self.residents
-                .abandon_dist_spawn_request(&requester, reference),
-        )
+    /// Select one distributed spawn abandonment for scheduler settlement.
+    ///
+    /// The scheduler determines the boolean result and retains canceled
+    /// sources until their postlease retirement. A stale or foreign reference
+    /// returns false when the selected operation settles.
+    ///
+    /// # Errors
+    /// Returns an error if another selected effect already occupies this call
+    /// or the current resident is unavailable.
+    pub fn select_dist_spawn_abandon(&mut self, reference: dreamvm_term::Ref) -> Result<(), ()> {
+        if self.effect.is_some() || self.residents.current_pid().is_none() {
+            return Err(());
+        }
+        self.effect = Some(SelectedProcessBifEffect::DistSpawnAbandon(reference));
+        Ok(())
     }
 
     /// Read static classification from the exact currently borrowed resident.
@@ -3218,26 +3182,26 @@ impl<'resident> ProcessBifContext<'resident> {
     pub fn retain_owned_apply_failure(
         &mut self,
         incident: Option<Box<dyn std::any::Any + Send>>,
-        outcome: Option<SelectedNativeOutcome<'_>>,
+        outcome: Option<dreamvm_bif_traits::SelectedOwnedOutcome>,
     ) -> bool {
         let Some(SelectedProcessBifEffect::Apply(request)) = self.effect.as_mut() else {
             return false;
         };
         let outcome = match outcome {
-            Some(SelectedNativeOutcome::TrapFuture(future)) => {
+            Some(dreamvm_bif_traits::SelectedOwnedOutcome::TrapFuture(future)) => {
                 Some(RejectedProcessApplyOutcome::Trap(future))
             }
-            Some(SelectedNativeOutcome::YieldingBifStart(start)) => {
+            Some(dreamvm_bif_traits::SelectedOwnedOutcome::YieldingBifStart(start)) => {
                 Some(RejectedProcessApplyOutcome::Yielding(start.into_transfer()))
             }
-            Some(SelectedNativeOutcome::MailboxAwaitStart(start)) => {
+            Some(dreamvm_bif_traits::SelectedOwnedOutcome::MailboxAwaitStart(start)) => {
                 Some(RejectedProcessApplyOutcome::Mailbox(start))
             }
             Some(
-                SelectedNativeOutcome::NotHandled
-                | SelectedNativeOutcome::Return(_)
-                | SelectedNativeOutcome::Except(_)
-                | SelectedNativeOutcome::ExitBuild(_),
+                dreamvm_bif_traits::SelectedOwnedOutcome::NotHandled
+                | dreamvm_bif_traits::SelectedOwnedOutcome::Return
+                | dreamvm_bif_traits::SelectedOwnedOutcome::Except
+                | dreamvm_bif_traits::SelectedOwnedOutcome::ExitBuild(_),
             )
             | None => None,
         };
@@ -3270,12 +3234,16 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Validate the terminal/effect pairing before either becomes visible.
     #[doc(hidden)]
-    pub fn effect_matches_outcome(&self, outcome: &SelectedNativeOutcome<'_>) -> bool {
+    pub fn effect_matches_outcome(
+        &self,
+        outcome: &dreamvm_bif_traits::SelectedOwnedOutcome,
+    ) -> bool {
         match (&self.effect, outcome) {
             (None, _) => true,
             (
                 Some(
                     SelectedProcessBifEffect::Apply(_)
+                    | SelectedProcessBifEffect::DistSpawnAbandon(_)
                     | SelectedProcessBifEffect::Yield
                     | SelectedProcessBifEffect::SelfGc { .. }
                     | SelectedProcessBifEffect::ProcessFlag(_)
@@ -3306,7 +3274,7 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::LocalTimerAccess { .. }
                     | SelectedProcessBifEffect::AsyncTimerAccess { .. },
                 ),
-                SelectedNativeOutcome::Return(_),
+                dreamvm_bif_traits::SelectedOwnedOutcome::Return,
             ) => true,
             (
                 Some(
@@ -3319,18 +3287,18 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::Introspection { .. }
                     | SelectedProcessBifEffect::RemoteTimerAccess { .. },
                 ),
-                SelectedNativeOutcome::TrapFuture(_),
+                dreamvm_bif_traits::SelectedOwnedOutcome::TrapFuture(_),
             ) => true,
             (
                 Some(SelectedProcessBifEffect::Introspection {
                     request: SelectedIntrospectRequest::TraceInfo { .. },
                     ..
                 }),
-                SelectedNativeOutcome::YieldingBifStart(_),
+                dreamvm_bif_traits::SelectedOwnedOutcome::YieldingBifStart(_),
             ) => true,
             (
                 Some(SelectedProcessBifEffect::DistSpawnRequest(_)),
-                SelectedNativeOutcome::YieldingBifStart(_),
+                dreamvm_bif_traits::SelectedOwnedOutcome::YieldingBifStart(_),
             ) => true,
             (Some(_), _) => false,
         }
@@ -3640,14 +3608,6 @@ mod selected_atom_intern_tests {
         }
 
         fn monitor_active(&self, _reference: &dreamvm_term::Ref) -> bool {
-            false
-        }
-
-        fn abandon_dist_spawn_request(
-            &mut self,
-            _requester: &Pid,
-            _reference: &dreamvm_term::Ref,
-        ) -> bool {
             false
         }
 
