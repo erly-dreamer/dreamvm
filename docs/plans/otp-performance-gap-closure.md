@@ -122,11 +122,12 @@ callback and erased lender are deleted. Selected BIF rows retain their
 resolved cost/provider identity and immutable classification. Current-process
 queries avoid owned target reconstruction, and multi-field BIF/interpreter
 tuple reads reuse their checked coordinate. The materialization seat checks
-for an empty admitted value before moving its large payload. Its existing nonempty settlement and retirement ownership
-remain unchanged. Remaining operation costs belong to their actual consumers
-and measured execution boundaries. Completed scheduler results now carry only
-their actual terminal error families; the entry boundary preserves conversion
-to the interpreter error. The direct historical ring, gen_server and ETF
+for an empty admitted value before moving its large payload. Its existing
+nonempty settlement and retirement ownership remain unchanged. Remaining
+operation costs belong to their actual consumers and measured execution
+boundaries. Completed scheduler results carry only their actual completed
+operation failures; the entry boundary preserves conversion to the interpreter
+error. The direct historical ring, gen_server and ETF
 whole-child controls remain above the reconstruction. These cuts do not
 establish numerical recovery.
 

@@ -1,10 +1,11 @@
 # Completed scheduler results, 2026-10-28
 
-The completed scheduler result carries only its actual terminal error families;
-the entry boundary converts them to the existing interpreter error. It retains
-the original exception and typed failure ownership without allocating on a
-stop. Source and API reviews are clean. Strict workspace all-target lint,
-affected scheduler controls, the integrated gate and scheduler doctest pass;
+The completed scheduler result carries only its actual completed operation
+failures; the entry boundary converts them to the existing interpreter error.
+It retains the original exception and typed failure ownership without adding
+an allocation to the handoff. Source and API reviews are clean. Strict
+workspace all-target lint, affected scheduler controls, the integrated gate
+and scheduler doctest pass;
 this candidate has not repeated workspace nextest or full preflight.
 
 The ordinary CLI parent is `d0dce0d490`, SHA-256
