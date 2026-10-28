@@ -656,12 +656,12 @@ impl<'scope, 'heap, 'dispatch, 'ctx> SelectedNativeRunScope<'scope, 'heap, 'disp
         return_path: Option<&'plan dreamvm_native_statepoint::TransactionReturnPath>,
         return_kinds: Option<&'plan [Option<dreamvm_native_statepoint::TransactionSiteKind>]>,
         observed_epoch: u64,
-        callback: impl for<'scope, 'dispatch, 'ctx, 'term_scope> FnOnce(
+        callback: impl for<'lend> FnOnce(
             dreamvm_interp::NativeTransactionInvocationScope<
-                'scope,
+                'lend,
                 'dispatch,
                 'ctx,
-                'term_scope,
+                'heap,
                 'plan,
             >,
         ) -> R,
