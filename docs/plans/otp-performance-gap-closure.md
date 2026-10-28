@@ -158,9 +158,14 @@ deadlines under the existing isolated test policy.
 The workspace corrections are joined and independently reviewed. The integrated
 gate passes, and failures found by the workspace sweeps pass their focused
 reruns, including the combined-feature resource-retirement and storage-opening
-controls. Measure ordinary-release delivery and complete request/reply
-workloads. The broader S3 allocation and settlement targets above remain
-separate acceptance.
+controls. The [ordinary-release comparison](../perf/runs/selected-send-copy-2026-10-28.md)
+finds higher CPU for original ring and gen_server and slower raw and typed
+native service rows and Fiber control. Other native ranges overlap. Most added
+startup RSS is file-backed executable residency; no per-process heap-growth cause is
+established. Attribute the full gen-call process-BIF and copy misses and the
+native ingress/channel-alias path before selecting further cost removals.
+Local paid-copy requests, the broader S3 allocation and settlement targets,
+and original recovery remain separate acceptance.
 
 Combined validation must cover occurrence-expanded OTP sizing, literal
 exclusion, alternate alias and priority envelopes, tokenless self sharing and

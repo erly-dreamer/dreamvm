@@ -1,0 +1,163 @@
+# Selected-send cost and qualification, 2026-10-28
+
+The selected-send copy-accounting and ordering cut increases whole-child CPU
+on the original ring and gen_server commands against its borrowed-context
+parent. Repeat samples confirm the losses. Raw and typed native service rows
+and Fiber control also regress. Other native ranges overlap. Original recovery and complete S3
+acceptance remain open.
+
+## Products and method
+
+The CLI parent is the borrowed-context product
+`f56b56c8c0d61648f952926b1a6b91f4eb645c74`. The selected-send CLI is
+`f8d9a68491e6becf814bc4d4b1ba8077591adafe`.
+Both use erly `28b5acf58fdad2925a9443cb035a42e8a4ac2ecb`, Rust 1.95.0,
+OTP 29.0.5 and Elixir 1.20.3-otp-29. CLI builds use default features and
+`cargo build --release --locked -p dreamvm-cli --bin dreamvm`, without
+profiling flags or profile overrides.
+
+Native executables use those same runtime sources and
+`cargo bench --locked -p dreamvm-native --bench native_boundary --no-run`.
+The shared untimed smoke-check correction verifies reply variant, sequence and
+every binary byte. It is applied to both benchmark sources; the timed loops,
+manifests and lockfile are identical. The candidate includes that benchmark
+change from `9ba488c58125b508bec40ea6fd220314ab28649f` after the CLI source. Its additional changes are docs
+and the smoke check.
+
+| Executable | SHA-256 |
+| --- | --- |
+| Parent CLI | `c15394db7c7c72f70b859cd118fae3ce01073a5575ee030ed682a2f15ab317e5` |
+| Selected-send CLI | `8434d217efcbeea9621aec9a0fe20b727ac7fb74a1574f42c713a5beedf957a1` |
+| Parent native benchmark | `4968ebc39810daa5f41fc3c41d7751307f28d03f8f425c007123e42b41ff7b29` |
+| Selected-send native benchmark | `8f6e722605775d45777a28fca249b3d92311b096beb023a1fa8a2c3f508fd957` |
+
+CLI comparisons use the same frozen BEAM inputs and manifest as the
+[previous refresh](runtime-cost-refresh-2026-10-27.md#frozen-products-and-inputs).
+Each invocation matches complete pinned-OTP stdout and exits successfully.
+The existing fixed-work comparator uses symmetric warmups, A/A controls,
+alternating A/B pairs, `--task-cpu wait4-total`, `--peak-rss`, and a 90-second
+process deadline. Hardware-counter coverage is 100%. CPU includes child startup
+and shutdown; user instructions include the common wrapper. Ranges are observed
+sample minima and maxima, not confidence intervals.
+
+Builds, tests and other workloads stop before comparisons. CLI work uses one
+verified core and a separate control core; native work uses the same five
+verified physical cores for both products. SMT siblings stay quiet and the
+powersave governor remains unchanged. Captures and host details stay outside
+the repositories. Follow the [quiet-host procedure](../quiet-host-measurement.md)
+for replay.
+
+## CLI comparison
+
+The initial five-pair screen finds CPU increases of 3.487% for ring and 1.866%
+for gen_server. Additional independent campaigns use seven A/A and A/B pairs
+for ring and three for gen_server. Their CPU ranges remain disjoint:
+
+| Original command | Parent CPU ms (range) | Selected-send CPU ms (range) | CPU change | Instruction change |
+| --- | ---: | ---: | ---: | ---: |
+| `ring:run(1000,750000)` | 3,416.723 (3,392.617-3,448.309) | 3,510.770 (3,476.803-3,544.532) | +2.753% | +0.712% |
+| `ping_pong_bench:run(300000)` | 15,431.161 (15,350.959-15,664.939) | 15,902.639 (15,752.935-15,917.721) | +3.055% | +0.476% |
+
+Repeat A/A CPU median differences are +0.320% and +0.016%, respectively.
+Instruction ranges are also disjoint in the more expensive direction.
+All ring and gen_server A/B pairs in both campaigns have higher candidate CPU.
+
+The short `fib:fib(1)` control has overlapping CPU ranges (151.728-155.648 ms
+parent, 147.759-151.773 ms candidate); its -2.324% median is near the A/A
+-1.777% drift and does not qualify a CPU gain. Its instruction median is
+0.0266% lower. Command peak RSS rises on this control too:
+
+| Command | Parent peak RSS MiB | Selected-send peak RSS MiB |
+| --- | ---: | ---: |
+| Ring repeat | 194.88 | 214.84 |
+| gen_server repeat | 165.15 | 185.70 |
+| Short control | 134.52 | 156.01 |
+
+A separate real BEAM probe prints readiness and waits for two seconds. Three
+alternating parent/candidate pairs inspect mappings 200 ms after readiness.
+Most of the difference is in the executable's file-backed mappings: roughly
+8 MiB more read-only residency and 12-14 MiB more executable residency.
+Anonymous memory differs by much less. The corresponding ELF load segments
+grow only about 1.4 MiB combined. Equalizing file-cache warmth does not remove
+the gap. Section order also changes. These observations distinguish image
+residency from heap growth, but do not establish whether different startup
+touches or mapping/layout effects cause it. Command peak RSS is not population
+density or proof of retained message owners.
+
+## Native boundary
+
+Each native row times a batch of eight concurrent complete calls using one VM
+scheduler and four Tokio workers. VM construction, service spawn and shutdown
+are outside timing. The control carries a sequence; the other shape adds
+65,536 bytes of `0xA5`. Untimed checks validate complete replies across raw and
+typed services, Async, Thread and Fiber. Timed calls check successful completion
+and decode, without repeating the byte comparison.
+
+Two A/A pairs precede five alternating A/B pairs. Each invocation has a fresh
+Criterion output directory, 100 samples, three-second warmup, five-second
+measurement target and a 180-second process deadline. Values below are medians
+of each invocation's mean batch estimate, in milliseconds. They are not
+single-request latency or fixed-work CPU. A/A median changes range from -2.093%
+to +1.286%. Separated ranges support the listed losses; overlapping ranges
+remain inconclusive.
+
+| Home and shape | Parent batch ms | Selected-send batch ms | Change | Observed ranges |
+| --- | ---: | ---: | ---: | --- |
+| `async_task/control` | 1.7520 | 1.7920 | +2.281% | overlap |
+| `async_task/copied_binary_64k` | 6.2504 | 6.3102 | +0.957% | overlap |
+| `fiber/control` | 1.3843 | 1.4238 | +2.853% | separated, loss |
+| `fiber/copied_binary_64k` | 8.9836 | 9.2851 | +3.356% | overlap |
+| `raw_gen_server/control` | 5.7788 | 6.2586 | +8.304% | separated, loss |
+| `raw_gen_server/copied_binary_64k` | 6.2933 | 6.7530 | +7.305% | separated, loss |
+| `thread/control` | 1.7448 | 1.7821 | +2.138% | overlap |
+| `thread/copied_binary_64k` | 6.4107 | 6.2411 | -2.646% | overlap |
+| `typed_gen_server/control` | 6.0652 | 6.5323 | +7.702% | separated, loss |
+| `typed_gen_server/copied_binary_64k` | 16.5716 | 17.4966 | +5.582% | separated, loss |
+
+These off-VM calls use channel aliases for replies. The RustHost paid-copy
+preparation branch applies to local PID and process-alias destinations, so
+these rows do not isolate that branch or complete local-request qualification.
+No native row qualifies a gain here.
+
+Replay the CLI comparator with the frozen executables, inputs and complete
+oracle output as in the previous refresh. For native work, freeze both bench
+executables, set separate external `CRITERION_HOME` and on-disk `TMPDIR` for each
+leg, and alternate the products under the same verified core set:
+
+```bash
+"$BENCH" --bench   '^native_boundary_roundtrip_c8/[^/]+/(control|copied_binary_64k)$'   --noplot --sample-size 100 --warm-up-time 3 --measurement-time 5
+```
+
+## Historical reference and next work
+
+A separate five-pair comparison against the coherent historical reconstruction
+uses the same fixed CLI commands, full current-OTP output and CPU method:
+
+| Command | Historical CPU ms | Selected-send CPU ms | CPU ratio | Instruction ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Ring | 866.479 | 3,502.747 | 4.043x | 3.981x |
+| gen_server | 2,966.303 | 15,904.101 | 5.362x | 3.949x |
+
+Both CPU and instruction ranges are disjoint, with higher current cost.
+The [preserved pre-C1/C3 reference](pre-c1-c3-baseline-summary.md) remains the
+recovery target. This reconstruction uses the historical source, toolchain,
+features and embedded runtimes described in the previous refresh; it is not the
+original August executable. Whole-child CPU does not replace original
+startup-subtracted counters, wall, native, density or scaling metrics. This
+campaign refreshes two historical rows only.
+
+Existing operation laws pass with about 5.98 dispatcher runs, 3.87 owning
+settlements and 62.9 allocator calls per simplified gen-call round on the
+published source. Those diagnostic counts use the optimized test profile;
+they are not the ordinary CLI timings above or a matched allocation delta.
+The remaining complete-call target is two slots, zero requested settlements
+and at most 52 allocations. Attribute actual process-BIF and copy misses, then
+finish their existing terminal and ordered-consumer boundaries. Preserve
+copy-debit correctness, pending MONITOR publication, alias fold, trace order,
+refusal and once-only retirement.
+
+The integrated gate passes for the joined source. All failures found by the
+workspace sweeps pass focused reruns, including the final two under workspace
+features. The native smoke target passes all ten rows. Final full green DREAM
+and erly preflights, broader request/heap/scaling qualification and original
+benchmark recovery remain required.

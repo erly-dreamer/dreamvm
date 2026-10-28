@@ -10,6 +10,24 @@ and settings. Current pinned OTP separately owns semantic correctness.
 
 ## Latest focused comparison
 
+The [selected-send comparison](runs/selected-send-copy-2026-10-28.md) measures
+the copy-accounting and ordering cut against the borrowed-context parent.
+Independent repeats confirm higher whole-child CPU: ring +2.753% and gen_server
++3.055%, with disjoint ranges. Instructions increase about 0.71% and 0.48%.
+Command peak RSS rises by about 20 MiB. A held-startup probe attributes most of
+that difference to executable file-backed residency; it does not establish
+per-process heap growth or a cause in message storage.
+
+The native boundary comparison also finds separated, slower raw and typed
+service rows and Fiber control. Other native ranges overlap; no native gain
+is qualified. The separate current historical CPU comparison remains at
+4.043x for ring and 5.362x for gen_server against the coherent reconstruction.
+Those are whole-child CPU observations, and only those two historical rows
+are refreshed. Full transaction, density, scaling and original-metric recovery
+remain required.
+
+## Earlier focused comparisons
+
 The [borrowed dispatcher context comparison](runs/runtime-cost-refresh-2026-10-27.md#focused-borrowed-dispatcher-context)
 measures a later product than the complete screen below. Ring uses 3.240% less
 whole-child CPU than its matched parent, with disjoint ranges and all paired
