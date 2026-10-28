@@ -1368,7 +1368,7 @@ macro_rules! transaction_operations {
     ($( $frontier:ident, $name:ident, $pattern:pat =>
        |$dispatcher:ident, $module:ident, $ip:ident, $fcalls:ident, $before:ident| $body:expr; )*) => {
         $(
-            #[allow(unused_variables, clippy::too_many_arguments, reason = "the original operation and receipts remain explicit")]
+            #[allow(unused_variables, clippy::too_many_arguments, clippy::result_large_err, reason = "the original operation and move-only error receipts remain explicit")]
             fn $name(
                 $dispatcher: &mut Dispatcher<'_, '_, '_>, instruction: &Instruction,
                 $module: &ExecutionModuleDispatchBorrow, $ip: &mut usize,
