@@ -141,8 +141,8 @@ impl TransactionFrontierDraft {
             ) || pure_successor(plan, ordinal as u32).is_some()
             {
                 expected_calls.push(ordinal as u32);
-                if scalar_operator(module, plan, costs, ordinal as u32).is_some() {
-                    expected_calls.push(ordinal as u32);
+                if let Some((interval, _)) = scalar_operator(module, plan, costs, ordinal as u32) {
+                    expected_calls.push(fused_frontier(plan, interval).unwrap_or(ordinal as u32));
                 }
             }
         }
@@ -479,19 +479,26 @@ pub(crate) fn lower_transaction_frontiers(
                 frame,
                 offset_of!(Frame, result_mask) as i32,
             );
-            let phase = builder
-                .ins()
-                .iconst(I32, TransactionOperationPhase::PublishPrefix as i64);
+            let fused = fused_frontier(plan, interval);
+            let call_ordinal = fused.unwrap_or(ordinal as u32);
+            let phase = if fused.is_some() {
+                TransactionOperationPhase::ExecuteFrontier
+            } else {
+                TransactionOperationPhase::PublishPrefix
+            };
+            let phase = builder.ins().iconst(I32, phase as i64);
             builder.ins().store(
                 MemFlagsData::new(),
                 phase,
                 frame,
                 offset_of!(Frame, operation_phase) as i32,
             );
-            let call = builder
-                .ins()
-                .call(thunk, &[operation, runtime, code, frame, ordinal_value]);
-            calls.push((ordinal as u32, call));
+            let call_ordinal_value = builder.ins().iconst(I32, i64::from(call_ordinal));
+            let call = builder.ins().call(
+                thunk,
+                &[operation, runtime, code, frame, call_ordinal_value],
+            );
+            calls.push((call_ordinal, call));
             let result = builder.inst_results(call)[0];
             let completed = builder.create_block();
             let escaped = builder.create_block();
@@ -527,12 +534,33 @@ pub(crate) fn lower_transaction_frontiers(
                 offset_of!(Frame, source_ordinal) as i32,
             );
             let (_, end) = interval.successors();
-            let expected = builder
-                .ins()
-                .icmp_imm(IntCC::Equal, successor, i64::from(end));
-            builder
-                .ins()
-                .brif(expected, blocks[end as usize], &[], invalid, &[]);
+            let targets: Vec<u32> = if let Some(frontier) = fused {
+                plan.successors(frontier)
+                    .filter_map(|edge| edge.ordinal)
+                    .collect()
+            } else {
+                vec![end]
+            };
+            for (index, target) in targets.iter().enumerate() {
+                let Some(&destination) = blocks.get(*target as usize) else {
+                    return Err(TransactionPlanRejection::Semantic);
+                };
+                let next = if index + 1 == targets.len() {
+                    invalid
+                } else {
+                    builder.create_block()
+                };
+                let matches = builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, successor, i64::from(*target));
+                builder.ins().brif(matches, destination, &[], next, &[]);
+                if next != invalid {
+                    builder.switch_to_block(next);
+                }
+            }
+            if targets.is_empty() {
+                builder.ins().jump(invalid, &[]);
+            }
             continue;
         }
         let operation_phase = if pure_target.is_some() {
@@ -694,4 +722,16 @@ fn jump_successor(
         return None;
     }
     edge.ordinal
+}
+
+fn fused_frontier(
+    plan: &TransactionPlan,
+    interval: dreamvm_native_statepoint::TransactionScalarInterval,
+) -> Option<u32> {
+    let (_, end) = interval.successors();
+    matches!(
+        plan.sites().get(end as usize)?.kind,
+        dreamvm_native_statepoint::TransactionSiteKind::Frontier(_)
+    )
+    .then_some(end)
 }
