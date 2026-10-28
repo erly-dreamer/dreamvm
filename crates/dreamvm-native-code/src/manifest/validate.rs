@@ -296,7 +296,11 @@ impl ArtifactManifest {
                         NativeFunctionRole::ScopedTransactionBody,
                         NativeFunctionRole::ScopedTransactionOperationThunk,
                         ArtifactManifestError::ScopedTransactionProductGraph,
-                        None,
+                        Some([
+                            AbiLayout::new(72, 8),
+                            AbiLayout::new(32, 8),
+                            AbiLayout::new(88, 8),
+                        ]),
                     )
                 }
                 crate::NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
