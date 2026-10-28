@@ -373,6 +373,7 @@ fn enter_external_callsite(
 mod code_service;
 mod resident_owner_transfer;
 mod selected_native_entry;
+mod selected_native_transaction;
 #[doc(hidden)]
 pub use dreamvm_native_statepoint::TermControlPlan;
 pub use selected_native_entry::NativeMachineChildSite;
