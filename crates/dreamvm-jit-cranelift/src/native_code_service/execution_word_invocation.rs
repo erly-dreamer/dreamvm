@@ -657,18 +657,6 @@ impl SelectedNativeExecutor for Executor {
             return None;
         }
         #[cfg(test)]
-        if let dreamvm_interp::NativeTransactionEntryOrigin::Returning { call_ip } =
-            request.origin()
-            && result.status != 9
-            && result.status != u32::MAX
-        {
-            crate::execution_word_lowering::term_invocation::transaction_observation::return_entry(
-                plan.fingerprint(),
-                call_ip,
-                ordinal,
-            );
-        }
-        #[cfg(test)]
         if matches!(
             request.origin(),
             dreamvm_interp::NativeTransactionEntryOrigin::CompletedSource

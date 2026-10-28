@@ -404,7 +404,8 @@ pub use selected_native_transaction::{
 #[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
 #[doc(hidden)]
 pub use selected_native_transaction::{
-    fused_scalar_qualifications, observe_fused_scalar_frontier, refuse_transaction_successor_once,
+    fused_scalar_qualifications, observe_fused_scalar_frontier, observe_transaction_return_catch,
+    refuse_transaction_successor_once, transaction_return_catch_completion,
     transaction_successor_was_refused,
 };
 

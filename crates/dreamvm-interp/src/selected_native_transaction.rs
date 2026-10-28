@@ -7,6 +7,23 @@ thread_local! {
     static REFUSED_TRANSACTION_SUCCESSOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FUSED_SCALAR_FRONTIER: std::cell::Cell<Option<dreamvm_ir::InstructionSource>> = const { std::cell::Cell::new(None) };
     static FUSED_SCALAR_QUALIFICATIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static RETURN_CATCH_PLAN: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
+    static RETURN_CATCH_COMPLETION: std::cell::Cell<Option<(u32, u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Observe the original conditional catch completion for one retained plan.
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub fn observe_transaction_return_catch(plan: [u8; 32]) {
+    RETURN_CATCH_PLAN.set(Some(plan));
+    RETURN_CATCH_COMPLETION.set(None);
+}
+
+/// Return the exact originating call, landing and completed catch ordinal.
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub fn transaction_return_catch_completion() -> Option<(u32, u32, u32)> {
+    RETURN_CATCH_COMPLETION.get()
 }
 
 /// Observe qualification of one original frontier after scalar publication.
@@ -1141,6 +1158,15 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         );
         match outcome {
             CompactOperation::Continue => {
+                #[cfg(feature = "test-observability")]
+                if RETURN_CATCH_PLAN.get() == Some(*self.plan.fingerprint())
+                    && self.source_kind(ordinal)
+                        == Some(dreamvm_native_statepoint::TransactionSiteKind::ConditionalCatchEnd)
+                    && let Some(path) = self.return_path
+                {
+                    let (call, landing) = path.endpoints();
+                    RETURN_CATCH_COMPLETION.set(Some((call, landing, ordinal)));
+                }
                 self.dispatcher.process.ip = ip;
                 self.dispatcher.process.fcalls = fcalls;
                 if self.dispatcher.transaction_entry_hint.is_some()

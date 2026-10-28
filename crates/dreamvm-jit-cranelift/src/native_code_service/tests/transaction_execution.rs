@@ -84,6 +84,19 @@ fn real_gen_server_transaction_enters_client_server_and_callback() {
         plan_fingerprint(&server, "loop", 5),
     ];
     let callback_plan = plan_fingerprint(&counter, "handle_call", 3);
+    let call_function = server
+        .functions
+        .iter()
+        .find(|function| {
+            function.arity == 2
+                && server
+                    .atom(function.name)
+                    .is_some_and(|name| name.as_str() == "call")
+        })
+        .expect("real gen_server:call/2");
+    let call_plan = dreamvm_native_statepoint::prepare_transaction_plan(&server, call_function)
+        .expect("call source plan");
+    dreamvm_interp::observe_transaction_return_catch(*call_plan.fingerprint());
     let identity = RuntimeIdentity {
         otp_release: dreamvm_interp::pinned_otp_version().to_owned(),
         runtime_profile: "minimal".to_owned(),
@@ -227,43 +240,16 @@ fn real_gen_server_transaction_enters_client_server_and_callback() {
         callback.entries > 0 && callback.frontiers > 0 && callback.scalar_publications > 0,
         "callback completes generated scalar work: {callback:?}"
     );
-    let returns = transaction_observation::return_entries();
-    let valid_return = [&gen_module, &server, counter.as_ref()]
-        .into_iter()
-        .any(|module| {
-            module.functions.iter().any(|function| {
-                let Ok(plan) =
-                    dreamvm_native_statepoint::prepare_transaction_plan(module, function)
-                else {
-                    return false;
-                };
-                let Ok(binding) = plan.execution().bind(module) else {
-                    return false;
-                };
-                returns
-                    .iter()
-                    .any(|(&(fingerprint, call_ip, landing), &count)| {
-                        if count == 0 || fingerprint != *plan.fingerprint() {
-                            return false;
-                        }
-                        let Some(node) = plan
-                            .execution()
-                            .instruction(dreamvm_ir::InstructionOffset::new(call_ip))
-                        else {
-                            return false;
-                        };
-                        let Some(call) = plan.ordinal(node.source) else {
-                            return false;
-                        };
-                        let mut work =
-                            dreamvm_native_statepoint::TRANSACTION_RETURN_PATH_WORK_LIMIT;
-                        plan.normal_return_path(&binding, call, &mut work)
-                            .is_ok_and(|path| path.endpoints() == (call, landing))
-                    })
-            })
-        });
-    assert!(
-        valid_return,
-        "a real caller reenters its certified return landing: {returns:?}"
+    let (call, landing, catch) = dreamvm_interp::transaction_return_catch_completion()
+        .expect("gen_server:call/2 completes conditional CatchEnd under a return proof");
+    let binding = call_plan.execution().bind(&server).expect("call binding");
+    let mut work = dreamvm_native_statepoint::TRANSACTION_RETURN_PATH_WORK_LIMIT;
+    let path = call_plan
+        .normal_return_path(&binding, call, &mut work)
+        .expect("original call return proof");
+    assert_eq!(path.endpoints(), (call, landing));
+    assert_eq!(
+        path.site_kind(&call_plan, &binding, catch),
+        Some(dreamvm_native_statepoint::TransactionSiteKind::ConditionalCatchEnd)
     );
 }

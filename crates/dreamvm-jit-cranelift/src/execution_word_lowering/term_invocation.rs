@@ -653,7 +653,6 @@ pub(crate) mod transaction_observation {
     use dreamvm_native_code::TransactionOperationPhase;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
-    type ReturnEntries = BTreeMap<([u8; 32], usize, u32), u64>;
 
     #[derive(Clone, Copy, Debug, Default)]
     pub(crate) struct Counts {
@@ -813,7 +812,6 @@ pub(crate) mod transaction_observation {
         COUNTS.with(|counts| counts.borrow_mut().clear());
         COMPLETED_ENTRIES.with(|counts| counts.borrow_mut().clear());
         SCHEDULED_ENTRIES.with(|counts| counts.borrow_mut().clear());
-        RETURN_ENTRIES.with(|counts| counts.borrow_mut().clear());
     }
     pub(crate) fn completed_entries() -> BTreeMap<([u8; 32], u32), u64> {
         COMPLETED_ENTRIES.with(|counts| counts.borrow().clone())
@@ -829,17 +827,6 @@ pub(crate) mod transaction_observation {
     pub(crate) fn scheduled_entry(plan: &[u8; 32], ordinal: u32) {
         SCHEDULED_ENTRIES.with(|counts| {
             *counts.borrow_mut().entry((*plan, ordinal)).or_default() += 1;
-        });
-    }
-    pub(crate) fn return_entries() -> ReturnEntries {
-        RETURN_ENTRIES.with(|counts| counts.borrow().clone())
-    }
-    pub(crate) fn return_entry(plan: &[u8; 32], call_ip: usize, ordinal: u32) {
-        RETURN_ENTRIES.with(|counts| {
-            *counts
-                .borrow_mut()
-                .entry((*plan, call_ip, ordinal))
-                .or_default() += 1;
         });
     }
     pub(crate) fn snapshot() -> BTreeMap<[u8; 32], Counts> {
