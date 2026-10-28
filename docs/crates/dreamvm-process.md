@@ -573,9 +573,10 @@ Cancellation before establishment removes the pending request; after it,
 connection-owned demonitor cleanup remains. Terminal DOWN/node-down consumes
 the reply alias without redundant demonitor.
 
-Selected distributed-spawn abandonment admits its result and source
-retirement before removing the caller's reply state and every matching unsent
-request. It preserves the remaining outbox order and retains reply tags,
+A callback selecting distributed-spawn abandonment immediately returns the
+atom `true` without retained result pins; settlement replaces it with the actual
+boolean. The selected operation admits its result and source retirement before
+removing the caller's reply state and every matching unsent request. It preserves the remaining outbox order and retains reply tags,
 request payloads and replaced cleanup for postlease retirement. A sent linked
 or monitored request retains the original connection epoch for late cleanup.
 

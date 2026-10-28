@@ -2267,8 +2267,10 @@ impl<'resident> ProcessBifContext<'resident> {
     ///
     /// The scheduler determines the boolean result and retains canceled
     /// sources until their postlease retirement. A stale or foreign reference
-    /// returns false when the selected operation settles. The callback must
-    /// return a normal value; the scheduler replaces it with that boolean.
+    /// returns false when the selected operation settles. After selecting it,
+    /// the callback must immediately return the atom `true` without retained
+    /// result pins. The scheduler replaces that placeholder with the actual
+    /// abandonment boolean.
     ///
     /// # Errors
     /// Returns an error if another selected effect already occupies this call

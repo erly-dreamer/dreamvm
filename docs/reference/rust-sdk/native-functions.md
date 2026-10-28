@@ -16,9 +16,10 @@ local or external fun, with owned arguments and a one-shot completion recipe. Th
 mailbox, and the runtime restores the caller before running the continuation.
 A callback selects at most one process operation. The low-level
 `ProcessBifContext::select_dist_spawn_abandon` selects abandonment for the
-current process; its final boolean is supplied by the runtime when the
-operation settles. A callback cannot retain a process heap borrow across a
-suspension. See
+current process. After selecting it, the callback must immediately return the
+atom `true` without retained result pins. The runtime replaces that placeholder
+with the actual abandonment boolean when the operation settles. A callback
+cannot retain a process heap borrow across a suspension. See
 [owned callback calls](../../guides/native-functions.md#call-beam-from-a-process-aware-function).
 
 | Door | Start here when | Rust dependency |
