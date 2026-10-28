@@ -12214,16 +12214,22 @@ impl Scheduler {
                         }
                     }
 
-                    Err(error @ InterpError::OperandMaterializationFailed(_)) => {
+                    Err(InterpError::OperandMaterializationFailed(error)) => {
                         // The exact unpublished request was retired before this
                         // result reached the scheduling boundary. Keep the process
                         // resident and surface the typed VM failure without
                         // disguising it as reduction fairness.
-                        RunResult::Exception(erl_pid, error)
+                        RunResult::Exception(
+                            erl_pid,
+                            crate::SchedulerRunError::OperandMaterializationFailed(error),
+                        )
                     }
 
-                    Err(error @ InterpError::SelectValMaterializationFailed(_)) => {
-                        RunResult::Exception(erl_pid, error)
+                    Err(InterpError::SelectValMaterializationFailed(error)) => {
+                        RunResult::Exception(
+                            erl_pid,
+                            crate::SchedulerRunError::SelectValMaterializationFailed(error),
+                        )
                     }
 
                     Err(InterpError::SelectedInetControlRequested { request }) => {
@@ -12322,7 +12328,7 @@ impl Scheduler {
                             task.interp.cancel_module_activation_retry();
                             RunResult::Exception(
                                 erl_pid,
-                                InterpError::ModuleActivationRetryInstallFailed,
+                                crate::SchedulerRunError::ModuleActivationRetryInstallFailed,
                             )
                         } else {
                             task.interp.ip = resume_ip;
@@ -13746,7 +13752,7 @@ impl Scheduler {
                     continue;
                 }
                 RunResult::Exception(pid, err) if &pid == entry_pid => {
-                    return Err(err.into());
+                    return Err(InterpError::from(err).into());
                 }
                 // Worker exception: silently consume and keep driving.
                 //

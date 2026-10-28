@@ -771,7 +771,7 @@ impl Scheduler {
                     ),
                     super::PendingActiveBeamOutcome::Uncaught(exception) => RunResult::Exception(
                         pid,
-                        dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                        crate::SchedulerRunError::OwnedUncaughtException(exception),
                     ),
                 })
             };
@@ -791,7 +791,7 @@ impl Scheduler {
             let result = match result {
                 Some(RunResult::Exception(
                     pid,
-                    dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                    crate::SchedulerRunError::OwnedUncaughtException(exception),
                 )) if normal_exit && exception.class() == dreamvm_error::Class::Exit => {
                     let (_, _, reason, stacktrace) = exception.into_parts();
                     // Physical close is complete. The exact exit reason becomes
@@ -952,7 +952,7 @@ impl Scheduler {
                     ),
                     super::PendingActiveBeamOutcome::Uncaught(exception) => RunResult::Exception(
                         pid,
-                        dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                        crate::SchedulerRunError::OwnedUncaughtException(exception),
                     ),
                 })
             };
@@ -972,7 +972,7 @@ impl Scheduler {
             let result = match result {
                 Some(RunResult::Exception(
                     pid,
-                    dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                    crate::SchedulerRunError::OwnedUncaughtException(exception),
                 )) if normal_exit && exception.class() == dreamvm_error::Class::Exit => {
                     let (_, _, reason, stacktrace) = exception.into_parts();
                     // Physical close is complete. The exact exit reason becomes

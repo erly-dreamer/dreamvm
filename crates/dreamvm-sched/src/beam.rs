@@ -543,10 +543,7 @@ pub(crate) fn gc_x_root_extent(live_hint: Option<u16>, x_reg_len: usize) -> usiz
 /// directly for the scheduler's concrete policy type.
 pub use dreamvm_interp::LatencyPolicy;
 
-/// Re-export `InterpError` so callers can match on `RunResult::Exception`'s
-/// payload without a direct `dreamvm-interp` dependency. The variant is part
-/// of the scheduler's public API surface (`RunResult::Exception(Pid,
-/// InterpError)`), so the type must be nameable.
+/// Re-export the interpreter error used by [`SchedulerEntryError`].
 pub use dreamvm_interp::InterpError;
 
 /// Re-export `InitArgs` so the CLI can populate the scheduler's
@@ -842,6 +839,44 @@ impl SchedulerExitReason {
     }
 }
 
+/// A completed scheduler operation that could not return normally.
+///
+/// Uncaught exceptions retain their detached reason and stacktrace after the
+/// process closes. Materialization failures leave the process resident and
+/// preserve their typed cause.
+#[derive(Debug, thiserror::Error)]
+pub enum SchedulerRunError {
+    /// An uncaught exception whose process has completed close.
+    #[error("uncaught exception: {0:?}")]
+    OwnedUncaughtException(dreamvm_interp::OwnedUncaughtException),
+    /// A resident operand could not be materialized.
+    #[error("operand materialization failed: {0}")]
+    OperandMaterializationFailed(#[source] dreamvm_interp::OperandMaterializationFailure),
+    /// A resident select value could not be materialized.
+    #[error("select_val materialization failed: {0}")]
+    SelectValMaterializationFailed(#[source] dreamvm_interp::SelectValMaterializationFailure),
+    /// A pending module activation retry could not be installed.
+    #[error("module activation retry trap installation failed")]
+    ModuleActivationRetryInstallFailed,
+}
+
+impl From<SchedulerRunError> for InterpError {
+    fn from(error: SchedulerRunError) -> Self {
+        match error {
+            SchedulerRunError::OwnedUncaughtException(value) => Self::OwnedUncaughtException(value),
+            SchedulerRunError::OperandMaterializationFailed(value) => {
+                Self::OperandMaterializationFailed(value)
+            }
+            SchedulerRunError::SelectValMaterializationFailed(value) => {
+                Self::SelectValMaterializationFailed(value)
+            }
+            SchedulerRunError::ModuleActivationRetryInstallFailed => {
+                Self::ModuleActivationRetryInstallFailed
+            }
+        }
+    }
+}
+
 /// The outcome of a `Scheduler::run_one()` or `Scheduler::run()` call.
 #[derive(Debug)]
 // Carry the completed interpreter outcome inline: returning an exception
@@ -907,8 +942,12 @@ pub enum RunResult {
         SchedulerExitReason,
         dreamvm_term::OwnedTerm,
     ),
-    /// The given process raised an uncaught exception.
-    Exception(dreamvm_term::Pid, InterpError),
+    /// A process reported a completed exception or a typed scheduler failure.
+    ///
+    /// An uncaught exception follows process close. Materialization and
+    /// activation retry failures retain the process as described by
+    /// [`SchedulerRunError`].
+    Exception(dreamvm_term::Pid, SchedulerRunError),
     /// The given process blocked on a `receive` with no matching message.
     ///
     /// The process is parked; it will be re-enqueued when a message arrives.
