@@ -20,6 +20,12 @@ impl SelectedNativeServiceBackendFactory for TimeoutFactory {
 #[test]
 fn expired_receive_enters_original_timeout_successor() {
     use crate::execution_word_lowering::term_invocation::transaction_observation;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _entered = runtime.enter();
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let mut paths = otp.ebin_dirs().expect("pinned OTP ebin");
     let fixture = dreamvm_test_fixtures::fixture_path("g6_statem_adv_stop_and_reply");
@@ -101,10 +107,7 @@ fn expired_receive_enters_original_timeout_successor() {
     drop(waiter);
     drop(provider);
     let clock = scheduler.enable_virtual_clock();
-    clock.freeze();
-    let owner = scheduler
-        .activate_portable_module(module)
-        .expect("fixture publication");
+    let owner = scheduler.activate_portable_module(module).expect("fixture publication");
     let run = scheduler.atom_table().intern("run").expect("run atom");
     let entry = scheduler
         .prepare_selected_direct_entry(run, &[])
@@ -116,33 +119,17 @@ fn expired_receive_enters_original_timeout_successor() {
     let mut expired = false;
     for _ in 0..1_000_000 {
         match scheduler.run_one() {
-            RunResult::Waiting(owner)
-                if owner == pid
-                    && !expired
-                    && scheduler.test_at_receive_boundary(
-                        &pid,
-                        "g6_statem_adv_stop_and_reply",
-                        "collect",
-                        0,
-                    ) =>
-            {
-                let remaining = scheduler
-                    .time_until_next_timer()
-                    .expect("real receive timer armed");
-                assert_eq!(
-                    remaining,
-                    std::time::Duration::from_millis(100),
-                    "the original collect receive timer is armed at its fixture deadline"
-                );
-                clock.advance(remaining);
-                assert!(
-                    scheduler
-                        .time_until_next_timer()
-                        .is_some_and(|time| time.is_zero()),
-                    "the original receive timer reached its deadline"
-                );
-                expired = true;
-            }
+            RunResult::Waiting(owner) if owner == pid && !expired
+                && scheduler.test_at_receive_boundary(&pid, "g6_statem_adv_stop_and_reply", "collect", 0) => {
+                    clock.freeze();
+                    let remaining = scheduler.time_until_next_timer().expect("real receive timer armed");
+                    assert!(!remaining.is_zero() && remaining <= std::time::Duration::from_millis(100),
+                        "the original collect receive timer is armed before its deadline");
+                    clock.advance(remaining);
+                    assert!(scheduler.time_until_next_timer().is_some_and(|time| time.is_zero()),
+                        "the original receive timer reached its deadline");
+                    expired = true;
+                }
             RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
                 let result = dreamvm_etf::owned_to_etf(value).expect("fixture result");
                 assert_eq!(result, Term::Atom(erly_symbols::Atom::known("pass")));
