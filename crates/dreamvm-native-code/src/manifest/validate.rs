@@ -299,7 +299,7 @@ impl ArtifactManifest {
                         Some([
                             AbiLayout::new(72, 8),
                             AbiLayout::new(32, 8),
-                            AbiLayout::new(88, 8),
+                            AbiLayout::new(104, 8),
                         ]),
                     )
                 }

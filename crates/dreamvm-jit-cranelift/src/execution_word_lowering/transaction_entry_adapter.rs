@@ -47,6 +47,9 @@ pub(crate) struct TransactionFramePrefix<'outer, 'scope, 'dispatch, 'ctx, 'term_
     pub(crate) instruction_steps: u32,
     pub(crate) input_mask: u32,
     pub(crate) result_mask: u32,
+    pub(crate) preemptible: u32,
+    pub(crate) allocation_pressure: u32,
+    pub(crate) step_cap: u32,
 }
 
 type ConcreteFrame = TransactionFramePrefix<'static, 'static, 'static, 'static, 'static, 'static>;
@@ -120,11 +123,15 @@ pub(crate) fn transaction_provider_layout_fingerprint() -> dreamvm_native_code::
         offset_of!(ConcreteFrame, instruction_steps),
         offset_of!(ConcreteFrame, input_mask),
         offset_of!(ConcreteFrame, result_mask),
+        offset_of!(ConcreteFrame, preemptible),
+        offset_of!(ConcreteFrame, allocation_pressure),
+        offset_of!(ConcreteFrame, step_cap),
     ] {
         digest.update((offset as u64).to_le_bytes());
     }
     digest.update(b"system-v:entry(ptr,ptr,ptr)->u32;operation(ptr,ptr,ptr,u32)->u32\0");
     digest.update(b"two-i64-inputs;one-i64-result;i32-reductions;u32-steps-and-masks\0");
+    digest.update(b"poll:preemptible,allocation-pressure,step-cap\0");
     digest.update(b"phase:prepare=0,publish=1,frontier=2\0");
     digest.update(b"result:completed=0,prepared=1,deopt=2,yield=3,interrupt=4,handoff=5,pending=6,terminal=7,panicked=8\0");
     dreamvm_native_code::Fingerprint::new(digest.finalize().into())
