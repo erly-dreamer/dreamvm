@@ -4006,7 +4006,7 @@ fn stateless_prebody_keeps_the_original_packet_and_paid_entry() {
         process.fcalls = 100;
         let answer = test_dispatcher(&mut process, &module, &bifs, None)
             .with_preemptible(false)
-            .run_slot()
+            .run_slot(false)
             .unwrap();
         assert_eq!(answer, value);
         assert_eq!(
@@ -4194,7 +4194,7 @@ fn dynamic_apply_retains_outer_during_direct_process_settlement() {
         // The ordinary next slot restores the original outer input cohort.
         let result = test_dispatcher(&mut process, &module, &bifs, None)
             .with_preemptible(false)
-            .run_slot()
+            .run_slot(false)
             .unwrap();
         let mut expected = outer;
         if completed {
@@ -8371,7 +8371,7 @@ fn real_recursive_external_entry_charges_each_invocation_once() {
     context.module_table = module_table.as_ref();
     for _ in 0..3 {
         process.fcalls = 1;
-        let result = test_dispatcher(&mut process, &module, &bifs, Some(&mut context)).run_slot();
+        let result = test_dispatcher(&mut process, &module, &bifs, Some(&mut context)).run_slot(false);
         assert!(
             matches!(result, Err(InterpError::Yielded { resume_ip }) if resume_ip == entry),
             "each invocation admits the same actual target: {result:?}"
@@ -8564,7 +8564,7 @@ fn check_real_call_ext_original_argument_completion(prepaid: bool, initial_budge
                     dreamvm_gc::arm_alloc_pressure_cap(1, 0);
                 }
                 dispatcher.slot_steps = if pressure { 0 } else { SLOT_STEP_CAP };
-                let stopped = dispatcher.run_slot();
+                let stopped = dispatcher.run_slot(false);
                 dreamvm_gc::clear_alloc_pressure_cap();
                 assert!(matches!(
                     stopped,
@@ -8583,7 +8583,7 @@ fn check_real_call_ext_original_argument_completion(prepaid: bool, initial_budge
                     let before = process.fcalls;
                     let mut dispatcher =
                         test_dispatcher(&mut process, &module, &bifs, Some(&mut context));
-                    let stopped = dispatcher.run_slot();
+                    let stopped = dispatcher.run_slot(false);
                     assert!(matches!(
                         stopped, Err(InterpError::Yielded { resume_ip }) if resume_ip == ip
                     ));
@@ -8615,7 +8615,7 @@ fn check_real_call_ext_original_argument_completion(prepaid: bool, initial_budge
             let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
                 .with_preemptible(false);
             let result = dispatcher
-                .run_slot()
+                .run_slot(false)
                 .expect("the real CallExt fixture returns normally");
             assert_eq!(result, expected);
             assert!(dispatcher.process.gates.paid_call_source().is_none());
@@ -8720,7 +8720,7 @@ fn real_embedded_file_call_retains_its_original_prebody_cohort() {
         let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
             .with_preemptible(true);
         assert!(matches!(
-            dispatcher.run_slot(),
+            dispatcher.run_slot(false),
             Err(InterpError::Yielded { .. })
         ));
         assert_eq!(
@@ -8899,7 +8899,7 @@ fn real_call_ext_promoted_build_rewrites_operands_before_replay() {
             let Err(InterpError::StatelessBifSettlementReady {
                 request,
                 invocation,
-            }) = dispatcher.run_slot()
+            }) = dispatcher.run_slot(false)
             else {
                 panic!("the real list_to_tuple CallExt retains its prepared build miss")
             };
@@ -9009,7 +9009,7 @@ fn real_call_ext_promoted_build_rewrites_operands_before_replay() {
         let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
             .with_preemptible(false);
         let result = dispatcher
-            .run_slot()
+            .run_slot(false)
             .expect("canonical CallExt replay consumes the already-produced terminal");
         (
             result,
@@ -11647,7 +11647,7 @@ fn binary_match_start_holder_retries_moving_install_without_early_pin() {
         context.term_context = Some(&terms);
         let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
             .with_preemptible(false);
-        match dispatcher.run_slot() {
+        match dispatcher.run_slot(false) {
             Err(InterpError::StatelessBifDispatchRequested { request }) => request,
             other => panic!("the real bs_start_match3 retains its holder: {other:?}"),
         }
@@ -11806,7 +11806,7 @@ fn binary_match_start_holder_retries_moving_install_without_early_pin() {
             context.term_context = Some(&terms);
             let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
                 .with_preemptible(false);
-            let _ = dispatcher.run_slot();
+            let _ = dispatcher.run_slot(false);
             assert_eq!(
                 dispatcher.test_inline_stateless_bif_invocations, 0,
                 "the completed Start is not replayed"
