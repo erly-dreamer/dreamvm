@@ -122,13 +122,16 @@ fn expired_receive_enters_original_timeout_successor() {
     for _ in 0..1_000_000 {
         let outcome = scheduler.run_one();
         if !expired
-            && scheduler.test_beam_source_and_allowance(&pid)
+            && scheduler
+                .test_beam_source_and_allowance(&pid)
                 .is_some_and(|(source, _)| source.function == timeout.function)
-            && scheduler.test_receive_timer_remaining(&pid)
+            && scheduler
+                .test_receive_timer_remaining(&pid)
                 .is_some_and(|(ip, _)| ip == timeout.offset.index())
         {
             clock.freeze();
-            let (ip, remaining) = scheduler.test_receive_timer_remaining(&pid)
+            let (ip, remaining) = scheduler
+                .test_receive_timer_remaining(&pid)
                 .expect("the exact receive timer remains armed");
             assert_eq!(ip, timeout.offset.index());
             assert!(

@@ -6274,7 +6274,10 @@ mod retained_bank_root_tests {
 #[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
 type TransactionFallbackReceipt = (u32, u32, i32, i32);
 #[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
-type TransactionFallbackObservation = (dreamvm_ir::InstructionSource, Option<TransactionFallbackReceipt>);
+type TransactionFallbackObservation = (
+    dreamvm_ir::InstructionSource,
+    Option<TransactionFallbackReceipt>,
+);
 
 #[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
 std::thread_local! {

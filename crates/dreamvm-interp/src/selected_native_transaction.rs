@@ -321,7 +321,10 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
     /// Qualify the exact current owner, source and frame before native entry.
     /// Refusal leaves the original Dispatcher and source unchanged.
     #[doc(hidden)]
-    #[allow(clippy::too_many_arguments, reason = "the lexical invocation borrows distinct existing owners")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the lexical invocation borrows distinct existing owners"
+    )]
     pub fn new(
         dispatcher: &'scope mut Dispatcher<'dispatch, 'ctx, 'term_scope>,
         request: &NativeTransactionEntryRequest,
@@ -548,7 +551,10 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
     /// Publish a proven nonallocating prefix in its original source order.
     /// A preemption leaves the next source unpaid for canonical dispatch.
     #[doc(hidden)]
-    #[allow(clippy::result_large_err, reason = "canonical dispatch retains its move-only errors")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "canonical dispatch retains its move-only errors"
+    )]
     pub fn publish_pure_prefix(
         &mut self,
         ordinal: u32,

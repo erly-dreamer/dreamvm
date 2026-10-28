@@ -10637,7 +10637,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                 && !dreamvm_gc::young_alloc_pressure()))
                         && let Some(function) = self.cur_module.function_at_ip(ip)
                     {
-                            self.transaction_entry_hint = Some(NativeTransactionEntryHint::CompletedSource {
+                        self.transaction_entry_hint =
+                            Some(NativeTransactionEntryHint::CompletedSource {
                                 source: dreamvm_ir::InstructionSource {
                                     function: dreamvm_ir::FunctionSourceIdentity {
                                         module: self.cur_module.semantic_identity(),
@@ -10707,8 +10708,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 // the canonical fields match before `finalize_step`.
                 self.process.ip = ip;
                 self.process.fcalls = fcalls;
-                self
-                    .finalize_step(step)
+                self.finalize_step(step)
                     .map(DispatchInstructionOutcome::Finished)
             }
 
