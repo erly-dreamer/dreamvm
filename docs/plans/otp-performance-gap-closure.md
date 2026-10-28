@@ -46,6 +46,8 @@ remaining boundary. Large work is not a reason to substitute an easier task.
    workloads. Immutable BIF row facts, current-process target selection and
    scoped tuple coordinate reuse are integrated. Preserve dynamic costs, panic
    containment, reductions and trace boundaries while finishing real consumers.
+   The [extended Process BIF read loan](../perf/runs/process-bif-loan-2026-10-28.md)
+   is rejected after mixed workload results and an adverse ETF comparison.
 2. Complete young-data collection on the existing physical Old-preserving
    collector through actual roots, literal, binary and cold-owner consumers.
    Extend ordinary stock coverage only with its matching semantic census and

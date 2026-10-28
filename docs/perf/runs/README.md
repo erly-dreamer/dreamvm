@@ -26,6 +26,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Direct Process BIF read loan rejected, 2026-10-28](process-bif-loan-2026-10-28.md)
+
 - [Completed scheduler results, 2026-10-28](completed-slot-results-2026-10-28.md)
 
 - [Empty materialization seat, 2026-10-28](empty-materialization-2026-10-28.md)
