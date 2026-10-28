@@ -445,7 +445,9 @@ Each item says what a missed qualification would look like.
 The selected segment, typed lender and resident request-cell consumers are
 integrated. Use the [working loop](../process/loop.md) for coherent batches and
 focused checks. Immutable BIF row facts, current-process target selection and
-scoped tuple reads serve their actual dispatch and interpreter consumers. The
+scoped tuple reads serve their actual dispatch and interpreter consumers. Direct
+Process BIF cost and body also share the existing lexical read loan. Outcome
+validation, cleanup and terminal installation follow after that loan ends. The
 [performance plan](../plans/otp-performance-gap-closure.md) owns remaining
 execution costs.
 
