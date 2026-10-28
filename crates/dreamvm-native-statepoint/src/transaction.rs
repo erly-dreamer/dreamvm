@@ -237,6 +237,7 @@ pub struct TransactionReturnPath {
     call: u32,
     landing: u32,
     states: Vec<Option<InitializedIntegerWords>>,
+    fingerprint: [u8; 32],
 }
 
 impl TransactionReturnPath {
@@ -279,6 +280,11 @@ impl TransactionReturnPath {
         }
         let kind = classify(instruction);
         (!matches!(kind, TransactionSiteKind::ColdExit)).then_some(kind)
+    }
+
+    /// Commitment to this exact origin and path-specific initialization.
+    pub fn fingerprint(&self) -> &[u8; 32] {
+        &self.fingerprint
     }
 
     /// Compiler-owned retained capacity for the conditional proof.
@@ -416,11 +422,28 @@ impl TransactionPlan {
             IntegerRecursionInitializationRejection::Storage => TransactionPlanRejection::Storage,
             _ => TransactionPlanRejection::Initialization,
         })?;
+        let landing = u32::try_from(landing).map_err(|_| TransactionPlanRejection::Storage)?;
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(b"DREAM.transaction.return-path.v1\0");
+        digest.update(self.fingerprint);
+        digest.update(call.to_le_bytes());
+        digest.update(landing.to_le_bytes());
+        for state in &states {
+            digest.update(u8::from(state.is_some()).to_le_bytes());
+            if let Some(words) = state {
+                let (x, y) = words.banks();
+                for word in x.into_iter().chain(y) {
+                    digest.update(word.to_le_bytes());
+                }
+            }
+        }
         Ok(TransactionReturnPath {
             plan_fingerprint: self.fingerprint,
             call,
-            landing: u32::try_from(landing).map_err(|_| TransactionPlanRejection::Storage)?,
+            landing,
             states,
+            fingerprint: digest.finalize().into(),
         })
     }
 
@@ -1038,6 +1061,17 @@ mod tests {
             "normal X0 remains initialized through CatchEnd"
         );
         assert!(path.retained_heap_bytes().unwrap() > 0);
+        let other = prepare_transaction_plan(&module, function).unwrap();
+        let other_binding = other.execution().bind(&module).unwrap();
+        assert!(
+            path.site_kind(&plan, &other_binding, catch).is_none(),
+            "a proof cannot use another plan's binding"
+        );
+        assert!(
+            path.site_kind(&plan, &binding, u32::MAX).is_none(),
+            "an invalid source cannot use the return proof"
+        );
+        assert_ne!(path.fingerprint(), plan.fingerprint());
     }
 
     #[test]

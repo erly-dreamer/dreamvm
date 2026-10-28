@@ -405,7 +405,10 @@ fn prove_initialization_dataflow(
                 before,
                 opcode,
                 &edge.transfer,
-                facts.instruction(source).and_then(|node| node.pre_state()),
+                facts
+                    .instruction(source)
+                    .and_then(|node| node.pre_state())
+                    .copied(),
                 profile,
             )?;
             let merged = states[target_local].map_or(after, |old: InitializedIntegerWords| {
