@@ -2410,127 +2410,144 @@ impl<'build> TermBuilder<'build> {
             .root
             .ok_or(RegionSetTermBuildRejection::ResultSelection)?;
         let node_count = self.nodes.len();
-        let mut marks = BuildVec::new_in(self.values.allocator().clone());
-        marks
-            .try_reserve_exact(node_count)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        if !has_exact_build_capacity(&marks, node_count) {
-            return Err(RegionSetTermBuildRejection::Allocation);
-        }
-        marks.resize(node_count, 0_u8);
-        let mut work = BuildVec::new_in(self.values.allocator().clone());
-        work.try_reserve_exact(node_count)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        if !has_exact_build_capacity(&work, node_count) {
-            return Err(RegionSetTermBuildRejection::Allocation);
-        }
         let result_values = self
             .cohort_outputs
             .as_ref()
             .map(|outputs| outputs.values.as_ref())
             .unwrap_or(core::slice::from_ref(&root));
-        for result in result_values {
-            if let TermBuildValue::Node(node) = &self.values[*result]
-                && marks[*node] == 0
-            {
-                marks[*node] = 1;
-                work.push(*node);
-            }
-        }
-        while let Some(node) = work.pop() {
-            let mut visit = |value: usize| -> Result<(), RegionSetTermBuildRejection> {
-                let Some(value) = self.values.get(value) else {
-                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-                };
-                if let TermBuildValue::Node(child) = value {
-                    let child = *child;
-                    if child >= node || child >= node_count {
-                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-                    }
-                    if marks[child] == 0 {
-                        marks[child] = 1;
-                        work.push(child);
-                    }
-                }
-                Ok(())
-            };
-            match &self.nodes[node] {
-                TermBuildNode::Cons { head, tail } => {
-                    visit(*head)?;
-                    visit(*tail)?;
-                }
-                TermBuildNode::Tuple { fields } => {
-                    for field in fields.iter().copied() {
-                        visit(field)?;
-                    }
-                }
-                TermBuildNode::TupleUpdate { source, fields } => {
-                    visit(*source)?;
-                    for field in fields.iter().copied().flatten() {
-                        visit(field)?;
-                    }
-                }
-                TermBuildNode::Fun {
-                    module,
-                    function,
-                    env,
-                    ..
-                } => {
-                    visit(*module)?;
-                    visit(*function)?;
-                    for child in env.iter().copied() {
-                        visit(child)?;
-                    }
-                }
-                TermBuildNode::NativeRecord {
-                    definition,
-                    module,
-                    name,
-                    field_names,
-                    fields,
-                    ..
-                } => {
-                    visit(*definition)?;
-                    visit(*module)?;
-                    visit(*name)?;
-                    for value in field_names.iter().chain(fields.iter()).copied() {
-                        visit(value)?;
-                    }
-                }
-                TermBuildNode::NativeRecordUpdate {
-                    source,
-                    module,
-                    name,
-                    updates,
-                    ..
-                } => {
-                    visit(*source)?;
-                    visit(*module)?;
-                    visit(*name)?;
-                    for (_, value) in updates.iter().copied() {
-                        visit(value)?;
-                    }
-                }
-                TermBuildNode::FlatMap { children, .. }
-                | TermBuildNode::HamtMap { children, .. } => {
-                    for child in children.iter().copied() {
-                        visit(child)?;
-                    }
-                }
-                TermBuildNode::Ref { .. }
+        // A sole childless node needs no reachability worklist when a result
+        // selects it. All other graphs use the ordinary bounded tables.
+        let selected_leaf = matches!(
+            self.nodes.as_slice(),
+            [TermBuildNode::Ref { .. }
                 | TermBuildNode::MagicRef { .. }
                 | TermBuildNode::Port { .. }
                 | TermBuildNode::Resource { .. }
                 | TermBuildNode::Pid { .. }
                 | TermBuildNode::BigInt { .. }
                 | TermBuildNode::Float { .. }
-                | TermBuildNode::Binary { .. } => {}
-                TermBuildNode::MatchContext { source, .. }
-                | TermBuildNode::BinaryView { source, .. } => visit(*source)?,
+                | TermBuildNode::Binary { .. }]
+        ) && result_values
+            .iter()
+            .any(|result| matches!(self.values[*result], TermBuildValue::Node(0)));
+        if !selected_leaf {
+            let mut marks = BuildVec::new_in(self.values.allocator().clone());
+            marks
+                .try_reserve_exact(node_count)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            if !has_exact_build_capacity(&marks, node_count) {
+                return Err(RegionSetTermBuildRejection::Allocation);
             }
-        }
-        if marks.contains(&0) {
-            return Err(RegionSetTermBuildRejection::UnreachableNode);
+            marks.resize(node_count, 0_u8);
+            let mut work = BuildVec::new_in(self.values.allocator().clone());
+            work.try_reserve_exact(node_count)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            if !has_exact_build_capacity(&work, node_count) {
+                return Err(RegionSetTermBuildRejection::Allocation);
+            }
+            for result in result_values {
+                if let TermBuildValue::Node(node) = &self.values[*result]
+                    && marks[*node] == 0
+                {
+                    marks[*node] = 1;
+                    work.push(*node);
+                }
+            }
+            while let Some(node) = work.pop() {
+                let mut visit = |value: usize| -> Result<(), RegionSetTermBuildRejection> {
+                    let Some(value) = self.values.get(value) else {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    };
+                    if let TermBuildValue::Node(child) = value {
+                        let child = *child;
+                        if child >= node || child >= node_count {
+                            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                        }
+                        if marks[child] == 0 {
+                            marks[child] = 1;
+                            work.push(child);
+                        }
+                    }
+                    Ok(())
+                };
+                match &self.nodes[node] {
+                    TermBuildNode::Cons { head, tail } => {
+                        visit(*head)?;
+                        visit(*tail)?;
+                    }
+                    TermBuildNode::Tuple { fields } => {
+                        for field in fields.iter().copied() {
+                            visit(field)?;
+                        }
+                    }
+                    TermBuildNode::TupleUpdate { source, fields } => {
+                        visit(*source)?;
+                        for field in fields.iter().copied().flatten() {
+                            visit(field)?;
+                        }
+                    }
+                    TermBuildNode::Fun {
+                        module,
+                        function,
+                        env,
+                        ..
+                    } => {
+                        visit(*module)?;
+                        visit(*function)?;
+                        for child in env.iter().copied() {
+                            visit(child)?;
+                        }
+                    }
+                    TermBuildNode::NativeRecord {
+                        definition,
+                        module,
+                        name,
+                        field_names,
+                        fields,
+                        ..
+                    } => {
+                        visit(*definition)?;
+                        visit(*module)?;
+                        visit(*name)?;
+                        for value in field_names.iter().chain(fields.iter()).copied() {
+                            visit(value)?;
+                        }
+                    }
+                    TermBuildNode::NativeRecordUpdate {
+                        source,
+                        module,
+                        name,
+                        updates,
+                        ..
+                    } => {
+                        visit(*source)?;
+                        visit(*module)?;
+                        visit(*name)?;
+                        for (_, value) in updates.iter().copied() {
+                            visit(value)?;
+                        }
+                    }
+                    TermBuildNode::FlatMap { children, .. }
+                    | TermBuildNode::HamtMap { children, .. } => {
+                        for child in children.iter().copied() {
+                            visit(child)?;
+                        }
+                    }
+                    TermBuildNode::Ref { .. }
+                    | TermBuildNode::MagicRef { .. }
+                    | TermBuildNode::Port { .. }
+                    | TermBuildNode::Resource { .. }
+                    | TermBuildNode::Pid { .. }
+                    | TermBuildNode::BigInt { .. }
+                    | TermBuildNode::Float { .. }
+                    | TermBuildNode::Binary { .. } => {}
+                    TermBuildNode::MatchContext { source, .. }
+                    | TermBuildNode::BinaryView { source, .. } => visit(*source)?,
+                }
+            }
+            if marks.contains(&0) {
+                return Err(RegionSetTermBuildRejection::UnreachableNode);
+            }
         }
 
         let mut placements = BuildVec::new_in(self.values.allocator().clone());
