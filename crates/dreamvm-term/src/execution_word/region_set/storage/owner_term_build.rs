@@ -560,7 +560,7 @@ impl RegionSetOwner {
         first_tuple_child: bool,
         flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
     ) -> Result<(RegionSetTermBuildCommit, Box<[ExecutionWord]>), RegionSetTermBuildRejection> {
-        let (mut candidate, rewritten, exported_root, fragment_span, retirement) = {
+        let (mut candidate, rewritten, exported_root, fragment_span, retirement, slot_index) = {
             let source = LiveB5Source::open(self).map_err(map_term_build_relocation_rejection)?;
             retain_term_build_identities(&source, lease, core::slice::from_mut(&mut node))?;
             let (kind, record) = match &node {
@@ -752,6 +752,7 @@ impl RegionSetOwner {
                 exported_root,
                 fragment_span,
                 source.retirement_plan(),
+                source.descriptor.cold_len,
             )
         };
         if fragment_span.is_some()
@@ -761,6 +762,30 @@ impl RegionSetOwner {
         }
         if let Some(visit) = ref_events {
             candidate.visit_prepared_payload_refs(exported_root, first_tuple_child, visit)?;
+        }
+        // The candidate was validated with equivalent guarded copies. Move
+        // the originals only after its final fallible publication checks.
+        let record = &mut candidate
+            .core
+            .as_deref_mut()
+            .expect("the validated candidate retains its core")
+            .cold[slot_index]
+            .record;
+        match (&mut node, record) {
+            (TermBuildNode::BigInt { limbs, .. }, ColdRecord::BigInt(record)) => {
+                record.limbs = core::mem::take(limbs);
+            }
+            (TermBuildNode::MagicRef { descriptor }, ColdRecord::MagicRef(record)) => {
+                **record = descriptor
+                    .take()
+                    .expect("the admitted magic leaf retains its original payload");
+            }
+            (TermBuildNode::Resource { descriptor }, ColdRecord::Resource(record)) => {
+                *record = descriptor
+                    .take()
+                    .expect("the admitted resource leaf retains its original payload");
+            }
+            _ => {}
         }
         let incident = self.commit_stopped_replacement(
             &mut candidate,
