@@ -1497,6 +1497,14 @@ struct DistSpawnAbandonSources {
 }
 
 impl DistSpawnAbandonRetirement {
+    /// Retain the exact withdrawn reply state in the admitted seat.
+    #[doc(hidden)]
+    pub fn retain_reply(&mut self, reply: DistSpawnReplyState) {
+        let sources = self.0.first_mut().expect("one admitted abandonment");
+        assert!(sources.reply.is_none());
+        sources.reply = Some(reply);
+    }
+
     /// Retire every original source while containing the first incident.
     #[doc(hidden)]
     pub fn retire(self) -> std::thread::Result<()> {
@@ -11494,19 +11502,121 @@ impl ProcessState {
         retirement: &mut DistSpawnAbandonRetirement,
     ) -> bool {
         let sources = retirement.0.first_mut().expect("one admitted abandonment");
-        let mut index = 0;
-        while index < self.pending_dist_spawn_requests.len() {
-            let request = &self.pending_dist_spawn_requests[index];
-            if request.from == *requester && request.request_ref == *request_ref {
-                assert!(sources.requests.len() < sources.requests.capacity());
-                sources
-                    .requests
-                    .push(self.pending_dist_spawn_requests.remove(index).into_entry());
-            } else {
-                index += 1;
-            }
+        for request in self.pending_dist_spawn_requests.extract_if(.., |request| {
+            request.from == *requester && request.request_ref == *request_ref
+        }) {
+            assert!(sources.requests.len() < sources.requests.capacity());
+            sources.requests.push(request.into_entry());
         }
         !sources.requests.is_empty()
+    }
+
+    /// Commit one selected abandonment after admitting all source custody.
+    ///
+    /// The result callback must publish only the already prepared scalar
+    /// terminal. It runs before any request or reply state changes.
+    #[doc(hidden)]
+    pub fn commit_selected_dist_spawn_abandon<E>(
+        &mut self,
+        process: &mut Process,
+        request_ref: &DreamRef,
+        retirement: &mut DistSpawnAbandonRetirement,
+        publish_result: impl FnOnce(bool) -> Result<(), E>,
+    ) -> Result<Result<bool, E>, std::collections::TryReserveError> {
+        let requester = process.pid.clone();
+        let reply = if request_ref.local_parts(&self.identity_domain).is_some() {
+            process
+                .rare_opt()
+                .and_then(|rare| rare.dist_spawn_reply_state.get(request_ref))
+        } else {
+            None
+        };
+        let Some(reply) = reply else {
+            return Ok(publish_result(false).map(|()| false));
+        };
+        let unsent = self
+            .pending_dist_spawn_requests
+            .iter()
+            .any(|request| request.from == requester && request.request_ref == *request_ref);
+        let cleanup = (!unsent && (reply.link || reply.monitor)).then(|| DistSpawnCleanupState {
+            peer_node: reply.peer_node.clone(),
+            connection_epoch: reply.connection_epoch.clone(),
+            link: reply.link,
+            monitor: reply.monitor,
+            abandoned: true,
+            exit_reason: None,
+        });
+        let registry_owner = Arc::clone(&self.dist_spawn_cleanup);
+        let mut registry = registry_owner
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let keys = requester
+            .exact_local_identity_key()
+            .zip(request_ref.exact_local_identity_key());
+        // A missing physical connection retains the existing no-cleanup path.
+        let cleanup = cleanup.filter(|value| {
+            value.connection_epoch.is_some()
+                && requester.local_parts(&self.identity_domain).is_some()
+                && keys.is_some()
+        });
+        let quarantine = cleanup.as_ref().is_some_and(|value| {
+            let key = keys.expect("qualified cleanup keys");
+            let cohort = (value.peer_node.clone(), value.connection_epoch.clone());
+            !registry.entries.contains_key(&key)
+                && (registry.quarantined_peers.contains_key(&cohort)
+                    || registry
+                        .entries
+                        .len()
+                        .checked_add(registry.selected_reserved_entries)
+                        .is_none_or(|needed| needed >= registry_owner.limit().get() as usize))
+        });
+        if let Some(value) = &cleanup {
+            let key = keys.expect("qualified cleanup keys");
+            if quarantine {
+                let cohort = (value.peer_node.clone(), value.connection_epoch.clone());
+                if !registry.quarantined_peers.contains_key(&cohort) {
+                    registry.quarantined_peers.try_reserve(1)?;
+                }
+                if !registry.pending_quarantines.contains(&cohort) {
+                    registry.pending_quarantines.try_reserve(1)?;
+                }
+            } else if !registry.entries.contains_key(&key) {
+                let reserved = registry.selected_reserved_entries.saturating_add(1);
+                registry.entries.try_reserve(reserved)?;
+            }
+        }
+        if let Err(error) = publish_result(true) {
+            return Ok(Err(error));
+        }
+        let reply = process
+            .rare_opt_mut()
+            .expect("the admitted reply remains present")
+            .dist_spawn_reply_state
+            .remove(request_ref)
+            .expect("the admitted reply remains present");
+        retirement.retain_reply(reply);
+        self.withdraw_dist_spawn_abandon_requests(&requester, request_ref, retirement);
+        if let Some(cleanup) = cleanup {
+            if quarantine {
+                let cohort = (cleanup.peer_node.clone(), cleanup.connection_epoch.clone());
+                registry
+                    .quarantined_peers
+                    .entry(cohort.clone())
+                    .or_default();
+                registry.pending_quarantines.insert(cohort);
+            } else {
+                let previous = registry
+                    .entries
+                    .insert(keys.expect("qualified cleanup keys"), cleanup);
+                retirement
+                    .0
+                    .first_mut()
+                    .expect("one admitted abandonment")
+                    .previous_cleanup = previous;
+            }
+        }
+        Ok(Ok(true))
     }
 
     /// Withdraw one exact selected spawn request after its peer disconnects.
