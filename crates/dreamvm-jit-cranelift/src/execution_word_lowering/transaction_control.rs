@@ -9,12 +9,17 @@ use dreamvm_interp::StandardCost;
 use dreamvm_ir::DreamModule;
 use dreamvm_native_statepoint::{TransactionPlan, TransactionPlanRejection};
 
+pub(crate) struct TransactionReturnCertificate {
+    path: dreamvm_native_statepoint::TransactionReturnPath,
+    kinds: Box<[Option<dreamvm_native_statepoint::TransactionSiteKind>]>,
+}
+
 pub(crate) struct TransactionSourceCosts {
     debits: Box<[u32]>,
     arithmetic: Box<[Option<SelectedSmallArithmeticOperator>]>,
     scalar: Box<[Option<dreamvm_native_statepoint::TransactionScalarInterval>]>,
     jumps: Box<[Option<u32>]>,
-    return_paths: Vec<dreamvm_native_statepoint::TransactionReturnPath>,
+    return_paths: Vec<TransactionReturnCertificate>,
     conditional_catch_end: Box<[bool]>,
 }
 
@@ -107,7 +112,19 @@ impl TransactionSourceCosts {
                 )
             ) {
                 match plan.normal_return_path(&binding, ordinal as u32) {
-                    Ok(path) => return_paths.push(path),
+                    Ok(path) => {
+                        let mut kinds = Vec::new();
+                        kinds
+                            .try_reserve_exact(plan.sites().len())
+                            .map_err(|_| TransactionPlanRejection::Storage)?;
+                        for candidate in 0..plan.sites().len() {
+                            kinds.push(path.site_kind(plan, &binding, candidate as u32));
+                        }
+                        return_paths.push(TransactionReturnCertificate {
+                            path,
+                            kinds: kinds.into_boxed_slice(),
+                        });
+                    }
                     Err(TransactionPlanRejection::Storage) => {
                         return Err(TransactionPlanRejection::Storage);
                     }
@@ -121,7 +138,7 @@ impl TransactionSourceCosts {
             .map_err(|_| TransactionPlanRejection::Storage)?;
         for ordinal in 0..plan.sites().len() {
             conditional_catch_end.push(return_paths.iter().any(|path| {
-                path.site_kind(plan, &binding, ordinal as u32)
+                path.kinds[ordinal]
                     == Some(dreamvm_native_statepoint::TransactionSiteKind::ConditionalCatchEnd)
             }));
         }
@@ -151,9 +168,7 @@ impl TransactionSourceCosts {
         let paths = self
             .return_paths
             .capacity()
-            .checked_mul(core::mem::size_of::<
-                dreamvm_native_statepoint::TransactionReturnPath,
-            >())?;
+            .checked_mul(core::mem::size_of::<TransactionReturnCertificate>())?;
         let local = debits
             .checked_add(arithmetic)?
             .checked_add(scalar)?
@@ -162,8 +177,13 @@ impl TransactionSourceCosts {
             .checked_add(self.conditional_catch_end.len())?;
         self.return_paths
             .iter()
-            .try_fold(u64::try_from(local).ok()?, |bytes, path| {
-                bytes.checked_add(path.retained_heap_bytes()?)
+            .try_fold(u64::try_from(local).ok()?, |bytes, certificate| {
+                let kinds = certificate.kinds.len().checked_mul(core::mem::size_of::<
+                    Option<dreamvm_native_statepoint::TransactionSiteKind>,
+                >())?;
+                bytes
+                    .checked_add(certificate.path.retained_heap_bytes()?)?
+                    .checked_add(u64::try_from(kinds).ok()?)
             })
     }
 
@@ -192,8 +212,23 @@ impl TransactionSourceCosts {
             digest.update([tag]);
         }
         digest.update((self.return_paths.len() as u64).to_le_bytes());
-        for path in &self.return_paths {
-            digest.update(path.fingerprint());
+        for certificate in &self.return_paths {
+            use dreamvm_native_statepoint::TransactionSiteKind as Kind;
+            digest.update(certificate.path.fingerprint());
+            digest.update((certificate.kinds.len() as u64).to_le_bytes());
+            for kind in &certificate.kinds {
+                let (tag, frontier) = match kind {
+                    None => (0u8, 0u16),
+                    Some(Kind::PureTransfer) => (1, 0),
+                    Some(Kind::Control) => (2, 0),
+                    Some(Kind::ArithmeticCandidate) => (3, 0),
+                    Some(Kind::Frontier(frontier)) => (4, *frontier as u16),
+                    Some(Kind::ConditionalCatchEnd) => (5, 0),
+                    Some(Kind::ColdExit) => (6, 0),
+                };
+                digest.update([tag]);
+                digest.update(frontier.to_le_bytes());
+            }
         }
         dreamvm_native_code::Fingerprint::new(digest.finalize().into())
     }
@@ -215,14 +250,19 @@ impl TransactionSourceCosts {
             .unwrap_or(false)
     }
 
-    pub(crate) fn return_path(
+    pub(crate) fn return_certificate(
         &self,
         call: u32,
-    ) -> Option<&dreamvm_native_statepoint::TransactionReturnPath> {
-        self.return_paths
-            .binary_search_by_key(&call, |path| path.endpoints().0)
-            .ok()
-            .and_then(|index| self.return_paths.get(index))
+    ) -> Option<(
+        &dreamvm_native_statepoint::TransactionReturnPath,
+        &[Option<dreamvm_native_statepoint::TransactionSiteKind>],
+    )> {
+        let index = self
+            .return_paths
+            .binary_search_by_key(&call, |certificate| certificate.path.endpoints().0)
+            .ok()?;
+        let certificate = self.return_paths.get(index)?;
+        Some((&certificate.path, &certificate.kinds))
     }
 
     pub(crate) fn debit(&self, ordinal: u32) -> Option<u32> {
