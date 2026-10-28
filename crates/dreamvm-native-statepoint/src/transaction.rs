@@ -743,7 +743,6 @@ pub fn prepare_transaction_plan(
         };
         prefix_ends[start] = u32::try_from(end).map_err(|_| TransactionPlanRejection::Storage)?;
     }
-    drop(binding);
     drop(initialization);
     use sha2::{Digest, Sha256};
     let execution_fingerprint =
