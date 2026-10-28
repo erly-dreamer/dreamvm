@@ -149,7 +149,6 @@ pub(crate) struct EmittedTransactionTextArtifact {
 impl PreparedTransactionTextArtifactBuild {
     pub(crate) fn emit(
         self,
-        module: &DreamModule,
         max_object_bytes: usize,
     ) -> Result<EmittedTransactionTextArtifact, TransactionTextProviderError> {
         use TransactionTextProviderError as Error;
@@ -181,10 +180,10 @@ impl PreparedTransactionTextArtifactBuild {
         let thunk_id =
             emit_transaction_operation_thunk(&mut object, &consumer.definitions[&thunk].symbol)
                 .map_err(|_| Error::Artifact)?;
-        let mut draft = lower_transaction_frontiers(&mut object, module, &plan, &costs, thunk_id)
+        let mut draft = lower_transaction_frontiers(&mut object, &plan, &costs, thunk_id)
             .map_err(|_| Error::Source)?;
         draft
-            .verify_calls(&plan, module, &costs)
+            .verify_calls(&plan, &costs)
             .map_err(|_| Error::Source)?;
         let body_id = arena.definitions.get(&body).ok_or(Error::Key)?.func_id;
         let (mut entry_context, entry_id) = emit_transaction_entry_adapter(
