@@ -686,10 +686,24 @@ pub(crate) mod transaction_observation {
         static PENDING_PANIC: RefCell<Option<FrontierPanic>> = const { RefCell::new(None) };
         static DISPLACED_PENDING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
-    pub(crate) fn record_displaced_pending() { DISPLACED_PENDING.with(|count| count.set(count.get() + 1)); }
-    pub(crate) fn displaced_pending() -> u32 { DISPLACED_PENDING.with(std::cell::Cell::get) }
-    pub(crate) fn panic_after_pending_once(plan: [u8; 32], ordinal: u32, payload: Box<dyn core::any::Any + Send>) {
-        PENDING_PANIC.with(|slot| *slot.borrow_mut() = Some(FrontierPanic { plan, ordinal, payload }));
+    pub(crate) fn record_displaced_pending() {
+        DISPLACED_PENDING.with(|count| count.set(count.get() + 1));
+    }
+    pub(crate) fn displaced_pending() -> u32 {
+        DISPLACED_PENDING.with(std::cell::Cell::get)
+    }
+    pub(crate) fn panic_after_pending_once(
+        plan: [u8; 32],
+        ordinal: u32,
+        payload: Box<dyn core::any::Any + Send>,
+    ) {
+        PENDING_PANIC.with(|slot| {
+            *slot.borrow_mut() = Some(FrontierPanic {
+                plan,
+                ordinal,
+                payload,
+            })
+        });
     }
     pub(crate) fn pending_panic_is_armed() -> bool {
         PENDING_PANIC.with(|slot| slot.borrow().is_some())
@@ -697,7 +711,10 @@ pub(crate) mod transaction_observation {
     pub(super) fn panic_after_pending(plan: &[u8; 32], ordinal: u32) {
         let panic = PENDING_PANIC.with(|slot| {
             let mut slot = slot.borrow_mut();
-            if slot.as_ref().is_some_and(|panic| &panic.plan == plan && panic.ordinal == ordinal) {
+            if slot
+                .as_ref()
+                .is_some_and(|panic| &panic.plan == plan && panic.ordinal == ordinal)
+            {
                 slot.take()
             } else {
                 None
@@ -818,7 +835,10 @@ pub(crate) mod transaction_observation {
     }
     pub(crate) fn return_entry(plan: &[u8; 32], call_ip: usize, ordinal: u32) {
         RETURN_ENTRIES.with(|counts| {
-            *counts.borrow_mut().entry((*plan, call_ip, ordinal)).or_default() += 1;
+            *counts
+                .borrow_mut()
+                .entry((*plan, call_ip, ordinal))
+                .or_default() += 1;
         });
     }
     pub(crate) fn snapshot() -> BTreeMap<[u8; 32], Counts> {

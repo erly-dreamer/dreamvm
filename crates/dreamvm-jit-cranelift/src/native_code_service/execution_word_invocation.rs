@@ -494,7 +494,10 @@ fn finish_transaction_invocation(
     use dreamvm_sched::SelectedNativeTransactionOutcome as TransactionOutcome;
     #[cfg(test)]
     if result.panic.is_some()
-        && matches!(&result.output, Some(dreamvm_interp::NativeTransactionOutput::Pending(_)))
+        && matches!(
+            &result.output,
+            Some(dreamvm_interp::NativeTransactionOutput::Pending(_))
+        )
     {
         crate::execution_word_lowering::term_invocation::transaction_observation::record_displaced_pending();
     }
@@ -654,11 +657,15 @@ impl SelectedNativeExecutor for Executor {
             return None;
         }
         #[cfg(test)]
-        if let dreamvm_interp::NativeTransactionEntryOrigin::Returning { call_ip } = request.origin()
-            && result.status != 9 && result.status != u32::MAX
+        if let dreamvm_interp::NativeTransactionEntryOrigin::Returning { call_ip } =
+            request.origin()
+            && result.status != 9
+            && result.status != u32::MAX
         {
             crate::execution_word_lowering::term_invocation::transaction_observation::return_entry(
-                plan.fingerprint(), call_ip, ordinal,
+                plan.fingerprint(),
+                call_ip,
+                ordinal,
             );
         }
         #[cfg(test)]

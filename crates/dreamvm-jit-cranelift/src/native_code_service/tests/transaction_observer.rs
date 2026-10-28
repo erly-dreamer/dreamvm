@@ -568,7 +568,8 @@ fn pending_escape_survives_postsettlement_panic() {
     transaction_observation::panic_after_pending_once(fingerprint, ordinal, Box::new(resource));
     let mut forced = false;
     for _ in 0..10000 {
-        let (_, requested) = dreamvm_interp::with_forced_selected_send_request(send, || scheduler.run_one());
+        let (_, requested) =
+            dreamvm_interp::with_forced_selected_send_request(send, || scheduler.run_one());
         forced |= requested;
         if drops.load(Ordering::SeqCst) != 0 && !scheduler.test_contains_resident(&pid) {
             break;
@@ -579,7 +580,11 @@ fn pending_escape_survives_postsettlement_panic() {
         "the actual pending send consumed the panic hook"
     );
     assert!(forced, "the original selected send request was seated");
-    assert_eq!(transaction_observation::displaced_pending(), 1, "the pending owner accompanies the panic");
+    assert_eq!(
+        transaction_observation::displaced_pending(),
+        1,
+        "the pending owner accompanies the panic"
+    );
     assert_eq!(
         drops.load(Ordering::SeqCst),
         1,

@@ -133,21 +133,38 @@ fn real_gen_server_transaction_enters_client_server_and_callback() {
     };
     let interpreted = run_workload(false);
     transaction_observation::clear();
-    let callback_function = counter.functions.iter().find(|function| {
-        function.arity == 3 && counter.atom(function.name).is_some_and(|name| name.as_str() == "handle_call")
-    }).expect("real callback");
-    let callback_source = dreamvm_native_statepoint::prepare_transaction_plan(&counter, callback_function)
-        .expect("callback source plan");
-    let refusal_source = callback_source.sites().iter().enumerate().find_map(|(ordinal, site)| {
-        if site.kind != dreamvm_native_statepoint::TransactionSiteKind::Frontier(
-            dreamvm_native_statepoint::TransactionFrontier::PutTuple,
-        ) { return None; }
-        callback_source.successors(ordinal as u32).find_map(|edge| {
-            let target = edge.ordinal?;
-            let source = callback_source.sites().get(target as usize)?.source;
-            (callback_source.source_entry(source) == Some(target)).then_some(source)
+    let callback_function = counter
+        .functions
+        .iter()
+        .find(|function| {
+            function.arity == 3
+                && counter
+                    .atom(function.name)
+                    .is_some_and(|name| name.as_str() == "handle_call")
         })
-    }).expect("callback tuple has a qualified original successor");
+        .expect("real callback");
+    let callback_source =
+        dreamvm_native_statepoint::prepare_transaction_plan(&counter, callback_function)
+            .expect("callback source plan");
+    let refusal_source = callback_source
+        .sites()
+        .iter()
+        .enumerate()
+        .find_map(|(ordinal, site)| {
+            if site.kind
+                != dreamvm_native_statepoint::TransactionSiteKind::Frontier(
+                    dreamvm_native_statepoint::TransactionFrontier::PutTuple,
+                )
+            {
+                return None;
+            }
+            callback_source.successors(ordinal as u32).find_map(|edge| {
+                let target = edge.ordinal?;
+                let source = callback_source.sites().get(target as usize)?.source;
+                (callback_source.source_entry(source) == Some(target)).then_some(source)
+            })
+        })
+        .expect("callback tuple has a qualified original successor");
     dreamvm_interp::refuse_transaction_successor_once(refusal_source);
     let actual = run_workload(true);
     assert_eq!(
@@ -158,8 +175,10 @@ fn real_gen_server_transaction_enters_client_server_and_callback() {
         matches!(actual, Term::Integer(1024)),
         "original request workload output: {actual:?}"
     );
-    assert!(dreamvm_interp::transaction_successor_was_refused(),
-        "the completed callback tuple handed off at its exact refused successor");
+    assert!(
+        dreamvm_interp::transaction_successor_was_refused(),
+        "the completed callback tuple handed off at its exact refused successor"
+    );
     let counts = transaction_observation::snapshot();
     let client = counts.get(&client_plan).copied().unwrap_or_default();
     let callback = counts.get(&callback_plan).copied().unwrap_or_default();
@@ -185,21 +204,42 @@ fn real_gen_server_transaction_enters_client_server_and_callback() {
         "callback completes generated scalar work: {callback:?}"
     );
     let returns = transaction_observation::return_entries();
-    let valid_return = [&gen_module, &server, counter.as_ref()].into_iter().any(|module| {
-        module.functions.iter().any(|function| {
-            let Ok(plan) = dreamvm_native_statepoint::prepare_transaction_plan(module, function) else {
-                return false;
-            };
-            let Ok(binding) = plan.execution().bind(module) else { return false };
-            returns.iter().any(|(&(fingerprint, call_ip, landing), &count)| {
-                if count == 0 || fingerprint != *plan.fingerprint() { return false; }
-                let Some(node) = plan.execution().instruction(dreamvm_ir::InstructionOffset::new(call_ip)) else { return false };
-                let Some(call) = plan.ordinal(node.source) else { return false };
-                let mut work = dreamvm_native_statepoint::TRANSACTION_RETURN_PATH_WORK_LIMIT;
-                plan.normal_return_path(&binding, call, &mut work)
-                    .is_ok_and(|path| path.endpoints() == (call, landing))
+    let valid_return = [&gen_module, &server, counter.as_ref()]
+        .into_iter()
+        .any(|module| {
+            module.functions.iter().any(|function| {
+                let Ok(plan) =
+                    dreamvm_native_statepoint::prepare_transaction_plan(module, function)
+                else {
+                    return false;
+                };
+                let Ok(binding) = plan.execution().bind(module) else {
+                    return false;
+                };
+                returns
+                    .iter()
+                    .any(|(&(fingerprint, call_ip, landing), &count)| {
+                        if count == 0 || fingerprint != *plan.fingerprint() {
+                            return false;
+                        }
+                        let Some(node) = plan
+                            .execution()
+                            .instruction(dreamvm_ir::InstructionOffset::new(call_ip))
+                        else {
+                            return false;
+                        };
+                        let Some(call) = plan.ordinal(node.source) else {
+                            return false;
+                        };
+                        let mut work =
+                            dreamvm_native_statepoint::TRANSACTION_RETURN_PATH_WORK_LIMIT;
+                        plan.normal_return_path(&binding, call, &mut work)
+                            .is_ok_and(|path| path.endpoints() == (call, landing))
+                    })
             })
-        })
-    });
-    assert!(valid_return, "a real caller reenters its certified return landing: {returns:?}");
+        });
+    assert!(
+        valid_return,
+        "a real caller reenters its certified return landing: {returns:?}"
+    );
 }
