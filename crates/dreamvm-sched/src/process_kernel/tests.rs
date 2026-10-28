@@ -13806,6 +13806,83 @@ fn selected_spawn_abandon_retries_original_completion_and_retires_source() {
                                         .contains_key(&reference)),
                                     Some(true)
                                 );
+                                // Arm the actual desired-GC predicate after the first
+                                // settlement refused, while the original completed BIF
+                                // remains seated. The next successful settlement must
+                                // retain post-dispatch GC before the BEAM reply runs.
+                                scheduler
+                                    .kernel
+                                    .with_resident_mut(&actor, |process| {
+                                        process.request_gc(dreamvm_process::GcRequest::Minor);
+                                    })
+                                    .unwrap();
+                                let collections_before = scheduler.kernel.gc_accounting.totals().0;
+                                let mut committed = false;
+                                for _ in 0..64 {
+                                    if let crate::RunResult::Exception(pid, failure) =
+                                        scheduler.run_one()
+                                    {
+                                        panic!("actor {pid:?} failed: {failure:?}");
+                                    }
+                                    committed = scheduler
+                                        .kernel
+                                        .with_resident(&actor, |process| {
+                                            !process
+                                                .rare_opt()
+                                                .unwrap()
+                                                .dist_spawn_reply_state
+                                                .contains_key(&reference)
+                                        })
+                                        .unwrap_or(false);
+                                    if committed {
+                                        break;
+                                    }
+                                }
+                                assert!(committed, "the retained completion commits once");
+                                assert!(
+                                    scheduler
+                                        .kernel
+                                        .with_gc_seat(&actor, |seat| {
+                                            seat.as_ref().is_some_and(|seat| {
+                                                matches!(
+                                                    seat[0],
+                                                    Some(crate::run_loop::PendingGc::PostDispatch(
+                                                        _
+                                                    ))
+                                                )
+                                            })
+                                        })
+                                        .unwrap_or(false),
+                                    "the actual post-call GC purpose is retained"
+                                );
+                                assert_eq!(
+                                    scheduler.kernel.gc_accounting.totals().0,
+                                    collections_before,
+                                    "the pending collection has not run before source retirement"
+                                );
+                                scheduler.kernel.drain_native_process_signals(&observer);
+                                assert!(
+                                    take_native_fixture_message(&mut scheduler.kernel, &observer)
+                                        .is_none(),
+                                    "the next BEAM reply cannot precede the requested collection"
+                                );
+                                for _ in 0..64 {
+                                    if scheduler.kernel.gc_accounting.totals().0
+                                        > collections_before
+                                    {
+                                        break;
+                                    }
+                                    if let crate::RunResult::Exception(pid, failure) =
+                                        scheduler.run_one()
+                                    {
+                                        panic!("actor {pid:?} failed: {failure:?}");
+                                    }
+                                }
+                                assert_eq!(
+                                    scheduler.kernel.gc_accounting.totals().0,
+                                    collections_before + 1,
+                                    "the retained post-call purpose runs one collection"
+                                );
                             }
                             assert_eq!(
                                 reply(&mut scheduler, &observer),
