@@ -242,7 +242,7 @@ fn default_policy_native_transaction_census() {
                 .map(|row| (row.count, cold_policy(row.policy)))
                 .collect::<Vec<_>>()
         };
-        let skip = scheduler
+        let head_status = scheduler
             .code_server()
             .admit_current_module(&Atom::known(watched))
             .map(|callable| {
@@ -251,7 +251,10 @@ fn default_policy_native_transaction_census() {
                     module.metadata.source_identity,
                     watched_module.metadata.source_identity
                 );
-                module.jit_skip_get(head_ip)
+                (
+                    module.jit_skip_get(head_ip),
+                    service.integer_entry_ready(&callable, head_ip, arity),
+                )
             });
         if watched == "fib" {
             assert!(
@@ -260,10 +263,13 @@ fn default_policy_native_transaction_census() {
             );
         }
         eprintln!(
-            "{watched}:{function}/{arity} invocations={invocations:?} nominations={nominations:?} cold_before={cold_before:?} cold_after={cold:?} skip={skip:?} service_before={before:?} service_after={after:?}"
+            "{watched}:{function}/{arity} source_invocations={invocations:?} source_nominations={nominations:?} head_cold_before={cold_before:?} head_cold_after={cold:?} head_status_skip_ready={head_status:?} vm_service_before={before:?} vm_service_after={after:?}"
         );
         if let Some(probe) = probe {
-            eprintln!("ping loop increment callsite: {:?}", probe.snapshot());
+            eprintln!(
+                "ping loop increment interpreter_callsite_hits={}",
+                probe.snapshot().interpreter_callsite_hits
+            );
         }
     }
 }
