@@ -20,6 +20,8 @@ pub(crate) mod entry_adapter;
 mod integer_body;
 pub(crate) mod term_control;
 pub(crate) mod term_entry_adapter;
+#[cfg(feature = "scoped-transaction-jit")]
+pub(crate) mod transaction_entry_adapter;
 pub(crate) use integer_body::{IntegerBodyDraft, lower_integer_body, validate_integer_instruction};
 
 // Initial publication support is bounded independently of the later native
