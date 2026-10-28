@@ -466,6 +466,7 @@ fn finish_transaction_invocation(
 ) -> SelectedNativeOutcome {
     use dreamvm_interp::NativeTransactionOutput as Output;
     use dreamvm_native_code::TransactionOperationResult as Status;
+    use dreamvm_sched::SelectedNativeTransactionOutcome as TransactionOutcome;
     let displaced = |output| match output {
         Some(Output::Pending(error)) => {
             Some(dreamvm_interp::NativeTermControlResult::Pending(error))
@@ -473,19 +474,19 @@ fn finish_transaction_invocation(
         Some(Output::Finished) | None => None,
     };
     if let Some(payload) = result.panic {
-        return SelectedNativeOutcome::FrameworkPanic {
+        return SelectedNativeOutcome::Transaction(TransactionOutcome::FrameworkPanic {
             payload,
             displaced: displaced(result.output),
-        };
+        });
     }
-    match (result.status, result.output) {
+    let outcome = match (result.status, result.output) {
         (status, Some(Output::Finished)) if status == Status::Terminal as u32 => {
-            SelectedNativeOutcome::TransactionFinished
+            TransactionOutcome::Finished
         }
         (status, Some(Output::Pending(error)))
             if status == Status::Pending as u32 || status == Status::Terminal as u32 =>
         {
-            SelectedNativeOutcome::Pending(error)
+            TransactionOutcome::Pending(error)
         }
         (status, None)
             if [
@@ -497,13 +498,14 @@ fn finish_transaction_invocation(
             ]
             .contains(&status) =>
         {
-            SelectedNativeOutcome::ContinueBytecode
+            TransactionOutcome::ContinueBytecode
         }
-        (_, output) => SelectedNativeOutcome::FrameworkPanic {
+        (_, output) => TransactionOutcome::FrameworkPanic {
             payload: Box::new("invalid scoped transaction result"),
             displaced: displaced(output),
         },
-    }
+    };
+    SelectedNativeOutcome::Transaction(outcome)
 }
 
 impl SelectedNativeExecutor for Executor {
