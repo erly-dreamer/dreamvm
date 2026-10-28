@@ -9237,6 +9237,9 @@ enum NativeTransactionEntryHint {
     Return {
         call_ip: usize,
     },
+    CompletedSource {
+        ip: usize,
+    },
 }
 
 /// One scheduler slot's worth of bytecode dispatch over a single process.
@@ -10526,6 +10529,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             // The stopped view expires before the original register bank can
             // change. A later park must publish its own exact context.
             self.process.gates.expire_debugger_x_context();
+            #[cfg(feature = "scoped-transaction-jit")]
+            let completed_receive_source = matches!(instr, Instruction::LoopRec { .. } | Instruction::Timeout)
+                .then_some(ip);
             let outcome = self.dispatch_instr(
                 instr,
                 &module_arc,
@@ -10557,6 +10563,18 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 } => {
                     ip = next_ip;
                     fcalls = next_fcalls;
+                    #[cfg(feature = "scoped-transaction-jit")]
+                    if allow_transaction_entry
+                        && completed_receive_source.is_some_and(|source| source.checked_add(1) == Some(ip))
+                        && self.transaction_entry_hint.is_none()
+                        && self.process.gates.bits() == 0
+                        && (!self.preemptible || !LatencyPolicy::ALLOW_PREEMPTION
+                            || (!LatencyPolicy::should_yield(fcalls)
+                                && steps < SLOT_STEP_CAP
+                                && !dreamvm_gc::young_alloc_pressure()))
+                    {
+                        self.offer_completed_transaction_source(ip);
+                    }
                     #[cfg(feature = "scoped-transaction-jit")]
                     if self.transaction_entry_hint.is_some() {
                         if allow_transaction_entry {

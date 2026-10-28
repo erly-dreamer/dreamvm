@@ -20,6 +20,8 @@ pub enum NativeTransactionEntryOrigin {
         arity: u32,
         kind: Option<NativeLocalCallKind>,
     },
+    /// A canonical source completed and its postlude published this successor.
+    CompletedSource,
     /// A hinted original return frame restored this caller.
     Returning { call_ip: usize },
 }
@@ -59,7 +61,8 @@ impl NativeTransactionEntryRequest {
     /// Original returning-call coordinate, when this is a return offer.
     pub fn call_ip(&self) -> Option<usize> {
         match self.origin {
-            NativeTransactionEntryOrigin::InitialHead { .. } => None,
+            NativeTransactionEntryOrigin::InitialHead { .. }
+            | NativeTransactionEntryOrigin::CompletedSource => None,
             NativeTransactionEntryOrigin::Returning { call_ip } => Some(call_ip),
         }
     }
@@ -79,6 +82,30 @@ impl Dispatcher<'_, '_, '_> {
     #[doc(hidden)]
     pub fn discard_native_transaction_entry_hint(&mut self) {
         self.transaction_entry_hint = None;
+    }
+
+    /// Offer a successor only after the original source and postlude complete.
+    fn offer_completed_transaction_source(&mut self, ip: usize) {
+        if !self.transaction_entry_enabled || self.process.native_local_call.active.is_some()
+            || self.process.native_local_call.pending_external.is_some()
+        {
+            return;
+        }
+        let ExecutionModuleOwnerKind::Callable(callable) = &self.cur_module.owner().record.kind else {
+            return;
+        };
+        let module = callable.module().module();
+        let Some(function) = module.function_at_ip(ip) else { return; };
+        let Some(&head_ip) = module.label_offsets.get(&function.entry) else { return; };
+        if callable.module().is_coverage_instrumented() {
+            return;
+        }
+        let Some(probe) = self.proc_ctx.as_deref().and_then(|ctx| ctx.native_local_entry_probe) else {
+            return;
+        };
+        if probe.should_nominate_transaction(callable, head_ip, function.arity, self.bif_table) {
+            self.transaction_entry_hint = Some(NativeTransactionEntryHint::CompletedSource { ip });
+        }
     }
 
     /// Borrow the exact restored callable and existing binding services.
@@ -128,6 +155,9 @@ impl Dispatcher<'_, '_, '_> {
         let origin = match hint {
             NativeTransactionEntryHint::Head { ip, arity, kind } if ip == resume_ip => {
                 NativeTransactionEntryOrigin::InitialHead { arity, kind }
+            }
+            NativeTransactionEntryHint::CompletedSource { ip } if ip == resume_ip => {
+                NativeTransactionEntryOrigin::CompletedSource
             }
             NativeTransactionEntryHint::Return { call_ip } => {
                 if call_ip.checked_add(1) != Some(resume_ip) {
