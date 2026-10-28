@@ -620,10 +620,6 @@ impl SelectedNativeExecutor for Executor {
         };
         let text = binding.binding.artifact.as_ref()?.text.as_ref()?;
         let epoch = scope.observed_code_epoch();
-        #[cfg(test)]
-        crate::execution_word_lowering::term_invocation::transaction_observation::diagnostic_origin(
-            request.origin(),
-        );
         let result = scope
             .with_native_transaction_entry(
                 request,

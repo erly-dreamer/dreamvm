@@ -648,14 +648,6 @@ pub(crate) fn invoke_transaction<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>(
     if status != 9 && status != u32::MAX {
         transaction_observation::entry(plan.fingerprint());
     }
-    #[cfg(test)]
-    transaction_observation::diagnostic(
-        plan.fingerprint(),
-        ordinal,
-        status,
-        (reductions, steps),
-        scope.slot_observations(),
-    );
     let (output, panic) = scope.into_output();
     TransactionInvocationResult {
         status,
@@ -678,68 +670,11 @@ pub(crate) mod transaction_observation {
         pub(crate) frontiers: u64,
         pub(crate) scalar_publications: u64,
     }
-    #[derive(Clone, Copy, Debug)]
-    struct Sample {
-        plan: [u8; 32],
-        ordinal: u32,
-        origin: dreamvm_interp::NativeTransactionEntryOrigin,
-        status: u32,
-        before: (i32, u32),
-        after: (i32, u32),
-    }
-    struct Diagnostic {
-        origin: dreamvm_interp::NativeTransactionEntryOrigin,
-        samples: [Option<Sample>; 16],
-        count: usize,
-    }
     thread_local! {
         static REFUSE_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static COUNTS: RefCell<BTreeMap<[u8; 32], Counts>> = const { RefCell::new(BTreeMap::new()) };
         static COMPLETED_ENTRIES: RefCell<BTreeMap<([u8; 32], u32), u64>> = const { RefCell::new(BTreeMap::new()) };
         static SCHEDULED_ENTRIES: RefCell<BTreeMap<([u8; 32], u32), u64>> = const { RefCell::new(BTreeMap::new()) };
-        static DIAGNOSTIC: RefCell<Option<Diagnostic>> = const { RefCell::new(None) };
-    }
-    pub(crate) fn diagnose_reentry() {
-        DIAGNOSTIC.with(|diagnostic| {
-            *diagnostic.borrow_mut() = Some(Diagnostic {
-                origin: dreamvm_interp::NativeTransactionEntryOrigin::CompletedSource,
-                samples: [None; 16],
-                count: 0,
-            })
-        });
-    }
-    pub(crate) fn diagnostic_origin(origin: dreamvm_interp::NativeTransactionEntryOrigin) {
-        DIAGNOSTIC.with(|diagnostic| {
-            if let Some(diagnostic) = diagnostic.borrow_mut().as_mut() {
-                diagnostic.origin = origin;
-            }
-        });
-    }
-    pub(super) fn diagnostic(
-        plan: &[u8; 32],
-        ordinal: u32,
-        status: u32,
-        before: (i32, u32),
-        after: (i32, u32, bool, bool, u32),
-    ) {
-        DIAGNOSTIC.with(|diagnostic| {
-            let mut diagnostic = diagnostic.borrow_mut();
-            let Some(diagnostic) = diagnostic.as_mut() else {
-                return;
-            };
-            diagnostic.samples[diagnostic.count % 16] = Some(Sample {
-                plan: *plan,
-                ordinal,
-                origin: diagnostic.origin,
-                status,
-                before,
-                after: (after.0, after.1),
-            });
-            diagnostic.count += 1;
-            if diagnostic.count == 256 {
-                panic!("transaction progress diagnostic: {:?}", diagnostic.samples);
-            }
-        });
     }
     /// Refuse the next ready, generation-bound entry before the lender mutates state.
     pub(crate) fn refuse_entry_once() {
