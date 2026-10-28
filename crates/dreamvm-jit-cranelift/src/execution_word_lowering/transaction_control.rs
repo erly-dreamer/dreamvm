@@ -90,6 +90,7 @@ impl TransactionSourceCosts {
         jumps
             .try_reserve_exact(plan.sites().len())
             .map_err(|_| TransactionPlanRejection::Storage)?;
+        let mut return_work = dreamvm_native_statepoint::TRANSACTION_RETURN_PATH_WORK_LIMIT;
         for (ordinal, site) in plan.sites().iter().enumerate() {
             let instruction = binding
                 .resolve_instruction(site.source)
@@ -143,7 +144,7 @@ impl TransactionSourceCosts {
                         | dreamvm_native_statepoint::TransactionFrontier::CallFun2
                 )
             ) {
-                match plan.normal_return_path(&binding, ordinal as u32) {
+                match plan.normal_return_path(&binding, ordinal as u32, &mut return_work) {
                     Ok(path) => {
                         let mut kinds = Vec::new();
                         kinds
@@ -160,6 +161,7 @@ impl TransactionSourceCosts {
                     Err(TransactionPlanRejection::Storage) => {
                         return Err(TransactionPlanRejection::Storage);
                     }
+                    Err(error) if return_work == 0 => return Err(error),
                     Err(_) => {}
                 }
             }
