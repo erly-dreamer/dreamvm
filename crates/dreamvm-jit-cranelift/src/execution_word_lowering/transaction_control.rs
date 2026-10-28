@@ -440,6 +440,11 @@ impl TransactionFrontierDraft {
                 || args[1] != parameters[2]
                 || i32::from(offset) != offset_of!(Frame, source_ordinal) as i32
                 || constant(args[0]) != Some(ordinal as i64)
+                || function
+                    .layout
+                    .block_insts(block)
+                    .take_while(|inst| *inst != store)
+                    .any(|inst| function.dfg.insts[inst].opcode() != Opcode::Iconst)
             {
                 return Err(TransactionPlanRejection::Semantic);
             }
@@ -606,6 +611,11 @@ impl TransactionFrontierDraft {
             if function.layout.inst_block(receipt.jump) != Some(receipt.execute)
                 || destination.block(&function.dfg.value_lists)
                     != self.source_blocks[target as usize]
+                || !function
+                    .layout
+                    .block_insts(receipt.execute)
+                    .take_while(|inst| *inst != receipt.jump)
+                    .any(|inst| inst == receipt.step_store)
             {
                 return Err(TransactionPlanRejection::Semantic);
             }
