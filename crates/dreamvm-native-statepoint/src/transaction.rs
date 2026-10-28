@@ -282,6 +282,23 @@ impl TransactionReturnPath {
         (!matches!(kind, TransactionSiteKind::ColdExit)).then_some(kind)
     }
 
+    /// Initialized registers under this exact plan and normal-return proof.
+    /// This is static data, not source-entry permission. The runtime must also
+    /// use the prequalified source kind and establish the original return
+    /// provenance, live geometry and conditional source guard.
+    pub fn source_initialization(
+        &self,
+        plan: &TransactionPlan,
+        ordinal: u32,
+    ) -> Option<InitializedIntegerWords> {
+        if self.plan_fingerprint != plan.fingerprint
+            || plan.sites.get(ordinal as usize)?.state.is_none()
+        {
+            return None;
+        }
+        self.states.get(ordinal as usize).copied().flatten()
+    }
+
     /// Commitment to this exact origin and path-specific initialization.
     pub fn fingerprint(&self) -> &[u8; 32] {
         &self.fingerprint
@@ -1055,6 +1072,11 @@ mod tests {
             path.site_kind(&plan, &binding, catch),
             Some(TransactionSiteKind::ConditionalCatchEnd)
         );
+        assert!(
+            path.source_initialization(&plan, catch)
+                .unwrap()
+                .contains(Register::X(0))
+        );
         assert_eq!(
             path.site_kind(&plan, &binding, catch + 1),
             Some(TransactionSiteKind::Frontier(TransactionFrontier::IsTuple)),
@@ -1076,6 +1098,18 @@ mod tests {
             path.site_kind(&plan, &binding, u32::MAX).is_none(),
             "an invalid source cannot use the return proof"
         );
+        assert!(path.source_initialization(&plan, u32::MAX).is_none());
+        let foreign_module = lower_fixture("g1_counter");
+        let foreign_function = foreign_module
+            .functions
+            .iter()
+            .find(|function| {
+                function.arity == 3
+                    && foreign_module.atom(function.name).unwrap().as_str() == "handle_call"
+            })
+            .unwrap();
+        let foreign_plan = prepare_transaction_plan(&foreign_module, foreign_function).unwrap();
+        assert!(path.source_initialization(&foreign_plan, catch).is_none());
         assert_ne!(path.fingerprint(), plan.fingerprint());
     }
 
