@@ -240,7 +240,7 @@ fn selected_send_completion_reenters_its_original_successor_once() {
         .expect("mailbox read")
         .expect("one original receiver message");
     let message = dreamvm_etf::owned_to_etf(message).expect("message decode");
-    let Term::Tuple(fields) = message else {
+    let Term::Tuple(ref fields) = message else {
         panic!("original work tuple expected")
     };
     assert_eq!(fields.len(), 3);
