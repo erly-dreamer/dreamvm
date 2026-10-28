@@ -561,6 +561,7 @@ impl TransactionFrontierDraft {
                 value_inst(value).is_some_and(|inst| {
                     function.dfg.insts[inst].opcode() == opcode
                         && function.dfg.inst_args(inst) == args
+                        && function.layout.inst_block(inst) == Some(receipt.calculate)
                 })
             };
             let comparison = |value, condition, left, right| {
@@ -699,6 +700,7 @@ impl TransactionFrontierDraft {
                 || i32::from(offset) != offset_of!(Frame, operation_phase) as i32
                 || function.layout.inst_block(receipt.phase_store) != Some(receipt.prepare)
                 || function.layout.inst_block(receipt.prepare_call) != Some(receipt.prepare)
+                || !before(receipt.prepare, receipt.phase_store, receipt.prepare_call)
             {
                 return Err(TransactionPlanRejection::Semantic);
             }
@@ -840,6 +842,7 @@ impl TransactionFrontierDraft {
                 return Err(TransactionPlanRejection::Semantic);
             };
             if *arg != receipt.fits
+                || function.layout.inst_block(receipt.branch) != Some(receipt.calculate)
                 || blocks[0].block(&function.dfg.value_lists) != receipt.publish
                 || blocks[1].block(&function.dfg.value_lists) != self.deopt
             {
@@ -865,6 +868,18 @@ impl TransactionFrontierDraft {
                 || args[1] != parameters[2]
                 || i32::from(offset) != offset_of!(Frame, result_mask) as i32
                 || function.layout.inst_block(receipt.mask_store) != Some(receipt.publish)
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+            let outcome = self
+                .outcomes
+                .iter()
+                .find(|outcome| outcome.source == receipt.ordinal)
+                .ok_or(TransactionPlanRejection::Semantic)?;
+            if function.layout.inst_block(outcome.call) != Some(receipt.publish)
+                || !before(receipt.publish, receipt.result_store, receipt.mask_store)
+                || !before(receipt.publish, receipt.mask_store, outcome.phase_store)
+                || !before(receipt.publish, outcome.phase_store, outcome.call)
             {
                 return Err(TransactionPlanRejection::Semantic);
             }
