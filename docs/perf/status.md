@@ -10,6 +10,19 @@ and settings. Current pinned OTP separately owns semantic correctness.
 
 ## Latest focused comparison
 
+The [completed scheduler result comparison](runs/completed-slot-results-2026-10-28.md)
+reduces whole-child CPU for ring, gen_server and ETF in all five pairs, with
+separated ranges. ETF instructions increase slightly despite lower CPU.
+Append and external-call CPU ranges overlap. Command RSS ranges overlap; the
+unchanged parent has lower residency than in the preceding campaign, so the
+earlier increase is not established as a fixed heap cost. This candidate passes
+the integrated gate and focused checks, not a new workspace sweep or full
+preflight. A direct historical whole-child comparison costs 4.048x for ring,
+4.641x for gen_server and 6.127x for ETF against the reconstruction. Density
+and original recovery remain open.
+
+## Earlier empty-seat comparison
+
 The [empty materialization seat comparison](runs/empty-materialization-2026-10-28.md)
 checks the existing seat before moving its large value. Five-pair whole-child
 CPU ranges improve without overlap for ETF and short append; ring, gen_server

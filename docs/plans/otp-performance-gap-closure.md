@@ -124,8 +124,11 @@ queries avoid owned target reconstruction, and multi-field BIF/interpreter
 tuple reads reuse their checked coordinate. The materialization seat checks
 for an empty admitted value before moving its large payload. Its existing nonempty settlement and retirement ownership
 remain unchanged. Remaining operation costs belong to their actual consumers
-and measured execution boundaries; these cuts do not establish numerical
-recovery.
+and measured execution boundaries. Completed scheduler results now carry only
+their actual terminal error families; the entry boundary preserves conversion
+to the interpreter error. The direct historical ring, gen_server and ETF
+whole-child controls remain above the reconstruction. These cuts do not
+establish numerical recovery.
 
 Finish the remaining [S3 effect boundaries](../design/s3-effects-commit-in-place.md):
 
