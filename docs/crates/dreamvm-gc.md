@@ -1254,8 +1254,11 @@ refusal before the original request can retry.
 A same-owner lexical graph copy uses the original source ProcessTermScope and
 the receiver's distinct stopped scope. The canonical fitting tail transaction
 lends a staged commit only within its lexical callback. Consumption returns
-one ordered result cohort and advances only the receiver's original
-committed construction accounting. Unsupported graphs and capacity misses
+an ordinary root or ordered result cohort and advances only the receiver's
+original committed construction accounting. Single-message publication
+normalizes either one root or a singleton cohort while retaining its exact
+Fragment span and literal-area admissions; other cohort arities are returned
+unchanged. Unsupported graphs and capacity misses
 leave both heaps unchanged for detached delivery. The scheduler must install
 the copied payload and live label in the receiver's canonical inventoried
 arrival custody before either loan ends; no collection occurs inside this

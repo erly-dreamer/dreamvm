@@ -523,6 +523,11 @@ Current safe heap observation sums published core/buffer/cold-vector extents
 and retained payload allocations; it is not coallocated-header geometry,
 allocator usable size or a VM-wide total.
 
+Single-message Inbox publication accepts either an ordinary root or one
+cohort output, retaining its exact Fragment span and literal-area admissions
+in the reserved message or signal carrier. Other cohort arities are refused
+without consuming their unpublished result.
+
 Mailbox graph-copy admissions remain on the original message or signal
 publication credit through its actual Inbox append or cancellation. Postcommit
 cancellation drops the unpublished entry before returning the credit's claims;

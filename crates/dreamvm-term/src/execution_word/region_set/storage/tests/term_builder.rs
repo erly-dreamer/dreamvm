@@ -836,6 +836,130 @@ fn same_owner_message_copy_preserves_occurrences_and_strict_fit() {
 }
 
 #[test]
+fn scalar_tuple_copy_keeps_old_source_and_single_message_custody() {
+    let domain = Domain::new();
+    let build = || {
+        RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: direct_input_with_capacity(0, 16, DirectStartShape::Boxed),
+                old: direct_input_with_capacity(3, 20, DirectStartShape::Boxed),
+                resident_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap()
+    };
+    let base = RegionSetFragmentInstallVHeapBase::default();
+    let mut owner = build();
+    let root = owner
+        .direct_execution_word_for_test(DirectSpace::Old, 0, DirectKind::Boxed)
+        .unwrap();
+    let before = owner_projection_state(&owner);
+    owner
+        .with_prepared_same_owner_message_copy(
+            &domain.lease,
+            root,
+            base,
+            None,
+            32,
+            &mut 0,
+            |loan| {
+                drop(loan.unwrap());
+            },
+        )
+        .unwrap();
+    assert_eq!(owner_projection_state(&owner), before);
+    let result = owner
+        .with_prepared_same_owner_message_copy(
+            &domain.lease,
+            root,
+            base,
+            None,
+            32,
+            &mut 0,
+            |loan| {
+                let loan = loan.unwrap();
+                assert_eq!(loan.message_copy_words(0), Some(3));
+                assert!(loan.requires_fragment_slot());
+                loan.commit_with_fragment_slot(|| Err(RegionSetTermBuildRejection::Allocation))
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        result,
+        Err(RegionSetTermBuildRejection::Allocation)
+    ));
+    assert_eq!(owner_projection_state(&owner), before);
+    let mut work = 0;
+    let result = owner
+        .with_prepared_same_owner_message_copy(
+            &domain.lease,
+            root,
+            base,
+            None,
+            32,
+            &mut work,
+            |loan| loan.unwrap().commit().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(work, 8);
+    assert!(result.cohort_outputs.is_none());
+    assert!(result.fragment_span.is_some());
+    assert_eq!(result.fragment_words, 3);
+    assert_ne!(root, result.exported_root);
+    owner
+        .with_term_ref(&domain.lease, result.exported_root, |copied| {
+            owner
+                .with_term_ref(&domain.lease, root, |original| {
+                    assert_eq!(copied.exact_equal(&original), Ok(true))
+                })
+                .unwrap();
+        })
+        .unwrap();
+    let mut receiver = build();
+    let copy = receiver
+        .with_prepared_resident_message_copy(&owner, &domain.lease, &[root], base, None, |loan| {
+            loan.unwrap().commit().unwrap()
+        })
+        .unwrap();
+    assert!(copy.cohort_outputs.is_none());
+    assert!(copy.fragment_span.is_some());
+    receiver
+        .with_term_ref(&domain.lease, copy.exported_root, |copied| {
+            owner
+                .with_term_ref(&domain.lease, root, |original| {
+                    assert_eq!(copied.exact_equal(&original), Ok(true))
+                })
+                .unwrap();
+        })
+        .unwrap();
+    let mut ordinary = receiver
+        .with_prepared_resident_graph_copy(&owner, &domain.lease, &[root], base, |loan| {
+            loan.unwrap().commit().unwrap()
+        })
+        .unwrap();
+    let outputs = ordinary.take_cohort_outputs().unwrap();
+    assert_eq!(outputs.as_ref(), &[ordinary.exported_root]);
+    let before_close = owner_projection_state(&receiver);
+    let refused = receiver
+        .with_prepared_resident_message_copy(&owner, &domain.lease, &[root], base, None, |loan| {
+            loan.unwrap().commit_with_fragment_slot(|| {
+                domain.owner.begin_close();
+                Ok(())
+            })
+        })
+        .unwrap();
+    assert!(matches!(
+        refused,
+        Err(RegionSetTermBuildRejection::TermDomain(_))
+    ));
+    assert_eq!(owner_projection_state(&receiver), before_close);
+    receiver.close();
+    owner.close();
+}
+
+#[test]
 fn lexical_peer_message_copy_uses_repeated_edges_and_strict_fit() {
     let domain = Domain::new();
     let build = |capacity| {

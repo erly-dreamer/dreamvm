@@ -3899,3 +3899,51 @@ impl ProcessTermScope<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod single_publication_tests {
+    use super::*;
+
+    #[test]
+    fn normalization_preserves_singletons_and_refuses_other_arities() {
+        let proof = dreamvm_term::execution_word_proof();
+        let seven = proof.small(7).unwrap();
+        let nine = proof.small(9).unwrap();
+        let make = |outputs: Option<Box<[ExecutionWord]>>| ProcessBuiltTerm {
+            word: seven,
+            fragment_words: 0,
+            fragment_span: None,
+            cohort_outputs: outputs,
+            literal_area_admissions: Some(triomphe::Arc::new(std::cell::OnceCell::new())),
+            _thread_bound: core::marker::PhantomData,
+        };
+        for words in [
+            Box::new([]) as Box<[ExecutionWord]>,
+            Box::new([seven, nine]),
+        ] {
+            let expected = words.clone();
+            let result = make(Some(words))
+                .into_single_publication()
+                .err()
+                .expect("other arities are refused");
+            assert_eq!(result.cohort_outputs.as_deref(), Some(expected.as_ref()));
+            assert_eq!(result.word, seven);
+            assert!(result.literal_area_admissions.is_some());
+        }
+        for (outputs, expected) in [
+            (None, seven),
+            (Some(Box::new([nine]) as Box<[ExecutionWord]>), nine),
+        ] {
+            let result = make(outputs)
+                .into_single_publication()
+                .ok()
+                .expect("one output is accepted");
+            assert!(result.cohort_outputs.is_none());
+            let mut slot = proof.nil();
+            let (span, admissions) = result.publish_into_with_fragment_span(&mut slot);
+            assert!(span.is_none());
+            assert!(!admissions.is_empty());
+            assert_eq!(slot, expected);
+        }
+    }
+}

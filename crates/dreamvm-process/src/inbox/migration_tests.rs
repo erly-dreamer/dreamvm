@@ -3653,3 +3653,177 @@ fn fragment_root_authority_retries_refused_owner_admission() {
         Ok(())
     );
 }
+
+#[test]
+fn scalar_tuple_copy_retains_fragment_through_each_inbox_publication() {
+    use dreamvm_term::{
+        AtomIndex, PreparedTermBuildPlan, RegionSetTermBuildRejection, TermBuildRootMap,
+    };
+    let atoms = std::sync::Arc::new(dreamvm_atom_table::AtomTable::default());
+    let table = crate::ProcessTable::new(atoms);
+    let lease = table.term_domain_lease();
+    let from = dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system"));
+    let mut source = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).unwrap();
+    let mut root = nil_word();
+    source.with_term_scope(|mut scope| {
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let field = builder.small(7)?;
+            let tuple = builder.tuple(&[field])?;
+            builder.select_result(tuple)
+        })
+        .unwrap();
+        scope
+            .prepare_term_build(
+                lease,
+                plan,
+                TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                |_: erly_symbols::Atom| -> Result<AtomIndex, core::convert::Infallible> {
+                    unreachable!()
+                },
+                |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .into_parts()
+            .0
+            .publish_into(&mut root);
+    });
+    let mut destination = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).unwrap();
+    destination.with_term_scope(|mut scope| {
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let field = builder.small(1)?;
+            let tuple = builder.tuple(&[field])?;
+            builder.select_result(tuple)
+        })
+        .unwrap();
+        let mut discarded = scope.nil();
+        scope
+            .prepare_term_build(
+                lease,
+                plan,
+                TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                |_: erly_symbols::Atom| -> Result<AtomIndex, core::convert::Infallible> {
+                    unreachable!()
+                },
+                |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .into_parts()
+            .0
+            .publish_into(&mut discarded);
+    });
+    let mut direct = Inbox::new();
+    let mut prepared = direct
+        .prepare_owner_local_direct_message(nil_word(), false, InboxMessageDataMode::OnHeap)
+        .unwrap();
+    source.with_term_scope(|source| {
+        destination.with_term_scope(|mut target| {
+            target
+                .with_prepared_resident_message_copy(&source, lease, &[root], None, |loan| {
+                    let loan = loan.unwrap();
+                    assert_eq!(loan.fragment_words(), 2);
+                    let built = loan
+                        .commit_with_fragment_slot(|| {
+                            direct
+                                .try_reserve_next_matched_fragment_slot_with_pending(0)
+                                .map_err(|_| RegionSetTermBuildRejection::Allocation)
+                        })
+                        .unwrap();
+                    assert!(built.cohort_len().is_none());
+                    prepared
+                        .install(built)
+                        .unwrap_or_else(|_| panic!("one scalar copy installs"));
+                })
+                .unwrap();
+        })
+    });
+    direct.publish_owner_local_direct_message(prepared);
+    assert_eq!(direct.literal_area_fragment_span_counts().0, 1);
+    let mut copied = nil_word();
+    direct.visit_roots_mut(|_, word| copied = *word).retain();
+    destination.with_term_scope(|mut scope| {
+        scope
+            .with_term_ref(copied, |tuple| {
+                assert_eq!(
+                    tuple
+                        .with_tuple_element(0, |field| field.as_small())
+                        .unwrap(),
+                    Some(Some(7))
+                );
+            })
+            .unwrap();
+    });
+    assert_ne!(copied, root);
+
+    let mut alias_inbox = Inbox::new();
+    let alias = table.identity_domain().mint_ref([7, 0, 0]).unwrap();
+    let mut prepared = alias_inbox
+        .prepare_owner_local_alias_signal(
+            alias,
+            from.clone(),
+            false,
+            InboxMessageDataMode::OnHeap,
+            0,
+        )
+        .unwrap();
+    source.with_term_scope(|source| {
+        destination.with_term_scope(|mut target| {
+            target
+                .with_prepared_resident_message_copy(&source, lease, &[root], None, |loan| {
+                    let loan = loan.unwrap();
+                    let words = loan.fragment_words();
+                    let built = loan
+                        .commit_with_fragment_slot(|| {
+                            prepared
+                                .try_reserve_fragment_slot(words)
+                                .map_err(|_| RegionSetTermBuildRejection::Allocation)
+                        })
+                        .unwrap();
+                    prepared
+                        .publish(built)
+                        .unwrap_or_else(|_| panic!("one scalar alias copy installs"));
+                })
+                .unwrap();
+        })
+    });
+    let Some(Signal::AliasMsg { message_data, .. }) = alias_inbox.next_signal(false) else {
+        panic!("alias signal publishes")
+    };
+    assert_eq!(message_data.fragment_words, 2);
+    assert!(message_data.fragment_span.is_some());
+
+    let mut same = Inbox::new();
+    let (arrival, batch) = same
+        .prepare_same_owner_arrival(nil_word(), false, from, InboxMessageDataMode::OnHeap)
+        .unwrap();
+    let mut prepared = same.prepare_same_owner_arrival_install(&arrival).unwrap();
+    source.with_term_scope(|mut scope| {
+        scope
+            .with_prepared_same_owner_message_copy(lease, root, None, 32, &mut 0, |loan| {
+                let loan = loan.unwrap();
+                let words = loan.fragment_words();
+                let built = loan
+                    .commit_with_fragment_slot(|| {
+                        prepared
+                            .try_reserve_fragment_slot(words)
+                            .map_err(|_| RegionSetTermBuildRejection::Allocation)
+                    })
+                    .unwrap();
+                prepared
+                    .install(built)
+                    .unwrap_or_else(|_| panic!("one same-owner scalar copy installs"));
+            })
+            .unwrap();
+    });
+    assert_eq!(same.same_owner_arrivals[arrival.slot].fragment_words, 2);
+    assert!(
+        same.same_owner_arrivals[arrival.slot]
+            .fragment_span
+            .is_some()
+    );
+    assert_ne!(same.same_owner_arrivals[arrival.slot].payload, Some(root));
+    drop(batch);
+}
