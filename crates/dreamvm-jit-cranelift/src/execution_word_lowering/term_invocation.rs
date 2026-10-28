@@ -393,142 +393,128 @@ extern "C" fn transaction_operation<'outer, 'scope, 'dispatch, 'ctx, 'term_scope
     // SAFETY: The only caller is the verified artifact-local thunk, which
     // forwards the exact live stack prefixes of the synchronous invocation.
     let (runtime, code, frame) = unsafe { (&*runtime, &*code, &mut *frame) };
-    if code.plan.sites().get(frontier as usize).is_none() || frame.result_mask > 1 {
-        return u32::MAX;
-    }
-    let Some(phase) = Phase::from_wire(frame.operation_phase) else {
-        return u32::MAX;
-    };
-    #[cfg(test)]
-    transaction_observation::operation(code.plan.fingerprint(), phase);
-    let _caught = dreamvm_resources::CaughtDispatch::new();
-    let synchronization = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        frame.lender.sync_verified_control(
-            frame.source_ordinal,
-            frame.reductions,
-            frame.instruction_steps,
-            frame.paid_phase,
-        )
-    }));
-    match synchronization {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => {
-            if frame
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _caught = dreamvm_resources::CaughtDispatch::new();
+        if code.plan.sites().get(frontier as usize).is_none() || frame.result_mask > 1 {
+            return u32::MAX;
+        }
+        let Some(phase) = Phase::from_wire(frame.operation_phase) else {
+            return u32::MAX;
+        };
+        #[cfg(test)]
+        transaction_observation::operation(code.plan.fingerprint(), phase);
+        if frame
+            .lender
+            .sync_verified_control(
+                frame.source_ordinal,
+                frame.reductions,
+                frame.instruction_steps,
+                frame.paid_phase,
+            )
+            .is_err()
+        {
+            match frame
                 .lender
                 .retain_framework_panic(Box::new("verified transaction control refused"))
-                .is_err()
             {
-                std::process::abort();
+                Ok(()) => return ResultCode::Panicked as u32,
+                Err(_payload) => std::process::abort(),
             }
-            return ResultCode::Panicked as u32;
         }
-        Err(payload) => {
-            if frame.lender.retain_framework_panic(payload).is_err() {
-                std::process::abort();
-            }
-            return ResultCode::Panicked as u32;
-        }
-    }
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         #[cfg(test)]
         if phase == Phase::ExecuteFrontier {
             transaction_observation::panic_at_frontier(code.plan.fingerprint(), frontier);
             transaction_observation::pause_at_frontier(code.plan.fingerprint(), frontier);
         }
-        if runtime.code_epoch.load(Ordering::Acquire) != runtime.expected_epoch
+        let outcome = if runtime.code_epoch.load(Ordering::Acquire) != runtime.expected_epoch
             || runtime.trace_generation.load(Ordering::Acquire) != runtime.expected_trace_generation
             || runtime.debugger_attached.load(Ordering::Acquire)
         {
-            return Ok((ResultCode::Interrupt, frame.source_ordinal));
+            Ok((ResultCode::Interrupt, frame.source_ordinal))
+        } else {
+            match phase {
+                Phase::PrepareScalar
+                    if frame.result_mask == 0 && frontier == frame.source_ordinal =>
+                {
+                    match frame.lender.prepare_scalar(frontier) {
+                        Ok(Some(inputs)) => {
+                            frame.inputs = inputs;
+                            frame.input_mask = 3;
+                            frame.prepared_ordinal = frontier;
+                            Ok((ResultCode::Prepared, frontier))
+                        }
+                        Ok(None) => Ok((ResultCode::BeforeSourceDeopt, frontier)),
+                        Err(error) => Err(error),
+                    }
+                }
+                Phase::PublishPrefix if frontier == frame.source_ordinal => {
+                    if frame.result_mask == 1 {
+                        frame.lender.publish_scalar(frontier, frame.result)
+                    } else {
+                        frame.lender.publish_pure_prefix(frontier)
+                    }
+                }
+                Phase::ExecuteFrontier => {
+                    if frontier == frame.source_ordinal && frame.result_mask == 0 {
+                        frame.lender.execute_frontier(frontier)
+                    } else {
+                        frame.lender.execute_fused_frontier(
+                            frame.source_ordinal,
+                            frontier,
+                            (frame.result_mask == 1).then_some(frame.result),
+                        )
+                    }
+                }
+                _ => Err(dreamvm_interp::NativeLocalCallEntryRefusal::Publication),
+            }
+        };
+        #[cfg(test)]
+        let generated_scalar = frame.result_mask == 1;
+        let (status, next) = match outcome {
+            Ok(value) => value,
+            Err(_) => (
+                ResultCode::BeforeSourceDeopt,
+                frame.lender.current_ordinal(),
+            ),
+        };
+        #[cfg(test)]
+        if generated_scalar && status == ResultCode::Completed {
+            transaction_observation::scalar_publication(code.plan.fingerprint());
         }
-        match phase {
-            Phase::PrepareScalar if frame.result_mask == 0 && frontier == frame.source_ordinal => {
-                match frame.lender.prepare_scalar(frontier)? {
-                    Some(inputs) => {
+        #[cfg(test)]
+        if status == ResultCode::Interrupt {
+            transaction_observation::interrupt(code.plan.fingerprint());
+        }
+        let (reductions, steps, preemptible, pressure, cap) = frame.lender.slot_observations();
+        frame.source_ordinal = next;
+        frame.reductions = reductions;
+        frame.instruction_steps = steps;
+        frame.preemptible = u32::from(preemptible);
+        frame.allocation_pressure = u32::from(pressure);
+        frame.step_cap = cap;
+        frame.result_mask = 0;
+        if status == ResultCode::Completed {
+            frame.input_mask = 0;
+            if frame.lender.can_prepare_scalar(next) {
+                match frame.lender.prepare_scalar(next) {
+                    Ok(Some(inputs)) => {
                         frame.inputs = inputs;
                         frame.input_mask = 3;
-                        frame.prepared_ordinal = frontier;
-                        Ok((ResultCode::Prepared, frontier))
+                        frame.prepared_ordinal = next;
                     }
-                    None => Ok((ResultCode::BeforeSourceDeopt, frontier)),
+                    Ok(None) | Err(_) => return ResultCode::BeforeSourceDeopt as u32,
                 }
             }
-            Phase::PublishPrefix if frontier == frame.source_ordinal => {
-                if frame.result_mask == 1 {
-                    frame.lender.publish_scalar(frontier, frame.result)
-                } else {
-                    frame.lender.publish_pure_prefix(frontier)
-                }
-            }
-            Phase::ExecuteFrontier => {
-                if frontier == frame.source_ordinal && frame.result_mask == 0 {
-                    frame.lender.execute_frontier(frontier)
-                } else {
-                    frame.lender.execute_fused_frontier(
-                        frame.source_ordinal,
-                        frontier,
-                        (frame.result_mask == 1).then_some(frame.result),
-                    )
-                }
-            }
-            _ => Err(dreamvm_interp::NativeLocalCallEntryRefusal::Publication),
         }
+        status as u32
     }));
-    #[cfg(test)]
-    let generated_scalar = frame.result_mask == 1;
-    let (status, next) = match result {
-        Ok(Ok(value)) => value,
-        Ok(Err(_)) => (
-            ResultCode::BeforeSourceDeopt,
-            frame.lender.current_ordinal(),
-        ),
-        Err(payload) => {
-            if frame.lender.retain_framework_panic(payload).is_err() {
-                std::process::abort();
-            }
-            return ResultCode::Panicked as u32;
-        }
-    };
-    #[cfg(test)]
-    if generated_scalar && status == ResultCode::Completed {
-        transaction_observation::scalar_publication(code.plan.fingerprint());
+    match result {
+        Ok(status) => status,
+        Err(payload) => match frame.lender.retain_framework_panic(payload) {
+            Ok(()) => ResultCode::Panicked as u32,
+            Err(_payload) => std::process::abort(),
+        },
     }
-    #[cfg(test)]
-    if status == ResultCode::Interrupt {
-        transaction_observation::interrupt(code.plan.fingerprint());
-    }
-    let (reductions, steps, preemptible, pressure, cap) = frame.lender.slot_observations();
-    frame.source_ordinal = next;
-    frame.reductions = reductions;
-    frame.instruction_steps = steps;
-    frame.preemptible = u32::from(preemptible);
-    frame.allocation_pressure = u32::from(pressure);
-    frame.step_cap = cap;
-    frame.result_mask = 0;
-    if status == ResultCode::Completed {
-        frame.input_mask = 0;
-        if frame.lender.can_prepare_scalar(next) {
-            let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                frame.lender.prepare_scalar(next)
-            }));
-            match prepared {
-                Ok(Ok(Some(inputs))) => {
-                    frame.inputs = inputs;
-                    frame.input_mask = 3;
-                    frame.prepared_ordinal = next;
-                }
-                Ok(Ok(None)) => return ResultCode::BeforeSourceDeopt as u32,
-                Ok(Err(_)) => return ResultCode::BeforeSourceDeopt as u32,
-                Err(payload) => {
-                    if frame.lender.retain_framework_panic(payload).is_err() {
-                        std::process::abort();
-                    }
-                    return ResultCode::Panicked as u32;
-                }
-            }
-        }
-    }
-    status as u32
 }
 
 /// Invoke only the proof-qualified text held by the exact generation binding.
