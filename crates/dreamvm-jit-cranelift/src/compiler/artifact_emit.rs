@@ -1618,7 +1618,14 @@ fn artifact_abi_requirements(
             crate::execution_word_lowering::term_entry_adapter::term_provider_requirements()
         }
         NativeExecutionProduct::ScopedTransactionAbi35 => {
-            return Err(ArtifactObjectError::NonPersistentPlan);
+            #[cfg(feature = "scoped-transaction-jit")]
+            {
+                crate::execution_word_lowering::transaction_entry_adapter::transaction_provider_requirements()
+            }
+            #[cfg(not(feature = "scoped-transaction-jit"))]
+            {
+                return Err(ArtifactObjectError::NonPersistentPlan);
+            }
         }
     })
 }

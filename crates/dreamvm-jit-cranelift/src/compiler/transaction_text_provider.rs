@@ -2,8 +2,11 @@
 
 use super::*;
 use crate::execution_word_lowering::{
-    transaction_control::TransactionSourceCosts,
-    transaction_entry_adapter::transaction_provider_layout_fingerprint,
+    transaction_control::{TransactionSourceCosts, lower_transaction_frontiers},
+    transaction_entry_adapter::{
+        emit_transaction_entry_adapter, emit_transaction_operation_thunk,
+        transaction_provider_layout_fingerprint,
+    },
 };
 use dreamvm_native_statepoint::{TransactionPlan, prepare_transaction_plan};
 
@@ -15,6 +18,10 @@ pub(crate) enum TransactionTextProviderError {
     Key,
     #[error("transaction control storage refused")]
     Storage,
+    #[error("transaction machine object emission or inspection refused")]
+    Artifact,
+    #[error("transaction producer commitment differs")]
+    Commitment,
 }
 
 pub(crate) struct PreparedTransactionTextArtifactBuild {
@@ -128,6 +135,82 @@ impl PreparedTransactionTextArtifactBuild {
             entry,
             body,
             thunk,
+        })
+    }
+}
+
+/// The incomplete emitted graph is inspection data until loader and service qualification.
+pub(crate) struct EmittedTransactionTextArtifact {
+    pub(crate) artifact: StaticModuleArtifact,
+    pub(crate) plan: TransactionPlan,
+    pub(crate) costs: TransactionSourceCosts,
+}
+
+impl PreparedTransactionTextArtifactBuild {
+    pub(crate) fn emit(
+        self,
+        max_object_bytes: usize,
+    ) -> Result<EmittedTransactionTextArtifact, TransactionTextProviderError> {
+        use TransactionTextProviderError as Error;
+        let Self {
+            prepared,
+            key,
+            plan,
+            costs,
+            entry,
+            body,
+            thunk,
+        } = self;
+        if key
+            .scoped_transaction_fingerprints()
+            .map_err(|_| Error::Key)?
+            != (
+                costs.fingerprint(&plan),
+                transaction_provider_layout_fingerprint(),
+            )
+        {
+            return Err(Error::Commitment);
+        }
+        let consumer = prepared
+            .into_consumer_for_key(&key)
+            .map_err(|_| Error::Key)?;
+        let mut object = baseline_object_module(&key).map_err(|_| Error::Artifact)?;
+        let arena =
+            ArtifactModuleBindingArena::declare(&mut object, &consumer).map_err(|_| Error::Key)?;
+        let thunk_id =
+            emit_transaction_operation_thunk(&mut object, &consumer.definitions[&thunk].symbol)
+                .map_err(|_| Error::Artifact)?;
+        let mut draft =
+            lower_transaction_frontiers(&mut object, &plan, thunk_id).map_err(|_| Error::Source)?;
+        draft.verify_calls(&plan).map_err(|_| Error::Source)?;
+        let body_id = arena.definitions.get(&body).ok_or(Error::Key)?.func_id;
+        let (mut entry_context, entry_id) = emit_transaction_entry_adapter(
+            &mut object,
+            body_id,
+            &consumer.definitions[&entry].symbol,
+        )
+        .map_err(|_| Error::Artifact)?;
+        object
+            .define_function(body_id, &mut draft.context)
+            .map_err(|_| Error::Artifact)?;
+        object
+            .define_function(entry_id, &mut entry_context)
+            .map_err(|_| Error::Artifact)?;
+        let product = object.finish();
+        let mut buffer = BoundedObjectBuffer::new(Some(max_object_bytes));
+        let emission = product.object.emit(&mut buffer);
+        let (bytes, _) = buffer.finish(emission).map_err(|_| Error::Artifact)?;
+        let inspected = inspect_artifact_module_object(&bytes, &consumer, &BTreeMap::new())
+            .map_err(|_| Error::Artifact)?;
+        let manifest = artifact_manifest_from_inspection(&key, &bytes, &consumer, &inspected)
+            .map_err(|_| Error::Artifact)?;
+        Ok(EmittedTransactionTextArtifact {
+            artifact: StaticModuleArtifact {
+                object: bytes,
+                manifest,
+            },
+            plan,
+            costs,
         })
     }
 }
