@@ -10277,6 +10277,32 @@ impl Scheduler {
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::Service {
                                 resume_ip, retire_sources,
                             }) => {
+                                if retire_sources
+                                    && is_non_tail_call_ext
+                                    && !task.interp.has_resident_exception()
+                                    && !task.interp.is_direct_tail_return_pending()
+                                    && active_kernel.process().is_gc_desired(
+                                        &heap_scope.observation(),
+                                        task.interp.stack_words,
+                                    )
+                                {
+                                    // Retire the withdrawn sources outside the lease first.
+                                    // The existing GC seat resumes the ordinary post-call
+                                    // epilogue before another instruction can execute.
+                                    let seat = gc_retry_seat.as_mut().expect("an admitted GC seat");
+                                    assert!(seat[0].is_none(), "one GC purpose owns the seat");
+                                    seat[0] = Some(PendingGc::PostDispatch(PendingPostDispatchGc {
+                                        generation: active_kernel.schedule_directory_generation(),
+                                        result: Some(Err(InterpError::Yielded { resume_ip })),
+                                        owned_return_value: None,
+                                        post_effect: PostBeamSlotEffect::None,
+                                        on_load_returned: false,
+                                        selected_native_fiber_wait: false,
+                                        state: None,
+                                    }));
+                                    assert!(active_kernel.gc_seat_mut().is_none());
+                                    *active_kernel.gc_seat_mut() = gc_retry_seat.take();
+                                }
                                 let stop = if retire_sources {
                                     InterpError::ResidentSourceRetirementRequired { resume_ip }
                                 } else {
