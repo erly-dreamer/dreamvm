@@ -855,6 +855,12 @@ impl ResidentNativeSendPaidSources {
 }
 
 impl ResidentSendSources {
+    /// Whether the selected local copy has a completed paid observation.
+    #[doc(hidden)]
+    pub fn has_selected_send_copy_observation(&self) -> bool {
+        !self.copy_observation.is_empty()
+    }
+
     /// Withdraw the original payload and token label after reserving their seat.
     #[doc(hidden)]
     #[allow(

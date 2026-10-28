@@ -1123,9 +1123,9 @@ impl ProcessKernel {
                 let matches = match task.pending_resident_materialization.as_ref() {
                     Some(Materialization::Send(Send::NativeUnprepared { completion, .. }
                         | Send::NativePreparing { completion, .. } | Send::Prepared { completion, .. })) =>
-                            matches!(completion, Completion::NativeRequest { reference: actual } if actual == reference),
+                            matches!(completion, Completion::NativeRequest { reference: actual, .. } if actual == reference),
                     Some(Materialization::Send(Send::SourcesPrepared { preflight, .. })) =>
-                            matches!(&preflight.completion, Completion::NativeRequest { reference: actual } if actual == reference),
+                            matches!(&preflight.completion, Completion::NativeRequest { reference: actual, .. } if actual == reference),
                     _ => false,
                 };
                 if matches { task.pending_resident_materialization.take() } else { None }
@@ -1749,7 +1749,7 @@ impl ProcessKernel {
                                             source.restore()
                                         ),
                                         completion: PendingResidentSendCompletion::NativeRequest {
-                                            reference
+                                            reference, source_detach: None
                                         },
                                     }
                                 ))

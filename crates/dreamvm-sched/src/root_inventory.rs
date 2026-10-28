@@ -3336,6 +3336,161 @@ fn drive_resident_signal_fold_slice<'roots>(
     }
 }
 
+fn start_native_owned_send_source_detach(
+    process: &mut dreamvm_process::Process,
+    term_context: &dreamvm_process::ProcessTermContext<'_>,
+    term_lease: &dreamvm_term::SchedulerTermLease,
+    source: dreamvm_term::OwnedTerm,
+    ordinary_trace_count: usize,
+    local_copy: bool,
+    seq_trace_effect: dreamvm_process::ResidentSendSeqTraceEffect,
+) -> Result<dreamvm_process::ResidentSendSourceDetachRequest, RustHostOwnedSendPreparationFailure> {
+    let request = match process.prepare_resident_send_source_detach_slot() {
+        Ok(request) => request,
+        Err(()) => {
+            return Err(RustHostOwnedSendPreparationFailure {
+                source,
+                failure: dreamvm_process::ResidentSendSourcePreparationFailure::Storage,
+            });
+        }
+    };
+    let start = if local_copy {
+        dreamvm_process::ProcessTermContext::start_selected_owned_resident_send_source_detach
+    } else {
+        dreamvm_process::ProcessTermContext::start_owned_resident_send_source_detach
+    };
+    let detach = start(
+        term_context,
+        process,
+        term_lease,
+        source,
+        ordinary_trace_count,
+        seq_trace_effect,
+    )
+    .map_err(|failure| {
+        let (source, failure) = failure.into_parts();
+        RustHostOwnedSendPreparationFailure { source, failure }
+    })?;
+    process.install_resident_send_source_detach(request, detach);
+    Ok(request)
+}
+
+fn advance_native_owned_send_source_detach(
+    process: &mut dreamvm_process::Process,
+    term_context: &dreamvm_process::ProcessTermContext<'_>,
+    term_lease: &dreamvm_term::SchedulerTermLease,
+    request: dreamvm_process::ResidentSendSourceDetachRequest,
+    budget: usize,
+    retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
+) -> dreamvm_process::ResidentSendSourceDetachStep<
+    RustHostResidentSendDetachOutcome,
+    dreamvm_process::ResidentSendSourcePreparationFailure,
+> {
+    use dreamvm_process::{
+        ResidentSendSourceDetachProgress as Progress,
+        ResidentSendSourcePreparationFailure as Failure,
+    };
+
+    let mut work_performed = 0;
+    let result = (|| {
+        if !process.resident_send_source_detach_installed(request) {
+            return Err(Failure::Detach(
+                dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                    dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                ),
+            ));
+        }
+        let restart = process
+            .with_resident_send_source_detach_mut(request, |detach| {
+                detach.native_label_restart_needed()
+            })
+            .map_err(|_| {
+                Failure::Detach(dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                    dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                ))
+            })?;
+        if restart {
+            let previous = process
+                .with_resident_send_source_detach_mut(request, |detach| {
+                    term_context.restart_native_send_label_detach(term_lease, detach)
+                })
+                .map_err(|_| {
+                    Failure::Detach(dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                        dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                    ))
+                })??;
+            assert!(retirement.is_none());
+            *retirement = Some(previous);
+            return Ok(RustHostResidentSendDetachOutcome::Retry);
+        }
+        let step = process
+            .with_resident_send_source_detach_mut(request, |detach| {
+                term_context.advance_exact_resident_send_source_detach(
+                    term_lease,
+                    detach,
+                    budget,
+                )
+            })
+            .map_err(|_| {
+                Failure::Detach(dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                    dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                ))
+            })?;
+        let step_work = step.work_performed;
+        work_performed = step_work;
+        let progress = match step.result {
+            Ok(progress) => progress,
+            Err(error) => {
+                if error.is_allocation_retry() {
+                    process.with_resident_send_source_detach_mut(request, |detach| detach.mark_native_label_failed())
+                            .map_err(|_| Failure::Detach(dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                                dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                            )))?;
+                }
+                return Err(error);
+            }
+        };
+        match progress {
+            Progress::Pending => Ok(RustHostResidentSendDetachOutcome::Retry),
+            Progress::Ready => {
+                let mut detach = process.take_resident_send_source_detach(request).map_err(
+                    |_| {
+                        Failure::Detach(dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                            dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                        ))
+                    },
+                )?;
+                let finish = term_context.finish_exact_resident_send_source_detach(
+                    process,
+                    term_lease,
+                    &mut detach,
+                );
+                work_performed = step_work
+                    .checked_add(finish.work_performed)
+                    .expect("RustHost send finish work fits usize");
+                let sources = match finish.result {
+                    Ok(sources) => sources,
+                    Err(error) => {
+                        if error.is_allocation_retry() {
+                            detach.mark_native_label_failed();
+                        }
+                        process.install_resident_send_source_detach(request, detach);
+                        return Err(error);
+                    }
+                };
+                if detach.native_local_copy() {
+                    process.install_resident_send_source_detach(request, detach);
+                }
+                Ok(RustHostResidentSendDetachOutcome::Ready { sources })
+            }
+        }
+    })();
+    dreamvm_process::ResidentSendSourceDetachStep {
+        work_performed,
+        result,
+    }
+}
+
 impl<'roots> RustHostRootInventory<'roots> {
     /// Lend complete message carrier seats only for unread literal copying.
     pub(crate) fn admit_literal_messages(
@@ -3369,10 +3524,8 @@ impl<'roots> RustHostRootInventory<'roots> {
         ordinary_trace_count: usize,
         local_copy: bool,
         seq_trace_effect: dreamvm_process::ResidentSendSeqTraceEffect,
-    ) -> Result<
-        dreamvm_process::ResidentSendSourceDetachRequest,
-        RustHostOwnedSendPreparationFailure,
-    > {
+    ) -> Result<dreamvm_process::ResidentSendSourceDetachRequest, RustHostOwnedSendPreparationFailure>
+    {
         let Self { scope, plan } = self;
         let RootScope {
             process,
@@ -3388,35 +3541,17 @@ impl<'roots> RustHostRootInventory<'roots> {
             RootCountPlan::rust_host(process),
             "a RustHost send terminal retains its complete process root plan"
         );
-        let request = match process.prepare_resident_send_source_detach_slot() {
-            Ok(request) => request,
-            Err(()) => {
-                return Err(RustHostOwnedSendPreparationFailure {
-                    source,
-                    failure: dreamvm_process::ResidentSendSourcePreparationFailure::Storage,
-                });
-            }
-        };
-        let start = if local_copy {
-            dreamvm_process::ProcessTermContext::start_selected_owned_resident_send_source_detach
-        } else {
-            dreamvm_process::ProcessTermContext::start_owned_resident_send_source_detach
-        };
-        let detach = start(
-                term_context,
-                process,
-                term_lease,
-                source,
-                ordinary_trace_count,
-                seq_trace_effect,
-            )
-            .map_err(|failure| {
-                let (source, failure) = failure.into_parts();
-                RustHostOwnedSendPreparationFailure { source, failure }
-            })?;
-        process.install_resident_send_source_detach(request, detach);
+        let result = start_native_owned_send_source_detach(
+            process,
+            term_context,
+            term_lease,
+            source,
+            ordinary_trace_count,
+            local_copy,
+            seq_trace_effect,
+        );
         let _ = (native_owner, table);
-        Ok(request)
+        result
     }
 
     /// Advance one RustHost send detach and keep work beside every result.
@@ -3430,11 +3565,6 @@ impl<'roots> RustHostRootInventory<'roots> {
         RustHostResidentSendDetachOutcome,
         dreamvm_process::ResidentSendSourcePreparationFailure,
     > {
-        use dreamvm_process::{
-            ResidentSendSourceDetachProgress as Progress,
-            ResidentSendSourcePreparationFailure as Failure,
-        };
-
         let Self { scope, plan } = self;
         let RootScope {
             process,
@@ -3451,97 +3581,16 @@ impl<'roots> RustHostRootInventory<'roots> {
             "a RustHost send detach retains its complete process root plan"
         );
 
-        let mut work_performed = 0;
-        let result = (|| {
-            if !process.resident_send_source_detach_installed(request) {
-                return Err(Failure::Detach(
-                    dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
-                        dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
-                    ),
-                ));
-            }
-            let restart = process.with_resident_send_source_detach_mut(request, |detach| {
-                detach.native_label_restart_needed()
-            }).map_err(|_| Failure::Detach(dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
-                dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
-            )))?;
-            if restart {
-                let previous = process.with_resident_send_source_detach_mut(request, |detach| {
-                    term_context.restart_native_send_label_detach(term_lease, detach)
-                }).map_err(|_| Failure::Detach(dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
-                    dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
-                )))??;
-                assert!(retirement.is_none());
-                *retirement = Some(previous);
-                return Ok(RustHostResidentSendDetachOutcome::Retry);
-            }
-            let step = process
-                .with_resident_send_source_detach_mut(request, |detach| {
-                    term_context.advance_exact_resident_send_source_detach(
-                        term_lease, detach, crate::process_kernel::REQUEST_SERVICE_WORK,
-                    )
-                })
-                .map_err(|_| {
-                    Failure::Detach(
-                        dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
-                            dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
-                        ),
-                    )
-                })?;
-            let step_work = step.work_performed;
-            work_performed = step_work;
-            let progress = match step.result {
-                Ok(progress) => progress,
-                Err(error) => {
-                    if error.is_allocation_retry() {
-                        process.with_resident_send_source_detach_mut(request, |detach| detach.mark_native_label_failed())
-                            .map_err(|_| Failure::Detach(dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
-                                dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
-                            )))?;
-                    }
-                    return Err(error);
-                }
-            };
-            match progress {
-                Progress::Pending => Ok(RustHostResidentSendDetachOutcome::Retry),
-                Progress::Ready => {
-                    let mut detach = process.take_resident_send_source_detach(request).map_err(|_| {
-                        Failure::Detach(
-                            dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
-                                dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
-                            ),
-                        )
-                    })?;
-                    let finish = term_context.finish_exact_resident_send_source_detach(
-                        process,
-                        term_lease,
-                        &mut detach,
-                    );
-                    work_performed = step_work
-                        .checked_add(finish.work_performed)
-                        .expect("RustHost send finish work fits usize");
-                    let sources = match finish.result {
-                        Ok(sources) => sources,
-                        Err(error) => {
-                            if error.is_allocation_retry() {
-                                detach.mark_native_label_failed();
-                            }
-                            process.install_resident_send_source_detach(request, detach);
-                            return Err(error);
-                        }
-                    };
-                    if detach.native_local_copy() {
-                        process.install_resident_send_source_detach(request, detach);
-                    }
-                    Ok(RustHostResidentSendDetachOutcome::Ready { sources })
-                }
-            }
-        })();
+        let result = advance_native_owned_send_source_detach(
+            process,
+            term_context,
+            term_lease,
+            request,
+            crate::process_kernel::REQUEST_SERVICE_WORK,
+            retirement,
+        );
         let _ = (native_owner, table);
-        dreamvm_process::ResidentSendSourceDetachStep {
-            work_performed,
-            result,
-        }
+        result
     }
 
     pub(crate) fn install_message_queue_data_conversion(
@@ -5604,6 +5653,120 @@ impl<'roots> RunningRootInventory<'roots> {
         // Consume the lexical proofs before resuming access to their owners.
         let _ = (process, zero, table);
         Ok(result)
+    }
+
+    /// Lend the exact running Process owner to one bounded native send step.
+    pub(crate) fn with_native_send_process<R>(
+        self,
+        apply: impl FnOnce(&mut dreamvm_process::Process) -> R,
+    ) -> R {
+        let Self { scope, plan } = self;
+        let RootScope { process, execution, table } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running { interp, parked, x_extent, y_extent, zero } = execution else {
+            unreachable!("a running native send requires its exact inventory");
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
+            "a running native send retains its complete root plan",
+        );
+        let result = apply(process);
+        let _ = (zero, table);
+        result
+    }
+
+    /// Start one bounded send detach for an already-owned running native payload.
+    pub(crate) fn start_owned_send_source_detach(
+        self,
+        term_context: &dreamvm_process::ProcessTermContext<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        source: dreamvm_term::OwnedTerm,
+        ordinary_trace_count: usize,
+        local_copy: bool,
+        seq_trace_effect: dreamvm_process::ResidentSendSeqTraceEffect,
+    ) -> Result<dreamvm_process::ResidentSendSourceDetachRequest, RustHostOwnedSendPreparationFailure>
+    {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            parked,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("a running native send terminal requires its exact inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
+            "a running native send terminal retains its complete process root plan"
+        );
+        let result = start_native_owned_send_source_detach(
+            process,
+            term_context,
+            term_lease,
+            source,
+            ordinary_trace_count,
+            local_copy,
+            seq_trace_effect,
+        );
+        let _ = (zero, table);
+        result
+    }
+
+    /// Advance one running native send detach and keep work beside every result.
+    pub(crate) fn advance_owned_send_source_detach(
+        self,
+        term_context: &dreamvm_process::ProcessTermContext<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        request: dreamvm_process::ResidentSendSourceDetachRequest,
+        budget: usize,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
+    ) -> dreamvm_process::ResidentSendSourceDetachStep<
+        RustHostResidentSendDetachOutcome,
+        dreamvm_process::ResidentSendSourcePreparationFailure,
+    > {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            parked,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("a running native send detach requires its exact inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
+            "a running native send detach retains its complete process root plan"
+        );
+
+        let result = advance_native_owned_send_source_detach(
+            process,
+            term_context,
+            term_lease,
+            request,
+            budget,
+            retirement,
+        );
+        let _ = (zero, table);
+        result
     }
 
     /// Qualify one canonical native payload through the running owner.

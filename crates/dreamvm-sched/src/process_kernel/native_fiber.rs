@@ -2381,7 +2381,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         completion: &mut crate::task::PendingResidentSendCompletion,
     ) -> SelectedNativeFiberPrepublication {
         match completion {
-            crate::task::PendingResidentSendCompletion::NativeRequest { reference } => {
+            crate::task::PendingResidentSendCompletion::NativeRequest { reference, .. } => {
                 if task
                     .pending_process_requests
                     .as_ref()
@@ -2393,7 +2393,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     SelectedNativeFiberPrepublication::Retry
                 }
             }
-            crate::task::PendingResidentSendCompletion::MailboxAwait(completion) => {
+            crate::task::PendingResidentSendCompletion::MailboxAwait(completion, _) => {
                 self.commit_selected_mailbox_await_prepublication(task, completion)
             }
             _ => SelectedNativeFiberPrepublication::Continue,
