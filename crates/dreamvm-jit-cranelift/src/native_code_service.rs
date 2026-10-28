@@ -3170,8 +3170,9 @@ impl NativeCodeService {
             .bind(callable.module().module())?;
         #[cfg(feature = "scoped-transaction-jit")]
         let transaction_operations = match open.artifact.transaction_packet() {
-            Some((plan, _)) => Some(bind_transaction_operations(
+            Some((plan, costs)) => Some(bind_transaction_operations(
                 plan,
+                costs,
                 callable.module().module(),
             )?),
             None => None,
@@ -13299,6 +13300,7 @@ mod tests {
 #[cfg(feature = "scoped-transaction-jit")]
 fn bind_transaction_operations(
     plan: &dreamvm_native_statepoint::TransactionPlan,
+    costs: &crate::execution_word_lowering::transaction_control::TransactionSourceCosts,
     module: &DreamModule,
 ) -> Result<Box<[Option<dreamvm_interp::NativeTransactionOperation>]>, SelectedBindingError> {
     use dreamvm_native_statepoint::TransactionSiteKind;
@@ -13320,6 +13322,9 @@ fn bind_transaction_operations(
                 plan.arithmetic_fallback(&binding, ordinal as u32)
                     .ok_or(SelectedBindingError::Source)?,
             ),
+            _ if costs.conditional_catch_end(ordinal as u32) => {
+                Some(dreamvm_native_statepoint::TransactionFrontier::CatchEnd)
+            }
             _ => None,
         };
         let operation = if let Some(frontier) = frontier {

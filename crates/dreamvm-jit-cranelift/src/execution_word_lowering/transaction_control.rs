@@ -14,6 +14,7 @@ pub(crate) struct TransactionSourceCosts {
     scalar: Box<[Option<dreamvm_native_statepoint::TransactionScalarInterval>]>,
     jumps: Box<[Option<u32>]>,
     return_paths: Vec<dreamvm_native_statepoint::TransactionReturnPath>,
+    conditional_catch_end: Box<[bool]>,
 }
 
 impl TransactionSourceCosts {
@@ -113,12 +114,23 @@ impl TransactionSourceCosts {
                 }
             }
         }
+        let mut conditional_catch_end = Vec::new();
+        conditional_catch_end
+            .try_reserve_exact(plan.sites().len())
+            .map_err(|_| TransactionPlanRejection::Storage)?;
+        for ordinal in 0..plan.sites().len() {
+            conditional_catch_end.push(return_paths.iter().any(|path| {
+                path.site_kind(plan, &binding, ordinal as u32)
+                    == Some(dreamvm_native_statepoint::TransactionSiteKind::ConditionalCatchEnd)
+            }));
+        }
         Ok(Self {
             debits: debits.into_boxed_slice(),
             arithmetic: arithmetic.into_boxed_slice(),
             scalar: scalar.into_boxed_slice(),
             jumps: jumps.into_boxed_slice(),
             return_paths,
+            conditional_catch_end: conditional_catch_end.into_boxed_slice(),
         })
     }
 
@@ -145,7 +157,8 @@ impl TransactionSourceCosts {
             .checked_add(arithmetic)?
             .checked_add(scalar)?
             .checked_add(jumps)?
-            .checked_add(paths)?;
+            .checked_add(paths)?
+            .checked_add(self.conditional_catch_end.len())?;
         self.return_paths
             .iter()
             .try_fold(u64::try_from(local).ok()?, |bytes, path| {
@@ -186,6 +199,13 @@ impl TransactionSourceCosts {
 
     pub(crate) fn arithmetic(&self, ordinal: u32) -> Option<SelectedSmallArithmeticOperator> {
         self.arithmetic.get(ordinal as usize).copied().flatten()
+    }
+
+    pub(crate) fn conditional_catch_end(&self, ordinal: u32) -> bool {
+        self.conditional_catch_end
+            .get(ordinal as usize)
+            .copied()
+            .unwrap_or(false)
     }
 
     pub(crate) fn return_path(
@@ -625,6 +645,7 @@ impl TransactionFrontierDraft {
                 site.kind,
                 TransactionSiteKind::Frontier(_) | TransactionSiteKind::ArithmeticCandidate
             ) || pure_successor(plan, ordinal as u32).is_some()
+                || costs.conditional_catch_end(ordinal as u32)
             {
                 let first = pure_successor(plan, ordinal as u32)
                     .and_then(|end| frontier_at(plan, end))
@@ -851,6 +872,7 @@ pub(crate) fn lower_transaction_frontiers(
             site.kind,
             TransactionSiteKind::Frontier(_) | TransactionSiteKind::ArithmeticCandidate
         ) && pure_target.is_none()
+            && !costs.conditional_catch_end(ordinal as u32)
         {
             builder.ins().jump(deopt, &[]);
             continue;
