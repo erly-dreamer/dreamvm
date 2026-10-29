@@ -40,18 +40,38 @@ pub(crate) mod observation {
         pub(crate) linked_child_steps: u32,
         pub(crate) restored_calls: u32,
         pub(crate) tail_transfers: u32,
+        pub(crate) forced_minor: bool,
+        pub(crate) root_inventory: Option<(usize, usize, usize)>,
     }
     thread_local! {
         static CHILD_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
         static LOOP_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
-        static COUNTS: Cell<Counts> = const { Cell::new(Counts { linked_child_steps: 0, restored_calls: 0, tail_transfers: 0 }) };
+        static FORCE_MINOR: Cell<bool> = const { Cell::new(false) };
+        static COUNTS: Cell<Counts> = const { Cell::new(Counts { linked_child_steps: 0, restored_calls: 0, tail_transfers: 0, forced_minor: false, root_inventory: None }) };
     }
     pub(crate) fn begin(child_plan: [u8; 32], loop_plan: [u8; 32]) {
         CHILD_PLAN.set(Some(child_plan));
         LOOP_PLAN.set(Some(loop_plan));
         COUNTS.set(Counts::default());
+        FORCE_MINOR.set(false);
     }
+    pub(crate) fn force_minor_once() { FORCE_MINOR.set(true); }
     pub(crate) fn snapshot() -> Counts { COUNTS.get() }
+    #[cfg(feature = "test-observability")]
+    pub(super) fn force_at_child(context: &mut super::CanonicalRunContext<'_, '_, '_, '_, '_>) -> bool {
+        if !FORCE_MINOR.get() || context.depth == 0 || COUNTS.get().linked_child_steps == 0
+            || context.slots.plan_fingerprint(context.active_slot) != CHILD_PLAN.get() { return false; }
+        FORCE_MINOR.set(false);
+        let inventory = context.scope.test_parent_y_root_inventory();
+        let Some(capacity) = dreamvm_gc::snapshot_young_capacity(0) else { return false; };
+        if capacity.cap_words() == 0 { return false; }
+        let forced = !dreamvm_gc::request_young_capacity(capacity.cap_words().saturating_add(1));
+        let mut counts = COUNTS.get();
+        counts.forced_minor = forced;
+        counts.root_inventory = inventory;
+        COUNTS.set(counts);
+        forced
+    }
     pub(super) fn completed(plan: Option<[u8; 32]>, depth: usize, status: super::Outcome) {
         let mut counts = COUNTS.get();
         if depth > 0 && plan == CHILD_PLAN.get() && status == super::Outcome::Continue {
@@ -122,6 +142,8 @@ unsafe fn with_leaf(
             || trace.load(Ordering::Acquire) != run.expected_trace_generation
             || debugger.load(Ordering::Acquire)
         { return Outcome::Interrupt; }
+        #[cfg(all(test, feature = "test-observability"))]
+        if observation::force_at_child(scope) { return Outcome::BeforeSource; }
         #[cfg(test)]
         let (observed_plan, observed_depth) = (scope.slots.plan_fingerprint(scope.active_slot), scope.depth);
         let status = operation(scope, &mut receipt, run);

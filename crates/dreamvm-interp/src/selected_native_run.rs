@@ -666,6 +666,41 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
         }).unwrap_or(false)
     }
 
+    /// Inspect the actual waiting caller Y0 through the complete root visitor.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_parent_y_root_inventory(&mut self) -> Option<(usize, usize, usize)> {
+        self.with_dispatcher(|dispatcher| {
+            let frame = dispatcher.process.call_stack.last()?;
+            let index = frame.caller_y_top.checked_sub(1)?;
+            let word = *dispatcher.process.y_stack.get(index)?;
+            let terms = dispatcher.proc_ctx.as_ref()?.term_context?;
+            let mut is_tuple = false;
+            terms.with_term_ref(word, &mut |term| {
+                is_tuple = term.tuple_arity().ok().flatten() == Some(2);
+            }).ok()?;
+            if !is_tuple { return None; }
+            let x_extent = dispatcher.process.x_regs.len();
+            let y_extent = dispatcher.process.y_stack.len();
+            let mut x = 0usize;
+            let mut y = 0usize;
+            let mut other = 0usize;
+            dispatcher.process.visit_execution_roots_mut(
+                InterpreterExecutionRootLifecycle::Running { x_extent, y_extent },
+                |role, root| if *root == word {
+                    match role {
+                        InterpreterExecutionRootRole::XRegister => x += 1,
+                        InterpreterExecutionRootRole::YStack => y += 1,
+                        _ => other += 1,
+                    }
+                },
+                |_, _, _, _, _| {}, |_, _, _, _| {}, |_, _, _, _| {},
+                |_, _, _, _, _| {}, |_, _, _, _, _, _| {},
+            );
+            Some((x, y, other))
+        }).flatten()
+    }
+
     /// Retain an unwind until the original lender and run have ended.
     ///
     /// # Errors

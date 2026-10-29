@@ -14,8 +14,8 @@ impl SelectedNativeServiceBackendFactory for ObservedFactory {
     }
 }
 
-#[test]
-fn real_callback_enters_linked_child_and_restores_caller() {
+fn run_fixture(force_minor: bool) {
+    let steps = if force_minor { 2000 } else { 7 };
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let mut paths = otp.ebin_dirs().expect("OTP ebin");
     let fixture = dreamvm_test_fixtures::fixture_path("native_canonical_run");
@@ -24,10 +24,10 @@ fn real_callback_enters_linked_child_and_restores_caller() {
     let oracle = std::process::Command::new("timeout")
         .arg("30s").arg(otp.root().join("bin/erl"))
         .args(["+S", "1:1", "-noshell", "-pz"]).arg(fixture_dir)
-        .args(["-eval", "io:format(\"~w\", [native_canonical_run:run(10,7)]), halt()."])
+        .arg("-eval").arg(format!("io:format(\"~w\", [native_canonical_run:run(10,{steps})]), halt()."))
         .output().expect("OTP oracle starts");
     assert!(oracle.status.success(), "OTP oracle failed: {}", String::from_utf8_lossy(&oracle.stderr));
-    assert_eq!(oracle.stdout, b"{{11,[12,13]},7}");
+    assert_eq!(oracle.stdout, format!("{{{{11,[12,13]}},{steps}}}").as_bytes());
 
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().expect("runtime");
     let _entered = runtime.enter();
@@ -69,18 +69,29 @@ fn real_callback_enters_linked_child_and_restores_caller() {
     drop(service);
     let owner = scheduler.activate_portable_module(module).expect("fixture activation");
     let run = scheduler.atom_table().intern("run").expect("run atom");
-    let entry = scheduler.prepare_selected_direct_entry(run, &[Term::Integer(10), Term::Integer(7)]).expect("entry");
+    let entry = scheduler.prepare_selected_direct_entry(run, &[Term::Integer(10), Term::Integer(steps)]).expect("entry");
     let pid = scheduler.try_spawn_activated_boot_driver(owner, entry).expect("driver");
     observation::begin(child_fingerprint, loop_fingerprint);
-    let result = (0..1_000_000).find_map(|_| match scheduler.run_one() {
+    dreamvm_gc::reset_gc_observation();
+    if force_minor { observation::force_minor_once(); }
+    let mut forced_slot_end = false;
+    let result = (0..1_000_000).find_map(|_| {
+        let was_forced = observation::snapshot().forced_minor;
+        let run = scheduler.run_one();
+        if !was_forced && observation::snapshot().forced_minor {
+            forced_slot_end = matches!(&run, RunResult::Yielded(_));
+        }
+        match run {
         RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => Some(dreamvm_etf::owned_to_etf(value).expect("result")),
         RunResult::Exception(owner, error) => panic!("{owner:?}: {error:?}"),
         RunResult::Drained => { std::thread::yield_now(); None }
         _ => None,
+        }
     }).expect("fixture completes");
     let Term::Tuple(result) = result else { panic!("fixture returns a tuple") };
     assert_eq!(result.len(), 2);
-    assert!(matches!(result[1], Term::Integer(7) | Term::SmallInteger(7)));
+    assert!(matches!(result[1], Term::Integer(value) if value == steps) ||
+        matches!(result[1], Term::SmallInteger(value) if i32::from(value) == steps));
     let Term::Tuple(ref held) = result[0] else { panic!("held value is a tuple") };
     assert_eq!(held.len(), 2);
     assert!(matches!(held[0], Term::Integer(11) | Term::SmallInteger(11)));
@@ -90,7 +101,22 @@ fn real_callback_enters_linked_child_and_restores_caller() {
     assert!(matches!(elements[1], Term::Integer(13) | Term::SmallInteger(13)));
     assert!(matches!(**tail, Term::Nil));
     let counts = observation::snapshot();
+    if force_minor {
+        assert!(counts.forced_minor, "the actual linked child reached the forced pressure boundary: {counts:?}");
+        assert_eq!(counts.root_inventory, Some((0, 1, 0)), "the freshly built tuple has exactly one canonical Y root");
+        assert!(forced_slot_end, "the child pressure ended its actual scheduler slot");
+        assert!(dreamvm_gc::take_gc_observation().minor_passes > 0, "the real minor collector completed");
+    }
     assert!(counts.linked_child_steps > 0, "the actual child executes under a waiting machine caller: {counts:?}");
-    assert!(counts.restored_calls > 0, "the real canonical caller frame is restored: {counts:?}");
-    assert!(counts.tail_transfers > 0, "the actual child crosses its canonical tail edge: {counts:?}");
+    if !force_minor {
+        assert!(counts.restored_calls > 0, "the real canonical caller frame is restored: {counts:?}");
+        assert!(counts.tail_transfers > 0, "the actual child crosses its canonical tail edge: {counts:?}");
+    }
 }
+
+
+#[test]
+fn real_callback_enters_linked_child_and_restores_caller() { run_fixture(false); }
+
+#[test]
+fn real_linked_child_preserves_only_parent_y_across_minor_and_slot_end() { run_fixture(true); }
