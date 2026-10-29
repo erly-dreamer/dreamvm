@@ -5149,8 +5149,8 @@ fn map_take_holder_refusal_keeps_the_original_query_for_retry() {
 }
 
 #[cfg(target_pointer_width = "64")]
-#[test]
-fn get_map_elements_rejects_a_stale_current_y_destination_before_result_publish() {
+fn exercise_retained_map_query_selection(stale_destination: bool) {
+    use crate::resident_owner_transfer::Custody;
     use core::{convert::Infallible, num::NonZeroU64};
     use dreamvm_term::{
         ModuleLiteralActivationIdentity, ModuleLiteralInput, PreparedLexicalSemanticOperandRef,
@@ -5171,7 +5171,32 @@ fn get_map_elements_rejects_a_stale_current_y_destination_before_result_publish(
         .expect("the focused map-query test creates one process heap");
     let mut process = heap.with_term_scope(|scope| Process::new_in_term_scope(pid, scope));
     let proof = dreamvm_term::execution_word_proof();
-    let prefix = proof.small(41).expect("41 is an immediate");
+    let prefix = if stale_destination {
+        proof.small(41).expect("41 is an immediate")
+    } else {
+        // An unreachable descriptor precedes the retained source so Full GC
+        // must rewrite both its register and the query's independent root.
+        for (ordinal, value) in [0.5, 1.5].into_iter().enumerate() {
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let value = builder.float(value)?;
+                builder.select_result(value)
+            })
+            .unwrap();
+            heap.with_term_scope(|mut scope| {
+                let built = scope.prepare_term_build(
+                    &activation.lease,
+                    plan,
+                    dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                    |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+                    |_admission| Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                ).unwrap_or_else(|_| panic!("the query source builds"))
+                    .build().unwrap().into_parts().0;
+                built.publish_into(&mut process.x_regs[if ordinal == 0 { 3 } else { 0 }]);
+            });
+        }
+        process.x_regs[3] = process.nil_word;
+        process.x_regs[0]
+    };
     process.x_regs[0] = prefix;
     process.y_stack = vec![process.nil_word; 2];
     process.y_top = 2;
@@ -5228,6 +5253,39 @@ fn get_map_elements_rejects_a_stale_current_y_destination_before_result_publish(
         owner: dispatch,
         _thread_bound: core::marker::PhantomData,
     };
+
+    if !stale_destination {
+        let lifecycle = InterpreterExecutionRootLifecycle::Running { x_extent: 1, y_extent: 2 };
+        let counts = process.execution_root_counts(lifecycle, false);
+        let root_count: usize = counts.counts.iter().sum();
+        heap.collect_with_region_root_inventory(
+            &activation.lease, dreamvm_term::RegionSetCollectionKind::Full,
+            |admission| {
+                let mut roots = dreamvm_gc::Rootset::with_capacity(root_count);
+                let query_start = core::cell::Cell::new(None);
+                let mut next = 0;
+                let mut post = None;
+                process.visit_execution_roots_mut(lifecycle, |role, root| {
+                    admission.admit(*root).unwrap();
+                    if role == InterpreterExecutionRootRole::ResidentGetMapElementsSource && query_start.get().is_none() {
+                        query_start.set(Some(next));
+                    }
+                    roots.push(root);
+                    next += 1;
+                }, |_, _, _, _, _| {}, |generation, roots_len, semantic_len, workspace| {
+                    post = Some(dreamvm_gc::ProcessRegionPostCollection::none().with_map_query(
+                        generation, query_start.get().unwrap(),
+                        counts.get(InterpreterExecutionRootRole::ResidentGetMapElementsSource),
+                        roots_len, semantic_len, workspace,
+                    ));
+                }, |_, _, _, _| {}, |_, _, _, _, _| {}, |_, _, _, _, _, _| {});
+                assert_eq!(next, root_count);
+                Ok::<_, Infallible>((roots, post.unwrap()))
+            },
+        ).unwrap_or_else(|_| panic!("the complete query inventory collects"));
+        assert_ne!(process.x_regs[0], prefix);
+        assert_eq!(process.resident_get_map_elements.as_deref().unwrap().roots[0], process.x_regs[0]);
+    }
 
     let literals = activation
         .lease
@@ -5304,6 +5362,36 @@ fn get_map_elements_rejects_a_stale_current_y_destination_before_result_publish(
         .as_deref_mut()
         .expect("the actual selected map holder remains resident")
         .selection = Some(selection);
+    if !stale_destination {
+        let foreign = TestCodeActivation::new(Arc::new(make_atom_table()));
+        let holder = process.resident_get_map_elements.take().unwrap();
+        process.resident_get_map_elements = Some(heap.with_term_scope(|mut scope| {
+            let (forward, inverse) = holder.prepare(&mut scope, &activation.lease).unwrap();
+            let flight = holder.withdraw(forward);
+            assert!(ResidentGetMapElementsOwner::prepare_restore(
+                &flight, &mut scope, &foreign.lease,
+            ).is_err());
+            ResidentGetMapElementsOwner::validate_restore(&flight, &mut scope, &activation.lease).unwrap();
+            ResidentGetMapElementsOwner::restore(flight, inverse)
+        }));
+        let holder = process.resident_get_map_elements.take().unwrap();
+        process.resident_get_map_elements = Some(heap.with_term_scope(|mut scope| {
+            let (forward, _inverse) = holder.prepare(&mut scope, &activation.lease).unwrap();
+            let flight = holder.withdraw(forward);
+            let inverse = ResidentGetMapElementsOwner::prepare_restore(
+                &flight, &mut scope, &activation.lease,
+            ).unwrap();
+            ResidentGetMapElementsOwner::validate_restore(&flight, &mut scope, &activation.lease).unwrap();
+            ResidentGetMapElementsOwner::restore(flight, inverse)
+        }));
+        let retained = process.resident_get_map_elements.as_deref().unwrap();
+        assert_eq!(retained.generation, generation);
+        assert_eq!(retained.resume_ip, request.resume_ip);
+        assert!(retained.owner.same_dispatch_owner(&request.owner));
+        assert_eq!(retained.kind, ResidentMapQueryKind::GetMapElements);
+        assert!(retained.selection.is_some());
+
+    }
     assert_eq!(
         process.y_top, 2,
         "the prepared Y coordinate is valid at take"
@@ -5333,6 +5421,13 @@ fn get_map_elements_rejects_a_stale_current_y_destination_before_result_publish(
         .expect("the selected map value installs as one result cohort");
     assert_eq!(results.len(), 1);
 
+    if !stale_destination {
+        process.finish_get_map_elements_settlement(request, results).unwrap();
+        assert_eq!(process.y_stack[1], proof.small(99).unwrap());
+        assert!(process.resident_get_map_elements.is_none());
+        return;
+    }
+
     // Simulate coordinate invalidation across a scheduler handoff after
     // result construction. Refusal leaves the accepted prefix and cursor
     // untouched while retaining the original holder.
@@ -5357,6 +5452,18 @@ fn get_map_elements_rejects_a_stale_current_y_destination_before_result_publish(
     );
     assert_eq!(holder.generation, generation);
     assert_eq!(holder.next_pair, 1);
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn get_map_elements_rejects_a_stale_current_y_destination_before_result_publish() {
+    exercise_retained_map_query_selection(true);
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn retained_map_query_selection_survives_custody_rollback_and_collection() {
+    exercise_retained_map_query_selection(false);
 }
 
 #[cfg(target_pointer_width = "64")]
