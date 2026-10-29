@@ -15921,15 +15921,22 @@ mod tests {
                     let before = resident.store.arena[target.slot.index()].membership;
                     let generation = resident.store.next_lease_generation;
                     let result = resident
-                        .with_stopped_send_peer_terms(&target_pid, action, |process, _, _, ready| {
-                            assert_eq!(process.pid, target_pid);
-                            assert!(ready);
-                            process.flags.trap_exit = true;
-                            ((), true)
-                        })
+                        .with_stopped_send_peer_terms(
+                            &target_pid,
+                            action,
+                            |process, _, _, ready| {
+                                assert_eq!(process.pid, target_pid);
+                                assert!(ready);
+                                process.flags.trap_exit = true;
+                                ((), true)
+                            },
+                        )
                         .unwrap();
                     assert_eq!(result, Some(((), true)));
-                    assert_eq!(resident.store.next_lease_generation, LeaseGeneration(generation.0 + 1));
+                    assert_eq!(
+                        resident.store.next_lease_generation,
+                        LeaseGeneration(generation.0 + 1)
+                    );
                     if !parked {
                         assert_eq!(resident.store.arena[target.slot.index()].membership, before);
                     }
@@ -15952,21 +15959,22 @@ mod tests {
         let (current_pid, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
         let (peer_pid, peer) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
         let mut lease = fixture.store.dequeue().unwrap().unwrap();
-        let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            lease
-                .with_active_beam(|scope| {
-                    let (_, _, _, mut resident) = scope.into_parts();
-                    let action = resident
-                        .prepare_pending_pid(&peer_pid, PendingResidentKind::Action)
-                        .unwrap();
-                    let _: Result<Option<((), bool)>, _> =
-                        resident.with_stopped_send_peer_terms(&peer_pid, action, |process, _, _, _| {
-                            process.flags.trap_exit = true;
-                            panic!("send publication incident")
-                        });
-                })
-                .unwrap();
-        }));
+        let incident =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                lease
+                    .with_active_beam(|scope| {
+                        let (_, _, _, mut resident) = scope.into_parts();
+                        let action = resident
+                            .prepare_pending_pid(&peer_pid, PendingResidentKind::Action)
+                            .unwrap();
+                        let _: Result<Option<((), bool)>, _> = resident
+                            .with_stopped_send_peer_terms(&peer_pid, action, |process, _, _, _| {
+                                process.flags.trap_exit = true;
+                                panic!("send publication incident")
+                            });
+                    })
+                    .unwrap();
+            }));
         assert!(incident.is_err());
         assert!(matches!(
             lease.store().arena[peer.slot.index()].membership,
