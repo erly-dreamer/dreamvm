@@ -29,6 +29,7 @@ pub(crate) struct PreparedCanonicalRunTextArtifactBuild {
     sources: Box<[CanonicalRunSource]>,
     verification_plan: TransactionPlan,
     verification_sources: Box<[CanonicalRunSource]>,
+    verification_bytes: u64,
     entry: NativeFunctionIdentity,
 }
 
@@ -104,11 +105,14 @@ impl PreparedCanonicalRunTextArtifactBuild {
             })?;
             u64::try_from(bytes).ok()
         };
+        let verification_bytes = verification_plan
+            .retained_heap_bytes()
+            .and_then(|size| size.checked_add(source_bytes(&verification_sources)?))
+            .ok_or(Error::Source)?;
         let retained = plan
             .retained_heap_bytes()
-            .and_then(|size| size.checked_add(verification_plan.retained_heap_bytes()?))
             .and_then(|size| size.checked_add(source_bytes(&sources)?))
-            .and_then(|size| size.checked_add(source_bytes(&verification_sources)?))
+            .and_then(|size| size.checked_add(verification_bytes))
             .ok_or(Error::Source)?;
         if retained > max_metadata_bytes {
             return Err(Error::Source);
@@ -162,6 +166,7 @@ impl PreparedCanonicalRunTextArtifactBuild {
             sources,
             verification_plan,
             verification_sources,
+            verification_bytes,
             entry,
         })
     }
@@ -173,6 +178,8 @@ pub(crate) struct EmittedCanonicalRunTextArtifact {
     pub(crate) proof: CanonicalRunObjectProof,
     pub(crate) plan: TransactionPlan,
     pub(crate) sources: Box<[CanonicalRunSource]>,
+    /// Verifier snapshot held alongside the producer packet during emission.
+    pub(crate) verification_bytes: u64,
 }
 
 /// The actual inspected object is tied to its verified CLIF and persistent key.
@@ -210,6 +217,7 @@ impl PreparedCanonicalRunTextArtifactBuild {
             sources,
             verification_plan,
             verification_sources,
+            verification_bytes,
             entry,
         } = self;
         let expected = (
@@ -263,6 +271,7 @@ impl PreparedCanonicalRunTextArtifactBuild {
             proof,
             plan,
             sources,
+            verification_bytes,
         })
     }
 }
