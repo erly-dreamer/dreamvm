@@ -537,8 +537,10 @@ producer's verified object, exact source and layout commitments, and the
 original callable generation. Generated arithmetic exchanges bounded Small
 scalars with the scoped Dispatcher; canonical terms and effect ownership stay
 in the runtime. The candidate is not forwarded through the public facade.
-Receive, pending-effect, and collection continuation paths require their own
-real execution controls before transaction coverage is accepted.
+Real workload controls cover the client, server, callback, reply reference guard,
+and naturally admitted ring loop, together with receive, pending-effect, and
+collection continuations. The candidate remains subject to release performance
+and full product qualification.
 `unsafe-jit` remains inspection forwarding and supplies no generated execution
 entry. No feature permits raw owner reconstruction or parallel BEAM semantics.
 

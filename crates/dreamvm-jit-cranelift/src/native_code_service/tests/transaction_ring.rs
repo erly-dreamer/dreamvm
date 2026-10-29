@@ -3,20 +3,9 @@
 use super::*;
 use crate::execution_word_lowering::term_invocation::transaction_observation;
 use dreamvm_sched::{
-    RunResult, SchedulerExitReason, SelectedNativeServiceBackendFactory,
-    SelectedNativeServiceConstruction, SelectedNativeServiceFactory,
+    RunResult, SchedulerExitReason,
 };
 use erly_etf::Term;
-use std::sync::{Mutex, Weak};
-
-struct RingFactory(Arc<Mutex<Option<Weak<NativeCodeService>>>>);
-impl SelectedNativeServiceBackendFactory for RingFactory {
-    fn build(&self, plan: VmNativeTextPlan) -> SelectedNativeServiceConstruction {
-        let (construction, owner) = execution_word_invocation::build_selected(plan);
-        *self.0.lock().expect("factory lock") = Some(owner);
-        construction
-    }
-}
 
 #[test]
 fn original_ring_executes_hot_transaction_loop() {
@@ -45,11 +34,6 @@ fn original_ring_executes_hot_transaction_loop() {
     let plan = dreamvm_native_statepoint::prepare_transaction_plan(&module, function)
         .expect("real ring source plan");
     let fingerprint = *plan.fingerprint();
-    let head = plan.sites()[plan.entry() as usize].source.offset.index();
-    dreamvm_interp::observe_transaction_head(plan.sites()[plan.entry() as usize].source);
-    let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
-        panic!("real fixture")
-    };
     let identity = RuntimeIdentity {
         otp_release: dreamvm_interp::pinned_otp_version().to_owned(),
         runtime_profile: "minimal".to_owned(),
@@ -64,12 +48,11 @@ fn original_ring_executes_hot_transaction_loop() {
         "minimal",
         BTreeMap::new(),
     );
-    let service_slot = Arc::new(Mutex::new(None));
     let mut vm = dreamvm::Vm::new();
     vm.configure_code_path(dreamvm_code_server::CodePath::from_dirs(paths));
     vm.configure_native_code_service(
         input,
-        SelectedNativeServiceFactory::new(RingFactory(Arc::clone(&service_slot))),
+        execution_word_invocation::selected_native_code_service_factory(),
     );
     let mut scheduler = vm.build_persistent_scheduler().expect("real scheduler");
     let owner = scheduler
@@ -101,36 +84,8 @@ fn original_ring_executes_hot_transaction_loop() {
         .get(&fingerprint)
         .copied()
         .unwrap_or_default();
-    let service = service_slot
-        .lock()
-        .expect("factory lock")
-        .as_ref()
-        .expect("service")
-        .upgrade()
-        .expect("live service");
-    let state = lock(&service.inner.state);
-    let product = dreamvm_native_code::NativeExecutionProduct::ScopedTransactionAbi35;
-    let range = cold_product_range(&state.cold_entries, source, head, 3, product);
-    let observations: Vec<_> = state.cold_entries[range]
-        .iter()
-        .flatten()
-        .map(|row| {
-            (
-                row.count,
-                match row.policy {
-                    ColdEntryPolicy::Observing => "observing",
-                    ColdEntryPolicy::UnsupportedHead => "unsupported",
-                    ColdEntryPolicy::Pending => "pending",
-                    ColdEntryPolicy::InterpreterOnly => "interpreter-only",
-                    ColdEntryPolicy::NoDefinitions => "no-definitions",
-                },
-            )
-        })
-        .collect();
-    let artifact = state.find_product_head(source, head, 3, product).is_some();
     assert!(
         count.entries > 0 && count.frontiers > 0,
-        "original ring hot loop must execute generated work: {count:?}, cold={observations:?}, artifact={artifact}, head={:?}",
-        dreamvm_interp::transaction_head_observation()
+        "original ring hot loop must execute generated work: {count:?}"
     );
 }

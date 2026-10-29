@@ -497,6 +497,10 @@ current/old lifecycle owner. Batch seed and preload admission prepares both
 under the CodeServer writer before either changes, then commits and publishes
 without a fallible gap. A failed batch aborts all staged members. Independent
 VMs activate their own identities even from identical portable seeds.
+A selected pending MFA spawn seeds its private child with the admitted current
+callable lease only when it matches the resolved activated module. A changed or
+unpublished generation keeps the existing activated-module fallback. Failed
+births release the lease before any child is published.
 
 Readers retain the exact generations in their snapshot. Deletion removes
 current callable/dispatch views atomically while preserving monotonic already
