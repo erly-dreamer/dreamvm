@@ -34,6 +34,13 @@ pub(crate) enum CanonicalRunOperation {
         source: u32,
         fail: u32,
     },
+    IsTuple { source: u32, fail: u32 },
+    IsNonemptyList { source: u32, fail: u32 },
+    IsReference { source: u32, fail: u32 },
+    TestArity { source: u32, arity: u32, fail: u32 },
+    IsLt { left: u32, right: u32, kinds: u32, fail: u32 },
+    SelectTupleArity { source: u32, table_coordinate: u32 },
+    ExternalTail { coordinate: u32, arity: u32 },
     IsNil {
         source: u32,
         fail: u32,
@@ -248,6 +255,16 @@ pub(crate) fn canonical_run_sources(
                         fail: fail.0,
                     })
                 }
+                Instruction::IsTuple { src, fail } => register_operand(src).map(|source| CanonicalRunOperation::IsTuple { source, fail: fail.0 }),
+                Instruction::IsNonemptyList { src, fail } => register_operand(src).map(|source| CanonicalRunOperation::IsNonemptyList { source, fail: fail.0 }),
+                Instruction::IsReference { src, fail } => register_operand(src).map(|source| CanonicalRunOperation::IsReference { source, fail: fail.0 }),
+                Instruction::TestArity { src, arity, fail } => register_operand(src).map(|source| CanonicalRunOperation::TestArity { source, arity: *arity, fail: fail.0 }),
+                Instruction::IsLt { a, b, fail } => {
+                    let (left, left_literal) = register_operand(a).map_or((ip, true), |value| (value, false));
+                    let (right, right_literal) = register_operand(b).map_or((ip, true), |value| (value, false));
+                    Some(CanonicalRunOperation::IsLt { left, right, kinds: u32::from(left_literal) | (u32::from(right_literal) << 1), fail: fail.0 })
+                }
+                Instruction::SelectTupleArity { src, .. } => register_operand(src).map(|source| CanonicalRunOperation::SelectTupleArity { source, table_coordinate: ip }),
                 Instruction::IsNil { src, fail } => {
                     register_operand(src).map(|source| CanonicalRunOperation::IsNil {
                         source,
@@ -390,6 +407,7 @@ pub(crate) fn canonical_run_sources(
                     label: label.0,
                     arity: *arity,
                 }),
+                Instruction::CallExtOnly { arity, .. } => Some(CanonicalRunOperation::ExternalTail { coordinate: ip, arity: *arity }),
                 Instruction::CallExt { arity, .. } => Some(CanonicalRunOperation::ExternalCall {
                     coordinate: ip,
                     arity: *arity,
@@ -454,7 +472,7 @@ pub(crate) fn canonical_run_sources(
             .find(|edge| matches!(edge.action.kind, ControlFlowEdgeKind::BranchFailure))
             .and_then(|edge| edge.ordinal);
         let mut select_targets = Vec::new();
-        if matches!(operation, CanonicalRunOperation::SelectVal { .. }) {
+        if matches!(operation, CanonicalRunOperation::SelectVal { .. } | CanonicalRunOperation::SelectTupleArity { .. }) {
             for edge in plan.successors(ordinal) {
                 let index = match &edge.action.kind {
                     ControlFlowEdgeKind::SelectCase { index } => *index,
@@ -467,21 +485,22 @@ pub(crate) fn canonical_run_sources(
                     .map_err(|_| TransactionPlanRejection::Storage)?;
                 select_targets.push((index, target));
             }
-            let Instruction::SelectVal { cases, .. } = instruction else {
-                return Err(TransactionPlanRejection::Semantic);
+            let case_count = match instruction {
+                Instruction::SelectVal { cases, .. } => cases.len(),
+                Instruction::SelectTupleArity { cases, .. } => cases.len(),
+                _ => return Err(TransactionPlanRejection::Semantic),
             };
             if select_targets.len()
-                != cases
-                    .len()
+                != case_count
                     .checked_add(1)
                     .ok_or(TransactionPlanRejection::Storage)?
             {
                 return Err(TransactionPlanRejection::Semantic);
             }
             let mut seen = Vec::new();
-            seen.try_reserve_exact(cases.len())
+            seen.try_reserve_exact(case_count)
                 .map_err(|_| TransactionPlanRejection::Storage)?;
-            seen.resize(cases.len(), false);
+            seen.resize(case_count, false);
             let mut default_seen = false;
             for &(case, _) in &select_targets {
                 if case == u32::MAX {
@@ -646,6 +665,13 @@ pub(crate) fn source_fingerprint(
                 }
                 (20, words)
             }
+            CanonicalRunOperation::IsTuple { source, fail } => (35, smallvec::smallvec![source.into(), fail.into()]),
+            CanonicalRunOperation::IsNonemptyList { source, fail } => (36, smallvec::smallvec![source.into(), fail.into()]),
+            CanonicalRunOperation::IsReference { source, fail } => (37, smallvec::smallvec![source.into(), fail.into()]),
+            CanonicalRunOperation::TestArity { source, arity, fail } => (38, smallvec::smallvec![source.into(), arity.into(), fail.into()]),
+            CanonicalRunOperation::IsLt { left, right, kinds, fail } => (39, smallvec::smallvec![left.into(), right.into(), kinds.into(), fail.into()]),
+            CanonicalRunOperation::SelectTupleArity { source, table_coordinate } => (40, smallvec::smallvec![source.into(), table_coordinate.into()]),
+            CanonicalRunOperation::ExternalTail { coordinate, arity } => (41, smallvec::smallvec![coordinate.into(), arity.into()]),
             CanonicalRunOperation::IsInteger { source, fail } => {
                 (31, smallvec::smallvec![source.into(), fail.into()])
             }
