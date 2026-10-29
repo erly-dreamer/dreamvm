@@ -410,7 +410,7 @@ pub(crate) fn audit_scalar_flow(function: &Function, sources: &[CanonicalRunSour
         let publishes: Vec<_> = function.layout.block_insts(publish).filter(|&inst| {
             if function.dfg.insts[inst].opcode() != Opcode::CallIndirect { return false; }
             let args = function.dfg.inst_args(inst);
-            !args.is_empty() && load_from(function, args[0], run, offset_of!(CanonicalRunPrefix, helpers) + offset_of!(CanonicalRunHelpers, scalar_publish)
+            !args.is_empty() && load_from(function, args[0], run, offset_of!(CanonicalRunPrefix, helpers) + offset_of!(CanonicalRunHelpers, scalar_publish))
         }).collect();
         if publishes.len() != 1 || !function.layout.block_insts(publish).take_while(|&inst| inst != publishes[0]).any(|inst| inst == store)
             || !covered_stores.insert(store) || !covered_publishes.insert(publishes[0]) { return false; }
@@ -457,7 +457,7 @@ pub(crate) fn audit_scalar_flow(function: &Function, sources: &[CanonicalRunSour
             InstructionData::CallIndirect { opcode: Opcode::CallIndirect, .. } => {
                 let args = function.dfg.inst_args(inst);
                 if !args.is_empty() && load_from(function, args[0], run,
-                    offset_of!(CanonicalRunPrefix, helpers) + offset_of!(CanonicalRunHelpers, scalar_publish)
+                    offset_of!(CanonicalRunPrefix, helpers) + offset_of!(CanonicalRunHelpers, scalar_publish))
                     && !covered_publishes.contains(&inst) { return false; }
             }
             _ => {}
@@ -473,6 +473,7 @@ pub(crate) fn audit_child_transfers(function: &Function, sources: &[CanonicalRun
     let Some(&run) = function.dfg.block_params(entry).first() else { return false; };
     let cfg = ControlFlowGraph::with_function(function);
     let target_offset = offset_of!(CanonicalRunPrefix, target) + offset_of!(CanonicalTargetView, entry);
+    let mut covered_prepares = BTreeSet::new();
     for index in 0..function.dfg.num_insts() {
         let Ok(index) = u32::try_from(index) else { return false; };
         let child = Inst::from_u32(index);
@@ -500,6 +501,7 @@ pub(crate) fn audit_child_transfers(function: &Function, sources: &[CanonicalRun
             .collect();
         if prepares.len() != 1 { return false; }
         let prepare = prepares[0];
+        if !covered_prepares.insert(prepare) { return false; }
         let Some(&prepare_result) = function.dfg.inst_results(prepare).first() else { return false; };
         if !compare(function, arg, prepare_result, CanonicalRunOutcome::CallReady as u64, IntCC::Equal)
             || !return_value(function, failure, prepare_result) { return false; }
@@ -525,6 +527,18 @@ pub(crate) fn audit_child_transfers(function: &Function, sources: &[CanonicalRun
         // No callback may replace the paired view between the ready guard and
         // its use. Child entry is the only call in its block.
         if function.layout.block_insts(child_block).filter(|&inst| function.dfg.insts[inst].opcode().is_call()).count() != 1 { return false; }
+    }
+    for index in 0..function.dfg.num_insts() {
+        let Ok(index) = u32::try_from(index) else { return false; };
+        let inst = Inst::from_u32(index);
+        if function.dfg.insts[inst].opcode() != Opcode::CallIndirect { continue; }
+        let args = function.dfg.inst_args(inst);
+        if args.is_empty() { return false; }
+        let is_prepare = [offset_of!(CanonicalRunHelpers, local_call_prepare),
+            offset_of!(CanonicalRunHelpers, external_call_prepare),
+            offset_of!(CanonicalRunHelpers, fun_call_prepare)].into_iter().any(|offset|
+                load_from(function, args[0], run, offset_of!(CanonicalRunPrefix, helpers) + offset));
+        if is_prepare && !covered_prepares.contains(&inst) { return false; }
     }
     true
 }
@@ -566,7 +580,7 @@ pub(crate) fn audit_completed_calls(function: &Function, sources: &[CanonicalRun
         let Some(ordinal) = constant(function, args[3]).and_then(|value| usize::try_from(value).ok()) else { return false; };
         let Some(source) = sources.get(ordinal).filter(|source| source.ordinal as usize == ordinal) else { return false; };
         let Some(offset) = helper_offsets(source.operation).iter().copied().find(|offset|
-            load_from(function, args[0], run, offset_of!(CanonicalRunPrefix, helpers) + offset) else { return false; };
+            load_from(function, args[0], run, offset_of!(CanonicalRunPrefix, helpers) + offset)) else { return false; };
         let Some(operands) = helper_operands(source.operation, offset) else { return false; };
         if args.len() != 4 + operands.len()
             || sig.params.len() != 3 + operands.len()
@@ -581,4 +595,92 @@ pub(crate) fn audit_completed_calls(function: &Function, sources: &[CanonicalRun
         }
     }
     true
+}
+
+/// Close the emitted CFG around original sources and the audited helper
+/// templates. This does not qualify runtime helper semantics or artifact bytes.
+pub(crate) fn audit_closed_control(function: &Function, sources: &[CanonicalRunSource]) -> bool {
+    let Some(entry) = function.layout.entry_block() else { return false; };
+    let params = function.dfg.block_params(entry);
+    if params.len() != 3 { return false; }
+    let (run, selector) = (params[0], params[2]);
+    let cfg = ControlFlowGraph::with_function(function);
+    let mut source_blocks = vec![None; sources.len()];
+    for block in function.layout.blocks() {
+        for inst in function.layout.block_insts(block) {
+            if let InstructionData::Store { opcode: Opcode::Store, args, offset, .. } = function.dfg.insts[inst] {
+                if function.dfg.resolve_aliases(args[1]) == function.dfg.resolve_aliases(run)
+                    && i32::from(offset) == offset_of!(CanonicalRunPrefix, source_ordinal) as i32 {
+                    let Some(index) = constant(function, args[0]).and_then(|n| usize::try_from(n).ok()) else { return false; };
+                    let Some(slot) = source_blocks.get_mut(index) else { return false; };
+                    if slot.replace(block).is_some() { return false; }
+                }
+            }
+        }
+    }
+    if source_blocks.iter().any(Option::is_none)
+        || source_blocks.iter().flatten().copied().collect::<BTreeSet<_>>().len() != sources.len() { return false; }
+    let mut dispatch = entry;
+    let mut dispatch_seen = BTreeSet::new();
+    for (index, source_block) in source_blocks.iter().enumerate() {
+        if !dispatch_seen.insert(dispatch) { return false; }
+        let Some(last) = function.layout.last_inst(dispatch) else { return false; };
+        let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[last] else { return false; };
+        if !compare(function, arg, selector, index as u64, IntCC::Equal)
+            || Some(blocks[0].block(&function.dfg.value_lists)) != *source_block { return false; }
+        dispatch = blocks[1].block(&function.dfg.value_lists);
+    }
+    if !dispatch_seen.insert(dispatch) || !constant_return(function, dispatch, CanonicalRunOutcome::ProtocolError) { return false; }
+    for (index, block) in source_blocks.iter().copied().enumerate() {
+        let Some(block) = block else { return false; };
+        if dispatch_seen.contains(&block) { return false; }
+        let source = &sources[index];
+        let calls: Vec<_> = function.layout.block_insts(block)
+            .filter(|&inst| function.dfg.insts[inst].opcode().is_call()).collect();
+        let Some(last) = function.layout.last_inst(block) else { return false; };
+        if constant_return(function, block, CanonicalRunOutcome::BeforeSource) {
+            if !calls.is_empty() { return false; }
+            continue;
+        }
+        if calls.len() != 1 { return false; }
+        let args = function.dfg.inst_args(calls[0]);
+        if args.len() < 4 || constant(function, args[3]) != Some(index as u64) { return false; }
+        match source.operation {
+            CanonicalRunOperation::Return => {
+                let Some(&result) = function.dfg.inst_results(calls[0]).first() else { return false; };
+                if source.debit != 1 || !return_value(function, block, result) { return false; }
+            }
+            CanonicalRunOperation::LocalCall { .. } | CanonicalRunOperation::ExternalCall { .. } | CanonicalRunOperation::FunCall { .. } => {
+                if source.debit != 1 || function.dfg.insts[last].opcode() != Opcode::Brif { return false; }
+            }
+            CanonicalRunOperation::BeforeSource => return false,
+            _ => {
+                if source.debit != 0 || function.dfg.insts[last].opcode() != Opcode::Brif { return false; }
+            }
+        }
+    }
+    for index in 0..function.dfg.num_insts() {
+        let Ok(index) = u32::try_from(index) else { return false; };
+        let inst = Inst::from_u32(index);
+        let Some(block) = function.layout.inst_block(inst) else { return false; };
+        let opcode = function.dfg.insts[inst].opcode();
+        if !matches!(opcode, Opcode::Iconst | Opcode::Load | Opcode::Store | Opcode::Icmp
+            | Opcode::Iadd | Opcode::Isub | Opcode::Imul | Opcode::Band | Opcode::Bor
+            | Opcode::Bxor | Opcode::Smulhi | Opcode::Sshr | Opcode::Brif | Opcode::Jump
+            | Opcode::Return | Opcode::CallIndirect) { return false; }
+        if opcode != Opcode::CallIndirect { continue; }
+        let args = function.dfg.inst_args(inst);
+        if args.len() < 4 { return false; }
+        if load_from(function, args[0], run, offset_of!(CanonicalRunPrefix, target) + offset_of!(CanonicalTargetView, entry))
+            || load_from(function, args[0], run, offset_of!(CanonicalRunPrefix, helpers) + offset_of!(CanonicalRunHelpers, scalar_publish)) { continue; }
+        let Some(source) = constant(function, args[3]).and_then(|n| usize::try_from(n).ok()) else { return false; };
+        if source_blocks.get(source).copied().flatten() != Some(block) { return false; }
+    }
+    // Detached and unreachable blocks cannot hide calls, stores or returns.
+    let mut pending = vec![entry];
+    let mut visited = BTreeSet::new();
+    while let Some(block) = pending.pop() {
+        if visited.insert(block) { pending.extend(cfg.succ_iter(block)); }
+    }
+    visited.len() == function.layout.blocks().count()
 }
