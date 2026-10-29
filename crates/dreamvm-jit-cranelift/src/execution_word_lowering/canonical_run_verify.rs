@@ -193,6 +193,7 @@ pub(crate) fn audit_source_receipts(function: &Function, sources: &[CanonicalRun
     if stores.iter().any(Option::is_none) || sources.len().checked_mul(2) != Some(other_receipts.len()) { return false; }
     let cfg = ControlFlowGraph::with_function(function);
     let dom = DominatorTree::with_function(function, &cfg);
+    let mut remaining_work = dreamvm_native_statepoint::TRANSACTION_RETURN_PATH_WORK_LIMIT;
     for index in 0..function.dfg.num_insts() {
         let Ok(index) = u32::try_from(index) else { return false; };
         let inst = Inst::from_u32(index);
@@ -210,6 +211,8 @@ pub(crate) fn audit_source_receipts(function: &Function, sources: &[CanonicalRun
         let mut pending: Vec<_> = cfg.succ_iter(call_block).collect();
         let mut seen = BTreeSet::new();
         while let Some(next) = pending.pop() {
+            let Some(remaining) = remaining_work.checked_sub(1) else { return false; };
+            remaining_work = remaining;
             if next == block { continue; }
             if next == call_block { return false; }
             if seen.insert(next) { pending.extend(cfg.succ_iter(next)); }
