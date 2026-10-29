@@ -1061,7 +1061,6 @@ pub(crate) fn commit_owner_local_alias_copy(
             }
             let lease = context.state.term_domain_lease();
             let result = context.residents.with_stopped_send_peer_terms(
-                &target_pid,
                 action,
                 |peer, mut target, stopped_stack_words, ready| {
                     // Fenced receivers retain raw codec coordinates. Keep both direct
@@ -1290,7 +1289,6 @@ pub(crate) fn commit_owner_local_send_copy(
     let mut storage: Option<dreamvm_process::PreparedOwnerLocalArrivalStorage> = None;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let result = context.residents.with_stopped_send_peer_terms(
-            &target_pid,
             action,
             |peer, mut target, stopped_stack_words, front_publication_ready| {
                 // Fenced receivers retain raw codec coordinates. Keep both direct

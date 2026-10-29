@@ -121,7 +121,6 @@ impl ResidentAccess<'_> {
     #[cfg(feature = "beam")]
     pub(crate) fn with_stopped_send_peer_terms<R>(
         &mut self,
-        pid: &DreamPid,
         action: PreparedPendingResident,
         visit: impl for<'heap> FnOnce(
             &mut dreamvm_process::Process,
@@ -131,7 +130,7 @@ impl ResidentAccess<'_> {
         ) -> (R, bool),
     ) -> Result<Option<(R, bool)>, ResidentSeatError> {
         match self {
-            Self::Current(lease) => lease.with_stopped_send_peer_terms(pid, action, visit),
+            Self::Current(lease) => lease.with_stopped_send_peer_terms(action, visit),
             Self::Unleased(_) => Ok(None),
         }
     }
