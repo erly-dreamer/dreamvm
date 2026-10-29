@@ -1004,7 +1004,6 @@ fn dimensions_json(dimensions: &ArtifactDimensions) -> Value {
             NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => "execution_word_integer_machine_child_abi_2_1",
             NativeExecutionProduct::ScopedTermControlAbi30 => "scoped_term_control_abi_3_0",
             NativeExecutionProduct::ScopedTransactionAbi35 => "scoped_transaction_abi_3_5",
-            NativeExecutionProduct::CanonicalRunAbi36 => "canonical_run_abi_3_6",
         },
         "schemas": {
             "manifest": dimensions.schemas.manifest(),

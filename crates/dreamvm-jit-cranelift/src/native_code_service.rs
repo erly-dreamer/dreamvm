@@ -479,20 +479,17 @@ struct AdmissionIdentity {
     integer_head: Option<(usize, u32)>,
     #[cfg(any(
         feature = "scoped-term-control-jit",
-        feature = "scoped-transaction-jit",
-        feature = "canonical-run-jit"
+        feature = "scoped-transaction-jit"
     ))]
     canonical: Option<ArtifactKeyDigest>,
     #[cfg(any(
         feature = "scoped-term-control-jit",
-        feature = "scoped-transaction-jit",
-        feature = "canonical-run-jit"
+        feature = "scoped-transaction-jit"
     ))]
     term_head: Option<(usize, u32)>,
     #[cfg(any(
         feature = "scoped-term-control-jit",
-        feature = "scoped-transaction-jit",
-        feature = "canonical-run-jit"
+        feature = "scoped-transaction-jit"
     ))]
     product: Option<dreamvm_native_code::NativeExecutionProduct>,
 }
@@ -509,20 +506,17 @@ impl AdmissionIdentity {
             integer_head: None,
             #[cfg(any(
                 feature = "scoped-term-control-jit",
-                feature = "scoped-transaction-jit",
-                feature = "canonical-run-jit"
+                feature = "scoped-transaction-jit"
             ))]
             canonical: None,
             #[cfg(any(
                 feature = "scoped-term-control-jit",
-                feature = "scoped-transaction-jit",
-                feature = "canonical-run-jit"
+                feature = "scoped-transaction-jit"
             ))]
             term_head: None,
             #[cfg(any(
                 feature = "scoped-term-control-jit",
-                feature = "scoped-transaction-jit",
-                feature = "canonical-run-jit"
+                feature = "scoped-transaction-jit"
             ))]
             product: None,
         }
@@ -626,8 +620,7 @@ enum ColdEntryPolicy {
 struct ColdEntryObservation {
     #[cfg(any(
         feature = "scoped-term-control-jit",
-        feature = "scoped-transaction-jit",
-        feature = "canonical-run-jit"
+        feature = "scoped-transaction-jit"
     ))]
     product: dreamvm_native_code::NativeExecutionProduct,
     generation: dreamvm_code_server::CallableGenerationObserver,
@@ -642,16 +635,14 @@ impl ColdEntryObservation {
     fn product(&self) -> dreamvm_native_code::NativeExecutionProduct {
         #[cfg(any(
             feature = "scoped-term-control-jit",
-            feature = "scoped-transaction-jit",
-            feature = "canonical-run-jit"
+            feature = "scoped-transaction-jit"
         ))]
         {
             self.product
         }
         #[cfg(not(any(
             feature = "scoped-term-control-jit",
-            feature = "scoped-transaction-jit",
-            feature = "canonical-run-jit"
+            feature = "scoped-transaction-jit"
         )))]
         {
             crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT
@@ -768,200 +759,6 @@ impl Drop for SelectedBinding {
 pub(crate) struct CodeBindingLease {
     binding: Arc<SelectedBinding>,
 }
-// Each slot retains only text and its exact generation binding. The fixed box
-// keeps every code prefix stable until the lexical lender and machine frames
-// have both returned. Exhaustion declines the next call before its debit.
-#[cfg(feature = "canonical-run-jit")]
-struct CanonicalCodeSlot {
-    prefix: crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalCodePrefix,
-    binding: Option<CodeBindingLease>,
-}
-
-#[cfg(feature = "canonical-run-jit")]
-pub(crate) struct CanonicalCodeSlots {
-    slots: Box<[CanonicalCodeSlot]>,
-    used: usize,
-}
-
-#[cfg(feature = "canonical-run-jit")]
-impl CanonicalCodeSlots {
-    // Bounds both retained text custody and the native machine call chain.
-    pub(crate) const CAPACITY: usize = 64;
-
-    pub(crate) fn try_new() -> Option<Self> {
-        use crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalCodePrefix;
-        use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, AbiVersion};
-        let mut slots = Vec::new();
-        slots.try_reserve_exact(Self::CAPACITY).ok()?;
-        slots.resize_with(Self::CAPACITY, || CanonicalCodeSlot {
-            prefix: CanonicalCodePrefix {
-                header: AbiHeader::new(
-                    AbiKind::CODE_CTX,
-                    AbiVersion::new(3, 6),
-                    AbiLayout::of::<CanonicalCodePrefix>(),
-                ),
-                view: core::ptr::null(),
-            },
-            binding: None,
-        });
-        Some(Self {
-            slots: slots.into_boxed_slice(),
-            used: 0,
-        })
-    }
-
-    pub(crate) fn has_capacity(&self) -> bool {
-        self.used < self.slots.len()
-    }
-
-    pub(crate) fn used(&self) -> usize {
-        self.used
-    }
-
-    pub(crate) fn retain_refused(
-        &mut self,
-        binding: CodeBindingLease,
-    ) -> Result<(), CodeBindingLease> {
-        let Some(slot) = self.slots.get_mut(self.used) else {
-            return Err(binding);
-        };
-        slot.binding = Some(binding);
-        self.used += 1;
-        Ok(())
-    }
-
-    pub(crate) fn binding(&self, index: usize) -> Option<&CodeBindingLease> {
-        self.slots.get(index)?.binding.as_ref()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn plan_fingerprint(&self, index: usize) -> Option<[u8; 32]> {
-        let artifact = self.binding(index)?.binding.artifact.as_ref()?;
-        Some(*artifact.canonical_run_packet()?.0.fingerprint())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_semantic_source(&self, index: usize, ordinal: u32) -> bool {
-        use crate::execution_word_lowering::canonical_run_control::CanonicalRunOperation;
-        self.binding(index)
-            .and_then(|binding| binding.binding.artifact.as_ref())
-            .and_then(|artifact| artifact.canonical_run_packet())
-            .and_then(|(_, sources)| sources.get(ordinal as usize))
-            .is_some_and(|source| {
-                !matches!(
-                    source.operation,
-                    CanonicalRunOperation::Label | CanonicalRunOperation::Line
-                )
-            })
-    }
-
-    pub(crate) fn matches_source(&self, index: usize, ordinal: u32, ip: u32) -> bool {
-        self.binding(index)
-            .and_then(|binding| binding.binding.artifact.as_ref())
-            .and_then(|artifact| artifact.canonical_run_packet())
-            .and_then(|(plan, _)| plan.sites().get(ordinal as usize))
-            .is_some_and(|site| site.source.offset.index() == ip as usize)
-    }
-
-    pub(crate) fn continuation(&self, index: usize, call_ordinal: u32) -> Option<(u32, usize)> {
-        let artifact = self.binding(index)?.binding.artifact.as_ref()?;
-        let (plan, sources) = artifact.canonical_run_packet()?;
-        let successor = sources.get(call_ordinal as usize)?.successor?;
-        let ip = plan.sites().get(successor as usize)?.source.offset.index();
-        Some((successor, ip))
-    }
-
-    pub(crate) fn find_entry(
-        &self,
-        callable: &dreamvm_code_server::CallableGenerationLease,
-        ip: usize,
-    ) -> Option<(
-        usize,
-        crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView,
-    )> {
-        (0..self.used).find_map(|index| {
-            self.entry_target(index, callable, ip)
-                .map(|target| (index, target))
-        })
-    }
-
-    pub(crate) fn entry_target(
-        &self,
-        index: usize,
-        callable: &dreamvm_code_server::CallableGenerationLease,
-        ip: usize,
-    ) -> Option<crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView>
-    {
-        let binding = self.binding(index)?;
-        if !binding.matches_activation(callable) {
-            return None;
-        }
-        let artifact = binding.binding.artifact.as_ref()?;
-        let (plan, _) = artifact.canonical_run_packet()?;
-        let ordinal = plan.entry();
-        if plan.sites().get(ordinal as usize)?.source.offset.index() != ip {
-            return None;
-        }
-        self.target(index, ordinal)
-    }
-
-    pub(crate) fn target(
-        &self,
-        index: usize,
-        ordinal: u32,
-    ) -> Option<crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView>
-    {
-        let slot = self.slots.get(index)?;
-        let artifact = slot.binding.as_ref()?.binding.artifact.as_ref()?;
-        let (plan, _) = artifact.canonical_run_packet()?;
-        plan.sites().get(ordinal as usize)?;
-        Some(
-            crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView {
-                entry: artifact.canonical_run_entry()?.as_ptr(),
-                code: &slot.prefix,
-                ordinal,
-            },
-        )
-    }
-
-    pub(crate) fn insert(
-        &mut self,
-        binding: CodeBindingLease,
-        callable: &dreamvm_code_server::CallableGenerationLease,
-        entry_ip: usize,
-    ) -> Result<
-        crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView,
-        CodeBindingLease,
-    > {
-        let qualified = (|| {
-            if self.used == self.slots.len() || !binding.matches_activation(callable) {
-                return None;
-            }
-            let artifact = binding.binding.artifact.as_ref()?;
-            let (plan, _) = artifact.canonical_run_packet()?;
-            let ordinal = plan.entry();
-            if plan.sites().get(ordinal as usize)?.source.offset.index() != entry_ip {
-                return None;
-            }
-            Some((artifact.canonical_run_entry()?.as_ptr(), ordinal))
-        })();
-        let Some((entry, ordinal)) = qualified else {
-            return Err(binding);
-        };
-        let slot = &mut self.slots[self.used];
-        slot.prefix.view = Arc::as_ptr(&binding.binding).cast();
-        slot.binding = Some(binding);
-        self.used += 1;
-        Ok(
-            crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView {
-                entry,
-                code: &slot.prefix,
-                ordinal,
-            },
-        )
-    }
-}
-
 impl CodeBindingLease {
     #[cfg(feature = "scoped-transaction-jit")]
     fn transaction_parts(
@@ -1029,11 +826,6 @@ enum SelectedPacket {
         plan: dreamvm_native_statepoint::TransactionPlan,
         costs: crate::execution_word_lowering::transaction_control::TransactionSourceCosts,
     },
-    #[cfg(feature = "canonical-run-jit")]
-    CanonicalRun {
-        plan: dreamvm_native_statepoint::TransactionPlan,
-        sources: Box<[crate::execution_word_lowering::canonical_run_control::CanonicalRunSource]>,
-    },
 }
 impl SelectedPacket {
     fn retained_heap_bytes(&self) -> Option<u64> {
@@ -1045,26 +837,6 @@ impl SelectedPacket {
             Self::Transaction { plan, costs } => plan
                 .retained_heap_bytes()?
                 .checked_add(costs.retained_heap_bytes()?),
-            #[cfg(feature = "canonical-run-jit")]
-            Self::CanonicalRun { plan, sources } => {
-                let mut bytes = plan.retained_heap_bytes()?.checked_add(
-                    u64::try_from(sources.len().checked_mul(size_of::<
-                        crate::execution_word_lowering::canonical_run_control::CanonicalRunSource,
-                    >())?)
-                    .ok()?,
-                )?;
-                for source in sources.iter() {
-                    bytes = bytes.checked_add(
-                        u64::try_from(source.select_targets.capacity().checked_mul(size_of::<(
-                            u32,
-                            u32,
-                        )>(
-                        ))?)
-                        .ok()?,
-                    )?;
-                }
-                Some(bytes)
-            }
         }
     }
     fn bind(&self, module: &DreamModule) -> Result<(), SelectedBindingError> {
@@ -1089,12 +861,6 @@ impl SelectedPacket {
                     .bind(module)
                     .map_err(|_| SelectedBindingError::Source)?;
             }
-            #[cfg(feature = "canonical-run-jit")]
-            Self::CanonicalRun { plan, .. } => {
-                plan.execution()
-                    .bind(module)
-                    .map_err(|_| SelectedBindingError::Source)?;
-            }
         }
         Ok(())
     }
@@ -1104,8 +870,6 @@ struct SelectedArtifactOwner {
     packet: Option<SelectedPacket>,
     #[cfg(feature = "scoped-transaction-jit")]
     transaction_entry: Option<std::ops::Range<usize>>,
-    #[cfg(feature = "canonical-run-jit")]
-    canonical_run_entry: Option<crate::safe_artifact_loader::QualifiedCanonicalRunExtent>,
     actual: BuildActual,
     accounting: BuildProductAccounting,
     retirement: Mutex<Option<Arc<ServiceInner>>>,
@@ -1126,8 +890,6 @@ impl SelectedArtifactOwner {
             SelectedPacket::Term(_) => None,
             #[cfg(feature = "scoped-transaction-jit")]
             SelectedPacket::Transaction { .. } => None,
-            #[cfg(feature = "canonical-run-jit")]
-            SelectedPacket::CanonicalRun { .. } => None,
         }
     }
     #[cfg(feature = "scoped-term-control-jit")]
@@ -1137,8 +899,6 @@ impl SelectedArtifactOwner {
             SelectedPacket::Integer(_) => None,
             #[cfg(feature = "scoped-transaction-jit")]
             SelectedPacket::Transaction { .. } => None,
-            #[cfg(feature = "canonical-run-jit")]
-            SelectedPacket::CanonicalRun { .. } => None,
         }
     }
     #[cfg(feature = "scoped-transaction-jit")]
@@ -1153,28 +913,6 @@ impl SelectedArtifactOwner {
             _ => None,
         }
     }
-    #[cfg(feature = "canonical-run-jit")]
-    fn canonical_run_packet(
-        &self,
-    ) -> Option<(
-        &dreamvm_native_statepoint::TransactionPlan,
-        &[crate::execution_word_lowering::canonical_run_control::CanonicalRunSource],
-    )> {
-        match self.packet.as_ref()? {
-            SelectedPacket::CanonicalRun { plan, sources } => Some((plan, sources)),
-            _ => None,
-        }
-    }
-
-    #[cfg(feature = "canonical-run-jit")]
-    fn canonical_run_entry(
-        &self,
-    ) -> Option<crate::safe_artifact_loader::QualifiedCanonicalRunEntry<'_>> {
-        self.text
-            .as_ref()?
-            .canonical_run_entry(self.canonical_run_entry.as_ref()?)
-    }
-
     fn arm_retirement(&self, inner: Arc<ServiceInner>) {
         let mut retirement = lock(&self.retirement);
         assert!(retirement.is_none(), "an admitted artifact retires once");
@@ -1232,8 +970,7 @@ struct StoreState {
     artifact_index: HashMap<ArtifactKeyDigest, usize>,
     #[cfg(any(
         feature = "scoped-term-control-jit",
-        feature = "scoped-transaction-jit",
-        feature = "canonical-run-jit"
+        feature = "scoped-transaction-jit"
     ))]
     occupied_term_entries: usize,
     initial_source_index_capacity: usize,
@@ -1302,8 +1039,7 @@ impl StoreState {
             artifact_index,
             #[cfg(any(
                 feature = "scoped-term-control-jit",
-                feature = "scoped-transaction-jit",
-                feature = "canonical-run-jit"
+                feature = "scoped-transaction-jit"
             ))]
             occupied_term_entries: 0,
             initial_source_index_capacity,
@@ -1397,8 +1133,7 @@ impl StoreState {
 
     #[cfg(any(
         feature = "scoped-term-control-jit",
-        feature = "scoped-transaction-jit",
-        feature = "canonical-run-jit"
+        feature = "scoped-transaction-jit"
     ))]
     fn find_product_head(
         &self,
@@ -1485,8 +1220,7 @@ impl StoreState {
             .expect("indexed entry slot remains populated");
         #[cfg(any(
             feature = "scoped-term-control-jit",
-            feature = "scoped-transaction-jit",
-            feature = "canonical-run-jit"
+            feature = "scoped-transaction-jit"
         ))]
         if entry.identity.term_head.is_some() {
             self.occupied_term_entries = self
@@ -1597,8 +1331,7 @@ impl StoreState {
         });
         #[cfg(any(
             feature = "scoped-term-control-jit",
-            feature = "scoped-transaction-jit",
-            feature = "canonical-run-jit"
+            feature = "scoped-transaction-jit"
         ))]
         if identity.term_head.is_some() {
             self.occupied_term_entries = self
@@ -1694,8 +1427,7 @@ impl StoreState {
         }
         #[cfg(any(
             feature = "scoped-term-control-jit",
-            feature = "scoped-transaction-jit",
-            feature = "canonical-run-jit"
+            feature = "scoped-transaction-jit"
         ))]
         if self
             .entry(index)
@@ -1909,14 +1641,12 @@ impl StoreState {
     fn finish_close(&mut self) {
         #[cfg(any(
             feature = "scoped-term-control-jit",
-            feature = "scoped-transaction-jit",
-            feature = "canonical-run-jit"
+            feature = "scoped-transaction-jit"
         ))]
         let term_entries_drained = self.occupied_term_entries == 0;
         #[cfg(not(any(
             feature = "scoped-term-control-jit",
-            feature = "scoped-transaction-jit",
-            feature = "canonical-run-jit"
+            feature = "scoped-transaction-jit"
         )))]
         let term_entries_drained = true;
         if self.lifecycle == ServiceLifecycle::Closing
@@ -2363,12 +2093,6 @@ enum WorkerBuild {
         source: RawBeamSha256,
         prepared: crate::compiler::transaction_text_provider::PreparedTransactionTextArtifactBuild,
     },
-    #[cfg(feature = "canonical-run-jit")]
-    CanonicalRunProduction {
-        source: RawBeamSha256,
-        prepared:
-            crate::compiler::canonical_run_text_provider::PreparedCanonicalRunTextArtifactBuild,
-    },
     #[cfg(test)]
     Test(TestBuild),
 }
@@ -2379,7 +2103,7 @@ struct BuildCommand {
     build: WorkerBuild,
 }
 
-pub(crate) struct NativeCodeService {
+struct NativeCodeService {
     inner: Arc<ServiceInner>,
     sender: Mutex<Option<SyncSender<BuildCommand>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -2763,47 +2487,6 @@ impl NativeCodeService {
             && artifact.transaction_entry().is_some()
     }
 
-    #[cfg(feature = "canonical-run-jit")]
-    fn canonical_run_entry_ready(
-        &self,
-        callable: &dreamvm_code_server::CallableGenerationLease,
-        entry_ip: usize,
-        arity: u32,
-    ) -> bool {
-        let module = callable.module().module();
-        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
-            return false;
-        };
-        let state = lock(&self.inner.state);
-        if state.lifecycle != ServiceLifecycle::Open {
-            return false;
-        }
-        let Some(index) = state.find_product_head(
-            source,
-            entry_ip,
-            arity,
-            dreamvm_native_code::NativeExecutionProduct::CanonicalRunAbi36,
-        ) else {
-            return false;
-        };
-        let EntryState::Owned { product, .. } = &state.entry(index).state else {
-            return false;
-        };
-        let Some(StoredArtifact::Production(artifact)) = &product.artifact else {
-            return false;
-        };
-        let Some((plan, _)) = artifact.canonical_run_packet() else {
-            return false;
-        };
-        let Some(head) = module.function_at_ip(entry_ip) else {
-            return false;
-        };
-        head.arity == arity
-            && module.label_offsets.get(&head.entry) == Some(&entry_ip)
-            && plan.execution().source.entry == head.entry
-            && artifact.canonical_run_entry().is_some()
-    }
-
     #[cfg(feature = "scoped-transaction-jit")]
     fn request_transaction_head(
         &self,
@@ -2853,55 +2536,6 @@ impl NativeCodeService {
         )
     }
 
-    #[cfg(feature = "canonical-run-jit")]
-    fn request_canonical_run_head(
-        &self,
-        module: &DreamModule,
-        entry_ip: usize,
-        arity: u32,
-        bifs: &BifTable,
-        declaration: VmNativeTextPrebuildDeclaration,
-    ) -> NativeTextRequest {
-        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
-            return self.inner.reject_invalid_source();
-        };
-        {
-            let mut state = lock(&self.inner.state);
-            let existing = state
-                .find_product_head(
-                    source,
-                    entry_ip,
-                    arity,
-                    dreamvm_native_code::NativeExecutionProduct::CanonicalRunAbi36,
-                )
-                .map(|index| state.entry(index).identity);
-            if let Some(identity) = existing
-                && let Some(request) = self.inner.join_identity_locked(&mut state, identity)
-            {
-                increment_counter!(state.counters, requests);
-                return request;
-            }
-            if state.lifecycle != ServiceLifecycle::Open {
-                return NativeTextRequest::Bypass(NativeTextTerminal::StoreClosed);
-            }
-        }
-        let Some(head) = module.function_at_ip(entry_ip) else {
-            return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
-        };
-        if head.arity != arity || module.label_offsets.get(&head.entry) != Some(&entry_ip) {
-            return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
-        }
-        let prepared = match crate::compiler::canonical_run_text_provider::PreparedCanonicalRunTextArtifactBuild::prepare(module, head, bifs, self.inner.plan.runtime().clone(), declaration.metadata_bytes().get()) {
-            Ok(prepared) => prepared,
-            Err(_) => return NativeTextRequest::Bypass(NativeTextTerminal::BackendRejected),
-        };
-        self.submit(
-            source,
-            declaration,
-            WorkerBuild::CanonicalRunProduction { source, prepared },
-        )
-    }
-
     fn submit(
         &self,
         source: RawBeamSha256,
@@ -2930,14 +2564,6 @@ impl NativeCodeService {
                 canonical: Some(prepared.key().digest()),
                 term_head: Some(prepared.entry_shape()),
                 product: Some(dreamvm_native_code::NativeExecutionProduct::ScopedTransactionAbi35),
-            },
-            #[cfg(feature = "canonical-run-jit")]
-            WorkerBuild::CanonicalRunProduction { prepared, .. } => AdmissionIdentity {
-                source,
-                integer_head: None,
-                canonical: Some(prepared.key().digest()),
-                term_head: Some(prepared.entry_shape()),
-                product: Some(dreamvm_native_code::NativeExecutionProduct::CanonicalRunAbi36),
             },
             _ => AdmissionIdentity::integer(source),
         };
@@ -3080,8 +2706,7 @@ impl NativeCodeService {
             let source_status = if pending {
                 #[cfg(any(
                     feature = "scoped-term-control-jit",
-                    feature = "scoped-transaction-jit",
-                    feature = "canonical-run-jit"
+                    feature = "scoped-transaction-jit"
                 ))]
                 let source_slot = match product {
                     crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT => {
@@ -3102,15 +2727,11 @@ impl NativeCodeService {
                     dreamvm_native_code::NativeExecutionProduct::ScopedTransactionAbi35 => {
                         state.find_product_head(source, entry_ip, arity, product)
                     }
-                    // Canonical-run admission is wired only after its complete
-                    // producer, scoped lender and target binding are joined.
-                    dreamvm_native_code::NativeExecutionProduct::CanonicalRunAbi36 => None,
                     dreamvm_native_code::NativeExecutionProduct::LegacyOwningAbi12 => None,
                 };
                 #[cfg(not(any(
                     feature = "scoped-term-control-jit",
-                    feature = "scoped-transaction-jit",
-                    feature = "canonical-run-jit"
+                    feature = "scoped-transaction-jit"
                 )))]
                 let source_slot = state
                     .find_integer_head(source, entry_ip, arity)
@@ -3155,8 +2776,7 @@ impl NativeCodeService {
         state.cold_entries[insertion] = Some(ColdEntryObservation {
             #[cfg(any(
                 feature = "scoped-term-control-jit",
-                feature = "scoped-transaction-jit",
-                feature = "canonical-run-jit"
+                feature = "scoped-transaction-jit"
             ))]
             product,
             generation: callable.observe(),
@@ -3463,23 +3083,6 @@ impl NativeCodeService {
         self.bind_callable_product_head(code_server, callable, head, None)
     }
 
-    #[cfg(feature = "canonical-run-jit")]
-    pub(crate) fn bind_ready_canonical_run(
-        &self,
-        code_server: &mut dreamvm_code_server::CodeServer,
-        callable: &dreamvm_code_server::CallableGenerationLease,
-        entry_ip: usize,
-        arity: u32,
-    ) -> Option<CodeBindingLease> {
-        self.bind_callable_product_head(
-            code_server,
-            callable,
-            Some((entry_ip, arity)),
-            Some(dreamvm_native_code::NativeExecutionProduct::CanonicalRunAbi36),
-        )
-        .ok()
-    }
-
     fn bind_callable_product_head(
         &self,
         code_server: &mut dreamvm_code_server::CodeServer,
@@ -3498,7 +3101,7 @@ impl NativeCodeService {
             if state.lifecycle != ServiceLifecycle::Open {
                 return Err(Error::Closed);
             }
-            #[cfg(any(feature = "scoped-term-control-jit", feature = "scoped-transaction-jit", feature = "canonical-run-jit"))]
+            #[cfg(any(feature = "scoped-term-control-jit", feature = "scoped-transaction-jit"))]
             let index = match product {
                 Some(product) => {
                     if product
@@ -3535,8 +3138,7 @@ impl NativeCodeService {
             .ok_or(Error::Unavailable)?;
             #[cfg(not(any(
                 feature = "scoped-term-control-jit",
-                feature = "scoped-transaction-jit",
-                feature = "canonical-run-jit"
+                feature = "scoped-transaction-jit"
             )))]
             let index = {
                 let _ = product;
@@ -4013,32 +3615,6 @@ fn build_product(
                 SelectedProductProof::Transaction(emitted.proof),
             )
         }
-        #[cfg(feature = "canonical-run-jit")]
-        WorkerBuild::CanonicalRunProduction { source, prepared } => {
-            let inner = inner.upgrade().ok_or(NativeTextTerminal::StoreClosed)?;
-            let key = prepared.key().clone();
-            if key.beam() != source {
-                return Err(NativeTextTerminal::InvalidSourceIdentity);
-            }
-            let max = usize::try_from(declaration.object_bytes().get()).map_err(|_| {
-                NativeTextTerminal::Capacity(VmNativeTextBudgetDimension::ObjectBytes)
-            })?;
-            let emitted = prepared
-                .emit(max)
-                .map_err(|_| NativeTextTerminal::BackendRejected)?;
-            finish_selected_product(
-                &inner,
-                source,
-                &key,
-                emitted.artifact,
-                SelectedPacket::CanonicalRun {
-                    plan: emitted.plan,
-                    sources: emitted.sources,
-                },
-                emitted.verification_bytes,
-                SelectedProductProof::CanonicalRun(emitted.proof),
-            )
-        }
         #[cfg(test)]
         WorkerBuild::Test(build) => {
             let inner = inner.upgrade().ok_or(NativeTextTerminal::StoreClosed)?;
@@ -4053,8 +3629,6 @@ enum SelectedProductProof {
     Integer(crate::compiler::integer_machine_child_proof::IntegerMachineChildObjectProof),
     #[cfg(feature = "scoped-transaction-jit")]
     Transaction(crate::compiler::transaction_text_provider::TransactionObjectProof),
-    #[cfg(feature = "canonical-run-jit")]
-    CanonicalRun(crate::compiler::canonical_run_text_provider::CanonicalRunObjectProof),
 }
 
 fn finish_selected_product(
@@ -4082,14 +3656,6 @@ fn finish_selected_product(
                 &inner.accounting,
             )
         }
-        #[cfg(feature = "canonical-run-jit")]
-        SelectedProductProof::CanonicalRun(proof) => {
-            crate::safe_artifact_loader::load_canonical_run_artifact_for_store(
-                artifact,
-                proof,
-                &inner.accounting,
-            )
-        }
         #[cfg(feature = "scoped-term-control-jit")]
         SelectedProductProof::None
             if key.dimensions().product
@@ -4109,15 +3675,6 @@ fn finish_selected_product(
         SelectedPacket::Transaction { plan, costs } => Some(
             artifact
                 .qualify_transaction_extent(plan, costs)
-                .ok_or(NativeTextTerminal::BackendRejected)?,
-        ),
-        _ => None,
-    };
-    #[cfg(feature = "canonical-run-jit")]
-    let canonical_run_entry = match &packet {
-        SelectedPacket::CanonicalRun { plan, sources } => Some(
-            artifact
-                .qualify_canonical_run_extent(plan, sources)
                 .ok_or(NativeTextTerminal::BackendRejected)?,
         ),
         _ => None,
@@ -4150,8 +3707,6 @@ fn finish_selected_product(
         packet: Some(packet),
         #[cfg(feature = "scoped-transaction-jit")]
         transaction_entry,
-        #[cfg(feature = "canonical-run-jit")]
-        canonical_run_entry,
         actual,
         accounting: inner.product_accounting.clone(),
         retirement: Mutex::new(None),
@@ -4387,33 +3942,6 @@ mod tests {
         not(miri)
     ))]
     mod transaction_census;
-
-    #[cfg(all(
-        feature = "canonical-run-jit",
-        feature = "test-observability",
-        target_arch = "x86_64",
-        target_os = "linux",
-        not(miri)
-    ))]
-    mod canonical_run_execution;
-
-    #[cfg(all(
-        feature = "canonical-run-jit",
-        feature = "test-observability",
-        target_arch = "x86_64",
-        target_os = "linux",
-        not(miri)
-    ))]
-    mod canonical_run_ring;
-
-    #[cfg(all(
-        feature = "canonical-run-jit",
-        feature = "test-observability",
-        target_arch = "x86_64",
-        target_os = "linux",
-        not(miri)
-    ))]
-    mod canonical_run_gen_server;
 
     #[cfg(all(
         feature = "scoped-transaction-jit",

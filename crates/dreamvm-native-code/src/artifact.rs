@@ -532,10 +532,6 @@ enum PersistentProductInputs {
         plan: Fingerprint,
         layout: Fingerprint,
     },
-    CanonicalRun {
-        plan: Fingerprint,
-        layout: Fingerprint,
-    },
     ExecutionWordInteger {
         reconstruction: Fingerprint,
         layout: Fingerprint,
@@ -616,8 +612,7 @@ impl PersistentArtifactKey {
             } => Ok((reconstruction, layout)),
             PersistentProductInputs::Legacy
             | PersistentProductInputs::ScopedTermControl { .. }
-            | PersistentProductInputs::ScopedTransaction { .. }
-            | PersistentProductInputs::CanonicalRun { .. } => {
+            | PersistentProductInputs::ScopedTransaction { .. } => {
                 Err(PersistentArtifactError::WrongProduct)
             }
         }
@@ -696,42 +691,6 @@ impl PersistentArtifactKey {
         }
     }
 
-    /// Construct a canonical-run key from the actual source and provider commitments.
-    ///
-    /// # Errors
-    /// Rejects synthetic source or a different execution product.
-    pub fn try_new_canonical_run(
-        source: BeamSourceIdentity,
-        dimensions: ArtifactDimensions,
-        plan: Fingerprint,
-        layout: Fingerprint,
-    ) -> Result<Self, PersistentArtifactError> {
-        if dimensions.product != NativeExecutionProduct::CanonicalRunAbi36 {
-            return Err(PersistentArtifactError::WrongProduct);
-        }
-        match source {
-            BeamSourceIdentity::RawBeam(beam) => Ok(Self {
-                beam,
-                dimensions,
-                inputs: PersistentProductInputs::CanonicalRun { plan, layout },
-            }),
-            BeamSourceIdentity::Synthetic => Err(PersistentArtifactError::SyntheticSource),
-        }
-    }
-
-    /// Return the canonical run's mandatory plan and physical layout commitments.
-    ///
-    /// # Errors
-    /// Rejects every other product.
-    pub fn canonical_run_fingerprints(
-        &self,
-    ) -> Result<(Fingerprint, Fingerprint), PersistentArtifactError> {
-        match self.inputs {
-            PersistentProductInputs::CanonicalRun { plan, layout } => Ok((plan, layout)),
-            _ => Err(PersistentArtifactError::WrongProduct),
-        }
-    }
-
     /// Return the exact raw BEAM identity.
     pub const fn beam(&self) -> RawBeamSha256 {
         self.beam
@@ -760,11 +719,6 @@ impl PersistentArtifactKey {
         match self.inputs {
             PersistentProductInputs::ScopedTermControl { plan, layout }
             | PersistentProductInputs::ScopedTransaction { plan, layout } => {
-                out.fixed(plan.as_bytes());
-                out.fixed(layout.as_bytes());
-            }
-            PersistentProductInputs::CanonicalRun { plan, layout } => {
-                out.fixed(b"DREAM-ABI-3.6\0");
                 out.fixed(plan.as_bytes());
                 out.fixed(layout.as_bytes());
             }
@@ -885,15 +839,6 @@ impl PersistentArtifactKey {
             }
             NativeExecutionProduct::ScopedTransactionAbi35 => {
                 PersistentProductInputs::ScopedTransaction {
-                    plan: Fingerprint::new(decoder.array()?),
-                    layout: Fingerprint::new(decoder.array()?),
-                }
-            }
-            NativeExecutionProduct::CanonicalRunAbi36 => {
-                if decoder.take(b"DREAM-ABI-3.6\0".len())? != b"DREAM-ABI-3.6\0" {
-                    return Err(ArtifactKeyDecodeError::InvalidMagic);
-                }
-                PersistentProductInputs::CanonicalRun {
                     plan: Fingerprint::new(decoder.array()?),
                     layout: Fingerprint::new(decoder.array()?),
                 }
@@ -1444,38 +1389,6 @@ mod tests {
             invalid[42] = retired;
             assert!(PersistentArtifactKey::decode_canonical(&invalid).is_err());
         }
-    }
-
-    #[test]
-    fn canonical_run_key_rejects_transaction_retagging() {
-        let mut dimensions = dimensions(false);
-        dimensions.product = NativeExecutionProduct::CanonicalRunAbi36;
-        let plan = Fingerprint::new([0x31; 32]);
-        let layout = Fingerprint::new([0x32; 32]);
-        let key = PersistentArtifactKey::try_new_canonical_run(
-            fixture_source(),
-            dimensions.clone(),
-            plan,
-            layout,
-        )
-        .unwrap();
-        let bytes = key.canonical_bytes();
-        assert_eq!(bytes[42], 12);
-        assert_eq!(PersistentArtifactKey::decode_canonical(&bytes), Ok(key));
-        let mut retagged = bytes;
-        retagged[42] = 11;
-        assert!(PersistentArtifactKey::decode_canonical(&retagged).is_err());
-        dimensions.product = NativeExecutionProduct::ScopedTransactionAbi35;
-        let old = PersistentArtifactKey::try_new_scoped_transaction(
-            fixture_source(),
-            dimensions,
-            plan,
-            layout,
-        )
-        .unwrap();
-        let mut retagged = old.canonical_bytes();
-        retagged[42] = 12;
-        assert!(PersistentArtifactKey::decode_canonical(&retagged).is_err());
     }
 
     #[test]

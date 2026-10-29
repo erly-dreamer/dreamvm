@@ -97,7 +97,6 @@
 
 mod abi;
 mod artifact;
-mod canonical_run_abi;
 mod diagnostic_storage;
 mod diagnostics;
 mod helper;
@@ -122,7 +121,6 @@ pub use artifact::{
     ArtifactKeyDecodeError, ArtifactKeyDigest, ArtifactSchemaVersions, CodegenPolicy,
     CompilerIdentity, Fingerprint, PersistentArtifactError, PersistentArtifactKey, RuntimeIdentity,
 };
-pub use canonical_run_abi::CanonicalRunOutcome;
 pub use diagnostic_storage::{
     NativeDiagnosticDirectory, NativeDiagnosticFileName, NativeDiagnosticStorageError,
     NativeDiagnosticWrite,

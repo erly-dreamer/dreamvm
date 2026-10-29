@@ -6335,16 +6335,6 @@ impl<'owner> RegionSetTermRef<'owner> {
 }
 
 impl RegionSetTupleRef<'_> {
-    /// Whether this already-qualified tuple occupies the Young direct space.
-    #[cfg(feature = "test-observability")]
-    #[doc(hidden)]
-    pub fn test_is_young_direct(&self) -> bool {
-        matches!(
-            self.coordinate,
-            Some(RegionSetTupleCoordinate::Direct(DirectSpace::Young, _))
-        )
-    }
-
     /// Arity proven by this exact tuple coordinate.
     #[must_use]
     pub const fn arity(&self) -> usize {

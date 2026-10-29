@@ -19,8 +19,6 @@ pub enum NativeExecutionProduct {
     ScopedTermControlAbi30,
     /// Scoped canonical transaction product with native ABI 3.5.
     ScopedTransactionAbi35,
-    /// Canonical-state native run with exact ABI 3.6.
-    CanonicalRunAbi36,
 }
 
 impl NativeExecutionProduct {
@@ -33,7 +31,6 @@ impl NativeExecutionProduct {
             Self::ExecutionWordIntegerMachineChildAbi21 => AbiVersion::new(2, 1),
             Self::ScopedTermControlAbi30 => AbiVersion::new(3, 0),
             Self::ScopedTransactionAbi35 => AbiVersion::new(3, 5),
-            Self::CanonicalRunAbi36 => AbiVersion::new(3, 6),
         }
     }
 
@@ -47,7 +44,6 @@ impl NativeExecutionProduct {
             Self::ExecutionWordIntegerMachineChildAbi21 => 10,
             Self::ScopedTermControlAbi30 => 3,
             Self::ScopedTransactionAbi35 => 11,
-            Self::CanonicalRunAbi36 => 12,
         }
     }
 
@@ -57,7 +53,6 @@ impl NativeExecutionProduct {
             10 => Some(Self::ExecutionWordIntegerMachineChildAbi21),
             3 => Some(Self::ScopedTermControlAbi30),
             11 => Some(Self::ScopedTransactionAbi35),
-            12 => Some(Self::CanonicalRunAbi36),
             _ => None,
         }
     }
@@ -76,8 +71,7 @@ mod tests {
                 panic!("the historical product must remain selected")
             }
             NativeExecutionProduct::ScopedTermControlAbi30
-            | NativeExecutionProduct::ScopedTransactionAbi35
-            | NativeExecutionProduct::CanonicalRunAbi36 => {
+            | NativeExecutionProduct::ScopedTransactionAbi35 => {
                 panic!("historical identity changed")
             }
         }

@@ -176,8 +176,7 @@ impl ArtifactManifest {
         };
         match self.key.dimensions().product {
             NativeExecutionProduct::ScopedTermControlAbi30
-            | NativeExecutionProduct::ScopedTransactionAbi35
-            | NativeExecutionProduct::CanonicalRunAbi36 => {}
+            | NativeExecutionProduct::ScopedTransactionAbi35 => {}
             NativeExecutionProduct::LegacyOwningAbi12 => {
                 if self
                     .definitions
@@ -268,7 +267,6 @@ impl ArtifactManifest {
                     | NativeFunctionRole::ScopedTransactionEntry
                     | NativeFunctionRole::ScopedTransactionBody
                     | NativeFunctionRole::ScopedTransactionOperationThunk
-                    | NativeFunctionRole::CanonicalRunEntry
             )
         };
         let (entry_role, body_role, thunk_role, graph_error, fixed_layouts) =
@@ -304,24 +302,6 @@ impl ArtifactManifest {
                             AbiLayout::new(104, 8),
                         ]),
                     )
-                }
-                crate::NativeExecutionProduct::CanonicalRunAbi36 => {
-                    self.key
-                        .canonical_run_fingerprints()
-                        .map_err(|_| ArtifactManifestError::CanonicalRunProductGraph)?;
-                    if self.definitions.len() != 1 || !self.relocations.is_empty() {
-                        return Err(ArtifactManifestError::CanonicalRunProductGraph);
-                    }
-                    let definition = &self.definitions[0];
-                    if definition.identity.role() != NativeFunctionRole::CanonicalRunEntry
-                        || definition.linkage != ArtifactDefinitionLinkage::CatalogEntry
-                        || definition.calling_convention != ArtifactCallConvention::SystemV
-                        || !definition.local_contexts.is_empty()
-                        || !definition.materials.is_empty()
-                    {
-                        return Err(ArtifactManifestError::CanonicalRunProductGraph);
-                    }
-                    return Ok(());
                 }
                 crate::NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
                     for definition in &self.definitions {

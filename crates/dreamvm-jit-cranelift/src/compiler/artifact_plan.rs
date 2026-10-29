@@ -37,10 +37,6 @@ pub(super) enum ArtifactCallConvention {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))] // Object emission activates this private AOT pipeline.
 pub(super) enum ArtifactEmissionRecipe {
-    #[cfg(feature = "canonical-run-jit")]
-    CanonicalRunEntry {
-        entry_label: u32,
-    },
     #[cfg(feature = "scoped-transaction-jit")]
     TransactionEntry {
         entry_label: u32,
@@ -522,8 +518,6 @@ impl ArtifactModulePlan {
 impl ArtifactEmissionRecipe {
     fn calling_convention(&self) -> ArtifactCallConvention {
         match self {
-            #[cfg(feature = "canonical-run-jit")]
-            Self::CanonicalRunEntry { .. } => ArtifactCallConvention::Standard,
             Self::RecursionBody {
                 calling_convention, ..
             } => *calling_convention,
@@ -818,8 +812,6 @@ impl PreparedTextArtifactBuildDeclarations {
 
 fn prepared_recipe_members(recipe: &ArtifactEmissionRecipe) -> Option<&Vec<u32>> {
     match recipe {
-        #[cfg(feature = "canonical-run-jit")]
-        ArtifactEmissionRecipe::CanonicalRunEntry { .. } => None,
         ArtifactEmissionRecipe::IntegerBody { members, .. }
         | ArtifactEmissionRecipe::RecursionBody { members, .. }
         | ArtifactEmissionRecipe::FusedCall { members, .. }
@@ -1008,18 +1000,6 @@ impl ArtifactModuleBindingArena {
             };
             let linkage = definition.linkage.cranelift();
             let signature = match &definition.recipe {
-                #[cfg(feature = "canonical-run-jit")]
-                ArtifactEmissionRecipe::CanonicalRunEntry { .. } => {
-                    let mut signature = module_backend.make_signature();
-                    signature.call_conv = CallConv::SystemV;
-                    signature.params.extend([
-                        AbiParam::new(I64),
-                        AbiParam::new(I64),
-                        AbiParam::new(I32),
-                    ]);
-                    signature.returns.push(AbiParam::new(I32));
-                    signature
-                }
                 #[cfg(feature = "scoped-transaction-jit")]
                 ArtifactEmissionRecipe::TransactionEntry { .. }
                 | ArtifactEmissionRecipe::TransactionBody { .. }

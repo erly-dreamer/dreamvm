@@ -41,19 +41,6 @@ the backend owns the object seal, generation binding, and lexical invocation.
 Return-proof preparation is bounded by the artifact metadata envelope and a
 shared source-analysis work limit.
 
-The default-off canonical run candidate has its own `CanonicalRunAbi36`
-product, persistent discriminator 12, and exact ABI 3.6. Its separately
-encoded key commits the original source and control facts and the actual
-provider layout. Its closed object graph names the emitted
-`CanonicalRunEntry` definition (role 27); indirect helpers and qualified child
-targets do not create additional artifact definitions. Decoding requires the
-matching product and commitments, and cannot retag an ABI 3.5 key. These
-value-only checks do not establish executable authority. The backend must
-independently inspect the completed function and actual object, then join the
-qualified text, exact layout, source, and callable generation at binding and
-invocation. The [canonical run contract](../design/s4-native-frames-and-links.md#canonical-state-native-run)
-specifies that join and the runtime obligations.
-
 [ADR 0053](../decisions/0053-execution-word-integer-native-product.md)
 selects `ExecutionWordIntegerMachineChildAbi21` with a distinct persistent-key
 branch that requires actual reconstruction and provider-layout fingerprints. The legacy

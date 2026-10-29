@@ -243,18 +243,7 @@ impl NativeLocalCallEntryProbe for Executor {
         }
         false
     }
-    #[cfg(feature = "canonical-run-jit")]
-    fn ready_transaction_entry(
-        &self,
-        callable: &dreamvm_code_server::CallableGenerationLease,
-        entry_ip: usize,
-        arity: u32,
-    ) -> bool {
-        self.service
-            .upgrade()
-            .is_some_and(|service| service.canonical_run_entry_ready(callable, entry_ip, arity))
-    }
-    #[cfg(all(feature = "scoped-transaction-jit", not(feature = "canonical-run-jit")))]
+    #[cfg(feature = "scoped-transaction-jit")]
     fn ready_transaction_entry(
         &self,
         callable: &dreamvm_code_server::CallableGenerationLease,
@@ -265,43 +254,7 @@ impl NativeLocalCallEntryProbe for Executor {
             .upgrade()
             .is_some_and(|service| service.transaction_entry_ready(callable, entry_ip, arity))
     }
-    #[cfg(feature = "canonical-run-jit")]
-    fn should_nominate_transaction(
-        &self,
-        callable: &dreamvm_code_server::CallableGenerationLease,
-        entry_ip: usize,
-        arity: u32,
-        bifs: &BifTable,
-    ) -> bool {
-        let Some(service) = self.service.upgrade() else {
-            return false;
-        };
-        if service.canonical_run_entry_ready(callable, entry_ip, arity) {
-            return true;
-        }
-        let product = dreamvm_native_code::NativeExecutionProduct::CanonicalRunAbi36;
-        if !service.observe_cold_product_entry(callable, entry_ip, arity, product) {
-            return false;
-        }
-        let declaration = service
-            .inner
-            .plan
-            .limits()
-            .artifact()
-            .prebuild_declaration();
-        let request = service.request_canonical_run_head(
-            callable.module().module(),
-            entry_ip,
-            arity,
-            bifs,
-            declaration,
-        );
-        let ready = matches!(&request, NativeTextRequest::Owned)
-            && service.canonical_run_entry_ready(callable, entry_ip, arity);
-        service.observe_cold_product_result(callable, entry_ip, arity, &request, product);
-        ready
-    }
-    #[cfg(all(feature = "scoped-transaction-jit", not(feature = "canonical-run-jit")))]
+    #[cfg(feature = "scoped-transaction-jit")]
     fn should_nominate_transaction(
         &self,
         callable: &dreamvm_code_server::CallableGenerationLease,
@@ -589,41 +542,6 @@ fn finish_transaction_invocation(
     SelectedNativeOutcome::Transaction(outcome)
 }
 
-#[cfg(feature = "canonical-run-jit")]
-fn finish_canonical_run_invocation(
-    result: crate::execution_word_lowering::canonical_run_invocation::CanonicalRunInvocationResult,
-) -> SelectedNativeOutcome {
-    use dreamvm_interp::NativeCanonicalRunOutput as Output;
-    use dreamvm_native_code::CanonicalRunOutcome as Status;
-    use dreamvm_sched::SelectedNativeTransactionOutcome as TransactionOutcome;
-    let displaced = |output| match output {
-        Some(Output::Pending(error)) => {
-            Some(dreamvm_interp::NativeTermControlResult::Pending(error))
-        }
-        Some(Output::Finished) | None => None,
-    };
-    if let Some(payload) = result.panic {
-        return SelectedNativeOutcome::Transaction(TransactionOutcome::FrameworkPanic {
-            payload,
-            displaced: displaced(result.output),
-        });
-    }
-    let outcome = match (Status::from_wire(result.status), result.output) {
-        (Some(Status::Terminal), Some(Output::Finished)) => TransactionOutcome::Finished,
-        (Some(Status::Pending | Status::Terminal), Some(Output::Pending(error))) => {
-            TransactionOutcome::Pending(error)
-        }
-        (
-            Some(Status::BeforeSource | Status::Yield | Status::Interrupt | Status::Handoff),
-            None,
-        ) => TransactionOutcome::ContinueBytecode,
-        (_, output) => TransactionOutcome::ProtocolFailure {
-            displaced: displaced(output),
-        },
-    };
-    SelectedNativeOutcome::Transaction(outcome)
-}
-
 impl SelectedNativeExecutor for Executor {
     fn execution_available(&self) -> bool {
         if !cfg!(all(
@@ -687,75 +605,7 @@ impl SelectedNativeExecutor for Executor {
         }
     }
 
-    // The direct canonical feature uses the original rootless offer.
-    #[cfg(feature = "canonical-run-jit")]
-    fn enter_transaction_in_scope(
-        &self,
-        mut scope: SelectedNativeRunScope<'_, '_, '_, '_>,
-        request: &dreamvm_interp::NativeTransactionEntryRequest,
-    ) -> Option<SelectedNativeScopedRunResult> {
-        let service = self.service.upgrade()?;
-        let source = request.source()?;
-        let mut slots = CanonicalCodeSlots::try_new()?;
-        let (binding, ordinal, initial, source_ip) = scope
-            .with_native_transaction_binding(request, |callable, server, _bifs| {
-                let module = callable.module().module();
-                let head = module.function_at_ip(source.offset.index())?;
-                if head.entry != source.function.entry {
-                    return None;
-                }
-                let head_ip = *module.label_offsets.get(&head.entry)?;
-                let acquired =
-                    service.bind_ready_canonical_run(server, callable, head_ip, head.arity)?;
-                let root = match slots.insert(acquired, callable, head_ip) {
-                    Ok(root) => root,
-                    Err(rejected) => {
-                        if let Err(_binding) = slots.retain_refused(rejected) {
-                            std::process::abort();
-                        }
-                        return None;
-                    }
-                };
-                // The slot keeps the last binding owner through the lender even
-                // if any later source qualification declines.
-                let binding = CodeBindingLease {
-                    binding: Arc::clone(&slots.binding(0)?.binding),
-                };
-                let artifact = binding.binding.artifact.as_ref()?;
-                let (plan, _) = artifact.canonical_run_packet()?;
-                let ordinal = plan.source_entry(source)?;
-                if matches!(
-                    request.origin(),
-                    dreamvm_interp::NativeTransactionEntryOrigin::InitialHead { .. }
-                ) && ordinal != plan.entry()
-                {
-                    return None;
-                }
-                let source_ip = u32::try_from(source.offset.index()).ok()?;
-                let initial = slots.target(0, ordinal)?;
-                if initial.entry != root.entry || initial.code != root.code {
-                    return None;
-                }
-                Some((binding, ordinal, initial, source_ip))
-            })
-            .flatten()?;
-        let artifact = binding.binding.artifact.as_ref()?;
-        let (plan, _) = artifact.canonical_run_packet()?;
-        let epoch = scope.observed_code_epoch();
-        let result = scope
-            .with_native_canonical_run_entry(plan, ordinal, epoch, |lender| {
-                crate::execution_word_lowering::canonical_run_invocation::invoke_canonical_run(
-                    &service, &mut slots, lender, initial, source_ip, epoch,
-                )
-            })
-            .ok()??;
-        let outcome = finish_canonical_run_invocation(result);
-        drop(slots);
-        drop(binding);
-        Some(SelectedNativeScopedRunResult::new(outcome, None))
-    }
-
-    #[cfg(all(feature = "scoped-transaction-jit", not(feature = "canonical-run-jit")))]
+    #[cfg(feature = "scoped-transaction-jit")]
     fn enter_transaction_in_scope(
         &self,
         mut scope: SelectedNativeRunScope<'_, '_, '_, '_>,

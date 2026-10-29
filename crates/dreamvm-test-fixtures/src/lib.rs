@@ -445,7 +445,6 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "fairness_spawn_burst",
     // User-written OTP callback modules.
     "g1_counter",
-    "native_canonical_run",
     "native_gen_server_transaction",
     "g1_crasher",
     "g1_supervisor",
