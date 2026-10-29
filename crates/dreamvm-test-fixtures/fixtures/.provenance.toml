@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-29T08:56:07Z"
-git_commit       = "000fe310ebd4ae3fe085e99095575353d5aea021"
+generated_at     = "2026-10-29T09:21:17Z"
+git_commit       = "cbd37c09c92c6f45fdbe30464c1e72d15d551704"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -454,7 +454,7 @@ soak_ets_churn = "3d61a343981636da6cd90459ace6add74fdf8cc13628aaaabcfc1e71bec64d
 soak_gc_churn = "14b7a47b92f7980bd0a6705d1f8acff4b5cf40ffc13df308a928d5496bbd1dde"
 soak_mailbox = "9d0243b1c4a5f0a20157bd61ad9e159b494fdfa5ee1fdfc0260831157b835272"
 soak_spawn_churn = "85e86938c052ca4755309f13bec3964ac8d9bd65ef8872287a54c7369f4decb1"
-spawn_idle = "1512ea2f0a7382e7e2876305dd32b6cea8ef5e5b948c02657ca44d8953b6292f"
+spawn_idle = "a903e89e4bed276ee1606926e99af3b27dd129d12981926855b35752e7dedeb2"
 ssh_kexinit_decode = "742e8a20d88346aeb9a0a22a69994273de5068102b99d2e4d299a73831acfc11"
 stacktrace_fidelity = "3f4361464cd29e2575b0c92455914a7396d813955e52280ec62d408bae8bb4b2"
 standalone_entry_status = "ea982f4f08df726f16e0ab9219746897663e005f7c1045fb86b6a4e4889da839"
