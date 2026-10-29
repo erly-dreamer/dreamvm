@@ -57,6 +57,17 @@ pub(crate) mod observation {
     }
 }
 
+// The enclosing verified invocation owns these atomics throughout the call.
+fn observers_current(run: &CanonicalRunPrefix) -> bool {
+    // SAFETY: `with_leaf` checked the pointers and the lexical invocation
+    // retains their original owners for the entire synchronous run.
+    unsafe {
+        (*run.code_epoch).load(Ordering::Acquire) == run.expected_epoch
+            && (*run.trace_generation).load(Ordering::Acquire) == run.expected_trace_generation
+            && !(*run.debugger_attached).load(Ordering::Acquire)
+    }
+}
+
 fn register(wire: u32) -> Option<Register> {
     let index = u16::try_from(wire & 0x7fff_ffff).ok()?;
     Some(if wire & 0x8000_0000 == 0 { Register::X(index) } else { Register::Y(index) })
@@ -267,6 +278,7 @@ fn prepare_local_call(
             }
         }).flatten();
     let Some((target, slot, target_ip, frame_depth)) = target else { return Outcome::BeforeSource; };
+    if !observers_current(run) { return Outcome::Interrupt; }
     let status = context.scope.commit_local_call(receipt, label, arity, target_ip as usize, tail);
     if status != Outcome::CallReady { return status; }
     run.target = target;
@@ -381,7 +393,7 @@ pub(super) extern "C" fn external_call_prepare(run: *mut CanonicalRunPrefix, cod
         let service = context.service;
         let slots = &mut *context.slots;
         let (status, target) = context.scope.commit_external_call(receipt, coordinate, arity,
-            |callable, server, target_ip, arity, frame_depth| {
+            || observers_current(run), |callable, server, target_ip, arity, frame_depth| {
                 let frame_depth = frame_depth.checked_add(1)?;
                 let binding = service.bind_ready_canonical_run(server, callable, target_ip, arity)?;
                 let index = slots.used();
@@ -413,7 +425,7 @@ pub(super) extern "C" fn fun_call_prepare(run: *mut CanonicalRunPrefix, code: *c
         let service = context.service;
         let slots = &mut *context.slots;
         let (status, target) = context.scope.commit_local_fun(receipt, fun, arity,
-            |callable, server, target_ip, target_arity, frame_depth| {
+            || observers_current(run), |callable, server, target_ip, target_arity, frame_depth| {
                 let frame_depth = frame_depth.checked_add(1)?;
                 let binding = service.bind_ready_canonical_run(server, callable, target_ip, target_arity)?;
                 let index = slots.used();

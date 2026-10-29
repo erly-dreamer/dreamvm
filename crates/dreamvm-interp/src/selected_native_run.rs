@@ -281,6 +281,7 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
     #[doc(hidden)]
     pub fn commit_external_call<R: Copy>(
         &mut self, receipt: &mut NativeCanonicalRunReceipt, coordinate: u32, arity: u32,
+        observers_current: impl FnOnce() -> bool,
         bind: impl FnOnce(&CallableGenerationLease, &mut dreamvm_code_server::CodeServer, usize, u32, usize) -> Option<R>,
     ) -> (dreamvm_native_code::CanonicalRunOutcome, Option<R>) {
         use dreamvm_native_code::CanonicalRunOutcome as Outcome;
@@ -313,6 +314,7 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
             let Some(target) = bind(callable, &mut server.lock().unwrap_or_else(std::sync::PoisonError::into_inner), entry_ip, arity, frame_depth) else {
                 return (Outcome::BeforeSource, None, None);
             };
+            if !observers_current() { return (Outcome::Interrupt, Some(target), None); }
             let cost = dispatcher.selected_instruction_cost(instruction, &owner, ip);
             let before = dispatcher.process.fcalls;
             let after = before.saturating_sub(cost as i32);
@@ -391,6 +393,7 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
     #[doc(hidden)]
     pub fn commit_local_fun<R: Copy>(
         &mut self, receipt: &mut NativeCanonicalRunReceipt, fun: Register, arity: u32,
+        observers_current: impl FnOnce() -> bool,
         bind: impl FnOnce(&CallableGenerationLease, &mut dreamvm_code_server::CodeServer, usize, u32, usize) -> Option<R>,
     ) -> (dreamvm_native_code::CanonicalRunOutcome, Option<R>) {
         use dreamvm_native_code::CanonicalRunOutcome as Outcome;
@@ -438,6 +441,7 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
             let Some(target) = bind(callable, &mut server.lock().unwrap_or_else(std::sync::PoisonError::into_inner), entry_ip, target_arity, dispatcher.process.call_stack.len()) else {
                 return (Outcome::BeforeSource, None, None);
             };
+            if !observers_current() { return (Outcome::Interrupt, Some(target), None); }
             let cost = dispatcher.selected_instruction_cost(instruction, &owner, ip);
             let before = dispatcher.process.fcalls;
             let after = before.saturating_sub(cost as i32);
