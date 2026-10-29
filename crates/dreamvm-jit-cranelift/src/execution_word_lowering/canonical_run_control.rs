@@ -32,6 +32,7 @@ pub(crate) enum CanonicalRunOperation {
     TryBegin { y: u32, handler: u32 },
     TryEnd { y: u32 },
     LocalCall { label: u32, arity: u32 },
+    LocalTail { label: u32, arity: u32, entry: u32 },
     ExternalCall { coordinate: u32, arity: u32 },
     FunCall { register: u32, arity: u32 },
     Scalar { operator: SelectedSmallArithmeticOperator, inputs: [TransactionScalarInput; 2], destination: u32, live: u32 },
@@ -110,6 +111,8 @@ pub(crate) fn canonical_run_sources(
                 Instruction::Try { y, fail } => Some(CanonicalRunOperation::TryBegin { y: u32::from(*y), handler: fail.0 }),
                 Instruction::TryEnd { y } => Some(CanonicalRunOperation::TryEnd { y: u32::from(*y) }),
                 Instruction::Call { arity, label } => Some(CanonicalRunOperation::LocalCall { label: label.0, arity: *arity }),
+                Instruction::CallOnly { arity, label } if *label == plan.execution().source.entry =>
+                    Some(CanonicalRunOperation::LocalTail { label: label.0, arity: *arity, entry: plan.entry() }),
                 Instruction::CallExt { arity, .. } => Some(CanonicalRunOperation::ExternalCall { coordinate: ip, arity: *arity }),
                 Instruction::CallFun2 { arity, fun_reg } => Some(CanonicalRunOperation::FunCall { register: register(*fun_reg), arity: *arity }),
                 Instruction::Bif2 { bif, .. } | Instruction::GcBif2 { bif, .. } => {
@@ -221,6 +224,7 @@ pub(crate) fn source_fingerprint(
                 }
                 (20, words)
             }
+            CanonicalRunOperation::LocalTail { label, arity, entry } => (23, vec![label.into(), arity.into(), entry.into()]),
             CanonicalRunOperation::Return => (21, vec![]),
             CanonicalRunOperation::BeforeSource => (22, vec![]),
         };

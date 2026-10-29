@@ -53,6 +53,7 @@ fn helper_offsets(operation: CanonicalRunOperation) -> &'static [usize] {
         CanonicalRunOperation::TryBegin { .. } => &[offset_of!(CanonicalRunHelpers, try_begin)],
         CanonicalRunOperation::TryEnd { .. } => &[offset_of!(CanonicalRunHelpers, try_end)],
         CanonicalRunOperation::LocalCall { .. } => &[offset_of!(CanonicalRunHelpers, local_call_prepare)],
+        CanonicalRunOperation::LocalTail { .. } => &[offset_of!(CanonicalRunHelpers, local_tail_prepare)],
         CanonicalRunOperation::ExternalCall { .. } => &[offset_of!(CanonicalRunHelpers, external_call_prepare)],
         CanonicalRunOperation::FunCall { .. } => &[offset_of!(CanonicalRunHelpers, fun_call_prepare)],
         CanonicalRunOperation::Scalar { .. } => &[offset_of!(CanonicalRunHelpers, scalar_prepare), offset_of!(CanonicalRunHelpers, scalar_publish)],
@@ -80,7 +81,7 @@ fn helper_operands(operation: CanonicalRunOperation, offset: usize) -> Option<Ve
         O::TestHeap { words, live } => vec![words, live],
         O::TryBegin { y, handler } => vec![y, handler],
         O::TryEnd { y } => vec![y],
-        O::LocalCall { label, arity } => vec![label, arity],
+        O::LocalCall { label, arity } | O::LocalTail { label, arity, .. } => vec![label, arity],
         O::ExternalCall { coordinate, arity } => vec![coordinate, arity],
         O::FunCall { register, arity } => vec![register, arity],
         O::Scalar { inputs, destination, live, .. } => {
@@ -292,7 +293,7 @@ pub(crate) fn audit_helper_outcomes(function: &Function, sources: &[CanonicalRun
         if args.len() < 4 { return false; }
         let Some(ordinal) = constant(function, args[3]).and_then(|n| usize::try_from(n).ok()) else { continue; };
         let Some(source) = sources.get(ordinal) else { return false; };
-        if matches!(source.operation, CanonicalRunOperation::LocalCall { .. } | CanonicalRunOperation::ExternalCall { .. } | CanonicalRunOperation::FunCall { .. } | CanonicalRunOperation::Return) { continue; }
+        if matches!(source.operation, CanonicalRunOperation::LocalCall { .. } | CanonicalRunOperation::ExternalCall { .. } | CanonicalRunOperation::FunCall { .. } | CanonicalRunOperation::LocalTail { .. } | CanonicalRunOperation::Return) { continue; }
         if matches!(source.operation, CanonicalRunOperation::Scalar { .. })
             && load_from(function, args[0], run, offset_of!(CanonicalRunPrefix, helpers) + offset_of!(CanonicalRunHelpers, scalar_prepare)) { continue; }
         let Some(block) = function.layout.inst_block(call) else { return false; };
@@ -462,6 +463,54 @@ pub(crate) fn audit_scalar_flow(function: &Function, sources: &[CanonicalRunSour
             }
             _ => {}
         }
+    }
+    true
+}
+
+/// Prove self-tail calls reuse the current machine frame only after the
+/// canonical tail transition and exact code/entry check.
+pub(crate) fn audit_tail_transfers(function: &Function, sources: &[CanonicalRunSource]) -> bool {
+    let Some(entry) = function.layout.entry_block() else { return false; };
+    let params = function.dfg.block_params(entry);
+    if params.len() != 3 { return false; }
+    let (run, code) = (params[0], params[1]);
+    let cfg = ControlFlowGraph::with_function(function);
+    for index in 0..function.dfg.num_insts() {
+        let Ok(index) = u32::try_from(index) else { return false; };
+        let prepare = Inst::from_u32(index);
+        if function.dfg.insts[prepare].opcode() != Opcode::CallIndirect { continue; }
+        let args = function.dfg.inst_args(prepare);
+        if args.len() < 4 || !load_from(function, args[0], run,
+            offset_of!(CanonicalRunPrefix, helpers) + offset_of!(CanonicalRunHelpers, local_tail_prepare)) { continue; }
+        let Some(source) = constant(function, args[3]).and_then(|n| usize::try_from(n).ok()).and_then(|n| sources.get(n)) else { return false; };
+        let CanonicalRunOperation::LocalTail { entry: target_entry, .. } = source.operation else { return false; };
+        if source.debit != 1 { return false; }
+        let Some(block) = function.layout.inst_block(prepare) else { return false; };
+        let Some(branch) = function.layout.last_inst(block) else { return false; };
+        let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[branch] else { return false; };
+        let Some(&result) = function.dfg.inst_results(prepare).first() else { return false; };
+        if !compare(function, arg, result, CanonicalRunOutcome::CallReady as u64, IntCC::Equal)
+            || !return_value(function, blocks[1].block(&function.dfg.value_lists), result) { return false; }
+        let check = blocks[0].block(&function.dfg.value_lists);
+        let mut predecessors = cfg.pred_iter(check);
+        if predecessors.next().is_none_or(|pred| pred.inst != branch) || predecessors.next().is_some() { return false; }
+        let Some(branch) = function.layout.last_inst(check) else { return false; };
+        let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[branch] else { return false; };
+        let Some([same_code, same_entry]) = binary(function, arg, Opcode::Band) else { return false; };
+        let Some(compare_inst) = definition(function, same_code) else { return false; };
+        let InstructionData::IntCompare { opcode: Opcode::Icmp, cond: IntCC::Equal, args } = function.dfg.insts[compare_inst] else { return false; };
+        let target = offset_of!(CanonicalRunPrefix, target);
+        if !load_from(function, args[0], run, target + offset_of!(CanonicalTargetView, code))
+            || definition(function, args[0]).and_then(|inst| function.layout.inst_block(inst)) != Some(check)
+            || function.dfg.resolve_aliases(args[1]) != function.dfg.resolve_aliases(code) { return false; }
+        let Some(compare_inst) = definition(function, same_entry) else { return false; };
+        let InstructionData::IntCompare { opcode: Opcode::Icmp, cond: IntCC::Equal, args } = function.dfg.insts[compare_inst] else { return false; };
+        if !load_from(function, args[0], run, target + offset_of!(CanonicalTargetView, ordinal))
+            || definition(function, args[0]).and_then(|inst| function.layout.inst_block(inst)) != Some(check)
+            || constant(function, args[1]) != Some(u64::from(target_entry))
+            || !starts_source(function, blocks[0].block(&function.dfg.value_lists), run, target_entry)
+            || !constant_return(function, blocks[1].block(&function.dfg.value_lists), CanonicalRunOutcome::Handoff)
+            || function.layout.block_insts(check).any(|inst| function.dfg.insts[inst].opcode().is_call()) { return false; }
     }
     true
 }
@@ -650,7 +699,7 @@ pub(crate) fn audit_closed_control(function: &Function, sources: &[CanonicalRunS
                 let Some(&result) = function.dfg.inst_results(calls[0]).first() else { return false; };
                 if source.debit != 1 || !return_value(function, block, result) { return false; }
             }
-            CanonicalRunOperation::LocalCall { .. } | CanonicalRunOperation::ExternalCall { .. } | CanonicalRunOperation::FunCall { .. } => {
+            CanonicalRunOperation::LocalCall { .. } | CanonicalRunOperation::ExternalCall { .. } | CanonicalRunOperation::FunCall { .. } | CanonicalRunOperation::LocalTail { .. } => {
                 if source.debit != 1 || function.dfg.insts[last].opcode() != Opcode::Brif { return false; }
             }
             CanonicalRunOperation::BeforeSource => return false,
@@ -739,6 +788,7 @@ pub(crate) fn verify_completed_canonical_run(
         || !audit_scalar_flow(function, sources)
         || !audit_helper_outcomes(function, sources)
         || !audit_child_transfers(function, sources)
+        || !audit_tail_transfers(function, sources)
         || !audit_closed_control(function, sources) {
         return None;
     }

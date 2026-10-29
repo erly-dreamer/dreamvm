@@ -137,6 +137,40 @@ pub(crate) fn lower_canonical_run(
                 continue;
             }
         }
+        if let CanonicalRunOperation::LocalTail { label, arity, entry: target_entry } = source.operation {
+            if let Some(next) = blocks.get(target_entry as usize).copied() {
+                let helper = builder.ins().load(I64, MemFlagsData::new(), run,
+                    (offset_of!(CanonicalRunPrefix, helpers) + offset_of!(CanonicalRunHelpers, local_tail_prepare)) as i32);
+                let mut sig = object.make_signature();
+                sig.call_conv = CallConv::SystemV;
+                sig.params.extend([AbiParam::new(I64), AbiParam::new(I64), AbiParam::new(I32), AbiParam::new(I32), AbiParam::new(I32)]);
+                sig.returns.push(AbiParam::new(I32));
+                let sig = builder.import_signature(sig);
+                let label = builder.ins().iconst(I32, i64::from(label));
+                let arity = builder.ins().iconst(I32, i64::from(arity));
+                let prepare = builder.ins().call_indirect(sig, helper, &[run, code, ordinal, label, arity]);
+                let outcome = builder.inst_results(prepare)[0];
+                let ready = builder.ins().icmp_imm(IntCC::Equal, outcome, CanonicalRunOutcome::CallReady as i64);
+                let target_check = builder.create_block();
+                let escaped = builder.create_block();
+                builder.ins().brif(ready, target_check, &[], escaped, &[]);
+                builder.switch_to_block(escaped);
+                builder.ins().return_(&[outcome]);
+                builder.switch_to_block(target_check);
+                let target = offset_of!(CanonicalRunPrefix, target);
+                let target_code = builder.ins().load(I64, MemFlagsData::new(), run, (target + offset_of!(CanonicalTargetView, code)) as i32);
+                let target_ordinal = builder.ins().load(I32, MemFlagsData::new(), run, (target + offset_of!(CanonicalTargetView, ordinal)) as i32);
+                let same_code = builder.ins().icmp(IntCC::Equal, target_code, code);
+                let same_entry = builder.ins().icmp_imm(IntCC::Equal, target_ordinal, i64::from(target_entry));
+                let same_target = builder.ins().band(same_code, same_entry);
+                let handoff = builder.create_block();
+                builder.ins().brif(same_target, next, &[], handoff, &[]);
+                builder.switch_to_block(handoff);
+                let handoff_status = builder.ins().iconst(I32, CanonicalRunOutcome::Handoff as i64);
+                builder.ins().return_(&[handoff_status]);
+                continue;
+            }
+        }
         if source.operation == CanonicalRunOperation::Return {
             let helper = builder.ins().load(I64, MemFlagsData::new(), run,
                 (offset_of!(CanonicalRunPrefix, helpers) + offset_of!(CanonicalRunHelpers, return_restore)) as i32);
