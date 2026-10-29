@@ -184,7 +184,7 @@ fn process_dispatch_contains_cost_panic_and_body_failure_debits() {
 
     let mut local = ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
     let caller = local.identity_domain().mint_pid(1, 0).unwrap();
-    let mut ops = ResidentOps::bind(&mut local, None);
+    let mut ops = ResidentOps::bind(&mut local);
     let mut process = ProcessBifContext::from_resident_ops(&mut ops);
     let mut terminal = Terminal::default();
     let mut call = NativeCall::from_backend(&brand, &mut terminal);
@@ -199,7 +199,7 @@ fn process_dispatch_contains_cost_panic_and_body_failure_debits() {
 fn process_row_preserves_terminal_and_retires_mismatched_future_after_invocation() {
     let mut local = ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
     let caller = local.identity_domain().mint_pid(1, 0).unwrap();
-    let mut ops = ResidentOps::bind(&mut local, None);
+    let mut ops = ResidentOps::bind(&mut local);
     let mut process = ProcessBifContext::from_resident_ops(&mut ops);
     let brand = NativeCallBrand::new();
     let args_backend = NoArguments;
@@ -245,7 +245,7 @@ fn mismatched_apply_keeps_future_until_effect_retirement() {
     FUTURE_DROPS.with(|drops| drops.set(0));
     let mut local = ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
     let caller = local.identity_domain().mint_pid(1, 0).unwrap();
-    let mut ops = ResidentOps::bind(&mut local, None);
+    let mut ops = ResidentOps::bind(&mut local);
     let mut process = ProcessBifContext::from_resident_ops(&mut ops);
     let brand = NativeCallBrand::new();
     let args_backend = NoArguments;

@@ -467,6 +467,12 @@ impl ResidentAccess<'_> {
         if let Self::Current(lease) = self {
             return lease.begin_current_private_signal_drain(key, pending);
         }
+        #[cfg(feature = "beam")]
+        if let Self::Split { metadata, current } = self {
+            return Self::with_split_scope(metadata, current, |lease| {
+                lease.begin_current_private_signal_drain(key, pending)
+            });
+        }
         let _ = (key, pending);
         Self::no_leased_owner("private receive signal service")
     }
@@ -480,6 +486,12 @@ impl ResidentAccess<'_> {
         if let Self::Current(lease) = self {
             return lease.begin_current_inbox_fetch(key, kind);
         }
+        #[cfg(feature = "beam")]
+        if let Self::Split { metadata, current } = self {
+            return Self::with_split_scope(metadata, current, |lease| {
+                lease.begin_current_inbox_fetch(key, kind)
+            });
+        }
         let _ = (key, kind);
         Self::no_leased_owner("an instruction inbox fetch")
     }
@@ -491,6 +503,12 @@ impl ResidentAccess<'_> {
         #[cfg(feature = "beam")]
         if let Self::Current(lease) = self {
             return lease.acknowledge_current_inbox_fetch(kind);
+        }
+        #[cfg(feature = "beam")]
+        if let Self::Split { metadata, current } = self {
+            return Self::with_split_scope(metadata, current, |lease| {
+                lease.acknowledge_current_inbox_fetch(kind)
+            });
         }
         let _ = kind;
         false

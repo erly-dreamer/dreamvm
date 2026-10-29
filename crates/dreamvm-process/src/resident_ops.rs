@@ -981,17 +981,14 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         }
     }
 
-    /// Bind the current process table for one interpreter or test call.
-    ///
-    /// Runtime callers provide `current`; constructed interpreter tests may
-    /// omit it and use the explicit caller pid carried by each BIF dispatch.
+    /// Bind an unleased process table for one interpreter or test call.
+    /// Operations use their explicit target pid to find a resident.
     #[doc(hidden)]
     #[must_use]
-    pub fn bind(table: &'a mut ProcessTable, current: Option<&'a CurrentResident<'a>>) -> Self {
-        Self::validate_current(table, current);
+    pub fn bind(table: &'a mut ProcessTable) -> Self {
         Self {
             backend: table,
-            current,
+            current: None,
 
             current_heap: None,
             native_mailbox_detach_retirement: None,

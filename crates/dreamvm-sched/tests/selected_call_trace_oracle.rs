@@ -581,7 +581,7 @@ fn assert_foreign_pid_is_rejected_before_reference_or_effect() {
     let mut terminal = TraceDeliveredRecordingCall::default();
     let before = dreamvm_term::next_ref_counter();
     let (outcome, effect) = {
-        let mut ops = ResidentOps::bind(&mut local, None);
+        let mut ops = ResidentOps::bind(&mut local);
         let mut process = ProcessBifContext::from_resident_ops(&mut ops);
         let outcome = {
             let mut call = NativeCall::from_backend(&brand, &mut terminal);
