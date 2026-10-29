@@ -1,5 +1,84 @@
 # dreamvm-interp rejected performance changes
 
+## Borrowed native-debit retirement transport
+
+- **Idea:** Keep the optional consumed native debit local to `run_slot`,
+  construct it under an explicit native-state guard, and lend it to
+  `finish_original_instruction`. Only the existing qualified prebody restore
+  arms take it; explicitly drop the remaining record before caller-side hint
+  or result processing. The transaction caller lends an empty option.
+- **Verdict:** `slower` on ring; removed despite request and ETF improvements.
+  Ordinary release assembly removes both unconditional 184-byte transports
+  from the absent-native-state path. That mechanical result does not justify
+  the reproduced ring CPU regression or explain its cause. Do not repeat this
+  producer/settlement transport experiment without new attribution.
+- **Evidence:** Measured 2026-10-29 with ordinary Rust 1.95.0 release builds,
+  pinned OTP 29.0.5 and identical original fixtures. The parent runtime matches
+  the selected pre-experiment code; the candidate contains only the borrowed
+  native-debit code change and documentation corrections. Neither executable
+  enables test observation or diagnostic compiler flags. Five A/A and five
+  interleaved A/B pairs per row use `perf-fixed-compare.py`, one pinned CPU,
+  a fixed governor, complete expected stdout/exit checks, whole-child CPU and
+  hardware counters. Values are medians and ratios of medians.
+
+  | Workload | Parent CPU ms | Candidate CPU ms | CPU change | Instruction change |
+  | --- | ---: | ---: | ---: | ---: |
+  | Ring, 1000 processes and 750K hops | 3,334.143 | 3,367.572 | +1.003% | -0.702% |
+  | Gen_server, 300K requests | 13,874.493 | 13,457.750 | -3.004% | -0.692% |
+  | ETF, 500 | 4,557.652 | 4,513.949 | -0.959% | -0.002% |
+  | External call, 100M | 1,071.833 | 1,080.414 | +0.801% | -0.022% |
+  | Append BIF, 200M | 908.239 | 908.848 | +0.067% | -0.001% |
+
+  The initial ring ranges separate, but its A/A control contains an outlier.
+  An independent fifteen-pair A/A and A/B repeat uses the same frozen binaries.
+  Ring CPU medians are 3,343.589 ms and 3,386.280 ms (+1.277%); fourteen of
+  fifteen pairs are slower. CPU ranges overlap narrowly
+  (3,323.171-3,378.638 versus 3,372.910-3,421.966 ms), while instructions fall
+  0.704% with separated ranges. Repeat A/A CPU ranges overlap and medians
+  differ by -0.414%; A/B sibling activity remains below 0.875%. This reinforces
+  the adverse ring direction without claiming disjoint repeat CPU ranges.
+
+  All five request and ETF pairs improve with separated CPU ranges. External
+  and append CPU ranges overlap; neither establishes a change. All command
+  peak RSS ranges overlap, so this is not a density result. This comparison
+  establishes no original pre-C1/C3 recovery or whole-basket benefit.
+
+  The parent CLI SHA-256 is
+  `dcb11cb98f636199c2a5e06082de44f3b930f551326400929b5fd3cebb53b359`;
+  the candidate CLI SHA-256 is
+  `6e1c4bf5826fee50cbf6125f9bd3daf4b4a70597ea884f1ac1a50feecb8c35ec`.
+  Both source variants remain in Git history under the native-debit transport
+  and guarded-construction commits. Raw captures remain external.
+- **Source:** The existing debit capture and restore implementations stay
+  unchanged. The candidate changes their transport:
+
+  ```rust
+  let mut consumed_native_debit = None;
+  if native_state_published {
+      consumed_native_debit = Some(consume_native_instruction_debit(...));
+  }
+  let outcome = dispatch_instr(...);
+  let settled = finish_original_instruction(..., &mut consumed_native_debit);
+  drop(consumed_native_debit);
+  // Only the two existing restore arms use slot.take().is_none_or(restore).
+  ```
+
+  Replay from the recorded source variants with
+  `cargo build --release --locked -p dreamvm-cli`, freezing each executable
+  outside the repository. Use the
+  [original ring and request replay](../runs/scoped-transaction-2026-10-28.md#replay)
+  with `--reps 5`; use `--reps 15` for the independent ring repeat. The
+  [completed-result comparison](../runs/completed-slot-results-2026-10-28.md)
+  names the ETF and external/append consumers; retain their original inputs
+  listed above. Default and term-control prebody tests, native lifetime and
+  reduction controls, transaction-feature compilation, the OTP tracing/profile
+  differential, strict lint and both source reviews pass. The rejection is a
+  performance decision, not a reported correctness failure.
+- **Reopen when:** Attribution explains the ring regression and a simpler
+  complete transport cut preserves ordinary runtime performance through the
+  original workloads. Lower instructions or absence of copies alone is not
+  sufficient. Keep the existing capture guard and owned settlement path.
+
 ## One-limb ETS counter digit extraction
 
 - **Idea:** In `selected_ets_counter.rs::stage_integer`, replace the per-bit

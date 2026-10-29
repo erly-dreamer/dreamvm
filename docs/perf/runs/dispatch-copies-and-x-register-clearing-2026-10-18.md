@@ -34,6 +34,17 @@ median `cycles:u` of the `element/2` probe fell from 8.74G to 8.48G (-3.0%) and
 of the remote-call probe from 10.32G to 9.99G (-3.2%). The `memmove` share of
 the steady `element/2` profile fell from about 20% to about 11.6%.
 
+### Later ordinary-release qualification
+
+The capture guard does not eliminate every aggregate transport in later
+ordinary release code: the absent option still moves before and after opcode
+dispatch. A subsequent
+[borrowed transport experiment](../rejected/dreamvm-interp.md#borrowed-native-debit-retirement-transport)
+removes both moves, but is rejected after an independent larger ring repeat
+reproduces higher CPU despite fewer instructions. The historical test-profile
+results above remain scoped to their original product and probes. Keep the
+capture guard; do not infer a current whole-runtime gain from copy removal.
+
 ### Remaining copies
 
 The rest of the `memmove` time is the same shape: large `Result` values moved

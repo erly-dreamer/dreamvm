@@ -22,6 +22,12 @@ The earlier default-off [ABI 3.5 transaction checkpoint](runs/scoped-transaction
 remains unpromoted. The adjacent projection and compact-boundary experiments
 are also rejected. Their dated report retains distinct sources and methods.
 
+The subsequent [borrowed native-debit transport](rejected/dreamvm-interp.md#borrowed-native-debit-retirement-transport)
+is also removed. Request and ETF CPU improve in the initial screen, but a
+fifteen-pair ring repeat has fourteen slower pairs and +1.277% median CPU,
+despite lower instructions. The result is mixed, with an unexplained ring
+regression; it does not replace selected-product standing below.
+
 ## Latest focused comparison
 
 The [completed scheduler result comparison](runs/completed-slot-results-2026-10-28.md)
