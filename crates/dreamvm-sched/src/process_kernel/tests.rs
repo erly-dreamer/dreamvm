@@ -1360,17 +1360,27 @@ fn accepted_seated_send_panic_keeps_one_message_and_wakes_receiver() {
             let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
             let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
                 "selected_send_destinations",
-            )).unwrap();
-            let module = dreamvm_ir::lower(&beam, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();
+            ))
+            .unwrap();
+            let module = dreamvm_ir::lower(
+                &beam,
+                scheduler.arc_environment().bifs.bif_table.as_ref(),
+            )
+            .unwrap();
             let module = scheduler.activate_portable_module(Arc::new(module)).unwrap();
             let entry = crate::EntryPoint {
                 function: scheduler.atom_table().intern("receive_one").unwrap(),
                 args: Vec::new(),
             };
-            let receiver = scheduler.spawn_activated_module(Arc::clone(&module), entry, SpawnOpts::default());
+            let receiver = scheduler.spawn_activated_module(
+                Arc::clone(&module),
+                entry,
+                SpawnOpts::default(),
+            );
             let mut waiting = false;
             for _ in 0..32 {
-                if matches!(scheduler.run_one(), crate::RunResult::Waiting(ref pid) if pid == &receiver) {
+                if matches!(scheduler.run_one(), crate::RunResult::Waiting(ref pid) if pid == &receiver)
+                {
                     waiting = true;
                     break;
                 }
@@ -1378,33 +1388,73 @@ fn accepted_seated_send_panic_keeps_one_message_and_wakes_receiver() {
             assert!(waiting, "the receiver must be parked before publication");
             let sender = scheduler.spawn_activated_module(
                 module,
-                crate::EntryPoint { function: scheduler.atom_table().intern("receive_one").unwrap(), args: Vec::new() },
+                crate::EntryPoint {
+                    function: scheduler.atom_table().intern("receive_one").unwrap(),
+                    args: Vec::new(),
+                },
                 SpawnOpts::default(),
             );
             let address = scheduler.kernel.residents.observe(&sender).unwrap().unwrap();
             let limit = std::sync::atomic::AtomicU64::new(0);
-            let driven = scheduler.kernel.drive_selected_beam(
-                None, usize::MAX, Some((&sender, address)), false, &Cell::new(true), &limit, None,
-                |scope| {
-                    let (_, mut source, mut resident) = scope.into_parts();
-                    let message = source.nil();
-                    let route = resident.context.state.prepare_resident_delivery_route(&receiver).unwrap().unwrap();
-                    let mut containment = resident.prepare_running_process_bif_postpublication_containment().unwrap();
-                    let mut debit = None;
-                    super::send::panic_after_next_direct_send_publication();
-                    assert!(resident.try_running_same_owner_send_copy(
-                        &mut containment, &mut source, route, false, message, &mut debit,
-                    ).is_err(), "accepted send cannot return for replay");
-                    assert!(containment.terminal.holder_drop_panic.is_some());
-                    assert!(debit.is_some());
-                    resident.context.residents.with_stopped_peer_terms(&receiver, |process, _, _, _| {
-                        assert_eq!(process.inbox.message_len(), 1);
-                    }).unwrap().unwrap();
-                },
-                |_, _, _| {},
-            ).unwrap().unwrap();
+            let driven = scheduler
+                .kernel
+                .drive_selected_beam(
+                    None,
+                    usize::MAX,
+                    Some((&sender, address)),
+                    false,
+                    &Cell::new(true),
+                    &limit,
+                    None,
+                    |scope| {
+                        let (_, mut source, mut resident) = scope.into_parts();
+                        let message = source.nil();
+                        let route = resident
+                            .context
+                            .state
+                            .prepare_resident_delivery_route(&receiver)
+                            .unwrap()
+                            .unwrap();
+                        let mut containment = resident
+                            .prepare_running_process_bif_postpublication_containment()
+                            .unwrap();
+                        let mut debit = None;
+                        super::send::panic_after_next_direct_send_publication();
+                        assert!(
+                            resident
+                                .try_running_same_owner_send_copy(
+                                    &mut containment,
+                                    &mut source,
+                                    route,
+                                    false,
+                                    message,
+                                    &mut debit,
+                                )
+                                .is_err(),
+                            "accepted send cannot return for replay"
+                        );
+                        assert!(containment.terminal.holder_drop_panic.is_some());
+                        assert!(debit.is_some());
+                        resident
+                            .context
+                            .residents
+                            .with_stopped_peer_terms(&receiver, |process, _, _, _| {
+                                assert_eq!(process.inbox.message_len(), 1);
+                            })
+                            .unwrap()
+                            .unwrap();
+                    },
+                    |_, _, _| {},
+                )
+                .unwrap()
+                .unwrap();
             assert!(driven.prepared_terminal.is_none());
-            assert!(scheduler.kernel.residents.has_pending(PendingResidentKind::Action));
+            assert!(
+                scheduler
+                    .kernel
+                    .residents
+                    .has_pending(PendingResidentKind::Action)
+            );
             let mut received = false;
             for _ in 0..128 {
                 match scheduler.run_one() {
@@ -1413,12 +1463,17 @@ fn accepted_seated_send_panic_keeps_one_message_and_wakes_receiver() {
                         received = true;
                         break;
                     }
-                    crate::RunResult::Exception(pid, error) if pid == receiver => panic!("receiver failed: {error:?}"),
+                    crate::RunResult::Exception(pid, error) if pid == receiver => {
+                        panic!("receiver failed: {error:?}");
+                    }
                     _ => {}
                 }
             }
             assert!(received, "the original Action wakes the parked receiver");
-        }).unwrap().join().unwrap();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[cfg(feature = "beam")]
