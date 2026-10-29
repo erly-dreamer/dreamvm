@@ -479,17 +479,20 @@ struct AdmissionIdentity {
     integer_head: Option<(usize, u32)>,
     #[cfg(any(
         feature = "scoped-term-control-jit",
-        feature = "scoped-transaction-jit"
+        feature = "scoped-transaction-jit",
+        feature = "canonical-run-jit"
     ))]
     canonical: Option<ArtifactKeyDigest>,
     #[cfg(any(
         feature = "scoped-term-control-jit",
-        feature = "scoped-transaction-jit"
+        feature = "scoped-transaction-jit",
+        feature = "canonical-run-jit"
     ))]
     term_head: Option<(usize, u32)>,
     #[cfg(any(
         feature = "scoped-term-control-jit",
-        feature = "scoped-transaction-jit"
+        feature = "scoped-transaction-jit",
+        feature = "canonical-run-jit"
     ))]
     product: Option<dreamvm_native_code::NativeExecutionProduct>,
 }
@@ -506,17 +509,20 @@ impl AdmissionIdentity {
             integer_head: None,
             #[cfg(any(
                 feature = "scoped-term-control-jit",
-                feature = "scoped-transaction-jit"
+                feature = "scoped-transaction-jit",
+                feature = "canonical-run-jit"
             ))]
             canonical: None,
             #[cfg(any(
                 feature = "scoped-term-control-jit",
-                feature = "scoped-transaction-jit"
+                feature = "scoped-transaction-jit",
+                feature = "canonical-run-jit"
             ))]
             term_head: None,
             #[cfg(any(
                 feature = "scoped-term-control-jit",
-                feature = "scoped-transaction-jit"
+                feature = "scoped-transaction-jit",
+                feature = "canonical-run-jit"
             ))]
             product: None,
         }
@@ -620,7 +626,8 @@ enum ColdEntryPolicy {
 struct ColdEntryObservation {
     #[cfg(any(
         feature = "scoped-term-control-jit",
-        feature = "scoped-transaction-jit"
+        feature = "scoped-transaction-jit",
+        feature = "canonical-run-jit"
     ))]
     product: dreamvm_native_code::NativeExecutionProduct,
     generation: dreamvm_code_server::CallableGenerationObserver,
@@ -635,14 +642,16 @@ impl ColdEntryObservation {
     fn product(&self) -> dreamvm_native_code::NativeExecutionProduct {
         #[cfg(any(
             feature = "scoped-term-control-jit",
-            feature = "scoped-transaction-jit"
+            feature = "scoped-transaction-jit",
+            feature = "canonical-run-jit"
         ))]
         {
             self.product
         }
         #[cfg(not(any(
             feature = "scoped-term-control-jit",
-            feature = "scoped-transaction-jit"
+            feature = "scoped-transaction-jit",
+            feature = "canonical-run-jit"
         )))]
         {
             crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT
@@ -1109,7 +1118,8 @@ struct StoreState {
     artifact_index: HashMap<ArtifactKeyDigest, usize>,
     #[cfg(any(
         feature = "scoped-term-control-jit",
-        feature = "scoped-transaction-jit"
+        feature = "scoped-transaction-jit",
+        feature = "canonical-run-jit"
     ))]
     occupied_term_entries: usize,
     initial_source_index_capacity: usize,
@@ -1178,7 +1188,8 @@ impl StoreState {
             artifact_index,
             #[cfg(any(
                 feature = "scoped-term-control-jit",
-                feature = "scoped-transaction-jit"
+                feature = "scoped-transaction-jit",
+                feature = "canonical-run-jit"
             ))]
             occupied_term_entries: 0,
             initial_source_index_capacity,
@@ -1272,7 +1283,8 @@ impl StoreState {
 
     #[cfg(any(
         feature = "scoped-term-control-jit",
-        feature = "scoped-transaction-jit"
+        feature = "scoped-transaction-jit",
+        feature = "canonical-run-jit"
     ))]
     fn find_product_head(
         &self,
@@ -1359,7 +1371,8 @@ impl StoreState {
             .expect("indexed entry slot remains populated");
         #[cfg(any(
             feature = "scoped-term-control-jit",
-            feature = "scoped-transaction-jit"
+            feature = "scoped-transaction-jit",
+            feature = "canonical-run-jit"
         ))]
         if entry.identity.term_head.is_some() {
             self.occupied_term_entries = self
@@ -1470,7 +1483,8 @@ impl StoreState {
         });
         #[cfg(any(
             feature = "scoped-term-control-jit",
-            feature = "scoped-transaction-jit"
+            feature = "scoped-transaction-jit",
+            feature = "canonical-run-jit"
         ))]
         if identity.term_head.is_some() {
             self.occupied_term_entries = self
@@ -1566,7 +1580,8 @@ impl StoreState {
         }
         #[cfg(any(
             feature = "scoped-term-control-jit",
-            feature = "scoped-transaction-jit"
+            feature = "scoped-transaction-jit",
+            feature = "canonical-run-jit"
         ))]
         if self
             .entry(index)
@@ -1780,12 +1795,14 @@ impl StoreState {
     fn finish_close(&mut self) {
         #[cfg(any(
             feature = "scoped-term-control-jit",
-            feature = "scoped-transaction-jit"
+            feature = "scoped-transaction-jit",
+            feature = "canonical-run-jit"
         ))]
         let term_entries_drained = self.occupied_term_entries == 0;
         #[cfg(not(any(
             feature = "scoped-term-control-jit",
-            feature = "scoped-transaction-jit"
+            feature = "scoped-transaction-jit",
+            feature = "canonical-run-jit"
         )))]
         let term_entries_drained = true;
         if self.lifecycle == ServiceLifecycle::Closing
@@ -2948,7 +2965,8 @@ impl NativeCodeService {
             let source_status = if pending {
                 #[cfg(any(
                     feature = "scoped-term-control-jit",
-                    feature = "scoped-transaction-jit"
+                    feature = "scoped-transaction-jit",
+                    feature = "canonical-run-jit"
                 ))]
                 let source_slot = match product {
                     crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT => {
@@ -2976,7 +2994,8 @@ impl NativeCodeService {
                 };
                 #[cfg(not(any(
                     feature = "scoped-term-control-jit",
-                    feature = "scoped-transaction-jit"
+                    feature = "scoped-transaction-jit",
+                    feature = "canonical-run-jit"
                 )))]
                 let source_slot = state
                     .find_integer_head(source, entry_ip, arity)
@@ -3021,7 +3040,8 @@ impl NativeCodeService {
         state.cold_entries[insertion] = Some(ColdEntryObservation {
             #[cfg(any(
                 feature = "scoped-term-control-jit",
-                feature = "scoped-transaction-jit"
+                feature = "scoped-transaction-jit",
+                feature = "canonical-run-jit"
             ))]
             product,
             generation: callable.observe(),
@@ -3358,7 +3378,7 @@ impl NativeCodeService {
             if state.lifecycle != ServiceLifecycle::Open {
                 return Err(Error::Closed);
             }
-            #[cfg(any(feature = "scoped-term-control-jit", feature = "scoped-transaction-jit"))]
+            #[cfg(any(feature = "scoped-term-control-jit", feature = "scoped-transaction-jit", feature = "canonical-run-jit"))]
             let index = match product {
                 Some(product) => {
                     if product
@@ -3395,7 +3415,8 @@ impl NativeCodeService {
             .ok_or(Error::Unavailable)?;
             #[cfg(not(any(
                 feature = "scoped-term-control-jit",
-                feature = "scoped-transaction-jit"
+                feature = "scoped-transaction-jit",
+                feature = "canonical-run-jit"
             )))]
             let index = {
                 let _ = product;
