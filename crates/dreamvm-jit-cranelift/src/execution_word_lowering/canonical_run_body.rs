@@ -94,236 +94,233 @@ pub(crate) fn lower_canonical_run(
             destination,
             live,
         } = source.operation
-        {
-            if let Some(next) = source
+            && let Some(next) = source
                 .successor
                 .filter(|_| source.debit == 0)
                 .and_then(|next| blocks.get(next as usize).copied())
-            {
-                let mut encoded = [0u32; 2];
-                let mut kinds = 0u32;
-                for (index, input) in inputs.into_iter().enumerate() {
-                    match input {
-                        TransactionScalarInput::Register(Register::X(reg)) => {
-                            encoded[index] = u32::from(reg)
-                        }
-                        TransactionScalarInput::Register(Register::Y(reg)) => {
-                            encoded[index] = (1 << 31) | u32::from(reg)
-                        }
-                        TransactionScalarInput::Small(value) => {
-                            kinds |= 1 << index;
-                            let value = builder.ins().iconst(I64, value);
-                            builder.ins().store(
-                                MemFlagsData::new(),
-                                value,
-                                run,
-                                (offset_of!(CanonicalRunPrefix, scalar_inputs) + index * 8) as i32,
-                            );
-                        }
+        {
+            let mut encoded = [0u32; 2];
+            let mut kinds = 0u32;
+            for (index, input) in inputs.into_iter().enumerate() {
+                match input {
+                    TransactionScalarInput::Register(Register::X(reg)) => {
+                        encoded[index] = u32::from(reg)
+                    }
+                    TransactionScalarInput::Register(Register::Y(reg)) => {
+                        encoded[index] = (1 << 31) | u32::from(reg)
+                    }
+                    TransactionScalarInput::Small(value) => {
+                        kinds |= 1 << index;
+                        let value = builder.ins().iconst(I64, value);
+                        builder.ins().store(
+                            MemFlagsData::new(),
+                            value,
+                            run,
+                            (offset_of!(CanonicalRunPrefix, scalar_inputs) + index * 8) as i32,
+                        );
                     }
                 }
-                let helper = builder.ins().load(
-                    I64,
-                    MemFlagsData::new(),
-                    run,
-                    (offset_of!(CanonicalRunPrefix, helpers)
-                        + offset_of!(CanonicalRunHelpers, scalar_prepare))
-                        as i32,
-                );
-                let mut sig = object.make_signature();
-                sig.call_conv = CallConv::SystemV;
-                sig.params.extend([
-                    AbiParam::new(I64),
-                    AbiParam::new(I64),
-                    AbiParam::new(I32),
-                    AbiParam::new(I32),
-                    AbiParam::new(I32),
-                    AbiParam::new(I32),
-                ]);
-                sig.returns.push(AbiParam::new(I32));
-                let sig = builder.import_signature(sig);
-                let left_arg = builder.ins().iconst(I32, i64::from(encoded[0]));
-                let right_arg = builder.ins().iconst(I32, i64::from(encoded[1]));
-                let kinds = builder.ins().iconst(I32, i64::from(kinds));
-                let call = builder.ins().call_indirect(
-                    sig,
-                    helper,
-                    &[run, code, ordinal, left_arg, right_arg, kinds],
-                );
-                let outcome = builder.inst_results(call)[0];
-                let ready = builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    outcome,
-                    CanonicalRunOutcome::Continue as i64,
-                );
-                let calculate = builder.create_block();
-                let refused = builder.create_block();
-                builder.ins().brif(ready, calculate, &[], refused, &[]);
-                builder.switch_to_block(refused);
-                builder.ins().return_(&[outcome]);
-                builder.switch_to_block(calculate);
-                let left = builder.ins().load(
-                    I64,
-                    MemFlagsData::new(),
-                    run,
-                    offset_of!(CanonicalRunPrefix, scalar_inputs) as i32,
-                );
-                let right = builder.ins().load(
-                    I64,
-                    MemFlagsData::new(),
-                    run,
-                    (offset_of!(CanonicalRunPrefix, scalar_inputs) + 8) as i32,
-                );
-                let value = match operator {
-                    ScalarOp::Add => builder.ins().iadd(left, right),
-                    ScalarOp::Subtract => builder.ins().isub(left, right),
-                    ScalarOp::Multiply => builder.ins().imul(left, right),
-                    ScalarOp::BitAnd => builder.ins().band(left, right),
-                    ScalarOp::BitOr => builder.ins().bor(left, right),
-                    ScalarOp::BitXor => builder.ins().bxor(left, right),
-                    ScalarOp::Divide | ScalarOp::Remainder => {
-                        unreachable!("source qualification excludes division")
-                    }
-                };
-                let biased = builder
-                    .ins()
-                    .iadd_imm(value, -dreamvm_term::fixnum::FIXNUM_MIN);
-                let mut fits = builder.ins().icmp_imm(
-                    IntCC::UnsignedLessThanOrEqual,
-                    biased,
-                    dreamvm_term::fixnum::FIXNUM_MAX - dreamvm_term::fixnum::FIXNUM_MIN,
-                );
-                if operator == ScalarOp::Multiply {
-                    let high = builder.ins().smulhi(left, right);
-                    let sign = builder.ins().sshr_imm(value, 63);
-                    let wide_fits = builder.ins().icmp(IntCC::Equal, high, sign);
-                    fits = builder.ins().band(fits, wide_fits);
-                }
-                let publish = builder.create_block();
-                let overflow = builder.create_block();
-                builder.ins().brif(fits, publish, &[], overflow, &[]);
-                builder.switch_to_block(overflow);
-                let before = builder
-                    .ins()
-                    .iconst(I32, CanonicalRunOutcome::BeforeSource as i64);
-                builder.ins().return_(&[before]);
-                builder.switch_to_block(publish);
-                builder.ins().store(
-                    MemFlagsData::new(),
-                    value,
-                    run,
-                    offset_of!(CanonicalRunPrefix, scalar_result) as i32,
-                );
-                let helper = builder.ins().load(
-                    I64,
-                    MemFlagsData::new(),
-                    run,
-                    (offset_of!(CanonicalRunPrefix, helpers)
-                        + offset_of!(CanonicalRunHelpers, scalar_publish))
-                        as i32,
-                );
-                let mut sig = object.make_signature();
-                sig.call_conv = CallConv::SystemV;
-                sig.params.extend([
-                    AbiParam::new(I64),
-                    AbiParam::new(I64),
-                    AbiParam::new(I32),
-                    AbiParam::new(I32),
-                    AbiParam::new(I32),
-                ]);
-                sig.returns.push(AbiParam::new(I32));
-                let sig = builder.import_signature(sig);
-                let dst = builder.ins().iconst(I32, i64::from(destination));
-                let live = builder.ins().iconst(I32, i64::from(live));
-                let call =
-                    builder
-                        .ins()
-                        .call_indirect(sig, helper, &[run, code, ordinal, dst, live]);
-                let outcome = builder.inst_results(call)[0];
-                let completed = builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    outcome,
-                    CanonicalRunOutcome::Continue as i64,
-                );
-                let escaped = builder.create_block();
-                builder.ins().brif(completed, next, &[], escaped, &[]);
-                builder.switch_to_block(escaped);
-                builder.ins().return_(&[outcome]);
-                continue;
             }
+            let helper = builder.ins().load(
+                I64,
+                MemFlagsData::new(),
+                run,
+                (offset_of!(CanonicalRunPrefix, helpers)
+                    + offset_of!(CanonicalRunHelpers, scalar_prepare))
+                    as i32,
+            );
+            let mut sig = object.make_signature();
+            sig.call_conv = CallConv::SystemV;
+            sig.params.extend([
+                AbiParam::new(I64),
+                AbiParam::new(I64),
+                AbiParam::new(I32),
+                AbiParam::new(I32),
+                AbiParam::new(I32),
+                AbiParam::new(I32),
+            ]);
+            sig.returns.push(AbiParam::new(I32));
+            let sig = builder.import_signature(sig);
+            let left_arg = builder.ins().iconst(I32, i64::from(encoded[0]));
+            let right_arg = builder.ins().iconst(I32, i64::from(encoded[1]));
+            let kinds = builder.ins().iconst(I32, i64::from(kinds));
+            let call = builder.ins().call_indirect(
+                sig,
+                helper,
+                &[run, code, ordinal, left_arg, right_arg, kinds],
+            );
+            let outcome = builder.inst_results(call)[0];
+            let ready = builder.ins().icmp_imm(
+                IntCC::Equal,
+                outcome,
+                CanonicalRunOutcome::Continue as i64,
+            );
+            let calculate = builder.create_block();
+            let refused = builder.create_block();
+            builder.ins().brif(ready, calculate, &[], refused, &[]);
+            builder.switch_to_block(refused);
+            builder.ins().return_(&[outcome]);
+            builder.switch_to_block(calculate);
+            let left = builder.ins().load(
+                I64,
+                MemFlagsData::new(),
+                run,
+                offset_of!(CanonicalRunPrefix, scalar_inputs) as i32,
+            );
+            let right = builder.ins().load(
+                I64,
+                MemFlagsData::new(),
+                run,
+                (offset_of!(CanonicalRunPrefix, scalar_inputs) + 8) as i32,
+            );
+            let value = match operator {
+                ScalarOp::Add => builder.ins().iadd(left, right),
+                ScalarOp::Subtract => builder.ins().isub(left, right),
+                ScalarOp::Multiply => builder.ins().imul(left, right),
+                ScalarOp::BitAnd => builder.ins().band(left, right),
+                ScalarOp::BitOr => builder.ins().bor(left, right),
+                ScalarOp::BitXor => builder.ins().bxor(left, right),
+                ScalarOp::Divide | ScalarOp::Remainder => {
+                    unreachable!("source qualification excludes division")
+                }
+            };
+            let biased = builder
+                .ins()
+                .iadd_imm(value, -dreamvm_term::fixnum::FIXNUM_MIN);
+            let mut fits = builder.ins().icmp_imm(
+                IntCC::UnsignedLessThanOrEqual,
+                biased,
+                dreamvm_term::fixnum::FIXNUM_MAX - dreamvm_term::fixnum::FIXNUM_MIN,
+            );
+            if operator == ScalarOp::Multiply {
+                let high = builder.ins().smulhi(left, right);
+                let sign = builder.ins().sshr_imm(value, 63);
+                let wide_fits = builder.ins().icmp(IntCC::Equal, high, sign);
+                fits = builder.ins().band(fits, wide_fits);
+            }
+            let publish = builder.create_block();
+            let overflow = builder.create_block();
+            builder.ins().brif(fits, publish, &[], overflow, &[]);
+            builder.switch_to_block(overflow);
+            let before = builder
+                .ins()
+                .iconst(I32, CanonicalRunOutcome::BeforeSource as i64);
+            builder.ins().return_(&[before]);
+            builder.switch_to_block(publish);
+            builder.ins().store(
+                MemFlagsData::new(),
+                value,
+                run,
+                offset_of!(CanonicalRunPrefix, scalar_result) as i32,
+            );
+            let helper = builder.ins().load(
+                I64,
+                MemFlagsData::new(),
+                run,
+                (offset_of!(CanonicalRunPrefix, helpers)
+                    + offset_of!(CanonicalRunHelpers, scalar_publish))
+                    as i32,
+            );
+            let mut sig = object.make_signature();
+            sig.call_conv = CallConv::SystemV;
+            sig.params.extend([
+                AbiParam::new(I64),
+                AbiParam::new(I64),
+                AbiParam::new(I32),
+                AbiParam::new(I32),
+                AbiParam::new(I32),
+            ]);
+            sig.returns.push(AbiParam::new(I32));
+            let sig = builder.import_signature(sig);
+            let dst = builder.ins().iconst(I32, i64::from(destination));
+            let live = builder.ins().iconst(I32, i64::from(live));
+            let call =
+                builder
+                    .ins()
+                    .call_indirect(sig, helper, &[run, code, ordinal, dst, live]);
+            let outcome = builder.inst_results(call)[0];
+            let completed = builder.ins().icmp_imm(
+                IntCC::Equal,
+                outcome,
+                CanonicalRunOutcome::Continue as i64,
+            );
+            let escaped = builder.create_block();
+            builder.ins().brif(completed, next, &[], escaped, &[]);
+            builder.switch_to_block(escaped);
+            builder.ins().return_(&[outcome]);
+            continue;
         }
         if let CanonicalRunOperation::LocalTail {
             label,
             arity,
             entry: target_entry,
         } = source.operation
+            && let Some(next) = blocks.get(target_entry as usize).copied()
         {
-            if let Some(next) = blocks.get(target_entry as usize).copied() {
-                let helper = builder.ins().load(
-                    I64,
-                    MemFlagsData::new(),
-                    run,
-                    (offset_of!(CanonicalRunPrefix, helpers)
-                        + offset_of!(CanonicalRunHelpers, local_tail_prepare))
-                        as i32,
-                );
-                let mut sig = object.make_signature();
-                sig.call_conv = CallConv::SystemV;
-                sig.params.extend([
-                    AbiParam::new(I64),
-                    AbiParam::new(I64),
-                    AbiParam::new(I32),
-                    AbiParam::new(I32),
-                    AbiParam::new(I32),
-                ]);
-                sig.returns.push(AbiParam::new(I32));
-                let sig = builder.import_signature(sig);
-                let label = builder.ins().iconst(I32, i64::from(label));
-                let arity = builder.ins().iconst(I32, i64::from(arity));
-                let prepare =
-                    builder
-                        .ins()
-                        .call_indirect(sig, helper, &[run, code, ordinal, label, arity]);
-                let outcome = builder.inst_results(prepare)[0];
-                let ready = builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    outcome,
-                    CanonicalRunOutcome::TailReady as i64,
-                );
-                let target_check = builder.create_block();
-                let escaped = builder.create_block();
-                builder.ins().brif(ready, target_check, &[], escaped, &[]);
-                builder.switch_to_block(escaped);
-                builder.ins().return_(&[outcome]);
-                builder.switch_to_block(target_check);
-                let target = offset_of!(CanonicalRunPrefix, target);
-                let target_code = builder.ins().load(
-                    I64,
-                    MemFlagsData::new(),
-                    run,
-                    (target + offset_of!(CanonicalTargetView, code)) as i32,
-                );
-                let target_ordinal = builder.ins().load(
-                    I32,
-                    MemFlagsData::new(),
-                    run,
-                    (target + offset_of!(CanonicalTargetView, ordinal)) as i32,
-                );
-                let same_code = builder.ins().icmp(IntCC::Equal, target_code, code);
-                let same_entry =
-                    builder
-                        .ins()
-                        .icmp_imm(IntCC::Equal, target_ordinal, i64::from(target_entry));
-                let same_target = builder.ins().band(same_code, same_entry);
-                let handoff = builder.create_block();
-                builder.ins().brif(same_target, next, &[], handoff, &[]);
-                builder.switch_to_block(handoff);
-                let tail_ready = builder
+            let helper = builder.ins().load(
+                I64,
+                MemFlagsData::new(),
+                run,
+                (offset_of!(CanonicalRunPrefix, helpers)
+                    + offset_of!(CanonicalRunHelpers, local_tail_prepare))
+                    as i32,
+            );
+            let mut sig = object.make_signature();
+            sig.call_conv = CallConv::SystemV;
+            sig.params.extend([
+                AbiParam::new(I64),
+                AbiParam::new(I64),
+                AbiParam::new(I32),
+                AbiParam::new(I32),
+                AbiParam::new(I32),
+            ]);
+            sig.returns.push(AbiParam::new(I32));
+            let sig = builder.import_signature(sig);
+            let label = builder.ins().iconst(I32, i64::from(label));
+            let arity = builder.ins().iconst(I32, i64::from(arity));
+            let prepare =
+                builder
                     .ins()
-                    .iconst(I32, CanonicalRunOutcome::TailReady as i64);
-                builder.ins().return_(&[tail_ready]);
-                continue;
-            }
+                    .call_indirect(sig, helper, &[run, code, ordinal, label, arity]);
+            let outcome = builder.inst_results(prepare)[0];
+            let ready = builder.ins().icmp_imm(
+                IntCC::Equal,
+                outcome,
+                CanonicalRunOutcome::TailReady as i64,
+            );
+            let target_check = builder.create_block();
+            let escaped = builder.create_block();
+            builder.ins().brif(ready, target_check, &[], escaped, &[]);
+            builder.switch_to_block(escaped);
+            builder.ins().return_(&[outcome]);
+            builder.switch_to_block(target_check);
+            let target = offset_of!(CanonicalRunPrefix, target);
+            let target_code = builder.ins().load(
+                I64,
+                MemFlagsData::new(),
+                run,
+                (target + offset_of!(CanonicalTargetView, code)) as i32,
+            );
+            let target_ordinal = builder.ins().load(
+                I32,
+                MemFlagsData::new(),
+                run,
+                (target + offset_of!(CanonicalTargetView, ordinal)) as i32,
+            );
+            let same_code = builder.ins().icmp(IntCC::Equal, target_code, code);
+            let same_entry =
+                builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, target_ordinal, i64::from(target_entry));
+            let same_target = builder.ins().band(same_code, same_entry);
+            let handoff = builder.create_block();
+            builder.ins().brif(same_target, next, &[], handoff, &[]);
+            builder.switch_to_block(handoff);
+            let tail_ready = builder
+                .ins()
+                .iconst(I32, CanonicalRunOutcome::TailReady as i64);
+            builder.ins().return_(&[tail_ready]);
+            continue;
         }
         if let CanonicalRunOperation::CrossTail { label, arity }
         | CanonicalRunOperation::ExternalTail {
@@ -429,99 +426,98 @@ pub(crate) fn lower_canonical_run(
             )),
             _ => None,
         };
-        if let Some((helper_offset, target, arity)) = call {
-            if let Some(next) = source
+        if let Some((helper_offset, target, arity)) = call
+            && let Some(next) = source
                 .successor
                 .and_then(|next| blocks.get(next as usize).copied())
-            {
-                let helper = builder.ins().load(
-                    I64,
-                    MemFlagsData::new(),
-                    run,
-                    (offset_of!(CanonicalRunPrefix, helpers) + helper_offset) as i32,
-                );
-                let mut sig = object.make_signature();
-                sig.call_conv = CallConv::SystemV;
-                sig.params.extend([
-                    AbiParam::new(I64),
-                    AbiParam::new(I64),
-                    AbiParam::new(I32),
-                    AbiParam::new(I32),
-                    AbiParam::new(I32),
-                ]);
-                sig.returns.push(AbiParam::new(I32));
-                let sig = builder.import_signature(sig);
-                let target = builder.ins().iconst(I32, i64::from(target));
-                let arity = builder.ins().iconst(I32, i64::from(arity));
-                let prepare =
-                    builder
-                        .ins()
-                        .call_indirect(sig, helper, &[run, code, ordinal, target, arity]);
-                let outcome = builder.inst_results(prepare)[0];
-                let ready = builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    outcome,
-                    CanonicalRunOutcome::CallReady as i64,
-                );
-                let call_child = builder.create_block();
-                let prepare_escape = builder.create_block();
+        {
+            let helper = builder.ins().load(
+                I64,
+                MemFlagsData::new(),
+                run,
+                (offset_of!(CanonicalRunPrefix, helpers) + helper_offset) as i32,
+            );
+            let mut sig = object.make_signature();
+            sig.call_conv = CallConv::SystemV;
+            sig.params.extend([
+                AbiParam::new(I64),
+                AbiParam::new(I64),
+                AbiParam::new(I32),
+                AbiParam::new(I32),
+                AbiParam::new(I32),
+            ]);
+            sig.returns.push(AbiParam::new(I32));
+            let sig = builder.import_signature(sig);
+            let target = builder.ins().iconst(I32, i64::from(target));
+            let arity = builder.ins().iconst(I32, i64::from(arity));
+            let prepare =
                 builder
                     .ins()
-                    .brif(ready, call_child, &[], prepare_escape, &[]);
-                builder.switch_to_block(prepare_escape);
-                builder.ins().return_(&[outcome]);
-                builder.switch_to_block(call_child);
-                let target = offset_of!(CanonicalRunPrefix, target);
-                let entry = builder.ins().load(
-                    I64,
-                    MemFlagsData::new(),
-                    run,
-                    (target + offset_of!(CanonicalTargetView, entry)) as i32,
-                );
-                let child_code = builder.ins().load(
-                    I64,
-                    MemFlagsData::new(),
-                    run,
-                    (target + offset_of!(CanonicalTargetView, code)) as i32,
-                );
-                let child_ordinal = builder.ins().load(
-                    I32,
-                    MemFlagsData::new(),
-                    run,
-                    (target + offset_of!(CanonicalTargetView, ordinal)) as i32,
-                );
-                let mut sig = object.make_signature();
-                sig.call_conv = CallConv::SystemV;
-                sig.params
-                    .extend([AbiParam::new(I64), AbiParam::new(I64), AbiParam::new(I32)]);
-                sig.returns.push(AbiParam::new(I32));
-                let sig = builder.import_signature(sig);
-                let child =
-                    builder
-                        .ins()
-                        .call_indirect(sig, entry, &[run, child_code, child_ordinal]);
-                let outcome = builder.inst_results(child)[0];
-                let restored = builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    outcome,
-                    CanonicalRunOutcome::ReturnRestored as i64,
-                );
-                let tail_check = builder.create_block();
-                builder.ins().brif(restored, next, &[], tail_check, &[]);
-                builder.switch_to_block(tail_check);
-                let tail_ready = builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    outcome,
-                    CanonicalRunOutcome::TailReady as i64,
-                );
-                let child_escape = builder.create_block();
+                    .call_indirect(sig, helper, &[run, code, ordinal, target, arity]);
+            let outcome = builder.inst_results(prepare)[0];
+            let ready = builder.ins().icmp_imm(
+                IntCC::Equal,
+                outcome,
+                CanonicalRunOutcome::CallReady as i64,
+            );
+            let call_child = builder.create_block();
+            let prepare_escape = builder.create_block();
+            builder
+                .ins()
+                .brif(ready, call_child, &[], prepare_escape, &[]);
+            builder.switch_to_block(prepare_escape);
+            builder.ins().return_(&[outcome]);
+            builder.switch_to_block(call_child);
+            let target = offset_of!(CanonicalRunPrefix, target);
+            let entry = builder.ins().load(
+                I64,
+                MemFlagsData::new(),
+                run,
+                (target + offset_of!(CanonicalTargetView, entry)) as i32,
+            );
+            let child_code = builder.ins().load(
+                I64,
+                MemFlagsData::new(),
+                run,
+                (target + offset_of!(CanonicalTargetView, code)) as i32,
+            );
+            let child_ordinal = builder.ins().load(
+                I32,
+                MemFlagsData::new(),
+                run,
+                (target + offset_of!(CanonicalTargetView, ordinal)) as i32,
+            );
+            let mut sig = object.make_signature();
+            sig.call_conv = CallConv::SystemV;
+            sig.params
+                .extend([AbiParam::new(I64), AbiParam::new(I64), AbiParam::new(I32)]);
+            sig.returns.push(AbiParam::new(I32));
+            let sig = builder.import_signature(sig);
+            let child =
                 builder
                     .ins()
-                    .brif(tail_ready, call_child, &[], child_escape, &[]);
-                builder.switch_to_block(child_escape);
-                builder.ins().return_(&[outcome]);
-                continue;
-            }
+                    .call_indirect(sig, entry, &[run, child_code, child_ordinal]);
+            let outcome = builder.inst_results(child)[0];
+            let restored = builder.ins().icmp_imm(
+                IntCC::Equal,
+                outcome,
+                CanonicalRunOutcome::ReturnRestored as i64,
+            );
+            let tail_check = builder.create_block();
+            builder.ins().brif(restored, next, &[], tail_check, &[]);
+            builder.switch_to_block(tail_check);
+            let tail_ready = builder.ins().icmp_imm(
+                IntCC::Equal,
+                outcome,
+                CanonicalRunOutcome::TailReady as i64,
+            );
+            let child_escape = builder.create_block();
+            builder
+                .ins()
+                .brif(tail_ready, call_child, &[], child_escape, &[]);
+            builder.switch_to_block(child_escape);
+            builder.ins().return_(&[outcome]);
+            continue;
         }
         let selected_leaf = match source.operation {
             CanonicalRunOperation::SelfBif {

@@ -334,7 +334,7 @@ pub(crate) fn audit_completed_memory(function: &Function) -> bool {
         } else {
             (ty == I64
                 && ((helper_start..helper_end).contains(&offset)
-                    && (offset - helper_start) % 8 == 0
+                    && (offset - helper_start).is_multiple_of(8)
                     || [
                         target + offset_of!(CanonicalTargetView, entry),
                         target + offset_of!(CanonicalTargetView, code),
@@ -1773,21 +1773,19 @@ pub(crate) fn audit_closed_control(function: &Function, sources: &[CanonicalRunS
                 offset,
                 ..
             } = function.dfg.insts[inst]
+                && function.dfg.resolve_aliases(args[1]) == function.dfg.resolve_aliases(run)
+                && i32::from(offset) == offset_of!(CanonicalRunPrefix, source_ordinal) as i32
             {
-                if function.dfg.resolve_aliases(args[1]) == function.dfg.resolve_aliases(run)
-                    && i32::from(offset) == offset_of!(CanonicalRunPrefix, source_ordinal) as i32
-                {
-                    let Some(index) =
-                        constant(function, args[0]).and_then(|n| usize::try_from(n).ok())
-                    else {
-                        return false;
-                    };
-                    let Some(slot) = source_blocks.get_mut(index) else {
-                        return false;
-                    };
-                    if slot.replace(block).is_some() {
-                        return false;
-                    }
+                let Some(index) =
+                    constant(function, args[0]).and_then(|n| usize::try_from(n).ok())
+                else {
+                    return false;
+                };
+                let Some(slot) = source_blocks.get_mut(index) else {
+                    return false;
+                };
+                if slot.replace(block).is_some() {
+                    return false;
                 }
             }
         }

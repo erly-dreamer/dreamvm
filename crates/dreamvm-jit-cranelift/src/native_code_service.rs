@@ -914,9 +914,7 @@ impl CanonicalCodeSlots {
         let slot = self.slots.get(index)?;
         let artifact = slot.binding.as_ref()?.binding.artifact.as_ref()?;
         let (plan, _) = artifact.canonical_run_packet()?;
-        if plan.sites().get(ordinal as usize).is_none() {
-            return None;
-        }
+        plan.sites().get(ordinal as usize)?;
         Some(
             crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView {
                 entry: artifact.canonical_run_entry()?.as_ptr(),
