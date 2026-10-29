@@ -4,7 +4,7 @@
 //! the completed function, then object inspection and exact binding.
 
 use super::canonical_run_control::{CanonicalRunOperation, CanonicalRunSource};
-use super::canonical_run_entry_adapter::{CanonicalRunHelpers, CanonicalRunPrefix};
+use super::canonical_run_entry_adapter::{CanonicalRunHelpers, CanonicalRunPrefix, CanonicalTargetView};
 use core::mem::offset_of;
 use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, types::{I32, I64}, condcodes::IntCC};
 use cranelift_codegen::isa::CallConv;
@@ -52,7 +52,69 @@ pub(crate) fn lower_canonical_run(
         builder.ins().store(MemFlagsData::new(), ordinal, run, offset_of!(CanonicalRunPrefix, source_ordinal) as i32);
         builder.ins().store(MemFlagsData::new(), ip, run, offset_of!(CanonicalRunPrefix, source_ip) as i32);
         builder.ins().store(MemFlagsData::new(), unpaid, run, offset_of!(CanonicalRunPrefix, paid_phase) as i32);
+        if source.operation == CanonicalRunOperation::Return {
+            let helper = builder.ins().load(I64, MemFlagsData::new(), run,
+                (offset_of!(CanonicalRunPrefix, helpers) + offset_of!(CanonicalRunHelpers, return_restore)) as i32);
+            let mut sig = object.make_signature();
+            sig.call_conv = CallConv::SystemV;
+            sig.params.extend([AbiParam::new(I64), AbiParam::new(I64), AbiParam::new(I32)]);
+            sig.returns.push(AbiParam::new(I32));
+            let sig = builder.import_signature(sig);
+            let call = builder.ins().call_indirect(sig, helper, &[run, code, ordinal]);
+            let outcome = builder.inst_results(call)[0];
+            builder.ins().return_(&[outcome]);
+            continue;
+        }
+        if let CanonicalRunOperation::LocalCall { label, arity } = source.operation {
+            if let Some(next) = source.successor.and_then(|next| blocks.get(next as usize).copied()) {
+                let helper = builder.ins().load(I64, MemFlagsData::new(), run,
+                    (offset_of!(CanonicalRunPrefix, helpers) + offset_of!(CanonicalRunHelpers, local_call_prepare)) as i32);
+                let mut sig = object.make_signature();
+                sig.call_conv = CallConv::SystemV;
+                sig.params.extend([AbiParam::new(I64), AbiParam::new(I64), AbiParam::new(I32), AbiParam::new(I32), AbiParam::new(I32)]);
+                sig.returns.push(AbiParam::new(I32));
+                let sig = builder.import_signature(sig);
+                let label = builder.ins().iconst(I32, i64::from(label));
+                let arity = builder.ins().iconst(I32, i64::from(arity));
+                let prepare = builder.ins().call_indirect(sig, helper, &[run, code, ordinal, label, arity]);
+                let outcome = builder.inst_results(prepare)[0];
+                let ready = builder.ins().icmp_imm(IntCC::Equal, outcome, CanonicalRunOutcome::CallReady as i64);
+                let call_child = builder.create_block();
+                let prepare_escape = builder.create_block();
+                builder.ins().brif(ready, call_child, &[], prepare_escape, &[]);
+                builder.switch_to_block(prepare_escape);
+                builder.ins().return_(&[outcome]);
+                builder.switch_to_block(call_child);
+                let target = offset_of!(CanonicalRunPrefix, target);
+                let entry = builder.ins().load(I64, MemFlagsData::new(), run, (target + offset_of!(CanonicalTargetView, entry)) as i32);
+                let child_code = builder.ins().load(I64, MemFlagsData::new(), run, (target + offset_of!(CanonicalTargetView, code)) as i32);
+                let child_ordinal = builder.ins().load(I32, MemFlagsData::new(), run, (target + offset_of!(CanonicalTargetView, ordinal)) as i32);
+                let mut sig = object.make_signature();
+                sig.call_conv = CallConv::SystemV;
+                sig.params.extend([AbiParam::new(I64), AbiParam::new(I64), AbiParam::new(I32)]);
+                sig.returns.push(AbiParam::new(I32));
+                let sig = builder.import_signature(sig);
+                let child = builder.ins().call_indirect(sig, entry, &[run, child_code, child_ordinal]);
+                let outcome = builder.inst_results(child)[0];
+                let restored = builder.ins().icmp_imm(IntCC::Equal, outcome, CanonicalRunOutcome::ReturnRestored as i64);
+                let child_escape = builder.create_block();
+                builder.ins().brif(restored, next, &[], child_escape, &[]);
+                builder.switch_to_block(child_escape);
+                builder.ins().return_(&[outcome]);
+                continue;
+            }
+        }
         let selected_leaf = match source.operation {
+            CanonicalRunOperation::Label => Some((offset_of!(CanonicalRunHelpers, label), vec![], false)),
+            CanonicalRunOperation::Line => Some((offset_of!(CanonicalRunHelpers, line), vec![], false)),
+            CanonicalRunOperation::Allocate { slots, live } => Some((offset_of!(CanonicalRunHelpers, allocate), vec![u64::from(slots), u64::from(live)], false)),
+            CanonicalRunOperation::AllocateHeap { slots, words, live } => Some((offset_of!(CanonicalRunHelpers, allocate_heap), vec![u64::from(slots), u64::from(words), u64::from(live)], false)),
+            CanonicalRunOperation::GetList { source, head, tail } => Some((offset_of!(CanonicalRunHelpers, get_list), vec![u64::from(source), u64::from(head), u64::from(tail)], false)),
+            CanonicalRunOperation::PutList { head, tail, destination } => Some((offset_of!(CanonicalRunHelpers, put_list), vec![u64::from(head), u64::from(tail), u64::from(destination), 0], false)),
+            CanonicalRunOperation::Deallocate { slots } => Some((offset_of!(CanonicalRunHelpers, deallocate), vec![u64::from(slots)], false)),
+            CanonicalRunOperation::TestHeap { words, live } => Some((offset_of!(CanonicalRunHelpers, test_heap), vec![u64::from(words), u64::from(live)], false)),
+            CanonicalRunOperation::TryBegin { y, handler } => Some((offset_of!(CanonicalRunHelpers, try_begin), vec![u64::from(y), u64::from(handler)], false)),
+            CanonicalRunOperation::TryEnd { y } => Some((offset_of!(CanonicalRunHelpers, try_end), vec![u64::from(y)], false)),
             CanonicalRunOperation::Move { source, destination } => Some((offset_of!(CanonicalRunHelpers, move_value), vec![u64::from(source), u64::from(destination)], false)),
             CanonicalRunOperation::Swap { left, right } => Some((offset_of!(CanonicalRunHelpers, swap), vec![u64::from(left), u64::from(right)], false)),
             CanonicalRunOperation::TupleElement { source, index, destination } => Some((offset_of!(CanonicalRunHelpers, get_tuple_element), vec![u64::from(source), u64::from(index), u64::from(destination)], false)),

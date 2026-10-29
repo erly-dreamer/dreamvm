@@ -12,11 +12,16 @@ use dreamvm_native_statepoint::{TransactionPlan, TransactionPlanRejection};
 /// semantic leaves. Unsupported sources escape before their original body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CanonicalRunOperation {
+    Label,
+    Line,
     Move { source: u32, destination: u32 },
     Swap { left: u32, right: u32 },
     TupleElement { source: u32, index: u32, destination: u32 },
     InitYregs { mask: u64 },
     Allocate { slots: u32, live: u32 },
+    AllocateHeap { slots: u32, words: u32, live: u32 },
+    GetList { source: u32, head: u32, tail: u32 },
+    PutList { head: u32, tail: u32, destination: u32 },
     Deallocate { slots: u32 },
     TestHeap { words: u32, live: u32 },
     TryBegin { y: u32, handler: u32 },
@@ -63,6 +68,8 @@ pub(crate) fn canonical_run_sources(
         let instruction = binding.resolve_instruction(site.source).ok_or(TransactionPlanRejection::Semantic)?;
         let operation = if site.state.is_some() && site.initialized.is_some() {
             match instruction {
+                Instruction::Label { .. } => Some(CanonicalRunOperation::Label),
+                Instruction::Line { .. } => Some(CanonicalRunOperation::Line),
                 Instruction::Move { src, dst } => register_operand(src)
                     .map(|source| CanonicalRunOperation::Move { source, destination: register(*dst) }),
                 Instruction::Swap { a, b } => Some(CanonicalRunOperation::Swap { left: register(*a), right: register(*b) }),
@@ -72,6 +79,9 @@ pub(crate) fn canonical_run_sources(
                     1u64.checked_shl(u32::from(reg)).map(|bit| mask | bit)
                 }).map(|mask| CanonicalRunOperation::InitYregs { mask }),
                 Instruction::Allocate { stack_need, live } => Some(CanonicalRunOperation::Allocate { slots: u32::from(*stack_need), live: u32::from(*live) }),
+                Instruction::AllocateHeap { stack_need, heap_need, live } => Some(CanonicalRunOperation::AllocateHeap { slots: u32::from(*stack_need), words: *heap_need, live: u32::from(*live) }),
+                Instruction::GetList { src, hd, tl } => register_operand(src).map(|source| CanonicalRunOperation::GetList { source, head: register(*hd), tail: register(*tl) }),
+                Instruction::PutList { head, tail, dst } => register_operand(head).zip(register_operand(tail)).map(|(head, tail)| CanonicalRunOperation::PutList { head, tail, destination: register(*dst) }),
                 Instruction::Deallocate { n } => Some(CanonicalRunOperation::Deallocate { slots: u32::from(*n) }),
                 Instruction::TestHeap { heap_need, live } => Some(CanonicalRunOperation::TestHeap { words: *heap_need, live: *live }),
                 Instruction::Try { y, fail } => Some(CanonicalRunOperation::TryBegin { y: u32::from(*y), handler: fail.0 }),

@@ -34,11 +34,14 @@ pub(crate) type CanonicalRunMaskHelper = extern "C" fn(
 pub(crate) struct CanonicalTargetView {
     pub(crate) entry: *const u8,
     pub(crate) code: *const CanonicalCodePrefix,
+    pub(crate) ordinal: u32,
 }
 
 /// Exact semantic operations used by the emitted graph.
 #[repr(C)]
 pub(crate) struct CanonicalRunHelpers {
+    pub(crate) label: CanonicalRunHelper0,
+    pub(crate) line: CanonicalRunHelper0,
     pub(crate) tagged_tuple: CanonicalRunHelper3,
     pub(crate) allocate: CanonicalRunHelper2,
     pub(crate) allocate_heap: CanonicalRunHelper3,
@@ -127,7 +130,8 @@ pub(crate) fn canonical_run_provider_layout_fingerprint() -> dreamvm_native_code
         offset_of!(CanonicalRunPrefix, allocation_pressure), offset_of!(CanonicalRunPrefix, step_cap),
         offset_of!(CanonicalRunPrefix, target), offset_of!(CanonicalCodePrefix, header),
         offset_of!(CanonicalCodePrefix, view), offset_of!(CanonicalTargetView, entry),
-        offset_of!(CanonicalTargetView, code),
+        offset_of!(CanonicalTargetView, code), offset_of!(CanonicalTargetView, ordinal),
+        offset_of!(CanonicalRunHelpers, label), offset_of!(CanonicalRunHelpers, line),
         offset_of!(CanonicalRunHelpers, tagged_tuple), offset_of!(CanonicalRunHelpers, allocate),
         offset_of!(CanonicalRunHelpers, allocate_heap), offset_of!(CanonicalRunHelpers, deallocate),
         offset_of!(CanonicalRunHelpers, init_yregs), offset_of!(CanonicalRunHelpers, move_value),
@@ -145,8 +149,8 @@ pub(crate) fn canonical_run_provider_layout_fingerprint() -> dreamvm_native_code
     ] {
         digest.update((value as u64).to_le_bytes());
     }
-    digest.update(b"abi=3.6;system-v:entry(ptr,ptr,u32)->u32;helpers(ptr,ptr,u32,operands)->u32\0");
-    digest.update(b"register:u32-high-y-low-index;init-y-mask:u64;tagged-tuple:reg,arity,tag;allocate:slots,live;allocate-heap:slots,words,live;get-list:src,head,tail;put-list:head,tail,dst,kinds;local-tail:label,arity;deallocate:slots;select-val:src,table;move:src,dst;swap:left,right;tuple-read:src,index,dst;try:y,handler;try-end:y;test-heap:words,live;put-tuple:dst,span;scalar-prepare:left,right,input-kind-mask;scalar-publish:dst;call:target,arity;return:none\0");
+    digest.update(b"abi=3.6;target:entry,code,ordinal;system-v:entry(ptr,ptr,u32)->u32;helpers(ptr,ptr,u32,operands)->u32\0");
+    digest.update(b"label:source-ip;line:source-ip;register:u32-high-y-low-index;init-y-mask:u64;tagged-tuple:reg,arity,tag;allocate:slots,live;allocate-heap:slots,words,live;get-list:src,head,tail;put-list:head,tail,dst,kinds;local-tail:label,arity;deallocate:slots;select-val:src,table;move:src,dst;swap:left,right;tuple-read:src,index,dst;try:y,handler;try-end:y;test-heap:words,live;put-tuple:dst,span;scalar-prepare:left,right,input-kind-mask;scalar-publish:dst;call:target,arity;return:none\0");
     digest.update(b"continue=0;call-ready=1;return-restored=2;before=3;yield=4;interrupt=5;handoff=6;pending=7;terminal=8;panic=9;protocol=4294967295\0");
     dreamvm_native_code::Fingerprint::new(digest.finalize().into())
 }
