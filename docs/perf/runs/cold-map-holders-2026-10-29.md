@@ -98,6 +98,59 @@ CLI allocator composition. Its parent and candidate SHA-256 values are
 `cf69f5bb5bce0a97002addb469f3863b3ebc0d49f9bbe9ec2dac39829ed1302e` and
 `90acbd3edfc2f725c4367fd3d1d2485a93a0c0c78e9bfd107bb8e12c24fd9f55`.
 
+### Active comparison replay
+
+Build the query benchmark in each source checkout and preserve each resulting
+executable outside the repositories. The benchmark parent source is
+`302d8bad5c`; the candidate is `0c31268cd6`. Use the reported hashes to verify
+the frozen products. The ordinary CLI parent is runtime-equivalent to
+`c07b010cc1`.
+
+```sh
+cargo bench --locked -p dreamvm-sched --bench get_map_elements_wide_consumer \
+  --features get-map-elements-wide-consumer --no-run
+```
+
+Set `BASELINE` and `CANDIDATE` to the frozen CLI executables, `FIXTURES` to
+the frozen fixture directory, `ERL` to pinned OTP 29.0.5, and `WORKDIR` to
+external scratch. Select distinct verified `MEASURE_CPU` and `CONTROL_CPU`
+cores. Generate the expected output by loading the individual fixture, so a
+whole fixture tree cannot shadow OTP boot modules:
+
+```sh
+MAP_FIXTURE="$FIXTURES/map_ops_test" "$ERL" +S 1:1 -noshell \
+  -eval "{module,map_ops_test}=code:load_abs(os:getenv(\"MAP_FIXTURE\")), io:format(\"~p~n\", [map_ops_test:map_update_effective_operands_fixed_work('literal-values-16')]), halt()." \
+  > "$WORKDIR/literal-values.stdout"
+taskset -c "$CONTROL_CPU" python3 scripts/perf-fixed-compare.py \
+  --baseline "$BASELINE" --candidate "$CANDIDATE" --cpu "$MEASURE_CPU" \
+  --reps 5 --timeout 90 --task-cpu wait4-total --peak-rss \
+  --expected-stdout "$WORKDIR/literal-values.stdout" \
+  --output "$WORKDIR/literal-values.json" -- \
+  run "$FIXTURES/map_ops_test.beam" \
+  map_ops_test:map_update_effective_operands_fixed_work/1 \
+  "'literal-values-16'" --pa "$FIXTURES"
+```
+
+Use the same fixture entry with `runtime-smallint` or `literal-control` for
+the other CLI rows. For the query benchmark set `QUERY_BASELINE` and
+`QUERY_CANDIDATE` to its frozen executables:
+
+```sh
+taskset -c "$CONTROL_CPU" python3 scripts/perf-fixed-compare.py \
+  --baseline "$QUERY_BASELINE" --candidate "$QUERY_CANDIDATE" \
+  --cpu "$MEASURE_CPU" --reps 5 --timeout 90 --task-cpu wait4-total \
+  --peak-rss --env DREAM_GET_MAP_ELEMENTS_WIDE_CASE=wide64 \
+  --env DREAM_GET_MAP_ELEMENTS_WIDE_ROUNDS=4096 \
+  --output "$WORKDIR/query-wide64.json"
+```
+
+The benchmark validates its result and emits the fixed-work digest. Change
+`wide64` to `single1` for the short query row. Use nine pairs and fresh output
+paths for the two repeated rows. For original ring, gen_server and ETF
+controls use the existing [fixed-work method](runtime-cost-refresh-2026-10-27.md#measurement)
+with five pairs and their original arguments. Serialize builds and timing;
+keep raw captures outside the repositories.
+
 ## Original workload controls
 
 Five A/A and five alternating A/B pairs use the same ordinary CLI products,
