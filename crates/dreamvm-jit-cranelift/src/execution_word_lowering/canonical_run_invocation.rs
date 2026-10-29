@@ -632,7 +632,7 @@ pub(crate) fn invoke_canonical_run<'invoke, 'scope, 'dispatch, 'ctx, 'heap>(
     if trace.is_null() || debugger.is_null() || initial.entry.is_null() || initial.code.is_null() {
         return None;
     }
-    let epoch = context.scope.code_epoch() as *const _;
+    let epoch: *const std::sync::atomic::AtomicU64 = context.scope.code_epoch();
     // SAFETY: These pointers were borrowed from the live Dispatcher and its
     // VM registry, both retained for the entire lexical invocation.
     let observers_ready = unsafe {
