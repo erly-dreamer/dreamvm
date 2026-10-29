@@ -1042,6 +1042,7 @@ fn role_name(role: NativeFunctionRole) -> &'static str {
         NativeFunctionRole::ScopedTransactionEntry => "scoped-transaction-entry",
         NativeFunctionRole::ScopedTransactionBody => "scoped-transaction-body",
         NativeFunctionRole::ScopedTransactionOperationThunk => "scoped-transaction-operation-thunk",
+        NativeFunctionRole::CanonicalRunEntry => "canonical-run-entry",
     }
 }
 
