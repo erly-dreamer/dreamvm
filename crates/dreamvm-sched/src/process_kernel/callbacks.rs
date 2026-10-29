@@ -46,6 +46,30 @@ pub(crate) enum ResidentAccess<'store> {
 }
 
 impl ResidentAccess<'_> {
+    fn with_current_read<R>(
+        &self,
+        read: impl FnOnce(ActiveBeamResidentReadScope<'_>) -> R,
+    ) -> Option<R> {
+        match self {
+            Self::Current(scope) => Some(read(scope.read())),
+            Self::Split { metadata, current } => {
+                Some(Self::with_split_read(metadata, current, read))
+            }
+            Self::Unleased(_) => None,
+        }
+    }
+
+    fn with_current_mut<R>(
+        &mut self,
+        run: impl FnOnce(&mut dreamvm_process::Process) -> R,
+    ) -> Option<R> {
+        match self {
+            Self::Current(scope) => Some(run(scope.process_mut())),
+            Self::Split { current, .. } => Some(current.with_process(run)),
+            Self::Unleased(_) => None,
+        }
+    }
+
     fn with_split_read<R>(
         metadata: &ActiveBeamResidentMetadata<'_>,
         current: &CurrentResident<'_>,
@@ -589,43 +613,44 @@ impl ResidentCallbackContext<'_, '_> {
         {
             return false;
         }
-        let ResidentAccess::Current(lease) = &self.residents else {
-            return false;
-        };
-        if !lease.native_quiet_ready(key) {
-            return false;
-        }
-        let process = lease.process();
-        if process
-            .rare_opt()
-            .is_some_and(|rare| rare.pending_local_monitor.is_some())
-        {
-            return false;
-        }
-        if process.flags.effective_trace_flags() != 0 {
-            return false;
-        }
-        let fragments = process.inbox.received_fragment_words();
-        let geometry = dreamvm_gc::OtpHeapGeometry::new(
-            heap.young_limit,
-            heap.max_heap_old_limit,
-            heap.young_contiguous_len,
-            stack_words,
-            heap.old_len,
-            fragments,
-        );
-        !heap.cold_allocation_pressure
-            && heap.bin_vheap <= heap.bin_vheap_size
-            && !geometry.should_collect_minor(0)
-            && fragments <= heap.young_limit.saturating_sub(geometry.young_occupancy())
-            && !process.flags.max_heap_size.is_some_and(|limit| {
-                geometry.exceeds_max_heap(limit)
-                    || geometry
-                        .young_occupancy()
-                        .saturating_add(geometry.old_used)
-                        .saturating_add(geometry.fragment_words)
-                        > limit
+        self.residents
+            .with_current_read(|lease| {
+                if !lease.native_quiet_ready(key) {
+                    return false;
+                }
+                let process = lease.process();
+                if process
+                    .rare_opt()
+                    .is_some_and(|rare| rare.pending_local_monitor.is_some())
+                {
+                    return false;
+                }
+                if process.flags.effective_trace_flags() != 0 {
+                    return false;
+                }
+                let fragments = process.inbox.received_fragment_words();
+                let geometry = dreamvm_gc::OtpHeapGeometry::new(
+                    heap.young_limit,
+                    heap.max_heap_old_limit,
+                    heap.young_contiguous_len,
+                    stack_words,
+                    heap.old_len,
+                    fragments,
+                );
+                !heap.cold_allocation_pressure
+                    && heap.bin_vheap <= heap.bin_vheap_size
+                    && !geometry.should_collect_minor(0)
+                    && fragments <= heap.young_limit.saturating_sub(geometry.young_occupancy())
+                    && !process.flags.max_heap_size.is_some_and(|limit| {
+                        geometry.exceeds_max_heap(limit)
+                            || geometry
+                                .young_occupancy()
+                                .saturating_add(geometry.old_used)
+                                .saturating_add(geometry.fragment_words)
+                                > limit
+                    })
             })
+            .unwrap_or(false)
     }
 
     fn with_term_domain_lease(
@@ -2655,19 +2680,22 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
 
 #[cfg(feature = "beam")]
 impl ResidentCallbackContext<'_, '_> {
-    fn selected_relationship_process(&self) -> &dreamvm_process::Process {
+    fn with_selected_relationship_process<R>(
+        &self,
+        read: impl FnOnce(&dreamvm_process::Process) -> R,
+    ) -> R {
         self.residents
-            .current_process()
+            .with_current_read(|scope| read(scope.process()))
             .expect("selected relationships retain the current resident")
     }
 
-    fn selected_relationship_process_mut(&mut self) -> &mut dreamvm_process::Process {
-        match &mut self.residents {
-            ResidentAccess::Current(resident) => resident.process_mut(),
-            ResidentAccess::Unleased(_) => {
-                panic!("selected relationships retain the current resident")
-            }
-        }
+    fn with_selected_relationship_process_mut<R>(
+        &mut self,
+        write: impl FnOnce(&mut dreamvm_process::Process) -> R,
+    ) -> R {
+        self.residents
+            .with_current_mut(write)
+            .expect("selected relationships retain the current resident")
     }
 
     pub(crate) fn monitor_target_is_live(&self, target: &DreamPid) -> bool {
@@ -2686,25 +2714,29 @@ impl ResidentCallbackContext<'_, '_> {
         &self,
         target: &DreamPid,
     ) -> Option<(DreamRef, DreamPid, Option<AtomIndex>)> {
-        let process = self.residents.current_process()?;
-        let rare = process.rare_opt()?;
-        let reference = rare.pending_local_monitor.as_ref()?;
-        let origin = rare.monitors_out.get(reference)?;
-        if origin.process_pid() != Some(target) {
-            return None;
-        }
-        let name = match origin {
-            OutgoingMonitorTarget::Name { name, .. } => Some(name.clone()),
-            _ => None,
-        };
-        Some((reference.clone(), process.pid.clone(), name))
+        self.residents.with_current_read(|scope| {
+            let process = scope.process();
+            let rare = process.rare_opt()?;
+            let reference = rare.pending_local_monitor.as_ref()?;
+            let origin = rare.monitors_out.get(reference)?;
+            if origin.process_pid() != Some(target) {
+                return None;
+            }
+            let name = match origin {
+                OutgoingMonitorTarget::Name { name, .. } => Some(name.clone()),
+                _ => None,
+            };
+            Some((reference.clone(), process.pid.clone(), name))
+        })?
     }
 
     /// Retire the original parked marker after its complete publication wins.
     pub(crate) fn commit_pending_local_monitor_publication(&mut self, reference: &DreamRef) {
-        let rare = self.selected_relationship_process_mut().rare_mut();
-        assert_eq!(rare.pending_local_monitor.as_ref(), Some(reference));
-        rare.pending_local_monitor = None;
+        self.with_selected_relationship_process_mut(|process| {
+            let rare = process.rare_mut();
+            assert_eq!(rare.pending_local_monitor.as_ref(), Some(reference));
+            rare.pending_local_monitor = None;
+        });
     }
 
     pub(crate) fn prepare_message_pending_monitor(
@@ -2735,9 +2767,11 @@ impl ResidentCallbackContext<'_, '_> {
         match dreamvm_process::commit_prepared_resident_delivery_recover(self, delivery)? {
             Ok(accepted) => {
                 if accepted {
-                    let rare = self.selected_relationship_process_mut().rare_mut();
-                    assert_eq!(rare.pending_local_monitor, reference);
-                    rare.pending_local_monitor = None;
+                    self.with_selected_relationship_process_mut(|process| {
+                        let rare = process.rare_mut();
+                        assert_eq!(rare.pending_local_monitor, reference);
+                        rare.pending_local_monitor = None;
+                    });
                 }
                 Ok(Ok(accepted))
             }
@@ -2800,25 +2834,26 @@ impl ResidentCallbackContext<'_, '_> {
             .is_some_and(|(_, observer, _)| delivery.destination_pid() == observer);
         if let Some((reference, observer, name)) = &pending {
             let admitted = if notification {
-                let origin = self
-                    .selected_relationship_process()
-                    .rare_opt()
-                    .unwrap()
-                    .monitors_out
-                    .get(reference)
-                    .unwrap();
-                let object = match origin {
-                    OutgoingMonitorTarget::Pid(target) => {
-                        dreamvm_process::MonitorObject::Pid(target.clone())
-                    }
-                    OutgoingMonitorTarget::Name { name, node, .. } => {
-                        dreamvm_process::MonitorObject::Name {
-                            name: name.clone(),
-                            node: node.clone(),
+                let object = self.with_selected_relationship_process(|process| {
+                    let origin = process
+                        .rare_opt()
+                        .unwrap()
+                        .monitors_out
+                        .get(reference)
+                        .unwrap();
+                    match origin {
+                        OutgoingMonitorTarget::Pid(target) => {
+                            dreamvm_process::MonitorObject::Pid(target.clone())
                         }
+                        OutgoingMonitorTarget::Name { name, node, .. } => {
+                            dreamvm_process::MonitorObject::Name {
+                                name: name.clone(),
+                                node: node.clone(),
+                            }
+                        }
+                        _ => unreachable!("a parked monitor targets one local process"),
                     }
-                    _ => unreachable!("a parked monitor targets one local process"),
-                };
+                });
                 delivery.prepend_process_monitor_down(reference.clone(), object)
             } else {
                 delivery.prepend_process_monitor(reference.clone(), observer.clone(), name.clone())
@@ -2834,9 +2869,11 @@ impl ResidentCallbackContext<'_, '_> {
             permit,
             |owner| {
                 if let Some(reference) = reference {
-                    let rare = owner.selected_relationship_process_mut().rare_mut();
-                    assert_eq!(rare.pending_local_monitor.as_ref(), Some(&reference));
-                    rare.pending_local_monitor = None;
+                    owner.with_selected_relationship_process_mut(|process| {
+                        let rare = process.rare_mut();
+                        assert_eq!(rare.pending_local_monitor.as_ref(), Some(&reference));
+                        rare.pending_local_monitor = None;
+                    });
                     if notification {
                         owner.residents.request_self_signal_drain();
                     }
@@ -2876,8 +2913,7 @@ impl ResidentCallbackContext<'_, '_> {
     ) -> Result<(), ()> {
         let Some(observer) = self
             .residents
-            .current_process()
-            .map(|process| process.pid.clone())
+            .with_current_read(|scope| scope.process().pid.clone())
         else {
             return Ok(());
         };
@@ -2984,12 +3020,13 @@ impl ResidentCallbackContext<'_, '_> {
         use dreamvm_process::process_bif::SelectedMonitorTarget as Target;
         use dreamvm_process::signal_queue::MonitorObject;
         if matches!(&target, Target::TimeOffset) {
-            self.selected_relationship_process_mut()
-                .try_reserve_selected_process_monitor_origin()
-                .map_err(|_| Failure::TerminalInstall)?;
+            self.with_selected_relationship_process_mut(|process| {
+                process.try_reserve_selected_process_monitor_origin()
+            })
+            .map_err(|_| Failure::TerminalInstall)?;
             return Ok(PreparedSelectedProcessMonitor::TimeOffset);
         }
-        let observer = self.selected_relationship_process().pid.clone();
+        let observer = self.with_selected_relationship_process(|process| process.pid.clone());
         let local_node = self.state.local_node();
         let (resolved, object, origin, remote_node, _registered_name) = match target {
             Target::TimeOffset => unreachable!("persistent clock target prepared above"),
@@ -3037,9 +3074,10 @@ impl ResidentCallbackContext<'_, '_> {
             // OTP bif.c::monitor takes its done arm for the caller itself.
             return Ok(PreparedSelectedProcessMonitor::SelfTarget);
         }
-        self.selected_relationship_process_mut()
-            .try_reserve_selected_process_monitor_origin()
-            .map_err(|_| Failure::TerminalInstall)?;
+        self.with_selected_relationship_process_mut(|process| {
+            process.try_reserve_selected_process_monitor_origin()
+        })
+        .map_err(|_| Failure::TerminalInstall)?;
         if let Some(node) = remote_node {
             let connectable = self.state.has_distribution_identity()
                 && node.as_str() != "nonode@nohost"
@@ -3146,28 +3184,24 @@ impl ResidentCallbackContext<'_, '_> {
         reference: DreamRef,
         origin: OutgoingMonitorTarget,
     ) {
-        match origin {
-            OutgoingMonitorTarget::TimeOffset => self
-                .selected_relationship_process_mut()
-                .commit_selected_time_offset_monitor_origin(reference),
-            OutgoingMonitorTarget::Pid(target) => self
-                .selected_relationship_process_mut()
-                .commit_selected_process_monitor_origin(reference, target),
+        self.with_selected_relationship_process_mut(|process| match origin {
+            OutgoingMonitorTarget::TimeOffset => {
+                process.commit_selected_time_offset_monitor_origin(reference)
+            }
+            OutgoingMonitorTarget::Pid(target) => {
+                process.commit_selected_process_monitor_origin(reference, target)
+            }
             OutgoingMonitorTarget::Name {
                 name,
                 node,
                 resolved_local_pid: Some(target),
-            } => self
-                .selected_relationship_process_mut()
-                .commit_selected_local_name_monitor_origin(reference, name, node, target),
+            } => process.commit_selected_local_name_monitor_origin(reference, name, node, target),
             OutgoingMonitorTarget::Name {
                 name,
                 node,
                 resolved_local_pid: None,
-            } => self
-                .selected_relationship_process_mut()
-                .commit_selected_process_name_monitor_origin(reference, name, node),
-        }
+            } => process.commit_selected_process_name_monitor_origin(reference, name, node),
+        });
     }
 
     pub(crate) fn commit_selected_process_monitor(
@@ -3180,9 +3214,11 @@ impl ResidentCallbackContext<'_, '_> {
             PreparedSelectedProcessMonitor::TimeOffset => {
                 let cohort =
                     clock_cohort.expect("clock monitor terminal retains its admitted cohort");
-                let observer = self.selected_relationship_process().pid.clone();
-                self.selected_relationship_process_mut()
-                    .commit_selected_time_offset_monitor_origin(reference.clone());
+                let observer =
+                    self.with_selected_relationship_process(|process| process.pid.clone());
+                self.with_selected_relationship_process_mut(|process| {
+                    process.commit_selected_time_offset_monitor_origin(reference.clone());
+                });
                 cohort.insert_prepared(dreamvm_process::clock_monitor::ClockMonitorLocator {
                     observer,
                     reference,
@@ -3213,9 +3249,11 @@ impl ResidentCallbackContext<'_, '_> {
             }
             PreparedSelectedProcessMonitor::Local { origin } => {
                 self.commit_selected_process_monitor_origin(reference.clone(), origin);
-                let rare = self.selected_relationship_process_mut().rare_mut();
-                assert!(rare.pending_local_monitor.is_none());
-                rare.pending_local_monitor = Some(reference);
+                self.with_selected_relationship_process_mut(|process| {
+                    let rare = process.rare_mut();
+                    assert!(rare.pending_local_monitor.is_none());
+                    rare.pending_local_monitor = Some(reference);
+                });
                 Ok(())
             }
         }
@@ -3235,8 +3273,8 @@ impl ResidentCallbackContext<'_, '_> {
             Some(Mode::ReplyDemonitor) => Some(dreamvm_process::AliasMonitorMode::ReplyDemonitor),
             _ => None,
         };
-        self.selected_relationship_process_mut()
-            .try_reserve_selected_local_spawn_parent(
+        self.with_selected_relationship_process_mut(|process| {
+            process.try_reserve_selected_local_spawn_parent(
                 false,
                 false,
                 false,
@@ -3244,13 +3282,14 @@ impl ResidentCallbackContext<'_, '_> {
                 tag.is_some(),
                 alias_mode.is_some(),
             )
-            .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation)?;
+        })
+        .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation)?;
         let alias = if options.alias.is_some() {
             Some(
                 dreamvm_process::reserve_selected_process_alias_options(
                     &self.state.alias_registry_handle(),
                     reference.clone(),
-                    self.selected_relationship_process().pid.clone(),
+                    self.with_selected_relationship_process(|process| process.pid.clone()),
                     options.priority,
                     false,
                 )
@@ -3275,9 +3314,11 @@ impl ResidentCallbackContext<'_, '_> {
     {
         use dreamvm_interp::ResidentStatelessBifFailure;
         if reference.as_ref().is_some_and(|reference| {
-            self.selected_relationship_process()
-                .rare_opt()
-                .is_some_and(|rare| rare.pending_local_monitor.as_ref() == Some(reference))
+            self.with_selected_relationship_process(|process| {
+                process
+                    .rare_opt()
+                    .is_some_and(|rare| rare.pending_local_monitor.as_ref() == Some(reference))
+            })
         }) {
             return Ok(PreparedSelectedProcessBifRelationship::Demonitor {
                 reference,
@@ -3287,10 +3328,12 @@ impl ResidentCallbackContext<'_, '_> {
             });
         }
         let origin = reference.as_ref().and_then(|reference| {
-            self.selected_relationship_process()
-                .rare_opt()
-                .and_then(|rare| rare.monitors_out.get(reference))
-                .cloned()
+            self.with_selected_relationship_process(|process| {
+                process
+                    .rare_opt()
+                    .and_then(|rare| rare.monitors_out.get(reference))
+                    .cloned()
+            })
         });
         if matches!(&origin, Some(OutgoingMonitorTarget::TimeOffset)) {
             return Ok(
@@ -3304,7 +3347,8 @@ impl ResidentCallbackContext<'_, '_> {
             Some(OutgoingMonitorTarget::Pid(target))
                 if target.local_parts(self.state.identity_domain()).is_none() =>
             {
-                let observer = self.selected_relationship_process().pid.clone();
+                let observer =
+                    self.with_selected_relationship_process(|process| process.pid.clone());
                 let admission = self
                     .state
                     .prepare_selected_dist_demonitor(dreamvm_process::PendingDistDemonitor {
@@ -3321,7 +3365,8 @@ impl ResidentCallbackContext<'_, '_> {
             Some(OutgoingMonitorTarget::Name { name, node, .. })
                 if node.atom() != &self.state.local_node() =>
             {
-                let observer = self.selected_relationship_process().pid.clone();
+                let observer =
+                    self.with_selected_relationship_process(|process| process.pid.clone());
                 let admission = self
                     .state
                     .prepare_selected_dist_demonitor(dreamvm_process::PendingDistDemonitor {
@@ -3409,16 +3454,18 @@ impl ResidentCallbackContext<'_, '_> {
                     );
                 }
                 if priority || tag.is_some() || alias_mode.is_some() {
-                    let rare = self.selected_relationship_process_mut().rare_mut();
-                    if priority {
-                        rare.priority_monitors_out.insert(reference.clone());
-                    }
-                    if let Some(tag) = tag {
-                        rare.selected_monitor_tags.insert(reference.clone(), tag);
-                    }
-                    if let Some(mode) = alias_mode {
-                        rare.alias_monitors_out.insert(reference.clone(), mode);
-                    }
+                    self.with_selected_relationship_process_mut(|process| {
+                        let rare = process.rare_mut();
+                        if priority {
+                            rare.priority_monitors_out.insert(reference.clone());
+                        }
+                        if let Some(tag) = tag {
+                            rare.selected_monitor_tags.insert(reference.clone(), tag);
+                        }
+                        if let Some(mode) = alias_mode {
+                            rare.alias_monitors_out.insert(reference.clone(), mode);
+                        }
+                    });
                 }
                 self.commit_selected_process_monitor(reference, setup, clock_cohort)
             }
@@ -3448,7 +3495,8 @@ impl ResidentCallbackContext<'_, '_> {
                     self.flush_pending_local_monitor(Some(target))?;
                 }
                 if let Some(reference) = reference {
-                    let observer = self.selected_relationship_process().pid.clone();
+                    let observer =
+                        self.with_selected_relationship_process(|process| process.pid.clone());
                     ResidentCallbackContext::commit_selected_process_demonitor(
                         self,
                         &observer,

@@ -11830,6 +11830,10 @@ impl ActiveBeamResidentMetadata<'_> {
 }
 
 impl ActiveBeamResidentReadScope<'_> {
+    pub(crate) fn process(&self) -> &Process {
+        self.process
+    }
+
     #[cfg(feature = "beam")]
     pub(crate) fn native_quiet_ready(&self, key: &dreamvm_process::LocalPidKey) -> bool {
         if ResidentKey::from_local_key(&self.store.identity_domain, key) != Some(self.address.key)
@@ -11962,7 +11966,7 @@ impl ActiveBeamResidentReadScope<'_> {
 }
 
 impl<'scope> ActiveBeamResidentScope<'scope> {
-    fn read(&self) -> ActiveBeamResidentReadScope<'_> {
+    pub(crate) fn read(&self) -> ActiveBeamResidentReadScope<'_> {
         ActiveBeamResidentReadScope {
             runtime_owner: self.runtime_owner,
             slot_requests: self.slot_requests,
