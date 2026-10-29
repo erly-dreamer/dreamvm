@@ -510,3 +510,52 @@ fn persistent_release_copies_nested_unread_binary_occurrences() {
         ),
     );
 }
+
+#[test]
+fn magic_backing_counts_toward_shared_heap_limit() {
+    compare_entry(
+        "magic_backing_limits",
+        concat!(
+            "[{atomics,100,false,completed},{atomics,100,true,completed},",
+            "{atomics,200000,false,completed},{atomics,200000,true,killed},",
+            "{counters,100,false,completed},{counters,100,true,completed},",
+            "{counters,200000,false,completed},{counters,200000,true,killed},",
+            "{write_concurrency,100,false,completed},{write_concurrency,100,true,completed},",
+            "{write_concurrency,200000,false,completed},{write_concurrency,200000,true,killed}]",
+        ),
+    );
+}
+
+#[test]
+fn recovered_magic_backing_counts_toward_shared_heap_limit() {
+    compare_entry(
+        "magic_recovery_limits",
+        "[{false,completed},{true,killed}]",
+    );
+}
+
+#[test]
+fn shared_map_siblings_keep_magic_backing_across_literal_release() {
+    compare_entry(
+        "shared_map_magic_accounting",
+        concat!(
+            "[{flat,on_heap,false,{0,0},true,{200133,0},true,{{200133,0},true,{true,true,true,true,true,true,1024,0}}},",
+            "{flat,on_heap,true,{0,0},true,{200133,0},true,killed},",
+            "{flat,off_heap,false,{0,0},true,{200133,0},true,{{200133,0},true,{true,true,false,true,true,true,1024,0}}},",
+            "{flat,off_heap,true,{0,0},true,{200133,0},true,killed},",
+            "{hamt,on_heap,false,{0,0},true,{0,0},true,{{200133,0},true,{true,true,true,true,true,true,1024,0}}},",
+            "{hamt,on_heap,true,{0,0},true,{0,0},true,{{200133,0},true,killed}},",
+            "{hamt,off_heap,false,{0,0},true,{0,0},true,{{200133,0},true,{true,true,false,true,true,true,1024,0}}},",
+            "{hamt,off_heap,true,{0,0},true,{0,0},true,{{200133,0},true,killed}}]",
+        ),
+    );
+}
+
+#[test]
+fn unread_magic_carrier_settles_only_when_collected() {
+    compare_entry(
+        "magic_unread_carrier",
+        "[{on_heap,{{200005,0},{200005,0},{200005,0},0}},\
+         {off_heap,{{0,0},{0,0},{200005,0},0}}]",
+    );
+}

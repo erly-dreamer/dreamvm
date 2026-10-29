@@ -31,7 +31,8 @@
          persistent_release_dependency_target/2,
          persistent_unread_nested_release/0, persistent_unread_nested_target/2,
          persistent_map_head_origins/0, persistent_map_version_release/0,
-         shared_map_unread_accounting/0]).
+         shared_map_unread_accounting/0, magic_backing_limits/0,
+         magic_recovery_limits/0, shared_map_magic_accounting/0, magic_unread_carrier/0]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -1601,3 +1602,171 @@ shared_map_unread_probe(Shape, Mode, Limit) ->
             after persistent_release_remaining(Deadline) -> error(shared_kill_timeout) end
     end,
     {Shape, Mode, Limit, Before, Minor, MinorUsage, Full, FullUsage, Final, Result}.
+
+%% OTP charges magic binary orig_size at birth and when a collection moves its
+%% reference. Set the limit after creation so this exercises collection.
+magic_backing_limits() ->
+    [{Kind, Count, Include, magic_backing_probe(Kind, Count, Include)} ||
+        Kind <- [atomics, counters, write_concurrency], Count <- [100, 200000],
+        Include <- [false, true]].
+
+magic_backing_probe(Kind, Count, Include) ->
+    Parent = self(),
+    {Pid, Ref} = spawn_monitor(fun() ->
+        Value = magic_backing_new(Kind, Count),
+        process_flag(max_heap_size, #{size => 10000, kill => true,
+            error_logger => false, include_shared_binaries => Include}),
+        true = erlang:garbage_collect(),
+        Parent ! {magic_completed, self(), magic_backing_get(Kind, Value)}
+    end),
+    magic_backing_result(Pid, Ref).
+
+magic_backing_new(atomics, Count) -> atomics:new(Count, []);
+magic_backing_new(counters, Count) -> counters:new(Count, [atomics]);
+magic_backing_new(write_concurrency, Count) -> counters:new(Count, [write_concurrency]).
+
+magic_backing_get(atomics, Value) -> atomics:get(Value, 1);
+magic_backing_get(_, Value) -> counters:get(Value, 1).
+
+magic_backing_result(Pid, Ref) ->
+    receive
+        {magic_completed, Pid, 0} ->
+            receive {'DOWN', Ref, process, Pid, normal} -> completed
+            after 5000 -> error(magic_down_timeout) end;
+        {'DOWN', Ref, process, Pid, killed} -> killed
+    after 5000 -> error(magic_result_timeout) end.
+
+%% Recover a live same-VM magic reference from ETF after setting the limit.
+magic_recovery_limits() ->
+    [{Include, magic_recovery_probe(Include)} || Include <- [false, true]].
+
+magic_recovery_probe(Include) ->
+    Parent = self(),
+    Value = atomics:new(200000, []),
+    Encoded = term_to_binary(Value),
+    {Pid, Ref} = spawn_monitor(fun() ->
+        process_flag(max_heap_size, #{size => 10000, kill => true,
+            error_logger => false, include_shared_binaries => Include}),
+        Parent ! {magic_ready, self()},
+        receive {magic_encoded, Binary} ->
+            Recovered = binary_to_term(Binary),
+            true = erlang:garbage_collect(),
+            Parent ! {magic_completed, self(), atomics:get(Recovered, 1)}
+        after 5000 -> error(magic_encoded_timeout) end
+    end),
+    receive {magic_ready, Pid} -> Pid ! {magic_encoded, Encoded}
+    after 5000 -> error(magic_ready_timeout) end,
+    Result = magic_backing_result(Pid, Ref),
+    0 = atomics:get(Value, 1),
+    Result.
+
+%% Sibling versions share both a binary and a magic reference through literal
+%% release while an original map remains in the receiver's unread queue.
+shared_map_magic_accounting() ->
+    [shared_map_magic_probe(Shape, Mode, Include) ||
+        Shape <- [flat, hamt], Mode <- [on_heap, off_heap],
+        Include <- [false, true]].
+
+shared_map_magic_probe(Shape, Mode, Include) ->
+    Key = {?MODULE, shared_map_magic, Shape, Mode, Include},
+    Magic = atomics:new(200000, []),
+    Leaf = {binary:copy(<<73>>, 1024), Magic},
+    Map = maps:put(magic_leaf, Leaf, shared_map_unread_base(Shape)),
+    ok = persistent_term:put(Key, Map),
+    Parent = self(),
+    Deadline = erlang:monotonic_time(millisecond) + 5000,
+    {Pid, Monitor} = spawn_opt(fun() ->
+        Original = persistent_term:get(Key),
+        First = maps:put(1, first, Original),
+        Second = maps:put(2, second, Original),
+        self() ! {magic_unread, Original},
+        Parent ! {magic_map_ready, self()},
+        receive magic_map_limit ->
+            process_flag(max_heap_size, #{size => 100000, kill => true,
+                error_logger => false, include_shared_binaries => Include})
+        after 5000 -> error(magic_map_limit_timeout) end,
+        Parent ! {magic_map_limited, self()},
+        receive magic_map_inspect ->
+            Received = receive {magic_unread, Value} -> Value
+                       after 5000 -> error(magic_map_unread_timeout) end,
+            OriginalLeaf = maps:get(magic_leaf, Original),
+            FirstLeaf = maps:get(magic_leaf, First),
+            SecondLeaf = maps:get(magic_leaf, Second),
+            ReceivedLeaf = maps:get(magic_leaf, Received),
+            Report = {erts_debug:same(OriginalLeaf, FirstLeaf),
+                erts_debug:same(OriginalLeaf, SecondLeaf),
+                erts_debug:same(OriginalLeaf, ReceivedLeaf),
+                Original =:= Received, maps:get(1, First) =:= first,
+                maps:get(2, Second) =:= second,
+                byte_size(element(1, ReceivedLeaf)),
+                atomics:get(element(2, ReceivedLeaf), 1)},
+            Parent ! {magic_map_report, self(), Report},
+            receive magic_map_stop -> {Original, First, Second, Received} end
+        after 5000 -> error(magic_map_inspect_timeout) end
+    end, [monitor, {min_heap_size, 10000}, {message_queue_data, Mode}]),
+    receive {magic_map_ready, Pid} -> ok
+    after persistent_release_remaining(Deadline) -> error(magic_map_ready_timeout) end,
+    true = persistent_term:erase(Key),
+    _ = persistent_release_wait(Pid, Deadline),
+    Pid ! magic_map_limit,
+    receive {magic_map_limited, Pid} -> ok
+    after persistent_release_remaining(Deadline) -> error(magic_map_limited_timeout) end,
+    Before = map_binary_usage(Pid),
+    Minor = erlang:garbage_collect(Pid, [{type, minor}]),
+    MinorUsage = map_binary_usage(Pid),
+    Full = erlang:garbage_collect(Pid, [{type, major}]),
+    Result = case process_info(Pid, status) of
+        undefined ->
+            receive {'DOWN', Monitor, process, Pid, Reason} -> Reason
+            after persistent_release_remaining(Deadline) -> error(magic_map_kill_timeout) end;
+        _ ->
+            FullUsage = map_binary_usage(Pid),
+            Final = erlang:garbage_collect(Pid, [{type, major}]),
+            case process_info(Pid, status) of
+                undefined ->
+                    receive {'DOWN', Monitor, process, Pid, Reason} -> {FullUsage, Final, Reason}
+                    after persistent_release_remaining(Deadline) -> error(magic_map_final_kill_timeout) end;
+                _ ->
+                    Pid ! magic_map_inspect,
+                    Report = receive {magic_map_report, Pid, Value} -> Value
+                             after persistent_release_remaining(Deadline) -> error(magic_map_report_timeout) end,
+                    Pid ! magic_map_stop,
+                    receive {'DOWN', Monitor, process, Pid, normal} -> ok
+                    after persistent_release_remaining(Deadline) -> error(magic_map_down_timeout) end,
+                    {FullUsage, Final, Report}
+            end
+    end,
+    0 = atomics:get(Magic, 1),
+    {Shape, Mode, Include, Before, Minor, MinorUsage, Full, Result}.
+
+%% An unread copied shell in an off-heap message stays deferred until the
+%% receiver actually collects it after dequeue. An on-heap shell moves during
+%% the first collection, while the message is still unread.
+magic_unread_carrier() ->
+    [magic_unread_carrier_probe(Mode) || Mode <- [on_heap, off_heap]].
+
+magic_unread_carrier_probe(Mode) ->
+    Parent = self(),
+    Magic = atomics:new(200000, []),
+    {Pid, Ref} = spawn_opt(fun() ->
+        receive magic_carrier_go -> ok
+        after 5000 -> error(magic_carrier_go_timeout) end,
+        Before = map_binary_usage(self()),
+        receive {magic_carrier_value, Value} ->
+            Dequeued = map_binary_usage(self()),
+            true = erlang:garbage_collect(),
+            Collected = map_binary_usage(self()),
+            Parent ! {magic_carrier_report, self(), Before, Dequeued,
+                      Collected, atomics:get(Value, 1)}
+        after 5000 -> error(magic_carrier_value_timeout) end
+    end, [monitor, {message_queue_data, Mode}]),
+    Pid ! {magic_carrier_value, Magic},
+    true = erlang:garbage_collect(Pid),
+    Pid ! magic_carrier_go,
+    Result = receive {magic_carrier_report, Pid, Before, Dequeued, Collected, N} ->
+        {Before, Dequeued, Collected, N}
+    after 5000 -> error(magic_carrier_report_timeout) end,
+    receive {'DOWN', Ref, process, Pid, normal} -> ok
+    after 5000 -> error(magic_carrier_down_timeout) end,
+    0 = atomics:get(Magic, 1),
+    {Mode, Result}.
