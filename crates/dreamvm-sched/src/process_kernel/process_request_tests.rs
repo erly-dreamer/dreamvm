@@ -428,7 +428,10 @@ fn finite_cleanup_receives_published_duplicate_but_preserves_later_direct_and_pr
     for _ in 0..128 {
         match kernel.step_process_request(&caller, member, true, &mut work_performed) {
             RequestStep::Advanced if member.phase == RequestPhase::Cleanup => break,
-            RequestStep::Advanced | RequestStep::Retry => {}
+            RequestStep::Advanced => {}
+            // Retry ends the bounded drive turn. The next turn receives a
+            // fresh budget just like drive_process_requests does.
+            RequestStep::Retry => work_performed = 0,
             _ => {
                 panic!("the first published reply must reach its actual alias-withdrawal boundary")
             }
@@ -483,7 +486,8 @@ fn finite_cleanup_receives_published_duplicate_but_preserves_later_direct_and_pr
                 completed = true;
                 break;
             }
-            RequestStep::Advanced | RequestStep::Retry => {}
+            RequestStep::Advanced => {}
+            RequestStep::Retry => work_performed = 0,
             RequestStep::Waiting => panic!("the frozen cleanup cannot wait for later tail mail"),
         }
     }
