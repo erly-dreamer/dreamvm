@@ -535,7 +535,7 @@ pub(super) unsafe extern "C" fn fun_call_prepare(run: *mut CanonicalRunPrefix, c
         let active_slot = context.active_slot;
         let service = context.service;
         let slots = &mut *context.slots;
-        let (status, target) = context.scope.commit_local_fun(receipt, fun, arity,
+        let (status, target) = context.scope.commit_fun(receipt, fun, arity,
             || observers_current(run), |callable, server, target_ip, target_arity, frame_depth| {
                 let frame_depth = frame_depth.checked_add(1)?;
                 if let Some((index, target)) = slots.find_entry(callable, target_ip) {
