@@ -3,6 +3,7 @@
 use super::*;
 use dreamvm_process::ResidentInstructionAction;
 
+#[allow(clippy::large_enum_variant, reason = "retain the original move-only instruction error")]
 pub(super) enum ProjectionWalk {
     Declined,
     Continue {
@@ -24,6 +25,7 @@ pub(super) enum ProjectionWalk {
 /// The first source has already passed the original debit and preflight.
 /// Later sources stop before their original preflight whenever the loan cannot
 /// safely proceed; the caller settles those boundaries after the loan closes.
+#[allow(clippy::too_many_arguments, reason = "the original accounting and lexical owners remain explicit")]
 pub(super) fn walk(
     process: &mut ProcessImpl,
     context: &mut ProcessBifCtx<'_, '_>,
