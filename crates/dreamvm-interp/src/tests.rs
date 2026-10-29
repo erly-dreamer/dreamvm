@@ -5183,14 +5183,23 @@ fn exercise_retained_map_query_selection(stale_destination: bool) {
             })
             .unwrap();
             heap.with_term_scope(|mut scope| {
-                let built = scope.prepare_term_build(
-                    &activation.lease,
-                    plan,
-                    dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
-                    |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
-                    |_admission| Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
-                ).unwrap_or_else(|_| panic!("the query source builds"))
-                    .build().unwrap().into_parts().0;
+                let built = scope
+                    .prepare_term_build(
+                        &activation.lease,
+                        plan,
+                        dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                            0,
+                            Box::new([]),
+                        )
+                        .unwrap(),
+                        |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+                        |_admission| Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                    )
+                    .unwrap_or_else(|_| panic!("the query source builds"))
+                    .build()
+                    .unwrap()
+                    .into_parts()
+                    .0;
                 built.publish_into(&mut process.x_regs[if ordinal == 0 { 3 } else { 0 }]);
             });
         }
@@ -5255,36 +5264,61 @@ fn exercise_retained_map_query_selection(stale_destination: bool) {
     };
 
     if !stale_destination {
-        let lifecycle = InterpreterExecutionRootLifecycle::Running { x_extent: 1, y_extent: 2 };
+        let lifecycle = InterpreterExecutionRootLifecycle::Running {
+            x_extent: 1,
+            y_extent: 2,
+        };
         let counts = process.execution_root_counts(lifecycle, false);
         let root_count: usize = counts.counts.iter().sum();
         heap.collect_with_region_root_inventory(
-            &activation.lease, dreamvm_term::RegionSetCollectionKind::Full,
+            &activation.lease,
+            dreamvm_term::RegionSetCollectionKind::Full,
             |admission| {
                 let mut roots = dreamvm_gc::Rootset::with_capacity(root_count);
                 let query_start = core::cell::Cell::new(None);
                 let mut next = 0;
                 let mut post = None;
-                process.visit_execution_roots_mut(lifecycle, |role, root| {
-                    admission.admit(*root).unwrap();
-                    if role == InterpreterExecutionRootRole::ResidentGetMapElementsSource && query_start.get().is_none() {
-                        query_start.set(Some(next));
-                    }
-                    roots.push(root);
-                    next += 1;
-                }, |_, _, _, _, _| {}, |generation, roots_len, semantic_len, workspace| {
-                    post = Some(dreamvm_gc::ProcessRegionPostCollection::none().with_map_query(
-                        generation, query_start.get().unwrap(),
-                        counts.get(InterpreterExecutionRootRole::ResidentGetMapElementsSource),
-                        roots_len, semantic_len, workspace,
-                    ));
-                }, |_, _, _, _| {}, |_, _, _, _, _| {}, |_, _, _, _, _, _| {});
+                process.visit_execution_roots_mut(
+                    lifecycle,
+                    |role, root| {
+                        admission.admit(*root).unwrap();
+                        if role == InterpreterExecutionRootRole::ResidentGetMapElementsSource
+                            && query_start.get().is_none()
+                        {
+                            query_start.set(Some(next));
+                        }
+                        roots.push(root);
+                        next += 1;
+                    },
+                    |_, _, _, _, _| {},
+                    |generation, roots_len, semantic_len, workspace| {
+                        post = Some(
+                            dreamvm_gc::ProcessRegionPostCollection::none().with_map_query(
+                                generation,
+                                query_start.get().unwrap(),
+                                counts.get(
+                                    InterpreterExecutionRootRole::ResidentGetMapElementsSource,
+                                ),
+                                roots_len,
+                                semantic_len,
+                                workspace,
+                            ),
+                        );
+                    },
+                    |_, _, _, _| {},
+                    |_, _, _, _, _| {},
+                    |_, _, _, _, _, _| {},
+                );
                 assert_eq!(next, root_count);
                 Ok::<_, Infallible>((roots, post.unwrap()))
             },
-        ).unwrap_or_else(|_| panic!("the complete query inventory collects"));
+        )
+        .unwrap_or_else(|_| panic!("the complete query inventory collects"));
         assert_ne!(process.x_regs[0], prefix);
-        assert_eq!(process.resident_get_map_elements.as_deref().unwrap().roots[0], process.x_regs[0]);
+        assert_eq!(
+            process.resident_get_map_elements.as_deref().unwrap().roots[0],
+            process.x_regs[0]
+        );
     }
 
     let literals = activation
@@ -5368,10 +5402,12 @@ fn exercise_retained_map_query_selection(stale_destination: bool) {
         process.resident_get_map_elements = Some(heap.with_term_scope(|mut scope| {
             let (forward, inverse) = holder.prepare(&mut scope, &activation.lease).unwrap();
             let flight = holder.withdraw(forward);
-            assert!(ResidentGetMapElementsOwner::prepare_restore(
-                &flight, &mut scope, &foreign.lease,
-            ).is_err());
-            ResidentGetMapElementsOwner::validate_restore(&flight, &mut scope, &activation.lease).unwrap();
+            assert!(
+                ResidentGetMapElementsOwner::prepare_restore(&flight, &mut scope, &foreign.lease,)
+                    .is_err()
+            );
+            ResidentGetMapElementsOwner::validate_restore(&flight, &mut scope, &activation.lease)
+                .unwrap();
             ResidentGetMapElementsOwner::restore(flight, inverse)
         }));
         let holder = process.resident_get_map_elements.take().unwrap();
@@ -5379,9 +5415,13 @@ fn exercise_retained_map_query_selection(stale_destination: bool) {
             let (forward, _inverse) = holder.prepare(&mut scope, &activation.lease).unwrap();
             let flight = holder.withdraw(forward);
             let inverse = ResidentGetMapElementsOwner::prepare_restore(
-                &flight, &mut scope, &activation.lease,
-            ).unwrap();
-            ResidentGetMapElementsOwner::validate_restore(&flight, &mut scope, &activation.lease).unwrap();
+                &flight,
+                &mut scope,
+                &activation.lease,
+            )
+            .unwrap();
+            ResidentGetMapElementsOwner::validate_restore(&flight, &mut scope, &activation.lease)
+                .unwrap();
             ResidentGetMapElementsOwner::restore(flight, inverse)
         }));
         let retained = process.resident_get_map_elements.as_deref().unwrap();
@@ -5390,7 +5430,6 @@ fn exercise_retained_map_query_selection(stale_destination: bool) {
         assert!(retained.owner.same_dispatch_owner(&request.owner));
         assert_eq!(retained.kind, ResidentMapQueryKind::GetMapElements);
         assert!(retained.selection.is_some());
-
     }
     assert_eq!(
         process.y_top, 2,
@@ -5422,7 +5461,9 @@ fn exercise_retained_map_query_selection(stale_destination: bool) {
     assert_eq!(results.len(), 1);
 
     if !stale_destination {
-        process.finish_get_map_elements_settlement(request, results).unwrap();
+        process
+            .finish_get_map_elements_settlement(request, results)
+            .unwrap();
         assert_eq!(process.y_stack[1], proof.small(99).unwrap());
         assert!(process.resident_get_map_elements.is_none());
         return;
