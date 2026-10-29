@@ -4311,14 +4311,12 @@ pub(super) fn load_static_module_artifact_for_store(
     artifact: StaticModuleArtifact,
     accounting: &ArtifactAccountingScope,
 ) -> Result<Arc<TextArtifact>, StoreArtifactLoadError> {
-    if artifact.manifest().key().dimensions().product
-        == NativeExecutionProduct::ScopedTransactionAbi35
-        || artifact.manifest().key().dimensions().product == NativeExecutionProduct::CanonicalRunAbi36
-    {
-        return Err(StoreArtifactLoadError {
-            error: SafeArtifactLoadError::TransactionProductCommitment,
-        });
-    }
+    let error = match artifact.manifest().key().dimensions().product {
+        NativeExecutionProduct::ScopedTransactionAbi35 => Some(SafeArtifactLoadError::TransactionProductCommitment),
+        NativeExecutionProduct::CanonicalRunAbi36 => Some(SafeArtifactLoadError::CanonicalRunProductCommitment),
+        _ => None,
+    };
+    if let Some(error) = error { return Err(StoreArtifactLoadError { error }); }
     load_static_module_artifact(artifact, accounting)
         .map_err(|error| StoreArtifactLoadError { error })
 }
