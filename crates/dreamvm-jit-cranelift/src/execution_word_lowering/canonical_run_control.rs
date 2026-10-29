@@ -7,7 +7,7 @@
 use dreamvm_interp::StandardCost;
 use dreamvm_bif_erlang::{BifTable, SelectedSmallArithmeticOperator};
 use dreamvm_native_statepoint::TransactionScalarInput;
-use dreamvm_ir::{ControlFlowEdgeKind, DreamModule, Instruction, Operand, Register};
+use dreamvm_ir::{ControlFlowEdgeKind, DreamModule, Instruction, Operand, Register, UnresolvedOutcomeProof};
 use dreamvm_native_statepoint::{TransactionPlan, TransactionPlanRejection};
 
 /// The initial operations whose bounded operands are passed directly to their
@@ -77,7 +77,12 @@ pub(crate) fn canonical_run_sources(
         let ordinal = u32::try_from(index).map_err(|_| TransactionPlanRejection::Storage)?;
         let ip = u32::try_from(site.source.offset.index()).map_err(|_| TransactionPlanRejection::Semantic)?;
         let instruction = binding.resolve_instruction(site.source).ok_or(TransactionPlanRejection::Semantic)?;
-        let operation = if site.state.is_some() && site.initialized.is_some() {
+        let unresolved_tail = plan.execution().unresolved_outcomes().iter().any(|proof| {
+            matches!(proof, UnresolvedOutcomeProof::AtomicTailCallDeallocation {
+                deallocate_instruction, tail_call_instruction, ..
+            } if *deallocate_instruction == site.source.offset || *tail_call_instruction == site.source.offset)
+        });
+        let operation = if site.state.is_some() && site.initialized.is_some() && !unresolved_tail {
             match instruction {
                 Instruction::Label { .. } => Some(CanonicalRunOperation::Label),
                 Instruction::Line { .. } => Some(CanonicalRunOperation::Line),
