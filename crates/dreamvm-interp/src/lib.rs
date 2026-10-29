@@ -15416,7 +15416,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             debugger_saved_x: None,
             native_caller: None,
             #[cfg(feature = "scoped-transaction-jit")]
-            transaction_caller: false,
+            transaction_caller: !nominate_native,
         });
         self.process.ip = target_ip;
         if self.stop_at_admitted_local_entry(
@@ -20523,7 +20523,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             debugger_saved_x: None,
             native_caller,
             #[cfg(feature = "scoped-transaction-jit")]
-            transaction_caller: false,
+            transaction_caller: !nominate_native,
         });
         self.process.ip = entry_ip;
         if let Some((request, commit)) = prepared {
@@ -23197,7 +23197,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 debugger_saved_x: None,
                 native_caller: None,
                 #[cfg(feature = "scoped-transaction-jit")]
-                transaction_caller: false,
+                transaction_caller: !nominate_native,
             });
         }
         self.process.ip = entry_ip;
