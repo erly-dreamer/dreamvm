@@ -190,7 +190,7 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
     #[doc(hidden)]
     pub fn commit_local_call(
         &mut self, receipt: &mut NativeCanonicalRunReceipt,
-        label: u32, arity: u32, target_ip: usize,
+        label: u32, arity: u32, target_ip: usize, tail: bool,
     ) -> dreamvm_native_code::CanonicalRunOutcome {
         use dreamvm_native_code::CanonicalRunOutcome as Outcome;
         if !self.publish_before_source(*receipt) { return Outcome::ProtocolError; }
@@ -215,7 +215,15 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
             #[cfg(feature = "test-observability")]
             dispatch_observation::note_instruction();
             let owner = dispatcher.cur_module.owner().dispatch_borrow();
-            let step = dispatcher.perform_local_call(&arity, &Label(label), &owner, false);
+            let step = if tail {
+                dispatcher.op_call_only_with_nomination(&arity, &Label(label), &owner, None, false)
+                    .map(|step| match step {
+                        NativeTermCallOnlyStep::Dispatch(step) => step,
+                        _ => unreachable!("the canonical tail does not request term-loop entry"),
+                    })
+            } else {
+                dispatcher.perform_local_call(&arity, &Label(label), &owner, false)
+            };
             let mut ip = dispatcher.process.ip;
             let mut fcalls = dispatcher.process.fcalls;
             let stopped = match step {

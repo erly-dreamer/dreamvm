@@ -15649,6 +15649,17 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         module: &ExecutionModuleDispatchBorrow,
         native_entry: Option<usize>,
     ) -> Result<NativeTermCallOnlyStep, InterpError> {
+        self.op_call_only_with_nomination(arity, label, module, native_entry, true)
+    }
+
+    fn op_call_only_with_nomination(
+        &mut self,
+        arity: &u32,
+        label: &Label,
+        module: &ExecutionModuleDispatchBorrow,
+        native_entry: Option<usize>,
+        nominate_native: bool,
+    ) -> Result<NativeTermCallOnlyStep, InterpError> {
         let target_ip = resolve_label(&self.cur_module, *label)?;
 
         if let Some(entry_ip) = native_entry
@@ -15675,13 +15686,14 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 resume_ip: target_ip,
             }));
         }
-        self.finish_local_call_entry(
+        self.finish_local_call_entry_with_nomination(
             *arity,
             *label,
             target_ip,
             NativeLocalCallKind::Only,
             native_entry,
             has_trace_mark,
+            nominate_native,
         )
     }
 
