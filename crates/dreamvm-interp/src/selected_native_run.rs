@@ -387,31 +387,68 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
         }
     }
 
-    /// Commit a canonical fun call and hand its actual target to the dispatcher.
-    /// This path retains the original fun metadata and environment ownership.
+    /// Bind one local fun generation before committing its canonical frame.
     #[doc(hidden)]
-    pub fn call_fun(&mut self, receipt: &mut NativeCanonicalRunReceipt, fun: Register, arity: u32)
-        -> dreamvm_native_code::CanonicalRunOutcome
-    {
+    pub fn commit_local_fun<R: Copy>(
+        &mut self, receipt: &mut NativeCanonicalRunReceipt, fun: Register, arity: u32,
+        bind: impl FnOnce(&CallableGenerationLease, &mut dreamvm_code_server::CodeServer, usize, u32, usize) -> Option<R>,
+    ) -> (dreamvm_native_code::CanonicalRunOutcome, Option<R>) {
         use dreamvm_native_code::CanonicalRunOutcome as Outcome;
-        if !self.publish_before_source(*receipt) { return Outcome::ProtocolError; }
+        if !self.publish_before_source(*receipt) { return (Outcome::ProtocolError, None); }
         let result = self.with_dispatcher(|dispatcher| {
             let owner = dispatcher.cur_module.owner().dispatch_borrow();
             let ip = dispatcher.process.ip;
             let Some(instruction @ Instruction::CallFun2 { .. }) = owner.module().instructions.get(ip) else {
-                return (Outcome::BeforeSource, None);
+                return (Outcome::BeforeSource, None, None);
             };
             if dispatcher.process.gates.bits() != 0 || dispatcher.process.try_reserve_return_frames(1).is_err() {
-                return (Outcome::BeforeSource, None);
+                return (Outcome::BeforeSource, None, None);
             }
+            // Keep no term word across the binding callback. The original
+            // source register is re-read only after that short loan ends.
+            let metadata = match dispatcher.read_selected_fun_metadata(fun, arity) {
+                Ok((_, Some(actual), Some(metadata))) if actual == arity && metadata.kind == dreamvm_term::FunKind::Local => metadata,
+                _ => return (Outcome::BeforeSource, None, None),
+            };
+            let Some(env_top) = (arity as usize).checked_add(metadata.environment_len) else {
+                return (Outcome::BeforeSource, None, None);
+            };
+            let additional_x = env_top.saturating_sub(dispatcher.process.x_regs.len());
+            if env_top > X_REG_COUNT || dispatcher.process.x_regs.try_reserve(additional_x).is_err() {
+                return (Outcome::BeforeSource, None, None);
+            }
+            let Some(server) = dispatcher.proc_ctx.as_ref().and_then(|context| context.code_server) else {
+                return (Outcome::BeforeSource, None, None);
+            };
+            let LocalFunGeneration::Callable(target_owner) = acquire_selected_local_fun_generation(&metadata, Some(server.as_ref())) else {
+                return (Outcome::BeforeSource, None, None);
+            };
+            let Some(metadata) = resolve_selected_wire_local_fun(metadata, target_owner.activated_module()) else {
+                return (Outcome::BeforeSource, None, None);
+            };
+            let Ok(entry_ip) = resolve_label(&target_owner.dispatch_borrow(), Label(metadata.fun_label)) else {
+                return (Outcome::BeforeSource, None, None);
+            };
+            let Some(target_arity) = target_owner.module().function_at_ip(entry_ip).map(|function| function.arity) else {
+                return (Outcome::BeforeSource, None, None);
+            };
+            let ExecutionModuleOwnerKind::Callable(callable) = &target_owner.record.kind else {
+                return (Outcome::BeforeSource, None, None);
+            };
+            let Some(target) = bind(callable, &mut server.lock().unwrap_or_else(std::sync::PoisonError::into_inner), entry_ip, target_arity, dispatcher.process.call_stack.len()) else {
+                return (Outcome::BeforeSource, None, None);
+            };
             let cost = dispatcher.selected_instruction_cost(instruction, &owner, ip);
             let before = dispatcher.process.fcalls;
             let after = before.saturating_sub(cost as i32);
             let steps = receipt.instruction_steps.saturating_add(1);
             if dispatcher.preemptible && LatencyPolicy::ALLOW_PREEMPTION
                 && (steps >= SLOT_STEP_CAP || dreamvm_gc::young_alloc_pressure()) {
-                return (Outcome::BeforeSource, None);
+                return (Outcome::BeforeSource, Some(target), None);
             }
+            let Ok(fun_word) = dispatcher.process.resident_process_word(fun) else {
+                return (Outcome::BeforeSource, Some(target), None);
+            };
             dispatcher.process.fcalls = after;
             dispatcher.slot_steps = steps;
             receipt.instruction_steps = steps;
@@ -429,7 +466,11 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
             dispatcher.process.gates.expire_debugger_x_context();
             #[cfg(feature = "test-observability")]
             dispatch_observation::note_instruction();
-            let step = dispatcher.op_call_fun2(&arity, &fun, owner.module());
+            let target_identity = Arc::as_ptr(&target_owner.record);
+            let step = dispatcher.commit_prepared_local_fun(
+                PreparedLocalFunCall { owner: target_owner, entry_ip, environment_len: metadata.environment_len, argument_arity: arity },
+                fun_word, DispatchSite::CallFun, None, false,
+            );
             dispatcher.reconcile_canonical_run_transition(&step);
             let mut next_ip = dispatcher.process.ip;
             let mut fcalls = dispatcher.process.fcalls;
@@ -438,9 +479,11 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
                     return match dispatcher.finish_successful_instruction_postlude(&mut next_ip, &mut fcalls) {
                         Ok(_) => {
                             dispatcher.process.ip = next_ip; dispatcher.process.fcalls = fcalls;
-                            (Outcome::Handoff, None)
+                            receipt.reductions = fcalls;
+                            let matching = next_ip == entry_ip && Arc::as_ptr(&dispatcher.cur_module.owner().record) == target_identity;
+                            (if matching { Outcome::CallReady } else { Outcome::Handoff }, Some(target), None)
                         }
-                        Err(error) => (Outcome::Pending, Some(NativeCanonicalRunOutput::Pending(error))),
+                        Err(error) => (Outcome::Pending, Some(target), Some(NativeCanonicalRunOutput::Pending(error))),
                     };
                 }
                 Ok(step) => DispatchStop::Step(step),
@@ -451,15 +494,15 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
             ) {
                 Ok(DispatchInstructionOutcome::Continue { ip, fcalls }) => {
                     dispatcher.process.ip = ip; dispatcher.process.fcalls = fcalls;
-                    (Outcome::Handoff, None)
+                    (Outcome::Handoff, Some(target), None)
                 }
-                Ok(DispatchInstructionOutcome::Finished(_)) => (Outcome::Terminal, Some(NativeCanonicalRunOutput::Finished)),
-                Err(error) => (Outcome::Pending, Some(NativeCanonicalRunOutput::Pending(error))),
+                Ok(DispatchInstructionOutcome::Finished(_)) => (Outcome::Terminal, Some(target), Some(NativeCanonicalRunOutput::Finished)),
+                Err(error) => (Outcome::Pending, Some(target), Some(NativeCanonicalRunOutput::Pending(error))),
             }
         });
         match result {
-            Some((status, output)) => { self.output = output; status }
-            None => Outcome::ProtocolError,
+            Some((status, target, output)) => { self.output = output; (status, target) }
+            None => (Outcome::ProtocolError, None),
         }
     }
 

@@ -366,7 +366,34 @@ pub(super) extern "C" fn external_call_prepare(run: *mut CanonicalRunPrefix, cod
 
 pub(super) extern "C" fn fun_call_prepare(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, fun: u32, arity: u32) -> u32 {
     let Some(fun) = register(fun) else { return Outcome::ProtocolError as u32 };
-    with_leaf(run, code, source, |context, receipt, _run| context.scope.call_fun(receipt, fun, arity))
+    with_leaf(run, code, source, |context, receipt, run| {
+        if context.depth == context.waiting.len() || !context.slots.has_capacity() { return Outcome::BeforeSource; }
+        let Some((successor, ip)) = context.slots.continuation(context.active_slot, receipt.source_ordinal) else { return Outcome::BeforeSource; };
+        let active_slot = context.active_slot;
+        let service = context.service;
+        let slots = &mut *context.slots;
+        let (status, target) = context.scope.commit_local_fun(receipt, fun, arity,
+            |callable, server, target_ip, target_arity, frame_depth| {
+                let frame_depth = frame_depth.checked_add(1)?;
+                let binding = service.bind_ready_canonical_run(server, callable, target_ip, target_arity)?;
+                let index = slots.used();
+                match slots.insert(binding, callable, target_ip) {
+                    Ok(target) => Some((target, index, frame_depth)),
+                    Err(binding) => {
+                        if let Err(_binding) = slots.retain_refused(binding) { std::process::abort(); }
+                        None
+                    }
+                }
+            });
+        if status != Outcome::CallReady { return status; }
+        let Some((target, slot, frame_depth)) = target else { return Outcome::ProtocolError; };
+        context.waiting[context.depth] = Some(WaitingCaller { slot: active_slot, successor, ip, frame_depth });
+        context.depth += 1;
+        context.active_slot = slot;
+        run.target = target;
+        run.active_code = target.code;
+        Outcome::CallReady
+    })
 }
 
 pub(crate) struct CanonicalRunInvocationResult {
