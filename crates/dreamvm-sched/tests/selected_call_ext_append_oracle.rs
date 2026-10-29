@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Real-BEAM differential for selected `erlang:++/2` `call_ext` settlement.
 
 use std::process::Command;

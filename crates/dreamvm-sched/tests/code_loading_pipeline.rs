@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! End-to-end proof of the code-loading pipeline BIFs:
 //!   `erlang:prepare_loading/2`, `erlang:has_prepared_code_on_load/1`,
 //!   `erlang:finish_loading/1`, `erlang:finish_after_on_load/2`.

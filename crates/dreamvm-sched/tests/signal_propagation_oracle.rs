@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Signal-propagation oracle tests for DREAM's scheduler integration.
 //!
 //! # Purpose

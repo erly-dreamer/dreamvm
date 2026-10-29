@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Differential oracle (PROBE): scheduler run-queue ordering of a
 //! reply-then-exit worker's message-reply wakeup vs its linked supervisor's
 //! EXIT-signal wakeup.

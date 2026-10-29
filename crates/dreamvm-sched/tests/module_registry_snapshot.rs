@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Exact activated dispatch snapshot invariants.
 //!
 //! Portable modules enter callable-current and dispatch state through one

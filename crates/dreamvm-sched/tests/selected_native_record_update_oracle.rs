@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Real-BEAM differential for selected OTP 29 native-record operations.
 
 use std::process::Command;

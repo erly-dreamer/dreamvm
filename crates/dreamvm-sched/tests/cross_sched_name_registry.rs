@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Cross-scheduler registered-name registry consistency (multi-scheduler K-A
 //! chunk 5c).
 //!

@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! The original receive candidate survives its required self-signal prefix.
 //!
 //! OTP authority: erl_bif_info.c::pi_maybe_flush_signals uses the FROM_ID

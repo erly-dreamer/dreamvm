@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Differential oracle: `erlang:statistics(garbage_collection | io)` +
 //! `erlang:system_profile/2` message shapes (v0.6 observability).
 //!

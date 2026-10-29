@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! `:dbg` EMPTY-match-spec call-trace oracle (observability O5 residual).
 //!
 //! This pins the `dbg:tpl(M, F, [])` / `dbg:tp(M, F, [])` path: an EMPTY

@@ -59,7 +59,9 @@
 
 use dreamvm_gc::{ProcessHeap, ProcessRegionPostCollection, Rootset};
 use dreamvm_term::{RegionSetCollectionKind, VmIdentityDomain, VmIdentityRuntimeOwner};
+#[cfg(feature = "beam")]
 use dreamvm_test_harness::Harness;
+#[cfg(feature = "beam")]
 use erly_etf::Term;
 
 // ---------------------------------------------------------------------------
@@ -70,6 +72,7 @@ use erly_etf::Term;
 /// via the scheduler. Returns the 5-tuple result or panics on any VM error.
 ///
 /// Returns `(compute_result, min_gcs_before, min_gcs_after, reds_before, reds_after)`.
+#[cfg(feature = "beam")]
 fn run_gc_stats_probe() -> (i64, i64, i64, i64, i64) {
     let mut harness = Harness::new();
     harness
@@ -94,6 +97,7 @@ fn run_gc_stats_probe() -> (i64, i64, i64, i64, i64) {
     }
 }
 
+#[cfg(feature = "beam")]
 fn extract_int(term: &Term, label: &str) -> i64 {
     match term {
         Term::SmallInteger(n) => i64::from(*n),
@@ -115,6 +119,7 @@ fn extract_int(term: &Term, label: &str) -> i64 {
 /// OTP verified: `mise exec -- erl -noshell -eval
 ///   "F = fun F(0, A) -> A; F(N, A) when N > 0 -> F(N - 1, A + N * 3 + 3) end,
 ///    io:format(\"~p~n\", [F(500, 0)]), halt(0)."` -> 377250.
+#[cfg(feature = "beam")]
 #[test]
 fn gc_stats_probe_compute_result_is_377250() {
     let (compute, _, _, _, _) = run_gc_stats_probe();
@@ -143,6 +148,7 @@ fn gc_stats_probe_compute_result_is_377250() {
 /// author must verify the new trigger semantics are correct.
 ///
 /// Contract: `minor_gcs_after >= minor_gcs_before` (monotone or reset by major).
+#[cfg(feature = "beam")]
 #[test]
 fn gc_stats_probe_minor_gcs_monotone() {
     let (_, min_before, min_after, _, _) = run_gc_stats_probe();
@@ -160,6 +166,7 @@ fn gc_stats_probe_minor_gcs_monotone() {
 }
 
 /// The minor_gcs_before is non-negative.
+#[cfg(feature = "beam")]
 #[test]
 fn gc_stats_probe_minor_gcs_before_is_non_negative() {
     let (_, min_before, _, _, _) = run_gc_stats_probe();
@@ -186,6 +193,7 @@ fn gc_stats_probe_minor_gcs_before_is_non_negative() {
 /// **TIER-B regression signal**: the reduction accounting must not stop working
 /// after B1/B2/B3 land. This test catches any change that accidentally decouples
 /// fcall counting from `Process::reductions`.
+#[cfg(feature = "beam")]
 #[test]
 fn gc_stats_probe_reductions_increase_during_computation() {
     let (_, _, _, reds_before, reds_after) = run_gc_stats_probe();
@@ -211,6 +219,7 @@ fn gc_stats_probe_reductions_increase_during_computation() {
 /// Each completed GC contributes its semantic movement and modeled resize
 /// charge. The tail-recursive accumulator keeps little live data per GC,
 /// so the collection contribution is small relative to instruction work.
+#[cfg(feature = "beam")]
 #[test]
 fn gc_stats_probe_reductions_delta_exceeds_minimum() {
     let (_, _, _, reds_before, reds_after) = run_gc_stats_probe();
@@ -360,6 +369,7 @@ fn gc_cost_formula_constants_are_stable() {
 ///
 /// This runs through the selected scheduler entry and its production GC
 /// boundaries. The portable ETF result is projected only after completion.
+#[cfg(feature = "beam")]
 #[test]
 fn sieve_via_scheduler_survives_heap_pressure_gc() {
     let mut harness = Harness::new();

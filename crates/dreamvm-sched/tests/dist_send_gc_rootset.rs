@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! A detached remote-send envelope survives the sender's actual collection.
 //!
 //! The committed BEAM fixture sends `[42]`, then requests self collection.

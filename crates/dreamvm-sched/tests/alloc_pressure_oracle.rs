@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Real BEAM live-list survival through allocation-pressure collection.
 //!
 //! The committed probe builds a complete 20000-cell list. Its minor-collection

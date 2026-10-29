@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Ordinary bytecode callbacks do not satisfy OTP's tracer NIF requirement.
 //! `erl_trace.c::erts_term_to_tracer` rejects a missing `lookup_tracer_nif`.
 

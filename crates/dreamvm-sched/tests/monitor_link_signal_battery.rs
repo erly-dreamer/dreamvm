@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Differential battery for monitor / demonitor / link / unlink + exit-signal
 //! + DOWN-message semantics, driven end-to-end through the DREAM scheduler.
 //!

@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Bare `[local]` call-trace MESSAGE delivery oracle (observability O5).
 //!
 //! Companion to `dbg_trace_smoke_oracle.rs` and `tpl_tail_call_oracle.rs`. Both

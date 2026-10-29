@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Per-VM ownership of live TCP listener and socket tables.
 
 use std::sync::Arc;

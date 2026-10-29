@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Selected two-scheduler soft-purge transport and lifecycle oracle.
 //!
 //! This test runs the real `purge_live_frame.beam` fixture with the caller and

@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Per-VM ownership of live UDP resource tables.
 
 use std::sync::Arc;

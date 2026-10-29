@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Cross-VM isolation for the logger backend and crashdump log snapshot.
 
 use std::sync::Arc;

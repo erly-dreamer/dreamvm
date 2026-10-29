@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! The local channel-alias reply route (v0.8 C3): `reply_gen_call` routes an
 //! `[alias | Ref]`-tagged reply for a LOCAL alias TO THE ALIAS REF
 //! (`SendDest::LocalAliasRef`), and the drain resolves it through the alias

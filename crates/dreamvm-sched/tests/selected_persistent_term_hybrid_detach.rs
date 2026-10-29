@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Real-BEAM selected persistent-term Hybrid detach and GC oracle.
 
 use std::process::Command;

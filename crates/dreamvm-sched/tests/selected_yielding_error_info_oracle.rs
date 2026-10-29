@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Real-BEAM oracle for selected yielding-BIF exception metadata.
 
 use std::process::Command;

@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Queries follow the exact owner of a pending BEAM child before placement.
 
 use dreamvm_atom_table::AtomTable;

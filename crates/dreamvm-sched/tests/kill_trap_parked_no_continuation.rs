@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Fatal exits stop a selected trap before its continuation sends to a watcher.
 //! A trappable exit still abandons the trap and resumes that continuation.
 

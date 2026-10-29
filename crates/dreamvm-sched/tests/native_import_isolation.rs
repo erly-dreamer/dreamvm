@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Per-VM ownership and reload behavior for native import diagnostics.
 
 use std::sync::Arc;

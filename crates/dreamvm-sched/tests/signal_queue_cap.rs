@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! M5 integration tests for the additive `max_signal_queue_len` off-heap
 //! (in-transit) signal-queue cap.
 //!

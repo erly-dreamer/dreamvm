@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Functional traversal evidence from the real selected ETF BIFs.
 //!
 //! Exact read-site counters prove payload access; source-opening counts alone

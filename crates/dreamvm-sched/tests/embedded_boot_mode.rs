@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Integration tests for `-mode embedded` code-loading gate.
 //!
 //! In embedded mode OTP does not auto-load modules on cross-module dispatch

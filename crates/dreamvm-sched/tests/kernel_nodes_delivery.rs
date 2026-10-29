@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! v0.8 C7: node topology as `Delivery` -- the producer/consumer wire-agreement
 //! proof.
 //!

@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Per-VM ownership of modern `socket` resources.
 
 use std::sync::Arc;

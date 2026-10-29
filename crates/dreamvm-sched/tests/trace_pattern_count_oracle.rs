@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! `erlang:trace_pattern/3` wildcard MATCH-COUNT differential oracle.
 //!
 //! A module-wildcard `trace_pattern({M,'_','_'}, true, Flags)` returns the

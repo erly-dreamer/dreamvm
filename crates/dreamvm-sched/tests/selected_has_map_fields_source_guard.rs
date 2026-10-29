@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Real BEAM lowering evidence for dynamic and activated map membership.
 
 use dreamvm_bif_erlang::BifTable;

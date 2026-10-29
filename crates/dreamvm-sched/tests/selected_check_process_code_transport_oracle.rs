@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Real-BEAM selected `check_process_code` system-task convergence oracle.
 //!
 //! A holder on scheduler 1 parks with live continuations into the old module

@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Real-BEAM selected Flat, promotion, and HAMT map-update oracle.
 //!
 //! The fixture separates resident Flat replacement, a raw-same exact no-op,

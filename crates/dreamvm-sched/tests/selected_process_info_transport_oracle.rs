@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Real-BEAM oracle for selected cross-scheduler `process_info/2` transport.
 //!
 //! Every process in these tests executes the pinned-OTP fixture. Rust fixes

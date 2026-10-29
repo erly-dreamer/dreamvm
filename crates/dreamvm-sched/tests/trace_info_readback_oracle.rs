@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Differential oracle for `erlang:trace/3` flag-list validation +
 //! `erlang:trace_info/2` MFA read-back, driven end-to-end through the real
 //! BIFs from BEAM bytecode (trace match-spec sweep, ADR 0008).

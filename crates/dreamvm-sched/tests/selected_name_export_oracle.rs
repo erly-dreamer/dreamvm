@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Real-BEAM oracle for selected `whereis/1` and `function_exported/3`.
 
 use std::process::Command;

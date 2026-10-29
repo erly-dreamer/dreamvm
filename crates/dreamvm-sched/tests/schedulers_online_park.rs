@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Offline physical owners drain original control and evacuation custody.
 //!
 //! Unbound ordinary BEAM owners move to an online physical home before their

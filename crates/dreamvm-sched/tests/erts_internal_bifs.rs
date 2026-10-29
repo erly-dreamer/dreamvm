@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Real BEAM coverage of ordinary internal purge refusal and debugger wrappers.
 //!
 //! OTP restricts `purge_module/2` to its privileged code-purger process before

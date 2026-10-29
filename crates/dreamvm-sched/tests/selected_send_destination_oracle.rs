@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Real-BEAM oracle for the complete selected send destination boundary.
 //!
 //! The committed fixture exercises the `send` opcode and external

@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Cross-scheduler old-code purge coverage.
 //!
 //! The holder runs on scheduler 1 while the process calling `soft_purge` or

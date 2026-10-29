@@ -42,6 +42,10 @@ heap and GC sizing authority. Native-only operations reject unsupported BEAM
 and remote capabilities with typed errors. At least one build shape must be
 enabled.
 
+BEAM-only integration targets require `beam`; observer-enabled BEAM targets
+also require `test-observability`. Native-only library tests and independent
+heap accounting controls remain available with `native-processes` alone.
+
 A complete unclaimed scheduler may move during runtime assembly. Its Store
 home claim then binds boot, process drive, fiber polling, close, shutdown and
 drop to one OS thread. Per-scheduler mutable tables are not shared between

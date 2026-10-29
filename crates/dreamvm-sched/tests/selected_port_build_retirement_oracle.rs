@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Real-BEAM oracle for selected direct-port build-retirement settlement.
 
 #![cfg(feature = "test-observability")]

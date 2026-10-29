@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Node-wide process enumeration from a scheduler with a sibling-owned resident.
 //!
 //! The command-line boot driver currently admits BEAM children on its own

@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Pinned-OTP and real-BEAM oracle for `prim_file:list_dir/1` warning policy.
 //!
 //! The fixture runs the actual BIF through both call forms over Unix filenames

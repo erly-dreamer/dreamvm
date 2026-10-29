@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Verify that the committed append fixture retains its real call_ext opcode.
 
 #[test]

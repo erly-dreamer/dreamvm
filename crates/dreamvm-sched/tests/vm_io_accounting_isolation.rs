@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Per-VM ownership for `statistics(io)` host-I/O totals.
 
 use std::sync::Arc;

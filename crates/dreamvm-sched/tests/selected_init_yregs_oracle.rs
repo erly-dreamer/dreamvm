@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Real-BEAM differential for selected `init_yregs` execution.
 
 use std::process::Command;

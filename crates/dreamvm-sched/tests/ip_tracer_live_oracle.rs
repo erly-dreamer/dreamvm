@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Real-bytecode IP-tracer setup and live OTP driver framing.
 
 use std::io::Read;

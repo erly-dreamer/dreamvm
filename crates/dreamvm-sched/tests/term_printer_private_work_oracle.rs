@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Real BEAM and pinned OTP receipts for the rooted ERTS diagnostic printer.
 
 use std::process::Command;

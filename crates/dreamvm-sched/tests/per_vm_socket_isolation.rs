@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Per-VM isolation for the socket-delivery substrate (task #39e -- Phase 2).
 //!
 //! Two `Scheduler` instances in the same process must never share their

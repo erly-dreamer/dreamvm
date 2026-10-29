@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Persistent clock monitors through the original selected BEAM signal path.
 //! The pinned oracle uses the Unix timeout launcher to bound its child.
 

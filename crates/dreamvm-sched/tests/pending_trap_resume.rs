@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Real BEAM calls retain selected trap futures and publish their built results.
 
 use std::sync::Arc;

@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Cross-scheduler `erlang:cancel_timer/1,2` + `read_timer/1,2` of a timer armed
 //! on a SIBLING scheduler (#126, the cancel/read routing leg).
 //!

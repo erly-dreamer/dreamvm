@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! End-to-end proof of the off-VM `eval` substrate primitive
 //! (`Scheduler::eval_handle` -> `HostOp::Eval` -> transient BEAM-visible runner
 //! -> channel-alias reply). This is the R4 eval helper backing `Node::eval`.

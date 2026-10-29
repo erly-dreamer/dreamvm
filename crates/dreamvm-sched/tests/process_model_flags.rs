@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Integration tests for v0.6 process-model flag correctness.
 //!
 //! # What these tests cover

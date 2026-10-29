@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! `init:stop/0` drains the run queue before the halt surfaces.
 //!
 //! OTP's `init:stop/0` is asynchronous (`init.erl:536`: `init ! {stop,stop}`,

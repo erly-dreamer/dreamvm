@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! `Scheduler::run_entry` must hand back the entry process's value the moment
 //! that process exits, whatever the rest of the node is still doing.
 //!

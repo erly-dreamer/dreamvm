@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Unsettled local monitor publication agrees with the pinned OTP scheduler.
 
 use std::sync::Arc;

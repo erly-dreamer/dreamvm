@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! Per-scheduler async-BIF owner attribution (K-A chunk 5g).
 //!
 //! The current-slot pid that socket/TLS BIFs read via

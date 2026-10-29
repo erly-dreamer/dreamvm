@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! observer_cli BIF-surface acceptance test (v0.6 Phase 12).
 //!
 //! Verifies the four BIF-surface fixes that unblock observer_cli startup:

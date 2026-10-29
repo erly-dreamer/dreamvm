@@ -1,3 +1,5 @@
+#![cfg(feature = "beam")]
+
 //! End-to-end OTP 27+ SESSION-SCOPED trace oracle (observability O5, session API).
 //!
 //! The companion to `dbg_trace_smoke_oracle.rs`. That oracle drives the LEGACY
