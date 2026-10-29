@@ -1467,6 +1467,16 @@ pub(crate) enum OwnerLocalDirectMessageAttempt {
     Published(bool),
 }
 
+#[cfg(test)]
+thread_local! {
+    static PANIC_AFTER_DIRECT_SEND_PUBLICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn panic_after_next_direct_send_publication() {
+    PANIC_AFTER_DIRECT_SEND_PUBLICATION.with(|armed| armed.set(true));
+}
+
 /// Preadmit the final Inbox operation, then publish one copied root directly
 /// while the exact routes-disabled owner remains exclusively stopped.
 #[cfg(feature = "beam")]
@@ -1589,6 +1599,12 @@ pub(crate) fn try_commit_owner_local_direct_message(
             process.install_selected_receive_trace_holder(receive_trace);
         }
         process.status = ProcessStatus::Runnable;
+        #[cfg(test)]
+        PANIC_AFTER_DIRECT_SEND_PUBLICATION.with(|armed| {
+            if armed.replace(false) {
+                panic!("injected postpublication send incident");
+            }
+        });
         Some(completes_without_trace)
     }) {
         Ok(Some(completed)) => OwnerLocalDirectMessageAttempt::Published(completed),
