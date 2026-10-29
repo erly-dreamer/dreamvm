@@ -1269,6 +1269,30 @@ mod tests {
                         let ValueDef::Result(load, _) = function.dfg.value_def(callee) else { return false; };
                         matches!(function.dfg.insts[load], InstructionData::Load { offset, .. } if i32::from(offset) == absolute)
                     }).unwrap_or_else(|| panic!("{fixture}:{name} missing required helper {helper_offset}"));
+                if helper_offset == core::mem::offset_of!(CanonicalRunHelpers, is_reference) {
+                    let block = draft.context.func.layout.inst_block(call).expect("guard block");
+                    let branch = draft.context.func.layout.last_inst(block).expect("helper result branch");
+                    let InstructionData::Brif { blocks, .. } = &draft.context.func.dfg.insts[branch] else { panic!("helper result branch") };
+                    let success = blocks[0].block(&draft.context.func.dfg.value_lists);
+                    let branch = draft.context.func.layout.last_inst(success).expect("guard predicate branch");
+                    let InstructionData::Brif { blocks, .. } = &mut draft.context.func.dfg.insts[branch] else { panic!("guard predicate branch") };
+                    blocks.swap(0, 1);
+                    assert!(verify_completed_canonical_run(&draft.context.func, &prepared.verification_plan,
+                        &prepared.verification_sources, expected).is_none(), "reversed reference guard must refuse");
+                    let InstructionData::Brif { blocks, .. } = &mut draft.context.func.dfg.insts[branch] else { unreachable!() };
+                    blocks.swap(0, 1);
+                }
+                if helper_offset == core::mem::offset_of!(CanonicalRunHelpers, external_tail_prepare) {
+                    let coordinate = draft.context.func.dfg.inst_args(call)[4];
+                    let ValueDef::Result(constant, _) = draft.context.func.dfg.value_def(coordinate) else { panic!("tail source coordinate") };
+                    let InstructionData::UnaryImm { imm, .. } = &mut draft.context.func.dfg.insts[constant] else { panic!("tail source coordinate") };
+                    let original = *imm;
+                    *imm = 123456789_i64.into();
+                    assert!(verify_completed_canonical_run(&draft.context.func, &prepared.verification_plan,
+                        &prepared.verification_sources, expected).is_none(), "changed external tail target must refuse");
+                    let InstructionData::UnaryImm { imm, .. } = &mut draft.context.func.dfg.insts[constant] else { unreachable!() };
+                    *imm = original;
+                }
                 let callee = draft.context.func.dfg.inst_args(call)[0];
                 let ValueDef::Result(load, _) = draft.context.func.dfg.value_def(callee) else {
                     unreachable!()
