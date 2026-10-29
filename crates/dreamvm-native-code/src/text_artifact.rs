@@ -905,6 +905,10 @@ impl TextArtifactDescriptor {
                     .scoped_transaction_fingerprints()
                     .map_err(|_| TextArtifactDescriptorError::UnsupportedProduct(product))?;
             }
+            NativeExecutionProduct::CanonicalRunAbi36 => {
+                manifest.key().canonical_run_fingerprints()
+                    .map_err(|_| TextArtifactDescriptorError::UnsupportedProduct(product))?;
+            }
             NativeExecutionProduct::LegacyOwningAbi12 => {}
             NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
                 manifest

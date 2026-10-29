@@ -4536,6 +4536,9 @@ fn load_parts_with_hooks(
                 return Err(SafeArtifactLoadError::IntegerProductCommitment);
             }
         }
+        NativeExecutionProduct::CanonicalRunAbi36 => {
+            return Err(SafeArtifactLoadError::TransactionProductCommitment);
+        }
         NativeExecutionProduct::ScopedTransactionAbi35 => {
             #[cfg(feature = "scoped-transaction-jit")]
             {

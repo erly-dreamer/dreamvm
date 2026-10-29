@@ -176,7 +176,8 @@ impl ArtifactManifest {
         };
         match self.key.dimensions().product {
             NativeExecutionProduct::ScopedTermControlAbi30
-            | NativeExecutionProduct::ScopedTransactionAbi35 => {}
+            | NativeExecutionProduct::ScopedTransactionAbi35
+            | NativeExecutionProduct::CanonicalRunAbi36 => {}
             NativeExecutionProduct::LegacyOwningAbi12 => {
                 if self
                     .definitions
@@ -302,6 +303,9 @@ impl ArtifactManifest {
                             AbiLayout::new(104, 8),
                         ]),
                     )
+                }
+                crate::NativeExecutionProduct::CanonicalRunAbi36 => {
+                    return Err(ArtifactManifestError::ScopedTransactionProductGraph);
                 }
                 crate::NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
                     for definition in &self.definitions {

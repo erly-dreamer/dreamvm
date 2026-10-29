@@ -532,6 +532,10 @@ enum PersistentProductInputs {
         plan: Fingerprint,
         layout: Fingerprint,
     },
+    CanonicalRun {
+        plan: Fingerprint,
+        layout: Fingerprint,
+    },
     ExecutionWordInteger {
         reconstruction: Fingerprint,
         layout: Fingerprint,
@@ -612,7 +616,8 @@ impl PersistentArtifactKey {
             } => Ok((reconstruction, layout)),
             PersistentProductInputs::Legacy
             | PersistentProductInputs::ScopedTermControl { .. }
-            | PersistentProductInputs::ScopedTransaction { .. } => {
+            | PersistentProductInputs::ScopedTransaction { .. }
+            | PersistentProductInputs::CanonicalRun { .. } => {
                 Err(PersistentArtifactError::WrongProduct)
             }
         }
@@ -691,6 +696,42 @@ impl PersistentArtifactKey {
         }
     }
 
+    /// Construct a canonical-run key from the actual source and provider commitments.
+    ///
+    /// # Errors
+    /// Rejects synthetic source or a different execution product.
+    pub fn try_new_canonical_run(
+        source: BeamSourceIdentity,
+        dimensions: ArtifactDimensions,
+        plan: Fingerprint,
+        layout: Fingerprint,
+    ) -> Result<Self, PersistentArtifactError> {
+        if dimensions.product != NativeExecutionProduct::CanonicalRunAbi36 {
+            return Err(PersistentArtifactError::WrongProduct);
+        }
+        match source {
+            BeamSourceIdentity::RawBeam(beam) => Ok(Self {
+                beam,
+                dimensions,
+                inputs: PersistentProductInputs::CanonicalRun { plan, layout },
+            }),
+            BeamSourceIdentity::Synthetic => Err(PersistentArtifactError::SyntheticSource),
+        }
+    }
+
+    /// Return the canonical run's mandatory plan and physical layout commitments.
+    ///
+    /// # Errors
+    /// Rejects every other product.
+    pub fn canonical_run_fingerprints(
+        &self,
+    ) -> Result<(Fingerprint, Fingerprint), PersistentArtifactError> {
+        match self.inputs {
+            PersistentProductInputs::CanonicalRun { plan, layout } => Ok((plan, layout)),
+            _ => Err(PersistentArtifactError::WrongProduct),
+        }
+    }
+
     /// Return the exact raw BEAM identity.
     pub const fn beam(&self) -> RawBeamSha256 {
         self.beam
@@ -718,7 +759,8 @@ impl PersistentArtifactKey {
         out.u8(self.dimensions.product.artifact_discriminant());
         match self.inputs {
             PersistentProductInputs::ScopedTermControl { plan, layout }
-            | PersistentProductInputs::ScopedTransaction { plan, layout } => {
+            | PersistentProductInputs::ScopedTransaction { plan, layout }
+            | PersistentProductInputs::CanonicalRun { plan, layout } => {
                 out.fixed(plan.as_bytes());
                 out.fixed(layout.as_bytes());
             }
@@ -843,6 +885,10 @@ impl PersistentArtifactKey {
                     layout: Fingerprint::new(decoder.array()?),
                 }
             }
+            NativeExecutionProduct::CanonicalRunAbi36 => PersistentProductInputs::CanonicalRun {
+                plan: Fingerprint::new(decoder.array()?),
+                layout: Fingerprint::new(decoder.array()?),
+            },
             NativeExecutionProduct::LegacyOwningAbi12 => PersistentProductInputs::Legacy,
             NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
                 PersistentProductInputs::ExecutionWordInteger {

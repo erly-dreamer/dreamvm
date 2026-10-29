@@ -690,6 +690,7 @@ fn render_dimensions(output: &mut String, prefix: &str, dimensions: &ArtifactDim
             }
             NativeExecutionProduct::ScopedTermControlAbi30 => "ScopedTermControlAbi30",
             NativeExecutionProduct::ScopedTransactionAbi35 => "ScopedTransactionAbi35",
+            NativeExecutionProduct::CanonicalRunAbi36 => "CanonicalRunAbi36",
         },
     );
     let provider_abi = dimensions.product.abi_version();

@@ -1623,6 +1623,9 @@ fn artifact_abi_requirements(
         NativeExecutionProduct::ScopedTermControlAbi30 => {
             crate::execution_word_lowering::term_entry_adapter::term_provider_requirements()
         }
+        NativeExecutionProduct::CanonicalRunAbi36 => {
+            return Err(ArtifactObjectError::NonPersistentPlan);
+        }
         NativeExecutionProduct::ScopedTransactionAbi35 => {
             #[cfg(feature = "scoped-transaction-jit")]
             {
