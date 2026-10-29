@@ -38,8 +38,23 @@ The [shared current-process Cell](rejected/dreamvm-process.md#shared-current-pro
 is unselected. Its modest ring CPU gain over the encoder parent comes with
 more instructions; the nine-pair pre-encoder ring control is slower in every
 pair. Source review finds no need for mutable Process access through a shared
-facade. The direct-owner callback cut remains under implementation and has no
-performance acceptance yet.
+facade. The direct-owner callback cut below removes that layer.
+
+## Direct current-process ownership
+
+The [direct-owner candidate](runs/direct-current-ownership-2026-10-29.md) passes
+the original exclusive Process borrow through resident-dependent callbacks.
+Against the encoder parent, ring uses less CPU in all twelve pairs across two
+campaigns; the nine-pair repeat median changes -2.200%, with narrowly overlapping
+extreme ranges. Instructions fall about 0.52%. ETF uses more CPU in all twelve
+pairs; the nine-pair repeat median changes +0.522%. gen_server CPU ranges overlap
+and its A/A drifts, so no CPU gain is qualified there.
+
+The pre-encoder ring control initially regresses, then overlaps in a larger
+repeat. Neither that repeat nor a gain over the encoder parent establishes
+pre-encoder or historical recovery. Source reviews, affected strict lint,
+focused semantic controls and native-only compositions pass. Integrated gate
+and workspace nextest remain pending.
 
 ## Streaming non-string lists
 

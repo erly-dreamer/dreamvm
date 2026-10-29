@@ -26,6 +26,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Direct current-process ownership, 2026-10-29](direct-current-ownership-2026-10-29.md)
+
 - [Streaming non-string lists, 2026-10-29](streaming-lists-2026-10-29.md)
 
 - [Cold map holders, 2026-10-29](cold-map-holders-2026-10-29.md)

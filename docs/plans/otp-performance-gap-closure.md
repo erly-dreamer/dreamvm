@@ -59,6 +59,14 @@ an independent ring repeat costs more CPU. Keep its pre-encoder parent as a
 control for the shared current-resident custody cut; a gain over this
 intermediate regression alone is not historical recovery.
 
+The [direct current-process owner](../perf/runs/direct-current-ownership-2026-10-29.md)
+removes repeated current access machinery through actual scheduler, interpreter
+and Process consumers. Source review, affected strict lint, focused lease laws
+and native-only compositions pass; integrated gate and workspace nextest remain
+pending. Its ring gain against the encoder parent and small repeated ETF cost
+are local trades, not original recovery. Next shared-execution work must target
+a substantial attributed boundary rather than another field or inline change.
+
 ## Implementation priorities
 
 Use current source and matched measurements to choose the highest-value
