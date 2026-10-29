@@ -363,3 +363,8 @@ pub(super) extern "C" fn external_call_prepare(run: *mut CanonicalRunPrefix, cod
         Outcome::CallReady
     })
 }
+
+pub(super) extern "C" fn fun_call_prepare(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, fun: u32, arity: u32) -> u32 {
+    let Some(fun) = register(fun) else { return Outcome::ProtocolError as u32 };
+    with_leaf(run, code, source, |context, receipt, _run| context.scope.call_fun(receipt, fun, arity))
+}

@@ -387,6 +387,82 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
         }
     }
 
+    /// Commit a canonical fun call and hand its actual target to the dispatcher.
+    /// This path retains the original fun metadata and environment ownership.
+    #[doc(hidden)]
+    pub fn call_fun(&mut self, receipt: &mut NativeCanonicalRunReceipt, fun: Register, arity: u32)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        use dreamvm_native_code::CanonicalRunOutcome as Outcome;
+        if !self.publish_before_source(*receipt) { return Outcome::ProtocolError; }
+        let result = self.with_dispatcher(|dispatcher| {
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            let ip = dispatcher.process.ip;
+            let Some(instruction @ Instruction::CallFun2 { .. }) = owner.module().instructions.get(ip) else {
+                return (Outcome::BeforeSource, None);
+            };
+            if dispatcher.process.gates.bits() != 0 || dispatcher.process.try_reserve_return_frames(1).is_err() {
+                return (Outcome::BeforeSource, None);
+            }
+            let cost = dispatcher.selected_instruction_cost(instruction, &owner, ip);
+            let before = dispatcher.process.fcalls;
+            let after = before.saturating_sub(cost as i32);
+            let steps = receipt.instruction_steps.saturating_add(1);
+            if dispatcher.preemptible && LatencyPolicy::ALLOW_PREEMPTION
+                && (steps >= SLOT_STEP_CAP || dreamvm_gc::young_alloc_pressure()) {
+                return (Outcome::BeforeSource, None);
+            }
+            dispatcher.process.fcalls = after;
+            dispatcher.slot_steps = steps;
+            receipt.instruction_steps = steps;
+            receipt.reductions = after;
+            let mut settlement_before = before;
+            let mut settlement_cost = cost;
+            if dispatcher.preemptible && LatencyPolicy::ALLOW_PREEMPTION
+                && (LatencyPolicy::should_yield(after) || dispatcher.original_call_has_pending_controls()) {
+                *dispatcher.process.gates.paid_call_source_mut() = Some(PaidCallSource {
+                    owner: Arc::clone(&dispatcher.cur_module.owner().record), ip,
+                });
+                settlement_before = after;
+                settlement_cost = 0;
+            }
+            dispatcher.process.gates.expire_debugger_x_context();
+            #[cfg(feature = "test-observability")]
+            dispatch_observation::note_instruction();
+            let step = dispatcher.op_call_fun2(&arity, &fun, owner.module());
+            dispatcher.reconcile_canonical_run_transition(&step);
+            let mut next_ip = dispatcher.process.ip;
+            let mut fcalls = dispatcher.process.fcalls;
+            let stopped = match step {
+                Ok(DispatchStep::Continue) => {
+                    return match dispatcher.finish_successful_instruction_postlude(&mut next_ip, &mut fcalls) {
+                        Ok(_) => {
+                            dispatcher.process.ip = next_ip; dispatcher.process.fcalls = fcalls;
+                            (Outcome::Handoff, None)
+                        }
+                        Err(error) => (Outcome::Pending, Some(NativeCanonicalRunOutput::Pending(error))),
+                    };
+                }
+                Ok(step) => DispatchStop::Step(step),
+                Err(error) => DispatchStop::Error(error),
+            };
+            match dispatcher.finish_original_instruction(
+                Err(stopped), &owner, next_ip, fcalls, settlement_before, settlement_cost, steps, false, false, false, None,
+            ) {
+                Ok(DispatchInstructionOutcome::Continue { ip, fcalls }) => {
+                    dispatcher.process.ip = ip; dispatcher.process.fcalls = fcalls;
+                    (Outcome::Handoff, None)
+                }
+                Ok(DispatchInstructionOutcome::Finished(_)) => (Outcome::Terminal, Some(NativeCanonicalRunOutput::Finished)),
+                Err(error) => (Outcome::Pending, Some(NativeCanonicalRunOutput::Pending(error))),
+            }
+        });
+        match result {
+            Some((status, output)) => { self.output = output; status }
+            None => Outcome::ProtocolError,
+        }
+    }
+
     /// Execute the original paid send, retaining its exact effect owner on stop.
     #[doc(hidden)]
     pub fn send(&mut self, receipt: &mut NativeCanonicalRunReceipt)
