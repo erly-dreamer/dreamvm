@@ -469,6 +469,13 @@ pub(crate) fn invoke_canonical_run<'invoke, 'scope, 'dispatch, 'ctx, 'heap>(
         scope, service, slots, active_slot: 0,
         waiting: [None; crate::native_code_service::CanonicalCodeSlots::CAPACITY], depth: 0,
     };
+    let valid_initial = context.slots.target(0, initial.ordinal).is_some_and(|qualified| {
+        qualified.entry == initial.entry && qualified.code == initial.code
+    }) && context.slots.matches_source(0, initial.ordinal, source_ip)
+        && context.slots.binding(0).is_some_and(|binding| {
+            context.scope.matches_current_callable(|callable| binding.matches_activation(callable))
+        });
+    if !valid_initial { return None; }
     let (trace, expected_trace, debugger) = context.scope.trace_observations()?;
     let (reductions, steps, preemptible, pressure, cap) = context.scope.slot_observations()?;
     if trace.is_null() || debugger.is_null() || initial.entry.is_null() || initial.code.is_null() {
