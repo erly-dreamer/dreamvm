@@ -41,8 +41,48 @@ cost or establishes population density.
 
 These rows share one source and two binaries; they are not combined with
 earlier candidates' best rows. They qualify neither an ordinary-default gain
-nor original pre-C1/C3 recovery. The shared ordinary/native projection
-experiment is the next separately measured candidate.
+nor original pre-C1/C3 recovery. The separately measured adjacent projection
+experiment below is rejected.
+
+## Adjacent projection experiment
+
+The shared adjacent tuple projection is rejected and removed. Its ordinary ring
+CPU improvement does not justify the added complexity alongside a separated
+native gen_server regression. Do not continue with smaller projection
+experiments. The next candidate is the larger
+[canonical-state native run](../../design/s4-native-frames-and-links.md#canonical-state-native-run),
+which replaces the per-frontier generic operation bridge. A profile of the
+matched parent identifies entry, binding, shape and frontier costs; the profile
+is diagnostic, not release timing.
+
+The candidate source is `ba6161e37d`, with direct default-off
+`dreamvm-interp/adjacent-tuple-projection`; the native build also enables
+`dreamvm-jit-cranelift/scoped-transaction-jit`. The matched parent and its
+ordinary and native binary identities are in the preceding comparison. The
+candidate ordinary CLI SHA-256 is
+`e80ac42080d3b4d1006119afe1c8db74a86ffd398d1ac4a16b7e13723c23e4d0`;
+the native CLI SHA-256 is
+`daf2af2458dd3d45fc8bebc453c1ae47a7d7df9a4e98f6002e086ed70e65a52e`.
+Both retain the preceding toolchain, fixtures and build controls. The merged
+experiment was reverted; the resulting runtime tree matches the parent product.
+
+Each row uses five A/A and five alternating A/B pairs with complete OTP output
+and exit agreement, the same whole-child CPU and instruction measures, and
+observed minimum and maximum ranges. The A/A CPU ranges overlap in every row.
+
+| Configuration and workload | Parent CPU ms (range) | Candidate CPU ms (range) | CPU change | Instruction change |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary ring | 3,325.528 (3,314.041-3,364.105) | 3,246.975 (3,222.832-3,289.308) | -2.362% | +0.472% |
+| Ordinary gen_server | 14,028.625 (13,847.650-14,124.954) | 13,736.216 (13,352.161-13,979.997) | -2.084% | -0.353% |
+| Native ring | 4,665.657 (4,647.498-4,767.542) | 4,774.771 (4,735.118-4,899.403) | +2.339% | +1.246% |
+| Native gen_server | 21,356.519 (21,269.974-21,492.721) | 21,874.889 (21,759.504-21,945.912) | +2.427% | +0.273% |
+
+Ordinary ring and native gen_server CPU ranges separate; all five native
+gen_server pairs are slower. The other CPU ranges overlap, so their median
+changes do not qualify a gain or loss. Instruction ranges separate in every
+row. Candidate command peak RSS ranges are higher and separated in all four
+rows; command peaks do not establish per-process density or its cause. These
+results do not establish historical recovery.
 
 ## Earlier gen_server experiments
 

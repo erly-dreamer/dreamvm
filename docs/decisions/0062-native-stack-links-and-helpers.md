@@ -60,7 +60,7 @@ completes, so the replacement is a direct cutover.
 
 ### Scoped transaction implementation amendment
 
-The next complete native consumer is the local gen_server request transaction
+The ABI 3.5 correctness checkpoint targets the local gen_server request transaction
 specified in the [S4 scoped transaction contract](../design/s4-native-frames-and-links.md#scoped-transaction-implementation).
 It includes the real client, server loop, callback, reply and timeout owners.
 This amends the broader proposal's exit-only send, receive, fun and handler
@@ -84,7 +84,46 @@ until their complete supported consumers are replaced. Measure both useful
 entries and refused/unrelated-return overhead before acceptance. The broader
 ABI 4.0 stack/link proposal remains unselected.
 
+### Canonical-state native execution amendment
+
+The scoped ABI 3.5 implementation is an unpromoted correctness checkpoint.
+Matched ordinary releases show substantial native configuration losses on
+both the original request and ring workloads. Repeated per-frontier source,
+shape, instruction and settlement work, plus fresh call entry, remains visible
+in paired profiles. Those profiles do not attribute the entire loss or prove
+ordinary recovery.
+
+The next substantial consumer is the
+[canonical-state native run](../design/s4-native-frames-and-links.md#canonical-state-native-run).
+Select `CanonicalRunAbi36`, persistent discriminant 12 and exact ABI 3.6,
+under a direct default-off `canonical-run-jit` backend feature. It has its own
+helper graph, schema, signatures, lowering and physical commitments. Exact
+binding and invocation reject old or differently versioned providers even if
+sizes match. ABI 4/tag 9 and the broader NativeStack/cell proposal remain
+unselected; the candidate grants no new foundation unsafe exception.
+
+Use one take-once Dispatcher capability, narrow semantic helpers and canonical
+X/Y and real return/catch frames. Commit a linked call's canonical frame and
+module before child machine entry. Escape unwinds machine frames without
+recommitting or popping those canonical frames. Bound machine depth, keep
+tails from growing the host stack, and collect only after machine frames and
+loans end. Preserve exact original preflight, paid phase and successful
+postlude. No second scheduler, frame stack, root owner or binding directory
+is selected.
+
+The S4 contract owns the complete producer/consumer, safety and deletion fence.
+The real linked child with parent Y, forced Minor and slot end is an early
+feasibility control within that batch. Complete original request/ring behavior
+and performance against ordinary default decides selection, not improvement
+over ABI 3.5. Delete the replaced one-op bridge only after that full consumer
+is established; keep still-supported integer and ABI 3.0 boundaries. The
+broader proposal below remains conditional on a concrete consumer, not this
+implementation's default design.
+
 ### First complete producer and consumer boundary
+
+The following current-ABI integer boundaries and later ABI 4.0 proposal are
+separate conditional designs, not prerequisites for ABI 3.6.
 
 Before selecting a new artifact ABI, retain the current product's native
 caller across a non-tail `CallExt` and its ordinary interpreter dispatch. The
@@ -172,7 +211,8 @@ This does not close full L3 or S4, select the broader ABI, or claim a gain.
 
 ### One product
 
-Select `ExecutionWordNativeAbi40`, artifact discriminant 9, ABI 4.0, for
+For the broader proposal, select `ExecutionWordNativeAbi40`, artifact
+discriminant 9, ABI 4.0, for
 little-endian x86-64 Linux with System V. It replaces the integer product and
 deletes discriminants 1, 2, 3 and 8 and their features. The entry signature
 stays `entry(runtime*, code*, frame*) -> u32`. Exits are Return, Yield,

@@ -13,9 +13,12 @@ costs 1.385x CPU and 1.571x instructions for ring, and 1.590x CPU and 1.660x
 instructions for gen_server, against ordinary default builds of the same
 source. Five pairs have separated ranges. Source controls exercise the real
 reply reference guard and generated hot ring-loop arithmetic; useful coverage
-does not make this native configuration faster. It remains default off while
-the shared ordinary/native projection experiment is evaluated. Earlier
-qualification and rejected compact-boundary results remain in the report.
+does not make this native configuration faster. It remains default off. The
+subsequent [adjacent projection experiment](runs/scoped-transaction-2026-10-28.md#adjacent-projection-experiment)
+is rejected and removed: ordinary ring improves, but native gen_server slows
+with separated ranges. The next candidate is the canonical-state native run,
+replacing the generic per-frontier operation bridge. Earlier qualification and
+rejected compact-boundary results remain in the report.
 This experiment does not replace the selected-product standing below.
 
 ## Latest focused comparison
