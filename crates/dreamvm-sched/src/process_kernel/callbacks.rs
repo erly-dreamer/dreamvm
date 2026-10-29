@@ -46,6 +46,7 @@ pub(crate) enum ResidentAccess<'store> {
 }
 
 impl ResidentAccess<'_> {
+    #[cfg(feature = "beam")]
     pub(crate) fn with_current_read<R>(
         &self,
         read: impl FnOnce(ActiveBeamResidentReadScope<'_>) -> R,
@@ -70,6 +71,7 @@ impl ResidentAccess<'_> {
         }
     }
 
+    #[cfg(feature = "beam")]
     pub(crate) fn with_current_scope<R>(
         &mut self,
         run: impl FnOnce(&mut ActiveBeamResidentScope<'_>) -> R,
@@ -590,6 +592,7 @@ pub(crate) struct ResidentCallbackContext<'context, 'store> {
 }
 
 impl ResidentCallbackContext<'_, '_> {
+    #[cfg(feature = "beam")]
     pub(crate) fn split_current(
         &mut self,
     ) -> (

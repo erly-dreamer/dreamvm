@@ -11687,8 +11687,10 @@ pub(crate) struct ActiveBeamResidentMetadata<'scope> {
 /// Shared view of the same lease, used while a callback only observes it.
 pub(crate) struct ActiveBeamResidentReadScope<'scope> {
     runtime_owner: Option<&'scope dreamvm_term::VmIdentityRuntimeOwner>,
+    #[cfg(feature = "beam")]
     slot_requests: &'scope dreamvm_process::ResidentSlotRequests,
     required_inbox_prefix: &'scope RequiredInboxPrefix,
+    #[cfg(feature = "beam")]
     pending_service: &'scope Option<PendingResidentServiceRetry>,
     process: &'scope Process,
     store: &'scope ResidentStore,
@@ -11713,6 +11715,7 @@ fn read_active_peer_body<'store>(
 
 impl<'scope> ActiveBeamResidentScope<'scope> {
     /// Split a short loan without moving the outer active lease.
+    #[cfg(feature = "beam")]
     pub(crate) fn split_borrow(&mut self) -> (&mut Process, ActiveBeamResidentMetadata<'_>) {
         ActiveBeamResidentScope {
             runtime_owner: self.runtime_owner,
@@ -11792,8 +11795,10 @@ impl ActiveBeamResidentMetadata<'_> {
     ) -> ActiveBeamResidentReadScope<'short> {
         ActiveBeamResidentReadScope {
             runtime_owner: self.runtime_owner,
+            #[cfg(feature = "beam")]
             slot_requests: self.slot_requests,
             required_inbox_prefix: self.required_inbox_prefix,
+            #[cfg(feature = "beam")]
             pending_service: self.pending_service,
             process,
             store: self.store,
@@ -11830,6 +11835,7 @@ impl ActiveBeamResidentMetadata<'_> {
 }
 
 impl ActiveBeamResidentReadScope<'_> {
+    #[cfg(feature = "beam")]
     pub(crate) fn process(&self) -> &Process {
         self.process
     }
@@ -11886,7 +11892,7 @@ impl ActiveBeamResidentReadScope<'_> {
         {
             return false;
         }
-        let process = &*self.process;
+        let process = self.process;
         !process.has_staged_arrival()
             && !process
                 .generation_claim()
@@ -11992,8 +11998,10 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
     pub(crate) fn read(&self) -> ActiveBeamResidentReadScope<'_> {
         ActiveBeamResidentReadScope {
             runtime_owner: self.runtime_owner,
+            #[cfg(feature = "beam")]
             slot_requests: self.slot_requests,
             required_inbox_prefix: self.required_inbox_prefix,
+            #[cfg(feature = "beam")]
             pending_service: self.pending_service,
             process: self.process,
             store: self.store,
@@ -12136,6 +12144,7 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
         })
     }
 
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn process(&self) -> &Process {
         self.process
     }
