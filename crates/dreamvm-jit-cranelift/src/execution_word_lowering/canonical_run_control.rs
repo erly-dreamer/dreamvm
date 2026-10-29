@@ -41,6 +41,7 @@ pub(crate) enum CanonicalRunOperation {
     IsLt { left: u32, right: u32, kinds: u32, fail: u32 },
     SelectTupleArity { source: u32, table_coordinate: u32 },
     ExternalTail { coordinate: u32, arity: u32 },
+    SelfBif { coordinate: u32, destination: u32 },
     IsNil {
         source: u32,
         fail: u32,
@@ -407,6 +408,11 @@ pub(crate) fn canonical_run_sources(
                     label: label.0,
                     arity: *arity,
                 }),
+                Instruction::Bif0 { dest, dst }
+                    if dest.arity == 0
+                        && module.atom(dest.module).is_some_and(|atom| atom.as_str() == "erlang")
+                        && module.atom(dest.function).is_some_and(|atom| atom.as_str() == "self") =>
+                    Some(CanonicalRunOperation::SelfBif { coordinate: ip, destination: register(*dst) }),
                 Instruction::CallExtOnly { arity, .. } => Some(CanonicalRunOperation::ExternalTail { coordinate: ip, arity: *arity }),
                 Instruction::CallExt { arity, .. } => Some(CanonicalRunOperation::ExternalCall {
                     coordinate: ip,
@@ -671,6 +677,7 @@ pub(crate) fn source_fingerprint(
             CanonicalRunOperation::TestArity { source, arity, fail } => (38, smallvec::smallvec![source.into(), arity.into(), fail.into()]),
             CanonicalRunOperation::IsLt { left, right, kinds, fail } => (39, smallvec::smallvec![left.into(), right.into(), kinds.into(), fail.into()]),
             CanonicalRunOperation::SelectTupleArity { source, table_coordinate } => (40, smallvec::smallvec![source.into(), table_coordinate.into()]),
+            CanonicalRunOperation::SelfBif { coordinate, destination } => (42, smallvec::smallvec![coordinate.into(), destination.into()]),
             CanonicalRunOperation::ExternalTail { coordinate, arity } => (41, smallvec::smallvec![coordinate.into(), arity.into()]),
             CanonicalRunOperation::IsInteger { source, fail } => {
                 (31, smallvec::smallvec![source.into(), fail.into()])

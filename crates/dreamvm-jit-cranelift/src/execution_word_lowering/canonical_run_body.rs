@@ -518,6 +518,7 @@ pub(crate) fn lower_canonical_run(
             }
         }
         let selected_leaf = match source.operation {
+            CanonicalRunOperation::SelfBif { coordinate, destination } => Some((offset_of!(CanonicalRunHelpers, self_bif), vec![u64::from(coordinate), u64::from(destination)], false)),
             CanonicalRunOperation::SelectVal {
                 source,
                 table_coordinate,

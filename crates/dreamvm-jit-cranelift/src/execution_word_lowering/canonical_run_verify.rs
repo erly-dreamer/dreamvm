@@ -57,6 +57,7 @@ fn helper_offsets(operation: CanonicalRunOperation) -> &'static [usize] {
         CanonicalRunOperation::TestArity { .. } => &[offset_of!(CanonicalRunHelpers, test_arity)],
         CanonicalRunOperation::IsLt { .. } => &[offset_of!(CanonicalRunHelpers, is_lt)],
         CanonicalRunOperation::SelectTupleArity { .. } => &[offset_of!(CanonicalRunHelpers, select_tuple_arity)],
+        CanonicalRunOperation::SelfBif { .. } => &[offset_of!(CanonicalRunHelpers, self_bif)],
         CanonicalRunOperation::ExternalTail { .. } => &[offset_of!(CanonicalRunHelpers, external_tail_prepare)],
         CanonicalRunOperation::IsInteger { .. } => &[offset_of!(CanonicalRunHelpers, is_integer)],
         CanonicalRunOperation::IsNil { .. } => &[offset_of!(CanonicalRunHelpers, is_nil)],
@@ -129,6 +130,7 @@ fn helper_operands(
             kinds,
             fail,
         } => vec![left, right, kinds, fail],
+        O::SelfBif { coordinate, destination } => vec![coordinate, destination],
         O::MoveLiteral {
             coordinate,
             destination,

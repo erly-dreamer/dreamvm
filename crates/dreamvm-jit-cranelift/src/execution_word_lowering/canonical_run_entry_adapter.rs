@@ -58,6 +58,7 @@ pub(crate) struct CanonicalRunHelpers {
     pub(crate) is_lt: CanonicalRunHelper4,
     pub(crate) select_tuple_arity: CanonicalRunHelper2,
     pub(crate) external_tail_prepare: CanonicalRunHelper2,
+    pub(crate) self_bif: CanonicalRunHelper2,
     pub(crate) is_integer: CanonicalRunHelper2,
     pub(crate) is_nil: CanonicalRunHelper2,
     pub(crate) is_ge: CanonicalRunHelper4,
@@ -183,6 +184,7 @@ pub(crate) fn canonical_run_provider_layout_fingerprint() -> dreamvm_native_code
         offset_of!(CanonicalRunHelpers, is_lt),
         offset_of!(CanonicalRunHelpers, select_tuple_arity),
         offset_of!(CanonicalRunHelpers, external_tail_prepare),
+        offset_of!(CanonicalRunHelpers, self_bif),
         offset_of!(CanonicalRunHelpers, is_integer),
         offset_of!(CanonicalRunHelpers, is_nil),
         offset_of!(CanonicalRunHelpers, is_ge),
@@ -217,7 +219,7 @@ pub(crate) fn canonical_run_provider_layout_fingerprint() -> dreamvm_native_code
         digest.update((value as u64).to_le_bytes());
     }
     digest.update(b"abi=3.6;target:entry,code,ordinal;system-v:unsafe-entry(ptr,ptr,u32)->u32;unsafe-helpers(ptr,ptr,u32,operands)->u32\0");
-    digest.update(b"label:source-ip;line:source-ip;register:u32-high-y-low-index;init-y-mask:u64;tagged-tuple:reg,arity,tag,fail;is-tuple:src,fail;is-nonempty-list:src,fail;is-reference:src,fail;test-arity:src,arity,fail;is-lt:left,right,kinds,fail;select-tuple-arity:src,table;external-tail:coord,arity;is-eq-exact:left,right,kinds,fail;is-integer:src,fail;is-nil:src,fail;is-ge:left,right,kinds,fail;move-literal:coord,dst;loop-rec:dst,fail;loop-rec-end:start;remove-message:none;wait:start;send:none;allocate:slots,live;allocate-heap:slots,words,live;get-list:src,head,tail;put-list:head,tail,dst,kinds;local-tail:label,arity;deallocate:slots;select-val:src,table;move:src,dst;swap:left,right;tuple-read:src,index,dst;try:y,handler;try-end:y;test-heap:words,live;put-tuple:dst,span;scalar-prepare:left,right,input-kind-mask;scalar-publish:dst,live-or-nongc;call:target,arity;return:none\0");
+    digest.update(b"label:source-ip;line:source-ip;register:u32-high-y-low-index;init-y-mask:u64;tagged-tuple:reg,arity,tag,fail;is-tuple:src,fail;is-nonempty-list:src,fail;is-reference:src,fail;test-arity:src,arity,fail;is-lt:left,right,kinds,fail;select-tuple-arity:src,table;external-tail:coord,arity;self-bif:coord,dst;is-eq-exact:left,right,kinds,fail;is-integer:src,fail;is-nil:src,fail;is-ge:left,right,kinds,fail;move-literal:coord,dst;loop-rec:dst,fail;loop-rec-end:start;remove-message:none;wait:start;send:none;allocate:slots,live;allocate-heap:slots,words,live;get-list:src,head,tail;put-list:head,tail,dst,kinds;local-tail:label,arity;deallocate:slots;select-val:src,table;move:src,dst;swap:left,right;tuple-read:src,index,dst;try:y,handler;try-end:y;test-heap:words,live;put-tuple:dst,span;scalar-prepare:left,right,input-kind-mask;scalar-publish:dst,live-or-nongc;call:target,arity;return:none\0");
     digest.update(b"continue=0;call-ready=1;return-restored=2;before=3;yield=4;interrupt=5;handoff=6;pending=7;terminal=8;panic=9;tail-ready=10;protocol=4294967295\0");
     dreamvm_native_code::Fingerprint::new(digest.finalize().into())
 }
