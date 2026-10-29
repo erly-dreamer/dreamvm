@@ -264,6 +264,66 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
         }
     }
 
+    /// Execute the original paid send, retaining its exact effect owner on stop.
+    #[doc(hidden)]
+    pub fn send(&mut self, receipt: &mut NativeCanonicalRunReceipt)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        use dreamvm_native_code::CanonicalRunOutcome as Outcome;
+        if !self.publish_before_source(*receipt) { return Outcome::ProtocolError; }
+        let result = self.with_dispatcher(|dispatcher| {
+            if dispatcher.process.gates.bits() != 0 { return (Outcome::BeforeSource, None); }
+            let before = dispatcher.process.fcalls;
+            let cost = if dispatcher.process.save_calls_depth.is_some() { 0 } else { 1 };
+            let after = before.saturating_sub(cost as i32);
+            let steps = receipt.instruction_steps.saturating_add(1);
+            if dispatcher.preemptible && LatencyPolicy::ALLOW_PREEMPTION
+                && ((cost != 0 && LatencyPolicy::should_yield(after)) || steps >= SLOT_STEP_CAP || dreamvm_gc::young_alloc_pressure())
+            { return (Outcome::BeforeSource, None); }
+            dispatcher.process.fcalls = after;
+            dispatcher.slot_steps = steps;
+            receipt.instruction_steps = steps;
+            receipt.reductions = after;
+            dispatcher.process.gates.expire_debugger_x_context();
+            #[cfg(feature = "test-observability")]
+            dispatch_observation::note_instruction();
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            let step = dispatcher.op_send(owner.module());
+            let mut ip = dispatcher.process.ip;
+            let mut fcalls = dispatcher.process.fcalls;
+            let stopped = match step {
+                Ok(DispatchStep::Continue) => {
+                    return match dispatcher.finish_successful_instruction_postlude(&mut ip, &mut fcalls) {
+                        Ok(_) => {
+                            dispatcher.process.ip = ip;
+                            dispatcher.process.fcalls = fcalls;
+                            receipt.reductions = fcalls;
+                            (Outcome::Continue, None)
+                        }
+                        Err(error) => (Outcome::Pending, Some(NativeCanonicalRunOutput::Pending(error))),
+                    };
+                }
+                Ok(step) => DispatchStop::Step(step),
+                Err(error) => DispatchStop::Error(error),
+            };
+            match dispatcher.finish_original_instruction(
+                Err(stopped), &owner, ip, fcalls, before, cost, steps, false, false, false, None,
+            ) {
+                Ok(DispatchInstructionOutcome::Continue { ip, fcalls }) => {
+                    dispatcher.process.ip = ip;
+                    dispatcher.process.fcalls = fcalls;
+                    (Outcome::Handoff, None)
+                }
+                Ok(DispatchInstructionOutcome::Finished(_)) => (Outcome::Terminal, Some(NativeCanonicalRunOutput::Finished)),
+                Err(error) => (Outcome::Pending, Some(NativeCanonicalRunOutput::Pending(error))),
+            }
+        });
+        match result {
+            Some((status, output)) => { self.output = output; status }
+            None => Outcome::ProtocolError,
+        }
+    }
+
     /// Restore the real caller and qualify its waiting machine continuation.
     /// The child text remains retained until after its machine frame returns.
     #[doc(hidden)]
@@ -526,6 +586,56 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
         self.zero_cost_action(receipt, |dispatcher| {
             let owner = dispatcher.cur_module.owner().dispatch_borrow();
             dispatcher.op_try_end(&y, owner.module())
+                .map_err(DispatchStop::Error).and_then(Dispatcher::continue_or_stop).map(|()| true)
+        })
+    }
+
+    /// Inspect the original receive cursor and publish its actual candidate.
+    #[doc(hidden)]
+    pub fn loop_rec(&mut self, receipt: &mut NativeCanonicalRunReceipt, destination: Register, fail: u32, predicate: &mut bool)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        self.zero_cost_action(receipt, |dispatcher| {
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            let step = dispatcher.op_loop_rec(&Label(fail), &destination, owner.module()).map_err(DispatchStop::Error)?;
+            Dispatcher::continue_or_stop(step)?;
+            *predicate = dispatcher.process.has_active_resident_receive_candidate();
+            Ok(true)
+        })
+    }
+
+    /// Advance the original selected receive cursor and its dynamic charge.
+    #[doc(hidden)]
+    pub fn loop_rec_end(&mut self, receipt: &mut NativeCanonicalRunReceipt, label: u32)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        self.zero_cost_action(receipt, |dispatcher| {
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            dispatcher.op_loop_rec_end(&Label(label), owner.module())
+                .map_err(DispatchStop::Error).and_then(Dispatcher::continue_or_stop).map(|()| true)
+        })
+    }
+
+    /// Remove the original current receive candidate, or retain its request.
+    #[doc(hidden)]
+    pub fn remove_message(&mut self, receipt: &mut NativeCanonicalRunReceipt)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        self.zero_cost_action(receipt, |dispatcher| {
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            dispatcher.op_remove_message(owner.module())
+                .map_err(DispatchStop::Error).and_then(Dispatcher::continue_or_stop).map(|()| true)
+        })
+    }
+
+    /// Park through the original receive wait owner.
+    #[doc(hidden)]
+    pub fn wait(&mut self, receipt: &mut NativeCanonicalRunReceipt, label: u32)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        self.zero_cost_action(receipt, |dispatcher| {
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            dispatcher.op_wait(&Label(label), owner.module())
                 .map_err(DispatchStop::Error).and_then(Dispatcher::continue_or_stop).map(|()| true)
         })
     }

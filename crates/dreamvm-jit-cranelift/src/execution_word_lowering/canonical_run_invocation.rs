@@ -276,3 +276,29 @@ pub(super) extern "C" fn return_restore(run: *mut CanonicalRunPrefix, code: *con
         Outcome::ReturnRestored
     })
 }
+
+pub(super) extern "C" fn loop_rec(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, destination: u32, fail: u32) -> u32 {
+    let Some(destination) = register(destination) else { return Outcome::ProtocolError as u32 };
+    with_leaf(run, code, source, |context, receipt, run| {
+        let mut found = false;
+        let status = context.scope.loop_rec(receipt, destination, fail, &mut found);
+        if status == Outcome::Continue { run.predicate = u32::from(found); }
+        status
+    })
+}
+
+pub(super) extern "C" fn loop_rec_end(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, label: u32) -> u32 {
+    with_leaf(run, code, source, |context, receipt, _run| context.scope.loop_rec_end(receipt, label))
+}
+
+pub(super) extern "C" fn remove_message(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32) -> u32 {
+    with_leaf(run, code, source, |context, receipt, _run| context.scope.remove_message(receipt))
+}
+
+pub(super) extern "C" fn wait(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, label: u32) -> u32 {
+    with_leaf(run, code, source, |context, receipt, _run| context.scope.wait(receipt, label))
+}
+
+pub(super) extern "C" fn send(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32) -> u32 {
+    with_leaf(run, code, source, |context, receipt, _run| context.scope.send(receipt))
+}
