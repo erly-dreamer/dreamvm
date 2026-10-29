@@ -9984,7 +9984,7 @@ pub(crate) enum InterpErrorOwnerFlight {
     },
     ProcessBifSettlementReady {},
     StatelessBifSettlementReady {
-        request: crate::resident_owner_transfer::Flight<ResidentStatelessBifRequest>,
+        request: PublishedStatelessBifRequest,
         invocation: crate::resident_owner_transfer::Flight<ResidentStatelessBifInvocation>,
     },
     ProcessBifPrepublicationFailed {
@@ -10122,7 +10122,6 @@ pub(crate) enum InterpErrorOwnerForwardStorage {
     BinaryMatchConstructionRequested {},
     ProcessBifSettlementReady {},
     StatelessBifSettlementReady {
-        request: crate::resident_owner_transfer::Forward<ResidentStatelessBifRequest>,
         invocation: crate::resident_owner_transfer::Forward<ResidentStatelessBifInvocation>,
     },
     ProcessBifPrepublicationFailed {},
@@ -10238,7 +10237,6 @@ pub(crate) enum InterpErrorOwnerInverseStorage {
     BinaryMatchConstructionRequested {},
     ProcessBifSettlementReady {},
     StatelessBifSettlementReady {
-        request: crate::resident_owner_transfer::Inverse<ResidentStatelessBifRequest>,
         invocation: crate::resident_owner_transfer::Inverse<ResidentStatelessBifInvocation>,
     },
     ProcessBifPrepublicationFailed {},
@@ -10630,18 +10628,13 @@ impl crate::resident_owner_transfer::Custody for InterpError {
                 request,
                 invocation,
             } => {
-                let (request_forward, request_inverse) =
-                    <ResidentStatelessBifRequest as crate::resident_owner_transfer::Custody>::prepare(
-                        request, scope, lease,
-                    )?;
+                request.assert_detached_root_contract();
                 let (invocation_forward, invocation_inverse) = <ResidentStatelessBifInvocation as crate::resident_owner_transfer::Custody>::prepare(invocation, scope, lease)?;
                 Ok((
                     InterpErrorOwnerForwardStorage::StatelessBifSettlementReady {
-                        request: request_forward,
                         invocation: invocation_forward,
                     },
                     InterpErrorOwnerInverseStorage::StatelessBifSettlementReady {
-                        request: request_inverse,
                         invocation: invocation_inverse,
                     },
                 ))
@@ -10995,14 +10988,10 @@ impl crate::resident_owner_transfer::Custody for InterpError {
                 request,
                 invocation,
             } => {
-                let request_storage =
-                    <ResidentStatelessBifRequest as crate::resident_owner_transfer::Custody>::prepare_restore(
-                        request, scope, lease,
-                    )?;
+                request.assert_detached_root_contract();
                 let invocation_storage = <ResidentStatelessBifInvocation as crate::resident_owner_transfer::Custody>::prepare_restore(invocation, scope, lease)?;
                 Ok(
                     InterpErrorOwnerInverseStorage::StatelessBifSettlementReady {
-                        request: request_storage,
                         invocation: invocation_storage,
                     },
                 )
@@ -11173,9 +11162,7 @@ impl crate::resident_owner_transfer::Custody for InterpError {
                 request,
                 invocation,
             } => {
-                <ResidentStatelessBifRequest as crate::resident_owner_transfer::Custody>::validate_restore(
-                    request, scope, lease,
-                )?;
+                request.assert_detached_root_contract();
                 <ResidentStatelessBifInvocation as crate::resident_owner_transfer::Custody>::validate_restore(invocation, scope, lease)?;
                 Ok(())
             }
@@ -11442,14 +11429,10 @@ impl crate::resident_owner_transfer::Custody for InterpError {
             (
                 InterpError::StatelessBifSettlementReady { request, invocation },
                 InterpErrorOwnerForwardStorage::StatelessBifSettlementReady {
-                    request: request_storage,
                     invocation: invocation_storage,
                 },
             ) => InterpErrorOwnerFlight::StatelessBifSettlementReady {
-                request: <ResidentStatelessBifRequest as crate::resident_owner_transfer::Custody>::withdraw(
-                    request,
-                    request_storage,
-                ),
+                request,
                 invocation: <ResidentStatelessBifInvocation as crate::resident_owner_transfer::Custody>::withdraw(
                     invocation,
                     invocation_storage,
@@ -11751,14 +11734,10 @@ impl crate::resident_owner_transfer::Custody for InterpError {
             (
                 InterpErrorOwnerFlight::StatelessBifSettlementReady { request, invocation },
                 InterpErrorOwnerInverseStorage::StatelessBifSettlementReady {
-                    request: request_storage,
                     invocation: invocation_storage,
                 },
             ) => InterpError::StatelessBifSettlementReady {
-                request: <ResidentStatelessBifRequest as crate::resident_owner_transfer::Custody>::restore(
-                    request,
-                    request_storage,
-                ),
+                request,
                 invocation: <ResidentStatelessBifInvocation as crate::resident_owner_transfer::Custody>::restore(
                     invocation,
                     invocation_storage,

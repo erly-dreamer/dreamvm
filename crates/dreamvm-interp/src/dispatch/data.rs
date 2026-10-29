@@ -69,16 +69,16 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         dst: &Register,
         module: &ExecutionModuleDispatchBorrow,
         ip: &mut usize,
-    ) -> Result<(), DispatchStop> {
+    ) -> Result<DispatchStep, InterpError> {
         match self.try_publish_move_literal_immediate(src, *dst, *ip) {
             Ok(true) => {
                 *ip += 1;
-                return Ok(());
+                return Ok(DispatchStep::Continue);
             }
             Ok(false) => {}
             Err(error) => {
                 self.process.ip = *ip;
-                return Err(DispatchStop::Error(error));
+                return Err(error);
             }
         }
         {
@@ -86,16 +86,14 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     self.process.ip = *ip;
-                    return Err(DispatchStop::Error(error));
+                    return Err(error);
                 }
             };
-            self.process
-                .publish_prepared_operand(prepared, *dst)
-                .map_err(DispatchStop::Error)?;
+            self.process.publish_prepared_operand(prepared, *dst)?;
         }
 
         *ip += 1;
-        Ok(())
+        Ok(DispatchStep::Continue)
     }
 
     /// `allocate` straight-line handler, residency-local variant. Body identical
@@ -106,15 +104,15 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         stack_need: &u16,
         live: &u16,
         ip: &mut usize,
-    ) -> Result<(), DispatchStop> {
+    ) -> Result<DispatchStep, InterpError> {
         self.process.record_gc_live(*live as u32);
         let need = *stack_need as usize;
         if !dreamvm_gc::request_young_capacity(need.saturating_add(1)) && self.preemptible {
-            return Err(DispatchStop::Step(DispatchStep::Service { resume_ip: *ip }));
+            return Ok(DispatchStep::Service { resume_ip: *ip });
         }
         self.process.open_y_frame(need);
         *ip += 1;
-        Ok(())
+        Ok(DispatchStep::Continue)
     }
 
     /// `allocate_heap` straight-line handler. The reservation check runs before
@@ -129,18 +127,18 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         heap_need: &u32,
         live: &u16,
         ip: &mut usize,
-    ) -> Result<(), DispatchStop> {
+    ) -> Result<DispatchStep, InterpError> {
         let need = (*heap_need as usize)
             .saturating_add(*stack_need as usize)
             .saturating_add(1);
         if !dreamvm_gc::request_young_capacity(need) && self.preemptible {
             self.process.record_gc_live(*live as u32);
-            return Err(DispatchStop::Step(DispatchStep::Service { resume_ip: *ip }));
+            return Ok(DispatchStep::Service { resume_ip: *ip });
         }
         self.process.record_gc_live(*live as u32);
         self.process.open_y_frame(*stack_need as usize);
         *ip += 1;
-        Ok(())
+        Ok(DispatchStep::Continue)
     }
 
     /// `deallocate` straight-line handler, residency-local variant. Body identical
@@ -151,7 +149,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         n: &u16,
         module: &DreamModule,
         ip: &mut usize,
-    ) -> Result<(), DispatchStop> {
+    ) -> Result<DispatchStep, InterpError> {
         let source_atomic = module.is_source_atomic_tail_call_deallocation(*ip);
         let complete_tail = source_atomic && self.process.y_stack.len() == self.process.y_top;
         if source_atomic {
@@ -165,7 +163,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         self.process
             .shrink_stack_words((*n as usize).saturating_add(1));
         *ip += 1;
-        Ok(())
+        Ok(DispatchStep::Continue)
     }
 
     /// `test_heap` straight-line handler, residency-local variant. Body identical
@@ -176,13 +174,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         heap_need: &u32,
         live: &u32,
         ip: &mut usize,
-    ) -> Result<(), DispatchStop> {
+    ) -> Result<DispatchStep, InterpError> {
         self.process.record_gc_live(*live);
         if !dreamvm_gc::request_young_capacity(*heap_need as usize) && self.preemptible {
-            return Err(DispatchStop::Step(DispatchStep::Service { resume_ip: *ip }));
+            return Ok(DispatchStep::Service { resume_ip: *ip });
         }
         *ip += 1;
-        Ok(())
+        Ok(DispatchStep::Continue)
     }
 
     /// move {src, dst}

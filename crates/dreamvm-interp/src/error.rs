@@ -625,7 +625,7 @@ pub enum InterpError {
     #[error("stateless BIF requires original invocation settlement")]
     StatelessBifSettlementReady {
         /// Original validated request and argument cohort identity.
-        request: ResidentStatelessBifRequest,
+        request: PublishedStatelessBifRequest,
         /// Original callback outcome, including all transaction-local pins.
         invocation: ResidentStatelessBifInvocation,
     },
@@ -967,12 +967,7 @@ impl From<ResidentStatelessBifFailure> for InterpError {
     }
 }
 
-// A stop travels by value through every `?` frame between the dispatcher and
-// the scheduler, so its width is a cost of every stop. Moving the process-BIF
-// completion into the process took it from 728 to 576 bytes. The widest
-// remaining variant is `StatelessBifSettlementReady` (a 192-byte request and a
-// 384-byte invocation); each variant over 56 bytes is a candidate for the same
-// treatment, with the target of 64 bytes. Lower this bound with each one.
+// Bound the move-only stop without allocating its retained owners.
 const _: () = assert!(std::mem::size_of::<InterpError>() <= 576);
 
 impl InterpError {
@@ -1096,11 +1091,3 @@ impl InterpError {
         }
     }
 }
-
-// A stop travels by value through every `?` frame between the dispatcher and
-// the scheduler, so its width is a cost of every stop. Moving the process-BIF
-// completion into the process took it from 728 to 576 bytes. The widest
-// remaining variant is `StatelessBifSettlementReady` (a 192-byte request and a
-// 384-byte invocation); each variant over 56 bytes is a candidate for the same
-// treatment, with the target of 64 bytes. Lower this bound with each one.
-const _: () = assert!(std::mem::size_of::<InterpError>() <= 576);

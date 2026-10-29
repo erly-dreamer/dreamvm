@@ -197,11 +197,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         &mut self,
         module: &ExecutionModuleDispatchBorrow,
         ip: &mut usize,
-    ) -> Result<(), DispatchStop> {
+    ) -> Result<DispatchStep, InterpError> {
         module.activated_module().record_line_coverage_at_ip(*ip);
 
         *ip += 1;
-        Ok(())
+        Ok(DispatchStep::Continue)
     }
 
     /// Resolve a module atom to its currently-loaded code, for the debugger.

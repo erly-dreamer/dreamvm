@@ -10345,7 +10345,7 @@ impl Scheduler {
                                         invocation,
                                     } => {
                                         inline_invocation = Some(invocation);
-                                        request
+                                        request.restore()
                                     }
                                     InterpError::StatelessBifDispatchRequested { request } => {
                                         request

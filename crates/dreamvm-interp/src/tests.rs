@@ -8301,6 +8301,7 @@ fn real_arithmetic_inline_build_fits_and_retains_exact_capacity_miss() {
                         "full original descriptor capacity retains the prepared arithmetic miss"
                     );
                 };
+                let request = request.restore();
                 assert!(process.prepare_resident_stateless_bif(&request).is_ok());
                 assert!(matches!(
                     &invocation,
@@ -8954,6 +8955,7 @@ fn real_call_ext_promoted_build_rewrites_operands_before_replay() {
             )
         });
 
+    let request = request.restore();
     assert_eq!(inline_invocations, 1, "the actual BIF callback ran once");
     assert_eq!(
         direct_completions, 0,
@@ -9209,14 +9211,14 @@ fn real_bitwise_and_arithmetic_context_invocations_preserve_original_outcomes() 
                         &mut ip,
                         &mut fcalls,
                     ) {
-                        Ok(()) => {}
-                        Err(DispatchStop::Error(InterpError::StatelessBifDispatchRequested {
-                            request,
-                        })) => break request,
-                        Err(DispatchStop::Error(error)) => {
+                        Ok(DispatchStep::Continue) => {}
+                        Err(InterpError::StatelessBifDispatchRequested { request }) => {
+                            break request;
+                        }
+                        Err(error) => {
                             panic!("unexpected original arithmetic dispatch: {error:?}")
                         }
-                        Err(DispatchStop::Step(_)) => {
+                        Ok(_) => {
                             panic!("arithmetic must request its original BIF before return")
                         }
                     }
@@ -9245,8 +9247,11 @@ fn real_bitwise_and_arithmetic_context_invocations_preserve_original_outcomes() 
                     .unwrap();
                 assert!(process.prepare_resident_stateless_bif(&request).is_err());
             } else {
+                process
+                    .publish_resident_stateless_bif_inline_admission(&mut request)
+                    .unwrap();
                 let completion = InterpError::StatelessBifSettlementReady {
-                    request,
+                    request: PublishedStatelessBifRequest::retain(request),
                     invocation,
                 };
                 let InterpError::StatelessBifSettlementReady {
@@ -9256,6 +9261,7 @@ fn real_bitwise_and_arithmetic_context_invocations_preserve_original_outcomes() 
                 else {
                     unreachable!();
                 };
+                let request = request.restore();
                 assert!(process.prepare_resident_stateless_bif(&request).is_ok());
                 assert!(matches!(
                     invocation,
@@ -9757,9 +9763,7 @@ fn populated_map_point_preserves_custody_and_rewrites_its_pending_roots() {
             &mut ip,
             &mut fcalls,
         ) {
-            Err(DispatchStop::Error(InterpError::MapUpdateSettlementRequested { request })) => {
-                request
-            }
+            Err(InterpError::MapUpdateSettlementRequested { request }) => request,
             _ => panic!("the committed fixture admits its original associative opcode"),
         }
     };
@@ -9989,7 +9993,7 @@ fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollba
                 &mut ip,
                 &mut fcalls,
             ),
-            Err(DispatchStop::Error(InterpError::ResidentYieldingBifReady))
+            Err(InterpError::ResidentYieldingBifReady)
         ));
         assert!(dispatcher.process.has_resident_yielding_bif());
         assert!(dispatcher.process.gates.resident_stateless_bif().is_none());
@@ -10122,17 +10126,15 @@ fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollba
                     &mut ip,
                     &mut fcalls,
                 ) {
-                    Ok(()) => {}
-                    Err(DispatchStop::Error(InterpError::StatelessBifDispatchRequested {
-                        request: admitted,
-                    })) => {
+                    Ok(DispatchStep::Continue) => {}
+                    Err(InterpError::StatelessBifDispatchRequested { request: admitted }) => {
                         request = Some(admitted);
                         break;
                     }
-                    Err(DispatchStop::Error(error)) => {
+                    Err(error) => {
                         panic!("unexpected real append stop: {error:?}")
                     }
-                    Err(DispatchStop::Step(_)) => {
+                    Ok(_) => {
                         panic!("real append must admit its stateless call before returning")
                     }
                 }

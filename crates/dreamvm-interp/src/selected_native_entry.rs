@@ -4850,7 +4850,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     Ok(InlineStatelessBifSettlement::Pending(invocation)) => {
                         return Ok(NativeCallExtDispatchOutcome::Pending(
                             InterpError::StatelessBifSettlementReady {
-                                request,
+                                request: PublishedStatelessBifRequest::retain(request),
                                 invocation,
                             },
                         ));
@@ -5113,12 +5113,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             fcalls = self.process.fcalls;
         } else {
             match self.dispatch_instr(instruction, module, fcalls, &mut ip, &mut fcalls) {
-                Ok(()) => {}
-                Err(DispatchStop::Step(step)) => pending_step = Some(step),
-                Err(DispatchStop::Error(InterpError::StatelessBifDispatchRequested {
-                    mut request,
-                })) if request.inline_admission.is_some()
-                    && matches!(operation, Operation::GcBif2 | Operation::Bif0) =>
+                Ok(DispatchStep::Continue) => {}
+                Ok(step) => pending_step = Some(step),
+                Err(InterpError::StatelessBifDispatchRequested { mut request })
+                    if request.inline_admission.is_some()
+                        && matches!(operation, Operation::GcBif2 | Operation::Bif0) =>
                 {
                     match self.try_inline_stateless_bif_request(&mut request, true) {
                         Ok(InlineStatelessBifSettlement::Direct) => {
@@ -5148,7 +5147,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         Ok(InlineStatelessBifSettlement::Pending(invocation)) => {
                             return Ok(NativeTermOperationDispatchOutcome::Pending(
                                 InterpError::StatelessBifSettlementReady {
-                                    request,
+                                    request: PublishedStatelessBifRequest::retain(request),
                                     invocation,
                                 },
                             ));
@@ -5174,7 +5173,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         }
                     }
                 }
-                Err(DispatchStop::Error(error)) => {
+                Err(error) => {
                     self.process.ip = ip;
                     self.process.fcalls = fcalls;
                     return Ok(NativeTermOperationDispatchOutcome::Pending(error));

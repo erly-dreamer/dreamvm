@@ -161,7 +161,8 @@ pub struct ResidentStatelessBifRequest {
 
 /// Original request after its argument admission has moved into the holder.
 /// This packet contains only code ownership and scalar operand coordinates.
-pub(crate) struct PublishedStatelessBifRequest {
+#[doc(hidden)]
+pub struct PublishedStatelessBifRequest {
     pub(crate) generation: core::num::NonZeroU64,
     pub(crate) resume_ip: usize,
     pub(crate) target: ResidentBifTarget,
@@ -175,7 +176,7 @@ pub(crate) struct PublishedStatelessBifRequest {
 }
 
 impl PublishedStatelessBifRequest {
-    fn retain(request: ResidentStatelessBifRequest) -> Self {
+    pub(crate) fn retain(request: ResidentStatelessBifRequest) -> Self {
         let ResidentStatelessBifRequest {
             generation,
             resume_ip,
@@ -208,7 +209,8 @@ impl PublishedStatelessBifRequest {
         }
     }
 
-    fn restore(self) -> ResidentStatelessBifRequest {
+    #[doc(hidden)]
+    pub fn restore(self) -> ResidentStatelessBifRequest {
         let Self {
             generation,
             resume_ip,

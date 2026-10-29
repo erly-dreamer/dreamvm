@@ -11,18 +11,18 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         fail: &Label,
         passed: bool,
         ip: &mut usize,
-    ) -> Result<(), DispatchStop> {
+    ) -> Result<(), InterpError> {
         if passed {
             *ip += 1;
         } else if *fail == Label::NO_FAIL {
             self.process.ip = *ip;
-            return Err(DispatchStop::Error(InterpError::GuardFailedNoBranch));
+            return Err(InterpError::GuardFailedNoBranch);
         } else {
             *ip = match resolve_label(module, *fail) {
                 Ok(target) => target,
                 Err(err) => {
                     self.process.ip = *ip;
-                    return Err(DispatchStop::Error(err));
+                    return Err(err);
                 }
             };
         }
@@ -38,13 +38,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         module: &DreamModule,
         ip: &mut usize,
         _fcalls: &mut i32,
-    ) -> Result<(), DispatchStop> {
-        let passed = self
-            .selected_equality(a, b, *ip, PreparedLexicalSemanticPurpose::ExactEquality)
-            .map_err(DispatchStop::Error)?;
+    ) -> Result<DispatchStep, InterpError> {
+        let passed =
+            self.selected_equality(a, b, *ip, PreparedLexicalSemanticPurpose::ExactEquality)?;
 
         self.branch_guard_local(module, fail, passed, ip)?;
-        Ok(())
+        Ok(DispatchStep::Continue)
     }
 
     #[inline(always)]
@@ -56,13 +55,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         module: &DreamModule,
         ip: &mut usize,
         _fcalls: &mut i32,
-    ) -> Result<(), DispatchStop> {
-        let passed = !self
-            .selected_equality(a, b, *ip, PreparedLexicalSemanticPurpose::ExactEquality)
-            .map_err(DispatchStop::Error)?;
+    ) -> Result<DispatchStep, InterpError> {
+        let passed =
+            !self.selected_equality(a, b, *ip, PreparedLexicalSemanticPurpose::ExactEquality)?;
 
         self.branch_guard_local(module, fail, passed, ip)?;
-        Ok(())
+        Ok(DispatchStep::Continue)
     }
 
     #[inline(always)]
@@ -74,14 +72,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         module: &DreamModule,
         ip: &mut usize,
         _fcalls: &mut i32,
-    ) -> Result<(), DispatchStop> {
+    ) -> Result<DispatchStep, InterpError> {
         let passed = self
             .selected_arithmetic_order(a, b, *ip, _fcalls)
-            .map(|order| order != std::cmp::Ordering::Less)
-            .map_err(DispatchStop::Error)?;
+            .map(|order| order != std::cmp::Ordering::Less)?;
 
         self.branch_guard_local(module, fail, passed, ip)?;
-        Ok(())
+        Ok(DispatchStep::Continue)
     }
 
     #[inline(always)]
@@ -93,14 +90,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         module: &DreamModule,
         ip: &mut usize,
         _fcalls: &mut i32,
-    ) -> Result<(), DispatchStop> {
+    ) -> Result<DispatchStep, InterpError> {
         let passed = self
             .selected_arithmetic_order(a, b, *ip, _fcalls)
-            .map(|order| order == std::cmp::Ordering::Less)
-            .map_err(DispatchStop::Error)?;
+            .map(|order| order == std::cmp::Ordering::Less)?;
 
         self.branch_guard_local(module, fail, passed, ip)?;
-        Ok(())
+        Ok(DispatchStep::Continue)
     }
 
     #[inline(always)]
@@ -110,17 +106,17 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         src: &Operand,
         module: &DreamModule,
         ip: &mut usize,
-    ) -> Result<(), DispatchStop> {
+    ) -> Result<DispatchStep, InterpError> {
         let passed = match self.selected_operand_class(src) {
             Ok(class) => matches!(class, LexicalTermClass::Integer),
             Err(err) => {
                 self.process.ip = *ip;
-                return Err(DispatchStop::Error(err));
+                return Err(err);
             }
         };
 
         self.branch_guard_local(module, fail, passed, ip)?;
-        Ok(())
+        Ok(DispatchStep::Continue)
     }
 
     #[inline(always)]
@@ -130,17 +126,17 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         src: &Operand,
         module: &DreamModule,
         ip: &mut usize,
-    ) -> Result<(), DispatchStop> {
+    ) -> Result<DispatchStep, InterpError> {
         let passed = match self.selected_operand_class(src) {
             Ok(class) => matches!(class, LexicalTermClass::Nil),
             Err(err) => {
                 self.process.ip = *ip;
-                return Err(DispatchStop::Error(err));
+                return Err(err);
             }
         };
 
         self.branch_guard_local(module, fail, passed, ip)?;
-        Ok(())
+        Ok(DispatchStep::Continue)
     }
 
     #[inline(always)]
@@ -150,17 +146,17 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         src: &Operand,
         module: &DreamModule,
         ip: &mut usize,
-    ) -> Result<(), DispatchStop> {
+    ) -> Result<DispatchStep, InterpError> {
         let passed = match self.selected_operand_class(src) {
             Ok(class) => matches!(class, LexicalTermClass::ListCell),
             Err(err) => {
                 self.process.ip = *ip;
-                return Err(DispatchStop::Error(err));
+                return Err(err);
             }
         };
 
         self.branch_guard_local(module, fail, passed, ip)?;
-        Ok(())
+        Ok(DispatchStep::Continue)
     }
 
     /// is_ge {fail, a, b}
