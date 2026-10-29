@@ -9,6 +9,23 @@ thread_local! {
     static FUSED_SCALAR_QUALIFICATIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static RETURN_CATCH_PLAN: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
     static RETURN_CATCH_COMPLETION: std::cell::Cell<Option<(u32, u32, u32)>> = const { std::cell::Cell::new(None) };
+    static REFERENCE_PLAN: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
+    static REFERENCE_COMPLETIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Observe completed reference guards for one original transaction plan.
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub fn observe_transaction_reference(plan: [u8; 32]) {
+    REFERENCE_PLAN.set(Some(plan));
+    REFERENCE_COMPLETIONS.set(0);
+}
+
+/// Count completed canonical reference guards in the selected plan.
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub fn transaction_reference_completions() -> u32 {
+    REFERENCE_COMPLETIONS.get()
 }
 
 /// Observe the original conditional catch completion for one retained plan.
@@ -1176,6 +1193,12 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
                 fcalls: next_fcalls,
             }) => {
                 #[cfg(feature = "test-observability")]
+                if REFERENCE_PLAN.get() == Some(*self.plan.fingerprint())
+                    && matches!(instruction, Instruction::IsReference { .. })
+                {
+                    REFERENCE_COMPLETIONS.set(REFERENCE_COMPLETIONS.get().saturating_add(1));
+                }
+                #[cfg(feature = "test-observability")]
                 if RETURN_CATCH_PLAN.get() == Some(*self.plan.fingerprint())
                     && self.source_kind(ordinal)
                         == Some(dreamvm_native_statepoint::TransactionSiteKind::ConditionalCatchEnd)
@@ -1464,6 +1487,9 @@ transaction_operations! {
             };
     IsPid, transaction_is_pid, Instruction::IsPid { fail, src } => |dispatcher, module, ip, fcalls, before| {
                 dispatcher.with_canonical_dispatch(ip, fcalls, |s| s.op_is_pid(fail, src, module))
+            };
+    IsReference, transaction_is_reference, Instruction::IsReference { fail, src } => |dispatcher, module, ip, fcalls, before| {
+                dispatcher.with_canonical_dispatch(ip, fcalls, |s| s.op_is_reference(fail, src, module))
             };
     IsTuple, transaction_is_tuple, Instruction::IsTuple { fail, src } => |dispatcher, module, ip, fcalls, before| {
                 dispatcher.with_canonical_dispatch(ip, fcalls, |s| s.op_is_tuple(fail, src, module))

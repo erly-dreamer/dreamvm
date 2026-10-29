@@ -168,6 +168,8 @@ pub enum TransactionFrontier {
     BuildStacktrace,
     /// Original Raise operation.
     Raise,
+    /// Original IsReference operation.
+    IsReference,
 }
 
 /// One original source ordinal and its pre-instruction qualification.
@@ -849,6 +851,7 @@ fn classify(instruction: &Instruction) -> TransactionSiteKind {
         Instruction::IsNil { .. } => K::Frontier(F::IsNil),
         Instruction::IsNonemptyList { .. } => K::Frontier(F::IsNonemptyList),
         Instruction::IsPid { .. } => K::Frontier(F::IsPid),
+        Instruction::IsReference { .. } => K::Frontier(F::IsReference),
         Instruction::IsTaggedTuple { .. } => K::Frontier(F::IsTaggedTuple),
         Instruction::IsTuple { .. } => K::Frontier(F::IsTuple),
         Instruction::TestArity { .. } => K::Frontier(F::TestArity),
@@ -1214,6 +1217,16 @@ mod tests {
                 TransactionFrontier::Send,
             ],
             true,
+        );
+    }
+    #[test]
+    fn real_gen_reply_reference_source_plan() {
+        check_function(
+            &lower_fixture("otp/gen"),
+            "reply",
+            2,
+            &[TransactionFrontier::IsReference],
+            false,
         );
     }
     #[test]

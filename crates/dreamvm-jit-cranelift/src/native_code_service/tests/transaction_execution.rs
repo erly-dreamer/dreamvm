@@ -79,6 +79,8 @@ fn real_gen_server_transaction_enters_client_server_and_callback() {
     let gen_module = load_otp("gen");
     let server = load_otp("gen_server");
     let client_plan = plan_fingerprint(&gen_module, "do_call", 4);
+    let reply_plan = plan_fingerprint(&gen_module, "reply", 2);
+    dreamvm_interp::observe_transaction_reference(reply_plan);
     let server_plans = [
         plan_fingerprint(&server, "loop", 4),
         plan_fingerprint(&server, "loop", 5),
@@ -215,6 +217,10 @@ fn real_gen_server_transaction_enters_client_server_and_callback() {
     assert!(
         dreamvm_interp::fused_scalar_qualifications() > 0,
         "the different original frontier is qualified after fused scalar publication"
+    );
+    assert!(
+        dreamvm_interp::transaction_reference_completions() > 0,
+        "the real gen:reply/2 reference guard completes in generated execution"
     );
     let counts = transaction_observation::snapshot();
     let client = counts.get(&client_plan).copied().unwrap_or_default();
