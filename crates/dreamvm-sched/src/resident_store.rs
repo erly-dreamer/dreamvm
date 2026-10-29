@@ -11684,6 +11684,33 @@ pub(crate) struct ActiveBeamResidentMetadata<'scope> {
     closing: Option<&'scope PreparedClosingLeaseDisposition>,
 }
 
+/// Shared view of the same lease, used while a callback only observes it.
+pub(crate) struct ActiveBeamResidentReadScope<'scope> {
+    runtime_owner: Option<&'scope dreamvm_term::VmIdentityRuntimeOwner>,
+    slot_requests: &'scope dreamvm_process::ResidentSlotRequests,
+    required_inbox_prefix: &'scope RequiredInboxPrefix,
+    pending_service: &'scope Option<PendingResidentServiceRetry>,
+    process: &'scope Process,
+    store: &'scope ResidentStore,
+    address: ResidentAddress,
+}
+
+fn read_active_peer_body<'store>(
+    store: &'store ResidentStore,
+    current: ResidentAddress,
+    runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
+    peer: ResidentAddress,
+) -> &'store ResidentBody {
+    assert_ne!(peer.slot, current.slot);
+    store
+        .prevalidate_address_with_runtime(peer, runtime_owner)
+        .expect("an active BEAM scope observes a live peer");
+    store.arena[peer.slot.index()]
+        .body
+        .as_deref()
+        .expect("a nonleased resident slot retains its body")
+}
+
 impl<'scope> ActiveBeamResidentScope<'scope> {
     /// Split a short loan without moving the outer active lease.
     pub(crate) fn split_borrow(&mut self) -> (&mut Process, ActiveBeamResidentMetadata<'_>) {
@@ -11759,6 +11786,21 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
 }
 
 impl ActiveBeamResidentMetadata<'_> {
+    pub(crate) fn read<'short>(
+        &'short self,
+        process: &'short Process,
+    ) -> ActiveBeamResidentReadScope<'short> {
+        ActiveBeamResidentReadScope {
+            runtime_owner: self.runtime_owner,
+            slot_requests: self.slot_requests,
+            required_inbox_prefix: self.required_inbox_prefix,
+            pending_service: self.pending_service,
+            process,
+            store: self.store,
+            address: self.address,
+        }
+    }
+
     pub(crate) fn rejoin<'short>(
         &'short mut self,
         process: &'short mut Process,
@@ -11787,7 +11829,151 @@ impl ActiveBeamResidentMetadata<'_> {
     }
 }
 
+impl ActiveBeamResidentReadScope<'_> {
+    #[cfg(feature = "beam")]
+    pub(crate) fn native_quiet_ready(&self, key: &dreamvm_process::LocalPidKey) -> bool {
+        if ResidentKey::from_local_key(&self.store.identity_domain, key) != Some(self.address.key)
+            || self.store.queued_count() != 0
+            || self.slot_requests.has_pending_yield_requests()
+            || self.required_inbox_prefix.is_pending()
+            || self.pending_service.is_some()
+            || (self
+                .store
+                .pending_action
+                .members
+                .contains(&self.address.slot)
+                && self.store.pending_action.order.contains(&self.address))
+        {
+            return false;
+        }
+        if [
+            PendingResidentKind::Spawn,
+            PendingResidentKind::Introspect,
+            PendingResidentKind::Trap,
+            PendingResidentKind::OwnerExit,
+            PendingResidentKind::Service,
+            PendingResidentKind::Action,
+        ]
+        .into_iter()
+        .any(|kind| self.store.has_pending(kind))
+        {
+            return false;
+        }
+        let process = &*self.process;
+        !process.has_staged_arrival()
+            && !process
+                .generation_claim()
+                .is_some_and(|claim| claim.has_staged_arrival())
+            && !process.has_pending_signals()
+            && !process.has_pending_owner_exit_reason()
+            && !process.has_pending_selected_system_tasks()
+            && !process.has_pending_system_code_checks()
+            && !process.has_pending_persistent_literal_release()
+            && !process.has_pending_suspension_timer_pause()
+            && process.pending_introspect_is_empty()
+            && process.flags.gc_request.is_none()
+    }
+
+    pub(crate) fn is_current_pid(&self, pid: &Pid) -> bool {
+        ResidentKey::from_pid_with_runtime(&self.store.identity_domain, pid, self.runtime_owner)
+            == Some(self.address.key)
+    }
+
+    pub(crate) fn visit_any_process(
+        &self,
+        pid: &Pid,
+        visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
+    ) {
+        if self.is_current_pid(pid) {
+            visit(Some(self.process));
+            return;
+        }
+        let Some(peer) = self
+            .store
+            .writable_address_with_runtime(pid, self.runtime_owner)
+            .unwrap_or(None)
+        else {
+            visit(None);
+            return;
+        };
+        let body = read_active_peer_body(self.store, self.address, self.runtime_owner, peer);
+        visit(Some(&body.process));
+    }
+
+    pub(crate) fn resident_pids(&self) -> Vec<Pid> {
+        self.store
+            .index
+            .values()
+            .copied()
+            .map(|slot| {
+                if slot == self.address.slot {
+                    self.process.pid.clone()
+                } else {
+                    self.store.arena[slot.index()]
+                        .body
+                        .as_ref()
+                        .expect("a nonleased resident slot retains its body")
+                        .process
+                        .pid
+                        .clone()
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn resident_count(&self) -> usize {
+        self.store.index.len()
+    }
+
+    pub(crate) fn visit_residents_with_heap_observation(
+        &self,
+        mut visit: impl for<'resident> FnMut(
+            &'resident Process,
+            Option<dreamvm_process::ProcessHeapObservation>,
+        ),
+    ) {
+        visit(self.process, None);
+        for (index, slot) in self.store.arena.iter().enumerate() {
+            if index != self.address.slot.index()
+                && let Some(body) = slot.body.as_deref()
+            {
+                visit(&body.process, Some(body.heap_observation()));
+            }
+        }
+    }
+
+    pub(crate) fn has_pending(&self, kind: PendingResidentKind) -> bool {
+        self.store.has_pending(kind)
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn has_required_inbox_prefix(&self) -> bool {
+        self.required_inbox_prefix.is_pending()
+    }
+
+    pub(crate) fn required_inbox_prefix_needs_service(&self) -> bool {
+        self.required_inbox_prefix.needs_service()
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn required_inbox_prefix_ready(&self) -> bool {
+        self.required_inbox_prefix.is_ready()
+    }
+}
+
 impl<'scope> ActiveBeamResidentScope<'scope> {
+    fn read(&self) -> ActiveBeamResidentReadScope<'_> {
+        ActiveBeamResidentReadScope {
+            runtime_owner: self.runtime_owner,
+            slot_requests: self.slot_requests,
+            required_inbox_prefix: self.required_inbox_prefix,
+            pending_service: self.pending_service,
+            process: self.process,
+            store: self.store,
+            address: self.address,
+        }
+    }
+
     /// Observe the live generation's ingress before its notice is folded.
     #[cfg(feature = "beam")]
     pub(crate) fn generation_has_staged_arrival(&self) -> bool {
@@ -11985,7 +12171,7 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
     }
 
     pub(crate) fn is_current_pid(&self, pid: &Pid) -> bool {
-        self.addresses_pid(pid)
+        self.read().is_current_pid(pid)
     }
 
     /// Read the exact current seat and its pending local work before a native
@@ -11993,39 +12179,7 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
     /// separate clock, I/O, timer-delivery, and external-work predicates.
     #[cfg(feature = "beam")]
     pub(crate) fn native_quiet_ready(&self, key: &dreamvm_process::LocalPidKey) -> bool {
-        if ResidentKey::from_local_key(&self.store.identity_domain, key) != Some(self.address.key)
-            || self.store.queued_count() != 0
-            || self.slot_requests.has_pending_yield_requests()
-            || self.required_inbox_prefix.is_pending()
-            || self.pending_service.is_some()
-            || self.has_current_pending_action()
-        {
-            return false;
-        }
-        if [
-            PendingResidentKind::Spawn,
-            PendingResidentKind::Introspect,
-            PendingResidentKind::Trap,
-            PendingResidentKind::OwnerExit,
-            PendingResidentKind::Service,
-            PendingResidentKind::Action,
-        ]
-        .into_iter()
-        .any(|kind| self.store.has_pending(kind))
-        {
-            return false;
-        }
-        let process = &*self.process;
-        !process.has_staged_arrival()
-            && !self.generation_has_staged_arrival()
-            && !process.has_pending_signals()
-            && !process.has_pending_owner_exit_reason()
-            && !process.has_pending_selected_system_tasks()
-            && !process.has_pending_system_code_checks()
-            && !process.has_pending_persistent_literal_release()
-            && !process.has_pending_suspension_timer_pause()
-            && process.pending_introspect_is_empty()
-            && process.flags.gc_request.is_none()
+        self.read().native_quiet_ready(key)
     }
 
     fn address_by_pid(&self, pid: &Pid) -> Result<Option<ResidentAddress>, ResidentSeatError> {
@@ -12077,14 +12231,7 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
     }
 
     fn read_peer_body(&self, peer: ResidentAddress) -> &ResidentBody {
-        assert_ne!(peer.slot, self.address.slot);
-        self.store
-            .prevalidate_address_with_runtime(peer, self.runtime_owner)
-            .expect("an active BEAM scope observes a live peer");
-        self.store.arena[peer.slot.index()]
-            .body
-            .as_deref()
-            .expect("a nonleased resident slot retains its body")
+        read_active_peer_body(self.store, self.address, self.runtime_owner, peer)
     }
 
     pub(crate) fn visit_any_process(
@@ -12092,15 +12239,7 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
         pid: &Pid,
         visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
     ) {
-        if self.addresses_pid(pid) {
-            visit(Some(self.process));
-            return;
-        }
-        let Some(peer) = self.address_by_pid(pid).unwrap_or(None) else {
-            visit(None);
-            return;
-        };
-        visit(Some(&self.read_peer_body(peer).process));
+        self.read().visit_any_process(pid, visit)
     }
 
     pub(crate) fn visit_any_process_mut(
@@ -12124,50 +12263,26 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
     }
 
     pub(crate) fn resident_pids(&self) -> Vec<Pid> {
-        self.store
-            .index
-            .values()
-            .copied()
-            .map(|slot| {
-                if slot == self.address.slot {
-                    self.process.pid.clone()
-                } else {
-                    self.store.arena[slot.index()]
-                        .body
-                        .as_ref()
-                        .expect("a nonleased resident slot retains its body")
-                        .process
-                        .pid
-                        .clone()
-                }
-            })
-            .collect()
+        self.read().resident_pids()
     }
 
     pub(crate) fn resident_count(&self) -> usize {
-        self.store.index.len()
+        self.read().resident_count()
     }
 
     /// Visit every resident beside heap scalars available in this scope.
     pub(crate) fn visit_residents_with_heap_observation(
         &self,
-        mut visit: impl for<'resident> FnMut(
+        visit: impl for<'resident> FnMut(
             &'resident Process,
             Option<dreamvm_process::ProcessHeapObservation>,
         ),
     ) {
-        visit(self.process, None);
-        for (index, slot) in self.store.arena.iter().enumerate() {
-            if index != self.address.slot.index()
-                && let Some(body) = slot.body.as_deref()
-            {
-                visit(&body.process, Some(body.heap_observation()));
-            }
-        }
+        self.read().visit_residents_with_heap_observation(visit)
     }
 
     pub(crate) fn has_pending(&self, kind: PendingResidentKind) -> bool {
-        self.store.has_pending(kind)
+        self.read().has_pending(kind)
     }
 
     /// Whether the active resident owns this exact pending action.
@@ -12322,11 +12437,11 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
 
     #[cfg(feature = "beam")]
     pub(crate) fn has_required_inbox_prefix(&self) -> bool {
-        self.required_inbox_prefix.is_pending()
+        self.read().has_required_inbox_prefix()
     }
 
     pub(crate) fn required_inbox_prefix_needs_service(&self) -> bool {
-        self.required_inbox_prefix.needs_service()
+        self.read().required_inbox_prefix_needs_service()
     }
 
     #[cfg(feature = "beam")]
@@ -12566,7 +12681,7 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
 
     #[cfg(feature = "beam")]
     pub(crate) fn required_inbox_prefix_ready(&self) -> bool {
-        self.required_inbox_prefix.is_ready()
+        self.read().required_inbox_prefix_ready()
     }
 
     #[cfg(feature = "beam")]
