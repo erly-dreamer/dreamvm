@@ -840,6 +840,16 @@ impl CanonicalCodeSlots {
         Some(*artifact.canonical_run_packet()?.0.fingerprint())
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_semantic_source(&self, index: usize, ordinal: u32) -> bool {
+        use crate::execution_word_lowering::canonical_run_control::CanonicalRunOperation;
+        self.binding(index)
+            .and_then(|binding| binding.binding.artifact.as_ref())
+            .and_then(|artifact| artifact.canonical_run_packet())
+            .and_then(|(_, sources)| sources.get(ordinal as usize))
+            .is_some_and(|source| !matches!(source.operation, CanonicalRunOperation::Label | CanonicalRunOperation::Line))
+    }
+
     pub(crate) fn matches_source(&self, index: usize, ordinal: u32, ip: u32) -> bool {
         self.binding(index)
             .and_then(|binding| binding.binding.artifact.as_ref())
@@ -4022,7 +4032,7 @@ fn build_product(
                     plan: emitted.plan,
                     sources: emitted.sources,
                 },
-                0,
+                emitted.verification_bytes,
                 SelectedProductProof::CanonicalRun(emitted.proof),
             )
         }
@@ -4392,6 +4402,15 @@ mod tests {
         not(miri)
     ))]
     mod canonical_run_ring;
+
+    #[cfg(all(
+        feature = "canonical-run-jit",
+        feature = "test-observability",
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri)
+    ))]
+    mod canonical_run_gen_server;
 
     #[cfg(all(
         feature = "scoped-transaction-jit",

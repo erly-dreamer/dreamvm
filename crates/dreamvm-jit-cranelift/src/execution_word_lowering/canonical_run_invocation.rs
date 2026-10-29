@@ -39,6 +39,11 @@ pub(crate) mod observation {
 
     #[derive(Clone, Copy, Default, Debug)]
     pub(crate) struct Counts {
+        pub(crate) gen_client_steps: u32,
+        pub(crate) gen_server_steps: u32,
+        pub(crate) gen_callback_steps: u32,
+        pub(crate) gen_callback_scalar_publications: u32,
+        pub(crate) gen_reply_steps: u32,
         pub(crate) ring_steps: u32,
         pub(crate) ring_scalar_publications: u32,
         pub(crate) parent_entries: u32,
@@ -61,15 +66,26 @@ pub(crate) mod observation {
         pub(crate) root_inventory: Option<(usize, usize, usize, bool, bool)>,
     }
     thread_local! {
+        static GEN_PLANS: Cell<Option<([u8; 32], [u8; 32], [[u8; 32]; 2], [u8; 32])>> = const { Cell::new(None) };
         static RING_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
         static PARENT_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
         static CHILD_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
         static LOOP_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
         static CHILD_PID: std::cell::RefCell<Option<dreamvm_term::Pid>> = const { std::cell::RefCell::new(None) };
         static FORCE_MINOR: Cell<bool> = const { Cell::new(false) };
-        static COUNTS: Cell<Counts> = const { Cell::new(Counts { ring_steps: 0, ring_scalar_publications: 0, parent_entries: 0, parent_steps: 0, parent_before_source: None, parent_last_before_source: None, parent_helper_before: None, parent_pressure_on_refusal: false, parent_refusal_reason: 0, parent_exit_status: None, external_ready: 0, external_declined: 0, pair_completed: 0, pair_escapes: 0, linked_child_steps: 0, restored_calls: 0, tail_transfers: 0, forced_minor: false, forced_heap: None, root_inventory: None }) };
+        static COUNTS: Cell<Counts> = const { Cell::new(Counts { gen_client_steps: 0, gen_server_steps: 0, gen_callback_steps: 0, gen_callback_scalar_publications: 0, gen_reply_steps: 0, ring_steps: 0, ring_scalar_publications: 0, parent_entries: 0, parent_steps: 0, parent_before_source: None, parent_last_before_source: None, parent_helper_before: None, parent_pressure_on_refusal: false, parent_refusal_reason: 0, parent_exit_status: None, external_ready: 0, external_declined: 0, pair_completed: 0, pair_escapes: 0, linked_child_steps: 0, restored_calls: 0, tail_transfers: 0, forced_minor: false, forced_heap: None, root_inventory: None }) };
+    }
+    pub(crate) fn begin_gen_server(client: [u8; 32], reply: [u8; 32], server: [[u8; 32]; 2], callback: [u8; 32]) {
+        RING_PLAN.set(None);
+        PARENT_PLAN.set(None);
+        CHILD_PLAN.set(None);
+        LOOP_PLAN.set(None);
+        COUNTS.set(Counts::default());
+        FORCE_MINOR.set(false);
+        GEN_PLANS.set(Some((client, reply, server, callback)));
     }
     pub(crate) fn begin(parent_plan: [u8; 32], child_plan: [u8; 32], loop_plan: [u8; 32]) {
+        GEN_PLANS.set(None);
         RING_PLAN.set(None);
         PARENT_PLAN.set(Some(parent_plan));
         CHILD_PID.with_borrow_mut(|pid| *pid = None);
@@ -79,6 +95,7 @@ pub(crate) mod observation {
         FORCE_MINOR.set(false);
     }
     pub(crate) fn begin_ring(plan: [u8; 32]) {
+        GEN_PLANS.set(None);
         RING_PLAN.set(Some(plan));
         PARENT_PLAN.set(None);
         CHILD_PLAN.set(None);
@@ -87,9 +104,16 @@ pub(crate) mod observation {
         FORCE_MINOR.set(false);
     }
     pub(super) fn scalar_published(plan: Option<[u8; 32]>, status: super::Outcome) {
-        if plan == RING_PLAN.get() && status == super::Outcome::Continue {
+        if status == super::Outcome::Continue {
             let mut counts = COUNTS.get();
-            counts.ring_scalar_publications = counts.ring_scalar_publications.saturating_add(1);
+            if plan.is_some() && plan == RING_PLAN.get() {
+                counts.ring_scalar_publications = counts.ring_scalar_publications.saturating_add(1);
+            }
+            if let (Some(plan), Some((_, _, _, callback))) = (plan, GEN_PLANS.get()) {
+                if plan == callback {
+                    counts.gen_callback_scalar_publications = counts.gen_callback_scalar_publications.saturating_add(1);
+                }
+            }
             COUNTS.set(counts);
         }
     }
@@ -183,8 +207,17 @@ pub(crate) mod observation {
         pressure: bool,
         reason: u8,
         status: super::Outcome,
+        semantic: bool,
     ) {
         let mut counts = COUNTS.get();
+        if semantic && status == super::Outcome::Continue {
+            if let (Some(plan), Some((client, reply, servers, callback))) = (plan, GEN_PLANS.get()) {
+                if plan == client { counts.gen_client_steps = counts.gen_client_steps.saturating_add(1); }
+                if plan == reply { counts.gen_reply_steps = counts.gen_reply_steps.saturating_add(1); }
+                if servers.contains(&plan) { counts.gen_server_steps = counts.gen_server_steps.saturating_add(1); }
+                if plan == callback { counts.gen_callback_steps = counts.gen_callback_steps.saturating_add(1); }
+            }
+        }
         if plan == RING_PLAN.get() && status == super::Outcome::Continue {
             counts.ring_steps = counts.ring_steps.saturating_add(1);
         }
@@ -297,6 +330,8 @@ unsafe fn with_leaf(
         #[cfg(test)]
         let (observed_plan, observed_depth) =
             (scope.slots.plan_fingerprint(scope.active_slot), scope.depth);
+        #[cfg(test)]
+        let semantic = scope.slots.is_semantic_source(scope.active_slot, ordinal);
         let status = operation(scope, &mut receipt, run);
         run.source_ordinal = receipt.source_ordinal;
         run.source_ip = receipt.source_ip;
@@ -324,6 +359,7 @@ unsafe fn with_leaf(
             run.allocation_pressure != 0,
             reason,
             status,
+            semantic,
         );
         status
     }));
