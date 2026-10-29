@@ -195,6 +195,14 @@ mod tests {
                 let ValueDef::Result(load, _) = function.dfg.value_def(callee) else { return false; };
                 matches!(function.dfg.insts[load], InstructionData::Load { offset, .. } if i32::from(offset) == target_offset)
             }).expect("real gen_server emits an indirect child call");
+        let code = draft.context.func.dfg.inst_args(child)[2];
+        let ValueDef::Result(code_load, _) = draft.context.func.dfg.value_def(code) else { panic!("child code must be loaded") };
+        let InstructionData::Load { offset, .. } = &mut draft.context.func.dfg.insts[code_load] else { panic!("child code load") };
+        let original_offset = *offset;
+        *offset = target_offset.into();
+        assert!(verify_completed_canonical_run(&draft.context.func, &prepared.verification_plan, &prepared.verification_sources, expected).is_none(), "entry and code must come from the exact paired view");
+        let InstructionData::Load { offset, .. } = &mut draft.context.func.dfg.insts[code_load] else { unreachable!() };
+        *offset = original_offset;
         let block = draft.context.func.layout.inst_block(child).expect("child call block");
         let branch = draft.context.func.layout.last_inst(block).expect("child return branch");
         let InstructionData::Brif { blocks, .. } = &mut draft.context.func.dfg.insts[branch] else { panic!("child call must branch on return") };
