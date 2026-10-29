@@ -769,7 +769,7 @@ struct CanonicalCodeSlot {
 }
 
 #[cfg(feature = "canonical-run-jit")]
-struct CanonicalCodeSlots {
+pub(crate) struct CanonicalCodeSlots {
     slots: Box<[CanonicalCodeSlot]>,
     used: usize,
 }
@@ -777,9 +777,9 @@ struct CanonicalCodeSlots {
 #[cfg(feature = "canonical-run-jit")]
 impl CanonicalCodeSlots {
     // Bounds both retained text custody and the native machine call chain.
-    const CAPACITY: usize = 64;
+    pub(crate) const CAPACITY: usize = 64;
 
-    fn try_new() -> Option<Self> {
+    pub(crate) fn try_new() -> Option<Self> {
         use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, AbiVersion};
         use crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalCodePrefix;
         let mut slots = Vec::new();
@@ -794,13 +794,22 @@ impl CanonicalCodeSlots {
         Some(Self { slots: slots.into_boxed_slice(), used: 0 })
     }
 
-    fn has_capacity(&self) -> bool { self.used < self.slots.len() }
+    pub(crate) fn has_capacity(&self) -> bool { self.used < self.slots.len() }
 
-    fn binding(&self, index: usize) -> Option<&CodeBindingLease> {
+    pub(crate) fn used(&self) -> usize { self.used }
+
+    pub(crate) fn retain_refused(&mut self, binding: CodeBindingLease) -> Result<(), CodeBindingLease> {
+        let Some(slot) = self.slots.get_mut(self.used) else { return Err(binding); };
+        slot.binding = Some(binding);
+        self.used += 1;
+        Ok(())
+    }
+
+    pub(crate) fn binding(&self, index: usize) -> Option<&CodeBindingLease> {
         self.slots.get(index)?.binding.as_ref()
     }
 
-    fn insert(
+    pub(crate) fn insert(
         &mut self, binding: CodeBindingLease,
         callable: &dreamvm_code_server::CallableGenerationLease, entry_ip: usize,
     ) -> Result<crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView, CodeBindingLease> {
@@ -2210,7 +2219,7 @@ struct BuildCommand {
     build: WorkerBuild,
 }
 
-struct NativeCodeService {
+pub(crate) struct NativeCodeService {
     inner: Arc<ServiceInner>,
     sender: Mutex<Option<SyncSender<BuildCommand>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -3289,6 +3298,18 @@ impl NativeCodeService {
         head: Option<(usize, u32)>,
     ) -> Result<CodeBindingLease, SelectedBindingError> {
         self.bind_callable_product_head(code_server, callable, head, None)
+    }
+
+    #[cfg(feature = "canonical-run-jit")]
+    pub(crate) fn bind_ready_canonical_run(
+        &self,
+        code_server: &mut dreamvm_code_server::CodeServer,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+    ) -> Option<CodeBindingLease> {
+        self.bind_callable_product_head(code_server, callable, Some((entry_ip, arity)),
+            Some(dreamvm_native_code::NativeExecutionProduct::CanonicalRunAbi36)).ok()
     }
 
     fn bind_callable_product_head(
