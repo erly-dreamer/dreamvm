@@ -1458,7 +1458,7 @@ trait SelectedProcessBifResidents {
     fn mint_ref(&self) -> dreamvm_term::Ref;
     fn default_min_heap_size(&self) -> usize;
     fn is_local_node(&self, node: &erly_symbols::Atom) -> bool;
-    fn group_leader(&self, pid: &Pid) -> Option<Pid>;
+    fn current_group_leader(&self) -> Option<Pid>;
     fn whereis_name(&self, name: &erly_symbols::Atom) -> Option<crate::RegName>;
     fn selected_registered_atoms(
         &self,
@@ -1539,8 +1539,8 @@ impl SelectedProcessBifResidents for ResidentOps<'_, '_> {
         ResidentOps::is_local_node(self, node)
     }
 
-    fn group_leader(&self, pid: &Pid) -> Option<Pid> {
-        ResidentOps::group_leader(self, pid)
+    fn current_group_leader(&self) -> Option<Pid> {
+        ResidentOps::current_group_leader(self)
     }
 
     fn whereis_name(&self, name: &erly_symbols::Atom) -> Option<crate::RegName> {
@@ -1569,9 +1569,7 @@ impl SelectedProcessBifResidents for ResidentOps<'_, '_> {
     }
 
     fn monitor_active(&self, reference: &dreamvm_term::Ref) -> bool {
-        ResidentOps::current_pid(self).is_some_and(|caller| {
-            ResidentOps::outgoing_monitor_target(self, caller, reference).is_some()
-        })
+        ResidentOps::current_monitor_active(self, reference)
     }
 
     fn trace_info_function_exists(
@@ -2124,12 +2122,7 @@ impl<'resident> ProcessBifContext<'resident> {
     /// retains the parent's group leader through the same resident owner.
     #[must_use]
     pub fn current_group_leader(&self) -> Option<Pid> {
-        let caller = self.residents.current_pid()?;
-        Some(
-            self.residents
-                .group_leader(caller)
-                .unwrap_or_else(|| caller.clone()),
-        )
+        self.residents.current_group_leader()
     }
 
     /// Resolve one canonical atom through the VM-local name registry.
@@ -2234,19 +2227,14 @@ impl<'resident> ProcessBifContext<'resident> {
     /// selected context beyond current identity and node name. It carries no
     /// term, heap, or distribution authority.
     pub fn process_liveness(&mut self, target: &Pid) -> ProcessBifLiveness {
-        if target
-            .local_parts(self.residents.identity_domain())
-            .is_none()
-            && !self.residents.is_local_node(&target.node_atom())
-        {
+        let target_parts = target.local_parts(self.residents.identity_domain());
+        if target_parts.is_none() && !self.residents.is_local_node(&target.node_atom()) {
             return ProcessBifLiveness::Remote;
         }
         let Some(requester) = self.residents.current_pid() else {
             return ProcessBifLiveness::Dispatch;
         };
-        if target.local_parts(self.residents.identity_domain())
-            == requester.local_parts(self.residents.identity_domain())
-        {
+        if target_parts == Some((requester.id(), requester.serial())) {
             return ProcessBifLiveness::Alive;
         }
         if self.effect.is_some() {
@@ -3084,10 +3072,7 @@ impl<'resident> ProcessBifContext<'resident> {
             return Err(());
         }
         let from = self.residents.current_pid().cloned().ok_or(())?;
-        let group_leader = self
-            .residents
-            .group_leader(&from)
-            .unwrap_or_else(|| from.clone());
+        let group_leader = self.residents.current_group_leader().ok_or(())?;
         let request_ref = self
             .residents
             .identity_domain()
@@ -3516,7 +3501,7 @@ mod selected_atom_intern_tests {
             false
         }
 
-        fn group_leader(&self, _pid: &Pid) -> Option<Pid> {
+        fn current_group_leader(&self) -> Option<Pid> {
             None
         }
 

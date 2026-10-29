@@ -456,6 +456,8 @@ impl ResidentExitWatch {
 
 impl<'a> CurrentResident<'a> {
     /// Join the original process with its claimed VM-local identity.
+    /// The owner and callbacks preserve this process's PID and the VM runtime
+    /// owner until the binding and all short loans have ended.
     ///
     /// # Panics
     /// Panics if the pid, key and process do not identify the same VM-local
@@ -717,23 +719,10 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             backend.matches_current_lender(current),
             "the current lender belongs to this resident backend"
         );
-        let domain = backend.identity_domain();
-        let supplied_parts = current
-            .pid
-            .local_parts(domain)
-            .expect("a current resident pid must retain provenance for the exact resident VM");
-        assert_eq!(
-            current.key.local_parts(domain),
-            Some(supplied_parts),
-            "a current resident key must qualify the supplied pid in the exact VM"
+        assert!(
+            current.key.local_parts(backend.identity_domain()).is_some(),
+            "the current lender belongs to the resident backend VM"
         );
-        current.with_process(|process| {
-            assert_eq!(
-                process.pid.local_parts(domain),
-                Some(supplied_parts),
-                "a current resident binding must identify its original process"
-            );
-        });
     }
 
     fn with_backend<'ops, R>(

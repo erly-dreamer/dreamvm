@@ -1037,15 +1037,22 @@ fn bound_receive_hands_pending_unlink_exit_to_service() {
                     None,
                     |scope| {
                         let (task, _heap, mut resident) = scope.into_parts();
-                        let receive_ip = task
-                            .module
-                            .module()
-                            .instructions
+                        let module = task.module.module();
+                        let entry = module
+                            .resolve_function(&erly_symbols::Atom::known("receive_one"), 0)
+                            .expect("the spawned receive function is in the fixture");
+                        let receive_ip = module.instructions[entry..]
                             .iter()
                             .position(|instruction| {
                                 matches!(instruction, dreamvm_ir::Instruction::LoopRec { .. })
                             })
+                            .map(|offset| entry + offset)
                             .expect("the real fixture contains a receive entry");
+                        assert_eq!(
+                            module.function_at_ip(receive_ip).unwrap().entry,
+                            module.function_at_ip(entry).unwrap().entry,
+                            "the receive entry belongs to the spawned function"
+                        );
                         task.interp.ip = receive_ip;
                         task.interp.seed_activated_dispatch_module(&task.module);
                         let peer = resident
@@ -7061,6 +7068,17 @@ fn the_lease_callback_context_answers_process_aware_operations() {
             let other_process = other_table
                 .get_mut(&other_pid)
                 .expect("reference process is seated");
+            let monitor_ref = context
+                .state
+                .identity_domain()
+                .mint_ref([910, 0, 0])
+                .unwrap();
+            let mut foreign_state = dreamvm_process::ProcessState::new_with_runtime_limits(
+                Arc::new(AtomTable::default()),
+                Arc::new(SpawnDefaultsStore::new()),
+                Arc::new(PendingWorkDefaultsStore::new()),
+                ProcessLimit::new(64).unwrap(),
+            );
             let (state, process, metadata, disposition, pending) = context.split_current();
             let lender =
                 CurrentResident::new(&current, &current_key, state.identity_domain(), process);
@@ -7070,6 +7088,33 @@ fn the_lease_callback_context_answers_process_aware_operations() {
                 state.identity_domain(),
                 other_process,
             );
+            let mut wrong_vm = ResidentCallbackContext {
+                state: &mut foreign_state,
+                residents: ResidentAccess::Split {
+                    metadata,
+                    current: &lender,
+                },
+                current_disposition: disposition,
+                pending_selected_timer_delivery: pending,
+            };
+            let mismatch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ResidentOps::with_callbacks(
+                    &mut wrong_vm,
+                    &ResidentCallbackContext::CALLBACKS,
+                    Some(&lender),
+                    |_| panic!("a foreign backend cannot enter the callback"),
+                );
+            }));
+            let panic = mismatch.expect_err("a foreign backend VM is rejected at binding");
+            let message = panic
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                .expect("the binding assertion carries a diagnostic");
+            assert!(message.contains("current lender belongs to the resident backend VM"));
+            let ResidentAccess::Split { metadata, .. } = wrong_vm.residents else {
+                unreachable!("the wrong-VM probe retains its original metadata");
+            };
             let mut split = ResidentCallbackContext {
                 state,
                 residents: ResidentAccess::Split {
@@ -7103,8 +7148,18 @@ fn the_lease_callback_context_answers_process_aware_operations() {
                     assert!(ops.is_alive(&current));
                     assert!(ops.is_alive(&peer), "a peer is reachable through the lease");
                     assert!(!ops.is_waiting(&peer));
+                    {
+                        let process = dreamvm_process::ProcessBifContext::from_resident_ops(ops);
+                        assert_eq!(process.current_group_leader(), Some(current.clone()));
+                    }
                     assert!(ops.set_group_leader(&current, peer.clone()));
                     assert_eq!(ops.group_leader(&current), Some(peer.clone()));
+                    assert!(ops.monitor(&current, &peer, monitor_ref.clone()).is_some());
+                    {
+                        let process = dreamvm_process::ProcessBifContext::from_resident_ops(ops);
+                        assert_eq!(process.current_group_leader(), Some(peer.clone()));
+                        assert!(process.monitor_active(&monitor_ref));
+                    }
                     assert_eq!(
                         ops.set_trap_exit(&peer, true),
                         Some(false),

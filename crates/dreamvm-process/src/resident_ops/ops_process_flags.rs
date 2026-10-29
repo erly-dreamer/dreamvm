@@ -25,6 +25,19 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         })
     }
 
+    /// Resolve the bound actor's group leader, defaulting to its own PID.
+    pub(crate) fn current_group_leader(&self) -> Option<Pid> {
+        let current = self.current_pid()?;
+        self.read_current_process(|process| {
+            process.map(|process| {
+                process
+                    .group_leader
+                    .clone()
+                    .unwrap_or_else(|| current.clone())
+            })
+        })
+    }
+
     /// Replace a process's group-leader identity.
     pub fn set_group_leader(&mut self, pid: &Pid, leader: Pid) -> bool {
         self.write_process(pid, |process| {

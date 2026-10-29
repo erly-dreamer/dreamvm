@@ -305,7 +305,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             replies.push((pid, wait));
         }
 
-        let installed = ctx.resident_ops.install_pending_purge_scan(
+        let installed = ctx.resident_ops.install_actor_pending_purge_scan(
             &self_erl,
             dreamvm_process::PendingPurgeScan {
                 module,
@@ -380,7 +380,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     if let Some(scan) = self
                         .proc_ctx
                         .as_deref_mut()
-                        .and_then(|ctx| ctx.resident_ops.take_pending_purge_scan(&self_erl))
+                        .and_then(|ctx| ctx.resident_ops.take_actor_pending_purge_scan(&self_erl))
                     {
                         return self.failed_purge_scan_result(&scan);
                     }
@@ -393,7 +393,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let mut scan = match self
             .proc_ctx
             .as_deref_mut()
-            .and_then(|ctx| ctx.resident_ops.take_pending_purge_scan(&self_erl))
+            .and_then(|ctx| ctx.resident_ops.take_actor_pending_purge_scan(&self_erl))
         {
             Some(s) => s,
             // Defensive: lost the state (should not happen). Degrade to the safe
@@ -727,7 +727,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             completion.waiting.push_front(pid);
                         }
                         completion.in_flight = batch;
-                        assert!(ctx.resident_ops.install_pending_purge_scan(&self_erl, scan));
+                        assert!(
+                            ctx.resident_ops
+                                .install_actor_pending_purge_scan(&self_erl, scan)
+                        );
                         return Err(Self::selected_purge_retry_future());
                     }
                 };
@@ -741,7 +744,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .proc_ctx
                 .as_deref_mut()
                 .expect("pending purge completion must retain its process context");
-            assert!(ctx.resident_ops.install_pending_purge_scan(&self_erl, scan));
+            assert!(
+                ctx.resident_ops
+                    .install_actor_pending_purge_scan(&self_erl, scan)
+            );
 
             let future: dreamvm_process::TrapFuture = Box::pin(async move {
                 std::future::poll_fn(move |_cx| {
@@ -789,7 +795,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 }
                 Err(()) => {
                     scan.completion = Some(completion);
-                    assert!(ctx.resident_ops.install_pending_purge_scan(&self_erl, scan));
+                    assert!(
+                        ctx.resident_ops
+                            .install_actor_pending_purge_scan(&self_erl, scan)
+                    );
                     return Err(Self::selected_purge_retry_future());
                 }
             }

@@ -247,6 +247,22 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         })
     }
 
+    /// Return the actor's target port for this actual monitor reference.
+    #[doc(hidden)]
+    pub fn actor_port_monitor_target(
+        &self,
+        owner: &Pid,
+        monitor_ref: &DreamRef,
+    ) -> Option<DreamPort> {
+        self.read_actor_process(owner, |process| {
+            process?
+                .rare_opt()?
+                .port_monitors_out
+                .get(monitor_ref)
+                .map(|monitor| monitor.port.clone())
+        })
+    }
+
     /// Remove the process-owned half of a port monitor.
     pub fn remove_port_monitor(&mut self, owner: &Pid, monitor_ref: &DreamRef) {
         self.write_process(owner, |process| {
@@ -555,6 +571,16 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     ) -> Option<OutgoingMonitorTarget> {
         self.read_process(observer, |process| {
             process?.rare_opt()?.monitors_out.get(monitor_ref).cloned()
+        })
+    }
+
+    pub(crate) fn current_monitor_active(&self, monitor_ref: &DreamRef) -> bool {
+        self.read_current_process(|process| {
+            process.is_some_and(|process| {
+                process
+                    .rare_opt()
+                    .is_some_and(|rare| rare.monitors_out.contains_key(monitor_ref))
+            })
         })
     }
 

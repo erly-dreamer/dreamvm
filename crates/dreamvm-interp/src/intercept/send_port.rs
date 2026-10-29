@@ -375,7 +375,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let reference = selected_port_arg_ref(args, 0).ok()?;
             let active = ctx
                 .resident_ops
-                .port_monitor_target(&self.process.pid, &reference)
+                .actor_port_monitor_target(&self.process.pid, &reference)
                 .is_some();
             let pending = port_table.has_pending_monitor_down(&reference).ok()?;
             let delivered = ctx

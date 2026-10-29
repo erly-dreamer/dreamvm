@@ -267,9 +267,33 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         })
     }
 
+    /// Install the interpreter actor's coordinating purge scan.
+    #[doc(hidden)]
+    pub fn install_actor_pending_purge_scan(
+        &mut self,
+        pid: &Pid,
+        scan: crate::PendingPurgeScan,
+    ) -> bool {
+        self.write_actor_process(pid, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            process.rare_mut().pending_purge_scan = Some(scan);
+            true
+        })
+    }
+
     /// Take a parked code-purge scan from its coordinating resident.
     pub fn take_pending_purge_scan(&mut self, pid: &Pid) -> Option<crate::PendingPurgeScan> {
         self.write_process(pid, |process| {
+            process?.rare_opt_mut()?.pending_purge_scan.take()
+        })
+    }
+
+    /// Take the interpreter actor's coordinating purge scan.
+    #[doc(hidden)]
+    pub fn take_actor_pending_purge_scan(&mut self, pid: &Pid) -> Option<crate::PendingPurgeScan> {
+        self.write_actor_process(pid, |process| {
             process?.rare_opt_mut()?.pending_purge_scan.take()
         })
     }
