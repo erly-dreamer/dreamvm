@@ -437,6 +437,12 @@ collection; lower workspaces carry coordinates and progress, not escaped heap
 words. `select_val` preserves bytecode order and the first duplicate even when
 using a dense small-integer index.
 
+The complete query and update holders use separate fallibly admitted storage
+only while their operations are active. Their existing roots and transfer
+custody remain intact through retries and collection; completion or abort
+releases the holder. The query-to-update transition for `maps:take` admits
+the update before withdrawing the query.
+
 GetMapElements, HasMapFields and key-test BIFs share the resident query holder.
 For Direct and literal-area HAMTs they consume the term owner's routed
 presence result; only value queries project the matched value. Key-only

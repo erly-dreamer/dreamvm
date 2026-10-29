@@ -1053,7 +1053,7 @@ impl ProcessImpl {
         if let Some(expected) = retire_get_map_elements {
             let holder = self
                 .resident_get_map_elements
-                .as_ref()
+                .as_deref()
                 .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
             let source_matches = match (&roots.kind, holder.source) {
                 (
@@ -1110,7 +1110,7 @@ impl ProcessImpl {
         if let (Some(expected), Some(failure)) = (retire_map_update, map_update_failure) {
             let holder = self
                 .resident_map_update
-                .as_ref()
+                .as_deref()
                 .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
             if holder.generation != expected
                 || holder.resume_ip != self.ip
@@ -1524,7 +1524,7 @@ impl ProcessImpl {
         let (operation, owner, loci) = {
             let holder = self
                 .resident_get_map_elements
-                .as_ref()
+                .as_deref()
                 .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
             let ResidentMapQueryKind::Bif { operation, .. } = holder.kind else {
                 return Err(GetMapElementsSettlementFailure::StaleRequest);
@@ -1559,7 +1559,7 @@ impl ProcessImpl {
                 ResidentMapUpdateOperandLocus::Resident(role) => {
                     let holder = self
                         .resident_get_map_elements
-                        .as_ref()
+                        .as_deref()
                         .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
                     if holder.category_word(role).is_none() {
                         return Err(GetMapElementsSettlementFailure::RootInventory);
@@ -1571,7 +1571,7 @@ impl ProcessImpl {
                 ResidentMapUpdateOperandLocus::Activated(ordinal) => {
                     let value = self
                         .resident_get_map_elements
-                        .as_ref()
+                        .as_deref()
                         .and_then(|holder| holder.activated_values.get(ordinal))
                         .copied()
                         .ok_or(GetMapElementsSettlementFailure::RootInventory)?;
@@ -1592,7 +1592,7 @@ impl ProcessImpl {
                 ResidentMapUpdateOperandLocus::Activated(ordinal) => {
                     let value = self
                         .resident_get_map_elements
-                        .as_ref()
+                        .as_deref()
                         .and_then(|holder| holder.activated_values.get(ordinal))
                         .copied()
                         .ok_or(GetMapElementsSettlementFailure::RootInventory)?;
@@ -1919,7 +1919,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentExceptionMaterializationFailure> {
         let holder = self
             .resident_map_update
-            .as_ref()
+            .as_deref()
             .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
         if holder.generation != generation
             || holder.resume_ip != self.ip
@@ -1953,7 +1953,7 @@ impl ProcessImpl {
         self.validate_map_update_exception_holder(generation, failure)?;
         let holder = self
             .resident_map_update
-            .as_ref()
+            .as_deref()
             .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
         let destination = holder.dst;
         let restored = holder
@@ -1972,7 +1972,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentExceptionMaterializationFailure> {
         let holder = self
             .resident_get_map_elements
-            .as_ref()
+            .as_deref()
             .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
         if holder.generation != generation
             || holder.resume_ip != self.ip

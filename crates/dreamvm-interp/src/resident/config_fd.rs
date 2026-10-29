@@ -222,7 +222,7 @@ impl ProcessImpl {
     > {
         let map = self
             .resident_map_update
-            .as_ref()
+            .as_deref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if map.completion
             != (ResidentMapUpdateCompletion::InitConfigFd {
@@ -335,7 +335,7 @@ impl ProcessImpl {
         &mut self,
         target: PreparedResidentStatelessBifTarget,
     ) -> Result<(), ResidentStatelessBifFailure> {
-        if let Some(map) = self.resident_map_update.as_ref()
+        if let Some(map) = self.resident_map_update.as_deref()
             && !matches!(map.completion, ResidentMapUpdateCompletion::InitConfigFd { generation, .. }
                 if generation == target.generation)
         {
@@ -544,7 +544,7 @@ impl ProcessImpl {
         if stateless.generation != target.generation || stateless.terminal.is_some() || !call.set {
             return Err(MapUpdateSettlementFailure::StaleRequest);
         }
-        if let Some(holder) = self.resident_map_update.as_ref() {
+        if let Some(holder) = self.resident_map_update.as_deref() {
             if !matches!(holder.completion, ResidentMapUpdateCompletion::InitConfigFd { generation, .. } if generation == target.generation)
                 || holder.resume_ip != self.ip
                 || !holder.owner.same_dispatch_owner(&stateless.owner)
@@ -727,7 +727,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self
             .resident_map_update
-            .as_mut()
+            .as_deref_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.completion
             != (ResidentMapUpdateCompletion::InitConfigFd {

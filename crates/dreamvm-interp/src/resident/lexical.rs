@@ -495,7 +495,7 @@ impl ProcessImpl {
         ) {
             return Err(request);
         }
-        if !self.resident_map_update.as_ref().is_some_and(|holder| {
+        if !self.resident_map_update.as_deref().is_some_and(|holder| {
             holder.completion == ResidentMapUpdateCompletion::Opcode
                 && matches!(
                     holder.operation,
@@ -556,7 +556,7 @@ impl ProcessImpl {
                 }
                 Ok(Ok(dreamvm_gc::ProcessRegionMapUpdatePointAttempt::NeedsInventory(pending))) => {
                     self.resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .expect("validated original map holder")
                         .pending_point = Some(pending);
                     return Err(Ok(Progress::Action(Action::NeedPointInstall {
@@ -626,7 +626,7 @@ impl ProcessImpl {
             }
             Err(action) => {
                 self.resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .expect("original map holder survives its action")
                     .prepared_action = Some(action);
                 Err(request)
@@ -663,7 +663,7 @@ impl ProcessImpl {
     ) -> Result<Result<(), GetMapElementsSettlementFailure>, GetMapElementsSettlementRequest> {
         if !self
             .resident_get_map_elements
-            .as_ref()
+            .as_deref()
             .is_some_and(|holder| holder.kind == ResidentMapQueryKind::GetMapElements)
         {
             return Err(request);
@@ -687,7 +687,7 @@ impl ProcessImpl {
                         }
                         Ok(Err(selection)) => {
                             self.resident_get_map_elements
-                                .as_mut()
+                                .as_deref_mut()
                                 .expect("validated original map holder")
                                 .selection = Some(selection);
                             Ok(Ok(GetMapElementsOpcodeProgress::Ready))

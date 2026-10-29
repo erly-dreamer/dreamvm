@@ -369,7 +369,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let holder = self
             .process
             .resident_get_map_elements
-            .as_ref()
+            .as_deref()
             .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
         if holder.resume_ip != ip
             || holder.kind != ResidentMapQueryKind::HasMapFields
@@ -494,7 +494,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
         let owner = self.cur_module.owner().dispatch_borrow();
         if operation == ResidentMapQueryBifOperation::MapsTake
-            && let Some(holder) = self.process.resident_map_update.as_ref()
+            && let Some(holder) = self.process.resident_map_update.as_deref()
         {
             if !matches!(holder.completion, ResidentMapUpdateCompletion::Take { site: retained, .. } if retained == site)
                 || holder.resume_ip != self.process.ip
@@ -522,7 +522,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         if self
             .process
             .resident_get_map_elements
-            .as_ref()
+            .as_deref()
             .is_some_and(|holder| holder.result_complete)
         {
             return self
@@ -669,7 +669,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let holder = self
             .process
             .resident_get_map_elements
-            .as_ref()
+            .as_deref()
             .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
         let initial_request = holder.next_pair == 0
             && !holder.missing
@@ -760,7 +760,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let holder = self
             .process
             .resident_get_map_elements
-            .as_ref()
+            .as_deref()
             .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
         if operands.len() != operation.arity()
             || holder.resume_ip != self.process.ip

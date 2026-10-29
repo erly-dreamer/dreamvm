@@ -4,7 +4,21 @@ use crate::*;
 
 // The complete operation is admitted only while it is active. Its roots and
 // semantic state remain in the existing holder and are released at settlement.
+#[cfg(test)]
+std::thread_local! {
+    static REJECT_NEXT_MAP_HOLDER: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn reject_next_map_holder_for_test() {
+    REJECT_NEXT_MAP_HOLDER.with(|reject| reject.set(true));
+}
+
 pub(crate) fn try_map_holder_storage<T>() -> Result<Vec<T>, ()> {
+    #[cfg(test)]
+    if REJECT_NEXT_MAP_HOLDER.with(|reject| reject.replace(false)) {
+        return Err(());
+    }
     let mut storage = Vec::new();
     storage.try_reserve_exact(1).map_err(|_| ())?;
     if storage.capacity() != 1 {
@@ -1377,7 +1391,7 @@ impl ProcessImpl {
     ) -> Result<GetMapElementsSemanticRootAdmission, GetMapElementsSettlementFailure> {
         let holder = self
             .resident_get_map_elements
-            .as_mut()
+            .as_deref_mut()
             .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
         let source_role = need.source_role();
         let role_count = holder
@@ -1444,7 +1458,7 @@ impl ProcessImpl {
         use GetMapElementsSettlementFailure as Failure;
         let holder = self
             .resident_get_map_elements
-            .as_mut()
+            .as_deref_mut()
             .ok_or(Failure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
@@ -1508,7 +1522,7 @@ impl ProcessImpl {
     ) -> Result<(), GetMapElementsSettlementFailure> {
         let holder = self
             .resident_get_map_elements
-            .as_mut()
+            .as_deref_mut()
             .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
         if holder.generation != admission.generation
             || holder.resume_ip != admission.resume_ip
@@ -1542,7 +1556,7 @@ impl ProcessImpl {
     ) -> Result<(), GetMapElementsSettlementFailure> {
         let holder = self
             .resident_get_map_elements
-            .as_mut()
+            .as_deref_mut()
             .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
         if holder.generation != admission.generation
             || holder.resume_ip != admission.resume_ip
@@ -1569,7 +1583,7 @@ impl ProcessImpl {
     ) -> Result<(), GetMapElementsSettlementFailure> {
         let holder = self
             .resident_get_map_elements
-            .as_ref()
+            .as_deref()
             .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
@@ -1645,7 +1659,7 @@ impl ProcessImpl {
         let (retained_missing, result_initialized, result_complete, kind, default) = {
             let holder = self
                 .resident_get_map_elements
-                .as_ref()
+                .as_deref()
                 .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
             if holder.generation != request.generation
                 || holder.resume_ip != request.resume_ip
@@ -1668,7 +1682,7 @@ impl ProcessImpl {
         if result_initialized {
             let holder = self
                 .resident_get_map_elements
-                .as_ref()
+                .as_deref()
                 .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
             if retained_missing
                 || !matches!(
@@ -1704,7 +1718,7 @@ impl ProcessImpl {
         if retained_missing {
             let holder = self
                 .resident_get_map_elements
-                .as_ref()
+                .as_deref()
                 .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
             if holder.selection.is_some()
                 || holder.semantic_root_admission.is_some()
@@ -1760,7 +1774,7 @@ impl ProcessImpl {
         let progress = {
             let holder = self
                 .resident_get_map_elements
-                .as_mut()
+                .as_deref_mut()
                 .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
             if holder.generation != request.generation
                 || holder.resume_ip != request.resume_ip
@@ -1951,7 +1965,7 @@ impl ProcessImpl {
             GetMapElementsSettlementFailure::StaleRequest
         })?;
         self.resident_get_map_elements
-            .as_mut()
+            .as_deref_mut()
             .ok_or(GetMapElementsSettlementFailure::StaleRequest)?
             .retire_completed_query_roots()?;
         match progress {
@@ -1975,7 +1989,7 @@ impl ProcessImpl {
                 );
                 let reservation = self
                     .resident_get_map_elements
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(GetMapElementsSettlementFailure::StaleRequest)?
                     .candidate_semantics
                     .try_reserve_pending_hash_capacity();
@@ -2001,7 +2015,7 @@ impl ProcessImpl {
                 );
                 let reservation = self
                     .resident_get_map_elements
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(GetMapElementsSettlementFailure::StaleRequest)?
                     .candidate_semantics
                     .try_reserve_pending_pair_capacity();
@@ -2043,7 +2057,7 @@ impl ProcessImpl {
                 );
                 let reservation = self
                     .resident_get_map_elements
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(GetMapElementsSettlementFailure::StaleRequest)?
                     .candidate_semantics
                     .try_reserve_pending_resident_identity_capacity();
@@ -2069,7 +2083,7 @@ impl ProcessImpl {
                 );
                 let reservation = self
                     .resident_get_map_elements
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(GetMapElementsSettlementFailure::StaleRequest)?
                     .candidate_semantics
                     .try_reserve_pending_map_schedule_capacity();
@@ -2096,7 +2110,7 @@ impl ProcessImpl {
                     work_charged,
                 );
                 self.resident_get_map_elements
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(GetMapElementsSettlementFailure::StaleRequest)?
                     .retire_duplicate_resident_root(duplicate_role, canonical_role)?;
                 Ok(GetMapElementsSettlementAction::Service {
@@ -2146,7 +2160,7 @@ impl ProcessImpl {
         if !found {
             let holder = self
                 .resident_get_map_elements
-                .as_mut()
+                .as_deref_mut()
                 .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
             holder.candidate_semantics.clear();
             holder.semantic_roots.clear();
@@ -2175,7 +2189,7 @@ impl ProcessImpl {
         }
         let kind = self
             .resident_get_map_elements
-            .as_ref()
+            .as_deref()
             .map(|holder| holder.kind)
             .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
         if matches!(kind, ResidentMapQueryKind::HasMapFields)
@@ -2186,7 +2200,7 @@ impl ProcessImpl {
         {
             let holder = self
                 .resident_get_map_elements
-                .as_mut()
+                .as_deref_mut()
                 .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
             holder.candidate_semantics.clear();
             holder.semantic_roots.clear();
@@ -2210,7 +2224,7 @@ impl ProcessImpl {
         let selection = {
             let holder = self
                 .resident_get_map_elements
-                .as_mut()
+                .as_deref_mut()
                 .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
             let roots =
                 PreparedMapUpdateResidentRootSet::new(&holder.roots, &holder.semantic_roots);
@@ -2259,7 +2273,7 @@ impl ProcessImpl {
         .map_err(|_| GetMapElementsSettlementFailure::StaleRequest)?;
         let holder = self
             .resident_get_map_elements
-            .as_mut()
+            .as_deref_mut()
             .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
         if holder.selection.is_some() || holder.semantic_root_admission.is_some() {
             return Err(GetMapElementsSettlementFailure::StaleRequest);
@@ -2278,7 +2292,7 @@ impl ProcessImpl {
         let (generation, owner, kind, fail, fail_ip, source) = {
             let holder = self
                 .resident_get_map_elements
-                .as_ref()
+                .as_deref()
                 .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
             if holder.generation != request.generation
                 || holder.resume_ip != request.resume_ip
@@ -2349,7 +2363,7 @@ impl ProcessImpl {
             ResidentMapUpdateOperandLocus::Activated(activated_ordinal) => {
                 let value = self
                     .resident_get_map_elements
-                    .as_ref()
+                    .as_deref()
                     .and_then(|holder| holder.activated_values.get(activated_ordinal))
                     .copied()
                     .ok_or(GetMapElementsSettlementFailure::RootInventory)?;
@@ -2376,7 +2390,7 @@ impl ProcessImpl {
     ) -> Result<PreparedGetMapElementsSelectionBatch, GetMapElementsSettlementFailure> {
         self.validate_get_map_elements_request(request)?;
         self.resident_get_map_elements
-            .as_mut()
+            .as_deref_mut()
             .and_then(|holder| holder.selection.take())
             .ok_or(GetMapElementsSettlementFailure::StaleRequest)
     }
@@ -2390,7 +2404,7 @@ impl ProcessImpl {
     ) -> Result<(), GetMapElementsSettlementFailure> {
         let holder = self
             .resident_get_map_elements
-            .as_ref()
+            .as_deref()
             .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
@@ -2411,7 +2425,7 @@ impl ProcessImpl {
     ) -> Result<(), GetMapElementsSettlementFailure> {
         let holder = self
             .resident_get_map_elements
-            .as_ref()
+            .as_deref()
             .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
@@ -2449,7 +2463,7 @@ impl ProcessImpl {
     ) -> Result<(), GetMapElementsSettlementFailure> {
         let holder = self
             .resident_get_map_elements
-            .as_mut()
+            .as_deref_mut()
             .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
@@ -2488,7 +2502,7 @@ impl ProcessImpl {
     ) -> Result<(), GetMapElementsSettlementFailure> {
         let holder = self
             .resident_get_map_elements
-            .as_mut()
+            .as_deref_mut()
             .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
@@ -2529,7 +2543,7 @@ impl ProcessImpl {
     ) -> Result<(), GetMapElementsSettlementFailure> {
         let holder = self
             .resident_get_map_elements
-            .as_mut()
+            .as_deref_mut()
             .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
         let ResidentMapUpdateOperandLocus::Resident(default_role) = holder
             .default
@@ -2579,7 +2593,7 @@ impl ProcessImpl {
     ) -> Result<(), GetMapElementsSettlementFailure> {
         let holder = self
             .resident_get_map_elements
-            .as_mut()
+            .as_deref_mut()
             .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
@@ -2629,7 +2643,7 @@ impl ProcessImpl {
     ) -> Result<(), GetMapElementsSettlementFailure> {
         let query = self
             .resident_get_map_elements
-            .as_ref()
+            .as_deref()
             .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
         let site = match query.kind {
             ResidentMapQueryKind::Bif {
@@ -2793,7 +2807,7 @@ impl ProcessImpl {
     ) -> Result<[usize; 2], MapUpdateSettlementFailure> {
         let holder = self
             .resident_map_update
-            .as_ref()
+            .as_deref()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
         let value = match holder.completion {
             ResidentMapUpdateCompletion::Take {
@@ -2844,7 +2858,7 @@ impl ProcessImpl {
         self.map_take_result_root_ordinals(request)?;
         let holder = self
             .resident_map_update
-            .as_mut()
+            .as_deref_mut()
             .expect("validated take tuple target");
         let mut result = result;
         let literal_area_admissions = result.take_literal_area_admission_custody();
@@ -2866,7 +2880,7 @@ impl ProcessImpl {
     ) -> Result<usize, GetMapElementsSettlementFailure> {
         let holder = self
             .resident_get_map_elements
-            .as_ref()
+            .as_deref()
             .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
@@ -2907,7 +2921,7 @@ impl ProcessImpl {
         self.map_query_bif_find_result_root_ordinal(&request)?;
         let holder = self
             .resident_get_map_elements
-            .as_mut()
+            .as_deref_mut()
             .expect("a validated maps:find transaction retains its holder");
         let mut result = result;
         let literal_area_admissions = result.take_literal_area_admission_custody();
@@ -3028,7 +3042,7 @@ impl ProcessImpl {
     ) -> Result<(), GetMapElementsSettlementFailure> {
         let holder = self
             .resident_get_map_elements
-            .as_ref()
+            .as_deref()
             .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
@@ -3053,7 +3067,7 @@ impl ProcessImpl {
     ) -> Result<MapUpdateSemanticRootAdmission, MapUpdateSettlementFailure> {
         let holder = self
             .resident_map_update
-            .as_mut()
+            .as_deref_mut()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
@@ -3150,7 +3164,7 @@ impl ProcessImpl {
     ) -> Result<MapUpdateActivatedOperandAdmission, MapUpdateSettlementFailure> {
         let holder = self
             .resident_map_update
-            .as_mut()
+            .as_deref_mut()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
@@ -3202,7 +3216,7 @@ impl ProcessImpl {
     ) -> Result<(), MapUpdateSettlementFailure> {
         let holder = self
             .resident_map_update
-            .as_mut()
+            .as_deref_mut()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
         if holder.generation != admission.generation
             || holder.resume_ip != admission.resume_ip
@@ -3252,7 +3266,7 @@ impl ProcessImpl {
     ) -> Result<(), MapUpdateSettlementFailure> {
         let holder = self
             .resident_map_update
-            .as_mut()
+            .as_deref_mut()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
         if holder.generation != admission.generation
             || holder.resume_ip != admission.resume_ip
@@ -3298,7 +3312,7 @@ impl ProcessImpl {
     ) -> Result<Result<(), Error>, MapUpdateSettlementFailure> {
         let holder = self
             .resident_map_update
-            .as_mut()
+            .as_deref_mut()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
@@ -3393,7 +3407,7 @@ impl ProcessImpl {
     ) -> Result<usize, MapUpdateSettlementFailure> {
         let holder = self
             .resident_map_update
-            .as_mut()
+            .as_deref_mut()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
         let stage_candidate = match holder.stage {
             ResidentMapUpdateStage::Query { candidate, .. } => Some(candidate),
@@ -3451,7 +3465,7 @@ impl ProcessImpl {
     ) -> Result<MapUpdateSettlementAction, MapUpdateSettlementFailure> {
         let holder = self
             .resident_map_update
-            .as_mut()
+            .as_deref_mut()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
         let ResidentMapUpdateStage::Selected {
             pair_position,
@@ -3528,7 +3542,7 @@ impl ProcessImpl {
 
         let stage = self
             .resident_map_update
-            .as_ref()
+            .as_deref()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?
             .stage;
         if let ResidentMapUpdateStage::PointStart { selection } = stage {
@@ -3537,7 +3551,7 @@ impl ProcessImpl {
                 .map_err(map_map_update_semantic_plan_failure)?;
             let holder = self
                 .resident_map_update
-                .as_mut()
+                .as_deref_mut()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
             if holder.stage != stage
                 || holder.semantic_root_admission.is_some()
@@ -3563,7 +3577,7 @@ impl ProcessImpl {
             let progress = {
                 let holder = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                 let current_role = holder.current_result_category_ordinal()?;
                 let (key_role, _, _) = holder.selected_point_roles(selection)?;
@@ -3622,7 +3636,7 @@ impl ProcessImpl {
                     );
                     let reserved = self
                         .resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                         .candidate_semantics
                         .try_reserve_pending_pair_capacity();
@@ -3664,7 +3678,7 @@ impl ProcessImpl {
                     );
                     let reserved = self
                         .resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                         .candidate_semantics
                         .try_reserve_pending_resident_identity_capacity();
@@ -3691,7 +3705,7 @@ impl ProcessImpl {
                         work_charged,
                     );
                     self.resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                         .retire_duplicate_resident_root(duplicate_role, canonical_role)?;
                     Ok(MapUpdateSettlementAction::Service {
@@ -3709,7 +3723,7 @@ impl ProcessImpl {
                     );
                     let holder = self
                         .resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                     holder.candidate_semantics.clear();
                     holder.clear_point_semantic_suffix()?;
@@ -3751,7 +3765,7 @@ impl ProcessImpl {
                     );
                     let reserved = self
                         .resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                         .candidate_semantics
                         .try_reserve_pending_map_schedule_capacity();
@@ -3790,7 +3804,7 @@ impl ProcessImpl {
             if pair == pair_count {
                 let holder = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                 if holder.flat_promotion_hashes.len() != pair_count
                     || holder.flat_promotion_roles.len() != pair_count
@@ -3817,7 +3831,7 @@ impl ProcessImpl {
 
             let needs_root = self
                 .resident_map_update
-                .as_ref()
+                .as_deref()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                 .resident_candidate_root
                 .is_none();
@@ -3825,7 +3839,7 @@ impl ProcessImpl {
                 let need = {
                     let holder = self
                         .resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                     if holder.flat_promotion_hashes.len() != pair
                         || holder.flat_promotion_roles.len() != pair
@@ -3851,7 +3865,7 @@ impl ProcessImpl {
             let progress = {
                 let holder = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                 let (root_role, _) = holder
                     .resident_candidate(pair)
@@ -3902,7 +3916,7 @@ impl ProcessImpl {
                     );
                     let reserved = self
                         .resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                         .candidate_semantics
                         .try_reserve_pending_hash_capacity();
@@ -3944,7 +3958,7 @@ impl ProcessImpl {
                     );
                     let reserved = self
                         .resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                         .candidate_semantics
                         .try_reserve_pending_resident_identity_capacity();
@@ -3970,7 +3984,7 @@ impl ProcessImpl {
                     );
                     let reserved = self
                         .resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                         .candidate_semantics
                         .try_reserve_pending_map_schedule_capacity();
@@ -3997,7 +4011,7 @@ impl ProcessImpl {
                         work_charged,
                     );
                     self.resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                         .retire_duplicate_resident_root(duplicate_role, canonical_role)?;
                     Ok(MapUpdateSettlementAction::Service {
@@ -4007,7 +4021,7 @@ impl ProcessImpl {
                 PreparedMapUpdateCandidateSemanticProgress::ReadyHash { work_charged, hash } => {
                     let holder = self
                         .resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                     let (role, _) = holder
                         .resident_candidate(pair)
@@ -4076,7 +4090,7 @@ impl ProcessImpl {
             let (left_role, right_role, left, right) = {
                 let holder = self
                     .resident_map_update
-                    .as_ref()
+                    .as_deref()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                 if holder.flat_promotion_hashes.len() != pair_count
                     || holder.flat_promotion_roles.len() != pair_count
@@ -4107,7 +4121,7 @@ impl ProcessImpl {
             let progress = {
                 let holder = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                 let roots =
                     PreparedMapUpdateResidentRootSet::new(&holder.roots, &holder.semantic_roots);
@@ -4161,7 +4175,7 @@ impl ProcessImpl {
                     );
                     let reserved = self
                         .resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                         .candidate_semantics
                         .try_reserve_pending_pair_capacity();
@@ -4203,7 +4217,7 @@ impl ProcessImpl {
                     );
                     let reserved = self
                         .resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                         .candidate_semantics
                         .try_reserve_pending_resident_identity_capacity();
@@ -4230,7 +4244,7 @@ impl ProcessImpl {
                         work_charged,
                     );
                     self.resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                         .retire_duplicate_resident_root(duplicate_role, canonical_role)?;
                     Ok(MapUpdateSettlementAction::Service {
@@ -4251,7 +4265,7 @@ impl ProcessImpl {
                     );
                     let holder = self
                         .resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                     if holder.stage != stage {
                         return Err(MapUpdateSettlementFailure::StaleRequest);
@@ -4297,7 +4311,7 @@ impl ProcessImpl {
                     );
                     let reserved = self
                         .resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                         .candidate_semantics
                         .try_reserve_pending_map_schedule_capacity();
@@ -4337,7 +4351,7 @@ impl ProcessImpl {
         if pair_count >= 32 {
             let holder = self
                 .resident_map_update
-                .as_mut()
+                .as_deref_mut()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
             match holder.reserve_flat_promotion(pair_count) {
                 Ok(()) => {}
@@ -4352,7 +4366,7 @@ impl ProcessImpl {
         if candidate == pair_count {
             let holder = self
                 .resident_map_update
-                .as_mut()
+                .as_deref_mut()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
             if pair_count >= 32 {
                 holder.stage = ResidentMapUpdateStage::PointFlatPromotionHash {
@@ -4376,14 +4390,14 @@ impl ProcessImpl {
         }
         let needs_root = self
             .resident_map_update
-            .as_ref()
+            .as_deref()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?
             .resident_candidate_root
             .is_none();
         let progress = if needs_root {
             let holder = self
                 .resident_map_update
-                .as_mut()
+                .as_deref_mut()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
             let current_role = holder.current_result_category_ordinal()?;
             let (key_role, _, _) = holder.selected_point_roles(selection)?;
@@ -4422,7 +4436,7 @@ impl ProcessImpl {
         } else {
             let holder = self
                 .resident_map_update
-                .as_mut()
+                .as_deref_mut()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
             let (key_role, _, _) = holder.selected_point_roles(selection)?;
             let incoming = holder
@@ -4483,7 +4497,7 @@ impl ProcessImpl {
                 );
                 let reserved = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .candidate_semantics
                     .try_reserve_pending_pair_capacity();
@@ -4524,7 +4538,7 @@ impl ProcessImpl {
                 );
                 let reserved = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .candidate_semantics
                     .try_reserve_pending_resident_identity_capacity();
@@ -4551,7 +4565,7 @@ impl ProcessImpl {
                     work_charged,
                 );
                 self.resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .retire_duplicate_resident_root(duplicate_role, canonical_role)?;
                 Ok(MapUpdateSettlementAction::Service {
@@ -4569,7 +4583,7 @@ impl ProcessImpl {
                 );
                 let holder = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                 holder.candidate_semantics.clear();
                 holder.clear_point_semantic_suffix()?;
@@ -4614,7 +4628,7 @@ impl ProcessImpl {
                 );
                 let reserved = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .candidate_semantics
                     .try_reserve_pending_map_schedule_capacity();
@@ -4688,7 +4702,7 @@ impl ProcessImpl {
                 );
                 let retry = reserve(
                     self.resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?,
                     PreparedMapUpdateCandidateSemanticWorkspace::try_reserve_pending_pair_capacity,
                 )?;
@@ -4706,7 +4720,7 @@ impl ProcessImpl {
                 );
                 let retry = reserve(
                     self.resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?,
                     PreparedMapUpdateCandidateSemanticWorkspace::try_reserve_pending_hash_capacity,
                 )?;
@@ -4738,7 +4752,7 @@ impl ProcessImpl {
                 );
                 let retry = reserve(
                     self.resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?,
                     PreparedMapUpdateCandidateSemanticWorkspace::try_reserve_pending_resident_identity_capacity,
                 )?;
@@ -4756,7 +4770,7 @@ impl ProcessImpl {
                 );
                 let retry = reserve(
                     self.resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?,
                     PreparedMapUpdateCandidateSemanticWorkspace::try_reserve_pending_map_schedule_capacity,
                 )?;
@@ -4775,7 +4789,7 @@ impl ProcessImpl {
                     work_charged,
                 );
                 self.resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .retire_duplicate_resident_root(duplicate_role, canonical_role)?;
                 Ok(MapUpdateSemanticPairStep::Continue {
@@ -4815,7 +4829,7 @@ impl ProcessImpl {
         let existing_role = {
             let holder = self
                 .resident_map_update
-                .as_mut()
+                .as_deref_mut()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
             let candidate_root = holder.resident_candidate_root;
             if let Some((active, role)) = candidate_root {
@@ -4857,7 +4871,7 @@ impl ProcessImpl {
         };
         let holder = self
             .resident_map_update
-            .as_mut()
+            .as_deref_mut()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
         if let Some(role) = existing_role {
             if holder.category_word(role) != Some(key) {
@@ -4929,7 +4943,7 @@ impl ProcessImpl {
         let progress = {
             let holder = self
                 .resident_map_update
-                .as_mut()
+                .as_deref_mut()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
             let right = holder
                 .category_word(right_role)
@@ -5007,7 +5021,7 @@ impl ProcessImpl {
         let (pair_position, next_position, hash, candidate, prefix, retained) = {
             let holder = self
                 .resident_map_update
-                .as_ref()
+                .as_deref()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
             let ResidentMapUpdateStage::Query {
                 pair_position,
@@ -5053,7 +5067,7 @@ impl ProcessImpl {
                     hash,
                 )?;
                 self.resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .direct_hamt_candidates = Some(receipt);
                 receipt
@@ -5067,7 +5081,7 @@ impl ProcessImpl {
         if candidate == candidate_count {
             let holder = self
                 .resident_map_update
-                .as_mut()
+                .as_deref_mut()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
             if holder.semantic_roots.len() != prefix
                 || holder.resident_candidate_root.is_some()
@@ -5088,12 +5102,12 @@ impl ProcessImpl {
         }
         let pair_index = self
             .resident_map_update
-            .as_ref()
+            .as_deref()
             .and_then(|holder| holder.pair_order.get(pair_position).copied())
             .ok_or(MapUpdateSettlementFailure::InvalidInstruction)?;
         let left = self
             .resident_map_update
-            .as_ref()
+            .as_deref()
             .and_then(|holder| holder.pairs.get(pair_index).map(|pair| pair.0))
             .ok_or(MapUpdateSettlementFailure::InvalidInstruction)?;
         let Some(candidate_role) = self.ensure_direct_hamt_candidate_root(
@@ -5139,7 +5153,7 @@ impl ProcessImpl {
                 );
                 let holder = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                 if holder.stage
                     != (ResidentMapUpdateStage::Query {
@@ -5207,14 +5221,14 @@ impl ProcessImpl {
 
         let stage = self
             .resident_map_update
-            .as_ref()
+            .as_deref()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?
             .stage;
         if let ResidentMapUpdateStage::PointStart { selection } = stage {
             let (current_role, current, hash) = {
                 let holder = self
                     .resident_map_update
-                    .as_ref()
+                    .as_deref()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                 if holder.direct_hamt_candidates.is_some()
                     || holder.resident_candidate_root.is_some()
@@ -5236,7 +5250,7 @@ impl ProcessImpl {
             )?;
             let holder = self
                 .resident_map_update
-                .as_mut()
+                .as_deref_mut()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
             if holder.stage != stage
                 || holder.direct_hamt_candidates.is_some()
@@ -5264,7 +5278,7 @@ impl ProcessImpl {
             let (current_role, current, key_role, operation, receipt, base_semantic_len) = {
                 let holder = self
                     .resident_map_update
-                    .as_ref()
+                    .as_deref()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                 let current_role = holder.current_result_category_ordinal()?;
                 let (key_role, _, hash) = holder.selected_point_roles(selection)?;
@@ -5299,7 +5313,7 @@ impl ProcessImpl {
             if candidate == candidate_count {
                 let holder = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                 if holder.resident_candidate_root.is_some()
                     || holder.semantic_roots.len() != base_semantic_len
@@ -5388,7 +5402,7 @@ impl ProcessImpl {
                     );
                     let holder = self
                         .resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                     if holder.stage != stage
                         || holder.direct_hamt_candidates != Some(receipt)
@@ -5442,7 +5456,7 @@ impl ProcessImpl {
             let (current_role, current, hash, receipt, base_semantic_len) = {
                 let holder = self
                     .resident_map_update
-                    .as_ref()
+                    .as_deref()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                 let current_role = holder.current_result_category_ordinal()?;
                 let (_, _, hash) = holder.selected_point_roles(selection)?;
@@ -5489,7 +5503,7 @@ impl ProcessImpl {
             let progress = {
                 let holder = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                 let roots =
                     PreparedMapUpdateResidentRootSet::new(&holder.roots, &holder.semantic_roots);
@@ -5528,7 +5542,7 @@ impl ProcessImpl {
                     );
                     let holder = self
                         .resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                     if holder.stage != stage
                         || holder.direct_hamt_candidates != Some(receipt)
@@ -5578,7 +5592,7 @@ impl ProcessImpl {
             let (current_role, current, key_role, hash, receipt, base_semantic_len) = {
                 let holder = self
                     .resident_map_update
-                    .as_ref()
+                    .as_deref()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                 let current_role = holder.current_result_category_ordinal()?;
                 let (key_role, _, hash) = holder.selected_point_roles(selection)?;
@@ -5617,7 +5631,7 @@ impl ProcessImpl {
             if candidate == receipt.candidate_count() {
                 let holder = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                 if holder.resident_candidate_root.is_some()
                     || holder.semantic_roots.len() != base_semantic_len
@@ -5696,7 +5710,7 @@ impl ProcessImpl {
                     );
                     let holder = self
                         .resident_map_update
-                        .as_mut()
+                        .as_deref_mut()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                     if holder.stage != stage
                         || holder.direct_hamt_candidates != Some(receipt)
@@ -5771,13 +5785,13 @@ impl ProcessImpl {
     ) -> Result<MapUpdateSettlementAction, MapUpdateSettlementFailure> {
         let stage = self
             .resident_map_update
-            .as_ref()
+            .as_deref()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?
             .stage;
         if let ResidentMapUpdateStage::PointReady { selection, route } = stage {
             let holder = self
                 .resident_map_update
-                .as_mut()
+                .as_deref_mut()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
             let current_map_role = holder.current_result_category_ordinal()?;
             let current_ordinal = holder
@@ -5867,7 +5881,7 @@ impl ProcessImpl {
         let (pair_position, next_position, key_locus) = {
             let holder = self
                 .resident_map_update
-                .as_ref()
+                .as_deref()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
             let ResidentMapUpdateStage::Hash {
                 pair_position,
@@ -5891,7 +5905,7 @@ impl ProcessImpl {
         let progress = {
             let holder = self
                 .resident_map_update
-                .as_mut()
+                .as_deref_mut()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
             let capability = holder
                 .owner
@@ -5968,7 +5982,7 @@ impl ProcessImpl {
                 );
                 let reservation = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .candidate_semantics
                     .try_reserve_pending_hash_capacity();
@@ -6009,7 +6023,7 @@ impl ProcessImpl {
                 );
                 let reservation = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .candidate_semantics
                     .try_reserve_pending_resident_identity_capacity();
@@ -6035,7 +6049,7 @@ impl ProcessImpl {
                 );
                 let reservation = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .candidate_semantics
                     .try_reserve_pending_map_schedule_capacity();
@@ -6062,7 +6076,7 @@ impl ProcessImpl {
                     work_charged,
                 );
                 self.resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .retire_duplicate_resident_root(duplicate_role, canonical_role)?;
                 Ok(MapUpdateSettlementAction::Service {
@@ -6077,7 +6091,7 @@ impl ProcessImpl {
                 );
                 let holder = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                 if holder.stage
                     != (ResidentMapUpdateStage::Hash {
@@ -6125,7 +6139,7 @@ impl ProcessImpl {
         let progress = {
             let holder = self
                 .resident_map_update
-                .as_mut()
+                .as_deref_mut()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
             let stage_matches = match (purpose, holder.stage) {
                 (
@@ -6333,7 +6347,7 @@ impl ProcessImpl {
                 );
                 let reserved = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .candidate_semantics
                     .try_reserve_pending_pair_capacity();
@@ -6374,7 +6388,7 @@ impl ProcessImpl {
                 );
                 let reserved = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .candidate_semantics
                     .try_reserve_pending_resident_identity_capacity();
@@ -6400,7 +6414,7 @@ impl ProcessImpl {
                 );
                 let reserved = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .candidate_semantics
                     .try_reserve_pending_map_schedule_capacity();
@@ -6427,7 +6441,7 @@ impl ProcessImpl {
                     work_charged,
                 );
                 self.resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .retire_duplicate_resident_root(duplicate_role, canonical_role)?;
                 Ok(MapUpdateSettlementAction::Service {
@@ -6445,7 +6459,7 @@ impl ProcessImpl {
                 );
                 let holder = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                 holder.candidate_semantics.clear();
                 holder.semantic_roots.truncate(holder.semantic_root_prefix);
@@ -6466,7 +6480,7 @@ impl ProcessImpl {
                 );
                 let holder = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                 holder.candidate_semantics.clear();
                 holder.semantic_roots.truncate(holder.semantic_root_prefix);
@@ -6502,7 +6516,7 @@ impl ProcessImpl {
         let (stage, activated_source) = {
             let holder = self
                 .resident_map_update
-                .as_ref()
+                .as_deref()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
             if holder.generation != request.generation
                 || holder.resume_ip != request.resume_ip
@@ -6533,7 +6547,7 @@ impl ProcessImpl {
             ResidentMapUpdateStage::Ordering(_) => {
                 let action = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .ordering_action()?;
                 return match action {
@@ -6545,7 +6559,7 @@ impl ProcessImpl {
                     ResidentMapUpdateOrderingAction::Copy { from_left } => {
                         let holder = self
                             .resident_map_update
-                            .as_mut()
+                            .as_deref_mut()
                             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                         if !holder.candidate_semantics.is_clear()
                             || holder.semantic_roots.len() != holder.semantic_root_prefix
@@ -6578,7 +6592,7 @@ impl ProcessImpl {
                 let (left, right) = {
                     let holder = self
                         .resident_map_update
-                        .as_ref()
+                        .as_deref()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                     (
                         holder
@@ -6606,7 +6620,7 @@ impl ProcessImpl {
                 let source_kind = if let Some(ordinal) = activated_source {
                     let holder = self
                         .resident_map_update
-                        .as_ref()
+                        .as_deref()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                     let value = holder
                         .activated_values
@@ -6626,7 +6640,7 @@ impl ProcessImpl {
                 } else {
                     let holder = self
                         .resident_map_update
-                        .as_ref()
+                        .as_deref()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                     let ResidentMapUpdateOperandLocus::Resident(source_role) = holder.source else {
                         return Err(MapUpdateSettlementFailure::InvalidInstruction);
@@ -6643,7 +6657,7 @@ impl ProcessImpl {
                 };
                 let holder = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                 let Some(source_kind) = source_kind else {
                     holder.enter_failure(ResidentMapUpdateExceptionKind::BadMap)?;
@@ -6669,14 +6683,14 @@ impl ProcessImpl {
                 let unresolved_activated = {
                     let holder = self
                         .resident_map_update
-                        .as_ref()
+                        .as_deref()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                     holder.next_unresolved_effective_activated_ordinal()?
                 };
                 if let Some(activated_ordinal) = unresolved_activated {
                     let value = self
                         .resident_map_update
-                        .as_ref()
+                        .as_deref()
                         .and_then(|holder| holder.activated_values.get(activated_ordinal))
                         .copied()
                         .ok_or(MapUpdateSettlementFailure::RootInventory)?;
@@ -6687,7 +6701,7 @@ impl ProcessImpl {
                     let literals = {
                         let holder = self
                             .resident_map_update
-                            .as_ref()
+                            .as_deref()
                             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                         match prepare_resident_module_literal_batch(
                             &holder.owner,
@@ -6722,7 +6736,7 @@ impl ProcessImpl {
                 }
                 let holder = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                 if !holder.result_initialized {
                     if holder.current_result_semantic_ordinal.is_some()
@@ -6765,7 +6779,7 @@ impl ProcessImpl {
                 let (current, kind) = {
                     let holder = self
                         .resident_map_update
-                        .as_ref()
+                        .as_deref()
                         .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                     let current = holder.current_result_word()?;
                     let kind = terms
@@ -6791,7 +6805,7 @@ impl ProcessImpl {
             | ResidentMapUpdateStage::PointFlatPromotionOrder { .. } => {
                 let current = self
                     .resident_map_update
-                    .as_ref()
+                    .as_deref()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .current_result_word()?;
                 return self.start_or_resume_flat_map_update_point(request, terms, current, lease);
@@ -6799,7 +6813,7 @@ impl ProcessImpl {
             ResidentMapUpdateStage::PointQuery { .. } => {
                 let direct = self
                     .resident_map_update
-                    .as_ref()
+                    .as_deref()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .direct_hamt_candidates
                     .is_some();
@@ -6820,7 +6834,7 @@ impl ProcessImpl {
                 return Ok(
                     if matches!(
                         self.resident_map_update
-                            .as_ref()
+                            .as_deref()
                             .map(|holder| holder.completion),
                         Some(ResidentMapUpdateCompletion::Take { wrapped: false, .. })
                     ) {
@@ -6845,7 +6859,7 @@ impl ProcessImpl {
         let (source_role, source, retained_source_kind) = {
             let holder = self
                 .resident_map_update
-                .as_ref()
+                .as_deref()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
             if holder.generation != request.generation
                 || holder.resume_ip != request.resume_ip
@@ -6905,7 +6919,7 @@ impl ProcessImpl {
         let progress = {
             let holder = self
                 .resident_map_update
-                .as_mut()
+                .as_deref_mut()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
             let ResidentMapUpdateStage::Query {
                 pair_position,
@@ -7014,7 +7028,7 @@ impl ProcessImpl {
                 );
                 let reservation = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .candidate_semantics
                     .try_reserve_pending_pair_capacity();
@@ -7055,7 +7069,7 @@ impl ProcessImpl {
                 );
                 let reservation = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .candidate_semantics
                     .try_reserve_pending_resident_identity_capacity();
@@ -7082,7 +7096,7 @@ impl ProcessImpl {
                     work_charged,
                 );
                 self.resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .retire_duplicate_resident_root(duplicate_role, canonical_role)?;
                 Ok(MapUpdateSettlementAction::Service {
@@ -7100,7 +7114,7 @@ impl ProcessImpl {
                 );
                 let holder = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                 let ResidentMapUpdateStage::Query {
                     pair_position,
@@ -7134,7 +7148,7 @@ impl ProcessImpl {
                 );
                 let reserved = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .candidate_semantics
                     .try_reserve_pending_map_schedule_capacity();
@@ -7172,7 +7186,7 @@ impl ProcessImpl {
         let progress = {
             let holder = self
                 .resident_map_update
-                .as_mut()
+                .as_deref_mut()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
             let ResidentMapUpdateStage::Query {
                 pair_position,
@@ -7297,7 +7311,7 @@ impl ProcessImpl {
                 );
                 let reserved = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .candidate_semantics
                     .try_reserve_pending_pair_capacity();
@@ -7338,7 +7352,7 @@ impl ProcessImpl {
                 );
                 let reserved = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .candidate_semantics
                     .try_reserve_pending_resident_identity_capacity();
@@ -7364,7 +7378,7 @@ impl ProcessImpl {
                 );
                 let reserved = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .candidate_semantics
                     .try_reserve_pending_map_schedule_capacity();
@@ -7391,7 +7405,7 @@ impl ProcessImpl {
                     work_charged,
                 );
                 self.resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?
                     .retire_duplicate_resident_root(duplicate_role, canonical_role)?;
                 Ok(MapUpdateSettlementAction::Service {
@@ -7409,7 +7423,7 @@ impl ProcessImpl {
                 );
                 let holder = self
                     .resident_map_update
-                    .as_mut()
+                    .as_deref_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
                 let ResidentMapUpdateStage::Query {
                     pair_position,
@@ -7451,7 +7465,7 @@ impl ProcessImpl {
     ) -> Result<(), MapUpdateSettlementFailure> {
         let holder = self
             .resident_map_update
-            .as_mut()
+            .as_deref_mut()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
         let stage_allows_need = matches!(
             holder.stage,
@@ -7503,7 +7517,7 @@ impl ProcessImpl {
         let (generation, failure, offender, owner, fail, fail_ip, destination, restored) = {
             let holder = self
                 .resident_map_update
-                .as_ref()
+                .as_deref()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
             let failure = match holder.stage {
                 ResidentMapUpdateStage::BadKey { pair_position } => {
@@ -7567,7 +7581,7 @@ impl ProcessImpl {
             ResidentMapUpdateOperandLocus::Activated(activated_ordinal) => {
                 let value = self
                     .resident_map_update
-                    .as_ref()
+                    .as_deref()
                     .and_then(|holder| holder.activated_values.get(activated_ordinal))
                     .copied()
                     .ok_or(MapUpdateSettlementFailure::RootInventory)?;
@@ -7633,7 +7647,7 @@ impl ProcessImpl {
     ) -> Result<(), MapUpdateSettlementFailure> {
         let holder = self
             .resident_map_update
-            .as_ref()
+            .as_deref()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
@@ -7660,7 +7674,7 @@ impl ProcessImpl {
     pub fn abort_active_map_update_semantic_failure(
         &mut self,
     ) -> Result<bool, MapUpdateSettlementFailure> {
-        let Some(holder) = self.resident_map_update.as_ref() else {
+        let Some(holder) = self.resident_map_update.as_deref() else {
             return Ok(false);
         };
         if holder.resume_ip != self.ip
@@ -7697,7 +7711,7 @@ impl ProcessImpl {
     ) -> Result<(), MapUpdateSettlementFailure> {
         let holder = self
             .resident_map_update
-            .as_ref()
+            .as_deref()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
@@ -7805,7 +7819,7 @@ impl ProcessImpl {
     > {
         let holder = self
             .resident_map_update
-            .as_mut()
+            .as_deref_mut()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
@@ -7861,7 +7875,7 @@ impl ProcessImpl {
     {
         let holder = self
             .resident_map_update
-            .as_mut()
+            .as_deref_mut()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
@@ -7886,7 +7900,7 @@ impl ProcessImpl {
     ) -> Result<(), MapUpdateSettlementFailure> {
         let holder = self
             .resident_map_update
-            .as_mut()
+            .as_deref_mut()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
         let pair_count = match holder.stage {
             ResidentMapUpdateStage::PointReady {
@@ -7936,7 +7950,7 @@ impl ProcessImpl {
     ) -> Result<Output, MapUpdateSettlementFailure> {
         let holder = self
             .resident_map_update
-            .as_mut()
+            .as_deref_mut()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
@@ -8004,7 +8018,7 @@ impl ProcessImpl {
     ) -> Result<Output, MapUpdateSettlementFailure> {
         let holder = self
             .resident_map_update
-            .as_mut()
+            .as_deref_mut()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
@@ -8062,7 +8076,7 @@ impl ProcessImpl {
     ) -> Result<bool, MapUpdateSettlementFailure> {
         let holder = self
             .resident_map_update
-            .as_mut()
+            .as_deref_mut()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
@@ -8171,7 +8185,7 @@ impl ProcessImpl {
     ) -> Result<(), MapUpdateSettlementFailure> {
         let holder = self
             .resident_map_update
-            .as_ref()
+            .as_deref()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
         let point_stage = matches!(
             holder.stage,
@@ -8530,7 +8544,7 @@ impl ProcessImpl {
         )?;
         let holder = self
             .resident_map_update
-            .as_ref()
+            .as_deref()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
         Err(InterpError::MapUpdateSettlementRequested {
             request: MapUpdateSettlementRequest {
@@ -8695,7 +8709,7 @@ impl ProcessImpl {
         }
         let holder = self
             .resident_get_map_elements
-            .as_ref()
+            .as_deref()
             .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
         if holder.resume_ip != ip
             || holder.kind != ResidentMapQueryKind::GetMapElements

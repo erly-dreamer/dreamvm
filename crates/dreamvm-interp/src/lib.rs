@@ -7163,7 +7163,7 @@ impl ProcessImpl {
                     }
                 }
 
-                if let Some(holder) = self.resident_get_map_elements.as_mut() {
+                if let Some(holder) = self.resident_get_map_elements.as_deref_mut() {
                     let roots_len = holder.roots.len();
                     let semantic_roots_len = holder.semantic_roots.len();
                     for root in &mut holder.roots {
@@ -7190,7 +7190,7 @@ impl ProcessImpl {
                     );
                 }
 
-                if let Some(holder) = self.resident_map_update.as_mut() {
+                if let Some(holder) = self.resident_map_update.as_deref_mut() {
                     let ResidentMapUpdateHolder {
                         generation,
                         roots,
@@ -7199,7 +7199,7 @@ impl ProcessImpl {
                         candidate_semantics,
                         pending_point,
                         ..
-                    } = &mut **holder;
+                    } = holder;
                     let roots_len = roots.len();
                     let semantic_roots_len = semantic_roots.len();
                     for root in roots {
@@ -7730,7 +7730,7 @@ impl ProcessImpl {
                         .as_ref()
                         .map_or(0, |holder| holder.values.len());
                     counts[InterpreterExecutionRootRole::ResidentGetMapElementsSource as usize] =
-                        self.resident_get_map_elements.as_ref().map_or(0, |holder| {
+                        self.resident_get_map_elements.as_deref().map_or(0, |holder| {
                             holder
                                 .roots
                                 .len()
@@ -7739,7 +7739,7 @@ impl ProcessImpl {
                                 .expect("resident GetMapElements root count fits usize")
                         });
                     counts[InterpreterExecutionRootRole::ResidentMapUpdate as usize] =
-                        self.resident_map_update.as_ref().map_or(0, |holder| {
+                        self.resident_map_update.as_deref().map_or(0, |holder| {
                             holder
                                 .roots
                                 .len()

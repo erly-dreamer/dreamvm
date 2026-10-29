@@ -5106,6 +5106,44 @@ fn map_query_failure_test_holder(
 
 #[cfg(target_pointer_width = "64")]
 #[test]
+fn map_take_holder_refusal_keeps_the_original_query_for_retry() {
+    let (mut process, request) = map_query_failure_test_holder(
+        ResidentMapQueryKind::Bif {
+            operation: ResidentMapQueryBifOperation::MapsTake,
+            site: ResidentStatelessBifSite::CallExt,
+        },
+        Label::NO_FAIL,
+        None,
+        1,
+        1,
+        false,
+        vec![Register::X(0)],
+    );
+    let holder = process.resident_get_map_elements.as_mut().unwrap();
+    holder.result_initialized = true;
+    let original = &**holder as *const ResidentGetMapElementsHolder;
+    let result = holder.result;
+    let next_generation = process.next_map_update_generation;
+
+    resident::map::reject_next_map_holder_for_test();
+    assert!(matches!(
+        process.bridge_map_take_query(&request),
+        Err(GetMapElementsSettlementFailure::Allocation)
+    ));
+    let retained = process.resident_get_map_elements.as_ref().unwrap();
+    assert_eq!(&**retained as *const ResidentGetMapElementsHolder, original);
+    assert_eq!(retained.result, result);
+    assert!(retained.result_initialized);
+    assert_eq!(process.next_map_update_generation, next_generation);
+    assert!(process.resident_map_update.is_none());
+
+    process.bridge_map_take_query(&request).unwrap();
+    assert!(process.resident_get_map_elements.is_none());
+    assert!(process.resident_map_update.is_some());
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
 fn get_map_elements_rejects_a_stale_current_y_destination_before_result_publish() {
     use core::{convert::Infallible, num::NonZeroU64};
     use dreamvm_term::{
@@ -5254,7 +5292,7 @@ fn get_map_elements_rejects_a_stale_current_y_destination_before_result_publish(
         .unwrap();
     process
         .resident_get_map_elements
-        .as_mut()
+        .as_deref_mut()
         .expect("the actual selected map holder remains resident")
         .selection = Some(selection);
     assert_eq!(
@@ -5267,7 +5305,7 @@ fn get_map_elements_rejects_a_stale_current_y_destination_before_result_publish(
     assert!(
         process
             .resident_get_map_elements
-            .as_ref()
+            .as_deref()
             .expect("selection take retains the original holder")
             .selection
             .is_none()
@@ -5300,7 +5338,7 @@ fn get_map_elements_rejects_a_stale_current_y_destination_before_result_publish(
     assert_eq!(process.y_stack, y_stack);
     let holder = process
         .resident_get_map_elements
-        .as_ref()
+        .as_deref()
         .expect("refusal restores the original map holder");
     assert_eq!(holder.generation, generation);
     assert_eq!(holder.next_pair, 1);
@@ -5372,7 +5410,7 @@ fn map_query_badmatch_retry_survives_running_root_inventory_without_replay() {
         .unwrap();
     let holder = process
         .resident_get_map_elements
-        .as_ref()
+        .as_deref()
         .expect("allocation retry retains the missing query holder");
     assert!(holder.missing);
     assert_eq!(holder.next_pair, 0);
@@ -5440,7 +5478,7 @@ fn map_query_bif_resident_default_is_retained_by_raw_identity() {
         .expect("73 is an immediate");
     let holder = process
         .resident_get_map_elements
-        .as_mut()
+        .as_deref_mut()
         .expect("the focused map BIF retains its holder");
     holder.default = Some(ResidentMapUpdateOperandLocus::Resident(0));
     holder.roots[0] = default;
@@ -5450,7 +5488,7 @@ fn map_query_bif_resident_default_is_retained_by_raw_identity() {
         .unwrap();
     let holder = process
         .resident_get_map_elements
-        .as_ref()
+        .as_deref()
         .expect("the default remains private until site replay");
     assert_eq!(holder.result, default);
     assert!(holder.result_initialized);
@@ -5477,7 +5515,7 @@ fn map_query_bif_find_terminals_keep_one_separate_result_root() {
         .unwrap();
     let holder = missing
         .resident_get_map_elements
-        .as_ref()
+        .as_deref()
         .expect("the error atom remains private until site replay");
     assert_eq!(holder.result, error);
     assert!(holder.result_complete);
@@ -5497,7 +5535,7 @@ fn map_query_bif_find_terminals_keep_one_separate_result_root() {
         .expect("29 is an immediate");
     let holder = found
         .resident_get_map_elements
-        .as_mut()
+        .as_deref_mut()
         .expect("the found value retains its holder");
     holder.result = selected;
     holder.result_initialized = true;
@@ -5549,7 +5587,7 @@ fn map_get_badkey_retry_retains_exact_holder_bound_roots() {
         .unwrap();
     let holder = process
         .resident_get_map_elements
-        .as_ref()
+        .as_deref()
         .expect("allocation retry retains the missing map_get holder");
     assert!(holder.missing);
     assert!(!holder.result_initialized);
@@ -5629,7 +5667,7 @@ fn map_update_badkey_exception_retry_preserves_rightmost_resident_offender() {
     assert!(matches!(
         process
             .resident_map_update
-            .as_ref()
+            .as_deref()
             .map(|holder| holder.stage),
         Some(ResidentMapUpdateStage::BadKey { pair_position: 0 })
     ));
@@ -9813,7 +9851,7 @@ fn populated_map_point_preserves_custody_and_rewrites_its_pending_roots() {
             _ => panic!("the actual promotion exceeds the original cold slots"),
         }
     });
-    let holder = process.resident_map_update.as_mut().unwrap();
+    let holder = process.resident_map_update.as_deref_mut().unwrap();
     holder.pending_point = Some(pending);
     holder.prepared_action = Some(Ok(MapUpdateSettlementProgress::Action(
         MapUpdateSettlementAction::NeedPointInstall {
@@ -9839,7 +9877,7 @@ fn populated_map_point_preserves_custody_and_rewrites_its_pending_roots() {
         allocation(
             process
                 .resident_map_update
-                .as_mut()
+                .as_deref_mut()
                 .unwrap()
                 .pending_point
                 .as_mut()
@@ -9883,7 +9921,7 @@ fn populated_map_point_preserves_custody_and_rewrites_its_pending_roots() {
     );
     let point = process
         .resident_map_update
-        .as_mut()
+        .as_deref_mut()
         .unwrap()
         .pending_point
         .as_mut()
@@ -9912,7 +9950,7 @@ fn populated_map_point_preserves_custody_and_rewrites_its_pending_roots() {
     process
         .restore_map_update_flat_promotion(&request, selection, promotion)
         .unwrap();
-    let holder = process.resident_map_update.as_ref().unwrap();
+    let holder = process.resident_map_update.as_deref().unwrap();
     assert_eq!(holder.flat_promotion_hashes.len(), 32);
     assert_eq!(holder.flat_promotion_order.len(), 33);
     assert!(
