@@ -22921,11 +22921,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     ) -> Result<DispatchStep, InterpError> {
         let (fun_register, fun_word) = qualified_fun;
         let arity_usize = arity as usize;
-        let terms = self
-            .proc_ctx
-            .as_ref()
-            .and_then(|context| context.term_context)
-            .ok_or(InterpError::MissingLexicalTermLender)?;
         if metadata.kind == dreamvm_term::FunKind::External {
             let module_name = metadata.module.atom().as_str();
             let function_name = metadata.function.atom().as_str();
