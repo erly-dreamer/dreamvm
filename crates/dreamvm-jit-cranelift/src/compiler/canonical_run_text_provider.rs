@@ -178,6 +178,8 @@ mod tests {
             helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
             bif_abi: crate::static_catalog::static_bif_abi_fingerprint(&bifs).expect("real BIF ABI"),
         };
+        let mut other_runtime = runtime.clone();
+        other_runtime.runtime_profile = "other".to_owned();
         let prepared = PreparedCanonicalRunTextArtifactBuild::prepare(&module, function, &bifs, runtime, u64::MAX)
             .expect("bound source and provider");
         let expected = source_fingerprint(&prepared.plan, &prepared.sources);
@@ -204,8 +206,19 @@ mod tests {
         assert_eq!(emitted.artifact.manifest().definitions().len(), 1);
         emitted.artifact.manifest().validate_object(emitted.artifact.object()).expect("object matches manifest");
         assert!(emitted.proof.matches(&emitted.artifact));
-        let mut tampered = emitted.artifact;
-        tampered.object[0] ^= 1;
-        assert!(!emitted.proof.matches(&tampered));
+        let mut artifact = emitted.artifact;
+        artifact.object[0] ^= 1;
+        assert!(!emitted.proof.matches(&artifact));
+        artifact.object[0] ^= 1;
+        let accounting = crate::safe_artifact_loader::ArtifactAccountingScope::new();
+        let first = crate::safe_artifact_loader::load_canonical_run_artifact_for_store(artifact, emitted.proof, &accounting)
+            .expect("verified canonical object loads");
+        let extent = first.qualify_canonical_run_extent(&emitted.plan, &emitted.sources).expect("exact packet qualifies");
+        assert!(first.canonical_run_entry(&extent).is_some());
+        let other = PreparedCanonicalRunTextArtifactBuild::prepare(&module, function, &bifs, other_runtime, u64::MAX)
+            .expect("other runtime preparation").emit(1024 * 1024).expect("other runtime object");
+        let second = crate::safe_artifact_loader::load_canonical_run_artifact_for_store(other.artifact, other.proof, &accounting)
+            .expect("other verified object loads");
+        assert!(second.canonical_run_entry(&extent).is_none(), "extent cannot authorize a different object");
     }
 }
