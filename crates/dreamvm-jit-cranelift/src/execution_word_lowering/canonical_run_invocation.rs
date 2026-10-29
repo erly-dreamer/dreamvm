@@ -236,9 +236,11 @@ fn prepare_local_call(
     if status != Outcome::CallReady { return status; }
     run.target = target;
     if tail {
-        // A different target has already committed, so the canonical child
-        // continues after all machine frames leave.
-        if slot != active_slot { return Outcome::Handoff; }
+        // The committed target inherits the existing waiting caller. Its
+        // machine frame starts only after this one returns to the trampoline.
+        context.active_slot = slot;
+        run.active_code = target.code;
+        return Outcome::TailReady;
     } else {
         let (successor, ip) = continuation.expect("non-tail call retained its continuation");
         context.waiting[context.depth] = Some(WaitingCaller { slot: active_slot, successor, ip, frame_depth });
@@ -449,10 +451,22 @@ pub(crate) fn invoke_canonical_run<'invoke, 'scope, 'dispatch, 'ctx, 'heap>(
     // SAFETY: The qualified entry and its code prefix come from one retained
     // generation-bound inspected object. Its completed verifier establishes the
     // entry signature and every helper/control transfer for this live prefix.
-    let mut status = unsafe {
-        let entry: unsafe extern "C" fn(*mut CanonicalRunPrefix, *const CanonicalCodePrefix, u32) -> u32 =
-            core::mem::transmute(initial.entry);
-        entry(&mut run, initial.code, initial.ordinal)
+    let mut current = initial;
+    let mut status = loop {
+        // SAFETY: Each paired target is retained by the same bounded code
+        // slots until all generated frames and the Dispatcher lender end.
+        let status = unsafe {
+            let entry: unsafe extern "C" fn(*mut CanonicalRunPrefix, *const CanonicalCodePrefix, u32) -> u32 =
+                core::mem::transmute(current.entry);
+            entry(&mut run, current.code, current.ordinal)
+        };
+        if status != Outcome::TailReady as u32 { break status; }
+        let target = run.target;
+        let valid = context.slots.target(context.active_slot, target.ordinal)
+            .is_some_and(|qualified| qualified.code == target.code && qualified.entry == target.entry)
+            && run.active_code == target.code;
+        if !valid { break Outcome::ProtocolError as u32; }
+        current = target;
     };
     if matches!(Outcome::from_wire(status), Some(Outcome::BeforeSource | Outcome::Interrupt | Outcome::Yield)) {
         let receipt = NativeCanonicalRunReceipt {
