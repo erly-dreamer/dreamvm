@@ -56,7 +56,7 @@ pub(crate) fn lower_canonical_run(
         builder.ins().store(MemFlagsData::new(), ip, run, offset_of!(CanonicalRunPrefix, source_ip) as i32);
         builder.ins().store(MemFlagsData::new(), unpaid, run, offset_of!(CanonicalRunPrefix, paid_phase) as i32);
         if let CanonicalRunOperation::Scalar { operator, inputs, destination, live } = source.operation {
-            if let Some(next) = source.successor.and_then(|next| blocks.get(next as usize).copied()) {
+            if let Some(next) = source.successor.filter(|_| source.debit == 0).and_then(|next| blocks.get(next as usize).copied()) {
                 let mut encoded = [0u32; 2];
                 let mut kinds = 0u32;
                 for (index, input) in inputs.into_iter().enumerate() {

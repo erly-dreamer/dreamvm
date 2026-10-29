@@ -8,6 +8,8 @@ use super::canonical_run_entry_adapter::{CanonicalRunHelpers, CanonicalRunPrefix
 use core::mem::offset_of;
 use cranelift_codegen::ir::{AbiParam, Function, Inst, InstructionData, Opcode, Value, ValueDef, types::{I32, I64}};
 use cranelift_codegen::isa::CallConv;
+use cranelift_codegen::{dominator_tree::DominatorTree, flowgraph::ControlFlowGraph};
+use std::collections::BTreeSet;
 use dreamvm_ir::Register;
 use dreamvm_native_statepoint::TransactionScalarInput;
 
@@ -136,6 +138,69 @@ pub(crate) fn audit_completed_memory(function: &Function) -> bool {
                 || (ty == I32 && [target + offset_of!(CanonicalTargetView, ordinal), offset_of!(CanonicalRunPrefix, predicate)].contains(&offset))
         };
         if !permitted { return false; }
+    }
+    true
+}
+
+/// Check each source's exact unpublished receipt dominates its typed helper
+/// calls, including loops that could otherwise reuse a stale receipt. This does
+/// not yet prove instruction steps, postludes or outcome propagation.
+pub(crate) fn audit_source_receipts(function: &Function, sources: &[CanonicalRunSource]) -> bool {
+    let Some(entry) = function.layout.entry_block() else { return false; };
+    let Some(&run) = function.dfg.block_params(entry).first() else { return false; };
+    let mut stores = vec![None; sources.len()];
+    let mut other_receipts = BTreeSet::new();
+    for block in function.layout.blocks() {
+        let instructions: Vec<_> = function.layout.block_insts(block).collect();
+        for (position, &inst) in instructions.iter().enumerate() {
+            let InstructionData::Store { opcode: Opcode::Store, args, offset, .. } = function.dfg.insts[inst] else { continue; };
+            if function.dfg.resolve_aliases(args[1]) != function.dfg.resolve_aliases(run) { continue; }
+            let offset = i32::from(offset);
+            if offset == offset_of!(CanonicalRunPrefix, source_ip) as i32 || offset == offset_of!(CanonicalRunPrefix, paid_phase) as i32 {
+                other_receipts.insert(inst);
+            }
+            if offset != offset_of!(CanonicalRunPrefix, source_ordinal) as i32 { continue; }
+            let Some(index) = constant(function, args[0]).and_then(|n| usize::try_from(n).ok()) else { return false; };
+            let Some(source) = sources.get(index).filter(|source| source.ordinal as usize == index) else { return false; };
+            if stores[index].is_some() || position + 2 >= instructions.len() { return false; }
+            let ip_store = instructions[position + 1];
+            let phase_store = instructions[position + 2];
+            let exact_store = |inst, expected_offset, expected_value| match function.dfg.insts[inst] {
+                InstructionData::Store { opcode: Opcode::Store, args, offset, .. } =>
+                    function.dfg.resolve_aliases(args[1]) == function.dfg.resolve_aliases(run)
+                    && i32::from(offset) == expected_offset as i32
+                    && constant(function, args[0]) == Some(expected_value),
+                _ => false,
+            };
+            if !exact_store(ip_store, offset_of!(CanonicalRunPrefix, source_ip), u64::from(source.ip))
+                || !exact_store(phase_store, offset_of!(CanonicalRunPrefix, paid_phase), 0) { return false; }
+            stores[index] = Some((block, inst, ip_store, phase_store));
+        }
+    }
+    if stores.iter().any(Option::is_none) || other_receipts.len() != sources.len() * 2 { return false; }
+    let cfg = ControlFlowGraph::with_function(function);
+    let dom = DominatorTree::with_function(function, &cfg);
+    for index in 0..function.dfg.num_insts() {
+        let Ok(index) = u32::try_from(index) else { return false; };
+        let inst = Inst::from_u32(index);
+        if function.dfg.insts[inst].opcode() != Opcode::CallIndirect { continue; }
+        let args = function.dfg.inst_args(inst);
+        if args.len() < 4 { return false; }
+        // Child entry uses a target-view ordinal. Its CallReady dominance and
+        // paired target view require the separate call-transfer proof.
+        let Some(ordinal) = constant(function, args[3]).and_then(|n| usize::try_from(n).ok()) else { continue; };
+        let Some((block, ordinal_store, ip_store, phase_store)) = stores.get(ordinal).copied().flatten() else { return false; };
+        if !dom.dominates(ordinal_store, inst, &function.layout)
+            || !dom.dominates(ip_store, inst, &function.layout)
+            || !dom.dominates(phase_store, inst, &function.layout) { return false; }
+        let Some(call_block) = function.layout.inst_block(inst) else { return false; };
+        let mut pending: Vec<_> = cfg.succ_iter(call_block).collect();
+        let mut seen = BTreeSet::new();
+        while let Some(next) = pending.pop() {
+            if next == block { continue; }
+            if next == call_block { return false; }
+            if seen.insert(next) { pending.extend(cfg.succ_iter(next)); }
+        }
     }
     true
 }
