@@ -366,6 +366,14 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
         receipt: &mut NativeCanonicalRunReceipt,
         operation: impl FnOnce(&mut Dispatcher<'_, '_, '_>) -> Result<bool, InterpError>,
     ) -> dreamvm_native_code::CanonicalRunOutcome {
+        self.zero_cost_action(receipt, |dispatcher| operation(dispatcher).map_err(DispatchStop::Error))
+    }
+
+    fn zero_cost_action(
+        &mut self,
+        receipt: &mut NativeCanonicalRunReceipt,
+        operation: impl FnOnce(&mut Dispatcher<'_, '_, '_>) -> Result<bool, DispatchStop>,
+    ) -> dreamvm_native_code::CanonicalRunOutcome {
         use dreamvm_native_code::CanonicalRunOutcome as Outcome;
         use std::sync::atomic::Ordering;
         if self.epoch.load(Ordering::Acquire) != self.expected_epoch {
@@ -410,7 +418,7 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
                 let ip = dispatcher.process.ip;
                 let fcalls = dispatcher.process.fcalls;
                 let settled = dispatcher.finish_original_instruction(
-                    Err(DispatchStop::Error(error)), &owner, ip, fcalls, fcalls,
+                    Err(error), &owner, ip, fcalls, fcalls,
                     0, steps, false, false, false, None,
                 );
                 return match settled {
@@ -435,6 +443,59 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
             Some((status, output)) => { self.output = output; status }
             None => Outcome::ProtocolError,
         }
+    }
+
+    /// Execute the original frame reservation and advance on success.
+    #[doc(hidden)]
+    pub fn allocate_frame(&mut self, receipt: &mut NativeCanonicalRunReceipt, slots: u16, live: u16)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        self.zero_cost_action(receipt, |dispatcher| {
+            let mut ip = dispatcher.process.ip;
+            let result = dispatcher.op_allocate_local(&slots, &live, &mut ip);
+            dispatcher.process.ip = ip;
+            result.map(|()| true)
+        })
+    }
+
+    /// Execute the original combined frame and heap reservation.
+    #[doc(hidden)]
+    pub fn allocate_heap_frame(&mut self, receipt: &mut NativeCanonicalRunReceipt, slots: u16, words: u32, live: u16)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        self.zero_cost_action(receipt, |dispatcher| {
+            let mut ip = dispatcher.process.ip;
+            let result = dispatcher.op_allocate_heap_local(&slots, &words, &live, &mut ip);
+            dispatcher.process.ip = ip;
+            result.map(|()| true)
+        })
+    }
+
+    /// Execute the original heap reservation at its source.
+    #[doc(hidden)]
+    pub fn test_heap(&mut self, receipt: &mut NativeCanonicalRunReceipt, words: u32, live: u32)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        self.zero_cost_action(receipt, |dispatcher| {
+            let mut ip = dispatcher.process.ip;
+            let result = dispatcher.op_test_heap_local(&words, &live, &mut ip);
+            dispatcher.process.ip = ip;
+            result.map(|()| true)
+        })
+    }
+
+    /// Execute a verifier-qualified non-atomic original deallocation.
+    #[doc(hidden)]
+    pub fn deallocate_frame(&mut self, receipt: &mut NativeCanonicalRunReceipt, slots: u16)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        self.zero_cost_action(receipt, |dispatcher| {
+            let mut ip = dispatcher.process.ip;
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            let result = dispatcher.op_deallocate_local(&slots, owner.module(), &mut ip);
+            dispatcher.process.ip = ip;
+            result.map(|()| true)
+        })
     }
 
     /// Transfer one canonical register using the ordinary operand owner.

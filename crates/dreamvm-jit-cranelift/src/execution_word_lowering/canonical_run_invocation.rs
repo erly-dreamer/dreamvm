@@ -127,3 +127,22 @@ pub(super) extern "C" fn scalar_publish(run: *mut CanonicalRunPrefix, code: *con
         scope.publish_small_result(receipt, destination, (live != u32::MAX).then_some(live), run.scalar_result)
     })
 }
+
+pub(super) extern "C" fn allocate(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, slots: u32, live: u32) -> u32 {
+    let (Ok(slots), Ok(live)) = (u16::try_from(slots), u16::try_from(live)) else { return Outcome::ProtocolError as u32 };
+    with_leaf(run, code, source, |scope, receipt, _run| scope.allocate_frame(receipt, slots, live))
+}
+
+pub(super) extern "C" fn allocate_heap(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, slots: u32, words: u32, live: u32) -> u32 {
+    let (Ok(slots), Ok(live)) = (u16::try_from(slots), u16::try_from(live)) else { return Outcome::ProtocolError as u32 };
+    with_leaf(run, code, source, |scope, receipt, _run| scope.allocate_heap_frame(receipt, slots, words, live))
+}
+
+pub(super) extern "C" fn test_heap(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, words: u32, live: u32) -> u32 {
+    with_leaf(run, code, source, |scope, receipt, _run| scope.test_heap(receipt, words, live))
+}
+
+pub(super) extern "C" fn deallocate(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, slots: u32) -> u32 {
+    let Ok(slots) = u16::try_from(slots) else { return Outcome::ProtocolError as u32 };
+    with_leaf(run, code, source, |scope, receipt, _run| scope.deallocate_frame(receipt, slots))
+}
