@@ -18,6 +18,10 @@ pub(crate) enum CanonicalRunOperation {
     Line,
     TaggedTuple { source: u32, arity: u32, tag_coordinate: u32 },
     IsEqExact { left: u32, right: u32, kinds: u32 },
+    IsInteger { source: u32 },
+    IsNil { source: u32 },
+    IsGe { left: u32, right: u32, kinds: u32 },
+    MoveLiteral { coordinate: u32, destination: u32 },
     LoopRec { destination: u32, fail: u32 },
     LoopRecEnd { start: u32 },
     RemoveMessage,
@@ -106,6 +110,13 @@ pub(crate) fn canonical_run_sources(
                 Instruction::RemoveMessage => Some(CanonicalRunOperation::RemoveMessage),
                 Instruction::Wait { start } => Some(CanonicalRunOperation::Wait { start: start.0 }),
                 Instruction::Send => Some(CanonicalRunOperation::Send),
+                Instruction::IsInteger { src, .. } => register_operand(src).map(|source| CanonicalRunOperation::IsInteger { source }),
+                Instruction::IsNil { src, .. } => register_operand(src).map(|source| CanonicalRunOperation::IsNil { source }),
+                Instruction::IsGe { a, b, .. } => {
+                    let (left, left_literal) = register_operand(a).map_or((ip, true), |value| (value, false));
+                    let (right, right_literal) = register_operand(b).map_or((ip, true), |value| (value, false));
+                    Some(CanonicalRunOperation::IsGe { left, right, kinds: u32::from(left_literal) | (u32::from(right_literal) << 1) })
+                }
                 Instruction::IsEqExact { a, b, .. } => {
                     let (left, left_literal) = register_operand(a).map_or((ip, true), |value| (value, false));
                     let (right, right_literal) = register_operand(b).map_or((ip, true), |value| (value, false));
@@ -114,8 +125,10 @@ pub(crate) fn canonical_run_sources(
                 Instruction::IsTaggedTuple { src, arity, .. } => register_operand(src).map(|source| CanonicalRunOperation::TaggedTuple { source, arity: *arity, tag_coordinate: ip }),
                 Instruction::PutTuple { dst, .. } => Some(CanonicalRunOperation::PutTuple { destination: register(*dst), operand_coordinate: ip }),
                 Instruction::SelectVal { src, .. } => register_operand(src).map(|source| CanonicalRunOperation::SelectVal { source, table_coordinate: ip }),
-                Instruction::Move { src, dst } => register_operand(src)
-                    .map(|source| CanonicalRunOperation::Move { source, destination: register(*dst) }),
+                Instruction::Move { src, dst } => Some(match register_operand(src) {
+                    Some(source) => CanonicalRunOperation::Move { source, destination: register(*dst) },
+                    None => CanonicalRunOperation::MoveLiteral { coordinate: ip, destination: register(*dst) },
+                }),
                 Instruction::Swap { a, b } => Some(CanonicalRunOperation::Swap { left: register(*a), right: register(*b) }),
                 Instruction::GetTupleElement { src, index, dst } => register_operand(src)
                     .map(|source| CanonicalRunOperation::TupleElement { source, index: *index, destination: register(*dst) }),
@@ -258,6 +271,10 @@ pub(crate) fn source_fingerprint(
                 }
                 (20, words)
             }
+            CanonicalRunOperation::IsInteger { source } => (31, vec![source.into()]),
+            CanonicalRunOperation::IsNil { source } => (32, vec![source.into()]),
+            CanonicalRunOperation::IsGe { left, right, kinds } => (33, vec![left.into(), right.into(), kinds.into()]),
+            CanonicalRunOperation::MoveLiteral { coordinate, destination } => (34, vec![coordinate.into(), destination.into()]),
             CanonicalRunOperation::LoopRec { destination, fail } => (25, vec![destination.into(), fail.into()]),
             CanonicalRunOperation::LoopRecEnd { start } => (26, vec![start.into()]),
             CanonicalRunOperation::RemoveMessage => (27, vec![]),

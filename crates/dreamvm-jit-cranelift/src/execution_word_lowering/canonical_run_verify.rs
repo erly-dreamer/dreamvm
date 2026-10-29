@@ -37,6 +37,10 @@ fn helper_offsets(operation: CanonicalRunOperation) -> &'static [usize] {
     match operation {
         CanonicalRunOperation::Label => &[offset_of!(CanonicalRunHelpers, label)],
         CanonicalRunOperation::Line => &[offset_of!(CanonicalRunHelpers, line)],
+        CanonicalRunOperation::IsInteger { .. } => &[offset_of!(CanonicalRunHelpers, is_integer)],
+        CanonicalRunOperation::IsNil { .. } => &[offset_of!(CanonicalRunHelpers, is_nil)],
+        CanonicalRunOperation::IsGe { .. } => &[offset_of!(CanonicalRunHelpers, is_ge)],
+        CanonicalRunOperation::MoveLiteral { .. } => &[offset_of!(CanonicalRunHelpers, move_literal)],
         CanonicalRunOperation::LoopRec { .. } => &[offset_of!(CanonicalRunHelpers, loop_rec)],
         CanonicalRunOperation::LoopRecEnd { .. } => &[offset_of!(CanonicalRunHelpers, loop_rec_end)],
         CanonicalRunOperation::RemoveMessage => &[offset_of!(CanonicalRunHelpers, remove_message)],
@@ -72,6 +76,9 @@ fn helper_operands(operation: CanonicalRunOperation, offset: usize) -> Option<Ve
     use CanonicalRunOperation as O;
     let words = match operation {
         O::Label | O::Line | O::Return | O::RemoveMessage | O::Send => vec![],
+        O::IsInteger { source } | O::IsNil { source } => vec![source],
+        O::IsGe { left, right, kinds } => vec![left, right, kinds],
+        O::MoveLiteral { coordinate, destination } => vec![coordinate, destination],
         O::LoopRec { destination, fail } => vec![destination, fail],
         O::LoopRecEnd { start } | O::Wait { start } => vec![start],
         O::IsEqExact { left, right, kinds } => vec![left, right, kinds],
@@ -321,7 +328,7 @@ pub(crate) fn audit_helper_outcomes(function: &Function, sources: &[CanonicalRun
         }
         if matches!(source.operation, CanonicalRunOperation::Scalar { .. }) {
             if !source.successor.is_some_and(|next| starts_source(function, success, run, next)) { return false; }
-        } else if matches!(source.operation, CanonicalRunOperation::TaggedTuple { .. } | CanonicalRunOperation::IsEqExact { .. } | CanonicalRunOperation::LoopRec { .. }) {
+        } else if matches!(source.operation, CanonicalRunOperation::TaggedTuple { .. } | CanonicalRunOperation::IsEqExact { .. } | CanonicalRunOperation::LoopRec { .. } | CanonicalRunOperation::IsInteger { .. } | CanonicalRunOperation::IsNil { .. } | CanonicalRunOperation::IsGe { .. }) {
             let Some(last) = function.layout.last_inst(success) else { return false; };
             let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[last] else { return false; };
             let ValueDef::Result(compare_inst, _) = function.dfg.value_def(function.dfg.resolve_aliases(arg)) else { return false; };
