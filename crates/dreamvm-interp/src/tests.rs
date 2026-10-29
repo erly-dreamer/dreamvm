@@ -11989,3 +11989,99 @@ fn abandoned_spawn_sources_survive_unwind_until_postlease_retirement() {
         assert!(!dropped_in_lease.load(Ordering::SeqCst));
     }
 }
+
+/// A malformed later field and a real resident postlude request both keep the
+/// already published first field at its original instruction boundary.
+#[cfg(all(feature = "adjacent-tuple-projection", target_pointer_width = "64"))]
+#[test]
+fn adjacent_projection_preserves_prefix_on_later_failure_and_service() {
+    use dreamvm_term::{PreparedTermBuildPlan, TermBuildRootMap};
+
+    for service in [false, true] {
+        let atoms = Arc::new(make_atom_table());
+        let bifs = BifTable::new();
+        let providers = ProcessBifTable::new();
+        let mut table = ProcessTable::new(Arc::clone(&atoms));
+        let module = activate_test_module(
+            portable_empty_module(
+                erly_symbols::Atom::known("projection_boundary_test"),
+                vec![
+                    Instruction::GetTupleElement {
+                        src: Operand::Register(Register::X(0)),
+                        index: 0,
+                        dst: Register::X(1),
+                    },
+                    Instruction::GetTupleElement {
+                        src: Operand::Register(Register::X(0)),
+                        index: 1,
+                        dst: Register::X(2),
+                    },
+                    Instruction::Return,
+                ],
+                dreamvm_ir::LabelOffsets::new(),
+            ),
+            &atoms,
+        );
+        let owner = ExecutionModuleOwner::activated(Arc::clone(&module));
+        let image = owner.dispatch_borrow();
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(table.term_domain_lease()).unwrap();
+        let mut process = make_process();
+        let proof = dreamvm_term::execution_word_proof();
+        let expected = proof.small(7).unwrap();
+        let sentinel = proof.small(99).unwrap();
+        process.x_regs[1] = sentinel;
+        process.x_regs[2] = sentinel;
+        process.ip = 0;
+        process.fcalls = 23;
+        heap.with_term_scope(|mut scope| {
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let child = builder.small(7)?;
+                let tuple = builder.tuple(&[child])?;
+                builder.select_result(tuple)
+            }).unwrap();
+            let commit = scope.prepare_term_build(
+                table.term_domain_lease(), plan,
+                TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+            ).unwrap_or_else(|_| panic!("prepare one-field tuple"))
+                .build().unwrap();
+            commit.into_parts().0.publish_into(&mut process.x_regs[0]);
+            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            let services = crate::resident::lexical::TestBifServices::new();
+            let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms, &services);
+            ctx.term_context = Some(&terms);
+            if service {
+                ctx.resident_ops.arm_pending_self_system_task();
+            }
+            let walked = adjacent_tuple_projection::walk(
+                &mut process, &mut ctx, &image, 0, 1, true,
+                #[cfg(feature = "test-observability")]
+                false,
+                |_, _| true,
+            );
+            assert_eq!(process.x_regs[1], expected);
+            assert_eq!(process.x_regs[2], sentinel);
+            assert_eq!(process.ip, 1);
+            assert_eq!(process.fcalls, 23);
+            if service {
+                let adjacent_tuple_projection::ProjectionWalk::Action { ip, steps, action } = walked else {
+                    panic!("the resident request must stop after the committed field")
+                };
+                assert_eq!((ip, steps), (1, 1));
+                let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut ctx));
+                let mut ip = ip;
+                let mut fcalls = 23;
+                assert!(matches!(
+                    dispatcher.settle_successful_instruction_action(action, &mut ip, &mut fcalls),
+                    Err(InterpError::InstructionService { resume_ip: 1 })
+                ));
+                assert_eq!(dispatcher.process.fcalls, 23);
+            } else {
+                assert!(matches!(walked, adjacent_tuple_projection::ProjectionWalk::Error {
+                    ip: 1, steps: 2, error: InterpError::UnsupportedInstruction { opcode: 66, .. }
+                }));
+            }
+        });
+    }
+}
