@@ -27,6 +27,36 @@ pub(crate) struct CanonicalRunContext<'invoke, 'scope, 'dispatch, 'ctx, 'heap> {
     depth: usize,
 }
 
+#[cfg(test)]
+pub(crate) mod observation {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Default, Debug)]
+    pub(crate) struct Counts {
+        pub(crate) linked_child_steps: u32,
+        pub(crate) restored_calls: u32,
+        pub(crate) tail_transfers: u32,
+    }
+    thread_local! {
+        static CHILD_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
+        static COUNTS: Cell<Counts> = const { Cell::new(Counts { linked_child_steps: 0, restored_calls: 0, tail_transfers: 0 }) };
+    }
+    pub(crate) fn begin(child_plan: [u8; 32]) {
+        CHILD_PLAN.set(Some(child_plan));
+        COUNTS.set(Counts::default());
+    }
+    pub(crate) fn snapshot() -> Counts { COUNTS.get() }
+    pub(super) fn completed(plan: Option<[u8; 32]>, depth: usize, status: super::Outcome) {
+        let mut counts = COUNTS.get();
+        if depth > 0 && plan == CHILD_PLAN.get() && status == super::Outcome::Continue {
+            counts.linked_child_steps = counts.linked_child_steps.saturating_add(1);
+        }
+        if status == super::Outcome::ReturnRestored { counts.restored_calls = counts.restored_calls.saturating_add(1); }
+        if status == super::Outcome::TailReady { counts.tail_transfers = counts.tail_transfers.saturating_add(1); }
+        COUNTS.set(counts);
+    }
+}
+
 fn register(wire: u32) -> Option<Register> {
     let index = u16::try_from(wire & 0x7fff_ffff).ok()?;
     Some(if wire & 0x8000_0000 == 0 { Register::X(index) } else { Register::Y(index) })
@@ -71,7 +101,11 @@ fn with_leaf(
             || trace.load(Ordering::Acquire) != run.expected_trace_generation
             || debugger.load(Ordering::Acquire)
         { return Outcome::Interrupt; }
+        #[cfg(test)]
+        let (observed_plan, observed_depth) = (scope.slots.plan_fingerprint(scope.active_slot), scope.depth);
         let status = operation(scope, &mut receipt, run);
+        #[cfg(test)]
+        observation::completed(observed_plan, observed_depth, status);
         run.source_ordinal = receipt.source_ordinal;
         run.source_ip = receipt.source_ip;
         run.paid_phase = receipt.paid_phase;

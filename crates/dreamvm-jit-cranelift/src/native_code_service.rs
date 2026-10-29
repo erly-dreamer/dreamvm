@@ -818,6 +818,12 @@ impl CanonicalCodeSlots {
         self.slots.get(index)?.binding.as_ref()
     }
 
+    #[cfg(test)]
+    pub(crate) fn plan_fingerprint(&self, index: usize) -> Option<[u8; 32]> {
+        let artifact = self.binding(index)?.binding.artifact.as_ref()?;
+        Some(*artifact.canonical_run_packet()?.0.fingerprint())
+    }
+
     pub(crate) fn matches_source(&self, index: usize, ordinal: u32, ip: u32) -> bool {
         self.binding(index).and_then(|binding| binding.binding.artifact.as_ref())
             .and_then(|artifact| artifact.canonical_run_packet())
@@ -4261,6 +4267,15 @@ mod tests {
         not(miri)
     ))]
     mod transaction_census;
+
+    #[cfg(all(
+        feature = "canonical-run-jit",
+        feature = "test-observability",
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri)
+    ))]
+    mod canonical_run_execution;
 
     #[cfg(all(
         feature = "scoped-transaction-jit",
