@@ -37,6 +37,7 @@ fn helper_offsets(operation: CanonicalRunOperation) -> &'static [usize] {
     match operation {
         CanonicalRunOperation::Label => &[offset_of!(CanonicalRunHelpers, label)],
         CanonicalRunOperation::Line => &[offset_of!(CanonicalRunHelpers, line)],
+        CanonicalRunOperation::IsEqExact { .. } => &[offset_of!(CanonicalRunHelpers, is_eq_exact)],
         CanonicalRunOperation::TaggedTuple { .. } => &[offset_of!(CanonicalRunHelpers, tagged_tuple)],
         CanonicalRunOperation::PutTuple { .. } => &[offset_of!(CanonicalRunHelpers, put_tuple)],
         CanonicalRunOperation::SelectVal { .. } => &[offset_of!(CanonicalRunHelpers, select_val)],
@@ -66,6 +67,7 @@ fn helper_operands(operation: CanonicalRunOperation, offset: usize) -> Option<Ve
     use CanonicalRunOperation as O;
     let words = match operation {
         O::Label | O::Line | O::Return => vec![],
+        O::IsEqExact { left, right, kinds } => vec![left, right, kinds],
         O::TaggedTuple { source, arity, tag_coordinate } => vec![source, arity, tag_coordinate],
         O::PutTuple { destination, operand_coordinate } => vec![destination, operand_coordinate],
         O::SelectVal { source, table_coordinate } => vec![source, table_coordinate],
@@ -309,7 +311,7 @@ pub(crate) fn audit_helper_outcomes(function: &Function, sources: &[CanonicalRun
         }
         if matches!(source.operation, CanonicalRunOperation::Scalar { .. }) {
             if !source.successor.is_some_and(|next| starts_source(function, success, run, next)) { return false; }
-        } else if matches!(source.operation, CanonicalRunOperation::TaggedTuple { .. }) {
+        } else if matches!(source.operation, CanonicalRunOperation::TaggedTuple { .. } | CanonicalRunOperation::IsEqExact { .. }) {
             let Some(last) = function.layout.last_inst(success) else { return false; };
             let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[last] else { return false; };
             let ValueDef::Result(compare_inst, _) = function.dfg.value_def(function.dfg.resolve_aliases(arg)) else { return false; };

@@ -231,6 +231,7 @@ pub(crate) fn lower_canonical_run(
         }
         let selected_leaf = match source.operation {
             CanonicalRunOperation::SelectVal { source, table_coordinate } => Some((offset_of!(CanonicalRunHelpers, select_val), vec![u64::from(source), u64::from(table_coordinate)], false)),
+            CanonicalRunOperation::IsEqExact { left, right, kinds } => Some((offset_of!(CanonicalRunHelpers, is_eq_exact), vec![u64::from(left), u64::from(right), u64::from(kinds)], false)),
             CanonicalRunOperation::TaggedTuple { source, arity, tag_coordinate } => Some((offset_of!(CanonicalRunHelpers, tagged_tuple), vec![u64::from(source), u64::from(arity), u64::from(tag_coordinate)], false)),
             CanonicalRunOperation::PutTuple { destination, operand_coordinate } => Some((offset_of!(CanonicalRunHelpers, put_tuple), vec![u64::from(destination), u64::from(operand_coordinate)], false)),
             CanonicalRunOperation::Label => Some((offset_of!(CanonicalRunHelpers, label), vec![], false)),
@@ -252,7 +253,7 @@ pub(crate) fn lower_canonical_run(
         let successor = source.successor.and_then(|next| blocks.get(next as usize).copied());
         let failure = source.failure.and_then(|next| blocks.get(next as usize).copied());
         let is_select = matches!(source.operation, CanonicalRunOperation::SelectVal { .. });
-        let branch_valid = (!matches!(source.operation, CanonicalRunOperation::TaggedTuple { .. }) || failure.is_some())
+        let branch_valid = (!matches!(source.operation, CanonicalRunOperation::TaggedTuple { .. } | CanonicalRunOperation::IsEqExact { .. }) || failure.is_some())
             && (!is_select || source.select_targets.iter().all(|&(_, target)| blocks.get(target as usize).is_some()));
         if let Some((offset, operands, mask)) = selected_leaf.filter(|_| source.debit == 0 && (successor.is_some() || is_select) && branch_valid) {
             let pointer_offset = offset_of!(CanonicalRunPrefix, helpers) + offset;
@@ -287,7 +288,7 @@ pub(crate) fn lower_canonical_run(
                 }
                 let bad = builder.ins().iconst(I32, CanonicalRunOutcome::ProtocolError as i64);
                 builder.ins().return_(&[bad]);
-            } else if matches!(source.operation, CanonicalRunOperation::TaggedTuple { .. }) {
+            } else if matches!(source.operation, CanonicalRunOperation::TaggedTuple { .. } | CanonicalRunOperation::IsEqExact { .. }) {
                 let predicate = builder.ins().load(I32, MemFlagsData::new(), run, offset_of!(CanonicalRunPrefix, predicate) as i32);
                 let pass = builder.ins().icmp_imm(IntCC::NotEqual, predicate, 0);
                 builder.ins().brif(pass, successor.expect("checked above"), &[], failure.expect("checked above"), &[]);

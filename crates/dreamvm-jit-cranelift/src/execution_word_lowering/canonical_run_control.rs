@@ -17,6 +17,7 @@ pub(crate) enum CanonicalRunOperation {
     Label,
     Line,
     TaggedTuple { source: u32, arity: u32, tag_coordinate: u32 },
+    IsEqExact { left: u32, right: u32, kinds: u32 },
     PutTuple { destination: u32, operand_coordinate: u32 },
     SelectVal { source: u32, table_coordinate: u32 },
     Move { source: u32, destination: u32 },
@@ -87,6 +88,11 @@ pub(crate) fn canonical_run_sources(
             match instruction {
                 Instruction::Label { .. } => Some(CanonicalRunOperation::Label),
                 Instruction::Line { .. } => Some(CanonicalRunOperation::Line),
+                Instruction::IsEqExact { a, b, .. } => {
+                    let (left, left_literal) = register_operand(a).map_or((ip, true), |value| (value, false));
+                    let (right, right_literal) = register_operand(b).map_or((ip, true), |value| (value, false));
+                    Some(CanonicalRunOperation::IsEqExact { left, right, kinds: u32::from(left_literal) | (u32::from(right_literal) << 1) })
+                }
                 Instruction::IsTaggedTuple { src, arity, .. } => register_operand(src).map(|source| CanonicalRunOperation::TaggedTuple { source, arity: *arity, tag_coordinate: ip }),
                 Instruction::PutTuple { dst, .. } => Some(CanonicalRunOperation::PutTuple { destination: register(*dst), operand_coordinate: ip }),
                 Instruction::SelectVal { src, .. } => register_operand(src).map(|source| CanonicalRunOperation::SelectVal { source, table_coordinate: ip }),
@@ -224,6 +230,7 @@ pub(crate) fn source_fingerprint(
                 }
                 (20, words)
             }
+            CanonicalRunOperation::IsEqExact { left, right, kinds } => (24, vec![left.into(), right.into(), kinds.into()]),
             CanonicalRunOperation::LocalTail { label, arity, entry } => (23, vec![label.into(), arity.into(), entry.into()]),
             CanonicalRunOperation::Return => (21, vec![]),
             CanonicalRunOperation::BeforeSource => (22, vec![]),
