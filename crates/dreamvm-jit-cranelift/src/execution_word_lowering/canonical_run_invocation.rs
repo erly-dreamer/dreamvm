@@ -75,7 +75,12 @@ pub(crate) mod observation {
         static FORCE_MINOR: Cell<bool> = const { Cell::new(false) };
         static COUNTS: Cell<Counts> = const { Cell::new(Counts { gen_client_steps: 0, gen_server_steps: 0, gen_callback_steps: 0, gen_callback_scalar_publications: 0, gen_reply_steps: 0, ring_steps: 0, ring_scalar_publications: 0, parent_entries: 0, parent_steps: 0, parent_before_source: None, parent_last_before_source: None, parent_helper_before: None, parent_pressure_on_refusal: false, parent_refusal_reason: 0, parent_exit_status: None, external_ready: 0, external_declined: 0, pair_completed: 0, pair_escapes: 0, linked_child_steps: 0, restored_calls: 0, tail_transfers: 0, forced_minor: false, forced_heap: None, root_inventory: None }) };
     }
-    pub(crate) fn begin_gen_server(client: [u8; 32], reply: [u8; 32], server: [[u8; 32]; 2], callback: [u8; 32]) {
+    pub(crate) fn begin_gen_server(
+        client: [u8; 32],
+        reply: [u8; 32],
+        server: [[u8; 32]; 2],
+        callback: [u8; 32],
+    ) {
         RING_PLAN.set(None);
         PARENT_PLAN.set(None);
         CHILD_PLAN.set(None);
@@ -111,7 +116,8 @@ pub(crate) mod observation {
             }
             if let (Some(plan), Some((_, _, _, callback))) = (plan, GEN_PLANS.get()) {
                 if plan == callback {
-                    counts.gen_callback_scalar_publications = counts.gen_callback_scalar_publications.saturating_add(1);
+                    counts.gen_callback_scalar_publications =
+                        counts.gen_callback_scalar_publications.saturating_add(1);
                 }
             }
             COUNTS.set(counts);
@@ -211,11 +217,20 @@ pub(crate) mod observation {
     ) {
         let mut counts = COUNTS.get();
         if semantic && status == super::Outcome::Continue {
-            if let (Some(plan), Some((client, reply, servers, callback))) = (plan, GEN_PLANS.get()) {
-                if plan == client { counts.gen_client_steps = counts.gen_client_steps.saturating_add(1); }
-                if plan == reply { counts.gen_reply_steps = counts.gen_reply_steps.saturating_add(1); }
-                if servers.contains(&plan) { counts.gen_server_steps = counts.gen_server_steps.saturating_add(1); }
-                if plan == callback { counts.gen_callback_steps = counts.gen_callback_steps.saturating_add(1); }
+            if let (Some(plan), Some((client, reply, servers, callback))) = (plan, GEN_PLANS.get())
+            {
+                if plan == client {
+                    counts.gen_client_steps = counts.gen_client_steps.saturating_add(1);
+                }
+                if plan == reply {
+                    counts.gen_reply_steps = counts.gen_reply_steps.saturating_add(1);
+                }
+                if servers.contains(&plan) {
+                    counts.gen_server_steps = counts.gen_server_steps.saturating_add(1);
+                }
+                if plan == callback {
+                    counts.gen_callback_steps = counts.gen_callback_steps.saturating_add(1);
+                }
             }
         }
         if plan == RING_PLAN.get() && status == super::Outcome::Continue {

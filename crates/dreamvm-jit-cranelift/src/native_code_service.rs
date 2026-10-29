@@ -847,7 +847,12 @@ impl CanonicalCodeSlots {
             .and_then(|binding| binding.binding.artifact.as_ref())
             .and_then(|artifact| artifact.canonical_run_packet())
             .and_then(|(_, sources)| sources.get(ordinal as usize))
-            .is_some_and(|source| !matches!(source.operation, CanonicalRunOperation::Label | CanonicalRunOperation::Line))
+            .is_some_and(|source| {
+                !matches!(
+                    source.operation,
+                    CanonicalRunOperation::Label | CanonicalRunOperation::Line
+                )
+            })
     }
 
     pub(crate) fn matches_source(&self, index: usize, ordinal: u32, ip: u32) -> bool {
