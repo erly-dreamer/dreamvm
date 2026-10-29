@@ -166,3 +166,72 @@ pub(crate) fn canonical_run_sources(
     }
     Ok(sources)
 }
+
+/// Commit source structure and the original authored debit schedule. Raw BEAM,
+/// BIF binding, helper schema and physical layout remain separate key inputs.
+pub(crate) fn source_fingerprint(
+    plan: &TransactionPlan,
+    sources: &[CanonicalRunSource],
+) -> dreamvm_native_code::Fingerprint {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"DREAM.canonical-run.source-and-cost.v1\0");
+    digest.update(plan.fingerprint());
+    digest.update((sources.len() as u64).to_le_bytes());
+    for source in sources {
+        digest.update(source.ordinal.to_le_bytes());
+        digest.update(source.ip.to_le_bytes());
+        digest.update(source.debit.to_le_bytes());
+        let (tag, words): (u8, Vec<u64>) = match source.operation {
+            CanonicalRunOperation::Label => (0, vec![]),
+            CanonicalRunOperation::Line => (1, vec![]),
+            CanonicalRunOperation::TaggedTuple { source, arity, tag_coordinate } => (2, vec![source.into(), arity.into(), tag_coordinate.into()]),
+            CanonicalRunOperation::PutTuple { destination, operand_coordinate } => (3, vec![destination.into(), operand_coordinate.into()]),
+            CanonicalRunOperation::SelectVal { source, table_coordinate } => (4, vec![source.into(), table_coordinate.into()]),
+            CanonicalRunOperation::Move { source, destination } => (5, vec![source.into(), destination.into()]),
+            CanonicalRunOperation::Swap { left, right } => (6, vec![left.into(), right.into()]),
+            CanonicalRunOperation::TupleElement { source, index, destination } => (7, vec![source.into(), index.into(), destination.into()]),
+            CanonicalRunOperation::InitYregs { mask } => (8, vec![mask]),
+            CanonicalRunOperation::Allocate { slots, live } => (9, vec![slots.into(), live.into()]),
+            CanonicalRunOperation::AllocateHeap { slots, words, live } => (10, vec![slots.into(), words.into(), live.into()]),
+            CanonicalRunOperation::Deallocate { slots } => (11, vec![slots.into()]),
+            CanonicalRunOperation::GetList { source, head, tail } => (12, vec![source.into(), head.into(), tail.into()]),
+            CanonicalRunOperation::PutList { head, tail, destination } => (13, vec![head.into(), tail.into(), destination.into()]),
+            CanonicalRunOperation::TestHeap { words, live } => (14, vec![words.into(), live.into()]),
+            CanonicalRunOperation::TryBegin { y, handler } => (15, vec![y.into(), handler.into()]),
+            CanonicalRunOperation::TryEnd { y } => (16, vec![y.into()]),
+            CanonicalRunOperation::LocalCall { label, arity } => (17, vec![label.into(), arity.into()]),
+            CanonicalRunOperation::ExternalCall { coordinate, arity } => (18, vec![coordinate.into(), arity.into()]),
+            CanonicalRunOperation::FunCall { register, arity } => (19, vec![register.into(), arity.into()]),
+            CanonicalRunOperation::Scalar { operator, inputs, destination, live } => {
+                let operator = match operator { SelectedSmallArithmeticOperator::Add => 0, SelectedSmallArithmeticOperator::Subtract => 1,
+                    SelectedSmallArithmeticOperator::Multiply => 2, SelectedSmallArithmeticOperator::Divide => 3,
+                    SelectedSmallArithmeticOperator::Remainder => 4, SelectedSmallArithmeticOperator::BitAnd => 5,
+                    SelectedSmallArithmeticOperator::BitOr => 6, SelectedSmallArithmeticOperator::BitXor => 7 };
+                let mut words = vec![operator, destination.into(), live.into()];
+                for input in inputs {
+                    match input {
+                        TransactionScalarInput::Register(reg) => { words.push(0); words.push(u64::from(register(reg))); }
+                        TransactionScalarInput::Small(value) => { words.push(1); words.push(value as u64); }
+                    }
+                }
+                (20, words)
+            }
+            CanonicalRunOperation::Return => (21, vec![]),
+            CanonicalRunOperation::BeforeSource => (22, vec![]),
+        };
+        digest.update([tag]);
+        digest.update((words.len() as u64).to_le_bytes());
+        for word in words { digest.update(word.to_le_bytes()); }
+        for successor in [source.successor, source.failure] {
+            digest.update([u8::from(successor.is_some())]);
+            if let Some(successor) = successor { digest.update(successor.to_le_bytes()); }
+        }
+        digest.update((source.select_targets.len() as u64).to_le_bytes());
+        for &(case, target) in &source.select_targets {
+            digest.update(case.to_le_bytes());
+            digest.update(target.to_le_bytes());
+        }
+    }
+    dreamvm_native_code::Fingerprint::new(digest.finalize().into())
+}

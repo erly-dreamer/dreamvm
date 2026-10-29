@@ -1107,6 +1107,11 @@ fn lower_artifact_definition(
     let standard = definition.calling_convention == ArtifactCallConvention::Standard;
 
     match &definition.recipe {
+        #[cfg(feature = "canonical-run-jit")]
+        ArtifactEmissionRecipe::CanonicalRunEntry { .. } => Err(ArtifactObjectError::IncompatibleRecipe {
+            definition: definition_identity,
+            reason: "canonical run requires its verified completed Context",
+        }),
         #[cfg(feature = "scoped-transaction-jit")]
         ArtifactEmissionRecipe::TransactionEntry { .. }
         | ArtifactEmissionRecipe::TransactionBody { .. }
@@ -1624,7 +1629,10 @@ fn artifact_abi_requirements(
             crate::execution_word_lowering::term_entry_adapter::term_provider_requirements()
         }
         NativeExecutionProduct::CanonicalRunAbi36 => {
-            return Err(ArtifactObjectError::NonPersistentPlan);
+            #[cfg(feature = "canonical-run-jit")]
+            { crate::execution_word_lowering::canonical_run_entry_adapter::canonical_run_provider_requirements() }
+            #[cfg(not(feature = "canonical-run-jit"))]
+            { return Err(ArtifactObjectError::NonPersistentPlan); }
         }
         NativeExecutionProduct::ScopedTransactionAbi35 => {
             #[cfg(feature = "scoped-transaction-jit")]

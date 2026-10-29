@@ -1059,6 +1059,8 @@ fn independently_enumerated_identity_dimensions(
         );
 
         let recipe_members = match &definition.recipe {
+            #[cfg(feature = "canonical-run-jit")]
+            ArtifactEmissionRecipe::CanonicalRunEntry { .. } => None,
             ArtifactEmissionRecipe::IntegerBody { members, .. }
             | ArtifactEmissionRecipe::RecursionBody { members, .. }
             | ArtifactEmissionRecipe::FusedCall { members, .. }
@@ -3174,6 +3176,8 @@ fn complete_product_emission_consumes_every_canonical_recipe_shape() {
         let (_, second) = emit_test_artifact_graph(&module, roots, &bif_table);
         for definition in plan.definitions.values() {
             recipes.insert(match definition.recipe {
+                #[cfg(feature = "canonical-run-jit")]
+                ArtifactEmissionRecipe::CanonicalRunEntry { .. } => "canonical-run-entry",
                 ArtifactEmissionRecipe::Ordinary { .. } => "ordinary",
                 ArtifactEmissionRecipe::ListFilterRemNeZero { .. } => "list-filter",
                 ArtifactEmissionRecipe::RecursionBody { .. } => "recursion",

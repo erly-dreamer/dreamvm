@@ -684,3 +684,66 @@ pub(crate) fn audit_closed_control(function: &Function, sources: &[CanonicalRunS
     }
     visited.len() == function.layout.blocks().count()
 }
+
+/// Completed-function audit tied to the exact CLIF stencil and source plan.
+/// Object inspection and runtime qualification are still separate authorities.
+pub(crate) struct VerifiedCanonicalRunClif {
+    stencil: dreamvm_native_code::Fingerprint,
+    source: dreamvm_native_code::Fingerprint,
+}
+
+struct StencilDigest(sha2::Sha256);
+impl std::hash::Hasher for StencilDigest {
+    fn write(&mut self, bytes: &[u8]) {
+        use sha2::Digest;
+        self.0.update(bytes);
+    }
+    fn finish(&self) -> u64 {
+        use sha2::Digest;
+        u64::from_le_bytes(self.0.clone().finalize()[..8].try_into().expect("digest width"))
+    }
+}
+
+fn stencil_digest(function: &Function) -> dreamvm_native_code::Fingerprint {
+    use sha2::Digest;
+    use std::hash::{Hash, Hasher};
+    let mut digest = StencilDigest(sha2::Sha256::new());
+    function.stencil.hash(&mut digest);
+    for (_, name) in function.params.user_named_funcs().iter() {
+        digest.write(&name.namespace.to_le_bytes());
+        digest.write(&name.index.to_le_bytes());
+    }
+    dreamvm_native_code::Fingerprint::new(digest.0.finalize().into())
+}
+
+impl VerifiedCanonicalRunClif {
+    pub(crate) fn matches(&self, function: &Function, source: dreamvm_native_code::Fingerprint) -> bool {
+        self.stencil == stencil_digest(function) && self.source == source
+    }
+}
+
+/// Rebuild source facts from the original bound module and audit the completed
+/// function independently of producer receipts. This grants no text or call
+/// authority and is meaningful only for the exact stencil and source digest.
+pub(crate) fn verify_completed_canonical_run(
+    function: &Function,
+    module: &dreamvm_ir::DreamModule,
+    head: &dreamvm_ir::FunctionIr,
+    bif_table: &dreamvm_bif_erlang::BifTable,
+    expected_source: dreamvm_native_code::Fingerprint,
+) -> Option<VerifiedCanonicalRunClif> {
+    let plan = dreamvm_native_statepoint::prepare_transaction_plan(module, head).ok()?;
+    let sources = super::canonical_run_control::canonical_run_sources(module, &plan, bif_table).ok()?;
+    if super::canonical_run_control::source_fingerprint(&plan, &sources) != expected_source
+        || !audit_completed_calls(function, &sources)
+        || !audit_completed_memory(function)
+        || !audit_source_receipts(function, &sources)
+        || !audit_scalar_inputs(function, &sources)
+        || !audit_scalar_flow(function, &sources)
+        || !audit_helper_outcomes(function, &sources)
+        || !audit_child_transfers(function, &sources)
+        || !audit_closed_control(function, &sources) {
+        return None;
+    }
+    Some(VerifiedCanonicalRunClif { stencil: stencil_digest(function), source: expected_source })
+}

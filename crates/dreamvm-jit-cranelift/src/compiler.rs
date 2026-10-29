@@ -150,6 +150,8 @@ pub use self::diagnostics::*;
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "canonical-run-jit")]
+pub(crate) mod canonical_run_text_provider;
 pub(crate) mod integer_machine_child_proof;
 pub(crate) mod integer_text_provider;
 pub(crate) mod term_text_provider;

@@ -44,6 +44,8 @@ pub enum NativeFunctionRole {
     ScopedTransactionBody = 25,
     /// Sole transaction operation thunk.
     ScopedTransactionOperationThunk = 26,
+    /// Source-bound canonical run entry, with its control in the same function.
+    CanonicalRunEntry = 27,
 }
 
 impl NativeFunctionRole {
@@ -70,6 +72,7 @@ impl NativeFunctionRole {
             24 => Self::ScopedTransactionEntry,
             25 => Self::ScopedTransactionBody,
             26 => Self::ScopedTransactionOperationThunk,
+            27 => Self::CanonicalRunEntry,
             _ => return None,
         })
     }

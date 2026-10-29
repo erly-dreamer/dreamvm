@@ -268,6 +268,7 @@ impl ArtifactManifest {
                     | NativeFunctionRole::ScopedTransactionEntry
                     | NativeFunctionRole::ScopedTransactionBody
                     | NativeFunctionRole::ScopedTransactionOperationThunk
+                    | NativeFunctionRole::CanonicalRunEntry
             )
         };
         let (entry_role, body_role, thunk_role, graph_error, fixed_layouts) =
@@ -305,7 +306,20 @@ impl ArtifactManifest {
                     )
                 }
                 crate::NativeExecutionProduct::CanonicalRunAbi36 => {
-                    return Err(ArtifactManifestError::ScopedTransactionProductGraph);
+                    self.key.canonical_run_fingerprints()
+                        .map_err(|_| ArtifactManifestError::ScopedTransactionProductGraph)?;
+                    if self.definitions.len() != 1 || !self.relocations.is_empty() {
+                        return Err(ArtifactManifestError::ScopedTransactionProductGraph);
+                    }
+                    let definition = &self.definitions[0];
+                    if definition.identity.role() != NativeFunctionRole::CanonicalRunEntry
+                        || definition.linkage != ArtifactDefinitionLinkage::CatalogEntry
+                        || definition.calling_convention != ArtifactCallConvention::SystemV
+                        || !definition.local_contexts.is_empty()
+                        || !definition.materials.is_empty() {
+                        return Err(ArtifactManifestError::ScopedTransactionProductGraph);
+                    }
+                    return Ok(());
                 }
                 crate::NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
                     for definition in &self.definitions {

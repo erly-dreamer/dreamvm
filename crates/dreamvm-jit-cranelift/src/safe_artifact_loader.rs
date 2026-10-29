@@ -194,6 +194,8 @@ enum SafeArtifactLoadError {
     TermProductCommitment,
     #[error("selected transaction artifact proof, ABI or layout differs from this provider")]
     TransactionProductCommitment,
+    #[error("selected canonical run proof, ABI or layout differs from this provider")]
+    CanonicalRunProductCommitment,
     #[error("artifact target is not the exact baseline x86_64 Linux target")]
     UnsupportedTarget,
     #[error("artifact object cannot be parsed: {0}")]
@@ -1081,6 +1083,8 @@ impl Drop for FinalOwnerTerminal {
 /// ```
 pub(super) struct TextArtifact {
     descriptor: TextArtifactDescriptor,
+    #[cfg(feature = "canonical-run-jit")]
+    canonical_run_commitment: Option<(dreamvm_native_code::ArtifactKeyDigest, dreamvm_native_code::Fingerprint)>,
     #[cfg(feature = "scoped-transaction-jit")]
     transaction_commitment: Option<(
         dreamvm_native_code::ArtifactKeyDigest,
@@ -1171,6 +1175,45 @@ impl TextArtifact {
             return None;
         }
         self.text.bytes().get(start..start.checked_add(length)?)
+    }
+}
+
+#[cfg(feature = "canonical-run-jit")]
+pub(crate) struct QualifiedCanonicalRunEntry<'text>(&'text [u8]);
+
+#[cfg(feature = "canonical-run-jit")]
+impl QualifiedCanonicalRunEntry<'_> {
+    pub(crate) fn as_ptr(&self) -> *const u8 { self.0.as_ptr() }
+}
+
+#[cfg(feature = "canonical-run-jit")]
+impl TextArtifact {
+    pub(super) fn qualify_canonical_run_extent(
+        &self,
+        plan: &dreamvm_native_statepoint::TransactionPlan,
+        sources: &[crate::execution_word_lowering::canonical_run_control::CanonicalRunSource],
+    ) -> Option<std::ops::Range<usize>> {
+        use dreamvm_native_code::{NativeFunctionIdentity, NativeFunctionRole, PersistentArtifactKey};
+        if self.descriptor.product() != NativeExecutionProduct::CanonicalRunAbi36
+            || self.canonical_run_commitment.as_ref().is_none_or(|(key, _)| *key != text_artifact_digest(self)) { return None; }
+        let key = PersistentArtifactKey::decode_canonical(self.descriptor.canonical_key()).ok()?;
+        if key.canonical_run_fingerprints().ok()? != (
+            crate::execution_word_lowering::canonical_run_control::source_fingerprint(plan, sources),
+            crate::execution_word_lowering::canonical_run_entry_adapter::canonical_run_provider_layout_fingerprint(),
+        ) { return None; }
+        let identity = NativeFunctionIdentity::new(plan.execution().source.entry.0, NativeFunctionRole::CanonicalRunEntry);
+        let definition = self.descriptor.definitions().iter().find(|definition| definition.identity() == identity)?;
+        definition.entry_ordinal()?;
+        let start = usize::try_from(definition.text_offset()).ok()?;
+        let length = usize::try_from(definition.code_size()).ok()?;
+        if length == 0 { return None; }
+        let range = start..start.checked_add(length)?;
+        self.text.bytes().get(range.clone())?;
+        Some(range)
+    }
+
+    pub(super) fn canonical_run_entry(&self, extent: std::ops::Range<usize>) -> Option<QualifiedCanonicalRunEntry<'_>> {
+        self.text.bytes().get(extent).map(QualifiedCanonicalRunEntry)
     }
 }
 
@@ -4212,6 +4255,8 @@ fn seal_artifact_draft_with_join_mutation(
         None
     };
     let artifact = Arc::new(TextArtifact {
+        #[cfg(feature = "canonical-run-jit")]
+        canonical_run_commitment: None,
         #[cfg(feature = "scoped-transaction-jit")]
         transaction_commitment: None,
         machine_child_commitment: None,
@@ -4261,6 +4306,7 @@ pub(super) fn load_static_module_artifact_for_store(
 ) -> Result<Arc<TextArtifact>, StoreArtifactLoadError> {
     if artifact.manifest().key().dimensions().product
         == NativeExecutionProduct::ScopedTransactionAbi35
+        || artifact.manifest().key().dimensions().product == NativeExecutionProduct::CanonicalRunAbi36
     {
         return Err(StoreArtifactLoadError {
             error: SafeArtifactLoadError::TransactionProductCommitment,
@@ -4268,6 +4314,23 @@ pub(super) fn load_static_module_artifact_for_store(
     }
     load_static_module_artifact(artifact, accounting)
         .map_err(|error| StoreArtifactLoadError { error })
+}
+
+#[cfg(feature = "canonical-run-jit")]
+pub(super) fn load_canonical_run_artifact_for_store(
+    artifact: StaticModuleArtifact,
+    proof: crate::compiler::canonical_run_text_provider::CanonicalRunObjectProof,
+    accounting: &ArtifactAccountingScope,
+) -> Result<Arc<TextArtifact>, StoreArtifactLoadError> {
+    if artifact.manifest().key().dimensions().product != NativeExecutionProduct::CanonicalRunAbi36 || !proof.matches(&artifact) {
+        return Err(StoreArtifactLoadError { error: SafeArtifactLoadError::CanonicalRunProductCommitment });
+    }
+    let commitment = proof.commitment();
+    let mut loaded = load_static_module_artifact(artifact, accounting)
+        .map_err(|error| StoreArtifactLoadError { error })?;
+    let sealed = Arc::get_mut(&mut loaded).ok_or(StoreArtifactLoadError { error: SafeArtifactLoadError::CanonicalRunProductCommitment })?;
+    sealed.canonical_run_commitment = Some(commitment);
+    Ok(loaded)
 }
 
 #[cfg(feature = "scoped-transaction-jit")]
@@ -4537,7 +4600,17 @@ fn load_parts_with_hooks(
             }
         }
         NativeExecutionProduct::CanonicalRunAbi36 => {
-            return Err(SafeArtifactLoadError::TransactionProductCommitment);
+            #[cfg(feature = "canonical-run-jit")]
+            {
+                use crate::execution_word_lowering::canonical_run_entry_adapter::{canonical_run_provider_layout_fingerprint, canonical_run_provider_requirements};
+                let (_, layout) = manifest.key().canonical_run_fingerprints()
+                    .map_err(|_| SafeArtifactLoadError::CanonicalRunProductCommitment)?;
+                if layout != canonical_run_provider_layout_fingerprint() || manifest.abi() != canonical_run_provider_requirements() {
+                    return Err(SafeArtifactLoadError::CanonicalRunProductCommitment);
+                }
+            }
+            #[cfg(not(feature = "canonical-run-jit"))]
+            return Err(SafeArtifactLoadError::CanonicalRunProductCommitment);
         }
         NativeExecutionProduct::ScopedTransactionAbi35 => {
             #[cfg(feature = "scoped-transaction-jit")]
