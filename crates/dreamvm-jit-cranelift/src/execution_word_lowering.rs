@@ -23,6 +23,8 @@ pub(crate) mod canonical_run_control;
 #[cfg(feature = "canonical-run-jit")]
 pub(crate) mod canonical_run_body;
 #[cfg(feature = "canonical-run-jit")]
+pub(crate) mod canonical_run_verify;
+#[cfg(feature = "canonical-run-jit")]
 pub(crate) mod canonical_run_invocation;
 pub(crate) mod entry_adapter;
 mod integer_body;

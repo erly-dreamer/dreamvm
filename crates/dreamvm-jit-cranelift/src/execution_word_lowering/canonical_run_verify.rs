@@ -1,0 +1,195 @@
+//! Independent inventory checks over completed canonical-run CLIF.
+//!
+//! This is not yet an admission proof: control-flow, receipt publication,
+//! dominance and effect ordering must also be established before sealing.
+
+use super::canonical_run_control::{CanonicalRunOperation, CanonicalRunSource};
+use super::canonical_run_entry_adapter::{CanonicalRunHelpers, CanonicalRunPrefix, CanonicalTargetView};
+use core::mem::offset_of;
+use cranelift_codegen::ir::{AbiParam, Function, Inst, InstructionData, Opcode, Value, ValueDef, types::{I32, I64}};
+use cranelift_codegen::isa::CallConv;
+use dreamvm_ir::Register;
+use dreamvm_native_statepoint::TransactionScalarInput;
+
+fn constant(function: &Function, value: Value) -> Option<u64> {
+    let ValueDef::Result(inst, _) = function.dfg.value_def(function.dfg.resolve_aliases(value)) else { return None; };
+    match function.dfg.insts[inst] {
+        InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => Some(imm.bits() as u64),
+        _ => None,
+    }
+}
+
+fn load_from(function: &Function, value: Value, base: Value, offset: usize) -> bool {
+    let ValueDef::Result(inst, _) = function.dfg.value_def(function.dfg.resolve_aliases(value)) else { return false; };
+    matches!(function.dfg.insts[inst], InstructionData::Load { opcode: Opcode::Load, arg, offset: actual, .. }
+        if function.dfg.resolve_aliases(arg) == function.dfg.resolve_aliases(base)
+            && i32::from(actual) == offset as i32)
+}
+
+fn helper_offsets(operation: CanonicalRunOperation) -> &'static [usize] {
+    // These are semantic categories, not a producer receipt. The source
+    // operation is independently reconstructed from its bound instruction.
+    match operation {
+        CanonicalRunOperation::Label => &[offset_of!(CanonicalRunHelpers, label)],
+        CanonicalRunOperation::Line => &[offset_of!(CanonicalRunHelpers, line)],
+        CanonicalRunOperation::TaggedTuple { .. } => &[offset_of!(CanonicalRunHelpers, tagged_tuple)],
+        CanonicalRunOperation::PutTuple { .. } => &[offset_of!(CanonicalRunHelpers, put_tuple)],
+        CanonicalRunOperation::SelectVal { .. } => &[offset_of!(CanonicalRunHelpers, select_val)],
+        CanonicalRunOperation::Move { .. } => &[offset_of!(CanonicalRunHelpers, move_value)],
+        CanonicalRunOperation::Swap { .. } => &[offset_of!(CanonicalRunHelpers, swap)],
+        CanonicalRunOperation::TupleElement { .. } => &[offset_of!(CanonicalRunHelpers, get_tuple_element)],
+        CanonicalRunOperation::InitYregs { .. } => &[offset_of!(CanonicalRunHelpers, init_yregs)],
+        CanonicalRunOperation::Allocate { .. } => &[offset_of!(CanonicalRunHelpers, allocate)],
+        CanonicalRunOperation::AllocateHeap { .. } => &[offset_of!(CanonicalRunHelpers, allocate_heap)],
+        CanonicalRunOperation::Deallocate { .. } => &[offset_of!(CanonicalRunHelpers, deallocate)],
+        CanonicalRunOperation::GetList { .. } => &[offset_of!(CanonicalRunHelpers, get_list)],
+        CanonicalRunOperation::PutList { .. } => &[offset_of!(CanonicalRunHelpers, put_list)],
+        CanonicalRunOperation::TestHeap { .. } => &[offset_of!(CanonicalRunHelpers, test_heap)],
+        CanonicalRunOperation::TryBegin { .. } => &[offset_of!(CanonicalRunHelpers, try_begin)],
+        CanonicalRunOperation::TryEnd { .. } => &[offset_of!(CanonicalRunHelpers, try_end)],
+        CanonicalRunOperation::LocalCall { .. } => &[offset_of!(CanonicalRunHelpers, local_call_prepare)],
+        CanonicalRunOperation::ExternalCall { .. } => &[offset_of!(CanonicalRunHelpers, external_call_prepare)],
+        CanonicalRunOperation::FunCall { .. } => &[offset_of!(CanonicalRunHelpers, fun_call_prepare)],
+        CanonicalRunOperation::Scalar { .. } => &[offset_of!(CanonicalRunHelpers, scalar_prepare), offset_of!(CanonicalRunHelpers, scalar_publish)],
+        CanonicalRunOperation::Return => &[offset_of!(CanonicalRunHelpers, return_restore)],
+        CanonicalRunOperation::BeforeSource => &[],
+    }
+}
+
+fn helper_operands(operation: CanonicalRunOperation, offset: usize) -> Option<Vec<(u64, cranelift_codegen::ir::Type)>> {
+    use CanonicalRunOperation as O;
+    let words = match operation {
+        O::Label | O::Line | O::Return => vec![],
+        O::TaggedTuple { source, arity, tag_coordinate } => vec![source, arity, tag_coordinate],
+        O::PutTuple { destination, operand_coordinate } => vec![destination, operand_coordinate],
+        O::SelectVal { source, table_coordinate } => vec![source, table_coordinate],
+        O::Move { source, destination } => vec![source, destination],
+        O::Swap { left, right } => vec![left, right],
+        O::TupleElement { source, index, destination } => vec![source, index, destination],
+        O::InitYregs { mask } => return Some(vec![(mask, I64)]),
+        O::Allocate { slots, live } => vec![slots, live],
+        O::AllocateHeap { slots, words, live } => vec![slots, words, live],
+        O::Deallocate { slots } => vec![slots],
+        O::GetList { source, head, tail } => vec![source, head, tail],
+        O::PutList { head, tail, destination } => vec![head, tail, destination, 0],
+        O::TestHeap { words, live } => vec![words, live],
+        O::TryBegin { y, handler } => vec![y, handler],
+        O::TryEnd { y } => vec![y],
+        O::LocalCall { label, arity } => vec![label, arity],
+        O::ExternalCall { coordinate, arity } => vec![coordinate, arity],
+        O::FunCall { register, arity } => vec![register, arity],
+        O::Scalar { inputs, destination, live, .. } => {
+            if offset == offset_of!(CanonicalRunHelpers, scalar_publish) {
+                vec![destination, live]
+            } else if offset == offset_of!(CanonicalRunHelpers, scalar_prepare) {
+                let mut words = [0u32; 3];
+                for (index, input) in inputs.into_iter().enumerate() {
+                    words[index] = match input {
+                        TransactionScalarInput::Register(Register::X(n)) => u32::from(n),
+                        TransactionScalarInput::Register(Register::Y(n)) => (1 << 31) | u32::from(n),
+                        TransactionScalarInput::Small(_) => { words[2] |= 1 << index; 0 }
+                    };
+                }
+                words.to_vec()
+            } else { return None; }
+        }
+        O::BeforeSource => return None,
+    };
+    Some(words.into_iter().map(|word| (u64::from(word), I32)).collect())
+}
+
+/// Reject memory accesses outside the bounded run exchange. This is an
+/// inventory check only; later proof must establish the use and ordering of
+/// every accepted access.
+pub(crate) fn audit_completed_memory(function: &Function) -> bool {
+    let Some(entry) = function.layout.entry_block() else { return false; };
+    let Some(&run) = function.dfg.block_params(entry).first() else { return false; };
+    let helper_start = offset_of!(CanonicalRunPrefix, helpers);
+    let helper_end = helper_start + core::mem::size_of::<CanonicalRunHelpers>();
+    let target = offset_of!(CanonicalRunPrefix, target);
+    for index in 0..function.dfg.num_insts() {
+        let Ok(index) = u32::try_from(index) else { return false; };
+        let inst = Inst::from_u32(index);
+        let opcode = function.dfg.insts[inst].opcode();
+        if !opcode.can_load() && !opcode.can_store() { continue; }
+        if function.layout.inst_block(inst).is_none()
+            || function.dfg.insts[inst].memflags_data(&function.dfg) != Some(cranelift_codegen::ir::MemFlagsData::new()) {
+            return false;
+        }
+        let (base, offset, ty, write) = match function.dfg.insts[inst] {
+            InstructionData::Load { opcode: Opcode::Load, arg, offset, .. } => {
+                let Some(&result) = function.dfg.inst_results(inst).first() else { return false; };
+                (arg, i32::from(offset), function.dfg.value_type(result), false)
+            }
+            InstructionData::Store { opcode: Opcode::Store, args, offset, .. } =>
+                (args[1], i32::from(offset), function.dfg.value_type(args[0]), true),
+            _ => return false,
+        };
+        if function.dfg.resolve_aliases(base) != function.dfg.resolve_aliases(run) || offset < 0 { return false; }
+        let offset = offset as usize;
+        let permitted = if write {
+            (ty == I32 && [offset_of!(CanonicalRunPrefix, source_ordinal), offset_of!(CanonicalRunPrefix, source_ip), offset_of!(CanonicalRunPrefix, paid_phase)].contains(&offset))
+                || (ty == I64 && [offset_of!(CanonicalRunPrefix, scalar_inputs), offset_of!(CanonicalRunPrefix, scalar_inputs) + 8, offset_of!(CanonicalRunPrefix, scalar_result)].contains(&offset))
+        } else {
+            (ty == I64 && ((helper_start..helper_end).contains(&offset) && (offset - helper_start) % 8 == 0
+                || [target + offset_of!(CanonicalTargetView, entry), target + offset_of!(CanonicalTargetView, code), offset_of!(CanonicalRunPrefix, scalar_inputs), offset_of!(CanonicalRunPrefix, scalar_inputs) + 8].contains(&offset)))
+                || (ty == I32 && [target + offset_of!(CanonicalTargetView, ordinal), offset_of!(CanonicalRunPrefix, predicate)].contains(&offset))
+        };
+        if !permitted { return false; }
+    }
+    true
+}
+
+/// Inventory every call, including detached and unreachable instructions.
+/// A `true` result is necessary but explicitly insufficient for admission.
+pub(crate) fn audit_completed_calls(function: &Function, sources: &[CanonicalRunSource]) -> bool {
+    let Some(entry) = function.layout.entry_block() else { return false; };
+    let params = function.dfg.block_params(entry);
+    if function.signature.call_conv != CallConv::SystemV
+        || function.signature.params != [AbiParam::new(I64), AbiParam::new(I64), AbiParam::new(I32)]
+        || function.signature.returns != [AbiParam::new(I32)] || params.len() != 3 {
+        return false;
+    }
+    let run = params[0];
+    let code = params[1];
+    for index in 0..function.dfg.num_insts() {
+        let Ok(index) = u32::try_from(index) else { return false; };
+        let inst = Inst::from_u32(index);
+        let opcode = function.dfg.insts[inst].opcode();
+        if !opcode.is_call() { continue; }
+        if function.layout.inst_block(inst).is_none() { return false; }
+        let InstructionData::CallIndirect { opcode: Opcode::CallIndirect, sig_ref, .. } = function.dfg.insts[inst] else { return false; };
+        let sig = &function.dfg.signatures[sig_ref];
+        if sig.call_conv != CallConv::SystemV || sig.returns != [AbiParam::new(I32)] { return false; }
+        let args = function.dfg.inst_args(inst);
+        if args.len() < 4 || function.dfg.resolve_aliases(args[1]) != function.dfg.resolve_aliases(run) { return false; }
+        let target_base = offset_of!(CanonicalRunPrefix, target);
+        if load_from(function, args[0], run, target_base + offset_of!(CanonicalTargetView, entry)) {
+            if sig.params != [AbiParam::new(I64), AbiParam::new(I64), AbiParam::new(I32)]
+                || args.len() != 4
+                || !load_from(function, args[2], run, target_base + offset_of!(CanonicalTargetView, code))
+                || !load_from(function, args[3], run, target_base + offset_of!(CanonicalTargetView, ordinal)) {
+                return false;
+            }
+            continue;
+        }
+        if function.dfg.resolve_aliases(args[2]) != function.dfg.resolve_aliases(code) { return false; }
+        let Some(ordinal) = constant(function, args[3]).and_then(|value| usize::try_from(value).ok()) else { return false; };
+        let Some(source) = sources.get(ordinal).filter(|source| source.ordinal as usize == ordinal) else { return false; };
+        let Some(offset) = helper_offsets(source.operation).iter().copied().find(|offset|
+            load_from(function, args[0], run, offset_of!(CanonicalRunPrefix, helpers) + offset) else { return false; };
+        let Some(operands) = helper_operands(source.operation, offset) else { return false; };
+        if args.len() != 4 + operands.len()
+            || sig.params.len() != 3 + operands.len()
+            || sig.params[..3] != [AbiParam::new(I64), AbiParam::new(I64), AbiParam::new(I32)] {
+            return false;
+        }
+        for (index, (value, ty)) in operands.into_iter().enumerate() {
+            if sig.params[3 + index] != AbiParam::new(ty)
+                || constant(function, args[4 + index]) != Some(value) {
+                return false;
+            }
+        }
+    }
+    true
+}
