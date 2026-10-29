@@ -1188,11 +1188,11 @@ impl QualifiedCanonicalRunEntry<'_> {
 
 #[cfg(feature = "canonical-run-jit")]
 impl TextArtifact {
-    pub(super) fn qualify_canonical_run_extent(
+    pub(super) fn qualified_canonical_run_entry(
         &self,
         plan: &dreamvm_native_statepoint::TransactionPlan,
         sources: &[crate::execution_word_lowering::canonical_run_control::CanonicalRunSource],
-    ) -> Option<std::ops::Range<usize>> {
+    ) -> Option<QualifiedCanonicalRunEntry<'_>> {
         use dreamvm_native_code::{NativeFunctionIdentity, NativeFunctionRole, PersistentArtifactKey};
         if self.descriptor.product() != NativeExecutionProduct::CanonicalRunAbi36
             || self.canonical_run_commitment.as_ref().is_none_or(|(key, _)| *key != text_artifact_digest(self)) { return None; }
@@ -1208,12 +1208,7 @@ impl TextArtifact {
         let length = usize::try_from(definition.code_size()).ok()?;
         if length == 0 { return None; }
         let range = start..start.checked_add(length)?;
-        self.text.bytes().get(range.clone())?;
-        Some(range)
-    }
-
-    pub(super) fn canonical_run_entry(&self, extent: std::ops::Range<usize>) -> Option<QualifiedCanonicalRunEntry<'_>> {
-        self.text.bytes().get(extent).map(QualifiedCanonicalRunEntry)
+        self.text.bytes().get(range).map(QualifiedCanonicalRunEntry)
     }
 }
 
