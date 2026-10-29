@@ -336,8 +336,13 @@ pub(crate) fn audit_helper_outcomes(function: &Function, sources: &[CanonicalRun
             if constant(function, args[1]) != Some(0)
                 || !load_from(function, args[0], run, offset_of!(CanonicalRunPrefix, predicate))
                 || definition(function, args[0]).and_then(|inst| function.layout.inst_block(inst)) != Some(success)
-                || !source.successor.is_some_and(|next| starts_source(function, blocks[0].block(&function.dfg.value_lists), run, next))
-                || !source.failure.is_some_and(|next| starts_source(function, blocks[1].block(&function.dfg.value_lists), run, next)) { return false; }
+                || !source.successor.is_some_and(|next| starts_source(function, blocks[0].block(&function.dfg.value_lists), run, next)) { return false; }
+            let failure = blocks[1].block(&function.dfg.value_lists);
+            match source.failure {
+                Some(next) if starts_source(function, failure, run, next) => {}
+                None if constant_return(function, failure, CanonicalRunOutcome::Handoff) => {}
+                _ => return false,
+            }
         } else if matches!(source.operation, CanonicalRunOperation::SelectVal { .. }) {
             let mut current = success;
             for &(case, target) in &source.select_targets {

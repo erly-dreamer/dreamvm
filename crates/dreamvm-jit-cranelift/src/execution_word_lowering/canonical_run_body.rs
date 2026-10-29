@@ -294,8 +294,7 @@ pub(crate) fn lower_canonical_run(
         let successor = source.successor.and_then(|next| blocks.get(next as usize).copied());
         let failure = source.failure.and_then(|next| blocks.get(next as usize).copied());
         let is_select = matches!(source.operation, CanonicalRunOperation::SelectVal { .. });
-        let branch_valid = (!matches!(source.operation, CanonicalRunOperation::TaggedTuple { .. } | CanonicalRunOperation::IsEqExact { .. } | CanonicalRunOperation::LoopRec { .. } | CanonicalRunOperation::IsInteger { .. } | CanonicalRunOperation::IsNil { .. } | CanonicalRunOperation::IsGe { .. }) || failure.is_some())
-            && (!is_select || source.select_targets.iter().all(|&(_, target)| blocks.get(target as usize).is_some()));
+        let branch_valid = !is_select || source.select_targets.iter().all(|&(_, target)| blocks.get(target as usize).is_some());
         if let Some((offset, operands, mask)) = selected_leaf.filter(|_| (source.debit == 0 || (source.debit == 1 && matches!(source.operation, CanonicalRunOperation::Send))) && (successor.is_some() || is_select) && branch_valid) {
             let pointer_offset = offset_of!(CanonicalRunPrefix, helpers) + offset;
             let helper = builder.ins().load(I64, MemFlagsData::new(), run, pointer_offset as i32);
@@ -332,7 +331,13 @@ pub(crate) fn lower_canonical_run(
             } else if matches!(source.operation, CanonicalRunOperation::TaggedTuple { .. } | CanonicalRunOperation::IsEqExact { .. } | CanonicalRunOperation::LoopRec { .. } | CanonicalRunOperation::IsInteger { .. } | CanonicalRunOperation::IsNil { .. } | CanonicalRunOperation::IsGe { .. }) {
                 let predicate = builder.ins().load(I32, MemFlagsData::new(), run, offset_of!(CanonicalRunPrefix, predicate) as i32);
                 let pass = builder.ins().icmp_imm(IntCC::NotEqual, predicate, 0);
-                builder.ins().brif(pass, successor.expect("checked above"), &[], failure.expect("checked above"), &[]);
+                let failed = failure.unwrap_or_else(|| builder.create_block());
+                builder.ins().brif(pass, successor.expect("checked above"), &[], failed, &[]);
+                if failure.is_none() {
+                    builder.switch_to_block(failed);
+                    let handoff = builder.ins().iconst(I32, CanonicalRunOutcome::Handoff as i64);
+                    builder.ins().return_(&[handoff]);
+                }
             } else {
                 builder.ins().jump(successor.expect("checked above"), &[]);
             }

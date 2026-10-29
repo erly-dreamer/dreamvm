@@ -281,6 +281,34 @@ mod tests {
             core::mem::offset_of!(CanonicalRunHelpers, local_tail_prepare)] {
             assert!(helper_offsets.contains(&((base + offset) as i32)), "missing child helper at {offset}");
         }
+        // The failing function-clause edge is outside this function's source
+        // directory. Once the guard executes it must hand off, not replay.
+        use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
+        let mut failed_guard = lower_canonical_run(&mut child_object, &prepared.sources);
+        let integer_offset = (base + core::mem::offset_of!(CanonicalRunHelpers, is_integer)) as i32;
+        let guard = failed_guard.context.func.layout.blocks().flat_map(|block| failed_guard.context.func.layout.block_insts(block))
+            .find(|&inst| {
+                let function = &failed_guard.context.func;
+                if function.dfg.insts[inst].opcode() != Opcode::CallIndirect { return false; }
+                let Some(&callee) = function.dfg.inst_args(inst).first() else { return false; };
+                let ValueDef::Result(load, _) = function.dfg.value_def(callee) else { return false; };
+                matches!(function.dfg.insts[load], InstructionData::Load { offset, .. } if i32::from(offset) == integer_offset)
+            }).expect("real integer guard");
+        let source_block = failed_guard.context.func.layout.inst_block(guard).expect("guard source block");
+        let branch = failed_guard.context.func.layout.last_inst(source_block).expect("guard outcome branch");
+        let InstructionData::Brif { blocks, .. } = &failed_guard.context.func.dfg.insts[branch] else { panic!("guard outcome") };
+        let success = blocks[0].block(&failed_guard.context.func.dfg.value_lists);
+        let branch = failed_guard.context.func.layout.last_inst(success).expect("predicate branch");
+        let InstructionData::Brif { blocks, .. } = &failed_guard.context.func.dfg.insts[branch] else { panic!("predicate branch") };
+        let failure = blocks[1].block(&failed_guard.context.func.dfg.value_lists);
+        let ret = failed_guard.context.func.layout.last_inst(failure).expect("committed failure return");
+        let status = failed_guard.context.func.dfg.inst_args(ret)[0];
+        let ValueDef::Result(status_inst, _) = failed_guard.context.func.dfg.value_def(status) else { panic!("constant status") };
+        let InstructionData::UnaryImm { imm, .. } = &mut failed_guard.context.func.dfg.insts[status_inst] else { panic!("constant status") };
+        *imm = (dreamvm_native_code::CanonicalRunOutcome::BeforeSource as i64).into();
+        let expected = source_fingerprint(&prepared.plan, &prepared.sources);
+        assert!(verify_completed_canonical_run(&failed_guard.context.func, &prepared.verification_plan, &prepared.verification_sources, expected).is_none(),
+            "a committed guard failure cannot resume before its source");
         let loop_head = module.functions.iter().find(|function| function.arity == 2
             && module.atom(function.name).is_some_and(|name| name.as_str() == "child_loop"))
             .expect("real linked child loop");
