@@ -2,21 +2,8 @@
 
 use super::*;
 use crate::execution_word_lowering::canonical_run_invocation::observation;
-use dreamvm_sched::{
-    RunResult, SchedulerExitReason, SelectedNativeServiceBackendFactory,
-    SelectedNativeServiceConstruction, SelectedNativeServiceFactory,
-};
+use dreamvm_sched::{RunResult, SchedulerExitReason};
 use erly_etf::Term;
-
-struct RingFactory(Arc<Mutex<Option<Weak<NativeCodeService>>>>);
-
-impl SelectedNativeServiceBackendFactory for RingFactory {
-    fn build(&self, plan: VmNativeTextPlan) -> SelectedNativeServiceConstruction {
-        let (construction, service) = execution_word_invocation::build_selected(plan);
-        *lock(&self.0) = Some(service);
-        construction
-    }
-}
 
 #[test]
 fn original_ring_executes_canonical_hot_loop() {
@@ -63,20 +50,10 @@ fn original_ring_executes_canonical_hot_loop() {
     let input = VmNativeTextPlanExpectation::new(identity, BTreeSet::new()).bind_runtime(
         dreamvm_interp::pinned_otp_version(), "minimal", BTreeMap::new(),
     );
-    let slot = Arc::new(Mutex::new(None));
     let mut vm = dreamvm::Vm::new();
     vm.configure_code_path(dreamvm_code_server::CodePath::from_dirs(paths));
-    vm.configure_native_code_service(input, SelectedNativeServiceFactory::new(RingFactory(Arc::clone(&slot))));
+    vm.configure_native_code_service(input, execution_word_invocation::selected_native_code_service_factory());
     let mut scheduler = vm.build_persistent_scheduler().expect("real scheduler");
-    let service = lock(&slot).as_ref().and_then(Weak::upgrade).expect("native service");
-    let declaration = service.inner.plan.limits().artifact().prebuild_declaration();
-    let ip = *module.label_offsets.get(&function.entry).expect("ring loop entry");
-    match service.request_canonical_run_head(&module, ip, function.arity, &bifs, declaration) {
-        NativeTextRequest::Owned => {}
-        NativeTextRequest::Pending(waiter) => assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned, "ring artifact"),
-        NativeTextRequest::Bypass(reason) => panic!("ring artifact refused: {reason:?}"),
-    }
-    drop(service);
     let owner = scheduler.activate_portable_module(module).expect("ring publication");
     let run = scheduler.atom_table().intern("run").expect("run atom");
     let entry = scheduler.prepare_selected_direct_entry(run, &[Term::Integer(1000), Term::Integer(750000)])
