@@ -12195,14 +12195,6 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
         self.read().is_current_pid(pid)
     }
 
-    /// Read the exact current seat and its pending local work before a native
-    /// budget refill. The selected scheduler remains responsible for its
-    /// separate clock, I/O, timer-delivery, and external-work predicates.
-    #[cfg(feature = "beam")]
-    pub(crate) fn native_quiet_ready(&self, key: &dreamvm_process::LocalPidKey) -> bool {
-        self.read().native_quiet_ready(key)
-    }
-
     fn address_by_pid(&self, pid: &Pid) -> Result<Option<ResidentAddress>, ResidentSeatError> {
         // A prepared terminal still occupies its indexed seat after live route
         // withdrawal. Qualify its original close authority before observing

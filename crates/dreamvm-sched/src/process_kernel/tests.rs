@@ -6884,13 +6884,22 @@ fn the_lease_callback_context_answers_process_aware_operations() {
             );
             assert_eq!(current_matches, Some(true));
 
+            let (state, process, metadata, disposition, pending) = context.split_current();
+            let lender =
+                CurrentResident::new(&current, &current_key, state.identity_domain(), process);
+            let mut split = ResidentCallbackContext {
+                state,
+                residents: ResidentAccess::Split {
+                    metadata,
+                    current: &lender,
+                },
+                current_disposition: disposition,
+                pending_selected_timer_delivery: pending,
+            };
             ResidentOps::with_callbacks(
-                &mut context,
+                &mut split,
                 &ResidentCallbackContext::CALLBACKS,
-                Some(dreamvm_process::CurrentResident::new(
-                    &current,
-                    &current_key,
-                )),
+                Some(&lender),
                 |ops| {
                     assert_eq!(ops.process_limit(), 64);
                     assert!(ops.is_alive(&current));
@@ -9952,53 +9961,56 @@ fn taskless_drain_delivers_priority_exit_and_down_to_the_prefix() {
         "both original priority signal folds settle"
     );
 
-    let take_message = |kernel: &mut ProcessKernel| {
-        // A native take retains its original candidate across bounded
-        // detach admission. Each retry restores the same resident lease.
-        let mut work_performed = 0;
-        for attempt in 0..64 {
-            let key = LocalPidKey::validated(kernel.state.identity_domain(), &host).unwrap();
-            let state = &mut kernel.state;
-            let mut lease = kernel.residents.lease_pid(&host).unwrap().unwrap();
-            let mut detach_retirement = None;
-            let taken = lease.with_exact_resident(|resident, mut heap_scope| {
+    let take_message =
+        |kernel: &mut ProcessKernel| {
+            // A native take retains its original candidate across bounded
+            // detach admission. Each retry restores the same resident lease.
+            let mut work_performed = 0;
+            for attempt in 0..64 {
+                let key = LocalPidKey::validated(kernel.state.identity_domain(), &host).unwrap();
+                let state = &mut kernel.state;
+                let mut lease = kernel.residents.lease_pid(&host).unwrap().unwrap();
+                let mut detach_retirement = None;
+                let taken = lease.with_exact_resident(|resident, mut heap_scope| {
+                let (process, metadata) = resident.split();
+                let lender = CurrentResident::new(&host, &key, state.identity_domain(), process);
                 let terms = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
                 let mut context = ResidentCallbackContext {
                     state,
-                    residents: ResidentAccess::Current(resident),
+                    residents: ResidentAccess::Split { metadata, current: &lender },
                     current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                     pending_selected_timer_delivery: None,
                 };
                 ResidentOps::with_callbacks_with_current_heap_and_native_mailbox_detach_retirement(
                     &mut context,
                     &ResidentCallbackContext::CALLBACKS,
-                    CurrentResident::new(&host, &key),
+                    &lender,
                     &terms,
                     &mut detach_retirement,
                     |ops| ops.take_native_mailbox_message_owned(&host),
                 )
             });
-            lease.finish_parked();
-            if let Some(retirement) = detach_retirement {
-                retirement.retire().unwrap();
-            }
-            work_performed += taken.work_performed;
-            match taken.result {
-                Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending) if attempt < 63 => {
+                lease.finish_parked();
+                if let Some(retirement) = detach_retirement {
+                    retirement.retire().unwrap();
                 }
-                result => {
-                    if result.as_ref().is_ok_and(Option::is_some) {
-                        assert!(work_performed > 0, "native detach work reaches its caller");
+                work_performed += taken.work_performed;
+                match taken.result {
+                    Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending)
+                        if attempt < 63 => {}
+                    result => {
+                        if result.as_ref().is_ok_and(Option::is_some) {
+                            assert!(work_performed > 0, "native detach work reaches its caller");
+                        }
+                        return result.unwrap().map(|(message, token)| {
+                            drop(token);
+                            message
+                        });
                     }
-                    return result.unwrap().map(|(message, token)| {
-                        drop(token);
-                        message
-                    });
                 }
             }
-        }
-        unreachable!("the final bounded take returns its original outcome")
-    };
+            unreachable!("the final bounded take returns its original outcome")
+        };
     for (tag, reason_field, reason) in [("EXIT", 2, 7), ("DOWN", 4, 8)] {
         let message = take_message(&mut kernel).expect("priority delivery arrives first");
         let root = dreamvm_term::OwnedTermRolePath::root();
@@ -10743,16 +10755,21 @@ fn demonitor_discards_a_down_signal_already_waiting_to_be_folded() {
         let state = &mut kernel.state;
         let mut lease = kernel.residents.lease_pid(&observer).unwrap().unwrap();
         lease.with_exact_resident(|resident, _heap| {
+            let (process, metadata) = resident.split();
+            let lender = CurrentResident::new(&observer, &key, state.identity_domain(), process);
             let mut context = ResidentCallbackContext {
                 state,
-                residents: ResidentAccess::Current(resident),
+                residents: ResidentAccess::Split {
+                    metadata,
+                    current: &lender,
+                },
                 current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                 pending_selected_timer_delivery: None,
             };
             ResidentOps::with_callbacks(
                 &mut context,
                 &ResidentCallbackContext::CALLBACKS,
-                Some(CurrentResident::new(&observer, &key)),
+                Some(&lender),
                 |ops| {
                     assert!(ops.has_exact_current_delivered_monitor_down(&reference));
                     assert!(!ops.remove_exact_current_delivered_monitor_down(&wrong_reference));
@@ -10953,17 +10970,22 @@ fn take_native_fixture_message(kernel: &mut ProcessKernel, pid: &DreamPid) -> Op
         let mut lease = kernel.residents.lease_pid(pid).unwrap().unwrap();
         let mut detach_retirement = None;
         let taken = lease.with_exact_resident(|resident, mut heap_scope| {
+            let (process, metadata) = resident.split();
+            let lender = CurrentResident::new(pid, &key, state.identity_domain(), process);
             let terms = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
             let mut context = ResidentCallbackContext {
                 state,
-                residents: ResidentAccess::Current(resident),
+                residents: ResidentAccess::Split {
+                    metadata,
+                    current: &lender,
+                },
                 current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                 pending_selected_timer_delivery: None,
             };
             ResidentOps::with_callbacks_with_current_heap_and_native_mailbox_detach_retirement(
                 &mut context,
                 &ResidentCallbackContext::CALLBACKS,
-                CurrentResident::new(pid, &key),
+                &lender,
                 &terms,
                 &mut detach_retirement,
                 |ops| ops.take_native_mailbox_message_owned(pid),

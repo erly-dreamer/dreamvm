@@ -111,7 +111,7 @@ impl dreamvm_resources::inet_control::SelectedPausedInetControlSource for Forwar
     }
 }
 
-fn fixture_process() -> (Process, ProcessHeap, ProcessTable) {
+pub(super) fn fixture_process() -> (Process, ProcessHeap, ProcessTable) {
     let table = ProcessTable::new(Arc::new(AtomTable::default()));
     let identity_domain = table.identity_domain().clone();
     let pid = identity_domain.mint_pid(71, 0).expect("fixture pid");
@@ -605,22 +605,26 @@ fn selected_mailbox_await_admission_refusal_returns_the_exact_recipe() {
 
 #[test]
 fn selected_exact_current_mailbox_observations_follow_the_binding() {
-    let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
-    let current = table
-        .reserve_direct_process(SpawnOpts::default())
-        .expect("current resident reservation")
-        .publish(&mut table);
-    let peer = table
-        .reserve_direct_process(SpawnOpts::default())
-        .expect("peer resident reservation")
-        .publish(&mut table);
+    let (mut process, _heap, mut table) = fixture_process();
+    let current = process.pid.clone();
+    let domain = table.identity_domain().clone();
+    let peer = domain
+        .mint_pid(current.id() + 1, current.serial())
+        .expect("peer pid");
+    let (mut peer_process, _peer_heap) = Process::new_in_term_domain(
+        domain.clone(),
+        peer.clone(),
+        SpawnOpts::default(),
+        table.term_domain_lease(),
+    )
+    .expect("peer process")
+    .into_parts();
     let current_key = table.local_pid_key(&current).expect("current resident key");
     let payload = dreamvm_term::execution_word_proof()
         .small(17)
         .expect("fixture payload");
-    let process = table.get_mut(&current).expect("current resident");
     publish_message(
-        process,
+        &mut process,
         payload,
         None,
         InboxMessageTokenPurpose::Preserve,
@@ -628,26 +632,18 @@ fn selected_exact_current_mailbox_observations_follow_the_binding() {
     );
     process.push_signal(Signal::link(peer.clone()));
 
+    let lender = CurrentResident::new(&current, &current_key, &domain, &mut process);
     let callbacks = super::tests::table_callbacks();
-    ResidentOps::with_callbacks(
-        &mut table,
-        &callbacks,
-        Some(CurrentResident::new(&current, &current_key)),
-        |ops| {
-            assert!(ops.exact_current_has_pending_signal());
-            assert!(ops.exact_current_has_unscanned_message());
-        },
-    );
+    ResidentOps::with_callbacks(&mut table, &callbacks, Some(&lender), |ops| {
+        assert!(ops.exact_current_has_pending_signal());
+        assert!(ops.exact_current_has_unscanned_message());
+    });
     let peer_key = table.local_pid_key(&peer).expect("peer resident key");
-    ResidentOps::with_callbacks(
-        &mut table,
-        &callbacks,
-        Some(CurrentResident::new(&peer, &peer_key)),
-        |ops| {
-            assert!(!ops.exact_current_has_pending_signal());
-            assert!(!ops.exact_current_has_unscanned_message());
-        },
-    );
+    let peer_lender = CurrentResident::new(&peer, &peer_key, &domain, &mut peer_process);
+    ResidentOps::with_callbacks(&mut table, &callbacks, Some(&peer_lender), |ops| {
+        assert!(!ops.exact_current_has_pending_signal());
+        assert!(!ops.exact_current_has_unscanned_message());
+    });
     ResidentOps::with_callbacks(&mut table, &callbacks, None, |ops| {
         assert!(!ops.exact_current_has_pending_signal());
         assert!(!ops.exact_current_has_unscanned_message());
@@ -1352,12 +1348,10 @@ fn prepare_fiber_receive_any(
 
 #[test]
 fn borrowed_tokenless_receive_preserves_timed_miss_and_consumes_exact_candidate() {
-    let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
-    let pid = table
-        .reserve_direct_process(SpawnOpts::default())
-        .expect("current receive reservation")
-        .publish(&mut table);
+    let (mut process, _heap, mut table) = fixture_process();
+    let pid = process.pid.clone();
     let key = table.local_pid_key(&pid).expect("current receive key");
+    let domain = table.identity_domain().clone();
     let timer = table
         .identity_domain()
         .mint_ref([97, 0, 0])
@@ -1365,9 +1359,8 @@ fn borrowed_tokenless_receive_preserves_timed_miss_and_consumes_exact_candidate(
     let payload = dreamvm_term::execution_word_proof()
         .small(94)
         .expect("original payload");
-    let process = table.get_mut(&pid).expect("current receive resident");
     publish_message(
-        process,
+        &mut process,
         payload,
         None,
         InboxMessageTokenPurpose::Reset,
@@ -1384,30 +1377,23 @@ fn borrowed_tokenless_receive_preserves_timed_miss_and_consumes_exact_candidate(
     process.receive_timer = Some(timer.clone());
     let roots = process.inbox.resident_root_counts();
     let callbacks = super::tests::table_callbacks();
-    ResidentOps::with_callbacks(
-        &mut table,
-        &callbacks,
-        Some(CurrentResident::new(&pid, &key)),
-        |ops| {
+    {
+        let lender = CurrentResident::new(&pid, &key, &domain, &mut process);
+        ResidentOps::with_callbacks(&mut table, &callbacks, Some(&lender), |ops| {
             assert!(!ops.try_remove_tokenless_current_receive(&candidate));
-        },
-    );
-    let process = table.get_mut(&pid).expect("retained receive resident");
+        });
+    }
     assert_eq!(process.receive_timer.as_ref(), Some(&timer));
     assert_eq!(process.inbox.resident_root_counts(), roots);
     // The timer's existing owning path remains responsible for cancellation.
     assert_eq!(process.take_armed_receive_timer(), Some(timer));
-    ResidentOps::with_callbacks(
-        &mut table,
-        &callbacks,
-        Some(CurrentResident::new(&pid, &key)),
-        |ops| {
-            assert!(ops.try_remove_tokenless_current_receive(&candidate));
-            assert!(!ops.try_remove_tokenless_current_receive(&candidate));
-        },
-    );
+    let lender = CurrentResident::new(&pid, &key, &domain, &mut process);
+    ResidentOps::with_callbacks(&mut table, &callbacks, Some(&lender), |ops| {
+        assert!(ops.try_remove_tokenless_current_receive(&candidate));
+        assert!(!ops.try_remove_tokenless_current_receive(&candidate));
+    });
     assert_eq!(
-        table.get(&pid).unwrap().inbox.resident_root_counts(),
+        lender.with_process(|process| process.inbox.resident_root_counts()),
         (0, 0)
     );
 }
@@ -2782,39 +2768,31 @@ fn selected_native_receive_detach_rejection_preserves_both_message_lanes() {
 
 #[test]
 fn selected_native_receive_rejects_foreign_pid_before_heap_authority() {
-    let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
-    let pid = table
-        .reserve_direct_process(SpawnOpts::default())
-        .expect("current resident reservation")
-        .publish(&mut table);
+    let (mut process, _heap, mut table) = fixture_process();
+    let pid = process.pid.clone();
     let key = table.local_pid_key(&pid).expect("current resident key");
+    let domain = table.identity_domain().clone();
     let foreign = VmIdentityDomain::new()
         .mint_pid(pid.id(), pid.serial())
         .expect("same-number foreign pid");
     let callbacks = super::tests::table_callbacks();
-    ResidentOps::with_callbacks(
-        &mut table,
-        &callbacks,
-        Some(CurrentResident::new(&pid, &key)),
-        |ops| {
-            assert!(
-                ops.take_native_mailbox_message_owned(&foreign)
-                    .result
-                    .expect("foreign identity rejection is not a storage failure")
-                    .is_none()
-            );
-        },
-    );
+    let lender = CurrentResident::new(&pid, &key, &domain, &mut process);
+    ResidentOps::with_callbacks(&mut table, &callbacks, Some(&lender), |ops| {
+        assert!(
+            ops.take_native_mailbox_message_owned(&foreign)
+                .result
+                .expect("foreign identity rejection is not a storage failure")
+                .is_none()
+        );
+    });
 }
 
 #[test]
 fn selected_exact_current_monitor_down_terminal_uses_only_scalar_identity() {
-    let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
-    let pid = table
-        .reserve_direct_process(SpawnOpts::default())
-        .expect("current resident reservation")
-        .publish(&mut table);
+    let (mut process, _heap, mut table) = fixture_process();
+    let pid = process.pid.clone();
     let key = table.local_pid_key(&pid).expect("current resident key");
+    let domain = table.identity_domain().clone();
     let monitor_ref = table
         .identity_domain()
         .mint_ref([91, 0, 0])
@@ -2826,7 +2804,6 @@ fn selected_exact_current_monitor_down_terminal_uses_only_scalar_identity() {
     let payload = dreamvm_term::execution_word_proof()
         .small(93)
         .expect("fixture payload");
-    let process = table.get_mut(&pid).expect("current resident");
     let reservation = process
         .inbox
         .reserve_monitor_down_message_insertion(
@@ -2842,22 +2819,17 @@ fn selected_exact_current_monitor_down_terminal_uses_only_scalar_identity() {
     let before_removals = process.inbox.removals();
 
     let callbacks = super::tests::table_callbacks();
-    ResidentOps::with_callbacks(
-        &mut table,
-        &callbacks,
-        Some(CurrentResident::new(&pid, &key)),
-        |ops| {
-            assert!(ops.has_exact_current_delivered_monitor_down(&monitor_ref));
-            assert!(!ops.has_exact_current_delivered_monitor_down(&wrong_ref));
-            assert!(!ops.remove_exact_current_delivered_monitor_down(&wrong_ref));
-            assert!(ops.remove_exact_current_delivered_monitor_down(&monitor_ref));
-            assert!(!ops.has_exact_current_delivered_monitor_down(&monitor_ref));
-        },
-    );
+    let lender = CurrentResident::new(&pid, &key, &domain, &mut process);
+    ResidentOps::with_callbacks(&mut table, &callbacks, Some(&lender), |ops| {
+        assert!(ops.has_exact_current_delivered_monitor_down(&monitor_ref));
+        assert!(!ops.has_exact_current_delivered_monitor_down(&wrong_ref));
+        assert!(!ops.remove_exact_current_delivered_monitor_down(&wrong_ref));
+        assert!(ops.remove_exact_current_delivered_monitor_down(&monitor_ref));
+        assert!(!ops.has_exact_current_delivered_monitor_down(&monitor_ref));
+    });
 
-    let process = table
-        .get_mut(&pid)
-        .expect("current resident remains seated");
-    assert_eq!(process.inbox.removals(), before_removals.wrapping_add(1));
-    assert_eq!(process.inbox.resident_root_counts(), (0, 0));
+    lender.with_process(|process| {
+        assert_eq!(process.inbox.removals(), before_removals.wrapping_add(1));
+        assert_eq!(process.inbox.resident_root_counts(), (0, 0));
+    });
 }
