@@ -1119,7 +1119,7 @@ fn activate_test_module(
 }
 
 /// Make a test Pid.
-fn test_pid() -> Pid {
+pub(super) fn test_pid() -> Pid {
     dreamvm_term::VmIdentityDomain::new()
         .mint_pid(0, 0)
         .expect("test pid")
@@ -1143,7 +1143,7 @@ fn run(
     super::run(process, module.as_ref(), bif_table, proc_ctx)
 }
 
-fn test_dispatcher<'a, 'ctx, 'term_scope>(
+pub(super) fn test_dispatcher<'a, 'ctx, 'term_scope>(
     process: &'a mut ProcessImpl,
     module: &Arc<ActivatedExecutionModule>,
     bif_table: &'a BifTable,
@@ -1175,7 +1175,7 @@ fn dispatch_loop(
 // -----------------------------------------------------------------------
 
 /// Build a minimal DreamModule from an instruction list (no functions).
-fn minimal_module(instructions: Vec<Instruction>) -> Arc<ActivatedExecutionModule> {
+pub(super) fn minimal_module(instructions: Vec<Instruction>) -> Arc<ActivatedExecutionModule> {
     let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     for (i, instr) in instructions.iter().enumerate() {
         if let Instruction::Label { n } = instr {
@@ -1917,7 +1917,7 @@ fn stateless_cancellation_retires_callbacks_and_sources_after_scope() {
 }
 
 // Constructed state tests retain only canonical immediates before admission.
-fn test_process(pid: Pid) -> Process {
+pub(super) fn test_process(pid: Pid) -> Process {
     Process::new_with_nil(pid, dreamvm_term::execution_word_proof().nil())
 }
 

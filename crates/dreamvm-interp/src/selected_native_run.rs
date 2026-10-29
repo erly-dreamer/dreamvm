@@ -1238,3 +1238,29 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
     }
 
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispatcher_loan_restores_the_only_capability_after_unwind() {
+        let module = crate::tests::minimal_module(vec![Instruction::Return]);
+        let mut process = crate::tests::test_process(crate::tests::test_pid());
+        let bifs = BifTable::new();
+        let mut dispatcher = crate::tests::test_dispatcher(&mut process, &module, &bifs, None);
+        let mut seat = Some(&mut dispatcher);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut loan = DispatcherLoan::take(&mut seat).expect("the Dispatcher starts in its seat");
+            assert!(DispatcherLoan::take(&mut *loan.seat).is_none(), "a nested helper cannot take the same capability");
+            loan.dispatcher().process.ip = 17;
+            panic!("exercise unwind restoration");
+        }));
+        assert!(caught.is_err());
+        let mut next = DispatcherLoan::take(&mut seat).expect("unwind restored the Dispatcher");
+        assert_eq!(next.dispatcher().process.ip, 17);
+        next.dispatcher().process.ip = 0;
+        drop(next);
+        assert!(seat.is_some());
+    }
+}
