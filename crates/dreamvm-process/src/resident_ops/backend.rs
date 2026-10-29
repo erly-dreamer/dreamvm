@@ -4,52 +4,47 @@ use super::*;
 
 macro_rules! declare_resident_semantic_callbacks {
     (
-        shared { $($(#[$shared_meta:meta])* fn $shared:ident($($shared_arg:ident: $shared_ty:ty),*) -> $shared_ret:ty;)* }
-        mutable { $($(#[$mutable_meta:meta])* fn $mutable:ident($($mutable_arg:ident: $mutable_ty:ty),*) -> $mutable_ret:ty;)* }
+        shared { $($(#[$sm:meta])* fn $s:ident($($sa:ident: $st:ty),*) -> $sr:ty;)* }
+        shared_current { $($(#[$scm:meta])* fn $sc:ident($($sca:ident: $sct:ty),*) -> $scr:ty;)* }
+        mutable { $($(#[$mm:meta])* fn $m:ident($($ma:ident: $mt:ty),*) -> $mr:ty;)* }
+        mutable_current { $($(#[$mcm:meta])* fn $mc:ident($($mca:ident: $mct:ty),*) -> $mcr:ty;)* }
     ) => {
         /// Typed semantic callbacks supplied by a resident-store owner.
         #[doc(hidden)]
         pub struct ResidentSemanticCallbacks<C> {
-            $($(#[$shared_meta])* pub $shared: fn(&C $(, $shared_ty)*) -> $shared_ret,)*
-            $($(#[$mutable_meta])* pub $mutable: fn(&mut C $(, $mutable_ty)*) -> $mutable_ret,)*
+            $($(#[$sm])* pub $s: fn(&C $(, $st)*) -> $sr,)*
+            $($(#[$scm])* pub $sc: fn(&C, Option<&Process> $(, $sct)*) -> $scr,)*
+            $($(#[$mm])* pub $m: fn(&mut C $(, $mt)*) -> $mr,)*
+            $($(#[$mcm])* pub $mc: fn(&mut C, Option<&mut Process> $(, $mct)*) -> $mcr,)*
         }
-
         #[cfg(test)]
         impl ResidentSemanticCallbacks<ProcessTable> {
             pub(super) fn for_process_table_test() -> Self {
                 Self {
-                    $($(#[$shared_meta])* $shared: <ProcessTable as ResidentSemanticBackend>::$shared,)*
-                    $($(#[$mutable_meta])* $mutable: <ProcessTable as ResidentSemanticBackend>::$mutable,)*
+                    $($(#[$sm])* $s: <ProcessTable as ResidentSemanticBackend>::$s,)*
+                    $($(#[$scm])* $sc: <ProcessTable as ResidentSemanticBackend>::$sc,)*
+                    $($(#[$mm])* $m: <ProcessTable as ResidentSemanticBackend>::$m,)*
+                    $($(#[$mcm])* $mc: <ProcessTable as ResidentSemanticBackend>::$mc,)*
                 }
             }
         }
-
         pub(super) trait ResidentSemanticBackend {
-            $($(#[$shared_meta])* fn $shared(&self, $($shared_arg: $shared_ty),*) -> $shared_ret;)*
-            $($(#[$mutable_meta])* fn $mutable(&mut self, $($mutable_arg: $mutable_ty),*) -> $mutable_ret;)*
+            $($(#[$sm])* fn $s(&self, $($sa: $st),*) -> $sr;)*
+            $($(#[$scm])* fn $sc(&self, current: Option<&Process>, $($sca: $sct),*) -> $scr;)*
+            $($(#[$mm])* fn $m(&mut self, $($ma: $mt),*) -> $mr;)*
+            $($(#[$mcm])* fn $mc(&mut self, current: Option<&mut Process>, $($mca: $mct),*) -> $mcr;)*
         }
-
         impl<C> ResidentSemanticBackend for CallbackBackend<'_, '_, C> {
-            $(
-                $(#[$shared_meta])*
-                fn $shared(&self, $($shared_arg: $shared_ty),*) -> $shared_ret {
-                    (self.callbacks.semantics.$shared)(self.context $(, $shared_arg)*)
-                }
-            )*
-            $(
-                $(#[$mutable_meta])*
-                fn $mutable(&mut self, $($mutable_arg: $mutable_ty),*) -> $mutable_ret {
-                    (self.callbacks.semantics.$mutable)(self.context $(, $mutable_arg)*)
-                }
-            )*
+            $($(#[$sm])* fn $s(&self, $($sa: $st),*) -> $sr { (self.callbacks.semantics.$s)(self.context $(, $sa)*) })*
+            $($(#[$scm])* fn $sc(&self, current: Option<&Process>, $($sca: $sct),*) -> $scr { (self.callbacks.semantics.$sc)(self.context, current $(, $sca)*) })*
+            $($(#[$mm])* fn $m(&mut self, $($ma: $mt),*) -> $mr { (self.callbacks.semantics.$m)(self.context $(, $ma)*) })*
+            $($(#[$mcm])* fn $mc(&mut self, current: Option<&mut Process>, $($mca: $mct),*) -> $mcr { (self.callbacks.semantics.$mc)(self.context, current $(, $mca)*) })*
         }
     };
 }
 
 declare_resident_semantic_callbacks! {
     shared {
-        fn is_alive(pid: &Pid) -> bool;
-        fn is_alive_observed(pid: &Pid) -> bool;
         fn registered_name(pid: &Pid) -> Option<erly_symbols::Atom>;
         fn whereis_name(name: &AtomIndex) -> Option<RegName>;
         fn name_of_pid(pid: &Pid) -> Option<AtomIndex>;
@@ -64,16 +59,9 @@ declare_resident_semantic_callbacks! {
             state: DistSpawnCleanupState
         ) -> bool;
         fn inbox_directory_installed() -> bool;
-
-        fn resident_pids() -> Vec<Pid>;
-        fn resident_count() -> usize;
         fn process_limit() -> u32;
-        fn process_snapshots() -> Vec<crate::ProcessSnapshot>;
-        fn process_summary(pid: &Pid) -> Option<dreamvm_bif_traits::ProcessSummary>;
-        fn memory_stats() -> dreamvm_bif_traits::MemoryStats;
         fn live_set_handle() -> crate::SharedLiveSet;
         fn spawn_defaults() -> crate::SpawnDefaults;
-        fn process_heap_observation(pid: &Pid) -> Option<ProcessHeapObservation>;
         fn set_default_fullsweep_after(value: u32) -> u32;
         fn set_default_min_heap_size(value: usize) -> usize;
         fn set_default_min_bin_vheap_size(value: usize) -> usize;
@@ -84,27 +72,51 @@ declare_resident_semantic_callbacks! {
             error_logger: bool,
             include_shared_binaries: bool
         ) -> (usize, bool, bool, bool);
-        fn target_is_home_local(target: &Pid) -> bool;
         fn timer_is_sibling_owned(arming_home: usize) -> bool;
         fn has_due_timer() -> bool;
+    }
+    shared_current {
+        fn is_alive(pid: &Pid) -> bool;
+        fn is_alive_observed(pid: &Pid) -> bool;
+
+        fn resident_pids() -> Vec<Pid>;
+        fn resident_count() -> usize;
+        fn process_snapshots() -> Vec<crate::ProcessSnapshot>;
+        fn process_summary(pid: &Pid) -> Option<dreamvm_bif_traits::ProcessSummary>;
+        fn memory_stats() -> dreamvm_bif_traits::MemoryStats;
+        fn process_heap_observation(pid: &Pid) -> Option<ProcessHeapObservation>;
+        fn target_is_home_local(target: &Pid) -> bool;
         fn has_pending_trap_candidates() -> bool;
 
         fn has_pending_resident_actions() -> bool;
         fn slot_entry_prefix_needs_service() -> bool;
-
     }
     mutable {
         fn with_term_domain_lease(
             visit: &mut dyn for<'lease> FnMut(&'lease SchedulerTermLease)
         ) -> ();
-        fn register_name(name: AtomIndex, pid: Pid) -> Result<(), NameRegError>;
-        fn set_process_fullsweep_after(pid: &Pid, value: u32) -> Option<u32>;
-        fn set_process_min_bin_vheap_size(pid: &Pid, value: usize, vm_floor: usize) -> Option<usize>;
         fn register_port(name: AtomIndex, port: DreamPort) -> Result<(), NameRegError>;
         fn unregister_name(name: &AtomIndex) -> bool;
         fn insert_alias(alias: DreamRef, owner: Pid) -> bool;
         fn insert_priority_alias(alias: DreamRef, owner: Pid) -> bool;
         fn remove_alias(alias: &DreamRef) -> Option<Pid>;
+        fn queue_dist_spawn_request(request: PendingDistSpawnRequest) -> ();
+        fn subscribe_signal(pid: Pid, signal: &str) -> ();
+
+        fn access_native_timer(timer_ref: &DreamRef, cancel: bool) -> Option<u64>;
+
+        fn queue_dist_monitor(pending: PendingDistMonitor) -> ();
+        fn queue_dist_demonitor(pending: PendingDistDemonitor) -> ();
+        fn queue_dist_link(pending: PendingDistLink) -> ();
+        fn queue_dist_unlink(pending: PendingDistUnlink) -> ();
+        fn queue_dist_exit(pending: PendingDistExit) -> ();
+        fn queue_dist_relationship_noproc(pending: PendingDistRelationshipNoproc) -> ();
+        fn access_local_timer(timer_ref: &DreamRef, now: u64, cancel: bool) -> Option<u64>;
+    }
+    mutable_current {
+        fn register_name(name: AtomIndex, pid: Pid) -> Result<(), NameRegError>;
+        fn set_process_fullsweep_after(pid: &Pid, value: u32) -> Option<u32>;
+        fn set_process_min_bin_vheap_size(pid: &Pid, value: usize, vm_floor: usize) -> Option<usize>;
 
         fn publish_runtime_mailbox(pid: &Pid, reservation: FreshPidReservation) -> bool;
 
@@ -128,7 +140,6 @@ declare_resident_semantic_callbacks! {
             requester: &Pid,
             request_ref: &DreamRef
         ) -> Option<DistSpawnReplyState>;
-        fn queue_dist_spawn_request(request: PendingDistSpawnRequest) -> ();
 
         fn admit_next_selected_introspect(
             pid: &Pid
@@ -160,24 +171,12 @@ declare_resident_semantic_callbacks! {
         // The caller interprets this opaque admission refusal at its selected boundary.
         #[allow(clippy::result_unit_err)]
         fn publish_hard_purge_kills(residents: &[Pid]) -> Result<bool, ()>;
-        fn subscribe_signal(pid: Pid, signal: &str) -> ();
-
-        fn access_native_timer(timer_ref: &DreamRef, cancel: bool) -> Option<u64>;
 
         fn cancel_receive_timer_ref(timer_ref: &DreamRef) -> ();
         fn arm_pending_self_signal_drain() -> ();
         fn begin_current_private_signal_drain(key: &LocalPidKey, pending: bool) -> bool;
         fn begin_current_inbox_fetch(key: &LocalPidKey, kind: ResidentInboxFetchKind) -> ResidentInboxFetchStep;
         fn acknowledge_current_inbox_fetch(kind: ResidentInboxFetchKind) -> bool;
-
-        fn queue_dist_monitor(pending: PendingDistMonitor) -> ();
-        fn queue_dist_demonitor(pending: PendingDistDemonitor) -> ();
-        fn queue_dist_link(pending: PendingDistLink) -> ();
-        fn queue_dist_unlink(pending: PendingDistUnlink) -> ();
-        fn queue_dist_exit(pending: PendingDistExit) -> ();
-        fn queue_dist_relationship_noproc(pending: PendingDistRelationshipNoproc) -> ();
-        fn access_local_timer(timer_ref: &DreamRef, now: u64, cancel: bool) -> Option<u64>;
-
     }
 }
 
@@ -191,9 +190,9 @@ declare_resident_semantic_callbacks! {
 pub struct ResidentCallbacks<C> {
     pub(super) visit_process: VisitProcess<C>,
     pub(super) visit_process_mut: VisitProcessMut<C>,
-    pub(super) matches_current_lender: for<'owner> fn(&C, &CurrentResident<'owner>) -> bool,
+    pub(super) matches_current_process: fn(&C, &Process) -> bool,
     native_quiet_ready:
-        fn(&C, &LocalPidKey, u64, usize, dreamvm_gc::ProcessHeapObservation) -> bool,
+        fn(&C, &Process, &LocalPidKey, u64, usize, dreamvm_gc::ProcessHeapObservation) -> bool,
     identity_domain: IdentityDomain<C>,
     atom_table: AtomTable<C>,
     atom_table_handle: fn(&C) -> Arc<dreamvm_atom_table::AtomTable>,
@@ -222,9 +221,10 @@ impl<C> ResidentCallbacks<C> {
     pub const fn new(
         visit_process: VisitProcess<C>,
         visit_process_mut: VisitProcessMut<C>,
-        matches_current_lender: for<'owner> fn(&C, &CurrentResident<'owner>) -> bool,
+        matches_current_process: fn(&C, &Process) -> bool,
         native_quiet_ready: fn(
             &C,
+            &Process,
             &LocalPidKey,
             u64,
             usize,
@@ -241,7 +241,7 @@ impl<C> ResidentCallbacks<C> {
         Self {
             visit_process,
             visit_process_mut,
-            matches_current_lender,
+            matches_current_process,
             native_quiet_ready,
             identity_domain,
             atom_table,
@@ -343,6 +343,7 @@ pub trait FittingOwnerLocalEffects<C> {
     fn consume(
         &mut self,
         context: &mut C,
+        current: &mut Process,
         source: &mut dreamvm_gc::ProcessTermScope<'_>,
         sender: &Pid,
         effect: FittingOwnerLocalEffect<'_>,
@@ -410,40 +411,44 @@ impl<'context, 'callbacks, C> ResidentCallbackBackend<'context, 'callbacks, C> {
 }
 
 impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
-    fn matches_current_lender(&self, current: &CurrentResident<'_>) -> bool {
-        (self.callbacks.matches_current_lender)(self.context, current)
+    fn matches_current_process(&self, current: &Process) -> bool {
+        (self.callbacks.matches_current_process)(self.context, current)
     }
 
     fn try_fitting_owner_local_effect(
         &mut self,
+        current: &mut Process,
         source: &mut dreamvm_gc::ProcessTermScope<'_>,
         sender: &Pid,
         effect: FittingOwnerLocalEffect<'_>,
     ) -> FittingOwnerLocalEffectResult {
         match self.fitting_effect.as_deref_mut() {
-            Some(consume) => consume.consume(self.context, source, sender, effect),
+            Some(consume) => consume.consume(self.context, current, source, sender, effect),
             None => FittingOwnerLocalEffectResult::Miss,
         }
     }
 
     fn visit_process(
         &self,
+        current: Option<&Process>,
         pid: &Pid,
         visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
     ) {
-        (self.callbacks.visit_process)(self.context, pid, visit);
+        (self.callbacks.visit_process)(self.context, current, pid, visit);
     }
 
     fn visit_process_mut(
         &mut self,
+        current: Option<&mut Process>,
         pid: &Pid,
         visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
     ) {
-        (self.callbacks.visit_process_mut)(self.context, pid, visit);
+        (self.callbacks.visit_process_mut)(self.context, current, pid, visit);
     }
 
     fn native_quiet_ready(
         &self,
+        current: &Process,
         key: &LocalPidKey,
         now_ms: u64,
         stack_words: usize,
@@ -453,7 +458,14 @@ impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
             .fitting_effect
             .as_ref()
             .is_some_and(|effect| effect.native_quiet_has_pending())
-            && (self.callbacks.native_quiet_ready)(self.context, key, now_ms, stack_words, heap)
+            && (self.callbacks.native_quiet_ready)(
+                self.context,
+                current,
+                key,
+                now_ms,
+                stack_words,
+                heap,
+            )
     }
 
     fn identity_domain(&self) -> &VmIdentityDomain {
@@ -478,6 +490,7 @@ impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
 
     fn take_native_mailbox_message_owned(
         &mut self,
+        current: &mut Process,
         pid: &Pid,
         heap: ResidentNativeMailboxTermScope<'_, '_>,
         retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
@@ -495,7 +508,7 @@ impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
                 result: Ok(None),
             };
         };
-        take(self.context, pid, heap, retirement)
+        take(self.context, current, pid, heap, retirement)
     }
 
     #[cfg(feature = "test-observability")]
@@ -511,12 +524,13 @@ impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
 
 pub(super) fn visit_process_owned<R>(
     backend: &dyn ResidentBackend,
+    current: Option<&Process>,
     pid: &Pid,
     read: impl for<'resident> FnOnce(Option<&'resident Process>) -> R,
 ) -> R {
     let mut read = Some(read);
     let mut output = None;
-    backend.visit_process(pid, &mut |process| {
+    backend.visit_process(current, pid, &mut |process| {
         output = Some(read
             .take()
             .expect("a resident backend must invoke its visitor once")(
@@ -528,12 +542,13 @@ pub(super) fn visit_process_owned<R>(
 
 pub(super) fn visit_process_mut_owned<R>(
     backend: &mut dyn ResidentBackend,
+    current: Option<&mut Process>,
     pid: &Pid,
     write: impl for<'resident> FnOnce(Option<&'resident mut Process>) -> R,
 ) -> R {
     let mut write = Some(write);
     let mut output = None;
-    backend.visit_process_mut(pid, &mut |process| {
+    backend.visit_process_mut(current, pid, &mut |process| {
         output = Some(write
             .take()
             .expect("a resident backend must invoke its visitor once")(
@@ -546,6 +561,7 @@ pub(super) fn visit_process_mut_owned<R>(
 impl ResidentBackend for ProcessTable {
     fn visit_process(
         &self,
+        _current: Option<&Process>,
         pid: &Pid,
         visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
     ) {
@@ -554,6 +570,7 @@ impl ResidentBackend for ProcessTable {
 
     fn visit_process_mut(
         &mut self,
+        _current: Option<&mut Process>,
         pid: &Pid,
         visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
     ) {
@@ -599,11 +616,11 @@ impl ResidentSemanticBackend for ProcessTable {
         visit(self.term_domain_lease());
     }
 
-    fn is_alive(&self, pid: &Pid) -> bool {
+    fn is_alive(&self, _current: Option<&Process>, pid: &Pid) -> bool {
         ProcessTable::is_alive(self, pid)
     }
 
-    fn is_alive_observed(&self, pid: &Pid) -> bool {
+    fn is_alive_observed(&self, _current: Option<&Process>, pid: &Pid) -> bool {
         ProcessTable::is_alive_observed(self, pid)
     }
 
@@ -658,11 +675,11 @@ impl ResidentSemanticBackend for ProcessTable {
         crate::ProcessState::inbox_directory_installed(self)
     }
 
-    fn resident_pids(&self) -> Vec<Pid> {
+    fn resident_pids(&self, _current: Option<&Process>) -> Vec<Pid> {
         ProcessTable::iter_pids(self).collect()
     }
 
-    fn resident_count(&self) -> usize {
+    fn resident_count(&self, _current: Option<&Process>) -> usize {
         ProcessTable::len(self)
     }
 
@@ -670,15 +687,19 @@ impl ResidentSemanticBackend for ProcessTable {
         crate::ProcessState::max_processes(self)
     }
 
-    fn process_snapshots(&self) -> Vec<crate::ProcessSnapshot> {
+    fn process_snapshots(&self, _current: Option<&Process>) -> Vec<crate::ProcessSnapshot> {
         ProcessTable::process_snapshot(self)
     }
 
-    fn process_summary(&self, pid: &Pid) -> Option<dreamvm_bif_traits::ProcessSummary> {
+    fn process_summary(
+        &self,
+        _current: Option<&Process>,
+        pid: &Pid,
+    ) -> Option<dreamvm_bif_traits::ProcessSummary> {
         ProcessTable::process_summary(self, pid)
     }
 
-    fn memory_stats(&self) -> dreamvm_bif_traits::MemoryStats {
+    fn memory_stats(&self, _current: Option<&Process>) -> dreamvm_bif_traits::MemoryStats {
         ProcessTable::memory_stats(self)
     }
 
@@ -690,7 +711,11 @@ impl ResidentSemanticBackend for ProcessTable {
         crate::ProcessState::spawn_defaults(self).get()
     }
 
-    fn process_heap_observation(&self, pid: &Pid) -> Option<ProcessHeapObservation> {
+    fn process_heap_observation(
+        &self,
+        _current: Option<&Process>,
+        pid: &Pid,
+    ) -> Option<ProcessHeapObservation> {
         ProcessTable::process_heap_observation(self, pid)
     }
 
@@ -737,7 +762,7 @@ impl ResidentSemanticBackend for ProcessTable {
         })
     }
 
-    fn target_is_home_local(&self, target: &Pid) -> bool {
+    fn target_is_home_local(&self, _current: Option<&Process>, target: &Pid) -> bool {
         ProcessTable::home_is_local(self, target)
     }
 
@@ -749,20 +774,31 @@ impl ResidentSemanticBackend for ProcessTable {
         crate::ProcessState::has_due_timer(self)
     }
 
-    fn has_pending_trap_candidates(&self) -> bool {
+    fn has_pending_trap_candidates(&self, _current: Option<&Process>) -> bool {
         ProcessTable::has_pending_trap_candidates(self)
     }
 
-    fn register_name(&mut self, name: AtomIndex, pid: Pid) -> Result<(), NameRegError> {
+    fn register_name(
+        &mut self,
+        _current: Option<&mut Process>,
+        name: AtomIndex,
+        pid: Pid,
+    ) -> Result<(), NameRegError> {
         ProcessTable::register_name(self, name, pid)
     }
 
-    fn set_process_fullsweep_after(&mut self, pid: &Pid, value: u32) -> Option<u32> {
+    fn set_process_fullsweep_after(
+        &mut self,
+        _current: Option<&mut Process>,
+        pid: &Pid,
+        value: u32,
+    ) -> Option<u32> {
         ProcessTable::set_process_fullsweep_after(self, pid, value)
     }
 
     fn set_process_min_bin_vheap_size(
         &mut self,
+        _current: Option<&mut Process>,
         pid: &Pid,
         value: usize,
         vm_floor: usize,
@@ -790,7 +826,12 @@ impl ResidentSemanticBackend for ProcessTable {
         crate::ProcessState::remove_alias(self, alias)
     }
 
-    fn publish_runtime_mailbox(&mut self, pid: &Pid, reservation: FreshPidReservation) -> bool {
+    fn publish_runtime_mailbox(
+        &mut self,
+        _current: Option<&mut Process>,
+        pid: &Pid,
+        reservation: FreshPidReservation,
+    ) -> bool {
         if ProcessTable::owns(self, pid) {
             drop(reservation);
             return false;
@@ -813,20 +854,21 @@ impl ResidentSemanticBackend for ProcessTable {
         true
     }
 
-    fn link(&mut self, left: &Pid, right: &Pid) -> bool {
+    fn link(&mut self, _current: Option<&mut Process>, left: &Pid, right: &Pid) -> bool {
         ProcessTable::link(self, left, right)
     }
 
-    fn unlink(&mut self, left: &Pid, right: &Pid) -> bool {
+    fn unlink(&mut self, _current: Option<&mut Process>, left: &Pid, right: &Pid) -> bool {
         ProcessTable::unlink(self, left, right)
     }
 
-    fn mark_link_priority(&mut self, linker: &Pid, peer: &Pid) {
+    fn mark_link_priority(&mut self, _current: Option<&mut Process>, linker: &Pid, peer: &Pid) {
         ProcessTable::mark_link_priority(self, linker, peer);
     }
 
     fn monitor(
         &mut self,
+        _current: Option<&mut Process>,
         observer: &Pid,
         target: &Pid,
         monitor_ref: DreamRef,
@@ -841,12 +883,18 @@ impl ResidentSemanticBackend for ProcessTable {
         )
     }
 
-    fn mark_monitor_priority(&mut self, observer: &Pid, monitor_ref: &DreamRef) {
+    fn mark_monitor_priority(
+        &mut self,
+        _current: Option<&mut Process>,
+        observer: &Pid,
+        monitor_ref: &DreamRef,
+    ) {
         ProcessTable::mark_monitor_priority(self, observer, monitor_ref);
     }
 
     fn record_dist_spawn_reply_state(
         &mut self,
+        _current: Option<&mut Process>,
         requester: &Pid,
         request_ref: DreamRef,
         state: DistSpawnReplyState,
@@ -856,6 +904,7 @@ impl ResidentSemanticBackend for ProcessTable {
 
     fn take_dist_spawn_reply_state(
         &mut self,
+        _current: Option<&mut Process>,
         requester: &Pid,
         request_ref: &DreamRef,
     ) -> Option<DistSpawnReplyState> {
@@ -866,11 +915,15 @@ impl ResidentSemanticBackend for ProcessTable {
         crate::ProcessState::queue_dist_spawn_request(self, request);
     }
 
-    fn admit_next_selected_introspect(&mut self, pid: &Pid) -> SelectedSignalAdmission {
+    fn admit_next_selected_introspect(
+        &mut self,
+        _current: Option<&mut Process>,
+        pid: &Pid,
+    ) -> SelectedSignalAdmission {
         ProcessTable::admit_next_selected_introspect(self, pid)
     }
 
-    fn publish_pending_trap(&mut self, pid: &Pid) -> bool {
+    fn publish_pending_trap(&mut self, _current: Option<&mut Process>, pid: &Pid) -> bool {
         if ProcessTable::get(self, pid).is_none() {
             return false;
         }
@@ -880,6 +933,7 @@ impl ResidentSemanticBackend for ProcessTable {
 
     fn publish_process_liveness_reply(
         &mut self,
+        _current: Option<&mut Process>,
         mut reply: crate::PreparedResidentSignalDelivery,
         alive: bool,
     ) -> std::thread::Result<bool> {
@@ -891,6 +945,7 @@ impl ResidentSemanticBackend for ProcessTable {
 
     fn publish_group_leader_reply(
         &mut self,
+        _current: Option<&mut Process>,
         mut reply: crate::PreparedResidentSignalDelivery,
         changed: bool,
     ) -> std::thread::Result<bool> {
@@ -902,6 +957,7 @@ impl ResidentSemanticBackend for ProcessTable {
 
     fn publish_native_info_reply(
         &mut self,
+        _current: Option<&mut Process>,
         mut reply: crate::PreparedResidentSignalDelivery,
         snapshot: Option<NativeResidentSnapshot>,
     ) -> std::thread::Result<bool> {
@@ -911,6 +967,7 @@ impl ResidentSemanticBackend for ProcessTable {
 
     fn publish_selected_trace_change(
         &mut self,
+        _current: Option<&mut Process>,
         target: &Pid,
         request: &mut Option<crate::SelectedTraceChangeRequest>,
     ) -> Result<std::thread::Result<bool>, dreamvm_error::SelectedTraceChangeOutcome> {
@@ -936,6 +993,7 @@ impl ResidentSemanticBackend for ProcessTable {
 
     fn request_internal_system_code_check(
         &mut self,
+        _current: Option<&mut Process>,
         requester: &Pid,
         target: &Pid,
         module: AtomIndex,
@@ -962,7 +1020,11 @@ impl ResidentSemanticBackend for ProcessTable {
         Ok(wait)
     }
 
-    fn publish_hard_purge_kills(&mut self, residents: &[Pid]) -> Result<bool, ()> {
+    fn publish_hard_purge_kills(
+        &mut self,
+        _current: Option<&mut Process>,
+        residents: &[Pid],
+    ) -> Result<bool, ()> {
         let from = Pid::external(erly_symbols::Pid::new(
             erly_symbols::Atom::known("nonode@nohost"),
             0,
@@ -1006,21 +1068,26 @@ impl ResidentSemanticBackend for ProcessTable {
         crate::ProcessState::access_native_timer(self, timer_ref, cancel)
     }
 
-    fn cancel_receive_timer_ref(&mut self, timer_ref: &DreamRef) {
+    fn cancel_receive_timer_ref(&mut self, _current: Option<&mut Process>, timer_ref: &DreamRef) {
         crate::ProcessState::cancel_receive_timer_ref(self, timer_ref);
     }
 
-    fn has_pending_resident_actions(&self) -> bool {
+    fn has_pending_resident_actions(&self, _current: Option<&Process>) -> bool {
         false
     }
 
-    fn slot_entry_prefix_needs_service(&self) -> bool {
+    fn slot_entry_prefix_needs_service(&self, _current: Option<&Process>) -> bool {
         false
     }
 
-    fn arm_pending_self_signal_drain(&mut self) {}
+    fn arm_pending_self_signal_drain(&mut self, _current: Option<&mut Process>) {}
 
-    fn begin_current_private_signal_drain(&mut self, key: &LocalPidKey, pending: bool) -> bool {
+    fn begin_current_private_signal_drain(
+        &mut self,
+        _current: Option<&mut Process>,
+        key: &LocalPidKey,
+        pending: bool,
+    ) -> bool {
         assert!(
             self.get_by_local_key(key).is_some(),
             "private signal service names the exact resident"
@@ -1030,6 +1097,7 @@ impl ResidentSemanticBackend for ProcessTable {
 
     fn begin_current_inbox_fetch(
         &mut self,
+        _current: Option<&mut Process>,
         key: &LocalPidKey,
         kind: ResidentInboxFetchKind,
     ) -> ResidentInboxFetchStep {
@@ -1049,7 +1117,11 @@ impl ResidentSemanticBackend for ProcessTable {
         }
     }
 
-    fn acknowledge_current_inbox_fetch(&mut self, _kind: ResidentInboxFetchKind) -> bool {
+    fn acknowledge_current_inbox_fetch(
+        &mut self,
+        _current: Option<&mut Process>,
+        _kind: ResidentInboxFetchKind,
+    ) -> bool {
         false
     }
 
@@ -1090,6 +1162,6 @@ impl ResidentSemanticBackend for ProcessTable {
 pub struct CurrentResident<'a> {
     pub(super) pid: &'a Pid,
     pub(super) key: &'a LocalPidKey,
-    pub(super) process: Cell<Option<&'a mut Process>>,
+    pub(super) process: &'a mut Process,
     pub(super) _thread_bound: PhantomData<Rc<()>>,
 }

@@ -634,13 +634,13 @@ fn selected_exact_current_mailbox_observations_follow_the_binding() {
 
     let lender = CurrentResident::new(&current, &current_key, &domain, &mut process);
     let callbacks = super::tests::table_callbacks();
-    super::tests::with_detached_lender(&mut table, &callbacks, &lender, |ops| {
+    super::tests::with_detached_lender(&mut table, &callbacks, lender, |ops| {
         assert!(ops.exact_current_has_pending_signal());
         assert!(ops.exact_current_has_unscanned_message());
     });
     let peer_key = table.local_pid_key(&peer).expect("peer resident key");
     let peer_lender = CurrentResident::new(&peer, &peer_key, &domain, &mut peer_process);
-    super::tests::with_detached_lender(&mut table, &callbacks, &peer_lender, |ops| {
+    super::tests::with_detached_lender(&mut table, &callbacks, peer_lender, |ops| {
         assert!(!ops.exact_current_has_pending_signal());
         assert!(!ops.exact_current_has_unscanned_message());
     });
@@ -1379,7 +1379,7 @@ fn borrowed_tokenless_receive_preserves_timed_miss_and_consumes_exact_candidate(
     let callbacks = super::tests::table_callbacks();
     {
         let lender = CurrentResident::new(&pid, &key, &domain, &mut process);
-        super::tests::with_detached_lender(&mut table, &callbacks, &lender, |ops| {
+        super::tests::with_detached_lender(&mut table, &callbacks, lender, |ops| {
             assert!(!ops.try_remove_tokenless_current_receive(&candidate));
         });
     }
@@ -1388,14 +1388,11 @@ fn borrowed_tokenless_receive_preserves_timed_miss_and_consumes_exact_candidate(
     // The timer's existing owning path remains responsible for cancellation.
     assert_eq!(process.take_armed_receive_timer(), Some(timer));
     let lender = CurrentResident::new(&pid, &key, &domain, &mut process);
-    super::tests::with_detached_lender(&mut table, &callbacks, &lender, |ops| {
+    super::tests::with_detached_lender(&mut table, &callbacks, lender, |ops| {
         assert!(ops.try_remove_tokenless_current_receive(&candidate));
         assert!(!ops.try_remove_tokenless_current_receive(&candidate));
     });
-    assert_eq!(
-        lender.with_process(|process| process.inbox.resident_root_counts()),
-        (0, 0)
-    );
+    assert_eq!(process.inbox.resident_root_counts(), (0, 0));
 }
 
 #[test]
@@ -2777,7 +2774,7 @@ fn selected_native_receive_rejects_foreign_pid_before_heap_authority() {
         .expect("same-number foreign pid");
     let callbacks = super::tests::table_callbacks();
     let lender = CurrentResident::new(&pid, &key, &domain, &mut process);
-    super::tests::with_detached_lender(&mut table, &callbacks, &lender, |ops| {
+    super::tests::with_detached_lender(&mut table, &callbacks, lender, |ops| {
         assert!(
             ops.take_native_mailbox_message_owned(&foreign)
                 .result
@@ -2820,7 +2817,7 @@ fn selected_exact_current_monitor_down_terminal_uses_only_scalar_identity() {
 
     let callbacks = super::tests::table_callbacks();
     let lender = CurrentResident::new(&pid, &key, &domain, &mut process);
-    super::tests::with_detached_lender(&mut table, &callbacks, &lender, |ops| {
+    super::tests::with_detached_lender(&mut table, &callbacks, lender, |ops| {
         assert!(ops.has_exact_current_delivered_monitor_down(&monitor_ref));
         assert!(!ops.has_exact_current_delivered_monitor_down(&wrong_ref));
         assert!(!ops.remove_exact_current_delivered_monitor_down(&wrong_ref));
@@ -2828,8 +2825,6 @@ fn selected_exact_current_monitor_down_terminal_uses_only_scalar_identity() {
         assert!(!ops.has_exact_current_delivered_monitor_down(&monitor_ref));
     });
 
-    lender.with_process(|process| {
-        assert_eq!(process.inbox.removals(), before_removals.wrapping_add(1));
-        assert_eq!(process.inbox.resident_root_counts(), (0, 0));
-    });
+    assert_eq!(process.inbox.removals(), before_removals.wrapping_add(1));
+    assert_eq!(process.inbox.resident_root_counts(), (0, 0));
 }

@@ -6,7 +6,8 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     /// Return an owned snapshot of every resident pid.
     #[must_use]
     pub fn resident_pids(&self) -> Vec<Pid> {
-        self.backend.resident_pids()
+        self.backend
+            .resident_pids(self.current.as_ref().map(|current| &*current.process))
     }
 
     /// Return an owned snapshot of every VM-wide live process identity.
@@ -74,7 +75,8 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     /// Return the number of current residents.
     #[must_use]
     pub fn resident_count(&self) -> usize {
-        self.backend.resident_count()
+        self.backend
+            .resident_count(self.current.as_ref().map(|current| &*current.process))
     }
 
     /// Return one resident's native-only metadata, if it is a native process.
@@ -95,14 +97,18 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         reply: crate::PreparedResidentSignalDelivery,
         snapshot: Option<NativeResidentSnapshot>,
     ) -> std::thread::Result<bool> {
-        self.backend.publish_native_info_reply(reply, snapshot)
+        self.backend.publish_native_info_reply(
+            self.current.as_mut().map(|current| &mut *current.process),
+            reply,
+            snapshot,
+        )
     }
 
     /// Return native-only metadata for every native resident.
     #[must_use]
     pub fn native_residents(&self) -> Vec<NativeResidentSnapshot> {
         self.backend
-            .resident_pids()
+            .resident_pids(self.current.as_ref().map(|current| &*current.process))
             .into_iter()
             .filter_map(|pid| self.native_resident(&pid))
             .collect()
@@ -117,11 +123,13 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     /// Return an owned crashdump snapshot of all residents.
     #[must_use]
     pub fn process_snapshots(&self) -> Vec<crate::ProcessSnapshot> {
-        let snapshots = self.backend.process_snapshots();
+        let snapshots = self
+            .backend
+            .process_snapshots(self.current.as_ref().map(|current| &*current.process));
 
         let mut snapshots = snapshots;
 
-        if let (Some(current), Some(heap)) = (self.current, self.current_heap) {
+        if let (Some(current), Some(heap)) = (self.current.as_ref(), self.current_heap) {
             let current = current.pid.to_erly().to_string();
             if let Some(snapshot) = snapshots
                 .iter_mut()
@@ -136,7 +144,9 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     /// Return an owned typed summary of one resident.
     #[must_use]
     pub fn process_summary(&self, pid: &Pid) -> Option<dreamvm_bif_traits::ProcessSummary> {
-        let summary = self.backend.process_summary(pid)?;
+        let summary = self
+            .backend
+            .process_summary(self.current.as_ref().map(|current| &*current.process), pid)?;
 
         let mut summary = summary;
 
@@ -155,7 +165,9 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     /// Panics if adding the current resident heap words overflows the aggregate.
     #[must_use]
     pub fn memory_stats(&self) -> dreamvm_bif_traits::MemoryStats {
-        let stats = self.backend.memory_stats();
+        let stats = self
+            .backend
+            .memory_stats(self.current.as_ref().map(|current| &*current.process));
 
         let mut stats = stats;
 

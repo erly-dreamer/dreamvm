@@ -108,7 +108,10 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     /// Prepare both pending holders before taking the boxed request signal.
     #[doc(hidden)]
     pub fn admit_next_selected_introspect(&mut self, pid: &Pid) -> SelectedSignalAdmission {
-        self.backend.admit_next_selected_introspect(pid)
+        self.backend.admit_next_selected_introspect(
+            self.current.as_mut().map(|current| &mut *current.process),
+            pid,
+        )
     }
 
     /// Reserve and move one internal CPC only while its boxed signal is intact.
@@ -169,7 +172,10 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     /// path that returns `Poll::Pending` without an event to republish it owes
     /// this call.
     pub fn publish_pending_trap(&mut self, pid: &Pid) -> bool {
-        self.backend.publish_pending_trap(pid)
+        self.backend.publish_pending_trap(
+            self.current.as_mut().map(|current| &mut *current.process),
+            pid,
+        )
     }
 
     /// Publish one ordered process-liveness reply through caller ingress.
@@ -179,7 +185,11 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         reply: crate::PreparedResidentSignalDelivery,
         alive: bool,
     ) -> std::thread::Result<bool> {
-        self.backend.publish_process_liveness_reply(reply, alive)
+        self.backend.publish_process_liveness_reply(
+            self.current.as_mut().map(|current| &mut *current.process),
+            reply,
+            alive,
+        )
     }
 
     /// Publish the exact preadmitted group-leader status reply.
@@ -189,7 +199,11 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         reply: crate::PreparedResidentSignalDelivery,
         changed: bool,
     ) -> std::thread::Result<bool> {
-        self.backend.publish_group_leader_reply(reply, changed)
+        self.backend.publish_group_leader_reply(
+            self.current.as_mut().map(|current| &mut *current.process),
+            reply,
+            changed,
+        )
     }
 
     /// Publish one canonical internal code check and retain its caller wait.
@@ -204,8 +218,12 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         target: &Pid,
         module: AtomIndex,
     ) -> Result<dreamvm_resources::ProcessLivenessWait, ()> {
-        self.backend
-            .request_internal_system_code_check(requester, target, module)
+        self.backend.request_internal_system_code_check(
+            self.current.as_mut().map(|current| &mut *current.process),
+            requester,
+            target,
+            module,
+        )
     }
 
     /// Publish one allocation-complete batch of selected hard-purge kills.
@@ -215,7 +233,10 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
     )]
     pub fn publish_hard_purge_kills(&mut self, residents: &[Pid]) -> Result<bool, ()> {
-        self.backend.publish_hard_purge_kills(residents)
+        self.backend.publish_hard_purge_kills(
+            self.current.as_mut().map(|current| &mut *current.process),
+            residents,
+        )
     }
 
     /// Whether one resident owns a parked purge scan.
@@ -327,13 +348,15 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     /// Whether this scheduler has a pending trap candidate.
     #[must_use]
     pub fn has_pending_trap_candidates(&self) -> bool {
-        self.backend.has_pending_trap_candidates()
+        self.backend
+            .has_pending_trap_candidates(self.current.as_ref().map(|current| &*current.process))
     }
 
     /// Whether this scheduler has exact resident owner actions to settle.
     #[must_use]
     pub fn has_pending_resident_actions(&self) -> bool {
-        self.backend.has_pending_resident_actions()
+        self.backend
+            .has_pending_resident_actions(self.current.as_ref().map(|current| &*current.process))
     }
 
     /// Select the next original owner-local instruction action.
@@ -349,7 +372,9 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
 
     /// Clear slot-local one-shot yield obligations before a resident runs.
     pub fn clear_slot_entry_one_shots(&mut self) {
-        let prefix_needs_service = self.backend.slot_entry_prefix_needs_service();
+        let prefix_needs_service = self.backend.slot_entry_prefix_needs_service(
+            self.current.as_ref().map(|current| &*current.process),
+        );
         let requests = self.slot_requests.requests();
         requests.reset_one_shots_at_slot_entry();
         requests.set_required_prefix_service_pending(prefix_needs_service);
@@ -361,7 +386,9 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     }
 
     pub(super) fn request_pending_self_signal_drain(&mut self) {
-        self.backend.arm_pending_self_signal_drain();
+        self.backend.arm_pending_self_signal_drain(
+            self.current.as_mut().map(|current| &mut *current.process),
+        );
         self.slot_requests.requests().request_self_signal_drain();
     }
 

@@ -15,6 +15,7 @@ static PID_WRITES: AtomicUsize = AtomicUsize::new(0);
 
 fn visit_table_process(
     table: &ProcessTable,
+    _current: Option<&Process>,
     pid: &Pid,
     visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
 ) {
@@ -23,6 +24,7 @@ fn visit_table_process(
 
 fn visit_table_process_mut(
     table: &mut ProcessTable,
+    _current: Option<&mut Process>,
     pid: &Pid,
     visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
 ) {
@@ -31,20 +33,22 @@ fn visit_table_process_mut(
 
 fn count_table_process(
     table: &ProcessTable,
+    current: Option<&Process>,
     pid: &Pid,
     visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
 ) {
     PID_READS.fetch_add(1, Ordering::Relaxed);
-    visit_table_process(table, pid, visit);
+    visit_table_process(table, current, pid, visit);
 }
 
 fn count_table_process_mut(
     table: &mut ProcessTable,
+    current: Option<&mut Process>,
     pid: &Pid,
     visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
 ) {
     PID_WRITES.fetch_add(1, Ordering::Relaxed);
-    visit_table_process_mut(table, pid, visit);
+    visit_table_process_mut(table, current, pid, visit);
 }
 
 /// The counting callback set. Exactly one test installs it; see the
@@ -61,7 +65,7 @@ pub(super) fn table_callbacks() -> ResidentCallbacks<ProcessTable> {
         visit_table_process,
         visit_table_process_mut,
         |_, _| false,
-        |_, _, _, _, _| false,
+        |_, _, _, _, _, _| false,
         ProcessTable::identity_domain,
         ProcessTable::atom_table,
         |table| crate::ProcessState::arc_atom_table(table),
@@ -83,7 +87,7 @@ pub(super) fn table_callbacks() -> ResidentCallbacks<ProcessTable> {
 pub(super) fn with_detached_lender<'owner, R>(
     table: &mut ProcessTable,
     callbacks: &ResidentCallbacks<ProcessTable>,
-    current: &CurrentResident<'owner>,
+    current: CurrentResident<'owner>,
     run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'owner>) -> R,
 ) -> R {
     let mut backend = CallbackBackend {
@@ -134,7 +138,7 @@ fn callback_backend_matches_table_addressing_and_semantics() {
 
 #[test]
 fn current_lender_rejects_wrong_identity_and_restores_after_unwind() {
-    let (mut process, _heap, table) = super::native_mailbox_tests::fixture_process();
+    let (mut process, _heap, mut table) = super::native_mailbox_tests::fixture_process();
     let pid = process.pid.clone();
     let key = table.local_pid_key(&pid).expect("current key");
     let domain = table.identity_domain().clone();
@@ -161,14 +165,20 @@ fn current_lender_rejects_wrong_identity_and_restores_after_unwind() {
     }
 
     let current = CurrentResident::new(&pid, &key, &domain, &mut process);
+    let callbacks = table_callbacks();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        current.with_process(|process| {
-            process.flags.trap_exit = true;
-            panic!("interrupt the loan");
+        with_detached_lender(&mut table, &callbacks, current, |ops| {
+            ops.write_current_process(|process| {
+                process.unwrap().flags.trap_exit = true;
+                panic!("interrupt the loan");
+            });
         });
     }));
     assert!(result.is_err());
-    assert!(current.with_process(|process| process.flags.trap_exit));
+    let current = CurrentResident::new(&pid, &key, &domain, &mut process);
+    with_detached_lender(&mut table, &callbacks, current, |ops| {
+        assert!(ops.read_current_process(|process| process.unwrap().flags.trap_exit));
+    });
 }
 
 #[test]
@@ -179,9 +189,9 @@ fn current_mailbox_observations_do_not_use_generic_addressing() {
     let domain = table.identity_domain().clone();
     let lender = CurrentResident::new(&current, &key, &domain, &mut process);
     let mut callbacks = table_callbacks();
-    callbacks.visit_process = |_, _, _| panic!("current operation cannot use pid lookup");
-    callbacks.visit_process_mut = |_, _, _| panic!("current operation cannot use pid lookup");
-    with_detached_lender(&mut table, &callbacks, &lender, |ops| {
+    callbacks.visit_process = |_, _, _, _| panic!("current operation cannot use pid lookup");
+    callbacks.visit_process_mut = |_, _, _, _| panic!("current operation cannot use pid lookup");
+    with_detached_lender(&mut table, &callbacks, lender, |ops| {
         assert!(!ops.exact_current_has_pending_signal());
         assert!(!ops.exact_current_has_unscanned_message());
         assert!(!ops.is_waiting(&current));

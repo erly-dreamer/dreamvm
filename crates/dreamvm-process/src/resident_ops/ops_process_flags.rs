@@ -194,7 +194,11 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
                 .set_max_minor_gcs(value.min(u16::MAX as u32) as u16);
             return Some(prior);
         }
-        self.backend.set_process_fullsweep_after(pid, value)
+        self.backend.set_process_fullsweep_after(
+            self.current.as_mut().map(|current| &mut *current.process),
+            pid,
+            value,
+        )
     }
 
     /// Replace the binary virtual-heap floor and return its prior value.
@@ -208,8 +212,12 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             let prior = heap.set_min_bin_vheap_size(rounded);
             return Some(prior);
         }
-        self.backend
-            .set_process_min_bin_vheap_size(pid, value, vm_floor)
+        self.backend.set_process_min_bin_vheap_size(
+            self.current.as_mut().map(|current| &mut *current.process),
+            pid,
+            value,
+            vm_floor,
+        )
     }
 
     /// Replace the VM-wide full-sweep default and return its prior value.

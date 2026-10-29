@@ -111,10 +111,15 @@ mod ops_introspection;
 mod ops_process_flags;
 
 #[doc(hidden)]
-pub type VisitProcess<C> = fn(&C, &Pid, &mut dyn for<'resident> FnMut(Option<&'resident Process>));
+pub type VisitProcess<C> =
+    fn(&C, Option<&Process>, &Pid, &mut dyn for<'resident> FnMut(Option<&'resident Process>));
 #[doc(hidden)]
-pub type VisitProcessMut<C> =
-    fn(&mut C, &Pid, &mut dyn for<'resident> FnMut(Option<&'resident mut Process>));
+pub type VisitProcessMut<C> = fn(
+    &mut C,
+    Option<&mut Process>,
+    &Pid,
+    &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
+);
 #[doc(hidden)]
 pub type IdentityDomain<C> = for<'context> fn(&'context C) -> &'context VmIdentityDomain;
 #[doc(hidden)]
@@ -125,10 +130,10 @@ pub type ExportLookupCallback<C> =
 #[doc(hidden)]
 pub type TraceCodeBarrierCallback<C> = fn(&C) -> Option<TraceCodeBarrier>;
 #[doc(hidden)]
-#[doc(hidden)]
 pub type TakeNativeMailboxMessageOwned<C> =
     for<'output, 'scope> fn(
         &mut C,
+        &mut Process,
         &Pid,
         ResidentNativeMailboxTermScope<'output, 'scope>,
         &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
@@ -314,12 +319,13 @@ pub enum ResidentInboxFetchStep {
 }
 
 trait ResidentBackend: ResidentSemanticBackend {
-    fn matches_current_lender(&self, _current: &CurrentResident<'_>) -> bool {
+    fn matches_current_process(&self, _current: &Process) -> bool {
         false
     }
 
     fn try_fitting_owner_local_effect(
         &mut self,
+        _current: &mut Process,
         _source: &mut dreamvm_gc::ProcessTermScope<'_>,
         _sender: &Pid,
         _effect: FittingOwnerLocalEffect<'_>,
@@ -329,12 +335,14 @@ trait ResidentBackend: ResidentSemanticBackend {
 
     fn visit_process(
         &self,
+        current: Option<&Process>,
         pid: &Pid,
         visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
     );
 
     fn visit_process_mut(
         &mut self,
+        current: Option<&mut Process>,
         pid: &Pid,
         visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
     );
@@ -343,6 +351,7 @@ trait ResidentBackend: ResidentSemanticBackend {
     /// context has no running Store lease and declines.
     fn native_quiet_ready(
         &self,
+        _current: &Process,
         _key: &LocalPidKey,
         _now_ms: u64,
         _stack_words: usize,
@@ -363,6 +372,7 @@ trait ResidentBackend: ResidentSemanticBackend {
 
     fn take_native_mailbox_message_owned(
         &mut self,
+        _current: &mut Process,
         _pid: &Pid,
         _heap: ResidentNativeMailboxTermScope<'_, '_>,
         _retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
@@ -486,7 +496,7 @@ impl<'a> CurrentResident<'a> {
         Self {
             pid,
             key,
-            process: Cell::new(Some(process)),
+            process,
             _thread_bound: PhantomData,
         }
     }
@@ -495,43 +505,6 @@ impl<'a> CurrentResident<'a> {
     #[must_use]
     pub const fn pid(&self) -> &'a Pid {
         self.pid
-    }
-}
-
-struct CurrentProcessBorrow<'context, 'scope> {
-    context: &'context CurrentResident<'scope>,
-    process: Option<&'scope mut Process>,
-}
-
-impl Drop for CurrentProcessBorrow<'_, '_> {
-    fn drop(&mut self) {
-        let process = self
-            .process
-            .take()
-            .expect("a current process loan retains its owner");
-        assert!(
-            self.context.process.replace(Some(process)).is_none(),
-            "a current process loan restores into its empty lender"
-        );
-    }
-}
-
-impl CurrentResident<'_> {
-    /// Borrow the original process for one nonescaping operation.
-    #[doc(hidden)]
-    pub fn with_process<R>(&self, run: impl for<'short> FnOnce(&'short mut Process) -> R) -> R {
-        let mut loan = CurrentProcessBorrow {
-            context: self,
-            process: Some(
-                self.process
-                    .take()
-                    .expect("current process is not already borrowed"),
-            ),
-        };
-        run(loan
-            .process
-            .as_deref_mut()
-            .expect("a current process loan retains its owner"))
     }
 }
 
@@ -676,7 +649,7 @@ impl SlotRequestBinding<'_> {
 /// can borrow operations briefly while reusing the scheduler's current slot.
 pub struct ResidentOps<'a, 'heap> {
     backend: &'a mut dyn ResidentBackend,
-    current: Option<&'a CurrentResident<'heap>>,
+    current: Option<CurrentResident<'a>>,
 
     current_heap: Option<&'a ProcessTermContext<'heap>>,
     native_mailbox_detach_retirement:
@@ -711,12 +684,12 @@ enum NativeMailboxOutput<'scope> {
 }
 
 impl<'a, 'heap> ResidentOps<'a, 'heap> {
-    fn validate_current(backend: &dyn ResidentBackend, current: Option<&CurrentResident<'heap>>) {
+    fn validate_current(backend: &dyn ResidentBackend, current: Option<&CurrentResident<'_>>) {
         let Some(current) = current else {
             return;
         };
         assert!(
-            backend.matches_current_lender(current),
+            backend.matches_current_process(current.process),
             "the current lender belongs to this resident backend"
         );
         assert!(
@@ -727,13 +700,13 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
 
     fn with_backend<'ops, R>(
         backend: &'ops mut dyn ResidentBackend,
-        current: Option<&'ops CurrentResident<'heap>>,
+        current: Option<CurrentResident<'ops>>,
         native_mailbox_detach_retirement: Option<
             &'ops mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
         >,
         run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'heap>) -> R,
     ) -> R {
-        Self::validate_current(backend, current);
+        Self::validate_current(backend, current.as_ref());
         let mut residents = ResidentOps {
             backend,
             current,
@@ -748,14 +721,14 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
 
     fn with_backend_and_current_heap<'ops, R>(
         backend: &'ops mut dyn ResidentBackend,
-        current: &'ops CurrentResident<'heap>,
+        current: CurrentResident<'ops>,
         current_heap: &'ops ProcessTermContext<'heap>,
         native_mailbox_detach_retirement: Option<
             &'ops mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
         >,
         run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'heap>) -> R,
     ) -> R {
-        Self::validate_current(backend, Some(current));
+        Self::validate_current(backend, Some(&current));
         let mut residents = ResidentOps {
             backend,
             current: Some(current),
@@ -771,20 +744,20 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         &self,
         read: impl for<'resident> FnOnce(Option<&'resident Process>) -> R,
     ) -> R {
-        let Some(current) = self.current else {
+        let Some(current) = self.current.as_ref() else {
             return read(None);
         };
-        current.with_process(|process| read(Some(process)))
+        read(Some(&*current.process))
     }
 
     fn write_current_process<R>(
         &mut self,
         write: impl for<'resident> FnOnce(Option<&'resident mut Process>) -> R,
     ) -> R {
-        let Some(current) = self.current else {
+        let Some(current) = self.current.as_mut() else {
             return write(None);
         };
-        current.with_process(|process| write(Some(process)))
+        write(Some(&mut *current.process))
     }
 
     // Constructed unleased interpreter fixtures still name their actor by PID.
@@ -797,7 +770,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         if self.current.is_some() {
             self.read_current_process(read)
         } else {
-            visit_process_owned(self.backend, pid, read)
+            visit_process_owned(self.backend, None, pid, read)
         }
     }
 
@@ -809,7 +782,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         if self.current.is_some() {
             self.write_current_process(write)
         } else {
-            visit_process_mut_owned(self.backend, pid, write)
+            visit_process_mut_owned(self.backend, None, pid, write)
         }
     }
 
@@ -822,7 +795,12 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         if self.addresses_current(pid) {
             self.read_current_process(read)
         } else {
-            visit_process_owned(self.backend, pid, read)
+            visit_process_owned(
+                self.backend,
+                self.current.as_ref().map(|current| &*current.process),
+                pid,
+                read,
+            )
         }
     }
 
@@ -835,13 +813,18 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         if self.addresses_current(pid) {
             self.write_current_process(write)
         } else {
-            visit_process_mut_owned(self.backend, pid, write)
+            visit_process_mut_owned(
+                self.backend,
+                self.current.as_mut().map(|current| &mut *current.process),
+                pid,
+                write,
+            )
         }
     }
 
     #[inline]
     fn addresses_current(&self, pid: &Pid) -> bool {
-        let Some(current) = self.current else {
+        let Some(current) = self.current.as_ref() else {
             return false;
         };
         let domain = self.backend.identity_domain();
@@ -859,7 +842,8 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         {
             return Some(heap.observation());
         }
-        self.backend.process_heap_observation(pid)
+        self.backend
+            .process_heap_observation(self.current.as_ref().map(|current| &*current.process), pid)
     }
 
     /// Run one lexical semantic-operation scope over typed callbacks.
@@ -873,7 +857,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     pub fn with_callbacks<C, R>(
         context: &mut C,
         callbacks: &ResidentCallbacks<C>,
-        current: Option<&CurrentResident<'heap>>,
+        current: Option<CurrentResident<'_>>,
         run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'heap>) -> R,
     ) -> R {
         let mut backend = CallbackBackend {
@@ -889,7 +873,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     pub fn with_callbacks_and_native_mailbox_detach_retirement<C, R>(
         context: &mut C,
         callbacks: &ResidentCallbacks<C>,
-        current: Option<&CurrentResident<'heap>>,
+        current: Option<CurrentResident<'_>>,
         retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
         run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'heap>) -> R,
     ) -> R {
@@ -910,7 +894,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     pub fn with_callbacks_with_current_heap<C, R>(
         context: &mut C,
         callbacks: &ResidentCallbacks<C>,
-        current: &CurrentResident<'heap>,
+        current: CurrentResident<'_>,
         current_heap: &ProcessTermContext<'heap>,
         run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'heap>) -> R,
     ) -> R {
@@ -927,7 +911,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     pub fn with_callbacks_with_current_heap_and_native_mailbox_detach_retirement<C, R>(
         context: &mut C,
         callbacks: &ResidentCallbacks<C>,
-        current: &CurrentResident<'heap>,
+        current: CurrentResident<'_>,
         current_heap: &ProcessTermContext<'heap>,
         retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
         run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'heap>) -> R,
@@ -956,14 +940,14 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     #[must_use]
     pub fn bind_callbacks<'context, 'callbacks, C>(
         backend: &'a mut ResidentCallbackBackend<'context, 'callbacks, C>,
-        current: Option<&'a CurrentResident<'heap>>,
+        current: Option<CurrentResident<'a>>,
     ) -> Self
     where
         'context: 'a,
         'callbacks: 'a,
         C: 'a,
     {
-        Self::validate_current(&backend.inner, current);
+        Self::validate_current(&backend.inner, current.as_ref());
         Self {
             backend: &mut backend.inner,
             current,
@@ -985,7 +969,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     #[must_use]
     pub fn bind_callbacks_with_current_heap<'context, 'callbacks, C>(
         backend: &'a mut ResidentCallbackBackend<'context, 'callbacks, C>,
-        current: &'a CurrentResident<'heap>,
+        current: CurrentResident<'a>,
         current_heap: &'a ProcessTermContext<'heap>,
         slot_requests: &'a ResidentSlotRequests,
     ) -> Self
@@ -994,7 +978,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         'callbacks: 'a,
         C: 'a,
     {
-        Self::validate_current(&backend.inner, Some(current));
+        Self::validate_current(&backend.inner, Some(&current));
         Self {
             backend: &mut backend.inner,
             current: Some(current),
@@ -1027,7 +1011,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     /// used with mutable operations on this handle.
     #[must_use]
     pub fn current_pid(&self) -> Option<&'a Pid> {
-        self.current.map(CurrentResident::pid)
+        self.current.as_ref().map(CurrentResident::pid)
     }
 
     /// Ask the exact current backend whether its resident and Store have
@@ -1042,8 +1026,13 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         heap: dreamvm_gc::ProcessHeapObservation,
     ) -> bool {
         self.current.as_ref().is_some_and(|current| {
-            self.backend
-                .native_quiet_ready(current.key, now_ms, stack_words, heap)
+            self.backend.native_quiet_ready(
+                &*current.process,
+                current.key,
+                now_ms,
+                stack_words,
+                heap,
+            )
         })
     }
 
@@ -1186,13 +1175,15 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     /// Whether a process is resident and has not begun exit.
     #[must_use]
     pub fn is_alive(&self, pid: &Pid) -> bool {
-        self.backend.is_alive(pid)
+        self.backend
+            .is_alive(self.current.as_ref().map(|current| &*current.process), pid)
     }
 
     /// Whether a process is observably live in this VM.
     #[must_use]
     pub fn is_alive_observed(&self, pid: &Pid) -> bool {
-        self.backend.is_alive_observed(pid)
+        self.backend
+            .is_alive_observed(self.current.as_ref().map(|current| &*current.process), pid)
     }
 
     /// Whether `pid` is the exact resident currently completing exit.
@@ -1253,7 +1244,11 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     /// Returns [`NameRegError`] when the name or process already has a
     /// registration, the name is reserved, or the process is not alive.
     pub fn register_name(&mut self, name: AtomIndex, pid: Pid) -> Result<(), NameRegError> {
-        self.backend.register_name(name, pid)
+        self.backend.register_name(
+            self.current.as_mut().map(|current| &mut *current.process),
+            name,
+            pid,
+        )
     }
 
     /// Register a port name.
@@ -1309,7 +1304,10 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     /// Whether the target is resident on this scheduler home.
     #[must_use]
     pub fn target_is_home_local(&self, target: &Pid) -> bool {
-        self.backend.target_is_home_local(target)
+        self.backend.target_is_home_local(
+            self.current.as_ref().map(|current| &*current.process),
+            target,
+        )
     }
 }
 

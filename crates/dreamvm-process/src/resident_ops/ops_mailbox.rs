@@ -12,8 +12,11 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     ) -> ResidentInboxFetchStep {
         let current = self
             .current
+            .as_mut()
             .expect("an inbox fetch requires the exact current resident");
-        let step = self.backend.begin_current_inbox_fetch(current.key, kind);
+        let step =
+            self.backend
+                .begin_current_inbox_fetch(Some(&mut *current.process), current.key, kind);
         self.slot_requests
             .requests()
             .set_required_prefix_service_pending(matches!(
@@ -26,7 +29,10 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     /// Consume only the completed fetch retained for this original opcode.
     #[doc(hidden)]
     pub fn acknowledge_exact_current_inbox_fetch(&mut self, kind: ResidentInboxFetchKind) -> bool {
-        let acknowledged = self.backend.acknowledge_current_inbox_fetch(kind);
+        let acknowledged = self.backend.acknowledge_current_inbox_fetch(
+            self.current.as_mut().map(|current| &mut *current.process),
+            kind,
+        );
         if acknowledged {
             self.slot_requests
                 .requests()
@@ -55,10 +61,13 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         });
         let current = self
             .current
+            .as_mut()
             .expect("private receive service requires the exact resident");
-        let pending = self
-            .backend
-            .begin_current_private_signal_drain(current.key, pending);
+        let pending = self.backend.begin_current_private_signal_drain(
+            Some(&mut *current.process),
+            current.key,
+            pending,
+        );
         self.slot_requests
             .requests()
             .set_required_prefix_service_pending(pending);
@@ -74,7 +83,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         message: ExecutionWord,
         priority: bool,
     ) -> (FittingOwnerLocalEffectResult, Option<u32>) {
-        let Some(current) = self.current else {
+        let Some(current) = self.current.as_mut() else {
             return (FittingOwnerLocalEffectResult::Miss, None);
         };
         let Some(source) = self.current_heap else {
@@ -83,6 +92,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         let mut copy_debit = None;
         let result = source.with_current_scope(|scope| {
             self.backend.try_fitting_owner_local_effect(
+                &mut *current.process,
                 scope,
                 current.pid,
                 FittingOwnerLocalEffect::Send {
@@ -104,11 +114,12 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         effect: &'call crate::SelectedProcessBifEffect,
         install: &'call mut FittingProcessBifTerminal<'call>,
     ) -> FittingOwnerLocalEffectResult {
-        let (Some(current), Some(source)) = (self.current, self.current_heap) else {
+        let (Some(current), Some(source)) = (self.current.as_mut(), self.current_heap) else {
             return FittingOwnerLocalEffectResult::Miss;
         };
         source.with_current_scope(|scope| {
             self.backend.try_fitting_owner_local_effect(
+                &mut *current.process,
                 scope,
                 current.pid,
                 FittingOwnerLocalEffect::Relationship {
@@ -213,7 +224,11 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     /// resident-independent half, and a caller that has neither half cannot
     /// reach them.
     pub fn publish_runtime_mailbox(&mut self, pid: &Pid, reservation: FreshPidReservation) -> bool {
-        self.backend.publish_runtime_mailbox(pid, reservation)
+        self.backend.publish_runtime_mailbox(
+            self.current.as_mut().map(|current| &mut *current.process),
+            pid,
+            reservation,
+        )
     }
 
     /// Whether the exact current selected receive cursor has an unread entry.
@@ -650,12 +665,12 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         request_cleanup: bool,
     ) -> ResidentNativeMailboxTakeOutcome<Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>>
     {
-        let Some(_current) = self.current.filter(|_| self.addresses_current(pid)) else {
+        if !self.addresses_current(pid) {
             return ResidentNativeMailboxTakeOutcome {
                 work_performed: 0,
                 result: Ok(None),
             };
-        };
+        }
         let Some(heap) = self.current_heap else {
             return ResidentNativeMailboxTakeOutcome {
                 work_performed: 0,
@@ -667,6 +682,11 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             .as_deref_mut()
             .expect("a native mailbox take retains cancellation custody beyond the resident loan");
         self.backend.take_native_mailbox_message_owned(
+            &mut *self
+                .current
+                .as_mut()
+                .expect("a checked current resident remains bound")
+                .process,
             pid,
             ResidentNativeMailboxTermScope {
                 heap,
@@ -820,7 +840,11 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             process.take_fiber_wake_timer();
             process.flags.is_fiber && process.pending_trap.is_some()
         });
-        accepted && self.backend.publish_pending_trap(pid)
+        accepted
+            && self.backend.publish_pending_trap(
+                self.current.as_mut().map(|current| &mut *current.process),
+                pid,
+            )
     }
 
     /// Register a one-shot I/O reply completion slot on a process.
@@ -841,7 +865,10 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
 
     /// Cancel an exact receive timer reference.
     pub fn cancel_receive_timer_ref(&mut self, timer_ref: &DreamRef) {
-        self.backend.cancel_receive_timer_ref(timer_ref);
+        self.backend.cancel_receive_timer_ref(
+            self.current.as_mut().map(|current| &mut *current.process),
+            timer_ref,
+        );
     }
 
     /// Record one selective-receive scan when observability is enabled.

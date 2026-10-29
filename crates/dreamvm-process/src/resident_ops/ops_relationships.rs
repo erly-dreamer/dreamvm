@@ -32,17 +32,29 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
 
     /// Establish a co-resident process link.
     pub fn link(&mut self, left: &Pid, right: &Pid) -> bool {
-        self.backend.link(left, right)
+        self.backend.link(
+            self.current.as_mut().map(|current| &mut *current.process),
+            left,
+            right,
+        )
     }
 
     /// Remove a co-resident process link.
     pub fn unlink(&mut self, left: &Pid, right: &Pid) -> bool {
-        self.backend.unlink(left, right)
+        self.backend.unlink(
+            self.current.as_mut().map(|current| &mut *current.process),
+            left,
+            right,
+        )
     }
 
     /// Mark one process's link half as priority.
     pub fn mark_link_priority(&mut self, linker: &Pid, peer: &Pid) {
-        self.backend.mark_link_priority(linker, peer);
+        self.backend.mark_link_priority(
+            self.current.as_mut().map(|current| &mut *current.process),
+            linker,
+            peer,
+        );
     }
 
     /// Establish a co-resident process monitor.
@@ -52,7 +64,13 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         target: &Pid,
         monitor_ref: DreamRef,
     ) -> Option<MonitorRef> {
-        self.backend.monitor(observer, target, monitor_ref, None)
+        self.backend.monitor(
+            self.current.as_mut().map(|current| &mut *current.process),
+            observer,
+            target,
+            monitor_ref,
+            None,
+        )
     }
 
     /// Establish a co-resident registered-name process monitor.
@@ -63,13 +81,22 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         monitor_ref: DreamRef,
         registered_name: AtomIndex,
     ) -> Option<MonitorRef> {
-        self.backend
-            .monitor(observer, target, monitor_ref, Some(registered_name))
+        self.backend.monitor(
+            self.current.as_mut().map(|current| &mut *current.process),
+            observer,
+            target,
+            monitor_ref,
+            Some(registered_name),
+        )
     }
 
     /// Mark an outgoing monitor as priority.
     pub fn mark_monitor_priority(&mut self, observer: &Pid, monitor_ref: &DreamRef) {
-        self.backend.mark_monitor_priority(observer, monitor_ref);
+        self.backend.mark_monitor_priority(
+            self.current.as_mut().map(|current| &mut *current.process),
+            observer,
+            monitor_ref,
+        );
     }
 
     /// Record state for an outstanding distributed spawn reply.
@@ -79,8 +106,12 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         request_ref: DreamRef,
         state: DistSpawnReplyState,
     ) -> bool {
-        self.backend
-            .record_dist_spawn_reply_state(requester, request_ref, state)
+        self.backend.record_dist_spawn_reply_state(
+            self.current.as_mut().map(|current| &mut *current.process),
+            requester,
+            request_ref,
+            state,
+        )
     }
 
     /// Consume state for an outstanding distributed spawn reply.
@@ -89,8 +120,11 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         requester: &Pid,
         request_ref: &DreamRef,
     ) -> Option<DistSpawnReplyState> {
-        self.backend
-            .take_dist_spawn_reply_state(requester, request_ref)
+        self.backend.take_dist_spawn_reply_state(
+            self.current.as_mut().map(|current| &mut *current.process),
+            requester,
+            request_ref,
+        )
     }
 
     /// Retain cleanup for a distributed spawn whose requester disappeared.
@@ -454,7 +488,10 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         normal_kills: bool,
         priority: bool,
     ) -> bool {
-        if !self.backend.is_alive(target) {
+        if !self.backend.is_alive(
+            self.current.as_ref().map(|current| &*current.process),
+            target,
+        ) {
             return false;
         }
         let delivered = self.write_process(target, |process| {
@@ -507,7 +544,10 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         from: DreamPort,
         reason: crate::ExitReason,
     ) -> bool {
-        if !self.backend.is_alive(target) {
+        if !self.backend.is_alive(
+            self.current.as_ref().map(|current| &*current.process),
+            target,
+        ) {
             return false;
         }
         let delivered = self.write_process(target, |process| {

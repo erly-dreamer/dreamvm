@@ -32,7 +32,11 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         target: &Pid,
         source: &mut Option<crate::SelectedTraceChangeRequest>,
     ) -> Result<std::thread::Result<bool>, dreamvm_error::SelectedTraceChangeOutcome> {
-        self.backend.publish_selected_trace_change(target, source)
+        self.backend.publish_selected_trace_change(
+            self.current.as_mut().map(|current| &mut *current.process),
+            target,
+            source,
+        )
     }
 
     /// Read an owned copy of a process's sequential-trace token.
