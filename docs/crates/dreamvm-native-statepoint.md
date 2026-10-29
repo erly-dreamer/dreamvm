@@ -114,6 +114,22 @@ still requires joined emission, runtime publication, lifetime and ordinary
 release qualification. A source plan grants no generated entry or effect
 authority.
 
+## Canonical run source planning
+
+The canonical run candidate consumes the same bounded transaction source plan
+and its original execution IR, initialization and frame facts. The backend
+joins the exact instructions, operands, successors and fixed costs to its own
+source commitment and checks initialized term uses before emitting a source.
+The completed-function consumer independently checks the emitted control,
+helper calls and receipts against those bound facts. Neither the plan nor its
+fingerprint qualifies executable text or a callable generation.
+
+Canonical X and Y registers and the process-owned return and catch frames
+remain the execution and root authority. This source plan creates no native
+root bank, frame stack or scheduler owner. The runtime must separately bind the
+exact generation and preserve canonical state across linked calls and escapes,
+as specified by the [canonical run contract](../design/s4-native-frames-and-links.md#canonical-state-native-run).
+
 ## Integer recursion parked-parent component
 
 The actual integer recursion compiler now joins its emitted two-word parent
