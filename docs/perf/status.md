@@ -28,6 +28,12 @@ fifteen-pair ring repeat has fourteen slower pairs and +1.277% median CPU,
 despite lower instructions. The result is mixed, with an unexplained ring
 regression; it does not replace selected-product standing below.
 
+The [seated fitting-send loan](rejected/dreamvm-sched.md#seated-fitting-send-peer-loan)
+is rejected and removed. Ring instructions fall about 0.9%, but eleven of
+twelve pairs use more CPU. The selected stopped-peer path remains; useful
+queue and accepted-publication failure controls are retained. This result does
+not change the selected standing below.
+
 ## Cold map holders
 
 The selected [map operation holders](runs/cold-map-holders-2026-10-29.md) are

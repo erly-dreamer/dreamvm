@@ -45,6 +45,13 @@ Resume attribution of shared ordinary transaction costs before another native
 helper protocol. Verify candidates against current consumers: the compact
 construction and scalar tuple-copy cuts already meet the allocation ceiling.
 
+The [seated fitting-send loan](../perf/rejected/dreamvm-sched.md#seated-fitting-send-peer-loan)
+is rejected after repeated ring CPU loss despite fewer instructions. Its
+prepared-address and in-place borrow remove real work, but do not establish a
+useful implementation. Keep the selected withdrawal path and retained failure
+controls; resume attribution of a larger shared execution boundary rather than
+tuning this shape's inline or layout policy.
+
 ## Implementation priorities
 
 Use current source and matched measurements to choose the highest-value

@@ -3,8 +3,8 @@
 One file per crate, named after the crate (`dreamvm-alloc.md`), records
 performance changes that were tried and not adopted, so nobody repeats an
 experiment without knowing its result. Ideas not yet tried belong in
-[investigate later](../investigate-later.md); adopted changes carry their
-measurements in their commit messages. A lever investigated over many steps
+[investigate later](../investigate-later.md); adopted changes belong in
+[performance status](../status.md) and their owning reports. A lever investigated over many steps
 keeps its explanation in [experiments](../experiments/README.md); its entry here
 carries the verdict and links to it.
 
@@ -41,10 +41,10 @@ Each entry is a `##` heading naming the idea, then:
 - **Evidence:** the date, what the baseline was, the workload or bench and
   how it was run (pinning, repetitions, interleaving), the host class, and the
   medians as deltas against the baseline.
-- **Source:** the change itself. Inline a diff or sketch when it fits on a
-  screen; past that, push the candidate to a tag named
-  `perf-rejected/<crate>/<idea>` and name the tag. Do not cite commit hashes;
-  rebases rewrite them.
+- **Source:** describe the changed mechanism or inline a short diff or sketch.
+  Retain useful rejected source in normal Git history rather than creating
+  backup branches or evidence tags. Exact frozen identities belong in a dated
+  run when needed; do not put commit hashes in durable source descriptions.
 - **Reopen when:** the condition that would change the answer.
 
 Verdicts follow [performance](../../stewardship/performance.md): a candidate

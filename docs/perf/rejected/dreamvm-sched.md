@@ -1,5 +1,85 @@
 # Scheduler performance candidates
 
+## Seated fitting-send peer loan
+
+**Idea:** Consume the existing prepared receiver address in
+`with_stopped_send_peer_terms`, borrow its body in place, and remove the second
+PID lookup and temporary peer withdrawal/restoration from fitting PID and
+alias sends. Queued peers retain their position; parked completion prepares
+its tail enqueue and the sender's saved-gap repair before copying.
+
+**Verdict:** slower. Ring uses fewer instructions but more CPU in eleven of
+twelve pairs across two campaigns. Restore the selected stopped-peer path;
+retain the useful queue, unwind and real post-publication failure controls.
+This result does not close the broader shared-execution cost investigation.
+
+**Evidence:** Measured 2026-10-29 on Linux x86-64 with matched ordinary default CLI releases,
+Rust 1.95.0, the same erly checkout and no observer or profiling overrides.
+The parent is the [selected cold map-holder product](../runs/cold-map-holders-2026-10-29.md).
+Pinned OTP 29.0.5 supplies complete expected output for every invocation.
+CPU is whole-child wait4 user plus system time; user-only instructions include
+the common wrapper. Startup is included.
+
+Each initial row has three A/A and three alternating A/B pairs after symmetric
+warmups. Ring repeats independently with nine of each. Both products use the
+same core and unchanged powersave governor, with a separate control core.
+Builds and tests are stopped; peak observed sibling activity is below 0.9%.
+Ranges are observed sample minima and maxima, not confidence intervals.
+
+| Original work | A/B pairs | Parent CPU ms (range) | Candidate CPU ms (range) | CPU change | Instruction change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `ring:run(1000,750000)`, initial | 3 | 3234.282 (3226.417-3239.546) | 3320.538 (3261.777-3330.932) | +2.667% | -0.919% |
+| Same ring, independent repeat | 9 | 3256.949 (3241.832-3331.191) | 3286.607 (3259.245-3360.121) | +0.911% | -0.916% |
+| `ping_pong_bench:run(300000)` | 3 | 13479.187 (13359.737-13627.950) | 13683.334 (13563.841-13690.400) | +1.515% | -0.191% |
+| `subsys_etf:run(500)` | 3 | 4497.681 (4497.155-4507.789) | 4508.059 (4503.471-4512.679) | +0.231% | near zero |
+
+Initial ring ranges separate with every pair slower. Repeat ranges overlap,
+but eight of nine pairs are slower; cycles rise 0.917%. Ring A/A ranges overlap
+in both campaigns. Request ranges overlap with substantial A/A drift, and ETF
+ranges overlap. Neither establishes an improvement.
+
+| Frozen product | Executable SHA-256 |
+| --- | --- |
+| Parent | `ed17958ee71d9dd1f1d7c28da9ee3844fcb6df090de279484b187f96127664b0` |
+| Candidate | `5085361b53e7e4ac388afa036ef0bc1156a096dd830bda75d5c3989dc7921058` |
+
+For replay, reconstruct the candidate from the scheduler's "clarify send panic
+control" checkpoint before "restore stopped peer send ownership" in normal Git
+history. Build both with `cargo build --release --locked -p dreamvm-cli --bin
+dreamvm`. Set `DREAM_SOURCE` to the checkout containing the runner, the frozen
+executable and fixture paths, distinct measurement and control cores, and
+`WORKDIR` to scratch space outside the repositories:
+
+```sh
+printf '750\n' > "$WORKDIR/ring.stdout"
+taskset -c "$CONTROL_CPU" python3 "$DREAM_SOURCE/scripts/perf-fixed-compare.py" \
+  --baseline "$BASELINE" --candidate "$CANDIDATE" --cpu "$MEASURE_CPU" \
+  --reps 9 --timeout 90 --task-cpu wait4-total --peak-rss \
+  --expected-stdout "$WORKDIR/ring.stdout" --output "$WORKDIR/ring.json" -- \
+  run "$FIXTURES/ring.beam" ring:run/2 1000 750000 --pa "$FIXTURES"
+```
+
+The other rows use the same [fixed-work method](../runs/runtime-cost-refresh-2026-10-27.md#measurement)
+and retained original inputs; requests also load the frozen OTP-helper path.
+Keep raw captures outside the repository.
+
+**Source:** The specialized loan used the prepared address and qualified the
+seated body instead of constructing `PeerWithdrawal`. Its consuming tail kept
+queued membership unchanged or committed the preadmitted parked wake. Generic
+withdrawal remained for other consumers. Assembly confirms smaller PID loan
+and outer commit code and stack reservations; normalized heap callbacks,
+direct-message commit and scalar-copy instructions are unchanged. No added
+large move or established code-layout cause explains the ring loss. Eligible
+parked aliases also prepared an unused enqueue plan because their callback
+always declines immediate completion; removing that excess would not address
+the ring result. Both source reviews and focused controls pass. The production
+prototype is removed rather than retained behind another selector.
+
+**Reopen when:** New attribution supports a materially different complete
+owner boundary that improves the original ring and request consumers against
+the current selected code. Fewer instructions alone and speculative inline or
+layout changes do not justify another variant.
+
 ## Separate branch for monitor-only post-GC heap observation
 
 **Idea:** In `run_loop/mod.rs`, skip the monitor-only `heap_scope.observation()`
