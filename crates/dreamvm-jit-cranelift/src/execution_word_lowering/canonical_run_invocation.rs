@@ -33,230 +33,6 @@ pub(crate) struct CanonicalRunContext<'invoke, 'scope, 'dispatch, 'ctx, 'heap> {
     observed_pair_depth: Option<usize>,
 }
 
-#[cfg(test)]
-pub(crate) mod observation {
-    use std::cell::Cell;
-
-    #[derive(Clone, Copy, Default, Debug)]
-    pub(crate) struct Counts {
-        pub(crate) gen_client_steps: u32,
-        pub(crate) gen_server_steps: u32,
-        pub(crate) gen_callback_steps: u32,
-        pub(crate) gen_callback_scalar_publications: u32,
-        pub(crate) gen_reply_steps: u32,
-        pub(crate) ring_steps: u32,
-        pub(crate) ring_scalar_publications: u32,
-        pub(crate) parent_entries: u32,
-        pub(crate) parent_steps: u32,
-        pub(crate) parent_before_source: Option<u32>,
-        pub(crate) parent_last_before_source: Option<u32>,
-        pub(crate) parent_helper_before: Option<u32>,
-        pub(crate) parent_pressure_on_refusal: bool,
-        pub(crate) parent_refusal_reason: u8,
-        pub(crate) parent_exit_status: Option<u32>,
-        pub(crate) external_ready: u32,
-        pub(crate) external_declined: u32,
-        pub(crate) pair_completed: u32,
-        pub(crate) pair_escapes: u32,
-        pub(crate) linked_child_steps: u32,
-        pub(crate) restored_calls: u32,
-        pub(crate) tail_transfers: u32,
-        pub(crate) forced_minor: bool,
-        pub(crate) forced_heap: Option<(u16, u16, usize, usize, usize, usize, usize)>,
-        pub(crate) root_inventory: Option<(usize, usize, usize, bool, bool)>,
-    }
-    thread_local! {
-        static GEN_PLANS: Cell<Option<([u8; 32], [u8; 32], [[u8; 32]; 2], [u8; 32])>> = const { Cell::new(None) };
-        static RING_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
-        static PARENT_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
-        static CHILD_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
-        static LOOP_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
-        static CHILD_PID: std::cell::RefCell<Option<dreamvm_term::Pid>> = const { std::cell::RefCell::new(None) };
-        static FORCE_MINOR: Cell<bool> = const { Cell::new(false) };
-        static COUNTS: Cell<Counts> = const { Cell::new(Counts { gen_client_steps: 0, gen_server_steps: 0, gen_callback_steps: 0, gen_callback_scalar_publications: 0, gen_reply_steps: 0, ring_steps: 0, ring_scalar_publications: 0, parent_entries: 0, parent_steps: 0, parent_before_source: None, parent_last_before_source: None, parent_helper_before: None, parent_pressure_on_refusal: false, parent_refusal_reason: 0, parent_exit_status: None, external_ready: 0, external_declined: 0, pair_completed: 0, pair_escapes: 0, linked_child_steps: 0, restored_calls: 0, tail_transfers: 0, forced_minor: false, forced_heap: None, root_inventory: None }) };
-    }
-    pub(crate) fn begin_gen_server(
-        client: [u8; 32],
-        reply: [u8; 32],
-        server: [[u8; 32]; 2],
-        callback: [u8; 32],
-    ) {
-        RING_PLAN.set(None);
-        PARENT_PLAN.set(None);
-        CHILD_PLAN.set(None);
-        LOOP_PLAN.set(None);
-        COUNTS.set(Counts::default());
-        FORCE_MINOR.set(false);
-        GEN_PLANS.set(Some((client, reply, server, callback)));
-    }
-    pub(crate) fn begin(parent_plan: [u8; 32], child_plan: [u8; 32], loop_plan: [u8; 32]) {
-        GEN_PLANS.set(None);
-        RING_PLAN.set(None);
-        PARENT_PLAN.set(Some(parent_plan));
-        CHILD_PID.with_borrow_mut(|pid| *pid = None);
-        CHILD_PLAN.set(Some(child_plan));
-        LOOP_PLAN.set(Some(loop_plan));
-        COUNTS.set(Counts::default());
-        FORCE_MINOR.set(false);
-    }
-    pub(crate) fn begin_ring(plan: [u8; 32]) {
-        GEN_PLANS.set(None);
-        RING_PLAN.set(Some(plan));
-        PARENT_PLAN.set(None);
-        CHILD_PLAN.set(None);
-        LOOP_PLAN.set(None);
-        COUNTS.set(Counts::default());
-        FORCE_MINOR.set(false);
-    }
-    pub(super) fn scalar_published(plan: Option<[u8; 32]>, status: super::Outcome) {
-        if status == super::Outcome::Continue {
-            let mut counts = COUNTS.get();
-            if plan.is_some() && plan == RING_PLAN.get() {
-                counts.ring_scalar_publications = counts.ring_scalar_publications.saturating_add(1);
-            }
-            if let (Some(plan), Some((_, _, _, callback))) = (plan, GEN_PLANS.get()) {
-                if plan == callback {
-                    counts.gen_callback_scalar_publications =
-                        counts.gen_callback_scalar_publications.saturating_add(1);
-                }
-            }
-            COUNTS.set(counts);
-        }
-    }
-    pub(crate) fn force_minor_once() {
-        FORCE_MINOR.set(true);
-    }
-    pub(crate) fn child_pid() -> Option<dreamvm_term::Pid> {
-        CHILD_PID.with_borrow(|pid| pid.clone())
-    }
-    pub(crate) fn snapshot() -> Counts {
-        COUNTS.get()
-    }
-    pub(super) fn entered(plan: Option<[u8; 32]>) {
-        if plan == PARENT_PLAN.get() {
-            let mut counts = COUNTS.get();
-            counts.parent_entries = counts.parent_entries.saturating_add(1);
-            COUNTS.set(counts);
-        }
-    }
-    pub(super) fn escaped(plan: Option<[u8; 32]>, ip: u32, status: u32) {
-        if plan == PARENT_PLAN.get() {
-            let mut counts = COUNTS.get();
-            counts.parent_exit_status.get_or_insert(status);
-            if status == super::Outcome::BeforeSource as u32 {
-                counts.parent_before_source.get_or_insert(ip);
-                counts.parent_last_before_source = Some(ip);
-            }
-            COUNTS.set(counts);
-        }
-    }
-    pub(super) fn is_fixture_pair(parent: Option<[u8; 32]>, child: Option<[u8; 32]>) -> bool {
-        parent.is_some()
-            && parent == PARENT_PLAN.get()
-            && child.is_some()
-            && child == CHILD_PLAN.get()
-    }
-    pub(super) fn pair_completed() {
-        let mut counts = COUNTS.get();
-        counts.pair_completed = counts.pair_completed.saturating_add(1);
-        COUNTS.set(counts);
-    }
-    pub(super) fn pair_escaped() {
-        let mut counts = COUNTS.get();
-        counts.pair_escapes = counts.pair_escapes.saturating_add(1);
-        COUNTS.set(counts);
-    }
-    pub(super) fn external(plan: Option<[u8; 32]>, status: super::Outcome) {
-        if plan == PARENT_PLAN.get() {
-            let mut counts = COUNTS.get();
-            if status == super::Outcome::CallReady {
-                counts.external_ready = counts.external_ready.saturating_add(1);
-            }
-            if status == super::Outcome::BeforeSource {
-                counts.external_declined = counts.external_declined.saturating_add(1);
-            }
-            COUNTS.set(counts);
-        }
-    }
-    #[cfg(feature = "test-observability")]
-    pub(super) fn force_at_child(
-        context: &mut super::CanonicalRunContext<'_, '_, '_, '_, '_>,
-    ) -> bool {
-        if !FORCE_MINOR.get()
-            || context.depth == 0
-            || COUNTS.get().linked_child_steps == 0
-            || context.slots.plan_fingerprint(context.active_slot) != CHILD_PLAN.get()
-        {
-            return false;
-        }
-        FORCE_MINOR.set(false);
-        let inventory = context.scope.test_parent_y_root_inventory();
-        let (pid, x, y, other, retained_workspace, young) = match inventory {
-            Some(value) => value,
-            None => return false,
-        };
-        CHILD_PID.with_borrow_mut(|seat| *seat = Some(pid));
-        dreamvm_gc::reset_gc_observation();
-        let heap = context.scope.test_request_self_minor_gc();
-        let forced = heap.is_some();
-        let mut counts = COUNTS.get();
-        counts.forced_minor = forced;
-        counts.forced_heap = heap;
-        counts.root_inventory = Some((x, y, other, retained_workspace, young));
-        COUNTS.set(counts);
-        forced
-    }
-    pub(super) fn completed(
-        plan: Option<[u8; 32]>,
-        depth: usize,
-        ip: u32,
-        pressure: bool,
-        reason: u8,
-        status: super::Outcome,
-        semantic: bool,
-    ) {
-        let mut counts = COUNTS.get();
-        if semantic && status == super::Outcome::Continue {
-            if let (Some(plan), Some((client, reply, servers, callback))) = (plan, GEN_PLANS.get())
-            {
-                if plan == client {
-                    counts.gen_client_steps = counts.gen_client_steps.saturating_add(1);
-                }
-                if plan == reply {
-                    counts.gen_reply_steps = counts.gen_reply_steps.saturating_add(1);
-                }
-                if servers.contains(&plan) {
-                    counts.gen_server_steps = counts.gen_server_steps.saturating_add(1);
-                }
-                if plan == callback {
-                    counts.gen_callback_steps = counts.gen_callback_steps.saturating_add(1);
-                }
-            }
-        }
-        if plan == RING_PLAN.get() && status == super::Outcome::Continue {
-            counts.ring_steps = counts.ring_steps.saturating_add(1);
-        }
-        if plan == PARENT_PLAN.get() && status == super::Outcome::Continue {
-            counts.parent_steps = counts.parent_steps.saturating_add(1);
-        }
-        if plan == PARENT_PLAN.get() && status == super::Outcome::BeforeSource {
-            counts.parent_helper_before.get_or_insert(ip);
-            counts.parent_pressure_on_refusal = pressure;
-            counts.parent_refusal_reason = reason;
-        }
-        if depth > 0 && plan == CHILD_PLAN.get() && status == super::Outcome::Continue {
-            counts.linked_child_steps = counts.linked_child_steps.saturating_add(1);
-        }
-        if depth > 0 && plan == LOOP_PLAN.get() && status == super::Outcome::ReturnRestored {
-            counts.restored_calls = counts.restored_calls.saturating_add(1);
-        }
-        if depth > 0 && plan == CHILD_PLAN.get() && status == super::Outcome::TailReady {
-            counts.tail_transfers = counts.tail_transfers.saturating_add(1);
-        }
-        COUNTS.set(counts);
-    }
-}
-
 // The enclosing verified invocation owns these atomics throughout the call.
 unsafe fn observers_current(run: &CanonicalRunPrefix) -> bool {
     // SAFETY: `with_leaf` checked the pointers and the lexical invocation
@@ -1764,5 +1540,236 @@ pub(super) unsafe extern "C" fn move_literal(
         with_leaf(run, code, source, |context, receipt, _run| {
             context.scope.move_literal(receipt, coordinate, destination)
         })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod observation {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy)]
+    struct GenPlans {
+        client: [u8; 32],
+        reply: [u8; 32],
+        servers: [[u8; 32]; 2],
+        callback: [u8; 32],
+    }
+
+    #[derive(Clone, Copy, Default, Debug)]
+    pub(crate) struct Counts {
+        pub(crate) gen_client_steps: u32,
+        pub(crate) gen_server_steps: u32,
+        pub(crate) gen_callback_steps: u32,
+        pub(crate) gen_callback_scalar_publications: u32,
+        pub(crate) gen_reply_steps: u32,
+        pub(crate) ring_steps: u32,
+        pub(crate) ring_scalar_publications: u32,
+        pub(crate) parent_entries: u32,
+        pub(crate) parent_steps: u32,
+        pub(crate) parent_before_source: Option<u32>,
+        pub(crate) parent_last_before_source: Option<u32>,
+        pub(crate) parent_helper_before: Option<u32>,
+        pub(crate) parent_pressure_on_refusal: bool,
+        pub(crate) parent_refusal_reason: u8,
+        pub(crate) parent_exit_status: Option<u32>,
+        pub(crate) external_ready: u32,
+        pub(crate) external_declined: u32,
+        pub(crate) pair_completed: u32,
+        pub(crate) pair_escapes: u32,
+        pub(crate) linked_child_steps: u32,
+        pub(crate) restored_calls: u32,
+        pub(crate) tail_transfers: u32,
+        pub(crate) forced_minor: bool,
+        pub(crate) forced_heap: Option<(u16, u16, usize, usize, usize, usize, usize)>,
+        pub(crate) root_inventory: Option<(usize, usize, usize, bool, bool)>,
+    }
+    thread_local! {
+        static GEN_PLANS: Cell<Option<GenPlans>> = const { Cell::new(None) };
+        static RING_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
+        static PARENT_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
+        static CHILD_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
+        static LOOP_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
+        static CHILD_PID: std::cell::RefCell<Option<dreamvm_term::Pid>> = const { std::cell::RefCell::new(None) };
+        static FORCE_MINOR: Cell<bool> = const { Cell::new(false) };
+        static COUNTS: Cell<Counts> = const { Cell::new(Counts { gen_client_steps: 0, gen_server_steps: 0, gen_callback_steps: 0, gen_callback_scalar_publications: 0, gen_reply_steps: 0, ring_steps: 0, ring_scalar_publications: 0, parent_entries: 0, parent_steps: 0, parent_before_source: None, parent_last_before_source: None, parent_helper_before: None, parent_pressure_on_refusal: false, parent_refusal_reason: 0, parent_exit_status: None, external_ready: 0, external_declined: 0, pair_completed: 0, pair_escapes: 0, linked_child_steps: 0, restored_calls: 0, tail_transfers: 0, forced_minor: false, forced_heap: None, root_inventory: None }) };
+    }
+    pub(crate) fn begin_gen_server(
+        client: [u8; 32],
+        reply: [u8; 32],
+        server: [[u8; 32]; 2],
+        callback: [u8; 32],
+    ) {
+        RING_PLAN.set(None);
+        PARENT_PLAN.set(None);
+        CHILD_PLAN.set(None);
+        LOOP_PLAN.set(None);
+        COUNTS.set(Counts::default());
+        FORCE_MINOR.set(false);
+        GEN_PLANS.set(Some(GenPlans { client, reply, servers: server, callback }));
+    }
+    pub(crate) fn begin(parent_plan: [u8; 32], child_plan: [u8; 32], loop_plan: [u8; 32]) {
+        GEN_PLANS.set(None);
+        RING_PLAN.set(None);
+        PARENT_PLAN.set(Some(parent_plan));
+        CHILD_PID.with_borrow_mut(|pid| *pid = None);
+        CHILD_PLAN.set(Some(child_plan));
+        LOOP_PLAN.set(Some(loop_plan));
+        COUNTS.set(Counts::default());
+        FORCE_MINOR.set(false);
+    }
+    pub(crate) fn begin_ring(plan: [u8; 32]) {
+        GEN_PLANS.set(None);
+        RING_PLAN.set(Some(plan));
+        PARENT_PLAN.set(None);
+        CHILD_PLAN.set(None);
+        LOOP_PLAN.set(None);
+        COUNTS.set(Counts::default());
+        FORCE_MINOR.set(false);
+    }
+    pub(super) fn scalar_published(plan: Option<[u8; 32]>, status: super::Outcome) {
+        if status == super::Outcome::Continue {
+            let mut counts = COUNTS.get();
+            if plan.is_some() && plan == RING_PLAN.get() {
+                counts.ring_scalar_publications = counts.ring_scalar_publications.saturating_add(1);
+            }
+            if let (Some(plan), Some(plans)) = (plan, GEN_PLANS.get())
+                && plan == plans.callback
+            {
+                counts.gen_callback_scalar_publications =
+                    counts.gen_callback_scalar_publications.saturating_add(1);
+            }
+            COUNTS.set(counts);
+        }
+    }
+    pub(crate) fn force_minor_once() {
+        FORCE_MINOR.set(true);
+    }
+    pub(crate) fn child_pid() -> Option<dreamvm_term::Pid> {
+        CHILD_PID.with_borrow(|pid| pid.clone())
+    }
+    pub(crate) fn snapshot() -> Counts {
+        COUNTS.get()
+    }
+    pub(super) fn entered(plan: Option<[u8; 32]>) {
+        if plan == PARENT_PLAN.get() {
+            let mut counts = COUNTS.get();
+            counts.parent_entries = counts.parent_entries.saturating_add(1);
+            COUNTS.set(counts);
+        }
+    }
+    pub(super) fn escaped(plan: Option<[u8; 32]>, ip: u32, status: u32) {
+        if plan == PARENT_PLAN.get() {
+            let mut counts = COUNTS.get();
+            counts.parent_exit_status.get_or_insert(status);
+            if status == super::Outcome::BeforeSource as u32 {
+                counts.parent_before_source.get_or_insert(ip);
+                counts.parent_last_before_source = Some(ip);
+            }
+            COUNTS.set(counts);
+        }
+    }
+    pub(super) fn is_fixture_pair(parent: Option<[u8; 32]>, child: Option<[u8; 32]>) -> bool {
+        parent.is_some()
+            && parent == PARENT_PLAN.get()
+            && child.is_some()
+            && child == CHILD_PLAN.get()
+    }
+    pub(super) fn pair_completed() {
+        let mut counts = COUNTS.get();
+        counts.pair_completed = counts.pair_completed.saturating_add(1);
+        COUNTS.set(counts);
+    }
+    pub(super) fn pair_escaped() {
+        let mut counts = COUNTS.get();
+        counts.pair_escapes = counts.pair_escapes.saturating_add(1);
+        COUNTS.set(counts);
+    }
+    pub(super) fn external(plan: Option<[u8; 32]>, status: super::Outcome) {
+        if plan == PARENT_PLAN.get() {
+            let mut counts = COUNTS.get();
+            if status == super::Outcome::CallReady {
+                counts.external_ready = counts.external_ready.saturating_add(1);
+            }
+            if status == super::Outcome::BeforeSource {
+                counts.external_declined = counts.external_declined.saturating_add(1);
+            }
+            COUNTS.set(counts);
+        }
+    }
+    #[cfg(feature = "test-observability")]
+    pub(super) fn force_at_child(
+        context: &mut super::CanonicalRunContext<'_, '_, '_, '_, '_>,
+    ) -> bool {
+        if !FORCE_MINOR.get()
+            || context.depth == 0
+            || COUNTS.get().linked_child_steps == 0
+            || context.slots.plan_fingerprint(context.active_slot) != CHILD_PLAN.get()
+        {
+            return false;
+        }
+        FORCE_MINOR.set(false);
+        let inventory = context.scope.test_parent_y_root_inventory();
+        let (pid, x, y, other, retained_workspace, young) = match inventory {
+            Some(value) => value,
+            None => return false,
+        };
+        CHILD_PID.with_borrow_mut(|seat| *seat = Some(pid));
+        dreamvm_gc::reset_gc_observation();
+        let heap = context.scope.test_request_self_minor_gc();
+        let forced = heap.is_some();
+        let mut counts = COUNTS.get();
+        counts.forced_minor = forced;
+        counts.forced_heap = heap;
+        counts.root_inventory = Some((x, y, other, retained_workspace, young));
+        COUNTS.set(counts);
+        forced
+    }
+    pub(super) fn completed(
+        plan: Option<[u8; 32]>,
+        depth: usize,
+        ip: u32,
+        pressure: bool,
+        reason: u8,
+        status: super::Outcome,
+        semantic: bool,
+    ) {
+        let mut counts = COUNTS.get();
+        if semantic && status == super::Outcome::Continue
+            && let (Some(plan), Some(plans)) = (plan, GEN_PLANS.get())
+        {
+            if plan == plans.client {
+                counts.gen_client_steps = counts.gen_client_steps.saturating_add(1);
+            }
+            if plan == plans.reply {
+                counts.gen_reply_steps = counts.gen_reply_steps.saturating_add(1);
+            }
+            if plans.servers.contains(&plan) {
+                counts.gen_server_steps = counts.gen_server_steps.saturating_add(1);
+            }
+            if plan == plans.callback {
+                counts.gen_callback_steps = counts.gen_callback_steps.saturating_add(1);
+            }
+        }
+        if plan == RING_PLAN.get() && status == super::Outcome::Continue {
+            counts.ring_steps = counts.ring_steps.saturating_add(1);
+        }
+        if plan == PARENT_PLAN.get() && status == super::Outcome::Continue {
+            counts.parent_steps = counts.parent_steps.saturating_add(1);
+        }
+        if plan == PARENT_PLAN.get() && status == super::Outcome::BeforeSource {
+            counts.parent_helper_before.get_or_insert(ip);
+            counts.parent_pressure_on_refusal = pressure;
+            counts.parent_refusal_reason = reason;
+        }
+        if depth > 0 && plan == CHILD_PLAN.get() && status == super::Outcome::Continue {
+            counts.linked_child_steps = counts.linked_child_steps.saturating_add(1);
+        }
+        if depth > 0 && plan == LOOP_PLAN.get() && status == super::Outcome::ReturnRestored {
+            counts.restored_calls = counts.restored_calls.saturating_add(1);
+        }
+        if depth > 0 && plan == CHILD_PLAN.get() && status == super::Outcome::TailReady {
+            counts.tail_transfers = counts.tail_transfers.saturating_add(1);
+        }
+        COUNTS.set(counts);
     }
 }
