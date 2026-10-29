@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! End-to-end `:dbg` / `recon`-style trace oracle.
 //!
 //! This proves that match-spec evaluation, trace tuple completeness, and trace

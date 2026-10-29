@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! VM ownership tests for code-load invalidation generations.
 
 use std::sync::Arc;

@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! `dbg:tpl` call-trace pattern WHITELIST oracle (observability O5).
 //!
 //! This oracle pins the divergence that broke the full `dbg:tpl` flow: DREAM

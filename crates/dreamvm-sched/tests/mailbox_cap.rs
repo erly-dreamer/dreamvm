@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Integration coverage for the `max_message_queue_len` mailbox cap.
 //!
 //! OTP has no mailbox cap, so only the disabled path has an OTP oracle. These

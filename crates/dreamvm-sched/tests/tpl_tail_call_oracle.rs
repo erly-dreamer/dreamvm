@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! `dbg:tpl` LOCAL-TAIL-CALL trace oracle (observability O5).
 //!
 //! Companion to `dbg_trace_smoke_oracle.rs`. That oracle reaches the traced

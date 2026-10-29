@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Behavioral evidence for canonical boot configuration publication.
 
 use dreamvm_sched::BootExecError;

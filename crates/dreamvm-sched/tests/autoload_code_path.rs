@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! End-to-end coverage for on-demand module loading from the code path.
 //!
 //! This is the decisive end-to-end proof of the auto-load hook (DREAM's

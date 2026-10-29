@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! `erlang:length/1` over a very long list must not starve its co-runners.
 //!
 //! `length/1` is the one guard BIF that is not constant-time. OTP slices it:

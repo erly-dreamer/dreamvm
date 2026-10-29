@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM differential for selected cross-bank `swap` execution.
 
 use std::process::Command;

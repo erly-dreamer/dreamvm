@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! End-to-end proof of the native-callback-into-BEAM primitive
 //! (`Scheduler::native_callback_handle` -> `HostOp::ApplyMfaNative` -> transient
 //! applier -> one-shot result sink).

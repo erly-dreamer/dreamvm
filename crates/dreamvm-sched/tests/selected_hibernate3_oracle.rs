@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM differential for selected `erlang:hibernate/3`.
 
 use std::process::Command;

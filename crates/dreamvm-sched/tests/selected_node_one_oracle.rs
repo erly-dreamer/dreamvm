@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM differential for process-qualified `erlang:node/1`.
 
 use std::process::Command;

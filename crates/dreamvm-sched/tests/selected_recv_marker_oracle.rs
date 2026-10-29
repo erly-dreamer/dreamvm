@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM differential for the receive-marker timeout path.
 
 use std::process::Command;

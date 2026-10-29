@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Verified root-composition observation after ordinary collection commits.
 
 #![cfg(feature = "test-observability")]

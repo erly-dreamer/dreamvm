@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM differential for selected `init:get_argument/1` settlement.
 
 use std::process::Command;

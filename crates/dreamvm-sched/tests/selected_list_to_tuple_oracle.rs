@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM differential for selected `erlang:list_to_tuple/1`.
 
 use std::process::Command;

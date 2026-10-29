@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM differential for selected bare-node application environment reads.
 
 use std::process::Command;

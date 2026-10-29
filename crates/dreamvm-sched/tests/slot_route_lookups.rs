@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! A slot round trip resolves a process's PID route a bounded number of times.
 //!
 //! Each resident body owns the only generation claim that can close or move

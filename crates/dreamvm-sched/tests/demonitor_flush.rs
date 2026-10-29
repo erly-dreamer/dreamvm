@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! `erlang:demonitor(Ref, [flush])` scrubs an already-fired monitor's DOWN.
 //!
 //! When the monitored process exits before the demonitor, the DOWN signal is

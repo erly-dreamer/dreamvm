@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! PendingSpawn lifecycle oracle for selected internal system-task CPC.
 
 use std::sync::Arc;

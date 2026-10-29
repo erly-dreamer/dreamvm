@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Pinned-OTP differential: a `badsig` port exit must kill its non-trapping
 //! owner even when that owner is blocked waiting for an io reply.
 //!

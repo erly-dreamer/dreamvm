@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM and pinned-OTP oracle for selected `erlang:process_flag/2`.
 
 use std::process::Command;

@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM regression for the three documentation outcomes of `code:get_doc/1`.
 //!
 //! The pinned OTP code wrapper executes through the ordinary selected code

@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Boot-script executor integration tests.
 //!
 //! The tests compile small Erlang modules with the `mise.toml`-pinned OTP and

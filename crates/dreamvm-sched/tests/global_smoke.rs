@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! `global` module multi-node smoke verification (#93).
 //!
 //! OTP's `global` module is a pure-Erlang gen_server (kernel application,

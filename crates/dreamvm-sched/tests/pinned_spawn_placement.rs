@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM coverage for permanent admission-home placement.
 //!
 //! A BEAM child stays on the scheduler that admits it. When that physical home

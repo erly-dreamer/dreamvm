@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Port BIF wiring: end-to-end proof that `erlang:open_port/2`,
 //! `erlang:port_command/2`, `erlang:port_close/1`, and `erlang:port_info/1`
 //! reach the scheduler's `PortTable` through the interpreter dispatch path.

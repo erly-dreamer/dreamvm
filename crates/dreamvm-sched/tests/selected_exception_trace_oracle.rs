@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Selected `exception_from` producer-to-terminal differential.
 //!
 //! The committed OTP 29.0.5 fixture arms real local exception-trace match

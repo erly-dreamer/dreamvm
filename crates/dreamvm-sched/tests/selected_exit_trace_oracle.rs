@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM evidence for the selected process-exit trace route.
 //!
 //! Both tracees execute committed fixtures compiled by the pinned OTP. The

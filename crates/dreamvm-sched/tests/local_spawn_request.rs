@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Local `erts_internal:spawn_request/4` (same-node async spawn) end-to-end.
 //!
 //! Drives the BIF from real interpreted Erlang compiled with the

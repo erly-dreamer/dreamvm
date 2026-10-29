@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM oracle for selected direct and dynamic `load_nif/2` routing.
 //!
 //! OTP implements a direct call as an instruction with caller-code identity,

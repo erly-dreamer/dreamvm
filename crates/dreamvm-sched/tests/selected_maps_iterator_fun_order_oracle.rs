@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM differential for `maps:iterator/2` fun-order admission.
 
 use std::process::Command;

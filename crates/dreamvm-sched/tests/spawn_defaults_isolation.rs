@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Isolation contract for process defaults shared by scheduler shards.
 
 use std::sync::Arc;

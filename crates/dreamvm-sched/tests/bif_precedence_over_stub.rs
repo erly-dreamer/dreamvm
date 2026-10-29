@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Regression: a function registered as a native BIF wins
 //! over an auto-loaded `.beam` body whose code is `erlang:nif_error(undef)`
 //! (the OTP C-BIF stub shape). Exercised through every BEAM-side cross-module

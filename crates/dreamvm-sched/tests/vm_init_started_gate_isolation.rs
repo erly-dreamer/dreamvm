@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Scheduler-owned completion of `init:notify_when_started/1` subscriptions.
 
 use dreamvm_atom_table::AtomTable;

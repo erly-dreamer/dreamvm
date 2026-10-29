@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! `application:config_change/3` live config reload.
 //!
 //! Tests the OTP config-reload sequence as called by `release_handler`:

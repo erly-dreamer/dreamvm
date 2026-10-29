@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! v0.5 Phase 2 batch 2: end-to-end proof of the new `erlang:*` runtime
 //! interceptions in `dreamvm-interp::dispatch_erlang_runtime_bif`:
 //! `erlang:module_loaded/1` and `erlang:system_info/1`.

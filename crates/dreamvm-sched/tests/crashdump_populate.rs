@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Smoke test: `Scheduler::fill_quiescent_crashdump` populates per-process
 //! fields and module info from real VM state.
 //!

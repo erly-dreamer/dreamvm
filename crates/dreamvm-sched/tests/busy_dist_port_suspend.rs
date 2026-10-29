@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Live wiring for TRUE `busy_dist_port` process-suspend / resume (#157).
 //!
 //! The behavioral half of `busy_dist_port` back-pressure that the

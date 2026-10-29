@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Cross-VM isolation for `cpu_sup:util` previous-sample state.
 
 use dreamvm_atom_table::AtomTable;

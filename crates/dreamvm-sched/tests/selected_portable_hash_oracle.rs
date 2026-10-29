@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM differential and live-holder evidence for portable hash BIFs.
 //!
 //! The committed fixture is compiled by the OTP version pinned in `mise.toml`.

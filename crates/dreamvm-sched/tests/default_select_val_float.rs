@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-bytecode proof for select_val over boxed float literals.
 
 use dreamvm_atom_table::AtomTable;

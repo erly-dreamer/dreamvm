@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Differential oracle: `erlang:statistics` run-queue key family.
 //!
 //! # Purpose

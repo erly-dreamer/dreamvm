@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Byte-level differential battery for the OTP 27+ native `json` module
 //! (`stdlib:json`), run as real OTP 29.0.5 bytecode on the DREAM scheduler.
 //!

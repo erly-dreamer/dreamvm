@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM differential for selected `erlang:get_module_info/2` admission.
 
 use std::process::Command;

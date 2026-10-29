@@ -410,6 +410,627 @@ required-features = ["beam", "test-observability"]
 name = "cross_sched_bare_receive_wakeup"
 required-features = ["beam", "test-observability"]
 
+# Remaining scheduler integration targets exercise BEAM facilities.
+[[test]]
+name = "alloc_pressure_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "async_bif_trap"
+required-features = ["beam", "test-observability"]
+
+[[test]]
+name = "autoload_code_path"
+required-features = ["beam"]
+
+[[test]]
+name = "bif_precedence_over_stub"
+required-features = ["beam"]
+
+[[test]]
+name = "boot_executor"
+required-features = ["beam"]
+
+[[test]]
+name = "boot_seed_publication"
+required-features = ["beam"]
+
+[[test]]
+name = "busy_dist_port_suspend"
+required-features = ["beam"]
+
+[[test]]
+name = "call_ext_append_fixture"
+required-features = ["beam"]
+
+[[test]]
+name = "cfg_reload"
+required-features = ["beam"]
+
+[[test]]
+name = "code_get_doc"
+required-features = ["beam"]
+
+[[test]]
+name = "code_loading_pipeline"
+required-features = ["beam"]
+
+[[test]]
+name = "crashdump_populate"
+required-features = ["beam"]
+
+[[test]]
+name = "cross_sched_is_process_alive"
+required-features = ["beam"]
+
+[[test]]
+name = "cross_sched_name_registry"
+required-features = ["beam"]
+
+[[test]]
+name = "cross_sched_owner_attribution"
+required-features = ["beam"]
+
+[[test]]
+name = "cross_sched_process_enumeration"
+required-features = ["beam"]
+
+[[test]]
+name = "cross_sched_purge_live_frame"
+required-features = ["beam"]
+
+[[test]]
+name = "cross_sched_timer_access"
+required-features = ["beam"]
+
+[[test]]
+name = "cross_sched_trace_flags"
+required-features = ["beam"]
+
+[[test]]
+name = "dbg_tpl_empty_ms_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "dbg_trace_smoke_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "default_select_val_float"
+required-features = ["beam"]
+
+[[test]]
+name = "demonitor_flush"
+required-features = ["beam"]
+
+[[test]]
+name = "dist_send_gc_rootset"
+required-features = ["beam"]
+
+[[test]]
+name = "embedded_boot_mode"
+required-features = ["beam"]
+
+[[test]]
+name = "erl_tracer_module"
+required-features = ["beam"]
+
+[[test]]
+name = "erlang_runtime_bifs"
+required-features = ["beam"]
+
+[[test]]
+name = "erts_internal_bifs"
+required-features = ["beam"]
+
+[[test]]
+name = "eval_runner"
+required-features = ["beam"]
+
+[[test]]
+name = "fenced_etf_encode"
+required-features = ["beam", "test-observability"]
+
+[[test]]
+name = "fiber_thread_pin"
+required-features = ["beam"]
+
+[[test]]
+name = "fitting_send_containment"
+required-features = ["beam", "test-observability"]
+
+[[test]]
+name = "gc_root_observation"
+required-features = ["beam", "test-observability"]
+
+[[test]]
+name = "global_smoke"
+required-features = ["beam"]
+
+[[test]]
+name = "halt_drain"
+required-features = ["beam"]
+
+[[test]]
+name = "inline_effect_laws"
+required-features = ["beam", "test-observability"]
+
+[[test]]
+name = "ip_tracer_live_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "json_module_diff"
+required-features = ["beam"]
+
+[[test]]
+name = "kernel_nodes_delivery"
+required-features = ["beam"]
+
+[[test]]
+name = "kill_trap_parked_no_continuation"
+required-features = ["beam"]
+
+[[test]]
+name = "length_fairness"
+required-features = ["beam", "test-observability"]
+
+[[test]]
+name = "live_resource_close_without_runtime"
+required-features = ["beam", "test-observability"]
+
+[[test]]
+name = "local_alias_reply"
+required-features = ["beam"]
+
+[[test]]
+name = "local_spawn_request"
+required-features = ["beam"]
+
+[[test]]
+name = "logger_ets_harness"
+required-features = ["beam"]
+
+[[test]]
+name = "mailbox_cap"
+required-features = ["beam"]
+
+[[test]]
+name = "module_registry_snapshot"
+required-features = ["beam"]
+
+[[test]]
+name = "monitor_link_signal_battery"
+required-features = ["beam"]
+
+[[test]]
+name = "monitor_publication_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "native_callback_into_beam"
+required-features = ["beam"]
+
+[[test]]
+name = "native_import_isolation"
+required-features = ["beam"]
+
+[[test]]
+name = "observer_cli_bif_surface"
+required-features = ["beam"]
+
+[[test]]
+name = "on_load_execution"
+required-features = ["beam"]
+
+[[test]]
+name = "oracle_gc"
+required-features = ["beam"]
+
+[[test]]
+name = "pending_spawn_control_routing"
+required-features = ["beam"]
+
+[[test]]
+name = "pending_trap_resume"
+required-features = ["beam"]
+
+[[test]]
+name = "pinned_publication_faults"
+required-features = ["beam", "fault-inject"]
+
+[[test]]
+name = "pinned_spawn_placement"
+required-features = ["beam"]
+
+[[test]]
+name = "port_badsig_parked_owner_diff"
+required-features = ["beam"]
+
+[[test]]
+name = "port_bif_wiring"
+required-features = ["beam"]
+
+[[test]]
+name = "prim_file_list_dir_warning_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "process_bif_aggregation"
+required-features = ["beam"]
+
+[[test]]
+name = "process_info_blocked_states_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "process_info_cross_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "process_model_flags"
+required-features = ["beam"]
+
+[[test]]
+name = "receive_self_signal_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "registered_name_monitor_identity_diff"
+required-features = ["beam"]
+
+[[test]]
+name = "root_inventory_ui"
+required-features = ["beam"]
+
+[[test]]
+name = "root_rust_host_admission"
+required-features = ["beam"]
+
+[[test]]
+name = "run_entry_orphan_liveness"
+required-features = ["beam"]
+
+[[test]]
+name = "run_queue_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "schedulers_online_park"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_application_get_env_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_call_ext_append_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_call_on_load_function_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_check_process_code_transport_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_child_admission_abort"
+required-features = ["beam", "test-observability"]
+
+[[test]]
+name = "selected_closing_resident"
+required-features = ["beam", "test-observability"]
+
+[[test]]
+name = "selected_counters_magic_ref_oracle"
+required-features = ["beam", "test-observability"]
+
+[[test]]
+name = "selected_equivalent_equality_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_exception_trace_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_exit_trace_oracle"
+required-features = ["beam", "test-observability"]
+
+[[test]]
+name = "selected_get_map_elements_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_has_map_fields_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_has_map_fields_source_guard"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_hibernate0_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_hibernate3_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_init_get_argument_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_init_notify_targets"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_init_yregs_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_internal_cpc_pending_spawn_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_list_deconstruction_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_list_to_tuple_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_load_nif_abort"
+required-features = ["beam", "fault-inject"]
+
+[[test]]
+name = "selected_load_nif_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_map_update_gc_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_maps_iterator_fun_order_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_maps_large_compound_hash_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_module_info_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_name_export_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_native_record_update_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_net_kernel_value_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_node_one_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_persistent_term_hybrid_detach"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_port_build_retirement_oracle"
+required-features = ["beam", "test-observability"]
+
+[[test]]
+name = "selected_portable_hash_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_process_dictionary_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_process_flag_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_process_info_transport_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_receive_candidate_source_stability"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_recv_marker_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_removed_get_stacktrace_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_resident_action_retry"
+required-features = ["beam", "test-observability"]
+
+[[test]]
+name = "selected_rust_host_dist_fifo"
+required-features = ["beam", "test-observability"]
+
+[[test]]
+name = "selected_self_gc_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_send_destination_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_soft_purge_transport_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_swap_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_tagged_tuple_guard_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_tuple_element_projection_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_update_record_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "selected_yielding_error_info_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "signal_propagation_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "signal_queue_cap"
+required-features = ["beam"]
+
+[[test]]
+name = "slot_generation_reads"
+required-features = ["beam", "test-observability"]
+
+[[test]]
+name = "slot_route_lookups"
+required-features = ["beam", "test-observability"]
+
+[[test]]
+name = "slot_storage_opens"
+required-features = ["beam", "test-observability"]
+
+[[test]]
+name = "spawn_defaults_isolation"
+required-features = ["beam"]
+
+[[test]]
+name = "spawn_into_bif"
+required-features = ["beam"]
+
+[[test]]
+name = "statistics_profile_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "statistics_run_queue_observer"
+required-features = ["beam"]
+
+[[test]]
+name = "stdlib_autoload_smoke"
+required-features = ["beam"]
+
+[[test]]
+name = "stop_reply_vs_linked_exit_order_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "system_monitor_hooks"
+required-features = ["beam"]
+
+[[test]]
+name = "term_printer_private_work_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "time_offset_monitor_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "tpl_bare_local_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "tpl_tail_call_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "tpl_whitelist_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "tpl_xmod_tail_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "trace_info_readback_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "trace_pattern_count_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "trace_session_pattern_perf"
+required-features = ["beam"]
+
+[[test]]
+name = "trace_session_smoke_oracle"
+required-features = ["beam"]
+
+[[test]]
+name = "vm_code_load_epoch_isolation"
+required-features = ["beam"]
+
+[[test]]
+name = "vm_init_started_gate_isolation"
+required-features = ["beam"]
+
+[[test]]
+name = "vm_io_accounting_isolation"
+required-features = ["beam"]
+
+[[test]]
+name = "vm_logging_isolation"
+required-features = ["beam"]
+
+[[test]]
+name = "vm_os_mon_isolation"
+required-features = ["beam"]
+
+[[test]]
+name = "vm_prim_socket_registry_isolation"
+required-features = ["beam"]
+
+[[test]]
+name = "vm_scalar_settings"
+required-features = ["beam"]
+
+[[test]]
+name = "vm_tcp_registry_isolation"
+required-features = ["beam"]
+
+[[test]]
+name = "vm_udp_registry_isolation"
+required-features = ["beam"]
+
+[[test]]
+name = "wedge_sentinel"
+required-features = ["beam"]
+
+[[test]]
+name = "y_slot_exception_reason"
+required-features = ["beam"]
+
 # R3 drive-pass diagnostic bench (benches/drive_pass.rs).
 [[bench]]
 name = "drive_pass"

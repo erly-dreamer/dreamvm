@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM differential for the retired `erlang:get_stacktrace/0` MFA.
 
 use std::process::Command;

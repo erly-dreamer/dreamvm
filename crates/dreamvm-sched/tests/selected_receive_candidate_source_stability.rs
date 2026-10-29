@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM selected receive-candidate source-stability oracle.
 //!
 //! `run/2` receives a compound ID through a direct entry argument, embeds that

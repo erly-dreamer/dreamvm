@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! #111: logger ETS pre-seeded in test harnesses via init_otp_logger_ets.
 //!
 //! ## Problem

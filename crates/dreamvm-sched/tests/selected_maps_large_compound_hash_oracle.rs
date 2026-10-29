@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM differential for compound-key hashing during large map iteration.
 
 use std::process::Command;

@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM differential for selected shallow `update_record` execution.
 
 use std::process::Command;

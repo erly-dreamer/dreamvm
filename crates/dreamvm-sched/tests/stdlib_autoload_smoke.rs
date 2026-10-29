@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Stdlib auto-load verification sweep (v0.6 backlog item).
 //!
 //! Checks that OTP stdlib pure-Erlang modules auto-load correctly from the

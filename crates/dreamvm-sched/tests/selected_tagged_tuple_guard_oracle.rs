@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM differential for the selected `is_tagged_tuple` guard.
 
 use std::process::Command;

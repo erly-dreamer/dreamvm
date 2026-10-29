@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! A Y-sourced `badmatch` builds its reason from the active frame, not from
 //! stale storage above the frame top.
 //!

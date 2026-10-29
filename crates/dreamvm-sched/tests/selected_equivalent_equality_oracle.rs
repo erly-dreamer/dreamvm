@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM differential for selected equality and arithmetic-order guards.
 
 use std::process::Command;

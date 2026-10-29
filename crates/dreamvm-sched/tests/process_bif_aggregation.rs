@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Process-BIF aggregation across crates (Audit round 2, B#2).
 //!
 //! The interpreter's process-aware BIF dispatch consults a single

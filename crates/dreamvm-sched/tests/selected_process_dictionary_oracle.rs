@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM differential for the selected seven-MFA process dictionary.
 
 use std::process::Command;

@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Integration tests for v0.6 system_monitor production hooks.
 //!
 //! # What these tests cover

@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real passive TCP calls retain selected trap holders and resume under their owner.
 
 #![cfg(feature = "test-observability")]

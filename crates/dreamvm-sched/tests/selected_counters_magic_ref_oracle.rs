@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM oracle for the selected `counters` MagicRef vertical.
 //!
 //! Every result is produced by the pinned-OTP fixture through the production

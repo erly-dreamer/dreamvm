@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM differential for sequential `get_map_elements` settlement.
 
 use std::io::Read;

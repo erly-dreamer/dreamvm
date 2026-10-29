@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Cross-scheduler direct liveness observation.
 //!
 //! # The direct-observation contract this guards

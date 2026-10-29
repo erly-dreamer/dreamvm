@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! The `statistics(run_queue_lengths | active_tasks | total_* | run_queues)`
 //! observer wires to REAL per-scheduler run-queue state.
 //!

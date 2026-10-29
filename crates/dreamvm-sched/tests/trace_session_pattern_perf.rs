@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Regression test for trace pattern reduction explosion and slow call execution.
 //!
 //! Verifies that:

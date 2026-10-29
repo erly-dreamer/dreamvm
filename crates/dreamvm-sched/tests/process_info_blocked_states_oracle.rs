@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Cross-process `process_info/2` over OFF-SLOT parked states differential
 //! oracle (ADR 0016).
 //!

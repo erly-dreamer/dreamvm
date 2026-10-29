@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Compile-time boundary for the scheduler-owned root-category seal.
 
 #[test]

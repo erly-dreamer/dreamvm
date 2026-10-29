@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Cross-process `process_info/2` snapshot differential oracle (ADR 0016 and
 //! `docs/design/observability/observability-o4-introspection.md`).
 //!

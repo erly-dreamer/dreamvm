@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! A slot reads and builds process storage through bounded qualification work.
 //!
 //! Every operand read once reopened the process's B5 storage, upgraded the

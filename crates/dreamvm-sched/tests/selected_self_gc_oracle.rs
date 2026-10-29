@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM selected process-local garbage-collection settlement oracle.
 
 use std::sync::Arc;

@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! `dbg:tpl` CROSS-MODULE-TAIL-CALL trace oracle (observability O5).
 //!
 //! Companion to `tpl_tail_call_oracle.rs` (local tail call) and

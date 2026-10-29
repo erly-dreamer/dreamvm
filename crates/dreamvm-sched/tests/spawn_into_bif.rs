@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! BEAM-compat: spawning a process whose entry MFA is a native BIF must run
 //! the BIF and exit `normal`, not exit `undef`.
 //!

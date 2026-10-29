@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Differential oracle test for the GC trigger in `dreamvm-sched`.
 //!
 //! Loads the committed oracle TOML from

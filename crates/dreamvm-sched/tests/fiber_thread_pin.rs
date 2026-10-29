@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Fiber thread affinity when a scheduler moves before its first drive.
 //!
 //! A [`dreamvm_fiber::FiberFuture`] pins to the OS thread of its first poll and

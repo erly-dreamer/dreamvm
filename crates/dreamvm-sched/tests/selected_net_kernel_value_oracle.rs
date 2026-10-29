@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM differential for selected `net_kernel` scalar value intercepts.
 
 use std::process::Command;

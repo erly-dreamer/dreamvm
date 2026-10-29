@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Cross-scheduler `erlang:trace/3` on a concrete pid.
 //!
 //! # The bug this guards

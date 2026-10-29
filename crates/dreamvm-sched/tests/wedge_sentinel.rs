@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Regression tests for parked-process wake publication.
 //!
 //! # Background

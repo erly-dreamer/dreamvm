@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real-BEAM differential for selected `has_map_fields` execution.
 
 use std::process::Command;

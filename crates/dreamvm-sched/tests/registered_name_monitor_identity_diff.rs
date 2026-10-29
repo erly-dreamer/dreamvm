@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Registered-name monitor identity differential at two scheduler homes.
 //!
 //! The committed fixture uses message barriers rather than sleeps. OTP runs

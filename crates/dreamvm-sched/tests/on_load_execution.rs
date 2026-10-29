@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! End-to-end coverage for module loading with `on_load` hooks.
 //!
 //! These tests exercise candidate visibility, single-flight caller parking,

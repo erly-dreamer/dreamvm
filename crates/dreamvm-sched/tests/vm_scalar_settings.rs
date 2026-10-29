@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Cross-VM isolation for BEAM-visible scalar settings.
 
 use std::collections::HashMap;

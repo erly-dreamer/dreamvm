@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Pinned-OTP oracle for `erlang:call_on_load_function/1`.
 //!
 //! OTP's BEAMASM BIF entry deliberately raises `badarg`; compiled CallExt

@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Real init subscriptions preserve duplicates, late name lookup and started answers.
 
 use dreamvm_atom_table::AtomTable;
