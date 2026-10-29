@@ -2594,6 +2594,47 @@ impl NativeCodeService {
             && artifact.transaction_entry().is_some()
     }
 
+    #[cfg(feature = "canonical-run-jit")]
+    fn canonical_run_entry_ready(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+    ) -> bool {
+        let module = callable.module().module();
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            return false;
+        };
+        let state = lock(&self.inner.state);
+        if state.lifecycle != ServiceLifecycle::Open {
+            return false;
+        }
+        let Some(index) = state.find_product_head(
+            source,
+            entry_ip,
+            arity,
+            dreamvm_native_code::NativeExecutionProduct::CanonicalRunAbi36,
+        ) else {
+            return false;
+        };
+        let EntryState::Owned { product, .. } = &state.entry(index).state else {
+            return false;
+        };
+        let Some(StoredArtifact::Production(artifact)) = &product.artifact else {
+            return false;
+        };
+        let Some((plan, _)) = artifact.canonical_run_packet() else {
+            return false;
+        };
+        let Some(head) = module.function_at_ip(entry_ip) else {
+            return false;
+        };
+        head.arity == arity
+            && module.label_offsets.get(&head.entry) == Some(&entry_ip)
+            && plan.execution().source.entry == head.entry
+            && artifact.canonical_run_entry().is_some()
+    }
+
     #[cfg(feature = "scoped-transaction-jit")]
     fn request_transaction_head(
         &self,

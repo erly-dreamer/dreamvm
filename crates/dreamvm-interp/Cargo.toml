@@ -25,7 +25,7 @@ selected-etf-fun-env-index-consumer = []
 # This admits no invocation without its exact ready sealed artifact.
 scoped-term-control-jit = []
 # Private canonical-state run consumer for the owning backend.
-canonical-run-jit = ["dep:dreamvm-native-code"]
+canonical-run-jit = ["dep:dreamvm-native-code", "scoped-transaction-jit"]
 # Private scoped transaction consumer for the owning backend.
 scoped-transaction-jit = ["dep:dreamvm-native-code"]
 # Compile focused binary-match dispatch counters. The normal interpreter and

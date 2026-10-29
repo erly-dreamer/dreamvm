@@ -49,7 +49,7 @@ beam = [
 # Private scoped-term entry joining under the existing dispatcher loan.
 scoped-term-control-jit = ["beam", "dreamvm-interp/scoped-term-control-jit"]
 # Private canonical-state run under the original dispatcher loan.
-canonical-run-jit = ["beam", "dreamvm-interp/canonical-run-jit"]
+canonical-run-jit = ["beam", "scoped-transaction-jit", "dreamvm-interp/canonical-run-jit"]
 # Private transaction entry under the original dispatcher loan.
 scoped-transaction-jit = ["beam", "dreamvm-interp/scoped-transaction-jit"]
 # Direct owning-crate workload, not forwarded by the facade.
