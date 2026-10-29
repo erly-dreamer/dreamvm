@@ -332,6 +332,9 @@ mod tests {
             .expect("verified canonical object loads");
         let extent = first.qualify_canonical_run_extent(&emitted.plan, &emitted.sources).expect("exact packet qualifies");
         assert!(first.canonical_run_entry(&extent).is_some());
+        let mut changed_sources = emitted.sources.to_vec();
+        changed_sources[0].ip ^= 1;
+        assert!(first.qualify_canonical_run_extent(&emitted.plan, &changed_sources).is_none(), "altered source facts cannot qualify an entry");
         let other = PreparedCanonicalRunTextArtifactBuild::prepare(&module, function, &bifs, other_runtime, u64::MAX)
             .expect("other runtime preparation").emit(1024 * 1024).expect("other runtime object");
         let second = crate::safe_artifact_loader::load_canonical_run_artifact_for_store(other.artifact, other.proof, &accounting)
