@@ -22970,53 +22970,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     arity,
                     DispatchOutcome::UserModule,
                 );
-                #[cfg(feature = "scoped-term-control-jit")]
-                let native_caller = self.process.commit_native_external_caller(
-                    self.cur_module.owner(),
-                    self.process.ip,
-                    site.is_tail(),
-                );
-                if site.is_tail() {
-                    if let Some(words) = dealloc {
-                        self.process.retire_atomic_tail_y_slots(words as usize);
-                        self.process.y_top = self.process.y_top.saturating_sub(words as usize);
-                        self.process
-                            .shrink_stack_words((words as usize).saturating_add(1));
-                    }
-                    self.enter_tail_module(target_owner);
-                } else {
-                    let return_module = Some(self.cur_module.replace(target_owner));
-                    self.process.push_return_frame(ReturnFrame {
-                        return_ip: self.process.ip + 1,
-                        return_module,
-                        caller_y_top: self.process.y_top,
-                        caller_stack_words: self.process.stack_words,
-                        return_attachment: None,
-
-                        resident_ets_fold: None,
-                        retained_y_ceiling: 0,
-                        debugger_saved_x: None,
-                        #[cfg(feature = "scoped-term-control-jit")]
-                        native_caller,
-                        #[cfg(not(feature = "scoped-term-control-jit"))]
-                        native_caller: None,
-                        #[cfg(feature = "scoped-transaction-jit")]
-                        transaction_caller: false,
-                    });
-                }
-                self.process.ip = entry_ip;
-                #[cfg(feature = "scoped-term-control-jit")]
-                return self.finish_resolved_beam_entry(
-                    arity,
-                    entry_ip,
-                    Some(if site.is_tail() {
-                        NativeLocalCallKind::Only
-                    } else {
-                        NativeLocalCallKind::Call
-                    }),
-                );
-                #[cfg(not(feature = "scoped-term-control-jit"))]
-                return self.finish_resolved_beam_entry(arity, entry_ip, None);
+                return self.commit_selected_external_fun(target_owner, entry_ip, arity, site, dealloc, true);
             }
 
             let already_failed = self.process.autoload_already_failed(&metadata.module);
@@ -23202,6 +23156,49 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
         self.process.ip = entry_ip;
         self.finish_resolved_beam_entry_with_nomination(arity, entry_ip, None, nominate_native)
+    }
+
+    fn commit_selected_external_fun(
+        &mut self,
+        target_owner: ExecutionModuleOwner,
+        entry_ip: usize,
+        arity: u32,
+        site: DispatchSite,
+        dealloc: Option<u16>,
+        nominate_native: bool,
+    ) -> Result<DispatchStep, InterpError> {
+        #[cfg(feature = "scoped-term-control-jit")]
+        let native_caller = if nominate_native {
+            self.process.commit_native_external_caller(self.cur_module.owner(), self.process.ip, site.is_tail())
+        } else { None };
+        if site.is_tail() {
+            if let Some(words) = dealloc {
+                self.process.retire_atomic_tail_y_slots(words as usize);
+                self.process.y_top = self.process.y_top.saturating_sub(words as usize);
+                self.process.shrink_stack_words((words as usize).saturating_add(1));
+            }
+            self.enter_tail_module(target_owner);
+        } else {
+            let return_module = Some(self.cur_module.replace(target_owner));
+            self.process.push_return_frame(ReturnFrame {
+                return_ip: self.process.ip + 1, return_module,
+                caller_y_top: self.process.y_top, caller_stack_words: self.process.stack_words,
+                return_attachment: None, resident_ets_fold: None, retained_y_ceiling: 0,
+                debugger_saved_x: None,
+                #[cfg(feature = "scoped-term-control-jit")]
+                native_caller,
+                #[cfg(not(feature = "scoped-term-control-jit"))]
+                native_caller: None,
+                #[cfg(feature = "scoped-transaction-jit")]
+                transaction_caller: !nominate_native,
+            });
+        }
+        self.process.ip = entry_ip;
+        #[cfg(feature = "scoped-term-control-jit")]
+        let native = nominate_native.then_some(if site.is_tail() { NativeLocalCallKind::Only } else { NativeLocalCallKind::Call });
+        #[cfg(not(feature = "scoped-term-control-jit"))]
+        let native = None;
+        self.finish_resolved_beam_entry_with_nomination(arity, entry_ip, native, nominate_native)
     }
 
     /// call_fun2 {tag, arity, fun_reg} -- call fun with static annotation.
