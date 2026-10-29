@@ -101,11 +101,18 @@ keeps their distinct build classes and limits.
 
 ## Resident footprint
 
-Move large infrequent detach/map/operation holders out of every idle process
-at existing fallible admissions. Retain exact roots, cleanup and source on
-refusal. Transfer and restoration keep preadmitted typed storage; boxes of
-different custody types are not interchangeable merely because sizes match.
-Do not collapse holders into one enum without establishing legal overlap.
+The current cold map-holder candidate admits complete query and update holders
+at their existing fallible boundaries, retaining exact roots and typed transfer
+storage. Its [density and active-operation comparison](../perf/runs/cold-map-holders-2026-10-29.md)
+shows lower parked BEAM PSS and a repeated small wide-query CPU cost. The trade
+is accepted subject to the integrated gate and workspace tests. Native and
+Fiber density and wider lifecycle qualification remain open.
+
+Continue moving other large infrequent holders out of idle processes at their
+actual admission boundaries. Retain exact roots, cleanup and source on refusal.
+Transfer and restoration keep preadmitted typed storage; boxes of different
+custody types are not interchangeable merely because sizes match. Do not
+collapse holders into one enum without establishing legal overlap.
 
 Cold classic ACCEPT preparation now uses fallibly admitted storage at its
 existing ownership boundary. Test-composition Task and cleanup layouts shrink.

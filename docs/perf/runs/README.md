@@ -26,6 +26,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Cold map holders, 2026-10-29](cold-map-holders-2026-10-29.md)
+
 - [Scoped native transaction candidate, 2026-10-28](scoped-transaction-2026-10-28.md)
 
 - [Direct Process BIF read loan rejected, 2026-10-28](process-bif-loan-2026-10-28.md)
