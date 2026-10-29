@@ -15,7 +15,10 @@ run(Seed, Steps) ->
     Third = Seed + 3,
     Result.
 
-init([]) -> {ok, idle}.
+%% Prime the server heap before the callback creates its fresh Young value.
+init([]) ->
+    true = erts_internal:garbage_collect(major),
+    {ok, idle}.
 
 handle_call({run, Seed, Steps}, _From, idle) ->
     Held = {Seed + 1, [Seed + 2, Seed + 3]},
