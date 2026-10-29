@@ -57,6 +57,7 @@ pub(crate) mod observation {
         pub(crate) restored_calls: u32,
         pub(crate) tail_transfers: u32,
         pub(crate) forced_minor: bool,
+        pub(crate) forced_heap: Option<(u16, u16, usize, usize, usize, usize, usize)>,
         pub(crate) root_inventory: Option<(usize, usize, usize, bool, bool)>,
     }
     thread_local! {
@@ -66,7 +67,7 @@ pub(crate) mod observation {
         static LOOP_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
         static CHILD_PID: std::cell::RefCell<Option<dreamvm_term::Pid>> = const { std::cell::RefCell::new(None) };
         static FORCE_MINOR: Cell<bool> = const { Cell::new(false) };
-        static COUNTS: Cell<Counts> = const { Cell::new(Counts { ring_steps: 0, ring_scalar_publications: 0, parent_entries: 0, parent_steps: 0, parent_before_source: None, parent_last_before_source: None, parent_helper_before: None, parent_pressure_on_refusal: false, parent_refusal_reason: 0, parent_exit_status: None, external_ready: 0, external_declined: 0, pair_completed: 0, pair_escapes: 0, linked_child_steps: 0, restored_calls: 0, tail_transfers: 0, forced_minor: false, root_inventory: None }) };
+        static COUNTS: Cell<Counts> = const { Cell::new(Counts { ring_steps: 0, ring_scalar_publications: 0, parent_entries: 0, parent_steps: 0, parent_before_source: None, parent_last_before_source: None, parent_helper_before: None, parent_pressure_on_refusal: false, parent_refusal_reason: 0, parent_exit_status: None, external_ready: 0, external_declined: 0, pair_completed: 0, pair_escapes: 0, linked_child_steps: 0, restored_calls: 0, tail_transfers: 0, forced_minor: false, forced_heap: None, root_inventory: None }) };
     }
     pub(crate) fn begin(parent_plan: [u8; 32], child_plan: [u8; 32], loop_plan: [u8; 32]) {
         RING_PLAN.set(None);
@@ -137,9 +138,11 @@ pub(crate) mod observation {
         let (pid, x, y, other, retained_workspace, young) = match inventory { Some(value) => value, None => return false };
         CHILD_PID.with_borrow_mut(|seat| *seat = Some(pid));
         dreamvm_gc::reset_gc_observation();
-        let forced = context.scope.test_request_self_minor_gc();
+        let heap = context.scope.test_request_self_minor_gc();
+        let forced = heap.is_some();
         let mut counts = COUNTS.get();
         counts.forced_minor = forced;
+        counts.forced_heap = heap;
         counts.root_inventory = Some((x, y, other, retained_workspace, young));
         COUNTS.set(counts);
         forced

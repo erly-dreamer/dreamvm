@@ -754,13 +754,17 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
     /// Request a Minor through the running resident's original self-GC owner.
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]
-    pub fn test_request_self_minor_gc(&mut self) -> bool {
+    pub fn test_request_self_minor_gc(&mut self) -> Option<(u16, u16, usize, usize, usize, usize, usize)> {
         self.with_dispatcher(|dispatcher| {
             let pid = dispatcher.process.pid.clone();
-            let Some(context) = dispatcher.proc_ctx.as_mut() else { return false; };
+            let context = dispatcher.proc_ctx.as_mut()?;
+            let heap = context.term_context?.observation();
+            let info = heap.gc_info;
             context.resident_ops.request_self_gc(&pid, dreamvm_process::GcRequest::Minor);
-            true
-        }).unwrap_or(false)
+            Some((heap.minor_gcs, heap.fullsweep_after, info.recent_size,
+                info.old_heap_block_size, info.old_heap_size,
+                info.bin_old_vheap_size, info.bin_old_vheap_block_size))
+        }).flatten()
     }
 
     /// Retain an unwind until the original lender and run have ended.
