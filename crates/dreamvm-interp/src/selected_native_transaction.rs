@@ -1143,21 +1143,38 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         }
         let mut ip = self.dispatcher.process.ip;
         let mut fcalls = after;
+        let caller_depth = self.dispatcher.process.call_stack.len();
         self.dispatcher.process.gates.expire_debugger_x_context();
-        let outcome = operation.invoke(
+        let result = operation.invoke(
             self.dispatcher,
             instruction,
             owner,
             &mut ip,
             &mut fcalls,
             before,
-            cost,
-            steps,
-            &mut self.escape,
-            &mut self.terminal,
+        )?;
+        if matches!(
+            instruction,
+            Instruction::Call { .. }
+                | Instruction::CallExt { .. }
+                | Instruction::CallFun { .. }
+                | Instruction::CallFun2 { .. }
+        ) && let Some(return_ip) = site.source.offset.index().checked_add(1)
+            && let Some(frame) = self.dispatcher.process.call_stack.get_mut(caller_depth)
+            && frame.return_ip == return_ip
+            && frame.native_caller.is_none()
+        {
+            frame.transaction_caller = true;
+        }
+        self.dispatcher.slot_steps = steps;
+        let outcome = self.dispatcher.finish_original_instruction(
+            result, owner, ip, fcalls, before, cost, steps, false, false, false, None,
         );
         match outcome {
-            CompactOperation::Continue => {
+            Ok(DispatchInstructionOutcome::Continue {
+                ip: next_ip,
+                fcalls: next_fcalls,
+            }) => {
                 #[cfg(feature = "test-observability")]
                 if RETURN_CATCH_PLAN.get() == Some(*self.plan.fingerprint())
                     && self.source_kind(ordinal)
@@ -1167,11 +1184,12 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
                     let (call, landing) = path.endpoints();
                     RETURN_CATCH_COMPLETION.set(Some((call, landing, ordinal)));
                 }
-                self.dispatcher.process.ip = ip;
-                self.dispatcher.process.fcalls = fcalls;
-                if self.dispatcher.transaction_entry_hint.is_some()
-                    || !owner.same_owner(self.dispatcher.cur_module.owner())
-                {
+                self.dispatcher.process.ip = next_ip;
+                self.dispatcher.process.fcalls = next_fcalls;
+                if self.dispatcher.transaction_entry_hint.is_some() {
+                    return Ok((ResultCode::Handoff, ordinal));
+                }
+                if !owner.same_owner(self.dispatcher.cur_module.owner()) {
                     return Ok((ResultCode::Handoff, ordinal));
                 }
                 let next = self.plan.successors(ordinal).find_map(|successor| {
@@ -1179,7 +1197,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
                         self.plan
                             .sites()
                             .get(*next as usize)
-                            .is_some_and(|site| site.source.offset.index() == ip)
+                            .is_some_and(|site| site.source.offset.index() == next_ip)
                     })
                 });
                 let Some(next) = next else {
@@ -1195,9 +1213,16 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
                 }
                 Ok((ResultCode::Completed, next))
             }
-            CompactOperation::Finished => Ok((ResultCode::Terminal, ordinal)),
-            CompactOperation::Pending => Ok((ResultCode::Pending, ordinal)),
-            CompactOperation::Refused => Err(NativeLocalCallEntryRefusal::Publication),
+            Ok(DispatchInstructionOutcome::Finished(_)) => {
+                self.dispatcher.transaction_entry_hint = None;
+                self.terminal = true;
+                Ok((ResultCode::Terminal, ordinal))
+            }
+            Err(error) => {
+                self.dispatcher.transaction_entry_hint = None;
+                self.escape = Some(error);
+                Ok((ResultCode::Pending, ordinal))
+            }
         }
     }
 
@@ -1303,26 +1328,15 @@ impl Dispatcher<'_, '_, '_> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum CompactOperation {
-    Continue,
-    Finished,
-    Pending,
-    Refused,
-}
-
-type OperationFn = for<'a, 'b, 'c> fn(
-    &mut Dispatcher<'a, 'b, 'c>,
-    &Instruction,
-    &ExecutionModuleDispatchBorrow,
-    &mut usize,
-    &mut i32,
-    i32,
-    u32,
-    u32,
-    &mut Option<InterpError>,
-    &mut bool,
-) -> CompactOperation;
+type OperationFn =
+    for<'a, 'b, 'c> fn(
+        &mut Dispatcher<'a, 'b, 'c>,
+        &Instruction,
+        &ExecutionModuleDispatchBorrow,
+        &mut usize,
+        &mut i32,
+        i32,
+    ) -> Result<Result<(), DispatchStop>, NativeLocalCallEntryRefusal>;
 
 /// One original primitive selected while binding a transaction source.
 #[doc(hidden)]
@@ -1333,10 +1347,6 @@ pub struct NativeTransactionOperation {
 }
 
 impl NativeTransactionOperation {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the existing canonical receipts and escape seat stay borrowed"
-    )]
     fn invoke(
         self,
         dispatcher: &mut Dispatcher<'_, '_, '_>,
@@ -1345,80 +1355,8 @@ impl NativeTransactionOperation {
         ip: &mut usize,
         fcalls: &mut i32,
         before: i32,
-        cost: u32,
-        steps: u32,
-        escape: &mut Option<InterpError>,
-        terminal: &mut bool,
-    ) -> CompactOperation {
-        (self.run)(
-            dispatcher,
-            instruction,
-            module,
-            ip,
-            fcalls,
-            before,
-            cost,
-            steps,
-            escape,
-            terminal,
-        )
-    }
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "canonical settlement receives the original source receipts and escape seat"
-)]
-fn settle_bound_operation(
-    dispatcher: &mut Dispatcher<'_, '_, '_>,
-    instruction: &Instruction,
-    module: &ExecutionModuleDispatchBorrow,
-    ip: &mut usize,
-    fcalls: &mut i32,
-    before: i32,
-    cost: u32,
-    steps: u32,
-    caller_depth: usize,
-    source_ip: usize,
-    result: Result<(), DispatchStop>,
-    escape: &mut Option<InterpError>,
-    terminal: &mut bool,
-) -> CompactOperation {
-    if matches!(
-        instruction,
-        Instruction::Call { .. }
-            | Instruction::CallExt { .. }
-            | Instruction::CallFun { .. }
-            | Instruction::CallFun2 { .. }
-    ) && let Some(return_ip) = source_ip.checked_add(1)
-        && let Some(frame) = dispatcher.process.call_stack.get_mut(caller_depth)
-        && frame.return_ip == return_ip
-        && frame.native_caller.is_none()
-    {
-        frame.transaction_caller = true;
-    }
-    dispatcher.slot_steps = steps;
-    match dispatcher.finish_original_instruction(
-        result, module, *ip, *fcalls, before, cost, steps, false, false, false, None,
-    ) {
-        Ok(DispatchInstructionOutcome::Continue {
-            ip: next,
-            fcalls: next_fcalls,
-        }) => {
-            *ip = next;
-            *fcalls = next_fcalls;
-            CompactOperation::Continue
-        }
-        Ok(DispatchInstructionOutcome::Finished(_)) => {
-            dispatcher.transaction_entry_hint = None;
-            *terminal = true;
-            CompactOperation::Finished
-        }
-        Err(error) => {
-            dispatcher.transaction_entry_hint = None;
-            *escape = Some(error);
-            CompactOperation::Pending
-        }
+    ) -> Result<Result<(), DispatchStop>, NativeLocalCallEntryRefusal> {
+        (self.run)(dispatcher, instruction, module, ip, fcalls, before)
     }
 }
 
@@ -1428,21 +1366,16 @@ macro_rules! transaction_operations {
     ($( $frontier:ident, $name:ident, $pattern:pat =>
        |$dispatcher:ident, $module:ident, $ip:ident, $fcalls:ident, $before:ident| $body:expr; )*) => {
         $(
-            #[allow(unused_variables, clippy::too_many_arguments, clippy::result_large_err, reason = "the original operation and move-only error receipts remain explicit")]
+            #[allow(unused_variables, clippy::result_large_err, reason = "canonical operations retain their move-only errors")]
             fn $name(
                 $dispatcher: &mut Dispatcher<'_, '_, '_>, instruction: &Instruction,
                 $module: &ExecutionModuleDispatchBorrow, $ip: &mut usize,
-                $fcalls: &mut i32, $before: i32, cost: u32, steps: u32,
-                escape: &mut Option<InterpError>, terminal: &mut bool,
-            ) -> CompactOperation {
+                $fcalls: &mut i32, $before: i32,
+            ) -> Result<Result<(), DispatchStop>, NativeLocalCallEntryRefusal> {
                 let $pattern = instruction else {
-                    return CompactOperation::Refused;
+                    return Err(NativeLocalCallEntryRefusal::Publication);
                 };
-                let caller_depth = $dispatcher.process.call_stack.len();
-                let source_ip = *$ip;
-                let result = $body;
-                settle_bound_operation($dispatcher, instruction, $module, $ip, $fcalls,
-                    $before, cost, steps, caller_depth, source_ip, result, escape, terminal)
+                Ok($body)
             }
         )*
 
