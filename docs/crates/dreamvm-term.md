@@ -174,7 +174,12 @@ recovery while retaining the actual resource allocation. `MagicPayload`
 contains a panic from its final destructor and forgets the panic payload; it
 cannot retry destruction. A separately returned `Arc` has ordinary Rust
 ownership. Terminal cleanup contains each independent role and continues after
-an incident.
+an incident. Priced magic payloads retain the producer's immutable original
+backing size in bytes. Each resident shell records whether that backing is
+settled in process binary policy: birth and same-VM recovery settle it, copied
+shells defer it, and actual collecting movement settles it. Internal plan
+duplication and retained Fragment relocation preserve the shell's state. Opaque
+unpriced extensions carry no authenticated backing charge.
 
 ## Value semantics
 

@@ -37,6 +37,11 @@ this weak recovery service at construction, independently of compiled match
 specifications. Serialized bytes retain no table or program owner; removed
 and foreign table references cannot recover a live marker.
 
+Anonymous table markers and compiled match-spec magic payloads do not yet carry
+authenticated OTP backing sizes. Their shell admission does not establish
+backing-credit parity. Complete the producer allocation and recovery contracts
+before adding their original size to process policy.
+
 Hash tables use the selected term-owned persistent hash store. Ordered sets use
 immutable ordered versions. These are the directory's only storage owners;
 set and bag tables share the hash publication path. Mutations prepare an

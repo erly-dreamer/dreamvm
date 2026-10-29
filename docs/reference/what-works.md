@@ -364,6 +364,14 @@ an end event or completed-GC accounting. A Minor attempt checks its limit
 before Full fallback. Remote request replies preserve their original kill
 ordering.
 
+With `include_shared_binaries` enabled, the heap limit includes settled backing
+credit for atomics and both counters backends. Their `info/1` memory values
+report the compatible backing allocation size, separately from DREAM's physical
+Rust storage. A copied magic-reference shell gains credit when collection moves
+it. An unread off-heap message preserves its prior credit through collection
+and dequeue until its shell is collected. Other magic payload and native
+resource backing contracts remain incomplete.
+
 `erlang:system_info(allocated_areas)` reports `[{process_heap, Bytes}]`.
 `Bytes` is the requested backing size of published DREAM process heaps,
 including their reserved space. It excludes borrowed module literals, external

@@ -237,8 +237,10 @@ impl Drop for CountersAllocation {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CountersAllocationKey(usize);
 
-// OTP 29's release geometry uses 64-byte cache lines, eight atomics per
-// line, and a 24-byte magic prefix followed by the 8-byte CountersRef header.
+// OTP 29's erl_bif_counters.c::erts_internal_counters_new_1 computes the
+// CountersRef size and guard; erl_binary.h::erts_create_magic_binary_x adds
+// the magic prefix. Release geometry has 64-byte cache lines, eight atomics
+// per line, a 24-byte magic prefix and an 8-byte CountersRef header.
 fn counters_orig_size(size: usize, backend: Backend, schedulers: usize) -> Option<usize> {
     if backend == Backend::Atomics {
         return crate::erts_internal::atomics_orig_size(size);
@@ -249,7 +251,10 @@ fn counters_orig_size(size: usize, backend: Backend, schedulers: usize) -> Optio
         return None;
     }
     let lines = size.checked_add(7)? / 8;
-    lines.checked_mul(atomics_per_counter)?.checked_mul(64)?.checked_add(32)
+    lines
+        .checked_mul(atomics_per_counter)?
+        .checked_mul(64)?
+        .checked_add(32)
 }
 
 impl CountersAllocation {
@@ -855,13 +860,11 @@ fn selected_install_failure<'call>(
         .expect("a rejected counters terminal leaves one exception terminal available")
 }
 
-fn try_new_counters(
-    size: usize,
-    backend: Backend,
-) -> Result<Arc<CountersAllocation>, ()> {
+fn try_new_counters(size: usize, backend: Backend) -> Result<Arc<CountersAllocation>, ()> {
     crate::vm_registries::with_current_or_fallback(|vm| {
         let schedulers = vm.total_schedulers.load(Ordering::Relaxed);
-        vm.counters_magic_references.try_new(size, backend, schedulers)
+        vm.counters_magic_references
+            .try_new(size, backend, schedulers)
     })
 }
 
@@ -1066,8 +1069,8 @@ pub fn bif_counters_info_selected<'call>(
     let (backend, size, memory) = match with_selected_counters(args, |backend, counters| {
         let size =
             i64::try_from(counters.cells.len()).map_err(|_| ArgumentRejection::SystemLimit)?;
-        let memory = u64::try_from(counters.orig_size_bytes)
-            .map_err(|_| ArgumentRejection::SystemLimit)?;
+        let memory =
+            u64::try_from(counters.orig_size_bytes).map_err(|_| ArgumentRejection::SystemLimit)?;
         Ok((backend, size, memory))
     }) {
         Ok(info) => info,
@@ -1106,16 +1109,27 @@ mod tests {
     #[test]
     fn otp_backing_size_uses_creation_scheduler_count() {
         assert_eq!(counters_orig_size(1, Backend::Atomics, 1), Some(48));
-        assert_eq!(counters_orig_size(8, Backend::WriteConcurrency, 1), Some(160));
-        assert_eq!(counters_orig_size(9, Backend::WriteConcurrency, 3), Some(544));
+        assert_eq!(
+            counters_orig_size(8, Backend::WriteConcurrency, 1),
+            Some(160)
+        );
+        assert_eq!(
+            counters_orig_size(9, Backend::WriteConcurrency, 3),
+            Some(544)
+        );
         assert_eq!(counters_orig_size(usize::MAX, Backend::Atomics, 1), None);
-        assert_eq!(counters_orig_size(usize::MAX, Backend::WriteConcurrency, 1), None);
+        assert_eq!(
+            counters_orig_size(usize::MAX, Backend::WriteConcurrency, 1),
+            None
+        );
 
         let recovery = CountersMagicReferenceDomain::new(dreamvm_term::VmIdentityDomain::new());
         let allocation = recovery.try_new(9, Backend::WriteConcurrency, 3).unwrap();
         let payload = allocation.magic_payload();
         payload.save_reference(&allocation.reference).unwrap();
-        let recovered = recovery.recover_magic_reference(&allocation.reference).unwrap();
+        let recovered = recovery
+            .recover_magic_reference(&allocation.reference)
+            .unwrap();
         assert_eq!(payload.orig_size_bytes(), 544);
         assert_eq!(recovered.orig_size_bytes(), 544);
     }

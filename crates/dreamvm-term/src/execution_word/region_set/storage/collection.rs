@@ -409,6 +409,7 @@ impl RegionSetOwner {
             let mut reachability = trace_b5_collection_reachability(source, roots, mode)?;
             let (direct, cold) =
                 extend_retained_fragment_reachability(source, &mut reachability, fragments)?;
+            adjust_retained_magic(source, &mut reachability, fragments, 0)?;
             trace.reachability = reachability;
             trace.retained_fragment_starts = direct;
             trace.retained_fragment_cold = cold;
@@ -1373,7 +1374,10 @@ impl RegionSetOwner {
                         mode,
                         attached_charge,
                         attached_survivors,
-                        excluded.old_binary_credited_words_before,
+                        [
+                            excluded.young_binary_credited_words_before,
+                            excluded.old_binary_credited_words_before,
+                        ],
                     )?;
 
                     if matches!(mode, B5CollectionMode::Full | B5CollectionMode::Hibernate) {
@@ -1762,7 +1766,7 @@ impl RegionSetOwner {
                     mode,
                     reachability.binary_policy_charge,
                     reachability.young_binary_policy_survivors,
-                    reachability.binary_policy_credit[1],
+                    reachability.binary_policy_credit,
                 )?
                 .0,
                 promoted_binary_policy_words: if mode == B5CollectionMode::Minor {
@@ -2005,7 +2009,7 @@ impl RegionSetOwner {
                     B5CollectionMode::Minor,
                     trace.reachability.binary_policy_charge,
                     trace.reachability.young_binary_policy_survivors,
-                    0,
+                    [0, 0],
                 )?
                 .0,
                 promoted_binary_policy_words: trace.reachability.young_binary_policy_survivors,
@@ -5067,7 +5071,13 @@ fn b5_reachability_totals(
     mode: B5CollectionMode,
 ) -> Result<B5ReachabilityTotals, B5RelocationRejection> {
     if reachability.is_young_only() {
-        return minor_reachability_totals(source, reachability, false);
+        let mut totals = minor_reachability_totals(source, reachability, false)?;
+        // Retained carrier qualification can precede the final retained marks.
+        // These scalars already reflect the current staged attribution.
+        totals.binary_policy_credit = reachability.binary_policy_credit;
+        totals.binary_policy_charge = reachability.binary_policy_charge;
+        totals.young_binary_policy_survivors = reachability.young_binary_policy_survivors;
+        return Ok(totals);
     }
     if source.descriptor.young_survivor_words > source.descriptor.young_len {
         return Err(B5RelocationRejection::CandidateReachabilityMismatch);
@@ -5369,34 +5379,27 @@ fn retained_magic_deferred_words(
     marks: &B5Reachability,
     fragments: &dyn RegionSetRetainedFragmentSource,
 ) -> Result<usize, B5RelocationRejection> {
-    let mut seen = HashSet::new();
     let mut words = 0_usize;
     for ordinal in 0..fragments.retained_fragment_count() {
         let span = fragments
             .retained_fragment_span(ordinal)
             .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
-        seen.try_reserve(span.cold_loci().len())
-            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-        literal_area_scan::visit_fragment_allocations(
-            source,
-            span,
-            |error| error,
-            |allocation| {
-                if let literal_area_scan::FragmentAllocation::Cold {
-                    index,
-                    record: ColdRecord::MagicRef(magic),
-                } = allocation
-                    && marks.cold_mark(index) != 0
-                    && seen.insert(index)
-                    && !magic.get().policy_settled
-                {
-                    words = words
-                        .checked_add(magic.get().policy_charge_words())
-                        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-                }
-                Ok(())
-            },
-        )?;
+        for &(index, generation) in span.cold_loci() {
+            if marks.cold_mark(index) == 0 {
+                continue;
+            }
+            let (slot, _, record) = source.record_pointer(index)?;
+            if slot.generation != generation {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            }
+            if let ColdRecord::MagicRef(magic) = record
+                && !magic.get().policy_settled
+            {
+                words = words
+                    .checked_add(magic.get().policy_charge_words())
+                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+            }
+        }
     }
     Ok(words)
 }
@@ -5576,15 +5579,15 @@ fn policy_words_after(
     mode: B5CollectionMode,
     charge: [usize; 2],
     young_survivors: usize,
-    old_credit: usize,
+    credit: [usize; 2],
 ) -> Result<(usize, usize), B5RelocationRejection> {
     match mode {
-        B5CollectionMode::Preserve => Ok((charge[0], old_credit)),
+        B5CollectionMode::Preserve => Ok((credit[0], credit[1])),
         B5CollectionMode::Minor => Ok((
             charge[0]
                 .checked_sub(young_survivors)
                 .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
-            old_credit
+            credit[1]
                 .checked_add(young_survivors)
                 .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
         )),
@@ -5628,7 +5631,7 @@ fn excluded_reachability_after_collection(
         mode,
         before.binary_policy_charge,
         before.young_binary_policy_survivors,
-        before.binary_policy_credit[1],
+        before.binary_policy_credit,
     )?;
     Ok(RegionSetCollectionExcludedReachability {
         young_heap_words_before: before.marked_heap_words.young_words,

@@ -323,6 +323,12 @@ the type-erased handle stored in a BEAM term. Built-in OTP resource emulations
 `ResourceRef` in a `MagicPayload`-backed reference term (`is_reference/1 == true`,
 formatting as `#Ref<0.x.y.z>`), matching OTP's magic reference semantics and
 enabling same-VM ETF serialization and recovery while retaining the typed resource handle.
+The magic payload does not yet carry an authenticated OTP backing size. The
+native resource allocation contract must establish that quantity before
+construction and recovery can contribute compatible process backing credit.
+Native resource-binary referenced size has the same missing producer input;
+a selected byte window or an erased Rust value cannot supply it. Physical
+allocation diagnostics remain separate.
 
 All typed and erased clones share one lifecycle:
 

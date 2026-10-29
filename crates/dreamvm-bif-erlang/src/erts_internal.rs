@@ -149,8 +149,9 @@ impl Drop for AtomicsResource {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct AtomicsResourceKey(usize);
 
-// OTP 29's aligned magic binary prefix and AtomicsRef header on the
-// supported 64-bit geometry, followed by one 64-bit atomic per cell.
+// OTP 29's erl_bif_atomics.c::erts_internal_atomics_new_2 computes the
+// AtomicsRef header and cells; erl_binary.h::erts_create_magic_binary_x adds
+// the aligned magic prefix. The supported 64-bit geometry gives 40 + 8 * size.
 pub(crate) fn atomics_orig_size(size: usize) -> Option<usize> {
     size.checked_mul(8)?.checked_add(40)
 }
@@ -2297,5 +2298,24 @@ pub fn bif_erts_internal_port_call_selected<'call>(
     match call.return_atom(args, Atom::known("badarg")) {
         Ok(outcome) => outcome,
         Err(rejection) => selected_scalar_install_failure(call, rejection),
+    }
+}
+
+#[cfg(test)]
+mod atomics_backing_tests {
+    use super::*;
+
+    #[test]
+    fn original_size_survives_weak_recovery() {
+        let recovery = AtomicsMagicReferenceDomain::new(dreamvm_term::VmIdentityDomain::new());
+        let allocation = recovery.try_new(2, AtomicsMode::Signed).unwrap();
+        let payload = allocation.magic_payload();
+        payload.save_reference(&allocation.reference).unwrap();
+        let recovered = recovery
+            .recover_magic_reference(&allocation.reference)
+            .unwrap();
+        assert_eq!(payload.orig_size_bytes(), 56);
+        assert_eq!(recovered.orig_size_bytes(), 56);
+        assert!(recovery.try_new(usize::MAX, AtomicsMode::Signed).is_err());
     }
 }

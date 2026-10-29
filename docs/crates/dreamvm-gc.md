@@ -1320,7 +1320,11 @@ attachment roots through the existing complete inventory. This removes only
 exclusive off-heap heap words and attached binary policy credit, while
 retaining shared roots and on-heap Fragment accounting. GC end traces use the
 committed collection's corresponding exclusion receipt, so a postlease trace
-callback cannot change the observed collection result.
+callback cannot change the observed collection result. Magic-reference backing
+joins the same semantic policy receipts and exact exclusions without changing
+physical binary scans or `process_info(binary)`. Minor retains existing Old
+credit and settles collected Young shells; retained unread Fragment shells
+preserve their prior credit until a collection actually moves them.
 
 The ordinary completed-GC wordsize is the collector's semantic reclaimed
 receipt. Owning tests reclaim a real old integer and a discarded incoming

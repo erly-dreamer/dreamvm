@@ -20,6 +20,10 @@ fn compact(output: &str) -> String {
 }
 
 fn compare_entry(entry: &str, expected: &str) {
+    compare_entry_with_schedulers(entry, expected, 1);
+}
+
+fn compare_entry_with_schedulers(entry: &str, expected: &str, schedulers: usize) {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
@@ -47,8 +51,16 @@ fn compare_entry(entry: &str, expected: &str) {
         ""
     };
     let mut reference = Command::new(otp.executable("erl").expect("pinned erl"));
+    let scheduler_arg = format!("{schedulers}:{schedulers}");
     reference
-        .args(["+S", "1:1", "-noshell", "-boot", "no_dot_erlang", "-pz"])
+        .args([
+            "+S",
+            &scheduler_arg,
+            "-noshell",
+            "-boot",
+            "no_dot_erlang",
+            "-pz",
+        ])
         .arg(&directory)
         .args([
             "-eval",
@@ -71,12 +83,28 @@ fn compare_entry(entry: &str, expected: &str) {
     );
 
     let mut command = Command::new(support::dream_bin());
+    if schedulers == 1 {
+        command
+            .arg("run")
+            .arg(&fixture)
+            .arg(format!("{MODULE}:{entry}/0"));
+    } else {
+        // The run subcommand owns one private scheduler. Exercise configured
+        // worker counts through the ordinary multi-scheduler entry point.
+        command
+            .args(["erl", "+S", &scheduler_arg, "-noshell", "-pz"])
+            .arg(&directory)
+            .args([
+                "-eval",
+                &format!(
+                    "{schedulers} = erlang:system_info(schedulers), \
+                     io:format(\"~0p~n\", [{MODULE}:{entry}()]), halt(0)."
+                ),
+            ]);
+    }
     command
-        .arg("run")
-        .arg(&fixture)
-        .arg(format!("{MODULE}:{entry}/0"))
         .env("DREAM_OTP_ROOT", otp.root())
-        .env("DREAM_SCHEDULERS", "1")
+        .env("DREAM_SCHEDULERS", schedulers.to_string())
         .env("DREAM_LOG", "off")
         .env("RUST_LOG", "off");
     let dream = support::run_bounded(command, WALL);
@@ -528,10 +556,7 @@ fn magic_backing_counts_toward_shared_heap_limit() {
 
 #[test]
 fn recovered_magic_backing_counts_toward_shared_heap_limit() {
-    compare_entry(
-        "magic_recovery_limits",
-        "[{false,completed},{true,killed}]",
-    );
+    compare_entry("magic_recovery_limits", "[{false,completed},{true,killed}]");
 }
 
 #[test]
@@ -557,5 +582,28 @@ fn unread_magic_carrier_settles_only_when_collected() {
         "magic_unread_carrier",
         "[{on_heap,{{200005,0},{200005,0},{200005,0},0}},\
          {off_heap,{{0,0},{0,0},{200005,0},0}}]",
+    );
+}
+
+#[test]
+fn magic_birth_and_recovery_charge_without_collection() {
+    compare_entry(
+        "magic_birth_and_recovery_credit",
+        concat!(
+            "[{atomics,{0,0},{200005,0},0},{counters,{0,0},{200005,0},0},",
+            "{write_concurrency,{0,0},{400004,0},0},{recovery,{0,0},{200005,0},0}]",
+        ),
+    );
+}
+
+#[test]
+fn magic_birth_and_recovery_use_configured_scheduler_count() {
+    compare_entry_with_schedulers(
+        "magic_birth_and_recovery_credit",
+        concat!(
+            "[{atomics,{0,0},{200005,0},0},{counters,{0,0},{200005,0},0},",
+            "{write_concurrency,{0,0},{800004,0},0},{recovery,{0,0},{200005,0},0}]",
+        ),
+        3,
     );
 }

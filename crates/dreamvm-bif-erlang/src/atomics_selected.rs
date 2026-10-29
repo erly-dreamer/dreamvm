@@ -355,8 +355,8 @@ pub fn bif_atomics_info_selected<'call>(
 ) -> NativeOutcome<'call> {
     let (mode, size, memory) = match with_atomics(args, |resource| {
         let size = u64::try_from(resource.cells.len()).map_err(|_| ExceptionSpec::SystemLimit)?;
-        let memory = u64::try_from(resource.orig_size_bytes)
-            .map_err(|_| ExceptionSpec::SystemLimit)?;
+        let memory =
+            u64::try_from(resource.orig_size_bytes).map_err(|_| ExceptionSpec::SystemLimit)?;
         Ok((resource.mode, size, memory))
     }) {
         Ok(info) => info,

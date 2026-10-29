@@ -4578,10 +4578,10 @@ fn protocol_handles_and_telemetry_are_fixed_without_a_live_registry() {
     );
     assert_eq!(std::mem::size_of::<SharedFragmentRoot>(), 32);
     assert_eq!(std::mem::size_of::<SharedFragmentRootGroup>(), 24);
-    // Payload carrier metadata retains allocation handles. Its requested
-    // bytes are observed by the manifest and backing conservation laws,
-    // rather than constrained to the previous container representation.
-    assert_eq!(std::mem::size_of::<FragmentMagicOwner>(), 64);
+    // Payload carrier metadata retains allocation handles and the immutable
+    // producer backing size. Manifest and backing laws observe its requested
+    // bytes separately from semantic policy credit.
+    assert_eq!(std::mem::size_of::<FragmentMagicOwner>(), 72);
     assert_eq!(std::mem::align_of::<FragmentMagicOwner>(), 8);
     // The registration retains five scalar charges so final retirement can
     // debit the original domain without consulting a live registry.

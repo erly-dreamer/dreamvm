@@ -32,7 +32,8 @@
          persistent_unread_nested_release/0, persistent_unread_nested_target/2,
          persistent_map_head_origins/0, persistent_map_version_release/0,
          shared_map_unread_accounting/0, magic_backing_limits/0,
-         magic_recovery_limits/0, shared_map_magic_accounting/0, magic_unread_carrier/0]).
+         magic_recovery_limits/0, shared_map_magic_accounting/0, magic_unread_carrier/0,
+         magic_birth_and_recovery_credit/0]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -1770,3 +1771,46 @@ magic_unread_carrier_probe(Mode) ->
     after 5000 -> error(magic_carrier_down_timeout) end,
     0 = atomics:get(Magic, 1),
     {Mode, Result}.
+
+%% Observe each producer with enough ordinary and binary virtual heap to avoid
+%% collection between producing the reference and observing its credit.
+magic_birth_and_recovery_credit() ->
+    [magic_birth_credit(Kind) || Kind <- [atomics, counters, write_concurrency]]
+        ++ [magic_recovery_credit()].
+
+magic_birth_credit(Kind) ->
+    Parent = self(),
+    {Pid, Ref} = spawn_opt(fun() ->
+        Before = map_binary_usage(self()),
+        Value = magic_backing_new(Kind, 200000),
+        After = map_binary_usage(self()),
+        Parent ! {magic_credit, self(), Before, After,
+                  magic_backing_get(Kind, Value)}
+    end, [monitor, {min_heap_size, 10000}, {min_bin_vheap_size, 1000000}]),
+    magic_credit_result(Kind, Pid, Ref).
+
+magic_recovery_credit() ->
+    Parent = self(),
+    Original = atomics:new(200000, []),
+    Encoded = term_to_binary(Original),
+    {Pid, Ref} = spawn_opt(fun() ->
+        receive {magic_credit_encoded, Binary} ->
+            Before = map_binary_usage(self()),
+            Recovered = binary_to_term(Binary),
+            After = map_binary_usage(self()),
+            Parent ! {magic_credit, self(), Before, After,
+                      atomics:get(Recovered, 1)}
+        after 5000 -> error(magic_credit_encoded_timeout) end
+    end, [monitor, {min_heap_size, 10000}, {min_bin_vheap_size, 1000000}]),
+    Pid ! {magic_credit_encoded, Encoded},
+    Result = magic_credit_result(recovery, Pid, Ref),
+    0 = atomics:get(Original, 1),
+    Result.
+
+magic_credit_result(Kind, Pid, Ref) ->
+    Result = receive {magic_credit, Pid, Before, After, Value} ->
+        {Kind, Before, After, Value}
+    after 5000 -> error(magic_credit_timeout) end,
+    receive {'DOWN', Ref, process, Pid, normal} -> ok
+    after 5000 -> error(magic_credit_down_timeout) end,
+    Result.

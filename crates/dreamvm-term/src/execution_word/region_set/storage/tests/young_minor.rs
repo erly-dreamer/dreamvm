@@ -134,6 +134,111 @@ fn collect(
 }
 
 #[test]
+fn retained_deferred_magic_alias_and_minor_full_retry_keep_credit_unsettled() {
+    for ordinary_alias in [false, true] {
+        for retry_full in [false, true] {
+            let domain = Domain::new();
+            let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let identity = domain.vm.mint_ref_words(&[109, 113, 127]).unwrap();
+            let payload = MagicPayload::with_save_hook_and_orig_size(
+                Arc::new(TestMagicProgram {
+                    saves: Arc::new(AtomicUsize::new(0)),
+                    drops: Arc::new(AtomicUsize::new(0)),
+                    panic_payload_drops: None,
+                }),
+                track_magic_save,
+                159,
+            );
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let root = builder.magic_reference(identity, payload)?;
+                builder.select_result(root)
+            })
+            .unwrap();
+            let built = install(
+                &mut owner,
+                &domain,
+                &mut Vec::new(),
+                prepare(plan, 0, Box::new([])).with_incoming_message_allocation(None),
+            );
+            let root = built.exported_root;
+            let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+                panic!("magic shell is external");
+            };
+            let record =
+                &mut owner.core.as_mut().unwrap().cold[reference.owner_slot() as usize - 1].record;
+            let ColdRecord::MagicRef(magic) = record else {
+                panic!("magic shell is resident")
+            };
+            magic.0.as_mut().unwrap().policy_settled = false;
+            let mut roots = [
+                if ordinary_alias {
+                    root
+                } else {
+                    ExecutionWord::nil()
+                },
+                root,
+            ];
+            let spans = vec![built.fragment_span.unwrap()].into_boxed_slice();
+            if retry_full {
+                let deferred = owner
+                    .compact_stopped_roots_with_admitted_layout_and_fragments(
+                        &domain.lease,
+                        RegionSetCollectionKind::Minor,
+                        &mut roots,
+                        None,
+                        &spans,
+                        |_| false,
+                        |_| panic!("refusal precedes layout"),
+                    )
+                    .unwrap()
+                    .expect_err("Minor admission is deferred");
+                let commit = owner
+                    .resume_deferred_collection_as(
+                        &domain.lease,
+                        &mut roots,
+                        deferred,
+                        RegionSetCollectionKind::Full,
+                        &spans,
+                        None,
+                        |_| 0,
+                    )
+                    .unwrap();
+                assert_eq!(commit.report.young_binary_policy_words, 0);
+            } else {
+                let placements = [
+                    RegionSetHeapRootPlacement::Ordinary,
+                    RegionSetHeapRootPlacement::OffHeap,
+                ];
+                let commit = collect(
+                    &mut owner,
+                    &domain,
+                    &mut roots,
+                    RegionSetCollectionKind::Minor,
+                    Some(RegionSetCollectionRootSelection::Placements(&placements)),
+                    &spans,
+                );
+                assert_eq!(commit.report.young_binary_policy_words, 0);
+                assert_eq!(commit.report.excluded.young_binary_policy_words_after, 0);
+            }
+            let DecodedExecutionWord::External(reference) = roots[1].decode().unwrap() else {
+                panic!("retained magic shell stays external");
+            };
+            let source = LiveB5Source::open(&owner).unwrap();
+            assert_eq!(
+                source
+                    .record_pointer(reference.owner_slot() as usize - 1)
+                    .unwrap()
+                    .2
+                    .magic_ref()
+                    .policy_credited_words(),
+                0
+            );
+            owner.close();
+        }
+    }
+}
+
+#[test]
 fn young_minor_arbitrary_old_range_and_placements_remain_exact() {
     for placements_query in [false, true] {
         let domain = Domain::new();

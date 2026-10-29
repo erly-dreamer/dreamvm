@@ -3,6 +3,71 @@
 use super::*;
 
 #[test]
+fn magic_backing_credit_follows_shell_collection() {
+    let domain = Domain::new();
+    let identity = domain.vm.mint_ref_words(&[109, 113, 127]).unwrap();
+    let payload = MagicPayload::with_save_hook_and_orig_size(
+        Arc::new(TestMagicProgram {
+            saves: Arc::new(AtomicUsize::new(0)),
+            drops: Arc::new(AtomicUsize::new(0)),
+            panic_payload_drops: None,
+        }),
+        track_magic_save,
+        159,
+    );
+    let deferred = ContainedMagicRefDescriptor::deferred(identity, payload);
+    assert_eq!(deferred.get().policy_charge_words(), 19);
+    assert_eq!(deferred.get().policy_credited_words(), 0);
+    assert_eq!(
+        ContainedMagicRefDescriptor::duplicate(deferred.get())
+            .get()
+            .policy_credited_words(),
+        0
+    );
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![Some(ResidentDescriptorInput::MagicRef(deferred))]
+                .into_boxed_slice(),
+            descriptor_capacity: 1,
+        },
+    )
+    .unwrap();
+    let root = ExecutionWord::external(ExternalKind::Boxed, 1, 0).unwrap();
+    let preserved = owner.collect_stopped(Box::new([root])).ok().unwrap();
+    assert_eq!(preserved.report.young_binary_policy_words, 0);
+    let source = LiveB5Source::open(&preserved.owner).unwrap();
+    assert_eq!(
+        source
+            .record_pointer(0)
+            .unwrap()
+            .2
+            .magic_ref()
+            .policy_credited_words(),
+        0
+    );
+    let collected = preserved
+        .owner
+        .collect_stopped_for(&domain.lease, preserved.roots, B5CollectionMode::Full, None)
+        .ok()
+        .unwrap();
+    assert_eq!(collected.report.young_binary_policy_words, 19);
+    let source = LiveB5Source::open(&collected.owner).unwrap();
+    assert_eq!(
+        source
+            .record_pointer(0)
+            .unwrap()
+            .2
+            .magic_ref()
+            .policy_credited_words(),
+        19
+    );
+    collected.owner.close();
+}
+
+#[test]
 fn b5_minor_promotes_only_the_previous_young_survivors_after_growth() {
     let domain = Domain::new();
     let mut owner = RegionSetOwner::build(

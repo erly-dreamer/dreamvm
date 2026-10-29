@@ -1069,6 +1069,22 @@ fn direct_hamt_shared_size_counts_shared_path_copies_once() {
     // bitmap branches and their leaves, plus two leaves under branch zero,
     // retain their original allocation identities.
     assert_eq!(shared_words(&owner, &domain, pair), 160);
+    assert_heap_stock_matches_census(&owner);
+    let mut roots: Box<[ExecutionWord]> = Box::new([pair]);
+    for mode in [
+        B5CollectionMode::Minor,
+        B5CollectionMode::Minor,
+        B5CollectionMode::Full,
+    ] {
+        let collected = owner
+            .collect_stopped_for(&domain.lease, roots, mode, None)
+            .ok()
+            .expect("retained sibling maps survive collection");
+        owner = collected.owner;
+        roots = collected.roots;
+        assert_eq!(shared_words(&owner, &domain, roots[0]), 160);
+        assert_heap_stock_matches_census(&owner);
+    }
     owner.close();
 }
 
