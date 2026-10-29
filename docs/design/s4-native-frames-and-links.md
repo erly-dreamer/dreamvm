@@ -158,6 +158,14 @@ live registers, remaining debit and instruction steps. Model post-call X
 clobber and every applicable predecessor, including exceptional restoration.
 Physical nil is not initialization evidence. Unproven paths stay bytecode.
 
+Reference guards use the original `IsReference` primitive, including the
+reply path in `gen:reply/2`; observed entry alone does not establish that a
+guard completed. Selected MFA children retain the exact published callable
+generation before their private Task is published, following direct-spawn
+admission. A changed or unpublished current module keeps the already resolved
+activated owner. Native eligibility consumes that existing code authority;
+it does not supply another generation owner or change spawn admission policy.
+
 The plan separates generated Small arithmetic/control, ordered pure transfer
 prefixes, canonical operation frontiers and exact cold publication exits.
 Transfer prefixes use sealed source recipes, not a dynamic log. Preserve
