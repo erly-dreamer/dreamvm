@@ -2,9 +2,7 @@
 
 use super::*;
 use crate::execution_word_lowering::term_invocation::transaction_observation;
-use dreamvm_sched::{
-    RunResult, SchedulerExitReason,
-};
+use dreamvm_sched::{RunResult, SchedulerExitReason};
 use erly_etf::Term;
 
 #[test]
@@ -85,7 +83,7 @@ fn original_ring_executes_hot_transaction_loop() {
         .copied()
         .unwrap_or_default();
     assert!(
-        count.entries > 0 && count.frontiers > 0,
+        count.entries > 0 && count.frontiers > 0 && count.scalar_publications > 0,
         "original ring hot loop must execute generated work: {count:?}"
     );
 }
