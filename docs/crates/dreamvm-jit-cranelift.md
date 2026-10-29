@@ -541,6 +541,18 @@ Real workload controls cover the client, server, callback, reply reference guard
 and naturally admitted ring loop, together with receive, pending-effect, and
 collection continuations. The candidate remains subject to release performance
 and full product qualification.
+
+The direct, default-off `canonical-run-jit` feature selects a separate ABI 3.6
+candidate. Its producer seals source operands, control transfers and the
+physical run layout into an inspected artifact; the service binds its text to
+the exact callable generation. One invocation keeps bounded text leases outside
+the Dispatcher loan, while generated calls use paired entry and code views.
+A committed tail target returns to a bounded trampoline without adding a BEAM
+frame or replaying its call. The feature reuses interpreter and scheduler
+rootless offer mechanics without enabling the ABI 3.5 backend product. Its
+source, ownership, observer, collection and original-workload controls remain
+qualification work, and it is not a default execution claim.
+
 `unsafe-jit` remains inspection forwarding and supplies no generated execution
 entry. No feature permits raw owner reconstruction or parallel BEAM semantics.
 

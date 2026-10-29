@@ -250,6 +250,17 @@ A pending operation or collection ends the loan; completion and fresh entry
 must qualify the original source and unpaid state. This experiment remains
 default off while the complete consumer and its controls are qualified.
 
+The direct `canonical-run-jit` candidate instead lends one take-once
+Dispatcher capability to a continuous native run. Narrow semantic helpers
+return that capability before generated code enters a child. Calls and returns
+commit the original register bank, frame, module, debit and postlude; pending
+or interrupted work leaves the machine frames and remains with its canonical
+owner. A successful tail transfer carries the committed target without adding
+another BEAM return frame. A completed slow list or tuple construction may
+reoffer its exact unpaid successor after the original postlude. The candidate
+uses the shared rootless offer mechanics and remains default off while its
+source, observer, collection and failure boundaries are qualified.
+
 Pressure, instruction-cap and heap-reservation stops return instruction Service
 without authoring a call checkpoint. After GC spends an allowance, ordinary
 bytecode still performs zero-cost preparation and reaches its real call or

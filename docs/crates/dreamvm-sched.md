@@ -529,6 +529,15 @@ can inspect a ready transaction without changing the existing scheduling or
 reduction allowance. The candidate remains default off while its complete
 consumer and failure controls are qualified.
 
+The direct `canonical-run-jit` candidate shares that rootless offer and the
+original Dispatcher-backed scheduler scope. It does not add a Task holder or a
+second scheduler owner. Bounded code leases remain with the invocation until
+its machine frames and lexical lender have ended. A pending effect, collection
+or stopped source settles through the original scheduler path; a completed
+cold construction can offer its exact successor for fresh qualification. The
+candidate remains default off while its runtime and original-workload controls
+are qualified.
+
 `BootExecutor` runs real boot directives through the embedded interpreter.
 Direct driver admission is fallible and unpublished until complete. Boot
 metadata records the owning script header, selected root and original init
