@@ -236,33 +236,33 @@ pub(crate) fn source_fingerprint(
         digest.update(source.ordinal.to_le_bytes());
         digest.update(source.ip.to_le_bytes());
         digest.update(source.debit.to_le_bytes());
-        let (tag, words): (u8, Vec<u64>) = match source.operation {
-            CanonicalRunOperation::Label => (0, vec![]),
-            CanonicalRunOperation::Line => (1, vec![]),
-            CanonicalRunOperation::TaggedTuple { source, arity, tag_coordinate, fail } => (2, vec![source.into(), arity.into(), tag_coordinate.into(), fail.into()]),
-            CanonicalRunOperation::PutTuple { destination, operand_coordinate } => (3, vec![destination.into(), operand_coordinate.into()]),
-            CanonicalRunOperation::SelectVal { source, table_coordinate } => (4, vec![source.into(), table_coordinate.into()]),
-            CanonicalRunOperation::Move { source, destination } => (5, vec![source.into(), destination.into()]),
-            CanonicalRunOperation::Swap { left, right } => (6, vec![left.into(), right.into()]),
-            CanonicalRunOperation::TupleElement { source, index, destination } => (7, vec![source.into(), index.into(), destination.into()]),
-            CanonicalRunOperation::InitYregs { mask } => (8, vec![mask]),
-            CanonicalRunOperation::Allocate { slots, live } => (9, vec![slots.into(), live.into()]),
-            CanonicalRunOperation::AllocateHeap { slots, words, live } => (10, vec![slots.into(), words.into(), live.into()]),
-            CanonicalRunOperation::Deallocate { slots } => (11, vec![slots.into()]),
-            CanonicalRunOperation::GetList { source, head, tail } => (12, vec![source.into(), head.into(), tail.into()]),
-            CanonicalRunOperation::PutList { head, tail, destination, kinds } => (13, vec![head.into(), tail.into(), destination.into(), kinds.into()]),
-            CanonicalRunOperation::TestHeap { words, live } => (14, vec![words.into(), live.into()]),
-            CanonicalRunOperation::TryBegin { y, handler } => (15, vec![y.into(), handler.into()]),
-            CanonicalRunOperation::TryEnd { y } => (16, vec![y.into()]),
-            CanonicalRunOperation::LocalCall { label, arity } => (17, vec![label.into(), arity.into()]),
-            CanonicalRunOperation::ExternalCall { coordinate, arity } => (18, vec![coordinate.into(), arity.into()]),
-            CanonicalRunOperation::FunCall { register, arity } => (19, vec![register.into(), arity.into()]),
+        let (tag, words): (u8, smallvec::SmallVec<[u64; 7]>) = match source.operation {
+            CanonicalRunOperation::Label => (0, smallvec::smallvec![]),
+            CanonicalRunOperation::Line => (1, smallvec::smallvec![]),
+            CanonicalRunOperation::TaggedTuple { source, arity, tag_coordinate, fail } => (2, smallvec::smallvec![source.into(), arity.into(), tag_coordinate.into(), fail.into()]),
+            CanonicalRunOperation::PutTuple { destination, operand_coordinate } => (3, smallvec::smallvec![destination.into(), operand_coordinate.into()]),
+            CanonicalRunOperation::SelectVal { source, table_coordinate } => (4, smallvec::smallvec![source.into(), table_coordinate.into()]),
+            CanonicalRunOperation::Move { source, destination } => (5, smallvec::smallvec![source.into(), destination.into()]),
+            CanonicalRunOperation::Swap { left, right } => (6, smallvec::smallvec![left.into(), right.into()]),
+            CanonicalRunOperation::TupleElement { source, index, destination } => (7, smallvec::smallvec![source.into(), index.into(), destination.into()]),
+            CanonicalRunOperation::InitYregs { mask } => (8, smallvec::smallvec![mask]),
+            CanonicalRunOperation::Allocate { slots, live } => (9, smallvec::smallvec![slots.into(), live.into()]),
+            CanonicalRunOperation::AllocateHeap { slots, words, live } => (10, smallvec::smallvec![slots.into(), words.into(), live.into()]),
+            CanonicalRunOperation::Deallocate { slots } => (11, smallvec::smallvec![slots.into()]),
+            CanonicalRunOperation::GetList { source, head, tail } => (12, smallvec::smallvec![source.into(), head.into(), tail.into()]),
+            CanonicalRunOperation::PutList { head, tail, destination, kinds } => (13, smallvec::smallvec![head.into(), tail.into(), destination.into(), kinds.into()]),
+            CanonicalRunOperation::TestHeap { words, live } => (14, smallvec::smallvec![words.into(), live.into()]),
+            CanonicalRunOperation::TryBegin { y, handler } => (15, smallvec::smallvec![y.into(), handler.into()]),
+            CanonicalRunOperation::TryEnd { y } => (16, smallvec::smallvec![y.into()]),
+            CanonicalRunOperation::LocalCall { label, arity } => (17, smallvec::smallvec![label.into(), arity.into()]),
+            CanonicalRunOperation::ExternalCall { coordinate, arity } => (18, smallvec::smallvec![coordinate.into(), arity.into()]),
+            CanonicalRunOperation::FunCall { register, arity } => (19, smallvec::smallvec![register.into(), arity.into()]),
             CanonicalRunOperation::Scalar { operator, inputs, destination, live } => {
                 let operator = match operator { SelectedSmallArithmeticOperator::Add => 0, SelectedSmallArithmeticOperator::Subtract => 1,
                     SelectedSmallArithmeticOperator::Multiply => 2, SelectedSmallArithmeticOperator::Divide => 3,
                     SelectedSmallArithmeticOperator::Remainder => 4, SelectedSmallArithmeticOperator::BitAnd => 5,
                     SelectedSmallArithmeticOperator::BitOr => 6, SelectedSmallArithmeticOperator::BitXor => 7 };
-                let mut words = vec![operator, destination.into(), live.into()];
+                let mut words = smallvec::smallvec![operator, destination.into(), live.into()];
                 for input in inputs {
                     match input {
                         TransactionScalarInput::Register(reg) => { words.push(0); words.push(u64::from(register(reg))); }
@@ -271,20 +271,20 @@ pub(crate) fn source_fingerprint(
                 }
                 (20, words)
             }
-            CanonicalRunOperation::IsInteger { source, fail } => (31, vec![source.into(), fail.into()]),
-            CanonicalRunOperation::IsNil { source, fail } => (32, vec![source.into(), fail.into()]),
-            CanonicalRunOperation::IsGe { left, right, kinds, fail } => (33, vec![left.into(), right.into(), kinds.into(), fail.into()]),
-            CanonicalRunOperation::MoveLiteral { coordinate, destination } => (34, vec![coordinate.into(), destination.into()]),
-            CanonicalRunOperation::LoopRec { destination, fail } => (25, vec![destination.into(), fail.into()]),
-            CanonicalRunOperation::LoopRecEnd { start } => (26, vec![start.into()]),
-            CanonicalRunOperation::RemoveMessage => (27, vec![]),
-            CanonicalRunOperation::Wait { start } => (28, vec![start.into()]),
-            CanonicalRunOperation::Send => (29, vec![]),
-            CanonicalRunOperation::IsEqExact { left, right, kinds, fail } => (24, vec![left.into(), right.into(), kinds.into(), fail.into()]),
-            CanonicalRunOperation::CrossTail { label, arity } => (30, vec![label.into(), arity.into()]),
-            CanonicalRunOperation::LocalTail { label, arity, entry } => (23, vec![label.into(), arity.into(), entry.into()]),
-            CanonicalRunOperation::Return => (21, vec![]),
-            CanonicalRunOperation::BeforeSource => (22, vec![]),
+            CanonicalRunOperation::IsInteger { source, fail } => (31, smallvec::smallvec![source.into(), fail.into()]),
+            CanonicalRunOperation::IsNil { source, fail } => (32, smallvec::smallvec![source.into(), fail.into()]),
+            CanonicalRunOperation::IsGe { left, right, kinds, fail } => (33, smallvec::smallvec![left.into(), right.into(), kinds.into(), fail.into()]),
+            CanonicalRunOperation::MoveLiteral { coordinate, destination } => (34, smallvec::smallvec![coordinate.into(), destination.into()]),
+            CanonicalRunOperation::LoopRec { destination, fail } => (25, smallvec::smallvec![destination.into(), fail.into()]),
+            CanonicalRunOperation::LoopRecEnd { start } => (26, smallvec::smallvec![start.into()]),
+            CanonicalRunOperation::RemoveMessage => (27, smallvec::smallvec![]),
+            CanonicalRunOperation::Wait { start } => (28, smallvec::smallvec![start.into()]),
+            CanonicalRunOperation::Send => (29, smallvec::smallvec![]),
+            CanonicalRunOperation::IsEqExact { left, right, kinds, fail } => (24, smallvec::smallvec![left.into(), right.into(), kinds.into(), fail.into()]),
+            CanonicalRunOperation::CrossTail { label, arity } => (30, smallvec::smallvec![label.into(), arity.into()]),
+            CanonicalRunOperation::LocalTail { label, arity, entry } => (23, smallvec::smallvec![label.into(), arity.into(), entry.into()]),
+            CanonicalRunOperation::Return => (21, smallvec::smallvec![]),
+            CanonicalRunOperation::BeforeSource => (22, smallvec::smallvec![]),
         };
         digest.update([tag]);
         digest.update((words.len() as u64).to_le_bytes());
