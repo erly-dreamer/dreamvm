@@ -8,6 +8,8 @@ use super::canonical_run_entry_adapter::{CanonicalRunHelpers, CanonicalRunPrefix
 use core::mem::offset_of;
 use cranelift_codegen::ir::{AbiParam, Function, Inst, InstructionData, Opcode, Value, ValueDef, types::{I32, I64}};
 use cranelift_codegen::isa::CallConv;
+use cranelift_codegen::ir::condcodes::IntCC;
+use dreamvm_native_code::CanonicalRunOutcome;
 use cranelift_codegen::{dominator_tree::DominatorTree, flowgraph::ControlFlowGraph};
 use std::collections::BTreeSet;
 use dreamvm_ir::Register;
@@ -201,6 +203,83 @@ pub(crate) fn audit_source_receipts(function: &Function, sources: &[CanonicalRun
             if next == call_block { return false; }
             if seen.insert(next) { pending.extend(cfg.succ_iter(next)); }
         }
+    }
+    true
+}
+
+fn compare_equal(function: &Function, condition: Value, value: Value, expected: u64) -> bool {
+    let ValueDef::Result(inst, _) = function.dfg.value_def(function.dfg.resolve_aliases(condition)) else { return false; };
+    matches!(function.dfg.insts[inst], InstructionData::IntCompare { opcode: Opcode::Icmp, cond: IntCC::Equal, args }
+        if function.dfg.resolve_aliases(args[0]) == function.dfg.resolve_aliases(value)
+            && constant(function, args[1]) == Some(expected))
+}
+
+fn return_value(function: &Function, block: cranelift_codegen::ir::Block, value: Value) -> bool {
+    let Some(last) = function.layout.last_inst(block) else { return false; };
+    function.dfg.insts[last].opcode() == Opcode::Return
+        && function.dfg.inst_args(last).len() == 1
+        && function.dfg.resolve_aliases(function.dfg.inst_args(last)[0]) == function.dfg.resolve_aliases(value)
+}
+
+/// Verify the immediate committed-call and child-return transfer. This proof
+/// does not itself qualify the callee binding, source preflight or entire CFG.
+pub(crate) fn audit_child_transfers(function: &Function, sources: &[CanonicalRunSource]) -> bool {
+    let Some(entry) = function.layout.entry_block() else { return false; };
+    let Some(&run) = function.dfg.block_params(entry).first() else { return false; };
+    let cfg = ControlFlowGraph::with_function(function);
+    let target_offset = offset_of!(CanonicalRunPrefix, target) + offset_of!(CanonicalTargetView, entry);
+    for index in 0..function.dfg.num_insts() {
+        let Ok(index) = u32::try_from(index) else { return false; };
+        let child = Inst::from_u32(index);
+        if function.dfg.insts[child].opcode() != Opcode::CallIndirect { continue; }
+        let args = function.dfg.inst_args(child);
+        if args.is_empty() || !load_from(function, args[0], run, target_offset) { continue; }
+        let Some(child_block) = function.layout.inst_block(child) else { return false; };
+        if args.len() != 4 { return false; }
+        for value in [args[0], args[2], args[3]] {
+            let ValueDef::Result(load, _) = function.dfg.value_def(function.dfg.resolve_aliases(value)) else { return false; };
+            if function.layout.inst_block(load) != Some(child_block)
+                || !function.layout.block_insts(child_block).take_while(|&inst| inst != child).any(|inst| inst == load) {
+                return false;
+            }
+        }
+        let mut predecessors = cfg.pred_iter(child_block);
+        let Some(predecessor) = predecessors.next() else { return false; };
+        if predecessors.next().is_some() { return false; }
+        let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[predecessor.inst] else { return false; };
+        if blocks[0].block(&function.dfg.value_lists) != child_block { return false; }
+        let failure = blocks[1].block(&function.dfg.value_lists);
+        let prepares: Vec<_> = function.layout.block_insts(predecessor.block)
+            .take_while(|&inst| inst != predecessor.inst)
+            .filter(|&inst| function.dfg.insts[inst].opcode() == Opcode::CallIndirect)
+            .collect();
+        if prepares.len() != 1 { return false; }
+        let prepare = prepares[0];
+        let Some(&prepare_result) = function.dfg.inst_results(prepare).first() else { return false; };
+        if !compare_equal(function, arg, prepare_result, CanonicalRunOutcome::CallReady as u64)
+            || !return_value(function, failure, prepare_result) { return false; }
+        let prepare_args = function.dfg.inst_args(prepare);
+        let Some(source) = prepare_args.get(3).and_then(|&value| constant(function, value))
+            .and_then(|value| usize::try_from(value).ok()).and_then(|index| sources.get(index)) else { return false; };
+        if !matches!(source.operation, CanonicalRunOperation::LocalCall { .. } | CanonicalRunOperation::ExternalCall { .. } | CanonicalRunOperation::FunCall { .. }) { return false; }
+        let Some(successor) = source.successor else { return false; };
+        let Some(last) = function.layout.last_inst(child_block) else { return false; };
+        let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[last] else { return false; };
+        let Some(&child_result) = function.dfg.inst_results(child).first() else { return false; };
+        if !compare_equal(function, arg, child_result, CanonicalRunOutcome::ReturnRestored as u64)
+            || !return_value(function, blocks[1].block(&function.dfg.value_lists), child_result) { return false; }
+        let next = blocks[0].block(&function.dfg.value_lists);
+        let exact_successor = function.layout.block_insts(next).any(|inst| match function.dfg.insts[inst] {
+            InstructionData::Store { opcode: Opcode::Store, args, offset, .. } =>
+                function.dfg.resolve_aliases(args[1]) == function.dfg.resolve_aliases(run)
+                    && i32::from(offset) == offset_of!(CanonicalRunPrefix, source_ordinal) as i32
+                    && constant(function, args[0]) == Some(u64::from(successor)),
+            _ => false,
+        });
+        if !exact_successor { return false; }
+        // No callback may replace the paired view between the ready guard and
+        // its use. Child entry is the only call in its block.
+        if function.layout.block_insts(child_block).filter(|&inst| function.dfg.insts[inst].opcode().is_call()).count() != 1 { return false; }
     }
     true
 }
