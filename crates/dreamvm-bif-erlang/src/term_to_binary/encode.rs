@@ -55,13 +55,11 @@ pub(super) enum Frame {
         source: Value,
         cursor: Value,
         count: usize,
-        bytes: bool,
         prefix: usize,
     },
     ListEmit {
         cursor: Value,
         remaining: usize,
-        bytes: bool,
     },
     ListBegin {
         source: Value,
@@ -102,7 +100,6 @@ pub(super) enum Frame {
         value: usize,
         announced: bool,
     },
-    End,
 }
 
 fn project<T>(result: Result<T, Projection>) -> Result<T, YieldingResumeFailure> {
@@ -333,7 +330,6 @@ pub(super) fn advance(
                         source,
                         cursor,
                         count: 0,
-                        bytes: true,
                         prefix: 0,
                     });
                     return Ok(SelectedEtfEncodeAdvance::Advanced);
@@ -522,14 +518,13 @@ pub(super) fn advance(
             source,
             cursor,
             count,
-            bytes,
             prefix,
         } => {
             if let Some((_head, tail, head_byte)) =
-                project(reader.etf_encode_list_cell(&cursor, bytes))?
+                project(reader.etf_encode_list_cell(&cursor, true))?
             {
-                let byte = bytes && count < u16::MAX as usize && head_byte.is_some();
-                let prefix = if bytes && head_byte.is_some() {
+                let byte = count < u16::MAX as usize && head_byte.is_some();
+                let prefix = if head_byte.is_some() {
                     prefix + 1
                 } else {
                     prefix
@@ -545,40 +540,30 @@ pub(super) fn advance(
                     source,
                     cursor: tail,
                     count,
-                    bytes: byte,
                     prefix,
                 });
                 return Ok(SelectedEtfEncodeAdvance::Advanced);
             }
             let terminal_class = project(reader.etf_encode_class(&cursor))?;
-            let bytes = bytes && terminal_class == Class::Nil;
-            if !bytes {
+            if terminal_class != Class::Nil {
                 frames.push(Frame::ListBegin { source, prefix });
                 return Ok(SelectedEtfEncodeAdvance::Advanced);
             }
-            let result = push(
-                stream,
-                if bytes {
-                    Event::BeginString { byte_len: count }
-                } else {
-                    Event::BeginList { length: count }
-                },
-            );
+            let result = push(stream, Event::BeginString { byte_len: count });
             if retry(&result) {
                 frames.push(Frame::ListScan {
                     source,
                     cursor,
                     count,
-                    bytes,
                     prefix,
                 });
             } else {
-                *units -= if size_only || !bytes {
+                *units -= if size_only {
                     (prefix / 2) as i64
                 } else {
                     prefix as i64
                 };
-                if size_only && bytes {
+                if size_only {
                     return Ok(SelectedEtfContinuation::encode_event_result(
                         stream.count_string_payload(),
                     ));
@@ -586,7 +571,6 @@ pub(super) fn advance(
                 frames.push(Frame::ListEmit {
                     cursor: source,
                     remaining: count,
-                    bytes,
                 });
             }
             Ok(result)
@@ -627,61 +611,32 @@ pub(super) fn advance(
             }
             Ok(result)
         }
-        Frame::ListEmit {
-            cursor,
-            remaining,
-            bytes,
-        } => {
+        Frame::ListEmit { cursor, remaining } => {
             if remaining == 0 {
-                if bytes {
-                    let result = push(stream, Event::EndString);
-                    if retry(&result) {
-                        frames.push(Frame::ListEmit {
-                            cursor,
-                            remaining,
-                            bytes,
-                        });
-                    }
-                    return Ok(result);
+                let result = push(stream, Event::EndString);
+                if retry(&result) {
+                    frames.push(Frame::ListEmit { cursor, remaining });
                 }
-                frames.push(Frame::End);
-                frames.push(Frame::Value(cursor));
-                return Ok(SelectedEtfEncodeAdvance::Advanced);
-            }
-            if bytes {
-                let mut next = project(cursor.try_clone())?;
-                let count = remaining.min(256);
-                let mut chunk = Vec::new();
-                if chunk.try_reserve_exact(count).is_err() {
-                    frames.push(Frame::ListEmit {
-                        cursor,
-                        remaining,
-                        bytes,
-                    });
-                    return Ok(SelectedEtfEncodeAdvance::Retry);
-                }
-                for _ in 0..count {
-                    let (_, tail, byte) =
-                        required(project(reader.etf_encode_list_cell(&next, true))?)?;
-                    chunk.push(required(byte)?);
-                    next = tail;
-                }
-                let result = push(stream, Event::StringChunk(chunk.into_boxed_slice()));
-                frames.push(Frame::ListEmit {
-                    cursor: if retry(&result) { cursor } else { next },
-                    remaining: remaining - if retry(&result) { 0 } else { count },
-                    bytes,
-                });
                 return Ok(result);
             }
-            let (head, tail, _) = required(project(reader.etf_encode_list_cell(&cursor, false))?)?;
+            let mut next = project(cursor.try_clone())?;
+            let count = remaining.min(256);
+            let mut chunk = Vec::new();
+            if chunk.try_reserve_exact(count).is_err() {
+                frames.push(Frame::ListEmit { cursor, remaining });
+                return Ok(SelectedEtfEncodeAdvance::Retry);
+            }
+            for _ in 0..count {
+                let (_, tail, byte) = required(project(reader.etf_encode_list_cell(&next, true))?)?;
+                chunk.push(required(byte)?);
+                next = tail;
+            }
+            let result = push(stream, Event::StringChunk(chunk.into_boxed_slice()));
             frames.push(Frame::ListEmit {
-                cursor: tail,
-                remaining: remaining - 1,
-                bytes,
+                cursor: if retry(&result) { cursor } else { next },
+                remaining: remaining - if retry(&result) { 0 } else { count },
             });
-            frames.push(Frame::Value(head));
-            Ok(SelectedEtfEncodeAdvance::Advanced)
+            return Ok(result);
         }
         Frame::MapStream {
             source,
@@ -874,13 +829,6 @@ pub(super) fn advance(
             });
             frames.push(Frame::Value(child));
             Ok(SelectedEtfEncodeAdvance::Advanced)
-        }
-        Frame::End => {
-            let result = push(stream, Event::End);
-            if retry(&result) {
-                frames.push(Frame::End);
-            }
-            Ok(result)
         }
     }
 }

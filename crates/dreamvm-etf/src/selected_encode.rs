@@ -1164,19 +1164,31 @@ impl SelectedEtfChunkVisitor {
         self.push_frame(SelectedEtfFrame::Plain)
     }
 
-    fn begin_streaming_list(&mut self) -> Result<(), EtfError> {
-        self.admit_container(5)?;
-        let mut header = self.allocate_segment(5, "ETF list header allocation rejected")?;
-        header.extend_from_slice(&[TAG_LIST_EXT, 0, 0, 0, 0]);
+    fn begin_streaming_list(&mut self) -> Result<(), SelectedEtfEncodeFailure> {
+        self.frames
+            .try_reserve(1)
+            .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
         if !self.size_only {
             self.chunks
-                .try_reserve(2)
-                .map_err(|_| projection("ETF segment table allocation rejected"))?;
+                .try_reserve(3)
+                .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
         }
+        let mut header = if self.size_only {
+            SelectedEtfSegment::Size(0)
+        } else {
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(5)
+                .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
+            SelectedEtfSegment::Bytes(bytes)
+        };
+        self.admit_segment(5)?;
+        header.extend_from_slice(&[TAG_LIST_EXT, 0, 0, 0, 0]);
         self.flush_scalar_bytes()?;
         let header_chunk = self.chunks.len();
         self.append(header)?;
-        self.push_frame(SelectedEtfFrame::StreamingList { header_chunk })
+        self.push_frame(SelectedEtfFrame::StreamingList { header_chunk })?;
+        Ok(())
     }
 
     fn end_streaming_list(&mut self, length: u32) -> Result<(), EtfError> {
@@ -1490,7 +1502,9 @@ impl SelectedEtfChunkVisitor {
             SelectedEtfEncodeEvent::EndBinary => self.end_binary(),
             SelectedEtfEncodeEvent::BeginTuple { arity } => self.begin_tuple(arity),
             SelectedEtfEncodeEvent::BeginList { length } => self.begin_list(length),
-            SelectedEtfEncodeEvent::BeginStreamingList => self.begin_streaming_list(),
+            SelectedEtfEncodeEvent::BeginStreamingList => {
+                unreachable!("stream admits list before its shape")
+            }
             SelectedEtfEncodeEvent::EndStreamingList { length } => self.end_streaming_list(length),
             SelectedEtfEncodeEvent::BeginString { byte_len } => self.begin_string(byte_len),
             SelectedEtfEncodeEvent::StringChunk(bytes) => self.string_chunk(bytes),

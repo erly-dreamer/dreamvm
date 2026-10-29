@@ -34,7 +34,9 @@ passes between decode, callback completion, and mailbox publication.
   scalar completion uses a qualified binary extent or normalized bignum limb
   count and actual high limb, without reading the remaining payload. String
   completion requires the producer to validate every byte and the proper list
-  tail first. These methods share the ordinary header and end validation.
+  tail first. Other lists stream through a private patchable length header;
+  closing the list checks its element count and one tail before patching.
+  These methods share the ordinary header and end validation.
   Ordinary nonlocal, uncompressed contiguous output completes in one
   version-prefixed buffer that the runtime consumes directly. True scatter
   output retains admitted byte-aligned source ranges as original encoded

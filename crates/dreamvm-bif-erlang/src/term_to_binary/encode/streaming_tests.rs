@@ -24,7 +24,7 @@ fn retained_coordinates(frames: &[Frame]) -> usize {
             }
             Frame::Map { pairs, .. } => 2 * pairs.len(),
             // Collection already exposes the complete pair bank before sorting.
-            Frame::MapSort { .. } | Frame::End | Frame::ListEnd { .. } => 0,
+            Frame::MapSort { .. } | Frame::ListEnd { .. } => 0,
         })
         .sum()
 }
@@ -296,11 +296,15 @@ fn list_scan_keeps_string_limit_and_prefix_debit() {
                         ));
                     }
                     if expected_bytes {
-                        assert!(matches!(frames.as_slice(), [Frame::ListScan { count, bytes, prefix, .. }]
-                            if *count == length && *bytes && *prefix == length));
+                        assert!(
+                            matches!(frames.as_slice(), [Frame::ListScan { count, prefix, .. }]
+                            if *count == length && *prefix == length)
+                        );
                     } else {
-                        assert!(matches!(frames.as_slice(), [Frame::ListBegin { prefix, .. }]
-                            if *prefix == length));
+                        assert!(
+                            matches!(frames.as_slice(), [Frame::ListBegin { prefix, .. }]
+                            if *prefix == length)
+                        );
                     }
                     assert!(matches!(
                         advance(
@@ -316,10 +320,15 @@ fn list_scan_keeps_string_limit_and_prefix_debit() {
                         SelectedEtfEncodeAdvance::Advanced
                     ));
                     if expected_bytes {
-                        assert!(matches!(frames.as_slice(), [Frame::ListEmit { remaining, bytes, .. }]
-                            if *remaining == length && *bytes));
+                        assert!(
+                            matches!(frames.as_slice(), [Frame::ListEmit { remaining, .. }]
+                            if *remaining == length)
+                        );
                     } else {
-                        assert!(matches!(frames.as_slice(), [Frame::ListStream { count: 0, .. }]));
+                        assert!(matches!(
+                            frames.as_slice(),
+                            [Frame::ListStream { count: 0, .. }]
+                        ));
                     }
                     assert_eq!(units, 100_000 - expected_debit);
                     loop {
