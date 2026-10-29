@@ -28,18 +28,17 @@ fifteen-pair ring repeat has fourteen slower pairs and +1.277% median CPU,
 despite lower instructions. The result is mixed, with an unexplained ring
 regression; it does not replace selected-product standing below.
 
-## Cold map-holder candidate
+## Cold map holders
 
-The [cold map-holder candidate](runs/cold-map-holders-2026-10-29.md) moves
-complete query and update holders to fallible operation admission. Three
-campaigns show 100,000 empty parked BEAM workers at 34.84-34.87 KiB PSS per
+The selected [map operation holders](runs/cold-map-holders-2026-10-29.md) are
+admitted fallibly only while active. Three campaigns show 100,000 empty parked BEAM workers at 34.84-34.87 KiB PSS per
 worker for the parent and 24.63-24.65 for the candidate. After map work and
 full collection, the 10,000-worker ranges are 47.79-48.25 and 37.50-37.55.
 These are same-child marginal PSS, not type attribution or native/Fiber density.
 The active wide-query repeat costs about 0.9% CPU while using fewer instructions;
-the density and active cost trade is accepted subject to integration checks.
+the density and active cost trade is accepted.
 Original ring and ETF CPU ranges improve; gen_server ranges overlap with larger
-A/A drift. All integrated gate stages pass; workspace nextest is running.
+A/A drift. The integrated gate and workspace nextest pass.
 Historical recovery remains open.
 
 ## Earlier focused comparison

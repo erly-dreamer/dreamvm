@@ -101,11 +101,11 @@ keeps their distinct build classes and limits.
 
 ## Resident footprint
 
-The current cold map-holder candidate admits complete query and update holders
+The selected cold map storage admits complete query and update holders
 at their existing fallible boundaries, retaining exact roots and typed transfer
 storage. Its [density and active-operation comparison](../perf/runs/cold-map-holders-2026-10-29.md)
 shows lower parked BEAM PSS and a repeated small wide-query CPU cost. The trade
-is accepted subject to workspace tests; the integrated gate passes. Native and
+is accepted; the integrated gate and workspace tests pass. Native and
 Fiber density and wider lifecycle qualification remain open.
 
 Continue moving other large infrequent holders out of idle processes at their

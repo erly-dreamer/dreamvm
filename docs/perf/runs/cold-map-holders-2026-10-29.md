@@ -1,9 +1,10 @@
 # Cold map holders, 2026-10-29
 
-The candidate admits the complete map query and update holders only when their
-operations need them. The measured parked BEAM population uses less PSS both
-when workers are empty and after they complete map work and collect. The active-operation
-trade-off and integrated acceptance remain under review.
+The selected runtime admits complete map query and update holders only when
+their operations need them. Parked BEAM populations use less PSS both when
+empty and after map work and collection. The repeated roughly 0.9% wide-query
+CPU cost is an accepted workload-specific trade-off for this memory reduction.
+The integrated gate and workspace nextest pass.
 
 ## Products and ownership
 
@@ -181,7 +182,7 @@ and kill cases. It retains a resident version and an unread self-message across
 literal release and Minor/Full collection, and checks identity in the receiver.
 This qualifies that scenario, not every shared HAMT interior or backing policy.
 
-The density and active-operation trade is accepted for this candidate subject
-to workspace nextest, which is running. All integrated gate stages pass. Native
-and Fiber population density, full preflight, wider resource and lifecycle
-qualification, and original pre-C1/C3 performance recovery remain open.
+The density and active-operation trade is accepted. All integrated gate stages
+pass, and workspace nextest completes with no failures. Native and Fiber
+population density, full preflight, wider resource and lifecycle qualification,
+and original pre-C1/C3 performance recovery remain open.
