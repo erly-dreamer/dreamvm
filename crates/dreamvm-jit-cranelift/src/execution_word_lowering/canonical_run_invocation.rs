@@ -39,6 +39,11 @@ pub(crate) mod observation {
 
     #[derive(Clone, Copy, Default, Debug)]
     pub(crate) struct Counts {
+        pub(crate) parent_entries: u32,
+        pub(crate) parent_steps: u32,
+        pub(crate) parent_before_source: Option<u32>,
+        pub(crate) external_ready: u32,
+        pub(crate) external_declined: u32,
         pub(crate) linked_child_steps: u32,
         pub(crate) restored_calls: u32,
         pub(crate) tail_transfers: u32,
@@ -52,7 +57,7 @@ pub(crate) mod observation {
         static LOOP_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
         static CHILD_PID: std::cell::RefCell<Option<dreamvm_term::Pid>> = const { std::cell::RefCell::new(None) };
         static FORCE_MINOR: Cell<bool> = const { Cell::new(false) };
-        static COUNTS: Cell<Counts> = const { Cell::new(Counts { linked_child_steps: 0, restored_calls: 0, tail_transfers: 0, forced_minor: false, root_inventory: None, fresh_parent_tuple: false }) };
+        static COUNTS: Cell<Counts> = const { Cell::new(Counts { parent_entries: 0, parent_steps: 0, parent_before_source: None, external_ready: 0, external_declined: 0, linked_child_steps: 0, restored_calls: 0, tail_transfers: 0, forced_minor: false, root_inventory: None, fresh_parent_tuple: false }) };
     }
     pub(crate) fn begin(parent_plan: [u8; 32], child_plan: [u8; 32], loop_plan: [u8; 32]) {
         PARENT_PLAN.set(Some(parent_plan));
@@ -72,6 +77,24 @@ pub(crate) mod observation {
         }
     }
     pub(crate) fn snapshot() -> Counts { COUNTS.get() }
+    pub(super) fn entered(plan: Option<[u8; 32]>) {
+        if plan == PARENT_PLAN.get() {
+            let mut counts = COUNTS.get(); counts.parent_entries = counts.parent_entries.saturating_add(1); COUNTS.set(counts);
+        }
+    }
+    pub(super) fn escaped(plan: Option<[u8; 32]>, ip: u32, status: u32) {
+        if plan == PARENT_PLAN.get() && status == super::Outcome::BeforeSource as u32 {
+            let mut counts = COUNTS.get(); counts.parent_before_source.get_or_insert(ip); COUNTS.set(counts);
+        }
+    }
+    pub(super) fn external(plan: Option<[u8; 32]>, status: super::Outcome) {
+        if plan == PARENT_PLAN.get() {
+            let mut counts = COUNTS.get();
+            if status == super::Outcome::CallReady { counts.external_ready = counts.external_ready.saturating_add(1); }
+            if status == super::Outcome::BeforeSource { counts.external_declined = counts.external_declined.saturating_add(1); }
+            COUNTS.set(counts);
+        }
+    }
     #[cfg(feature = "test-observability")]
     pub(super) fn force_at_child(context: &mut super::CanonicalRunContext<'_, '_, '_, '_, '_>) -> bool {
         if !FORCE_MINOR.get() || context.depth == 0 || COUNTS.get().linked_child_steps == 0
@@ -93,6 +116,9 @@ pub(crate) mod observation {
     }
     pub(super) fn completed(plan: Option<[u8; 32]>, depth: usize, status: super::Outcome) {
         let mut counts = COUNTS.get();
+        if plan == PARENT_PLAN.get() && status == super::Outcome::Continue {
+            counts.parent_steps = counts.parent_steps.saturating_add(1);
+        }
         if depth > 0 && plan == CHILD_PLAN.get() && status == super::Outcome::Continue {
             counts.linked_child_steps = counts.linked_child_steps.saturating_add(1);
         }
@@ -449,6 +475,8 @@ pub(super) unsafe extern "C" fn external_call_prepare(run: *mut CanonicalRunPref
         let active_slot = context.active_slot;
         let service = context.service;
         let slots = &mut *context.slots;
+        #[cfg(test)]
+        let observed_parent = context.slots.plan_fingerprint(context.active_slot);
         let (status, target) = context.scope.commit_external_call(receipt, coordinate, arity,
             || observers_current(run), |callable, server, target_ip, arity, frame_depth| {
                 let frame_depth = frame_depth.checked_add(1)?;
@@ -466,6 +494,8 @@ pub(super) unsafe extern "C" fn external_call_prepare(run: *mut CanonicalRunPref
                     }
                 }
             });
+        #[cfg(test)]
+        observation::external(observed_parent, status);
         if status != Outcome::CallReady { return status; }
         let Some((target, slot, frame_depth)) = target else { return Outcome::ProtocolError; };
         context.waiting[context.depth] = Some(WaitingCaller { slot: active_slot, successor, ip, frame_depth });
@@ -576,6 +606,8 @@ pub(crate) fn invoke_canonical_run<'invoke, 'scope, 'dispatch, 'ctx, 'heap>(
     // SAFETY: The qualified entry and its code prefix come from one retained
     // generation-bound inspected object. Its completed verifier establishes the
     // entry signature and every helper/control transfer for this live prefix.
+    #[cfg(test)]
+    observation::entered(context.slots.plan_fingerprint(context.active_slot));
     let mut current = initial;
     let mut status = loop {
         // SAFETY: Each paired target is retained by the same bounded code
@@ -593,6 +625,8 @@ pub(crate) fn invoke_canonical_run<'invoke, 'scope, 'dispatch, 'ctx, 'heap>(
         if !valid { break Outcome::ProtocolError as u32; }
         current = target;
     };
+    #[cfg(test)]
+    observation::escaped(context.slots.plan_fingerprint(context.active_slot), run.source_ip, status);
     if matches!(Outcome::from_wire(status), Some(Outcome::BeforeSource | Outcome::Interrupt | Outcome::Yield)) {
         let receipt = NativeCanonicalRunReceipt {
             source_ordinal: run.source_ordinal, source_ip: run.source_ip,

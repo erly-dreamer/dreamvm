@@ -69,6 +69,7 @@ fn run_fixture(force_minor: bool) {
         }
     }
     drop(service);
+    let source_module = Arc::clone(&module);
     let owner = scheduler.activate_portable_module(module).expect("fixture activation");
     let run = scheduler.atom_table().intern("run").expect("run atom");
     let entry = scheduler.prepare_selected_direct_entry(run, &[Term::Integer(10), Term::Integer(steps)]).expect("entry");
@@ -113,7 +114,8 @@ fn run_fixture(force_minor: bool) {
         assert!(forced_slot_end, "the exact child pressure ended its scheduler slot");
         assert!(forced_minor_completed, "the actual child slot completed a Minor pass");
     }
-    assert!(counts.linked_child_steps > 0, "the actual child executes under a waiting machine caller: {counts:?}");
+    let before = counts.parent_before_source.and_then(|ip| source_module.instructions.get(ip as usize));
+    assert!(counts.linked_child_steps > 0, "the actual child executes under a waiting machine caller: {counts:?}, first parent refusal: {before:?}");
     if !force_minor {
         assert!(counts.restored_calls > 0, "the real canonical caller frame is restored: {counts:?}");
         assert!(counts.tail_transfers > 0, "the actual child crosses its canonical tail edge: {counts:?}");
