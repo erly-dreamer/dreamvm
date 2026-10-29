@@ -80,15 +80,22 @@ pub(crate) fn canonical_run_sources(
     let binding = plan.execution().bind(module).map_err(|_| TransactionPlanRejection::Semantic)?;
     let mut sources = Vec::new();
     sources.try_reserve_exact(plan.sites().len()).map_err(|_| TransactionPlanRejection::Storage)?;
+    let mut unresolved = Vec::new();
+    let maximum = plan.execution().unresolved_outcomes().len().checked_mul(2).ok_or(TransactionPlanRejection::Storage)?;
+    unresolved.try_reserve_exact(maximum).map_err(|_| TransactionPlanRejection::Storage)?;
+    for proof in plan.execution().unresolved_outcomes() {
+        if let UnresolvedOutcomeProof::AtomicTailCallDeallocation { deallocate_instruction, tail_call_instruction, .. } = proof {
+            unresolved.push(*deallocate_instruction);
+            unresolved.push(*tail_call_instruction);
+        }
+    }
+    unresolved.sort_unstable();
+    unresolved.dedup();
     for (index, site) in plan.sites().iter().enumerate() {
         let ordinal = u32::try_from(index).map_err(|_| TransactionPlanRejection::Storage)?;
         let ip = u32::try_from(site.source.offset.index()).map_err(|_| TransactionPlanRejection::Semantic)?;
         let instruction = binding.resolve_instruction(site.source).ok_or(TransactionPlanRejection::Semantic)?;
-        let unresolved_tail = plan.execution().unresolved_outcomes().iter().any(|proof| {
-            matches!(proof, UnresolvedOutcomeProof::AtomicTailCallDeallocation {
-                deallocate_instruction, tail_call_instruction, ..
-            } if *deallocate_instruction == site.source.offset || *tail_call_instruction == site.source.offset)
-        });
+        let unresolved_tail = unresolved.binary_search(&site.source.offset).is_ok();
         let operation = if site.state.is_some() && site.initialized.is_some() && !unresolved_tail {
             match instruction {
                 Instruction::Label { .. } => Some(CanonicalRunOperation::Label),
@@ -175,16 +182,24 @@ pub(crate) fn canonical_run_sources(
             let Instruction::SelectVal { cases, .. } = instruction else {
                 return Err(TransactionPlanRejection::Semantic);
             };
-            if select_targets.len() != cases.len().checked_add(1).ok_or(TransactionPlanRejection::Storage)?
-                || select_targets.iter().filter(|&&(index, _)| index == u32::MAX).count() != 1
-                || (0..cases.len()).any(|case| {
-                    u32::try_from(case).ok().is_none_or(|index| {
-                        select_targets.iter().filter(|&&(candidate, _)| candidate == index).count() != 1
-                    })
-                })
-            {
+            if select_targets.len() != cases.len().checked_add(1).ok_or(TransactionPlanRejection::Storage)? {
                 return Err(TransactionPlanRejection::Semantic);
             }
+            let mut seen = Vec::new();
+            seen.try_reserve_exact(cases.len()).map_err(|_| TransactionPlanRejection::Storage)?;
+            seen.resize(cases.len(), false);
+            let mut default_seen = false;
+            for &(case, _) in &select_targets {
+                if case == u32::MAX {
+                    if default_seen { return Err(TransactionPlanRejection::Semantic); }
+                    default_seen = true;
+                } else {
+                    let slot = seen.get_mut(case as usize).ok_or(TransactionPlanRejection::Semantic)?;
+                    if *slot { return Err(TransactionPlanRejection::Semantic); }
+                    *slot = true;
+                }
+            }
+            if !default_seen || seen.contains(&false) { return Err(TransactionPlanRejection::Semantic); }
         }
         sources.push(CanonicalRunSource { ordinal, ip, debit: StandardCost::cost(instruction), operation, successor, failure, select_targets });
     }
