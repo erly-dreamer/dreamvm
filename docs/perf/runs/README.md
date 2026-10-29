@@ -26,6 +26,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Canonical instruction results, 2026-10-29](canonical-results-2026-10-29.md)
+
 - [Direct current-process ownership, 2026-10-29](direct-current-ownership-2026-10-29.md)
 
 - [Streaming non-string lists, 2026-10-29](streaming-lists-2026-10-29.md)

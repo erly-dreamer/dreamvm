@@ -68,14 +68,17 @@ snapshot correction passes the focused UI suite. Its ring gain against the encod
 are local trades, not original recovery. Next shared-execution work must target
 a substantial attributed boundary rather than another field or inline change.
 
-The active instruction-result candidate uses the existing canonical outcome
+The [canonical instruction results](../perf/runs/canonical-results-2026-10-29.md)
+uses the existing canonical outcome
 through ordinary and native producers and settlement, removing duplicate stop
 translation. Completed stateless requests carry their existing published phase
 through custody to the scheduler installer. The original invocation, retry and
-retirement owners remain. Its initial feature-composition library check passes;
-focused semantics, strict lint, independent review and matched assembly/workload
-qualification remain open. This is an unaccepted candidate, not another runtime
-authority or a measured gain.
+retirement owners remain. Affected strict lint, independent reviews, focused
+native controls and the default interpreter/scheduler library suite pass.
+Matched assembly shows narrower transport with mixed caller/callee changes;
+original-workload comparisons support modest local gains. The integrated gate
+passes. Historical recovery and wider resource qualification
+remain open; this introduces no new runtime authority.
 
 ## Implementation priorities
 

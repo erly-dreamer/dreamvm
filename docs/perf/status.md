@@ -8,6 +8,23 @@ per-row minima from incompatible products. The
 [historical baseline](runs/pre-c1-c3-baseline-summary.md) preserves its workloads
 and settings. Current pinned OTP separately owns semantic correctness.
 
+## Canonical instruction results
+
+The [canonical-result comparison](runs/canonical-results-2026-10-29.md) removes
+duplicate dispatch outcome translation and carries completed stateless requests
+in their published phase. Ring CPU falls 1.223% with separated ranges in three
+pairs; instructions fall 1.781%. Request and ETF repeats improve in eight of
+nine pairs each, with overlapping CPU ranges. Request A/A drifts, so neither
+repeat establishes a universal precise CPU percentage. Their instruction changes
+are about -1.356% and -0.015%, respectively.
+
+Short call controls do not show a reproducible regression, but their repeats
+have overlapping CPU ranges and A/A drift. No precise gain is qualified there.
+The source and native-observer correction have independent reviews; affected
+strict lint and 754 default interpreter/scheduler library tests pass. The
+integrated gate passes. These are local comparisons, not original
+benchmark recovery, population density or full release acceptance.
+
 The latest [canonical-state native run](runs/scoped-transaction-2026-10-28.md#canonical-state-run-rejection-2026-10-29)
 is rejected and removed. Against matched ordinary releases, ring CPU rises
 33.766% and instructions 24.156%; gen_server CPU rises 46.904% and instructions
