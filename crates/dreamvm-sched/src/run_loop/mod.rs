@@ -8780,6 +8780,8 @@ impl Scheduler {
                                             &mut fitting_send_containment,
                                             pending,
                                         );
+                                        assert_eq!(interp.pid, erl_pid, "the interpreter and active resident have one pid");
+                                        resident_context.with_current_lender(&erl_pid, &current_pid_key, |resident_context, current| {
                                         let mut resident_backend = dreamvm_process::ResidentCallbackBackend::with_fitting_effects(
                                             resident_context, &crate::process_kernel::ResidentCallbackContext::CALLBACKS, &mut fitting_effect,
                                         );
@@ -8789,7 +8791,7 @@ impl Scheduler {
                                         let resident_ops =
                                             ResidentOps::bind_callbacks_with_current_heap(
                                                 &mut resident_backend,
-                                                CurrentResident::new(&erl_pid, &current_pid_key),
+                                                current,
                                                 &term_context,
                                                 slot_requests,
                                             );
@@ -9131,6 +9133,7 @@ impl Scheduler {
                                             signal_wakeups,
                                             slot_elapsed,
                                         )
+                                        })
                                     },
                                 )
                             }

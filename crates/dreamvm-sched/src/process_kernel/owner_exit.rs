@@ -1556,7 +1556,7 @@ pub(crate) fn prepare_selected_owner_exit_close_on_lease(
         let mut context = ResidentCallbackContext {
             state,
             residents: ResidentAccess::Current(resident),
-            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
             pending_selected_timer_delivery: None,
         };
         dreamvm_process::prepare_selected_owner_exit(
@@ -2962,7 +2962,7 @@ pub(crate) fn advance_claimed_selected_owner_exit(
             let mut context = ResidentCallbackContext {
                 state,
                 residents: ResidentAccess::Current(resident),
-                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                 pending_selected_timer_delivery: None,
             };
             dreamvm_process::commit_prepared_selected_owner_exit_lifecycle(

@@ -2394,7 +2394,7 @@ impl ProcessKernel {
                         let mut context = ResidentCallbackContext {
                             state: &mut self.state,
                             residents: ResidentAccess::Unleased(&mut self.residents),
-                            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                            current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                             pending_selected_timer_delivery: None,
                         };
                         let settlement =
@@ -3800,7 +3800,7 @@ impl ProcessKernel {
                             let mut context = ResidentCallbackContext {
                                 state: &mut *state,
                                 residents: ResidentAccess::Unleased(&mut *residents),
-                                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                                current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                                 pending_selected_timer_delivery: None,
                             };
                             let mut detach_retirement = None;
@@ -3851,7 +3851,7 @@ impl ProcessKernel {
                             let mut context = ResidentCallbackContext {
                                 state: &mut *state,
                                 residents: ResidentAccess::Current(resident),
-                                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                                current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                                 pending_selected_timer_delivery: None,
                             };
                             ResidentOps::with_callbacks_with_current_heap_and_native_mailbox_detach_retirement(
@@ -3944,7 +3944,7 @@ impl ProcessKernel {
                         let mut context = ResidentCallbackContext {
                             state: &mut *state,
                             residents: ResidentAccess::Unleased(&mut *residents),
-                            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                            current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                             pending_selected_timer_delivery: None,
                         };
                         if let Err(incident) =

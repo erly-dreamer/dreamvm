@@ -625,7 +625,7 @@ impl ProcessKernel {
         let mut context = ResidentCallbackContext {
             state: &mut self.state,
             residents: ResidentAccess::Unleased(&mut self.residents),
-            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
             pending_selected_timer_delivery: None,
         };
         ResidentOps::with_callbacks(&mut context, &ResidentCallbackContext::CALLBACKS, None, run)
@@ -650,7 +650,7 @@ impl ProcessKernel {
         let mut context = ResidentCallbackContext {
             state: &mut self.state,
             residents: ResidentAccess::Unleased(&mut self.residents),
-            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
             pending_selected_timer_delivery: None,
         };
         run(&mut context)

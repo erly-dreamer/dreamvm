@@ -3867,7 +3867,7 @@ fn selected_self_demonitor_cleans_current_and_unleased_relationships() {
                     let mut context = ResidentCallbackContext {
                         state: &mut kernel.state,
                         residents: ResidentAccess::Current(resident),
-                        current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                        current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                         pending_selected_timer_delivery: None,
                     };
                     exercise(&mut context);
@@ -3878,7 +3878,7 @@ fn selected_self_demonitor_cleans_current_and_unleased_relationships() {
             let mut context = ResidentCallbackContext {
                 state: &mut kernel.state,
                 residents: ResidentAccess::Unleased(&mut kernel.residents),
-                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                 pending_selected_timer_delivery: None,
             };
             exercise(&mut context);
@@ -3908,7 +3908,7 @@ fn selected_monitor_projects_two_noncurrent_peer_endpoints() {
             let mut context = ResidentCallbackContext {
                 state: &mut kernel.state,
                 residents: ResidentAccess::Current(resident),
-                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                 pending_selected_timer_delivery: None,
             };
             assert!(
@@ -4321,7 +4321,7 @@ fn selected_exit_releases_both_suspend_directions_and_preserves_named_down_fifo(
         let mut context = ResidentCallbackContext {
             state: &mut kernel.state,
             residents: ResidentAccess::Unleased(&mut kernel.residents),
-            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
             pending_selected_timer_delivery: None,
         };
         context.register_name(name.clone(), dying.clone()).unwrap();
@@ -6728,7 +6728,7 @@ fn store_name_monitor_reassignment_demonitors_the_exact_original_ref() {
     let mut context = ResidentCallbackContext {
         state: &mut state,
         residents: ResidentAccess::Unleased(&mut store),
-        current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
         pending_selected_timer_delivery: None,
     };
 
@@ -6860,7 +6860,7 @@ fn the_lease_callback_context_answers_process_aware_operations() {
             let mut context = ResidentCallbackContext {
                 state: &mut state,
                 residents: ResidentAccess::Current(residents),
-                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                 pending_selected_timer_delivery: None,
             };
 
@@ -6921,7 +6921,7 @@ fn the_lease_callback_context_answers_process_aware_operations() {
     let mut context = ResidentCallbackContext {
         state: &mut state,
         residents: ResidentAccess::Unleased(&mut store),
-        current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
         pending_selected_timer_delivery: None,
     };
     assert!(
@@ -9966,7 +9966,7 @@ fn taskless_drain_delivers_priority_exit_and_down_to_the_prefix() {
                 let mut context = ResidentCallbackContext {
                     state,
                     residents: ResidentAccess::Current(resident),
-                    current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                    current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                     pending_selected_timer_delivery: None,
                 };
                 ResidentOps::with_callbacks_with_current_heap_and_native_mailbox_detach_retirement(
@@ -10746,7 +10746,7 @@ fn demonitor_discards_a_down_signal_already_waiting_to_be_folded() {
             let mut context = ResidentCallbackContext {
                 state,
                 residents: ResidentAccess::Current(resident),
-                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                 pending_selected_timer_delivery: None,
             };
             ResidentOps::with_callbacks(
@@ -10957,7 +10957,7 @@ fn take_native_fixture_message(kernel: &mut ProcessKernel, pid: &DreamPid) -> Op
             let mut context = ResidentCallbackContext {
                 state,
                 residents: ResidentAccess::Current(resident),
-                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                 pending_selected_timer_delivery: None,
             };
             ResidentOps::with_callbacks_with_current_heap_and_native_mailbox_detach_retirement(
@@ -13459,7 +13459,7 @@ fn tagged_demonitor_declines_before_result_and_retires_resource_after_source_loa
             let mut context = ResidentCallbackContext {
                 state: &mut kernel.state,
                 residents: ResidentAccess::Current(resident),
-                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                 pending_selected_timer_delivery: None,
             };
             let effect = dreamvm_process::SelectedProcessBifEffect::Demonitor {

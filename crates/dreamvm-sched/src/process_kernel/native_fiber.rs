@@ -3158,7 +3158,7 @@ impl ProcessKernel {
             let context = ResidentCallbackContext {
                 state,
                 residents: ResidentAccess::Current(resident),
-                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                 pending_selected_timer_delivery: None,
             };
             let mut resident = ActiveBeamKernelResidentScope {
@@ -3694,7 +3694,7 @@ impl ProcessKernel {
             let mut context = ResidentCallbackContext {
                 state,
                 residents: ResidentAccess::Current(resident),
-                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                 pending_selected_timer_delivery: None,
             };
             ResidentOps::with_callbacks_with_current_heap_and_native_mailbox_detach_retirement(

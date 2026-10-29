@@ -1284,7 +1284,7 @@ impl ProcessKernel {
             let context = ResidentCallbackContext {
                 state,
                 residents: ResidentAccess::Current(resident),
-                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                 pending_selected_timer_delivery: None,
             };
             let mut resident = ActiveBeamKernelResidentScope {

@@ -2572,7 +2572,7 @@ impl ProcessKernel {
         let mut context = ResidentCallbackContext {
             state,
             residents: ResidentAccess::Unleased(residents),
-            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
             pending_selected_timer_delivery: None,
         };
         let mut first = None;
@@ -3355,7 +3355,7 @@ impl ProcessKernel {
         let mut context = ResidentCallbackContext {
             state,
             residents: ResidentAccess::Unleased(residents),
-            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
             pending_selected_timer_delivery: None,
         };
         let mut first = None;
@@ -4491,7 +4491,7 @@ impl ProcessKernel {
         let mut context = ResidentCallbackContext {
             state: &mut self.state,
             residents: ResidentAccess::Unleased(&mut self.residents),
-            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
             pending_selected_timer_delivery: None,
         };
         let publication =
@@ -4663,7 +4663,7 @@ impl ProcessKernel {
         let mut context = ResidentCallbackContext {
             state,
             residents: ResidentAccess::Unleased(residents),
-            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
             pending_selected_timer_delivery: None,
         };
         let mut first = None;

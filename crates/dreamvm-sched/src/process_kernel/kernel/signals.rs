@@ -3672,7 +3672,7 @@ impl ProcessKernel {
                         let mut context = ResidentCallbackContext {
                             state: &mut self.state,
                             residents: ResidentAccess::Current(resident),
-                            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                            current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                             pending_selected_timer_delivery: None,
                         };
                         ResidentOps::with_callbacks(
@@ -5045,7 +5045,7 @@ impl ProcessKernel {
                     let mut context = ResidentCallbackContext {
                         state: &mut self.state,
                         residents: ResidentAccess::Unleased(&mut self.residents),
-                        current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                        current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                         pending_selected_timer_delivery: None,
                     };
                     match dreamvm_process::commit_prepared_resident_signal_delivery(
@@ -5142,7 +5142,7 @@ impl ProcessKernel {
                     let mut context = ResidentCallbackContext {
                         state: &mut self.state,
                         residents: ResidentAccess::Unleased(&mut self.residents),
-                        current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                        current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                         pending_selected_timer_delivery: None,
                     };
                     if let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
@@ -5241,7 +5241,7 @@ impl ProcessKernel {
             let mut context = ResidentCallbackContext {
                 state: &mut self.state,
                 residents: ResidentAccess::Unleased(&mut self.residents),
-                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                 pending_selected_timer_delivery: None,
             };
             dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery)
@@ -5328,7 +5328,7 @@ impl ProcessKernel {
             let mut context = ResidentCallbackContext {
                 state: &mut self.state,
                 residents: ResidentAccess::Unleased(&mut self.residents),
-                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                 pending_selected_timer_delivery: None,
             };
             dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery)
@@ -5406,7 +5406,7 @@ impl ProcessKernel {
             let mut context = ResidentCallbackContext {
                 state: &mut self.state,
                 residents: ResidentAccess::Unleased(&mut self.residents),
-                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                 pending_selected_timer_delivery: None,
             };
             dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery)

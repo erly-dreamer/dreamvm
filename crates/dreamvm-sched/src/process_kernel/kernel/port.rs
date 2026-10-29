@@ -215,7 +215,7 @@ impl ProcessKernel {
         let mut context = ResidentCallbackContext {
             state: &mut self.state,
             residents: ResidentAccess::Unleased(&mut self.residents),
-            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
             pending_selected_timer_delivery: None,
         };
         dreamvm_process::commit_prepared_resident_port_exit(&mut context, delivery).map(drop)
@@ -4350,7 +4350,7 @@ impl ProcessKernel {
         let mut context = ResidentCallbackContext {
             state: &mut self.state,
             residents: ResidentAccess::Unleased(&mut self.residents),
-            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
             pending_selected_timer_delivery: None,
         };
         if let Err(incident) =

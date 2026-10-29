@@ -268,7 +268,7 @@ impl ProcessKernel {
         let mut context = ResidentCallbackContext {
             state: &mut self.state,
             residents: ResidentAccess::Unleased(&mut self.residents),
-            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
             pending_selected_timer_delivery: None,
         };
         let incident =
@@ -363,7 +363,7 @@ impl ProcessKernel {
         let mut context = ResidentCallbackContext {
             state: &mut self.state,
             residents: ResidentAccess::Unleased(&mut self.residents),
-            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
             pending_selected_timer_delivery: None,
         };
         let incident =
@@ -559,7 +559,7 @@ impl ProcessKernel {
         let mut context = ResidentCallbackContext {
             state: &mut self.state,
             residents: ResidentAccess::Unleased(&mut self.residents),
-            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
             pending_selected_timer_delivery: None,
         };
         let incident =
@@ -753,7 +753,7 @@ impl ProcessKernel {
         let mut context = ResidentCallbackContext {
             state: &mut self.state,
             residents: ResidentAccess::Unleased(&mut self.residents),
-            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
             pending_selected_timer_delivery: None,
         };
         let incident =
@@ -1940,7 +1940,7 @@ impl ProcessKernel {
             let mut context = ResidentCallbackContext {
                 state,
                 residents: ResidentAccess::Current(resident),
-                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                 pending_selected_timer_delivery: None,
             };
             let arrival_incident = arrival_containment
@@ -2382,7 +2382,7 @@ impl ProcessKernel {
                 let mut context = ResidentCallbackContext {
                     state,
                     residents: ResidentAccess::Current(resident),
-                    current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                    current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                     pending_selected_timer_delivery: None,
                 };
                 dreamvm_process::commit_prepared_selected_owner_exit_lifecycle(
@@ -3816,7 +3816,7 @@ impl ProcessKernel {
                 let mut context = ResidentCallbackContext {
                     state,
                     residents: ResidentAccess::Current(resident),
-                    current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                    current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                     pending_selected_timer_delivery: None,
                 };
                 dreamvm_process::contain_prepared_selected_owner_exit(&mut context, owner_exit)
@@ -3930,7 +3930,7 @@ impl ProcessKernel {
                 let mut context = ResidentCallbackContext {
                     state,
                     residents: ResidentAccess::Current(resident),
-                    current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                    current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                     pending_selected_timer_delivery: None,
                 };
                 dreamvm_process::commit_selected_owner_exit(&mut context, owner_exit)

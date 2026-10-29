@@ -567,7 +567,7 @@ impl ResidentAccess<'_> {
 pub(crate) struct ResidentCallbackContext<'context, 'store> {
     pub(crate) state: &'context mut ProcessState,
     pub(crate) residents: ResidentAccess<'store>,
-    pub(crate) current_disposition: Cell<CurrentLeaseDisposition>,
+    pub(crate) current_disposition: &'context Cell<CurrentLeaseDisposition>,
     /// The actual removed timer FIFO head during a selected BEAM slice.
     /// Boundary contexts cannot admit a private native continuation.
     #[cfg_attr(not(feature = "beam"), allow(dead_code))]
@@ -576,6 +576,32 @@ pub(crate) struct ResidentCallbackContext<'context, 'store> {
 }
 
 impl ResidentCallbackContext<'_, '_> {
+    pub(crate) fn with_current_lender<R>(
+        &mut self,
+        pid: &DreamPid,
+        key: &LocalPidKey,
+        run: impl for<'call> FnOnce(
+            &mut ResidentCallbackContext<'call, 'call>,
+            &'call CurrentResident<'call>,
+        ) -> R,
+    ) -> R {
+        let ResidentAccess::Current(scope) = &mut self.residents else {
+            panic!("a current lender requires an active resident lease");
+        };
+        let (process, metadata) = scope.split_borrow();
+        let current = CurrentResident::new(pid, key, self.state.identity_domain(), process);
+        let mut context = ResidentCallbackContext {
+            state: self.state,
+            residents: ResidentAccess::Split {
+                metadata,
+                current: &current,
+            },
+            current_disposition: self.current_disposition,
+            pending_selected_timer_delivery: self.pending_selected_timer_delivery,
+        };
+        run(&mut context, &current)
+    }
+
     /// Admit the existing General Service for this exact resident.
     pub(crate) fn prepare_general_service(
         &mut self,
