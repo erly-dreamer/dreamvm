@@ -71,11 +71,21 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
     #[doc(hidden)]
     pub fn new(
         dispatcher: &'scope mut Dispatcher<'dispatch, 'ctx, 'heap>,
+        plan: &dreamvm_native_statepoint::TransactionPlan,
+        ordinal: u32,
         epoch: &'scope std::sync::atomic::AtomicU64,
         expected_epoch: u64,
     ) -> Result<Self, NativeLocalCallEntryRefusal> {
         use std::sync::atomic::Ordering;
-        if !core::ptr::eq(epoch, dispatcher.process.code_load_epoch().as_atomic())
+        let source = plan.sites().get(ordinal as usize);
+        if source.is_none_or(|site| {
+            plan.entry_kind(ordinal).is_none()
+                || site.initialized.is_none_or(|initialized| {
+                    !dispatcher.transaction_source_shape_matches(
+                        plan, ordinal, dispatcher.process.ip, initialized,
+                    )
+                })
+        }) || !core::ptr::eq(epoch, dispatcher.process.code_load_epoch().as_atomic())
             || epoch.load(Ordering::Acquire) != expected_epoch
             || dispatcher.process.gates.bits() != 0
             || dispatcher.process.native_local_call.active.is_some()
@@ -92,6 +102,52 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
         if self.output.is_some() || self.panic.is_some() { return None; }
         let mut loan = DispatcherLoan::take(&mut self.dispatcher)?;
         Some(operation(loan.dispatcher()))
+    }
+
+    /// Publish the verified unpaid source after every generated frame unwinds.
+    /// The invocation separately qualifies the active code view and callable
+    /// binding against the current child before calling this method.
+    #[doc(hidden)]
+    pub fn publish_before_source(&mut self, receipt: NativeCanonicalRunReceipt) -> bool {
+        self.with_dispatcher(|dispatcher| {
+            if receipt.paid_phase != 0
+                || receipt.reductions != dispatcher.process.fcalls
+                || receipt.instruction_steps < dispatcher.slot_steps
+                || (dispatcher.preemptible && LatencyPolicy::ALLOW_PREEMPTION
+                    && receipt.instruction_steps >= SLOT_STEP_CAP)
+            {
+                return false;
+            }
+            dispatcher.process.ip = receipt.source_ip as usize;
+            dispatcher.slot_steps = receipt.instruction_steps;
+            true
+        }).unwrap_or(false)
+    }
+
+    /// Borrow the existing epoch authority for this lexical invocation.
+    #[doc(hidden)]
+    pub fn code_epoch(&self) -> &'scope std::sync::atomic::AtomicU64 {
+        self.epoch
+    }
+
+    /// Observe the original budget and scheduler policy without copying roots.
+    #[doc(hidden)]
+    pub fn slot_observations(&mut self) -> Option<(i32, u32, bool, bool, u32)> {
+        self.with_dispatcher(|dispatcher| (
+            dispatcher.process.fcalls, dispatcher.slot_steps, dispatcher.preemptible,
+            dreamvm_gc::young_alloc_pressure(), SLOT_STEP_CAP,
+        ))
+    }
+
+    /// Borrow the original trace and debugger observation authorities.
+    #[doc(hidden)]
+    pub fn trace_observations(&mut self) -> Option<(*const std::sync::atomic::AtomicU64, u64, *const std::sync::atomic::AtomicBool)> {
+        use std::sync::atomic::Ordering;
+        self.with_dispatcher(|dispatcher| {
+            let vm = dispatcher.proc_ctx.as_deref()?.vm_registries?;
+            let generation = &vm.selected_trace_pattern_generation;
+            Some((generation as *const _, generation.load(Ordering::Acquire), vm.debugger_attachment_gate_ptr()))
+        }).flatten()
     }
 
     /// Retain an unwind until the original lender and run have ended.
