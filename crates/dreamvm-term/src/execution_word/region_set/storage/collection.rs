@@ -4315,7 +4315,7 @@ pub(super) fn initialize_collected_literal_area_descriptors(
                 let projection = owner
                     .joined_magic_projection(root)
                     .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?;
-                ResidentDescriptorInput::MagicRef(ContainedMagicRefDescriptor::new(
+                ResidentDescriptorInput::MagicRef(ContainedMagicRefDescriptor::deferred(
                     projection.identity.clone(),
                     projection.payload.clone(),
                 ))

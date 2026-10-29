@@ -407,7 +407,7 @@ impl<'build> TermBuilder<'build> {
         payload: MagicPayload,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         self.stage_leaf(TermBuildLeaf::Cold(TermBuildColdLeaf::MagicRef {
-            descriptor: Some(ContainedMagicRefDescriptor::new(identity, payload)),
+            descriptor: Some(ContainedMagicRefDescriptor::settled(identity, payload)),
         }))
     }
 
@@ -1260,7 +1260,7 @@ impl<'build> GraphTermBuilder<'build> {
         payload: MagicPayload,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         self.stage_leaf(TermBuildLeaf::Cold(TermBuildColdLeaf::MagicRef {
-            descriptor: Some(ContainedMagicRefDescriptor::new(identity, payload)),
+            descriptor: Some(ContainedMagicRefDescriptor::settled(identity, payload)),
         }))
     }
 
@@ -3132,8 +3132,12 @@ impl<'build> GraphTermBuilder<'build> {
                         )
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
                 }
+                TermBuildNode::MagicRef { .. } => placements.push(node.selected_seal_placement(
+                    &mut direct_words,
+                    &mut cold_descriptors,
+                    &mut young_binary_words,
+                )?),
                 TermBuildNode::Ref { .. }
-                | TermBuildNode::MagicRef { .. }
                 | TermBuildNode::Port { .. }
                 | TermBuildNode::Resource { .. }
                 | TermBuildNode::Pid { .. }

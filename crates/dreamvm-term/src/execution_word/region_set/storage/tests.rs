@@ -3839,7 +3839,7 @@ fn magic_reference(domain: &Domain, ids: [u32; 3]) -> ResidentDescriptorInput {
 }
 
 fn magic_reference_input(identity: Ref, payload: MagicPayload) -> ResidentDescriptorInput {
-    ResidentDescriptorInput::MagicRef(ContainedMagicRefDescriptor::new(identity, payload))
+    ResidentDescriptorInput::MagicRef(ContainedMagicRefDescriptor::settled(identity, payload))
 }
 
 fn magic_only_input(

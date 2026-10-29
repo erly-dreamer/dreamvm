@@ -50,7 +50,7 @@
 //! (`zlib_deflate_ffi` and `wcwidth_ffi`), neither of which is this one.
 
 use std::any::Any;
-use std::collections::{HashMap, TryReserveError};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -152,6 +152,8 @@ struct CountersAllocation {
     recovery: Arc<CountersMagicReferenceDomain>,
     /// Backend selected by `new/2`, retained to reject forged tag swaps.
     backend: Backend,
+    /// Pinned OTP magic binary size, captured at allocation.
+    orig_size_bytes: usize,
     /// One atomic per logical counter. `cells.len()` is the array size.
     cells: Vec<AtomicI64>,
     stripes: Vec<CounterStripe>,
@@ -235,27 +237,41 @@ impl Drop for CountersAllocation {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CountersAllocationKey(usize);
 
+// OTP 29's release geometry uses 64-byte cache lines, eight atomics per
+// line, and a 24-byte magic prefix followed by the 8-byte CountersRef header.
+fn counters_orig_size(size: usize, backend: Backend, schedulers: usize) -> Option<usize> {
+    if backend == Backend::Atomics {
+        return crate::erts_internal::atomics_orig_size(size);
+    }
+    let atomics_per_counter = schedulers.checked_add(1)?;
+    let guard = 8_usize.checked_mul(2)?.checked_mul(atomics_per_counter)?;
+    if size > usize::MAX / guard {
+        return None;
+    }
+    let lines = size.checked_add(7)? / 8;
+    lines.checked_mul(atomics_per_counter)?.checked_mul(64)?.checked_add(32)
+}
+
 impl CountersAllocation {
     /// Allocate a zero-initialised counters array of `size` cells.
     fn try_new(
         recovery: Arc<CountersMagicReferenceDomain>,
         size: usize,
         backend: Backend,
-    ) -> Result<Arc<Self>, TryReserveError> {
+        schedulers: usize,
+    ) -> Result<Arc<Self>, ()> {
+        let orig_size_bytes = counters_orig_size(size, backend, schedulers).ok_or(())?;
         let mut cells = Vec::new();
-        cells.try_reserve_exact(size)?;
+        cells.try_reserve_exact(size).map_err(|_| ())?;
         cells.resize_with(size, || AtomicI64::new(0));
-        let homes = if backend == Backend::WriteConcurrency {
-            crate::vm_registries::current_vm()
-                .filter(|vm| vm.belongs_to_vm(&recovery.identity_domain))
-                .map_or(0, |vm| vm.total_schedulers.load(Ordering::Relaxed))
+        let homes = if backend == Backend::WriteConcurrency && schedulers > 1 {
+            schedulers
         } else {
             0
         };
-        let homes = if homes > 1 { homes } else { 0 };
         let mut stripes = Vec::new();
         let stripe_count = size.saturating_mul(homes);
-        stripes.try_reserve_exact(stripe_count)?;
+        stripes.try_reserve_exact(stripe_count).map_err(|_| ())?;
         stripes.resize_with(stripe_count, || CounterStripe(AtomicI64::new(0)));
         let reference = recovery
             .identity_domain
@@ -267,6 +283,7 @@ impl CountersAllocation {
             reference,
             recovery,
             backend,
+            orig_size_bytes,
             cells,
             stripes,
             homes,
@@ -278,7 +295,11 @@ impl CountersAllocation {
     }
 
     fn magic_payload(self: &Arc<Self>) -> MagicPayload {
-        MagicPayload::with_save_hook(Arc::clone(self), save_counters_magic_reference)
+        MagicPayload::with_save_hook_and_orig_size(
+            Arc::clone(self),
+            save_counters_magic_reference,
+            self.orig_size_bytes,
+        )
     }
 }
 
@@ -308,8 +329,9 @@ impl CountersMagicReferenceDomain {
         self: &Arc<Self>,
         size: usize,
         backend: Backend,
-    ) -> Result<Arc<CountersAllocation>, TryReserveError> {
-        CountersAllocation::try_new(Arc::clone(self), size, backend)
+        schedulers: usize,
+    ) -> Result<Arc<CountersAllocation>, ()> {
+        CountersAllocation::try_new(Arc::clone(self), size, backend, schedulers)
     }
 
     fn save_magic_reference(
@@ -836,9 +858,10 @@ fn selected_install_failure<'call>(
 fn try_new_counters(
     size: usize,
     backend: Backend,
-) -> Result<Arc<CountersAllocation>, TryReserveError> {
+) -> Result<Arc<CountersAllocation>, ()> {
     crate::vm_registries::with_current_or_fallback(|vm| {
-        vm.counters_magic_references.try_new(size, backend)
+        let schedulers = vm.total_schedulers.load(Ordering::Relaxed);
+        vm.counters_magic_references.try_new(size, backend, schedulers)
     })
 }
 
@@ -1043,26 +1066,15 @@ pub fn bif_counters_info_selected<'call>(
     let (backend, size, memory) = match with_selected_counters(args, |backend, counters| {
         let size =
             i64::try_from(counters.cells.len()).map_err(|_| ArgumentRejection::SystemLimit)?;
-        let memory = counters
-            .cells
-            .len()
-            .checked_mul(std::mem::size_of::<AtomicI64>())
-            .and_then(|bytes| {
-                counters
-                    .stripes
-                    .len()
-                    .checked_mul(std::mem::size_of::<CounterStripe>())
-                    .and_then(|stripes| bytes.checked_add(stripes))
-            })
-            .and_then(|bytes| i64::try_from(bytes).ok())
-            .ok_or(ArgumentRejection::SystemLimit)?;
+        let memory = u64::try_from(counters.orig_size_bytes)
+            .map_err(|_| ArgumentRejection::SystemLimit)?;
         Ok((backend, size, memory))
     }) {
         Ok(info) => info,
         Err(rejection) => return selected_exception(call, rejection),
     };
     match call.return_built(args, &[], move |builder| {
-        let memory_value = builder.signed_integer(memory)?;
+        let memory_value = builder.unsigned_integer(memory)?;
         let size_value = builder.signed_integer(size)?;
         let map = match backend {
             Backend::Atomics => {
@@ -1092,10 +1104,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn otp_backing_size_uses_creation_scheduler_count() {
+        assert_eq!(counters_orig_size(1, Backend::Atomics, 1), Some(48));
+        assert_eq!(counters_orig_size(8, Backend::WriteConcurrency, 1), Some(160));
+        assert_eq!(counters_orig_size(9, Backend::WriteConcurrency, 3), Some(544));
+        assert_eq!(counters_orig_size(usize::MAX, Backend::Atomics, 1), None);
+        assert_eq!(counters_orig_size(usize::MAX, Backend::WriteConcurrency, 1), None);
+
+        let recovery = CountersMagicReferenceDomain::new(dreamvm_term::VmIdentityDomain::new());
+        let allocation = recovery.try_new(9, Backend::WriteConcurrency, 3).unwrap();
+        let payload = allocation.magic_payload();
+        payload.save_reference(&allocation.reference).unwrap();
+        let recovered = recovery.recover_magic_reference(&allocation.reference).unwrap();
+        assert_eq!(payload.orig_size_bytes(), 544);
+        assert_eq!(recovered.orig_size_bytes(), 544);
+    }
+
+    #[test]
     fn recovery_is_idempotent_collision_safe_and_exact_on_drop() {
         let identity_domain = dreamvm_term::VmIdentityDomain::new();
         let recovery = CountersMagicReferenceDomain::new(identity_domain);
-        let first = recovery.try_new(1, Backend::Atomics).unwrap();
+        let first = recovery.try_new(1, Backend::Atomics, 1).unwrap();
         let first_payload = first.magic_payload();
         first_payload.save_reference(&first.reference).unwrap();
         first_payload.save_reference(&first.reference).unwrap();
@@ -1104,6 +1133,7 @@ mod tests {
             reference: first.reference.clone(),
             recovery: Arc::clone(&recovery),
             backend: Backend::Atomics,
+            orig_size_bytes: 48,
             cells: vec![AtomicI64::new(0)],
             stripes: Vec::new(),
             homes: 0,
@@ -1143,6 +1173,7 @@ mod tests {
             reference: reference.clone(),
             recovery: Arc::clone(&recovery),
             backend: Backend::Atomics,
+            orig_size_bytes: 48,
             cells: vec![AtomicI64::new(0)],
             stripes: Vec::new(),
             homes: 0,
@@ -1151,6 +1182,7 @@ mod tests {
             reference: reference.clone(),
             recovery: Arc::clone(&recovery),
             backend: Backend::Atomics,
+            orig_size_bytes: 48,
             cells: vec![AtomicI64::new(0)],
             stripes: Vec::new(),
             homes: 0,
@@ -1367,7 +1399,7 @@ mod selected_test_support {
         let runtime = VmIdentityRuntimeOwner::new(identity_domain);
         let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
         let mut owner = RegionSetOwner::new_empty(&lease).unwrap();
-        let counters = recovery.try_new(1, Backend::Atomics).unwrap();
+        let counters = recovery.try_new(1, Backend::Atomics, 1).unwrap();
         let identity = counters.reference.clone();
         let payload = counters.magic_payload();
         let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
@@ -1418,8 +1450,8 @@ mod selected_test_support {
         let runtime = VmIdentityRuntimeOwner::new(identity_domain);
         let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
         let mut owner = RegionSetOwner::new_empty(&lease).unwrap();
-        let shell = recovery.try_new(1, Backend::Atomics).unwrap();
-        let payload = recovery.try_new(1, Backend::Atomics).unwrap();
+        let shell = recovery.try_new(1, Backend::Atomics, 1).unwrap();
+        let payload = recovery.try_new(1, Backend::Atomics, 1).unwrap();
         let identity = shell.reference.clone();
         let magic_payload = payload.magic_payload();
         let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {

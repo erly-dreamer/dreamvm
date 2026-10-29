@@ -3796,7 +3796,7 @@ impl FragmentCopyPlan {
             let JoinedFragmentMagicProjection { identity, payload } = source
                 .joined_magic_projection(frame.root)
                 .map_err(|_| FragmentHeapCopyRejection::InvalidMagicRef)?;
-            let prepared = ContainedMagicRefDescriptor::new(identity.clone(), payload.clone());
+            let prepared = ContainedMagicRefDescriptor::deferred(identity.clone(), payload.clone());
             if magic_by_locus.insert(locus, prepared).is_some() {
                 return Err(FragmentHeapCopyRejection::DuplicateObject);
             }

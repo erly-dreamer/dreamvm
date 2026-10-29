@@ -99,6 +99,7 @@ type MagicReferenceSaveHook =
 pub struct MagicPayload {
     opaque: Option<Arc<dyn Any + Send + Sync>>,
     save_hook: Option<MagicReferenceSaveHook>,
+    orig_size_bytes: usize,
 }
 
 impl Clone for MagicPayload {
@@ -106,6 +107,7 @@ impl Clone for MagicPayload {
         Self {
             opaque: Some(Arc::clone(self.opaque())),
             save_hook: self.save_hook,
+            orig_size_bytes: self.orig_size_bytes,
         }
     }
 }
@@ -127,6 +129,7 @@ impl MagicPayload {
         Self {
             opaque: Some(program),
             save_hook: None,
+            orig_size_bytes: 0,
         }
     }
 
@@ -140,7 +143,24 @@ impl MagicPayload {
         Self {
             opaque: Some(program),
             save_hook: Some(save_hook),
+            orig_size_bytes: 0,
         }
+    }
+
+    /// Wrap a payload with its producer-authenticated OTP backing size.
+    #[doc(hidden)]
+    pub fn with_save_hook_and_orig_size<T: Any + Send + Sync>(
+        program: Arc<T>,
+        save_hook: MagicReferenceSaveHook,
+        orig_size_bytes: usize,
+    ) -> Self {
+        Self { opaque: Some(program), save_hook: Some(save_hook), orig_size_bytes }
+    }
+
+    /// Original backing size supplied by the producer, in bytes.
+    #[doc(hidden)]
+    pub fn orig_size_bytes(&self) -> usize {
+        self.orig_size_bytes
     }
 
     fn opaque(&self) -> &Arc<dyn Any + Send + Sync> {
@@ -256,7 +276,7 @@ mod tests {
 
     #[test]
     fn magic_payload_preserves_layout_clone_shell_save_and_downcasts() {
-        assert_eq!(core::mem::size_of::<MagicPayload>(), 24);
+        assert_eq!(core::mem::size_of::<MagicPayload>(), 32);
         assert_eq!(core::mem::align_of::<MagicPayload>(), 8);
 
         let drops = Arc::new(AtomicUsize::new(0));

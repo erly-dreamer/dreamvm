@@ -662,7 +662,8 @@ for this fallible operation.
 Text and ETF encoding save only a weak same-VM recovery association. Final
 payload retirement removes it; decoding thereafter yields an ordinary
 reference that atomics operations reject. No resource-pointer fallback
-authorizes an atomics operation.
+authorizes an atomics operation. The allocation captures OTP's magic-binary
+size at birth and uses it for both `atomics:info/1` and recovered payloads.
 
 The selected `erlang:raise/3` inventory row is a deliberate interpreter
 terminal: its lexical validator checks the class and every stacktrace frame
@@ -1072,8 +1073,10 @@ VM-qualified home phase selects each write cell; a prepared capability retains
 that scalar selection only within its thread-bound invocation. Reads sum the
 cells with signed wrap, and put adjusts the base against that sum, following
 OTP's counter implementation. Atomics and single-home objects retain the base
-alone. The spike separates every home cell by a cache line, so its storage
-cost grows with logical size and total homes; `info/1` includes those bytes.
+alone. Physical Rust stripes do not determine OTP accounting. The allocation
+captures OTP's magic-binary size using the configured normal scheduler count
+and pinned cache-line geometry at birth. Both `info/1` and recovered payloads
+use that original size, even for the single-home implementation.
 Term-building and exception rows retain one
 callback-complete, zero-execution-root plan or exception decision across
 inventory retry, so cost, allocation construction, snapshots, and validation
@@ -1848,6 +1851,12 @@ OTP's file layout exactly:
   concurrent preparations reserve the outstanding rollback seats, so restoring
   a rejected batch allocates no directory storage. Pinned `erlang.beam` owns
   the public preparation and decompression wrapper.
+
+Prepared code, compiled regular expressions and binary patterns, and trace
+session magic payloads do not yet carry authenticated OTP backing sizes. Their
+producer allocation contracts and recovery paths require separate source and
+differential qualification. Arbitrary opaque Rust payloads are additive and
+cannot establish an OTP allocation size merely from their Rust representation.
 
 Most exports from this crate are scheduler integration seams rather than an
 application SDK. Portable hash BIFs use bounded lexical continuations.

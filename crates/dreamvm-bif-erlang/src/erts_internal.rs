@@ -73,7 +73,7 @@ use dreamvm_term::{
     LexicalTermClass, LocalRefIdentityKey, MagicPayload, MagicReferenceRecovery, Ref,
 };
 use erly_symbols::Atom;
-use std::collections::{HashMap, TryReserveError};
+use std::collections::HashMap;
 use std::sync::{Mutex, Weak};
 
 fn selected_scalar_install_failure<'call>(
@@ -133,6 +133,8 @@ struct AtomicsResource {
     recovery: Arc<AtomicsMagicReferenceDomain>,
     /// Signedness selected by the allocator.
     mode: AtomicsMode,
+    /// Pinned OTP magic binary size, captured at allocation.
+    orig_size_bytes: usize,
     /// One atomic per logical counter. `cells.len()` is the array size.
     cells: Vec<AtomicI64>,
 }
@@ -147,15 +149,22 @@ impl Drop for AtomicsResource {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct AtomicsResourceKey(usize);
 
+// OTP 29's aligned magic binary prefix and AtomicsRef header on the
+// supported 64-bit geometry, followed by one 64-bit atomic per cell.
+pub(crate) fn atomics_orig_size(size: usize) -> Option<usize> {
+    size.checked_mul(8)?.checked_add(40)
+}
+
 impl AtomicsResource {
     /// Allocate a zero-initialised atomics array of `size` cells.
     fn try_new(
         recovery: Arc<AtomicsMagicReferenceDomain>,
         size: usize,
         mode: AtomicsMode,
-    ) -> Result<Arc<Self>, TryReserveError> {
+    ) -> Result<Arc<Self>, ()> {
+        let orig_size_bytes = atomics_orig_size(size).ok_or(())?;
         let mut cells = Vec::new();
-        cells.try_reserve_exact(size)?;
+        cells.try_reserve_exact(size).map_err(|_| ())?;
         cells.resize_with(size, || AtomicI64::new(0));
         let reference = recovery
             .identity_domain
@@ -167,6 +176,7 @@ impl AtomicsResource {
             reference,
             recovery,
             mode,
+            orig_size_bytes,
             cells,
         }))
     }
@@ -176,7 +186,11 @@ impl AtomicsResource {
     }
 
     fn magic_payload(self: &Arc<Self>) -> MagicPayload {
-        MagicPayload::with_save_hook(Arc::clone(self), save_atomics_magic_reference)
+        MagicPayload::with_save_hook_and_orig_size(
+            Arc::clone(self),
+            save_atomics_magic_reference,
+            self.orig_size_bytes,
+        )
     }
 }
 
@@ -206,7 +220,7 @@ impl AtomicsMagicReferenceDomain {
         self: &Arc<Self>,
         size: usize,
         mode: AtomicsMode,
-    ) -> Result<Arc<AtomicsResource>, TryReserveError> {
+    ) -> Result<Arc<AtomicsResource>, ()> {
         AtomicsResource::try_new(Arc::clone(self), size, mode)
     }
 

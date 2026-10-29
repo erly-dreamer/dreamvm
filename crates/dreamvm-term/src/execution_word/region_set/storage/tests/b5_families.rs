@@ -721,9 +721,9 @@ fn b5_magic_ref_owner_preserves_every_constructible_shell_and_exact_layout() {
     })
     .unwrap();
     assert_eq!(size_of::<Ref>(), 40);
-    assert_eq!(size_of::<MagicPayload>(), 24);
-    assert_eq!(size_of::<ResidentMagicRefDescriptor>(), 64);
-    assert_eq!(size_of::<ContainedMagicRefDescriptor>(), 64);
+    assert_eq!(size_of::<MagicPayload>(), 32);
+    assert_eq!(size_of::<ResidentMagicRefDescriptor>(), 80);
+    assert_eq!(size_of::<ContainedMagicRefDescriptor>(), 80);
     assert_eq!(fresh_requested_bytes(&empty), size_of::<RegionSetCore>());
     assert_eq!(
         fresh_requested_bytes(&one) - fresh_requested_bytes(&reserved),

@@ -736,7 +736,7 @@ fn expand_literal_area_message_node(
         FragmentObjectShape::MagicRef => {
             let magic = area.joined_magic_projection(root).map_err(|_| invalid())?;
             Ok(TermBuildNode::MagicRef {
-                descriptor: Some(ContainedMagicRefDescriptor::new(
+                descriptor: Some(ContainedMagicRefDescriptor::deferred(
                     magic.identity.clone(),
                     magic.payload.clone(),
                 )),
@@ -1285,7 +1285,7 @@ fn expand_message_graph(
                             .map_err(|_| invalid())?
                             .ok_or_else(invalid)?;
                         TermBuildNode::MagicRef {
-                            descriptor: Some(ContainedMagicRefDescriptor::new(identity, payload)),
+                            descriptor: Some(ContainedMagicRefDescriptor::deferred(identity, payload)),
                         }
                     }
                     DescriptorRecordKind::ResidentFloat => TermBuildNode::Float {

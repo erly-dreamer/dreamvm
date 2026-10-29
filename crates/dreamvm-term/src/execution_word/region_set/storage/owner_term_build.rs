@@ -597,10 +597,7 @@ impl RegionSetOwner {
                         .map_err(|_| RegionSetTermBuildRejection::RefIdentity)?;
                     (
                         DescriptorRecordKind::ResidentMagicRef,
-                        ResidentDescriptorInput::MagicRef(ContainedMagicRefDescriptor::new(
-                            magic.get().identity.clone(),
-                            magic.get().payload.clone(),
-                        )),
+                        ResidentDescriptorInput::MagicRef(ContainedMagicRefDescriptor::duplicate(magic.get())),
                     )
                 }
                 _ => {

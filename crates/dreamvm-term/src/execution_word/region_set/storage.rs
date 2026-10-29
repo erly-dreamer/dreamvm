@@ -576,9 +576,18 @@ struct ResidentRefDescriptor {
 struct ResidentMagicRefDescriptor {
     identity: Ref,
     payload: MagicPayload,
+    policy_settled: bool,
 }
 
 impl ResidentMagicRefDescriptor {
+    fn policy_charge_words(&self) -> usize {
+        self.payload.orig_size_bytes() / BEAM_WORD_BYTES
+    }
+
+    fn policy_credited_words(&self) -> usize {
+        if self.policy_settled { self.policy_charge_words() } else { 0 }
+    }
+
     #[cfg(test)]
     fn validate_lease(
         &self,
@@ -608,8 +617,20 @@ impl ResidentMagicRefDescriptor {
 struct ContainedMagicRefDescriptor(Option<ResidentMagicRefDescriptor>);
 
 impl ContainedMagicRefDescriptor {
-    fn new(identity: Ref, payload: MagicPayload) -> Self {
-        Self(Some(ResidentMagicRefDescriptor { identity, payload }))
+    fn settled(identity: Ref, payload: MagicPayload) -> Self {
+        Self(Some(ResidentMagicRefDescriptor { identity, payload, policy_settled: true }))
+    }
+
+    fn deferred(identity: Ref, payload: MagicPayload) -> Self {
+        Self(Some(ResidentMagicRefDescriptor { identity, payload, policy_settled: false }))
+    }
+
+    fn duplicate(source: &ResidentMagicRefDescriptor) -> Self {
+        Self(Some(ResidentMagicRefDescriptor {
+            identity: source.identity.clone(),
+            payload: source.payload.clone(),
+            policy_settled: source.policy_settled,
+        }))
     }
 
     fn get(&self) -> &ResidentMagicRefDescriptor {
@@ -1553,10 +1574,10 @@ const _: () = {
     assert!(size_of::<ResidentBigIntDescriptor>() == 24);
     assert!(size_of::<ResidentFloatDescriptor>() == 8);
     assert!(size_of::<ResidentRefDescriptor>() == 40);
-    assert!(size_of::<MagicPayload>() == 24);
-    assert!(size_of::<ResidentMagicRefDescriptor>() == 64);
+    assert!(size_of::<MagicPayload>() == 32);
+    assert!(size_of::<ResidentMagicRefDescriptor>() == 80);
     assert!(align_of::<ResidentMagicRefDescriptor>() == 8);
-    assert!(size_of::<ContainedMagicRefDescriptor>() == 64);
+    assert!(size_of::<ContainedMagicRefDescriptor>() == 80);
     assert!(size_of::<ResidentFunDescriptor>() == 136);
     assert!(align_of::<ResidentFunDescriptor>() == 8);
     assert!(size_of::<ResidentPortDescriptor>() == 24);
@@ -16088,10 +16109,7 @@ fn initialize_relocated_descriptors(
                 source_descriptor
                     .validate_marker(source.marker())
                     .map_err(DescriptorPayloadRejection::MagicRef)?;
-                ResidentDescriptorInput::MagicRef(ContainedMagicRefDescriptor::new(
-                    source_descriptor.identity.clone(),
-                    source_descriptor.payload.clone(),
-                ))
+                ResidentDescriptorInput::MagicRef(ContainedMagicRefDescriptor::duplicate(source_descriptor))
             }
             DescriptorRecordKind::ResidentFun => {
                 // SAFETY: same validated concrete-record premise. The copied

@@ -355,16 +355,8 @@ pub fn bif_atomics_info_selected<'call>(
 ) -> NativeOutcome<'call> {
     let (mode, size, memory) = match with_atomics(args, |resource| {
         let size = u64::try_from(resource.cells.len()).map_err(|_| ExceptionSpec::SystemLimit)?;
-        // OTP's magic binary accounts for five machine words before the
-        // cells (pinned 64-bit OTP: 40 + 8 * size bytes).
-        let header = std::mem::size_of::<usize>() * 5;
-        let memory = resource
-            .cells
-            .len()
-            .checked_mul(std::mem::size_of::<std::sync::atomic::AtomicI64>())
-            .and_then(|cells| cells.checked_add(header))
-            .and_then(|bytes| u64::try_from(bytes).ok())
-            .ok_or(ExceptionSpec::SystemLimit)?;
+        let memory = u64::try_from(resource.orig_size_bytes)
+            .map_err(|_| ExceptionSpec::SystemLimit)?;
         Ok((resource.mode, size, memory))
     }) {
         Ok(info) => info,
