@@ -274,6 +274,8 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
                 ExecutionModuleOwnerKind::Callable(callable) => matches_caller(callable),
                 _ => false,
             };
+            #[cfg(feature = "scoped-transaction-jit")]
+            if frame.transaction_caller { return (Outcome::BeforeSource, None); }
             if dispatcher.process.gates.bits() != 0
                 || dispatcher.process.call_stack.len() != expected_depth
                 || frame.return_ip != expected_ip || !matching
