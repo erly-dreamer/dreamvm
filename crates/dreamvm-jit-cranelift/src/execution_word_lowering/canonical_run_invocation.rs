@@ -137,9 +137,7 @@ pub(crate) mod observation {
         let (pid, x, y, other, retained_workspace, young) = match inventory { Some(value) => value, None => return false };
         CHILD_PID.with_borrow_mut(|seat| *seat = Some(pid));
         dreamvm_gc::reset_gc_observation();
-        let Some(capacity) = dreamvm_gc::snapshot_young_capacity(0) else { return false; };
-        if capacity.cap_words() == 0 { return false; }
-        let forced = !dreamvm_gc::request_young_capacity(capacity.cap_words().saturating_add(1));
+        let forced = context.scope.test_request_self_minor_gc();
         let mut counts = COUNTS.get();
         counts.forced_minor = forced;
         counts.root_inventory = Some((x, y, other, retained_workspace, young));

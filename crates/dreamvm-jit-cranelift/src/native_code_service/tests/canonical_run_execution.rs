@@ -79,13 +79,20 @@ fn run_fixture(force_minor: bool) {
     if force_minor { observation::force_minor_once(); }
     let mut forced_slot_end = false;
     let mut forced_minor_completed = false;
+    let mut forced_gc_observation = None;
+    let mut forced_run = None;
+    let mut forced_pressure_after_slot = None;
     let result = (0..1_000_000).find_map(|_| {
         let was_forced = observation::snapshot().forced_minor;
         let run = scheduler.run_one();
         if !was_forced && observation::snapshot().forced_minor {
             let child_pid = observation::child_pid().expect("forced child identity");
             forced_slot_end = matches!(&run, RunResult::Yielded(owner) if owner == &child_pid);
-            forced_minor_completed = dreamvm_gc::take_gc_observation().minor_passes > 0;
+            let gc = dreamvm_gc::take_gc_observation();
+            forced_minor_completed = gc.minor_passes > 0;
+            forced_gc_observation = Some(gc);
+            forced_run = Some(format!("{run:?}"));
+            forced_pressure_after_slot = Some(dreamvm_gc::young_alloc_pressure());
         }
         match run {
         RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => Some(dreamvm_etf::owned_to_etf(value).expect("result")),
@@ -111,7 +118,7 @@ fn run_fixture(force_minor: bool) {
         assert!(counts.forced_minor, "the actual linked child reached the forced pressure boundary: {counts:?}");
         assert_eq!(counts.root_inventory, Some((0, 1, 0, false, true)), "the Young tuple has exactly one canonical Y root and no retained workspace");
         assert!(forced_slot_end, "the exact child pressure ended its scheduler slot");
-        assert!(forced_minor_completed, "the actual child slot completed a Minor pass");
+        assert!(forced_minor_completed, "the actual child slot completed a Minor pass: gc={forced_gc_observation:?}, run={forced_run:?}, pressure_after_slot={forced_pressure_after_slot:?}, counts={counts:?}");
     }
     let before = counts.parent_before_source.and_then(|ip| source_module.instructions.get(ip as usize));
     let last = counts.parent_last_before_source.and_then(|ip| source_module.instructions.get(ip as usize));
