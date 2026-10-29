@@ -3485,7 +3485,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let context = &mut self.context;
         let process = match &mut context.residents {
             ResidentAccess::Current(resident) => resident.process_mut(),
-            ResidentAccess::Split { .. } => {
+            ResidentAccess::CurrentMetadata { .. } => {
                 unreachable!("a split callback cannot escape its binding")
             }
             ResidentAccess::Unleased(_) => unreachable!("an active BEAM scope owns its process"),

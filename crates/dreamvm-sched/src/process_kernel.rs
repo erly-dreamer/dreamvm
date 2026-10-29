@@ -1700,7 +1700,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     pub(crate) fn schedule_resident_address(&self) -> crate::resident_store::ResidentAddress {
         match &self.context.residents {
             ResidentAccess::Current(resident) => resident.address(),
-            ResidentAccess::Split { .. } => {
+            ResidentAccess::CurrentMetadata { .. } => {
                 unreachable!("a split callback cannot escape its binding")
             }
             ResidentAccess::Unleased(_) => unreachable!("a slot continuation owns its exact lease"),
@@ -1710,7 +1710,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     pub(crate) fn schedule_directory_generation(&self) -> dreamvm_process::DirectoryGeneration {
         match &self.context.residents {
             ResidentAccess::Current(resident) => resident.directory_generation(),
-            ResidentAccess::Split { .. } => {
+            ResidentAccess::CurrentMetadata { .. } => {
                 unreachable!("a split callback cannot escape its binding")
             }
             ResidentAccess::Unleased(_) => unreachable!("a schedule edge owns its running lease"),
@@ -1737,7 +1737,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     pub(crate) fn gc_seat(&self) -> &Option<crate::run_loop::GcRetrySeat> {
         match &self.context.residents {
             ResidentAccess::Current(resident) => &*resident.pending_gc,
-            ResidentAccess::Split { .. } => {
+            ResidentAccess::CurrentMetadata { .. } => {
                 unreachable!("a split callback cannot escape its binding")
             }
             ResidentAccess::Unleased(_) => unreachable!("an active slot owns its resident"),
@@ -1747,7 +1747,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     pub(crate) fn gc_seat_mut(&mut self) -> &mut Option<crate::run_loop::GcRetrySeat> {
         match &mut self.context.residents {
             ResidentAccess::Current(resident) => &mut *resident.pending_gc,
-            ResidentAccess::Split { .. } => {
+            ResidentAccess::CurrentMetadata { .. } => {
                 unreachable!("a split callback cannot escape its binding")
             }
             ResidentAccess::Unleased(_) => unreachable!("an active slot owns its resident"),
@@ -1764,7 +1764,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     pub(crate) fn process_mut(&mut self) -> &mut dreamvm_process::Process {
         match &mut self.context.residents {
             ResidentAccess::Current(resident) => resident.process_mut(),
-            ResidentAccess::Split { .. } => {
+            ResidentAccess::CurrentMetadata { .. } => {
                 unreachable!("a split callback cannot escape its binding")
             }
             ResidentAccess::Unleased(_) => {
@@ -1781,7 +1781,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         match &self.context.residents {
             ResidentAccess::Current(resident) => resident.generation_has_staged_arrival(),
-            ResidentAccess::Split { .. } => {
+            ResidentAccess::CurrentMetadata { .. } => {
                 unreachable!("a split callback cannot escape its binding")
             }
             ResidentAccess::Unleased(_) => false,
@@ -1791,7 +1791,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     fn has_current_resident_action(&self) -> bool {
         match &self.context.residents {
             ResidentAccess::Current(resident) => resident.has_current_pending_action(),
-            ResidentAccess::Split { .. } => {
+            ResidentAccess::CurrentMetadata { .. } => {
                 unreachable!("a split callback cannot escape its binding")
             }
             ResidentAccess::Unleased(_) => false,
@@ -1802,7 +1802,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     pub(crate) fn has_pending_resident_service(&self) -> bool {
         match &self.context.residents {
             ResidentAccess::Current(resident) => resident.has_pending_service(),
-            ResidentAccess::Split { .. } => {
+            ResidentAccess::CurrentMetadata { .. } => {
                 unreachable!("a split callback cannot escape its binding")
             }
             ResidentAccess::Unleased(_) => {
@@ -1815,7 +1815,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     pub(crate) fn lexical_semantic_service_attempt(&self) -> Option<u8> {
         match &self.context.residents {
             ResidentAccess::Current(resident) => resident.lexical_semantic_service_attempt(),
-            ResidentAccess::Split { .. } => {
+            ResidentAccess::CurrentMetadata { .. } => {
                 unreachable!("a split callback cannot escape its binding")
             }
             ResidentAccess::Unleased(_) => {
@@ -1828,7 +1828,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     pub(crate) fn complete_lexical_semantic_service(&mut self) -> bool {
         match &mut self.context.residents {
             ResidentAccess::Current(resident) => resident.complete_lexical_semantic_service(),
-            ResidentAccess::Split { .. } => {
+            ResidentAccess::CurrentMetadata { .. } => {
                 unreachable!("a split callback cannot escape its binding")
             }
             ResidentAccess::Unleased(_) => {
@@ -1928,17 +1928,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
         let mut context = ResidentCallbackContext {
             state,
-            residents: ResidentAccess::Split {
-                metadata,
-                current: &current,
-            },
+            residents: ResidentAccess::CurrentMetadata { metadata },
             current_disposition,
             pending_selected_timer_delivery,
         };
         ResidentOps::with_callbacks_with_current_heap(
             &mut context,
             &ResidentCallbackContext::CALLBACKS,
-            &current,
+            current,
             &term_context,
             run,
         )
@@ -2746,7 +2743,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ResidentAccess::Current(resident) => resident
                 .prepare_pending_pid(&task.pid, PendingResidentKind::OwnerExit)
                 .map_err(ResidentTerminalPrepareError::Resident)?,
-            ResidentAccess::Split { .. } => {
+            ResidentAccess::CurrentMetadata { .. } => {
                 unreachable!("a split callback cannot escape its binding")
             }
             ResidentAccess::Unleased(_) => {

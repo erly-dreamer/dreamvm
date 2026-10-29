@@ -11665,6 +11665,7 @@ pub(crate) struct ActiveBeamResidentScope<'scope> {
 /// The non-process half of an active resident lease. It can be rejoined with
 /// the original process for an operation that also needs the store.
 pub(crate) struct ActiveBeamResidentMetadata<'scope> {
+    current_process: *const Process,
     runtime_owner: Option<&'scope dreamvm_term::VmIdentityRuntimeOwner>,
     #[cfg(feature = "beam")]
     startup_child_kind: Option<crate::spawn_child::ChildExecutionKind>,
@@ -11763,9 +11764,11 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
             closing,
             _thread_bound: _,
         } = self;
+        let current_process = std::ptr::from_ref(&*process);
         (
             process,
             ActiveBeamResidentMetadata {
+                current_process,
                 runtime_owner,
                 #[cfg(feature = "beam")]
                 startup_child_kind,
@@ -11789,6 +11792,10 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
 }
 
 impl ActiveBeamResidentMetadata<'_> {
+    pub(crate) fn matches_process(&self, process: &Process) -> bool {
+        std::ptr::addr_eq(self.current_process, std::ptr::from_ref(process))
+    }
+
     pub(crate) fn read<'short>(
         &'short self,
         process: &'short Process,

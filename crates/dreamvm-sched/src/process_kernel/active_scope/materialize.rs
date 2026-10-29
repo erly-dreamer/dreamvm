@@ -8,7 +8,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     pub(crate) fn receive_removal_service_attempt(&self) -> Option<u8> {
         match &self.context.residents {
             ResidentAccess::Current(resident) => resident.receive_removal_service_attempt(),
-            ResidentAccess::Split { .. } => {
+            ResidentAccess::CurrentMetadata { .. } => {
                 unreachable!("a split callback cannot escape its binding")
             }
             ResidentAccess::Unleased(_) => {
@@ -21,7 +21,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     pub(crate) fn complete_receive_removal_service(&mut self) -> bool {
         match &mut self.context.residents {
             ResidentAccess::Current(resident) => resident.complete_receive_removal_service(),
-            ResidentAccess::Split { .. } => {
+            ResidentAccess::CurrentMetadata { .. } => {
                 unreachable!("a split callback cannot escape its binding")
             }
             ResidentAccess::Unleased(_) => {

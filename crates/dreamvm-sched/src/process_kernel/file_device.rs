@@ -160,17 +160,14 @@ impl FileDeviceServiceContext<'_, '_> {
             let term_context = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
             let mut context = ResidentCallbackContext {
                 state,
-                residents: ResidentAccess::Split {
-                    metadata,
-                    current: &current,
-                },
+                residents: ResidentAccess::CurrentMetadata { metadata },
                 current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                 pending_selected_timer_delivery: None,
             };
             ResidentOps::with_callbacks_with_current_heap_and_native_mailbox_detach_retirement(
                 &mut context,
                 &ResidentCallbackContext::CALLBACKS,
-                &current,
+                current,
                 &term_context,
                 &mut detach_retirement,
                 |residents| {

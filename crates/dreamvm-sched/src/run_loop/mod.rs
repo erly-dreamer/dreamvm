@@ -8788,9 +8788,7 @@ impl Scheduler {
                                         );
                                         let mut split_context = crate::process_kernel::ResidentCallbackContext {
                                             state,
-                                            residents: crate::process_kernel::ResidentAccess::Split {
-                                                metadata, current: &current,
-                                            },
+                                            residents: crate::process_kernel::ResidentAccess::CurrentMetadata { metadata },
                                             current_disposition,
                                             pending_selected_timer_delivery,
                                         };
@@ -8803,7 +8801,7 @@ impl Scheduler {
                                         let resident_ops =
                                             ResidentOps::bind_callbacks_with_current_heap(
                                                 &mut resident_backend,
-                                                &current,
+                                                current,
                                                 &term_context,
                                                 slot_requests,
                                             );

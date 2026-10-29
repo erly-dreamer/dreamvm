@@ -782,21 +782,24 @@ impl<'context, 'store>
     fn consume(
         &mut self,
         context: &mut ResidentCallbackContext<'context, 'store>,
+        current: &mut dreamvm_process::Process,
         source: &mut dreamvm_gc::ProcessTermScope<'_>,
         sender: &DreamPid,
         effect: dreamvm_process::FittingOwnerLocalEffect<'_>,
     ) -> dreamvm_process::FittingOwnerLocalEffectResult {
-        try_dispatcher_owner_local_effect(
-            context,
-            source,
-            sender,
-            effect,
-            self.hosts,
-            self.fibers,
-            self.vm,
-            self.cleanup_spare,
-            self.retained,
-        )
+        context.with_explicit_current(Some(current), |context| {
+            try_dispatcher_owner_local_effect(
+                context,
+                source,
+                sender,
+                effect,
+                self.hosts,
+                self.fibers,
+                self.vm,
+                self.cleanup_spare,
+                self.retained,
+            )
+        })
     }
 
     fn native_quiet_has_pending(&self) -> bool {

@@ -3678,17 +3678,14 @@ impl ProcessKernel {
                         );
                         let mut context = ResidentCallbackContext {
                             state: &mut self.state,
-                            residents: ResidentAccess::Split {
-                                metadata,
-                                current: &current,
-                            },
+                            residents: ResidentAccess::CurrentMetadata { metadata },
                             current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                             pending_selected_timer_delivery: None,
                         };
                         ResidentOps::with_callbacks(
                             &mut context,
                             &ResidentCallbackContext::CALLBACKS,
-                            Some(&current),
+                            Some(current),
                             |residents| {
                                 residents.admit_next_selected_internal_system_task(
                                     &resident_pid,

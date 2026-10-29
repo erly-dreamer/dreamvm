@@ -9,10 +9,11 @@ use crate::resident_store::{ActiveBeamResidentMetadata, ActiveBeamResidentReadSc
 /// boundary work constructs it from the same store with no current lease.
 ///
 /// The two halves are disjoint fields, so the borrow checker alone separates
-/// the resident-independent state from the resident owner. A split callback
-/// lends the original current process for each observation or effect, and
-/// rejoins mutable lease metadata only for operations that need the Store.
-/// Each loan ends before another begins, including during unwinding.
+/// the resident-independent state from the resident owner. ResidentOps holds
+/// the original current process separately from the metadata. Shared callbacks
+/// borrow it for an observation; mutable callbacks rejoin it to the metadata
+/// for an operation that needs the Store. Borrows end before lease settlement,
+/// including during unwinding.
 /// Higher-ranked visitors keep every resident reference inside its call.
 /// The resident half of one callback context.
 ///
@@ -36,10 +37,9 @@ use crate::resident_store::{ActiveBeamResidentMetadata, ActiveBeamResidentReadSc
 pub(crate) enum ResidentAccess<'store> {
     /// One resident is leased for its run slice.
     Current(ActiveBeamResidentScope<'store>),
-    /// The same active lease split for a scoped current-process lender.
-    Split {
+    /// The active lease metadata while ResidentOps owns the current process.
+    CurrentMetadata {
         metadata: ActiveBeamResidentMetadata<'store>,
-        current: &'store CurrentResident<'store>,
     },
     /// No resident is leased; the store is reached directly.
     Unleased(&'store mut ResidentStore),
@@ -53,8 +53,8 @@ impl ResidentAccess<'_> {
     ) -> Option<R> {
         match self {
             Self::Current(scope) => Some(read(scope.read())),
-            Self::Split { metadata, current } => {
-                Some(Self::with_split_read(metadata, current, read))
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(_) => None,
         }
@@ -66,7 +66,9 @@ impl ResidentAccess<'_> {
     ) -> Option<R> {
         match self {
             Self::Current(scope) => Some(run(scope.process_mut())),
-            Self::Split { current, .. } => Some(current.with_process(run)),
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
+            }
             Self::Unleased(_) => None,
         }
     }
@@ -78,27 +80,11 @@ impl ResidentAccess<'_> {
     ) -> Option<R> {
         match self {
             Self::Current(scope) => Some(run(scope)),
-            Self::Split { metadata, current } => {
-                Some(Self::with_split_scope(metadata, current, run))
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(_) => None,
         }
-    }
-
-    fn with_split_read<R>(
-        metadata: &ActiveBeamResidentMetadata<'_>,
-        current: &CurrentResident<'_>,
-        read: impl FnOnce(ActiveBeamResidentReadScope<'_>) -> R,
-    ) -> R {
-        current.with_process(|process| read(metadata.read(process)))
-    }
-
-    fn with_split_scope<R>(
-        metadata: &mut ActiveBeamResidentMetadata<'_>,
-        current: &CurrentResident<'_>,
-        run: impl FnOnce(&mut ActiveBeamResidentScope<'_>) -> R,
-    ) -> R {
-        current.with_process(|process| run(&mut metadata.rejoin(process)))
     }
 
     /// The exact current resident, when one is leased.
@@ -106,7 +92,9 @@ impl ResidentAccess<'_> {
     pub(crate) fn current_process(&self) -> Option<&dreamvm_process::Process> {
         match self {
             Self::Current(lease) => Some(lease.process()),
-            Self::Split { .. } => unreachable!("a split callback must use a scoped process read"),
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a split callback must use a scoped process read")
+            }
             Self::Unleased(_) => None,
         }
     }
@@ -114,8 +102,8 @@ impl ResidentAccess<'_> {
     fn is_current_pid(&self, _pid: &DreamPid) -> bool {
         match self {
             Self::Current(lease) => lease.is_current_pid(_pid),
-            Self::Split { metadata, current } => {
-                Self::with_split_read(metadata, current, |lease| lease.is_current_pid(_pid))
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(_) => false,
         }
@@ -128,10 +116,8 @@ impl ResidentAccess<'_> {
     ) {
         match self {
             Self::Current(lease) => lease.visit_any_process(pid, visit),
-            Self::Split { metadata, current } => {
-                Self::with_split_read(metadata, current, |lease| {
-                    lease.visit_any_process(pid, visit)
-                })
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(store) => store.visit_any_process(pid, visit),
         }
@@ -144,10 +130,8 @@ impl ResidentAccess<'_> {
     ) {
         match self {
             Self::Current(lease) => lease.visit_any_process_mut(pid, visit),
-            Self::Split { metadata, current } => {
-                Self::with_split_scope(metadata, current, |lease| {
-                    lease.visit_any_process_mut(pid, visit)
-                })
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(store) => store.visit_any_process_mut(pid, visit),
         }
@@ -170,10 +154,8 @@ impl ResidentAccess<'_> {
             Self::Current(lease) => {
                 lease.with_peer_process_mut(pid, |current, peer| visit(Some(current), peer))
             }
-            Self::Split { metadata, current } => {
-                Self::with_split_scope(metadata, current, |lease| {
-                    lease.with_peer_process_mut(pid, |current, peer| visit(Some(current), peer))
-                })
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(store) => store
                 .with_resident_body_disposed(pid, |resident| visit(None, &mut resident.process)),
@@ -194,10 +176,8 @@ impl ResidentAccess<'_> {
     ) -> Result<Option<R>, ResidentSeatError> {
         match self {
             Self::Current(lease) => lease.with_stopped_peer_terms(pid, visit),
-            Self::Split { metadata, current } => {
-                Self::with_split_scope(metadata, current, |lease| {
-                    lease.with_stopped_peer_terms(pid, visit)
-                })
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(_) => Ok(None),
         }
@@ -217,10 +197,8 @@ impl ResidentAccess<'_> {
     ) -> Result<Option<(R, bool)>, ResidentSeatError> {
         match self {
             Self::Current(lease) => lease.with_stopped_send_peer_terms(pid, action, visit),
-            Self::Split { metadata, current } => {
-                Self::with_split_scope(metadata, current, |lease| {
-                    lease.with_stopped_send_peer_terms(pid, action, visit)
-                })
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(_) => Ok(None),
         }
@@ -238,10 +216,8 @@ impl ResidentAccess<'_> {
             Self::Current(lease) => {
                 lease.with_peer_body_mut(pid, |current, peer| visit(Some(current), peer))
             }
-            Self::Split { metadata, current } => {
-                Self::with_split_scope(metadata, current, |lease| {
-                    lease.with_peer_body_mut(pid, |current, peer| visit(Some(current), peer))
-                })
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(store) => {
                 store.with_resident_body_disposed(pid, |resident| visit(None, resident))
@@ -266,12 +242,8 @@ impl ResidentAccess<'_> {
                     visit(Some(current), first, second)
                 })
             }
-            Self::Split { metadata, current } => {
-                Self::with_split_scope(metadata, current, |lease| {
-                    lease.with_two_peer_bodies_mut(first, second, |current, first, second| {
-                        visit(Some(current), first, second)
-                    })
-                })
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(store) => {
                 store.with_two_resident_bodies_mut(first, second, |a, b| visit(None, a, b))
@@ -282,8 +254,8 @@ impl ResidentAccess<'_> {
     fn has_pending(&self, kind: crate::resident_store::PendingResidentKind) -> bool {
         match self {
             Self::Current(lease) => lease.has_pending(kind),
-            Self::Split { metadata, current } => {
-                Self::with_split_read(metadata, current, |lease| lease.has_pending(kind))
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(store) => store.has_pending(kind),
         }
@@ -301,7 +273,7 @@ impl ResidentAccess<'_> {
         reservation: dreamvm_process::FreshPidReservation,
     ) -> bool {
         match self {
-            Self::Current(_) | Self::Split { .. } => {
+            Self::Current(_) | Self::CurrentMetadata { .. } => {
                 drop(reservation);
                 Self::no_unleased_owner("seating a runtime mailbox")
             }
@@ -312,8 +284,8 @@ impl ResidentAccess<'_> {
     fn resident_pids(&self) -> Vec<DreamPid> {
         match self {
             Self::Current(lease) => lease.resident_pids(),
-            Self::Split { metadata, current } => {
-                Self::with_split_read(metadata, current, |lease| lease.resident_pids())
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(store) => store.resident_pid_list(),
         }
@@ -322,8 +294,8 @@ impl ResidentAccess<'_> {
     fn resident_count(&self) -> usize {
         match self {
             Self::Current(lease) => lease.resident_count(),
-            Self::Split { metadata, current } => {
-                Self::with_split_read(metadata, current, |lease| lease.resident_count())
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(store) => store.resident_count(),
         }
@@ -338,10 +310,8 @@ impl ResidentAccess<'_> {
     ) {
         match self {
             Self::Current(lease) => lease.visit_residents_with_heap_observation(visit),
-            Self::Split { metadata, current } => {
-                Self::with_split_read(metadata, current, |lease| {
-                    lease.visit_residents_with_heap_observation(visit)
-                })
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(store) => store.visit_residents_with_heap_observation(visit),
         }
@@ -360,10 +330,8 @@ impl ResidentAccess<'_> {
     > {
         match self {
             Self::Current(lease) => lease.prepare_postlease_reconcile(request),
-            Self::Split { metadata, current } => {
-                Self::with_split_scope(metadata, current, |lease| {
-                    lease.prepare_postlease_reconcile(request)
-                })
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(store) => store.prepare_postlease_reconcile(request),
         }
@@ -372,10 +340,8 @@ impl ResidentAccess<'_> {
     fn queue_fiber_apply_cancel(&mut self, runner: DreamPid) {
         match self {
             Self::Current(lease) => lease.queue_fiber_apply_cancel(runner),
-            Self::Split { metadata, current } => {
-                Self::with_split_scope(metadata, current, |lease| {
-                    lease.queue_fiber_apply_cancel(runner)
-                })
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(store) => store.queue_fiber_apply_cancel(runner),
         }
@@ -387,10 +353,8 @@ impl ResidentAccess<'_> {
     ) {
         match self {
             Self::Current(lease) => lease.commit_prepared_fiber_apply_cancels(runners),
-            Self::Split { metadata, current } => {
-                Self::with_split_scope(metadata, current, |lease| {
-                    lease.commit_prepared_fiber_apply_cancels(runners)
-                })
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(store) => store.commit_prepared_fiber_apply_cancels(runners),
         }
@@ -403,10 +367,8 @@ impl ResidentAccess<'_> {
     ) -> Result<PreparedPendingResident, ResidentSeatError> {
         match self {
             Self::Current(lease) => lease.prepare_pending_pid(pid, kind),
-            Self::Split { metadata, current } => {
-                Self::with_split_scope(metadata, current, |lease| {
-                    lease.prepare_pending_pid(pid, kind)
-                })
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(store) => store.prepare_pending_pid(pid, kind),
         }
@@ -415,8 +377,8 @@ impl ResidentAccess<'_> {
     pub(crate) fn commit_pending(&mut self, prepared: PreparedPendingResident) {
         match self {
             Self::Current(lease) => lease.commit_pending(prepared),
-            Self::Split { metadata, current } => {
-                Self::with_split_scope(metadata, current, |lease| lease.commit_pending(prepared))
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(store) => store.commit_prepared_pending(prepared),
         }
@@ -425,8 +387,8 @@ impl ResidentAccess<'_> {
     fn pending_pids(&mut self, kind: crate::resident_store::PendingResidentKind) -> Vec<DreamPid> {
         match self {
             Self::Current(lease) => lease.pending_pids(kind),
-            Self::Split { metadata, current } => {
-                Self::with_split_scope(metadata, current, |lease| lease.pending_pids(kind))
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(store) => store.pending_pids(kind),
         }
@@ -455,8 +417,8 @@ impl ResidentAccess<'_> {
     pub(crate) fn request_self_signal_drain(&mut self) {
         match self {
             Self::Current(lease) => lease.request_self_signal_drain(),
-            Self::Split { metadata, current } => {
-                Self::with_split_scope(metadata, current, |lease| lease.request_self_signal_drain())
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(_) => Self::no_leased_owner("a self signal drain"),
         }
@@ -466,8 +428,8 @@ impl ResidentAccess<'_> {
     pub(crate) fn has_required_inbox_prefix(&self) -> bool {
         match self {
             Self::Current(lease) => lease.has_required_inbox_prefix(),
-            Self::Split { metadata, current } => {
-                Self::with_split_read(metadata, current, |lease| lease.has_required_inbox_prefix())
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(_) => Self::no_leased_owner("a self signal drain"),
         }
@@ -476,10 +438,8 @@ impl ResidentAccess<'_> {
     fn required_inbox_prefix_needs_service(&self) -> bool {
         match self {
             Self::Current(lease) => lease.required_inbox_prefix_needs_service(),
-            Self::Split { metadata, current } => {
-                Self::with_split_read(metadata, current, |lease| {
-                    lease.required_inbox_prefix_needs_service()
-                })
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(_) => false,
         }
@@ -489,10 +449,8 @@ impl ResidentAccess<'_> {
     pub(crate) fn required_inbox_prefix_ready(&self) -> bool {
         match self {
             Self::Current(lease) => lease.required_inbox_prefix_ready(),
-            Self::Split { metadata, current } => {
-                Self::with_split_read(metadata, current, |lease| {
-                    lease.required_inbox_prefix_ready()
-                })
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(_) => false,
         }
@@ -507,12 +465,6 @@ impl ResidentAccess<'_> {
         if let Self::Current(lease) = self {
             return lease.begin_current_private_signal_drain(key, pending);
         }
-        #[cfg(feature = "beam")]
-        if let Self::Split { metadata, current } = self {
-            return Self::with_split_scope(metadata, current, |lease| {
-                lease.begin_current_private_signal_drain(key, pending)
-            });
-        }
         let _ = (key, pending);
         Self::no_leased_owner("private receive signal service")
     }
@@ -526,12 +478,6 @@ impl ResidentAccess<'_> {
         if let Self::Current(lease) = self {
             return lease.begin_current_inbox_fetch(key, kind);
         }
-        #[cfg(feature = "beam")]
-        if let Self::Split { metadata, current } = self {
-            return Self::with_split_scope(metadata, current, |lease| {
-                lease.begin_current_inbox_fetch(key, kind)
-            });
-        }
         let _ = (key, kind);
         Self::no_leased_owner("an instruction inbox fetch")
     }
@@ -544,12 +490,6 @@ impl ResidentAccess<'_> {
         if let Self::Current(lease) = self {
             return lease.acknowledge_current_inbox_fetch(kind);
         }
-        #[cfg(feature = "beam")]
-        if let Self::Split { metadata, current } = self {
-            return Self::with_split_scope(metadata, current, |lease| {
-                lease.acknowledge_current_inbox_fetch(kind)
-            });
-        }
         let _ = kind;
         false
     }
@@ -558,8 +498,8 @@ impl ResidentAccess<'_> {
     pub(crate) fn prepare_self_snapshot(&mut self) -> bool {
         match self {
             Self::Current(lease) => lease.prepare_self_snapshot(),
-            Self::Split { metadata, current } => {
-                Self::with_split_scope(metadata, current, |lease| lease.prepare_self_snapshot())
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(_) => Self::no_leased_owner("an original self snapshot"),
         }
@@ -572,8 +512,8 @@ impl ResidentAccess<'_> {
     ) -> dreamvm_process::ResidentInboxFetchStep {
         match self {
             Self::Current(lease) => lease.begin_inbox_fetch(kind),
-            Self::Split { metadata, current } => {
-                Self::with_split_scope(metadata, current, |lease| lease.begin_inbox_fetch(kind))
+            Self::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             Self::Unleased(_) => Self::no_leased_owner("an instruction inbox fetch"),
         }
@@ -592,6 +532,34 @@ pub(crate) struct ResidentCallbackContext<'context, 'store> {
 }
 
 impl ResidentCallbackContext<'_, '_> {
+    /// Rejoin the split lease only for an operation that needs the Store.
+    pub(crate) fn with_explicit_current<R>(
+        &mut self,
+        current: Option<&mut dreamvm_process::Process>,
+        run: impl for<'context, 'store> FnOnce(&mut ResidentCallbackContext<'context, 'store>) -> R,
+    ) -> R {
+        match &mut self.residents {
+            ResidentAccess::CurrentMetadata { metadata } => {
+                let process =
+                    current.expect("a split resident operation needs its current process");
+                let mut context = ResidentCallbackContext {
+                    state: self.state,
+                    residents: ResidentAccess::Current(metadata.rejoin(process)),
+                    current_disposition: self.current_disposition,
+                    pending_selected_timer_delivery: self.pending_selected_timer_delivery,
+                };
+                run(&mut context)
+            }
+            ResidentAccess::Current(_) | ResidentAccess::Unleased(_) => {
+                assert!(
+                    current.is_none(),
+                    "an unsplit resident operation has no explicit current process"
+                );
+                run(self)
+            }
+        }
+    }
+
     #[cfg(feature = "beam")]
     pub(crate) fn split_current(
         &mut self,
@@ -622,10 +590,8 @@ impl ResidentCallbackContext<'_, '_> {
     ) -> Result<(), crate::resident_store::ResidentSeatError> {
         match &mut self.residents {
             ResidentAccess::Current(resident) => resident.prepare_general_service(target),
-            ResidentAccess::Split { metadata, current } => {
-                ResidentAccess::with_split_scope(metadata, current, |resident| {
-                    resident.prepare_general_service(target)
-                })
+            ResidentAccess::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             ResidentAccess::Unleased(store) => store.nominate_pending_service(target, 0, 0),
         }
@@ -640,6 +606,7 @@ impl ResidentCallbackContext<'_, '_> {
     #[cfg(feature = "beam")]
     fn native_quiet_ready(
         &self,
+        current: &dreamvm_process::Process,
         key: &LocalPidKey,
         now_ms: u64,
         stack_words: usize,
@@ -657,44 +624,44 @@ impl ResidentCallbackContext<'_, '_> {
         {
             return false;
         }
-        self.residents
-            .with_current_read(|lease| {
-                if !lease.native_quiet_ready(key) {
-                    return false;
-                }
-                let process = lease.process();
-                if process
-                    .rare_opt()
-                    .is_some_and(|rare| rare.pending_local_monitor.is_some())
-                {
-                    return false;
-                }
-                if process.flags.effective_trace_flags() != 0 {
-                    return false;
-                }
-                let fragments = process.inbox.received_fragment_words();
-                let geometry = dreamvm_gc::OtpHeapGeometry::new(
-                    heap.young_limit,
-                    heap.max_heap_old_limit,
-                    heap.young_contiguous_len,
-                    stack_words,
-                    heap.old_len,
-                    fragments,
-                );
-                !heap.cold_allocation_pressure
-                    && heap.bin_vheap <= heap.bin_vheap_size
-                    && !geometry.should_collect_minor(0)
-                    && fragments <= heap.young_limit.saturating_sub(geometry.young_occupancy())
-                    && !process.flags.max_heap_size.is_some_and(|limit| {
-                        geometry.exceeds_max_heap(limit)
-                            || geometry
-                                .young_occupancy()
-                                .saturating_add(geometry.old_used)
-                                .saturating_add(geometry.fragment_words)
-                                > limit
-                    })
+        let ResidentAccess::CurrentMetadata { metadata } = &self.residents else {
+            unreachable!("native readiness needs the split current resident");
+        };
+        let lease = metadata.read(current);
+        if !lease.native_quiet_ready(key) {
+            return false;
+        }
+        let process = lease.process();
+        if process
+            .rare_opt()
+            .is_some_and(|rare| rare.pending_local_monitor.is_some())
+        {
+            return false;
+        }
+        if process.flags.effective_trace_flags() != 0 {
+            return false;
+        }
+        let fragments = process.inbox.received_fragment_words();
+        let geometry = dreamvm_gc::OtpHeapGeometry::new(
+            heap.young_limit,
+            heap.max_heap_old_limit,
+            heap.young_contiguous_len,
+            stack_words,
+            heap.old_len,
+            fragments,
+        );
+        !heap.cold_allocation_pressure
+            && heap.bin_vheap <= heap.bin_vheap_size
+            && !geometry.should_collect_minor(0)
+            && fragments <= heap.young_limit.saturating_sub(geometry.young_occupancy())
+            && !process.flags.max_heap_size.is_some_and(|limit| {
+                geometry.exceeds_max_heap(limit)
+                    || geometry
+                        .young_occupancy()
+                        .saturating_add(geometry.old_used)
+                        .saturating_add(geometry.fragment_words)
+                        > limit
             })
-            .unwrap_or(false)
     }
 
     fn with_term_domain_lease(
@@ -735,23 +702,8 @@ impl ResidentCallbackContext<'_, '_> {
                 trace,
                 vm,
             ),
-            ResidentAccess::Split { metadata, current } => {
-                ResidentAccess::with_split_scope(metadata, current, |lease| {
-                    lease.admit_selected_dist_spawn_child(
-                        self.state,
-                        opts,
-                        intent,
-                        peer_node,
-                        remote_parent,
-                        group_leader,
-                        request_ref,
-                        link,
-                        monitor,
-                        reply,
-                        trace,
-                        vm,
-                    )
-                })
+            ResidentAccess::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             ResidentAccess::Unleased(store) => store.admit_selected_dist_spawn_child(
                 self.state,
@@ -788,15 +740,18 @@ impl ResidentCallbackContext<'_, '_> {
         #[allow(unused_mut)]
         let mut callbacks = ResidentCallbacks::new(
             Self::visit_process,
-            Self::visit_process_mut,
+            |context, current, pid, visit| {
+                context
+                    .with_explicit_current(current, |context| context.visit_process_mut(pid, visit))
+            },
             |context, current| match &context.residents {
-                ResidentAccess::Split { current: bound, .. } => std::ptr::addr_eq(*bound, current),
+                ResidentAccess::CurrentMetadata { metadata } => metadata.matches_process(current),
                 ResidentAccess::Current(_) | ResidentAccess::Unleased(_) => false,
             },
             #[cfg(feature = "beam")]
             Self::native_quiet_ready,
             #[cfg(not(feature = "beam"))]
-            |_, _, _, _, _| false,
+            |_, _, _, _, _, _| false,
             |context| context.state.identity_domain(),
             |context| context.state.atom_table(),
             |context| context.state.arc_atom_table(),
@@ -804,8 +759,8 @@ impl ResidentCallbackContext<'_, '_> {
             |context| context.state.trace_code_barrier(),
             ResidentSemanticCallbacks {
                 with_term_domain_lease: Self::with_term_domain_lease,
-                is_alive: Self::is_alive,
-                is_alive_observed: Self::is_alive_observed,
+                is_alive: Self::is_alive_with_current,
+                is_alive_observed: Self::is_alive_observed_with_current,
                 registered_name: Self::registered_name,
                 whereis_name: Self::whereis_name,
                 name_of_pid: Self::name_of_pid,
@@ -840,49 +795,140 @@ impl ResidentCallbackContext<'_, '_> {
                 has_pending_resident_actions: Self::has_pending_resident_actions,
                 slot_entry_prefix_needs_service: Self::slot_entry_prefix_needs_service,
 
-                register_name: Self::register_name,
-                set_process_fullsweep_after: Self::set_process_fullsweep_after,
-                set_process_min_bin_vheap_size: Self::set_process_min_bin_vheap_size,
+                register_name: |context, current, name, pid| {
+                    context
+                        .with_explicit_current(current, |context| context.register_name(name, pid))
+                },
+                set_process_fullsweep_after: |context, current, pid, value| {
+                    context.with_explicit_current(current, |context| {
+                        context.set_process_fullsweep_after(pid, value)
+                    })
+                },
+                set_process_min_bin_vheap_size: |context, current, pid, value, vm_floor| {
+                    context.with_explicit_current(current, |context| {
+                        context.set_process_min_bin_vheap_size(pid, value, vm_floor)
+                    })
+                },
                 register_port: Self::register_port,
                 unregister_name: Self::unregister_name,
                 insert_alias: Self::insert_alias,
                 insert_priority_alias: Self::insert_priority_alias,
                 remove_alias: Self::remove_alias,
 
-                publish_runtime_mailbox: Self::publish_runtime_mailbox,
+                publish_runtime_mailbox: |context, current, pid, reservation| {
+                    context.with_explicit_current(current, |context| {
+                        context.publish_runtime_mailbox(pid, reservation)
+                    })
+                },
 
-                link: Self::link,
-                unlink: Self::unlink,
-                mark_link_priority: Self::mark_link_priority,
-                monitor: Self::monitor,
-                mark_monitor_priority: Self::mark_monitor_priority,
+                link: |context, current, left, right| {
+                    context.with_explicit_current(current, |context| context.link(left, right))
+                },
+                unlink: |context, current, left, right| {
+                    context.with_explicit_current(current, |context| context.unlink(left, right))
+                },
+                mark_link_priority: |context, current, linker, peer| {
+                    context.with_explicit_current(current, |context| {
+                        context.mark_link_priority(linker, peer)
+                    })
+                },
+                monitor: |context, current, observer, target, monitor_ref, registered_name| {
+                    context.with_explicit_current(current, |context| {
+                        context.monitor(observer, target, monitor_ref, registered_name)
+                    })
+                },
+                mark_monitor_priority: |context, current, observer, monitor_ref| {
+                    context.with_explicit_current(current, |context| {
+                        context.mark_monitor_priority(observer, monitor_ref)
+                    })
+                },
 
-                record_dist_spawn_reply_state: Self::record_dist_spawn_reply_state,
-                take_dist_spawn_reply_state: Self::take_dist_spawn_reply_state,
+                record_dist_spawn_reply_state: |context, current, requester, request_ref, state| {
+                    context.with_explicit_current(current, |context| {
+                        context.record_dist_spawn_reply_state(requester, request_ref, state)
+                    })
+                },
+                take_dist_spawn_reply_state: |context, current, requester, request_ref| {
+                    context.with_explicit_current(current, |context| {
+                        context.take_dist_spawn_reply_state(requester, request_ref)
+                    })
+                },
                 queue_dist_spawn_request: Self::queue_dist_spawn_request,
 
-                admit_next_selected_introspect: Self::admit_next_selected_introspect,
-                publish_pending_trap: Self::publish_pending_trap,
+                admit_next_selected_introspect: |context, current, pid| {
+                    context.with_explicit_current(current, |context| {
+                        context.admit_next_selected_introspect(pid)
+                    })
+                },
+                publish_pending_trap: |context, current, pid| {
+                    context
+                        .with_explicit_current(current, |context| context.publish_pending_trap(pid))
+                },
 
-                publish_process_liveness_reply: Self::publish_process_liveness_reply,
+                publish_process_liveness_reply: |context, current, reply, alive| {
+                    context.with_explicit_current(current, |context| {
+                        context.publish_process_liveness_reply(reply, alive)
+                    })
+                },
 
-                publish_group_leader_reply: Self::publish_group_leader_reply,
-                publish_native_info_reply: Self::publish_native_info_reply,
+                publish_group_leader_reply: |context, current, reply, changed| {
+                    context.with_explicit_current(current, |context| {
+                        context.publish_group_leader_reply(reply, changed)
+                    })
+                },
+                publish_native_info_reply: |context, current, reply, snapshot| {
+                    context.with_explicit_current(current, |context| {
+                        context.publish_native_info_reply(reply, snapshot)
+                    })
+                },
 
-                publish_selected_trace_change: Self::publish_selected_trace_change,
-                request_internal_system_code_check: Self::request_internal_system_code_check,
+                publish_selected_trace_change: |context, current, target, request| {
+                    context.with_explicit_current(current, |context| {
+                        context.publish_selected_trace_change(target, request)
+                    })
+                },
+                request_internal_system_code_check:
+                    |context, current, requester, target, module| {
+                        context.with_explicit_current(current, |context| {
+                            context.request_internal_system_code_check(requester, target, module)
+                        })
+                    },
 
-                publish_hard_purge_kills: Self::publish_hard_purge_kills,
+                publish_hard_purge_kills: |context, current, residents| {
+                    context.with_explicit_current(current, |context| {
+                        context.publish_hard_purge_kills(residents)
+                    })
+                },
                 subscribe_signal: Self::subscribe_signal,
 
                 access_native_timer: Self::access_native_timer,
 
-                cancel_receive_timer_ref: Self::cancel_receive_timer_ref,
+                cancel_receive_timer_ref: |context, current, timer_ref| {
+                    context.with_explicit_current(current, |context| {
+                        context.cancel_receive_timer_ref(timer_ref)
+                    })
+                },
 
-                arm_pending_self_signal_drain: Self::arm_pending_self_signal_drain,
-                begin_current_private_signal_drain: Self::begin_current_private_signal_drain,
-                begin_current_inbox_fetch: Self::begin_current_inbox_fetch,
-                acknowledge_current_inbox_fetch: Self::acknowledge_current_inbox_fetch,
+                arm_pending_self_signal_drain: |context, current| {
+                    context.with_explicit_current(current, |context| {
+                        context.arm_pending_self_signal_drain()
+                    })
+                },
+                begin_current_private_signal_drain: |context, current, key, pending| {
+                    context.with_explicit_current(current, |context| {
+                        context.begin_current_private_signal_drain(key, pending)
+                    })
+                },
+                begin_current_inbox_fetch: |context, current, key, kind| {
+                    context.with_explicit_current(current, |context| {
+                        context.begin_current_inbox_fetch(key, kind)
+                    })
+                },
+                acknowledge_current_inbox_fetch: |context, current, kind| {
+                    context.with_explicit_current(current, |context| {
+                        context.acknowledge_current_inbox_fetch(kind)
+                    })
+                },
 
                 queue_dist_monitor: Self::queue_dist_monitor,
                 queue_dist_demonitor: Self::queue_dist_demonitor,
@@ -909,6 +955,7 @@ impl ResidentCallbackContext<'_, '_> {
 
     fn take_native_mailbox_message(
         context: &mut Self,
+        process: &mut dreamvm_process::Process,
         pid: &DreamPid,
         heap: dreamvm_process::ResidentNativeMailboxTermScope<'_, '_>,
         retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
@@ -920,40 +967,44 @@ impl ResidentCallbackContext<'_, '_> {
     > {
         let Self {
             state,
-            residents,
+            residents: _,
             current_disposition: _,
             pending_selected_timer_delivery: _,
         } = context;
         let identity_domain = state.identity_domain();
         let term_lease = state.term_domain_lease();
-        residents
-            .with_current_mut(|process| {
-                if process.pid != *pid {
-                    return dreamvm_process::ResidentNativeMailboxTakeOutcome {
-                        work_performed: 0,
-                        result: Ok(None),
-                    };
-                }
-                heap.take(
-                    process,
-                    term_lease,
-                    identity_domain,
-                    crate::process_kernel::REQUEST_SERVICE_WORK,
-                    retirement,
-                )
-            })
-            .unwrap_or(dreamvm_process::ResidentNativeMailboxTakeOutcome {
-                work_performed: 0,
-                result: Ok(None),
-            })
+        {
+            if process.pid != *pid {
+                return dreamvm_process::ResidentNativeMailboxTakeOutcome {
+                    work_performed: 0,
+                    result: Ok(None),
+                };
+            }
+            heap.take(
+                process,
+                term_lease,
+                identity_domain,
+                crate::process_kernel::REQUEST_SERVICE_WORK,
+                retirement,
+            )
+        }
     }
 
     fn visit_process(
         &self,
+        current: Option<&dreamvm_process::Process>,
         pid: &DreamPid,
         visit: &mut dyn for<'resident> FnMut(Option<&'resident dreamvm_process::Process>),
     ) {
-        self.residents.visit_any_process(pid, visit);
+        match &self.residents {
+            ResidentAccess::CurrentMetadata { metadata } => metadata
+                .read(current.expect("a current visit needs its original process"))
+                .visit_any_process(pid, visit),
+            ResidentAccess::Current(_) | ResidentAccess::Unleased(_) => {
+                assert!(current.is_none());
+                self.residents.visit_any_process(pid, visit);
+            }
+        }
     }
 
     fn visit_process_mut(
@@ -988,9 +1039,18 @@ impl ResidentCallbackContext<'_, '_> {
         pid: &DreamPid,
         read: impl for<'resident> FnOnce(Option<&'resident dreamvm_process::Process>) -> R,
     ) -> R {
+        self.read_process_with_current(None, pid, read)
+    }
+
+    fn read_process_with_current<R>(
+        &self,
+        current: Option<&dreamvm_process::Process>,
+        pid: &DreamPid,
+        read: impl for<'resident> FnOnce(Option<&'resident dreamvm_process::Process>) -> R,
+    ) -> R {
         let mut read = Some(read);
         let mut output = None;
-        self.visit_process(pid, &mut |process| {
+        self.visit_process(current, pid, &mut |process| {
             output = Some(read.take().expect("one resident read runs once")(process));
         });
         output.expect("one resident read runs once")
@@ -1127,30 +1187,8 @@ impl ResidentCallbackContext<'_, '_> {
                 .with_peer_process_address_mut(address, |_, process| {
                     apply_status_disposed(process, write)
                 }),
-            ResidentAccess::Split { metadata, current } => {
-                ResidentAccess::with_split_scope(metadata, current, |resident| {
-                    if !resident.is_current_address(address) {
-                        return resident.with_peer_process_address_mut(address, |_, process| {
-                            apply_status_disposed(process, write)
-                        });
-                    }
-                    resident.prevalidate_close()?;
-                    let (value, disposition) = apply_status_disposed(resident.process_mut(), write);
-                    match disposition {
-                        PeerDisposition::Restore => {}
-                        PeerDisposition::Parked => self
-                            .current_disposition
-                            .set(CurrentLeaseDisposition::Parked),
-                        PeerDisposition::Queued { .. } => self
-                            .current_disposition
-                            .set(CurrentLeaseDisposition::Queued),
-                        #[cfg(all(test, feature = "beam", feature = "test-observability"))]
-                        PeerDisposition::Close => unreachable!(
-                            "a selected semantic action cannot close its destination resident"
-                        ),
-                    }
-                    Ok(value)
-                })
+            ResidentAccess::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             ResidentAccess::Unleased(store) => store
                 .with_resident_address_disposed(address, |resident| {
@@ -1193,8 +1231,12 @@ impl ResidentCallbackContext<'_, '_> {
             .expect("an owner write observes a coherent resident address")
     }
 
-    pub(crate) fn is_alive(&self, pid: &DreamPid) -> bool {
-        self.read_process(pid, |process| {
+    fn is_alive_with_current(
+        &self,
+        current: Option<&dreamvm_process::Process>,
+        pid: &DreamPid,
+    ) -> bool {
+        self.read_process_with_current(current, pid, |process| {
             process.is_some_and(|process| {
                 matches!(
                     process.status,
@@ -1211,7 +1253,15 @@ impl ResidentCallbackContext<'_, '_> {
     }
 
     pub(crate) fn is_alive_observed(&self, pid: &DreamPid) -> bool {
-        self.read_process(pid, |process| match process {
+        self.is_alive_observed_with_current(None, pid)
+    }
+
+    fn is_alive_observed_with_current(
+        &self,
+        current: Option<&dreamvm_process::Process>,
+        pid: &DreamPid,
+    ) -> bool {
+        self.read_process_with_current(current, pid, |process| match process {
             Some(process) => {
                 matches!(
                     process.status,
@@ -1228,30 +1278,48 @@ impl ResidentCallbackContext<'_, '_> {
         })
     }
 
-    fn resident_pids(&self) -> Vec<DreamPid> {
-        self.residents.resident_pids()
+    fn resident_pids(&self, current: Option<&dreamvm_process::Process>) -> Vec<DreamPid> {
+        match &self.residents {
+            ResidentAccess::CurrentMetadata { metadata } => metadata
+                .read(current.expect("current process required"))
+                .resident_pids(),
+            _ => self.residents.resident_pids(),
+        }
     }
 
-    fn resident_count(&self) -> usize {
-        self.residents.resident_count()
+    fn resident_count(&self, current: Option<&dreamvm_process::Process>) -> usize {
+        match &self.residents {
+            ResidentAccess::CurrentMetadata { metadata } => metadata
+                .read(current.expect("current process required"))
+                .resident_count(),
+            _ => self.residents.resident_count(),
+        }
     }
 
-    fn target_is_home_local(&self, target: &DreamPid) -> bool {
+    fn target_is_home_local(
+        &self,
+        current: Option<&dreamvm_process::Process>,
+        target: &DreamPid,
+    ) -> bool {
         if target.local_parts(self.state.identity_domain()).is_none() {
             return false;
         }
-        if self.read_process(target, |process| process.is_some()) {
+        if self.read_process_with_current(current, target, |process| process.is_some()) {
             return true;
         }
         self.state.cross_sched_home().is_none()
             || self.state.coordination_owner_home(target) == self.state.cross_sched_home()
     }
 
-    fn process_summary(&self, pid: &DreamPid) -> Option<dreamvm_bif_traits::ProcessSummary> {
+    fn process_summary(
+        &self,
+        current: Option<&dreamvm_process::Process>,
+        pid: &DreamPid,
+    ) -> Option<dreamvm_bif_traits::ProcessSummary> {
         let heap_words = self
-            .process_heap_observation(pid)
+            .process_heap_observation(current, pid)
             .map_or(0, |heap| heap.live_words);
-        self.read_process(pid, |process| {
+        self.read_process_with_current(current, pid, |process| {
             let process = process?;
             let pending = self
                 .state
@@ -1290,19 +1358,37 @@ impl ResidentCallbackContext<'_, '_> {
         })
     }
 
-    fn memory_stats(&self) -> dreamvm_bif_traits::MemoryStats {
+    fn visit_residents_with_current(
+        &self,
+        current: Option<&dreamvm_process::Process>,
+        visit: impl for<'resident> FnMut(
+            &'resident dreamvm_process::Process,
+            Option<dreamvm_process::ProcessHeapObservation>,
+        ),
+    ) {
+        match &self.residents {
+            ResidentAccess::CurrentMetadata { metadata } => metadata
+                .read(current.expect("current process required"))
+                .visit_residents_with_heap_observation(visit),
+            _ => self.residents.visit_residents_with_heap_observation(visit),
+        }
+    }
+
+    fn memory_stats(
+        &self,
+        current: Option<&dreamvm_process::Process>,
+    ) -> dreamvm_bif_traits::MemoryStats {
         let mut stats = dreamvm_bif_traits::MemoryStats {
             process_count: 0,
             total_heap_words: 0,
             total_message_queue_len: 0,
         };
 
-        self.residents
-            .visit_residents_with_heap_observation(|process, heap| {
-                stats.process_count += 1;
-                stats.total_heap_words += heap.map_or(0, |heap| heap.live_words);
-                stats.total_message_queue_len += process.inbox.message_len();
-            });
+        self.visit_residents_with_current(current, |process, heap| {
+            stats.process_count += 1;
+            stats.total_heap_words += heap.map_or(0, |heap| heap.live_words);
+            stats.total_message_queue_len += process.inbox.message_len();
+        });
         stats
     }
 
@@ -1606,6 +1692,14 @@ impl ResidentCallbackContext<'_, '_> {
         &self,
         active_live_words: Option<usize>,
     ) -> Vec<dreamvm_process::ProcessSnapshot> {
+        self.process_snapshots_with_current(None, active_live_words)
+    }
+
+    pub(crate) fn process_snapshots_with_current(
+        &self,
+        current: Option<&dreamvm_process::Process>,
+        active_live_words: Option<usize>,
+    ) -> Vec<dreamvm_process::ProcessSnapshot> {
         // Keyed by the packed local coordinate rather than the PID: one
         // registry read for the whole snapshot, and no interior-mutable key.
         let domain = self.state.identity_domain();
@@ -1617,23 +1711,25 @@ impl ResidentCallbackContext<'_, '_> {
             .collect();
         let mut snapshots = Vec::new();
 
-        self.residents
-            .visit_residents_with_heap_observation(|process, heap| {
-                let live_words = heap
-                    .map(|heap| heap.live_words as u64)
-                    // Only the leased current resident lacks a store-owned
-                    // heap observation in this visit.
-                    .or_else(|| active_live_words.map(|w| w as u64))
-                    .unwrap_or(0);
-                snapshots.push(snapshot_resident_process(
-                    domain, &names, process, live_words,
-                ));
-            });
+        self.visit_residents_with_current(current, |process, heap| {
+            let live_words = heap
+                .map(|heap| heap.live_words as u64)
+                // Only the leased current resident lacks a store-owned
+                // heap observation in this visit.
+                .or_else(|| active_live_words.map(|w| w as u64))
+                .unwrap_or(0);
+            snapshots.push(snapshot_resident_process(
+                domain, &names, process, live_words,
+            ));
+        });
         snapshots
     }
 
-    pub(crate) fn process_snapshots(&self) -> Vec<dreamvm_process::ProcessSnapshot> {
-        self.process_snapshots_with_active_heap(None)
+    fn process_snapshots(
+        &self,
+        current: Option<&dreamvm_process::Process>,
+    ) -> Vec<dreamvm_process::ProcessSnapshot> {
+        self.process_snapshots_with_current(current, None)
     }
 
     fn live_set_handle(&self) -> dreamvm_process::SharedLiveSet {
@@ -1646,18 +1742,17 @@ impl ResidentCallbackContext<'_, '_> {
 
     fn process_heap_observation(
         &self,
+        current: Option<&dreamvm_process::Process>,
         pid: &DreamPid,
     ) -> Option<dreamvm_process::ProcessHeapObservation> {
         match &self.residents {
             ResidentAccess::Current(resident) => resident
                 .process_heap_observation(pid)
                 .expect("an active resident callback observes a coherent store"),
-            ResidentAccess::Split { metadata, current } => {
-                ResidentAccess::with_split_read(metadata, current, |resident| {
-                    resident.process_heap_observation(pid)
-                })
-                .expect("an active resident callback observes a coherent store")
-            }
+            ResidentAccess::CurrentMetadata { metadata } => metadata
+                .read(current.expect("current process required"))
+                .process_heap_observation(pid)
+                .expect("an active resident callback observes a coherent store"),
             ResidentAccess::Unleased(store) => store
                 .process_heap_observation(pid)
                 .expect("an idle resident callback observes a coherent store"),
@@ -1669,11 +1764,8 @@ impl ResidentCallbackContext<'_, '_> {
             ResidentAccess::Current(resident) => resident
                 .set_process_fullsweep_after(pid, value)
                 .expect("an active resident callback mutates a coherent store"),
-            ResidentAccess::Split { metadata, current } => {
-                ResidentAccess::with_split_scope(metadata, current, |resident| {
-                    resident.set_process_fullsweep_after(pid, value)
-                })
-                .expect("an active resident callback mutates a coherent store")
+            ResidentAccess::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             ResidentAccess::Unleased(store) => store
                 .set_process_fullsweep_after(pid, value)
@@ -1691,11 +1783,8 @@ impl ResidentCallbackContext<'_, '_> {
             ResidentAccess::Current(resident) => resident
                 .set_process_min_bin_vheap_size(pid, value, vm_floor)
                 .expect("an active resident callback mutates a coherent store"),
-            ResidentAccess::Split { metadata, current } => {
-                ResidentAccess::with_split_scope(metadata, current, |resident| {
-                    resident.set_process_min_bin_vheap_size(pid, value, vm_floor)
-                })
-                .expect("an active resident callback mutates a coherent store")
+            ResidentAccess::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
             ResidentAccess::Unleased(store) => store
                 .set_process_min_bin_vheap_size(pid, value, vm_floor)
@@ -1757,13 +1846,25 @@ impl ResidentCallbackContext<'_, '_> {
         self.state.has_due_timer()
     }
 
-    fn has_pending_trap_candidates(&self) -> bool {
-        self.residents
-            .has_pending(crate::resident_store::PendingResidentKind::Trap)
+    fn has_pending_trap_candidates(&self, current: Option<&dreamvm_process::Process>) -> bool {
+        self.has_pending_with_current(current, crate::resident_store::PendingResidentKind::Trap)
     }
 
-    fn has_pending_resident_actions(&self) -> bool {
-        self.residents.has_pending(PendingResidentKind::Action)
+    fn has_pending_resident_actions(&self, current: Option<&dreamvm_process::Process>) -> bool {
+        self.has_pending_with_current(current, PendingResidentKind::Action)
+    }
+
+    fn has_pending_with_current(
+        &self,
+        current: Option<&dreamvm_process::Process>,
+        kind: PendingResidentKind,
+    ) -> bool {
+        match &self.residents {
+            ResidentAccess::CurrentMetadata { metadata } => metadata
+                .read(current.expect("current process required"))
+                .has_pending(kind),
+            _ => self.residents.has_pending(kind),
+        }
     }
 
     fn selected_registered_atoms(
@@ -2259,8 +2360,9 @@ impl ResidentCallbackContext<'_, '_> {
             ResidentAccess::Current(resident) => resident
                 .process_mut()
                 .commit_prepared_timer_cancellation(timer_ref),
-            ResidentAccess::Split { current, .. } => current
-                .with_process(|process| process.commit_prepared_timer_cancellation(timer_ref)),
+            ResidentAccess::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
+            }
             ResidentAccess::Unleased(_) => None,
         };
         match prepared {
@@ -2284,8 +2386,13 @@ impl ResidentCallbackContext<'_, '_> {
         }
     }
 
-    fn slot_entry_prefix_needs_service(&self) -> bool {
-        self.residents.required_inbox_prefix_needs_service()
+    fn slot_entry_prefix_needs_service(&self, current: Option<&dreamvm_process::Process>) -> bool {
+        match &self.residents {
+            ResidentAccess::CurrentMetadata { metadata } => metadata
+                .read(current.expect("current process required"))
+                .required_inbox_prefix_needs_service(),
+            _ => self.residents.required_inbox_prefix_needs_service(),
+        }
     }
 
     fn arm_pending_self_signal_drain(&mut self) {
@@ -2423,14 +2530,9 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
             ResidentAccess::Current(resident) if resident.is_current_pid(pid) => {
                 Some(visit(state, resident.process_mut()))
             }
-            ResidentAccess::Split { metadata, current }
-                if ResidentAccess::with_split_read(metadata, current, |scope| {
-                    scope.is_current_pid(pid)
-                }) =>
-            {
-                Some(current.with_process(|process| visit(state, process)))
+            ResidentAccess::CurrentMetadata { .. } => {
+                unreachable!("a current operation must rejoin its resident lease")
             }
-            ResidentAccess::Split { .. } => None,
             ResidentAccess::Current(_) | ResidentAccess::Unleased(_) => None,
         }
     }

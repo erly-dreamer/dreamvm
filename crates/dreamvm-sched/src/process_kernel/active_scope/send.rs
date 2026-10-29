@@ -4312,7 +4312,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     .take_closed_caller_alias(&alias)
                             })
                     }
-                    ResidentAccess::Current(_) | ResidentAccess::Split { .. } => None,
+                    ResidentAccess::Current(_) | ResidentAccess::CurrentMetadata { .. } => None,
                 };
                 let (message, token) = payload.into_owned_parts();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
