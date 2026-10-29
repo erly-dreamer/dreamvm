@@ -1,5 +1,54 @@
 # Rejected process performance candidates
 
+## Shared current-process Cell
+
+**Idea:** Replace generic current-process visitors with a shared Cell holding
+the original mutable Process, using take/restore guards for current reads,
+writes and scheduler effect rejoin.
+
+**Verdict:** unselected. The consumer contracts do not require mutable Process
+access through a shared facade. Direct exclusive ownership and explicit
+callback reborrows remove this extra runtime layer. The separate typed heap
+lender remains justified by its actual shared term consumers.
+
+The prototype passes focused ownership, real-BEAM receive handoff and
+default/native-only strict lint controls. That does not establish performance.
+Its ordinary release uses Rust 1.95.0, default CLI features and the same erly
+as the [streaming-list comparison](../runs/streaming-lists-2026-10-29.md).
+The executable SHA-256 is
+`9e43ff4e54d031b749a36b05a467cc6ddbe11f05986baade520e231a6f4dbb1e`.
+Source history immediately before the direct-current callback conversion
+retains the implementation; no preservation branch or selector is needed.
+
+Serialized fixed-work campaigns use symmetric warmups, A/A controls,
+alternating A/B pairs and complete pinned-OTP stdout. CPU is whole-child user
+plus system time; counters include the common wrapper. Changes are ratios of
+arm medians.
+
+| Parent and row | A/B pairs | CPU change | Instruction change | Qualification |
+| --- | ---: | ---: | ---: | --- |
+| Selected encoder, ring | 3 | -1.097% | +1.069% | Separated CPU ranges |
+| Pre-encoder, ring | 9 | +2.182% | +1.067% | All pairs slower; extreme ranges overlap |
+| Selected encoder, gen_server | 3 | -0.355% | +0.461% | CPU ranges overlap |
+| Selected encoder, ETF | 3 | +0.281% | +0.036% | A/A also drifts upward; no precise CPU cost claimed |
+
+The nine-pair ring control matters: beating the regressed encoder parent alone
+does not establish a shared execution gain. Its A/A CPU ranges overlap, with a
++0.545% median change. The campaign's work-core sibling peaks at 5% activity;
+no builds or other timing campaigns overlap. These measurements do not
+attribute the added instructions to any single guard or copy.
+
+The direct replacement retains the same physical Process, explicit target
+qualification, real lease controls and postlease retirement. Revisit a shared
+Process lender only if a concrete consumer actually requires that access and
+direct reborrowing cannot express its boundary. Do not keep the Cell merely
+to preserve process-less callback signatures.
+
+Replay the retained original commands in the streaming-list report with this
+frozen candidate, each named parent and the pair counts above. Keep the
+complete expected stdout, counter scope and measurement controls. Raw captures
+remain outside the repositories while useful.
+
 ## Start signal-fold terminal scans at the maintained floor
 
 **Idea:** In `Inbox`, begin the generation lookup for a resident signal-fold

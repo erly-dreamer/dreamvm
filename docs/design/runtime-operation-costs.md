@@ -46,6 +46,18 @@ across collection; rooting its source does not prove forward progress if each
 turn restarts the same prefix. Avoid reconstructing stable operation state
 per field, per list cell, or per loop iteration.
 
+The selected current-process cut places the original exclusive Process borrow
+in the operation facade. Named Store effects receive explicit reborrows while
+their callbacks retain only Store and lease metadata. This avoids adding a
+runtime Process loan layer to preserve implicit callback access. The typed heap
+lender remains for genuinely shared term readers and effects.
+
+Binding checks PID, VM/key and the original physical body association once.
+A private address captured at the actual split supplies only a safe equality
+assertion, never a dereference, registry or new routing identity. The real
+owner remains live and callbacks preserve Process.pid; VM wire publication,
+tracing, arrivals and code observations keep their existing dynamic rules.
+
 ## Construction and collection
 
 Measure direct words, cold slots, typed record bytes, and supported shapes

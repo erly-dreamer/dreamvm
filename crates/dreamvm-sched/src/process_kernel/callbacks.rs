@@ -1,7 +1,9 @@
 //! The resident callback seam: ResidentAccess and ResidentCallbackContext.
 
 use crate::process_kernel::*;
-use crate::resident_store::{ActiveBeamResidentMetadata, ActiveBeamResidentReadScope};
+use crate::resident_store::ActiveBeamResidentMetadata;
+#[cfg(feature = "beam")]
+use crate::resident_store::ActiveBeamResidentReadScope;
 
 /// Stack-only L7 callback context for one exact resident lease.
 ///
@@ -60,6 +62,7 @@ impl ResidentAccess<'_> {
         }
     }
 
+    #[cfg(feature = "beam")]
     pub(crate) fn with_current_mut<R>(
         &mut self,
         run: impl FnOnce(&mut dreamvm_process::Process) -> R,
@@ -857,7 +860,7 @@ impl ResidentCallbackContext<'_, '_> {
 
                 admit_next_selected_introspect: |context, current, pid| {
                     context.with_explicit_current(current, |context| {
-                        context.admit_next_selected_introspect(pid)
+                        ResidentCallbackContext::admit_next_selected_introspect(context, pid)
                     })
                 },
                 publish_pending_trap: |context, current, pid| {
@@ -1688,6 +1691,7 @@ impl ResidentCallbackContext<'_, '_> {
         self.state.max_processes()
     }
 
+    #[cfg(feature = "beam")]
     pub(crate) fn process_snapshots_with_active_heap(
         &self,
         active_live_words: Option<usize>,
@@ -2822,7 +2826,7 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
     }
 
     fn home_is_local(&self, target: &DreamPid) -> bool {
-        Self::target_is_home_local(self, target)
+        Self::target_is_home_local(self, None, target)
     }
 
     fn install_pending_trap(

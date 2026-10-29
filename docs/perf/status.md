@@ -34,6 +34,13 @@ twelve pairs use more CPU. The selected stopped-peer path remains; useful
 queue and accepted-publication failure controls are retained. This result does
 not change the selected standing below.
 
+The [shared current-process Cell](rejected/dreamvm-process.md#shared-current-process-cell)
+is unselected. Its modest ring CPU gain over the encoder parent comes with
+more instructions; the nine-pair pre-encoder ring control is slower in every
+pair. Source review finds no need for mutable Process access through a shared
+facade. The direct-owner callback cut remains under implementation and has no
+performance acceptance yet.
+
 ## Streaming non-string lists
 
 The selected [streaming encoder](runs/streaming-lists-2026-10-29.md) removes
