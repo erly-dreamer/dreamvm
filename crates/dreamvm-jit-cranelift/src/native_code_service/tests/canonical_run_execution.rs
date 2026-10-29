@@ -265,3 +265,42 @@ fn real_callback_enters_linked_child_and_restores_caller() {
 fn real_linked_child_preserves_only_parent_y_across_minor_and_slot_end() {
     run_fixture(true);
 }
+
+#[test]
+fn verifier_snapshot_is_charged_to_the_real_product_transient_limit() {
+    use crate::compiler::canonical_run_text_provider::PreparedCanonicalRunTextArtifactBuild;
+    let bifs = dreamvm::build_bif_table();
+    let module = lowered_fixture_module("g1_counter", &bifs);
+    let head = module.functions.iter().find(|function| {
+        function.arity == 3 && module.atom(function.name).is_some_and(|atom| atom.as_str() == "handle_call")
+    }).expect("counter callback");
+    let plan = production_plan(&bifs);
+    let limits = plan.limits();
+    let declaration = limits.artifact().prebuild_declaration();
+    let prepare = || PreparedCanonicalRunTextArtifactBuild::prepare(
+        &module, head, &bifs, plan.runtime().clone(), declaration.metadata_bytes().get(),
+    ).expect("real callback source");
+    let verification_bytes = prepare().emit(declaration.object_bytes().get() as usize)
+        .expect("verified callback object").verification_bytes;
+    assert!(verification_bytes > 0);
+    let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+        panic!("fixture has a real source identity");
+    };
+    let service = NativeCodeService::new_with_limits(Arc::clone(&plan), limits);
+    let (product, _) = build_product(
+        WorkerBuild::CanonicalRunProduction { source, prepared: prepare() },
+        declaration, &Arc::downgrade(&service.inner), source,
+    ).expect("real selected callback product");
+    let actual = product.actual;
+    let uncharged = actual.transient_build_bytes.checked_sub(verification_bytes)
+        .expect("the product includes the verifier allocation");
+    assert!(uncharged >= actual.object_bytes);
+    let tight = VmNativeTextArtifactLimits::new(
+        NonZeroU64::new(actual.object_bytes).unwrap(),
+        declaration.text_mapped_bytes(), declaration.material_mapped_bytes(),
+        declaration.metadata_bytes(), declaration.retained_requested_bytes(),
+        NonZeroU64::new(uncharged).unwrap(),
+    ).expect("coherent transient limit").prebuild_declaration();
+    assert!(actual_fits(tight, BuildActual { transient_build_bytes: uncharged, ..actual }));
+    assert!(!actual_fits(tight, actual), "the real verifier allocation exceeds the declared transient limit");
+}
