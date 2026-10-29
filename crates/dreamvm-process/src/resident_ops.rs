@@ -790,6 +790,32 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         current.with_process(|process| write(Some(process)))
     }
 
+    // Constructed unleased interpreter fixtures still name their actor by PID.
+    // An active scope already joins the actor to its original process lender.
+    fn read_actor_process<R>(
+        &self,
+        pid: &Pid,
+        read: impl for<'resident> FnOnce(Option<&'resident Process>) -> R,
+    ) -> R {
+        if self.current.is_some() {
+            self.read_current_process(read)
+        } else {
+            visit_process_owned(self.backend, pid, read)
+        }
+    }
+
+    fn write_actor_process<R>(
+        &mut self,
+        pid: &Pid,
+        write: impl for<'resident> FnOnce(Option<&'resident mut Process>) -> R,
+    ) -> R {
+        if self.current.is_some() {
+            self.write_current_process(write)
+        } else {
+            visit_process_mut_owned(self.backend, pid, write)
+        }
+    }
+
     #[inline]
     fn read_process<R>(
         &self,

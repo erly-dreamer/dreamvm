@@ -8781,9 +8781,26 @@ impl Scheduler {
                                             pending,
                                         );
                                         assert_eq!(interp.pid, erl_pid, "the interpreter and active resident have one pid");
-                                        resident_context.with_current_lender(&erl_pid, &current_pid_key, |resident_context, current| {
+                                        let crate::process_kernel::ResidentCallbackContext {
+                                            state, residents, current_disposition, pending_selected_timer_delivery,
+                                        } = resident_context;
+                                        let crate::process_kernel::ResidentAccess::Current(scope) = residents else {
+                                            unreachable!("dispatch retains its active resident lease");
+                                        };
+                                        let (process, metadata) = scope.split_borrow();
+                                        let current = CurrentResident::new(
+                                            &erl_pid, &current_pid_key, state.identity_domain(), process,
+                                        );
+                                        let mut split_context = crate::process_kernel::ResidentCallbackContext {
+                                            state,
+                                            residents: crate::process_kernel::ResidentAccess::Split {
+                                                metadata, current: &current,
+                                            },
+                                            current_disposition,
+                                            pending_selected_timer_delivery: *pending_selected_timer_delivery,
+                                        };
                                         let mut resident_backend = dreamvm_process::ResidentCallbackBackend::with_fitting_effects(
-                                            resident_context, &crate::process_kernel::ResidentCallbackContext::CALLBACKS, &mut fitting_effect,
+                                            &mut split_context, &crate::process_kernel::ResidentCallbackContext::CALLBACKS, &mut fitting_effect,
                                         );
                                         let term_context = dreamvm_process::ProcessTermContext::new(
                                             &mut heap_scope,
@@ -8791,7 +8808,7 @@ impl Scheduler {
                                         let resident_ops =
                                             ResidentOps::bind_callbacks_with_current_heap(
                                                 &mut resident_backend,
-                                                current,
+                                                &current,
                                                 &term_context,
                                                 slot_requests,
                                             );
@@ -9133,7 +9150,6 @@ impl Scheduler {
                                             signal_wakeups,
                                             slot_elapsed,
                                         )
-                                        })
                                     },
                                 )
                             }

@@ -7,16 +7,12 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     #[doc(hidden)]
     #[must_use]
     pub fn current_system_process(&self) -> Option<bool> {
-        let pid = self.current_pid()?;
-        self.read_process(pid, |process| {
-            process.map(|process| process.flags.system_process)
-        })
+        self.read_current_process(|process| process.map(|process| process.flags.system_process))
     }
 
     /// Read the admitted caller count, including holds awaiting a target reply.
     pub(crate) fn current_suspend_origin_count(&self, target: &Pid) -> Option<u32> {
-        let pid = self.current_pid()?;
-        self.read_process(pid, |process| {
+        self.read_current_process(|process| {
             process.map(|process| process.selected_suspend_origin_count(target))
         })
     }
@@ -239,6 +235,20 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         stack_words: usize,
     ) -> bool {
         self.read_process(pid, |process| {
+            process.is_some_and(|p| p.is_gc_desired_from_gc_info(&observation.gc_info, stack_words))
+        })
+    }
+
+    /// Check GC policy for the interpreter actor bound to this scope.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn actor_gc_desired(
+        &self,
+        pid: &Pid,
+        observation: &crate::ProcessHeapObservation,
+        stack_words: usize,
+    ) -> bool {
+        self.read_actor_process(pid, |process| {
             process.is_some_and(|p| p.is_gc_desired_from_gc_info(&observation.gc_info, stack_words))
         })
     }

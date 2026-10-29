@@ -14707,7 +14707,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let Some(vm) = ctx.vm_registries else {
                 return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
             };
-            if ctx.resident_ops.process_is_sensitive(&self.process.pid) == Some(true) {
+            if ctx.resident_ops.actor_is_sensitive(&self.process.pid) == Some(true) {
                 return Ok(None);
             }
             let routes: Vec<_> = dreamvm_bif_erlang::trace::snapshot_selected_call_routes(
@@ -18156,7 +18156,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         if self.process.save_calls_depth.is_some()
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
         {
-            ctx.resident_ops.record_saved_call(
+            ctx.resident_ops.record_actor_saved_call(
                 &self.process.pid,
                 dreamvm_process::SavedCallEvent::Mfa(module.clone(), function.clone(), arity),
             );
@@ -19704,7 +19704,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             && let Some(term_ctx) = ctx.term_context
         {
             let observation = term_ctx.observation();
-            ctx.resident_ops.is_gc_desired(
+            ctx.resident_ops.actor_gc_desired(
                 &self.process.pid,
                 &observation,
                 self.process.stack_words,
@@ -21560,7 +21560,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             ) => {
                 self.process.settle_selected_send_copy(&request, copy_debit);
                 if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                    ctx.resident_ops.record_saved_call(
+                    ctx.resident_ops.record_actor_saved_call(
                         &self.process.pid,
                         dreamvm_process::SavedCallEvent::Send,
                     );
@@ -21575,7 +21575,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             ) => {
                 self.process.settle_selected_send_copy(&request, copy_debit);
                 if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                    ctx.resident_ops.record_saved_call(
+                    ctx.resident_ops.record_actor_saved_call(
                         &self.process.pid,
                         dreamvm_process::SavedCallEvent::Send,
                     );
@@ -21629,7 +21629,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         };
         let target = target.ok_or(SelectedSendFailure::StaleRequest)?;
         let policy = policy.ok_or(SelectedSendFailure::StaleRequest)?;
-        let routes = if ctx.resident_ops.process_is_sensitive(&self.process.pid) == Some(true) {
+        let routes = if ctx.resident_ops.actor_is_sensitive(&self.process.pid) == Some(true) {
             Vec::new()
         } else {
             dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
@@ -21672,7 +21672,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 if self.process.save_calls_depth.is_some()
                     && let Some(ctx) = self.proc_ctx.as_deref_mut()
                 {
-                    ctx.resident_ops.record_saved_call(
+                    ctx.resident_ops.record_actor_saved_call(
                         &self.process.pid,
                         dreamvm_process::SavedCallEvent::Mfa(
                             erly_symbols::Atom::known("erlang"),
@@ -21771,7 +21771,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 if self.process.save_calls_depth.is_some()
                     && let Some(ctx) = self.proc_ctx.as_deref_mut()
                 {
-                    ctx.resident_ops.record_saved_call(
+                    ctx.resident_ops.record_actor_saved_call(
                         &self.process.pid,
                         dreamvm_process::SavedCallEvent::Mfa(
                             erly_symbols::Atom::known("erlang"),
@@ -21970,7 +21970,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 self.process.finish_resident_receive_removal(request);
                 if let Some(term_ctx) = ctx.term_context {
                     let observation = term_ctx.observation();
-                    if ctx.resident_ops.is_gc_desired(
+                    if ctx.resident_ops.actor_gc_desired(
                         &self.process.pid,
                         &observation,
                         self.process.stack_words,
@@ -22235,7 +22235,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let caller_erl_pid = &self.process.pid;
             ctx.resident_ops.finish_receive_timeout(caller_erl_pid);
             ctx.resident_ops
-                .record_saved_call(caller_erl_pid, dreamvm_process::SavedCallEvent::Timeout);
+                .record_actor_saved_call(caller_erl_pid, dreamvm_process::SavedCallEvent::Timeout);
         }
         self.process.ip += 1;
         Ok(DispatchStep::Continue)

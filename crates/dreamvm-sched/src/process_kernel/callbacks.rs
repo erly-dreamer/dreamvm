@@ -576,32 +576,6 @@ pub(crate) struct ResidentCallbackContext<'context, 'store> {
 }
 
 impl ResidentCallbackContext<'_, '_> {
-    pub(crate) fn with_current_lender<R>(
-        &mut self,
-        pid: &DreamPid,
-        key: &LocalPidKey,
-        run: impl for<'call> FnOnce(
-            &mut ResidentCallbackContext<'call, 'call>,
-            &'call CurrentResident<'call>,
-        ) -> R,
-    ) -> R {
-        let ResidentAccess::Current(scope) = &mut self.residents else {
-            panic!("a current lender requires an active resident lease");
-        };
-        let (process, metadata) = scope.split_borrow();
-        let current = CurrentResident::new(pid, key, self.state.identity_domain(), process);
-        let mut context = ResidentCallbackContext {
-            state: self.state,
-            residents: ResidentAccess::Split {
-                metadata,
-                current: &current,
-            },
-            current_disposition: self.current_disposition,
-            pending_selected_timer_delivery: self.pending_selected_timer_delivery,
-        };
-        run(&mut context, &current)
-    }
-
     /// Admit the existing General Service for this exact resident.
     pub(crate) fn prepare_general_service(
         &mut self,

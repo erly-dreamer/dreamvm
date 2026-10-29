@@ -101,6 +101,15 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         })
     }
 
+    /// Read the interpreter actor's live suppression flag.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn actor_is_sensitive(&self, pid: &Pid) -> Option<bool> {
+        self.read_actor_process(pid, |process| {
+            process.map(|process| process.flags.sensitive)
+        })
+    }
+
     /// Read one process's raw trace flag word.
     #[must_use]
     pub fn process_trace_flags(&self, pid: &Pid) -> Option<u32> {
@@ -259,6 +268,18 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     /// Record one committed event in the original resident's saved-call ring.
     pub fn record_saved_call(&mut self, pid: &Pid, event: crate::SavedCallEvent) -> bool {
         self.write_process(pid, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            process.push_saved_call(event);
+            true
+        })
+    }
+
+    /// Record a call on the interpreter actor bound to this scope.
+    #[doc(hidden)]
+    pub fn record_actor_saved_call(&mut self, pid: &Pid, event: crate::SavedCallEvent) -> bool {
+        self.write_actor_process(pid, |process| {
             let Some(process) = process else {
                 return false;
             };
