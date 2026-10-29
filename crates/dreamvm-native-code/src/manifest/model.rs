@@ -610,6 +610,8 @@ pub enum ArtifactManifestError {
     ScopedTermProductGraph,
     /// The scoped transaction product lacks its exact entry/body/thunk graph.
     ScopedTransactionProductGraph,
+    /// The canonical run lacks its exact emitted entry graph.
+    CanonicalRunProductGraph,
     /// The fixed manifest prefix did not match.
     InvalidMagic,
     /// Only the exact current pre-1.0 schema is accepted.

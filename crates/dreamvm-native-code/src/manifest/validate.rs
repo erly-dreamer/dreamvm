@@ -307,9 +307,9 @@ impl ArtifactManifest {
                 }
                 crate::NativeExecutionProduct::CanonicalRunAbi36 => {
                     self.key.canonical_run_fingerprints()
-                        .map_err(|_| ArtifactManifestError::ScopedTransactionProductGraph)?;
+                        .map_err(|_| ArtifactManifestError::CanonicalRunProductGraph)?;
                     if self.definitions.len() != 1 || !self.relocations.is_empty() {
-                        return Err(ArtifactManifestError::ScopedTransactionProductGraph);
+                        return Err(ArtifactManifestError::CanonicalRunProductGraph);
                     }
                     let definition = &self.definitions[0];
                     if definition.identity.role() != NativeFunctionRole::CanonicalRunEntry
@@ -317,7 +317,7 @@ impl ArtifactManifest {
                         || definition.calling_convention != ArtifactCallConvention::SystemV
                         || !definition.local_contexts.is_empty()
                         || !definition.materials.is_empty() {
-                        return Err(ArtifactManifestError::ScopedTransactionProductGraph);
+                        return Err(ArtifactManifestError::CanonicalRunProductGraph);
                     }
                     return Ok(());
                 }
