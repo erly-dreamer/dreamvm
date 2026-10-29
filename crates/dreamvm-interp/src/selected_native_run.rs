@@ -1294,6 +1294,7 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreamvm_bif_erlang::BifTable;
 
     #[test]
     fn dispatcher_loan_restores_the_only_capability_after_unwind() {
