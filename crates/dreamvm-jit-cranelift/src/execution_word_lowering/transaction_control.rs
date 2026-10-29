@@ -1010,9 +1010,7 @@ impl TransactionFrontierDraft {
                 match fused_frontier(plan, interval) {
                     Some(frontier) => (
                         Phase::ExecuteFrontier,
-                        plan.successors(frontier)
-                            .filter_map(|edge| edge.ordinal)
-                            .collect(),
+                        frontier_targets(plan, frontier),
                     ),
                     None => (Phase::PublishPrefix, vec![end]),
                 }
@@ -1020,18 +1018,14 @@ impl TransactionFrontierDraft {
                 match frontier_at(plan, end) {
                     Some(frontier) => (
                         Phase::ExecuteFrontier,
-                        plan.successors(frontier)
-                            .filter_map(|edge| edge.ordinal)
-                            .collect(),
+                        frontier_targets(plan, frontier),
                     ),
                     None => (Phase::PublishPrefix, vec![end]),
                 }
             } else {
                 (
                     Phase::ExecuteFrontier,
-                    plan.successors(receipt.source)
-                        .filter_map(|edge| edge.ordinal)
-                        .collect(),
+                    frontier_targets(plan, receipt.source),
                 )
             };
             let expected_call = if let Some((interval, _)) = scalar {
@@ -1839,9 +1833,7 @@ pub(crate) fn lower_transaction_frontiers(
             calls.push((call_ordinal, call));
             let (_, end) = interval.successors();
             let targets: Vec<u32> = if let Some(frontier) = fused {
-                plan.successors(frontier)
-                    .filter_map(|edge| edge.ordinal)
-                    .collect()
+                frontier_targets(plan, frontier)
             } else {
                 vec![end]
             };
@@ -1891,15 +1883,11 @@ pub(crate) fn lower_transaction_frontiers(
         );
         calls.push((call_ordinal, call));
         let targets: Vec<u32> = if let Some(frontier) = fused_pure {
-            plan.successors(frontier)
-                .filter_map(|edge| edge.ordinal)
-                .collect()
+            frontier_targets(plan, frontier)
         } else if let Some(target) = pure_target {
             vec![target]
         } else {
-            plan.successors(ordinal as u32)
-                .filter_map(|edge| edge.ordinal)
-                .collect()
+            frontier_targets(plan, ordinal as u32)
         };
         outcomes.push(emit_transaction_outcome(
             &mut builder,
@@ -1964,6 +1952,17 @@ fn pure_successor(plan: &TransactionPlan, ordinal: u32) -> Option<u32> {
     let end = ordinal.checked_add(u32::try_from(prefix.len()).ok()?)?;
     plan.sites().get(end as usize)?;
     Some(end)
+}
+
+fn frontier_targets(plan: &TransactionPlan, ordinal: u32) -> Vec<u32> {
+    let mut targets: Vec<_> = plan.successors(ordinal).filter_map(|edge| edge.ordinal).collect();
+    if dreamvm_interp::TRANSACTION_ADVANCES_ADJACENT_PROJECTIONS
+        && let Some(terminal) = plan.adjacent_tuple_projection_terminal(ordinal)
+        && !targets.contains(&terminal)
+    {
+        targets.push(terminal);
+    }
+    targets
 }
 
 fn fused_frontier(

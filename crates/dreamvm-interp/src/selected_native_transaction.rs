@@ -557,8 +557,9 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
                 .and_then(|site| site.initialized),
         };
         initialized.is_some_and(|initialized| {
-            self.dispatcher
-                .transaction_source_shape_matches(self.plan, ordinal, ip, initialized)
+            Dispatcher::transaction_source_shape_matches(
+                self.dispatcher.process, &self.dispatcher.cur_module, self.plan, ordinal, ip, initialized,
+            )
         })
     }
 
@@ -1001,10 +1002,12 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
     pub fn execute_frontier(
         &mut self,
         ordinal: u32,
+        observers: &NativeTransactionObservers<'_>,
     ) -> Result<(dreamvm_native_code::TransactionOperationResult, u32), NativeLocalCallEntryRefusal>
     {
         self.execute_frontier_inner(
             ordinal,
+            observers,
             #[cfg(feature = "test-observability")]
             false,
         )
@@ -1018,6 +1021,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         start: u32,
         frontier: u32,
         scalar_result: Option<i64>,
+        observers: &NativeTransactionObservers<'_>,
     ) -> Result<(dreamvm_native_code::TransactionOperationResult, u32), NativeLocalCallEntryRefusal>
     {
         use dreamvm_native_code::TransactionOperationResult as ResultCode;
@@ -1064,6 +1068,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         }
         self.execute_frontier_inner(
             frontier,
+            observers,
             #[cfg(feature = "test-observability")]
             fused_scalar,
         )
@@ -1072,6 +1077,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
     fn execute_frontier_inner(
         &mut self,
         ordinal: u32,
+        observers: &NativeTransactionObservers<'_>,
         #[cfg(feature = "test-observability")] fused_scalar: bool,
     ) -> Result<(dreamvm_native_code::TransactionOperationResult, u32), NativeLocalCallEntryRefusal>
     {
@@ -1162,6 +1168,95 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         let mut fcalls = after;
         let caller_depth = self.dispatcher.process.call_stack.len();
         self.dispatcher.process.gates.expire_debugger_x_context();
+        #[cfg(not(feature = "adjacent-tuple-projection"))]
+        let _ = observers;
+        #[cfg(feature = "adjacent-tuple-projection")]
+        if let Some(terminal) = self.plan.adjacent_tuple_projection_terminal(ordinal)
+            && let Some(ctx) = self.dispatcher.proc_ctx.as_deref_mut()
+        {
+            use std::sync::atomic::Ordering;
+            let plan = self.plan;
+            let return_path = self.return_path;
+            let return_kinds = self.return_kinds;
+            let epoch = self.epoch;
+            let observed_epoch = self.observed_epoch;
+            let current_module = &self.dispatcher.cur_module;
+            let start_ip = ip;
+            self.dispatcher.process.ip = ip;
+            self.dispatcher.process.fcalls = fcalls;
+            let walked = adjacent_tuple_projection::walk(
+                self.dispatcher.process, ctx, owner, ip, steps, self.dispatcher.preemptible,
+                |process, next_ip| {
+                    let Some(delta) = next_ip.checked_sub(start_ip).and_then(|n| u32::try_from(n).ok()) else { return false };
+                    let Some(next) = ordinal.checked_add(delta) else { return false };
+                    if next >= terminal || epoch.load(Ordering::Acquire) != observed_epoch
+                        || observers.trace_generation.load(Ordering::Acquire) != observers.expected_trace_generation
+                        || observers.debugger_attached.load(Ordering::Acquire)
+                    {
+                        return false;
+                    }
+                    let kind = match return_kinds {
+                        Some(kinds) => kinds.get(next as usize).copied().flatten(),
+                        None => plan.entry_kind(next),
+                    };
+                    if kind != Some(dreamvm_native_statepoint::TransactionSiteKind::Frontier(Frontier::GetTupleElement)) {
+                        return false;
+                    }
+                    let initialized = match return_path {
+                        Some(path) => path.source_initialization(plan, next),
+                        None => plan.sites().get(next as usize).and_then(|site| site.initialized),
+                    };
+                    initialized.is_some_and(|initialized| Dispatcher::transaction_source_shape_matches(
+                        process, current_module, plan, next, next_ip, initialized,
+                    ))
+                },
+            );
+            match walked {
+                adjacent_tuple_projection::ProjectionWalk::Declined => {}
+                adjacent_tuple_projection::ProjectionWalk::Continue { ip: next_ip, steps: next_steps } => {
+                    self.dispatcher.process.ip = next_ip;
+                    self.dispatcher.process.fcalls = fcalls;
+                    self.dispatcher.slot_steps = next_steps;
+                    let next = ordinal.checked_add(u32::try_from(next_ip - start_ip).map_err(|_| NativeLocalCallEntryRefusal::Publication)?)
+                        .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+                    self.ordinal = next;
+                    if next != terminal || !self.source_qualifies(next) {
+                        return Ok((ResultCode::Handoff, next));
+                    }
+                    return Ok((ResultCode::Completed, next));
+                }
+                adjacent_tuple_projection::ProjectionWalk::Action { ip: next_ip, steps: next_steps, action } => {
+                    self.dispatcher.slot_steps = next_steps;
+                    ip = next_ip;
+                    let next = ordinal.checked_add(u32::try_from(next_ip - start_ip).map_err(|_| NativeLocalCallEntryRefusal::Publication)?)
+                        .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+                    self.ordinal = next;
+                    match self.dispatcher.settle_successful_instruction_action(action, &mut ip, &mut fcalls) {
+                        Ok(_) => return Ok((ResultCode::Handoff, next)),
+                        Err(error) => { self.escape = Some(error); return Ok((ResultCode::Pending, next)); }
+                    }
+                }
+                adjacent_tuple_projection::ProjectionWalk::Error { ip: failed, steps: failed_steps, error } => {
+                    self.dispatcher.slot_steps = failed_steps;
+                    let failed_ordinal = ordinal.checked_add(u32::try_from(failed - start_ip).map_err(|_| NativeLocalCallEntryRefusal::Publication)?)
+                        .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+                    self.ordinal = failed_ordinal;
+                    let outcome = self.dispatcher.finish_original_instruction(
+                        Err(DispatchStop::Error(error)), owner, failed, fcalls, before, cost,
+                        failed_steps, false, false, false, None,
+                    );
+                    match outcome {
+                        Ok(DispatchInstructionOutcome::Continue { ip: next_ip, fcalls: next_fcalls }) => {
+                            self.dispatcher.process.ip = next_ip;
+                            self.dispatcher.process.fcalls = next_fcalls;
+                            return Ok((ResultCode::Handoff, failed_ordinal));
+                        }
+                        Ok(DispatchInstructionOutcome::Finished(_)) => { self.terminal = true; return Ok((ResultCode::Terminal, failed_ordinal)); }
+                        Err(error) => { self.escape = Some(error); return Ok((ResultCode::Pending, failed_ordinal)); }
+                    }
+                }
+            }
+        }
         let result = operation.invoke(
             self.dispatcher,
             instruction,
@@ -1270,7 +1365,8 @@ impl Dispatcher<'_, '_, '_> {
     /// Check the source-relative shape against the current canonical frame.
     /// An unprovable frame or handler keeps the original bytecode source.
     fn transaction_source_shape_matches(
-        &self,
+        process: &ProcessImpl,
+        current_module: &ActiveExecutionModule,
         plan: &dreamvm_native_statepoint::TransactionPlan,
         ordinal: u32,
         ip: usize,
@@ -1285,14 +1381,14 @@ impl Dispatcher<'_, '_, '_> {
             return false;
         };
         if site.source.offset.index() != ip
-            || site.source.function.module != self.cur_module.semantic_identity()
+            || site.source.function.module != current_module.semantic_identity()
             || site.source.function != plan.execution().source
-            || self.process.catch_stack.len() != self.process.module_catch_stack.len()
+            || process.catch_stack.len() != process.module_catch_stack.len()
         {
             return false;
         }
 
-        let base = match self.process.call_stack.last() {
+        let base = match process.call_stack.last() {
             Some(frame)
                 if frame.return_ip == APPLY_FUN_RETURN_SENTINEL
                     || frame.return_ip == TAIL_TRACE_RETURN_SENTINEL =>
@@ -1306,41 +1402,38 @@ impl Dispatcher<'_, '_, '_> {
             FrameState::NoFrame => 0,
             FrameState::Open { slots } => usize::from(slots),
         };
-        if base.checked_add(frame_words) != Some(self.process.y_top) {
+        if base.checked_add(frame_words) != Some(process.y_top) {
             return false;
         }
 
         let (required_x, required_y) = initialized.required_register_extents();
-        if required_x > self.process.x_regs.len() || required_y > frame_words {
+        if required_x > process.x_regs.len() || required_y > frame_words {
             return false;
         }
 
-        let depth = self.process.call_stack.len();
-        let local_handler = self
-            .process
+        let depth = process.call_stack.len();
+        let local_handler = process
             .catch_stack
             .last()
-            .zip(self.process.module_catch_stack.last())
+            .zip(process.module_catch_stack.last())
             .filter(|(frame, _)| frame.stack_depth as usize == depth);
         match (state.active_handler, local_handler) {
             (None, None) => true,
             (Some(expected), Some((frame, owner))) => {
                 let saved_slot =
                     (frame.y_stack_depth as usize).checked_sub(1 + usize::from(owner.y_register));
-                let current_slot = self
-                    .process
+                let current_slot = process
                     .y_top
                     .checked_sub(1 + usize::from(expected.tag));
                 let restored_words = match expected.restore_frame {
                     FrameState::NoFrame => 0,
                     FrameState::Open { slots } => usize::from(slots),
                 };
-                owner.same_owner(self.cur_module.owner())
+                owner.same_owner(current_module.owner())
                     && saved_slot.is_some()
                     && saved_slot == current_slot
                     && base.checked_add(restored_words) == Some(frame.y_stack_depth as usize)
-                    && self
-                        .cur_module
+                    && current_module
                         .label_offsets
                         .get(&Label(frame.label))
                         .copied()
@@ -1360,6 +1453,14 @@ type OperationFn =
         &mut i32,
         i32,
     ) -> Result<Result<(), DispatchStop>, NativeLocalCallEntryRefusal>;
+
+/// Original invocation observer values used between adjacent fields.
+#[doc(hidden)]
+pub struct NativeTransactionObservers<'a> {
+    pub trace_generation: &'a std::sync::atomic::AtomicU64,
+    pub expected_trace_generation: u64,
+    pub debugger_attached: &'a std::sync::atomic::AtomicBool,
+}
 
 /// One original primitive selected while binding a transaction source.
 #[doc(hidden)]

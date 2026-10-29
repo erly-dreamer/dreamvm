@@ -399,8 +399,14 @@ pub use selected_native_entry::{
 #[doc(hidden)]
 pub use selected_native_transaction::{
     NativeTransactionEntryOrigin, NativeTransactionEntryRequest, NativeTransactionInvocationScope,
-    NativeTransactionOperation, NativeTransactionOutput, bind_native_transaction_operation,
+    NativeTransactionObservers, NativeTransactionOperation, NativeTransactionOutput,
+    bind_native_transaction_operation,
 };
+/// Whether this compiled interpreter advances a transaction over adjacent projections.
+#[cfg(feature = "scoped-transaction-jit")]
+#[doc(hidden)]
+pub const TRANSACTION_ADVANCES_ADJACENT_PROJECTIONS: bool =
+    cfg!(feature = "adjacent-tuple-projection");
 #[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
 #[doc(hidden)]
 pub use selected_native_transaction::{
@@ -409,6 +415,9 @@ pub use selected_native_transaction::{
     transaction_reference_completions, transaction_return_catch_completion,
     transaction_successor_was_refused,
 };
+
+#[cfg(feature = "adjacent-tuple-projection")]
+mod adjacent_tuple_projection;
 
 mod selected_atomic_load;
 mod selected_atomic_load_input;
@@ -10593,6 +10602,46 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             // The stopped view expires before the original register bank can
             // change. A later park must publish its own exact context.
             self.process.gates.expire_debugger_x_context();
+            #[cfg(feature = "adjacent-tuple-projection")]
+            if !gated && !semantic_continuation && consumed_native_debit.is_none()
+                && let Some(ctx) = self.proc_ctx.as_deref_mut()
+            {
+                self.process.ip = ip;
+                self.process.fcalls = fcalls;
+                let walked = adjacent_tuple_projection::walk(
+                    self.process, ctx, &module_arc, ip, steps, self.preemptible,
+                    |_, _| true,
+                );
+                match walked {
+                    adjacent_tuple_projection::ProjectionWalk::Declined => {}
+                    adjacent_tuple_projection::ProjectionWalk::Continue { ip: next, steps: next_steps } => {
+                        ip = next;
+                        steps = next_steps;
+                        continue;
+                    }
+                    adjacent_tuple_projection::ProjectionWalk::Action { ip: next, steps: next_steps, action } => {
+                        ip = next;
+                        steps = next_steps;
+                        self.settle_successful_instruction_action(action, &mut ip, &mut fcalls)?;
+                        continue;
+                    }
+                    adjacent_tuple_projection::ProjectionWalk::Error { ip: failed, steps: failed_steps, error } => {
+                        ip = failed;
+                        steps = failed_steps;
+                        match self.finish_original_instruction(
+                            Err(DispatchStop::Error(error)), &module_arc, ip, fcalls,
+                            fcalls_before_instruction, cost, steps, false, false, false, None,
+                        )? {
+                            DispatchInstructionOutcome::Continue { ip: next, fcalls: next_fcalls } => {
+                                ip = next;
+                                fcalls = next_fcalls;
+                                continue;
+                            }
+                            DispatchInstructionOutcome::Finished(word) => return Ok(word),
+                        }
+                    }
+                }
+            }
             #[cfg(feature = "scoped-transaction-jit")]
             let completed_receive_source = match instr {
                 Instruction::LoopRec { .. } => Some((ip, true)),
@@ -11169,6 +11218,15 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             dreamvm_process::ResidentInstructionAction::Continue,
             |ctx| ctx.resident_ops.take_instruction_action(self.preemptible),
         );
+        self.settle_successful_instruction_action(action, ip, fcalls)
+    }
+
+    fn settle_successful_instruction_action(
+        &mut self,
+        action: dreamvm_process::ResidentInstructionAction,
+        ip: &mut usize,
+        fcalls: &mut i32,
+    ) -> Result<bool, InterpError> {
         if action == dreamvm_process::ResidentInstructionAction::Continue {
             return Ok(false);
         }

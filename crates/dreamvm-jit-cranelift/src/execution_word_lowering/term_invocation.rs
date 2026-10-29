@@ -432,6 +432,11 @@ extern "C" fn transaction_operation<'outer, 'scope, 'dispatch, 'ctx, 'term_scope
         {
             Ok((ResultCode::Interrupt, frame.source_ordinal))
         } else {
+            let observers = dreamvm_interp::NativeTransactionObservers {
+                trace_generation: runtime.trace_generation,
+                expected_trace_generation: runtime.expected_trace_generation,
+                debugger_attached: runtime.debugger_attached,
+            };
             match phase {
                 Phase::PrepareScalar
                     if frame.result_mask == 0 && frontier == frame.source_ordinal =>
@@ -456,12 +461,13 @@ extern "C" fn transaction_operation<'outer, 'scope, 'dispatch, 'ctx, 'term_scope
                 }
                 Phase::ExecuteFrontier => {
                     if frontier == frame.source_ordinal && frame.result_mask == 0 {
-                        frame.lender.execute_frontier(frontier)
+                        frame.lender.execute_frontier(frontier, &observers)
                     } else {
                         frame.lender.execute_fused_frontier(
                             frame.source_ordinal,
                             frontier,
                             (frame.result_mask == 1).then_some(frame.result),
+                            &observers,
                         )
                     }
                 }
