@@ -26,6 +26,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Streaming non-string lists, 2026-10-29](streaming-lists-2026-10-29.md)
+
 - [Cold map holders, 2026-10-29](cold-map-holders-2026-10-29.md)
 
 - [Scoped native transaction candidate, 2026-10-28](scoped-transaction-2026-10-28.md)

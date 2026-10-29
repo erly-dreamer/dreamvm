@@ -52,6 +52,13 @@ useful implementation. Keep the selected withdrawal path and retained failure
 controls; resume attribution of a larger shared execution boundary rather than
 tuning this shape's inline or layout policy.
 
+The [streaming ETF encoder](../perf/runs/streaming-lists-2026-10-29.md)
+removes redundant non-string list prescans through its actual producer and
+output stream. It is an intermediate trade: original ETF CPU improves while
+an independent ring repeat costs more CPU. Keep its pre-encoder parent as a
+control for the shared current-resident custody cut; a gain over this
+intermediate regression alone is not historical recovery.
+
 ## Implementation priorities
 
 Use current source and matched measurements to choose the highest-value

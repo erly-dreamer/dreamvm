@@ -34,6 +34,18 @@ twelve pairs use more CPU. The selected stopped-peer path remains; useful
 queue and accepted-publication failure controls are retained. This result does
 not change the selected standing below.
 
+## Streaming non-string lists
+
+The selected [streaming encoder](runs/streaming-lists-2026-10-29.md) removes
+redundant list-length prescans from sizing and output. Its original ETF screen
+uses 5.677% less CPU and 4.741% fewer instructions, with separated CPU ranges
+in three pairs. Ring uses more CPU in eight of nine pairs; the median change
+is +2.725% with unchanged instructions and overlapping extreme ranges. The
+initial prototype has an independent separated ring regression as well. The
+codec improvement is accepted as an intermediate trade; no net win or
+historical recovery follows. gen_server ranges overlap.
+Keep the pre-encoder parent as a control for shared-execution work.
+
 ## Cold map holders
 
 The selected [map operation holders](runs/cold-map-holders-2026-10-29.md) are
