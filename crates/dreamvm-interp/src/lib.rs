@@ -417,6 +417,9 @@ mod selected_native_run;
 #[cfg(feature = "canonical-run-jit")]
 #[doc(hidden)]
 pub use selected_native_run::{NativeCanonicalRunOutput, NativeCanonicalRunReceipt, NativeCanonicalRunScope};
+#[cfg(all(feature = "canonical-run-jit", feature = "test-observability"))]
+#[doc(hidden)]
+pub use selected_native_run::test_canonical_run_leaf_refusal;
 
 mod selected_atomic_load;
 mod selected_atomic_load_input;

@@ -16,6 +16,16 @@ impl Dispatcher<'_, '_, '_> {
     }
 }
 
+#[cfg(feature = "test-observability")]
+thread_local! {
+    static RUN_LEAF_REFUSAL: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Read the last narrow run-leaf refusal for a focused runtime control.
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub fn test_canonical_run_leaf_refusal() -> u8 { RUN_LEAF_REFUSAL.get() }
+
 /// The original terminal retained until the lexical Dispatcher loan ends.
 #[doc(hidden)]
 pub enum NativeCanonicalRunOutput {
@@ -749,6 +759,8 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
     ) -> dreamvm_native_code::CanonicalRunOutcome {
         use dreamvm_native_code::CanonicalRunOutcome as Outcome;
         use std::sync::atomic::Ordering;
+        #[cfg(feature = "test-observability")]
+        RUN_LEAF_REFUSAL.set(0);
         if self.epoch.load(Ordering::Acquire) != self.expected_epoch {
             return Outcome::Interrupt;
         }
@@ -758,6 +770,8 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
                 || receipt.instruction_steps < dispatcher.slot_steps
                 || dispatcher.process.gates.bits() != 0
             {
+                #[cfg(feature = "test-observability")]
+                RUN_LEAF_REFUSAL.set(if receipt.paid_phase != 0 { 1 } else if receipt.reductions != dispatcher.process.fcalls { 2 } else if receipt.instruction_steps < dispatcher.slot_steps { 3 } else { 4 });
                 return (Outcome::BeforeSource, None);
             }
             dispatcher.process.ip = receipt.source_ip as usize;
@@ -766,6 +780,8 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
             if dispatcher.preemptible && LatencyPolicy::ALLOW_PREEMPTION
                 && (steps >= SLOT_STEP_CAP || dreamvm_gc::young_alloc_pressure())
             {
+                #[cfg(feature = "test-observability")]
+                RUN_LEAF_REFUSAL.set(5);
                 return (Outcome::BeforeSource, None);
             }
             dispatcher.process.gates.expire_debugger_x_context();
@@ -776,6 +792,8 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
             let error = match operation(dispatcher) {
                 Ok(true) => None,
                 Ok(false) => {
+                    #[cfg(feature = "test-observability")]
+                    RUN_LEAF_REFUSAL.set(6);
                     // The fitting leaf declined before publishing its source.
                     // Replay enters original preflight with its step unpaid.
                     dispatcher.slot_steps = receipt.instruction_steps.saturating_sub(1);
