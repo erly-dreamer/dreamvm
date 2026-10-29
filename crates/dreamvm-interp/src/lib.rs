@@ -10617,6 +10617,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let completed_receive_source = match instr {
                 Instruction::LoopRec { .. } => Some((ip, true)),
                 Instruction::Timeout => Some((ip, false)),
+                // A slow construction may settle through its original
+                // resident owner, then resume this same canonical function.
+                #[cfg(feature = "canonical-run-jit")]
+                Instruction::PutList { .. } | Instruction::PutTuple { .. } => Some((ip, false)),
                 _ => None,
             };
             let outcome = self.dispatch_instr(
