@@ -175,6 +175,21 @@ pub struct PublishedStatelessBifRequest {
     pub(crate) literal_slots: Box<[usize]>,
 }
 
+impl core::fmt::Debug for PublishedStatelessBifRequest {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("PublishedStatelessBifRequest")
+            .field("generation", &self.generation)
+            .field("resume_ip", &self.resume_ip)
+            .field("target", &self.target)
+            .field("site", &self.site)
+            .field("destination", &self.destination)
+            .field("fail", &self.fail)
+            .field("tail", &self.tail)
+            .finish_non_exhaustive()
+    }
+}
+
 impl PublishedStatelessBifRequest {
     pub(crate) fn retain(request: ResidentStatelessBifRequest) -> Self {
         let ResidentStatelessBifRequest {

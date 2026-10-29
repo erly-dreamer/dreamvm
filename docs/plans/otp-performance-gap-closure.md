@@ -68,6 +68,15 @@ snapshot correction passes the focused UI suite. Its ring gain against the encod
 are local trades, not original recovery. Next shared-execution work must target
 a substantial attributed boundary rather than another field or inline change.
 
+The active instruction-result candidate uses the existing canonical outcome
+through ordinary and native producers and settlement, removing duplicate stop
+translation. Completed stateless requests carry their existing published phase
+through custody to the scheduler installer. The original invocation, retry and
+retirement owners remain. Its initial feature-composition library check passes;
+focused semantics, strict lint, independent review and matched assembly/workload
+qualification remain open. This is an unaccepted candidate, not another runtime
+authority or a measured gain.
+
 ## Implementation priorities
 
 Use current source and matched measurements to choose the highest-value

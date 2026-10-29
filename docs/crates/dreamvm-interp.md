@@ -284,6 +284,9 @@ An external stateless BIF retains its inspected target and original arguments
 through successful-return settlement. A ready return held across Service or GC
 still owns that call view; only the committed return transfers inspection back
 to the caller. Exception and inline-opcode views retain their own contracts.
+The ready invocation carries the already published request without private
+argument admission. A prepublication request retains its full admission and
+retry ownership until that admission succeeds.
 
 A local message copy settles its selected copy receipt once before the
 successful send's virtual scheduling debit. A copied extent greater than 64
