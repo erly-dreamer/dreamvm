@@ -12081,8 +12081,12 @@ fn adjacent_projection_preserves_prefix_on_later_failure_and_service() {
                 let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut ctx));
                 let mut ip = 1;
                 let mut fcalls = 23;
+                let requests = dreamvm_process::ResidentSlotRequests::new();
+                requests.request_self_signal_drain();
+                let action = requests.take_instruction_action(true, false);
+                assert_eq!(action, dreamvm_process::ResidentInstructionAction::DrainSignals);
                 assert!(matches!(dispatcher.settle_successful_instruction_action(
-                    dreamvm_process::ResidentInstructionAction::DrainSignals, &mut ip, &mut fcalls,
+                    action, &mut ip, &mut fcalls,
                 ), Err(InterpError::ResidentSignalServiceBoundary)));
                 assert_eq!((dispatcher.process.ip, dispatcher.process.fcalls), (1, 23));
             } else {
