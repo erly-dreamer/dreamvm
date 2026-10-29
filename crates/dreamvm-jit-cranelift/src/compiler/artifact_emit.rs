@@ -1107,10 +1107,16 @@ fn lower_artifact_definition(
     let standard = definition.calling_convention == ArtifactCallConvention::Standard;
 
     match &definition.recipe {
+        #[cfg(feature = "scoped-transaction-jit")]
         ArtifactEmissionRecipe::TransactionEntry { .. }
         | ArtifactEmissionRecipe::TransactionBody { .. }
-        | ArtifactEmissionRecipe::TransactionThunk { .. }
-        | ArtifactEmissionRecipe::TermEntry { .. }
+        | ArtifactEmissionRecipe::TransactionThunk { .. } => {
+            Err(ArtifactObjectError::IncompatibleRecipe {
+                definition: definition_identity,
+                reason: "selected native recipes require their sealed prepared Context and packet",
+            })
+        }
+        ArtifactEmissionRecipe::TermEntry { .. }
         | ArtifactEmissionRecipe::TermBody { .. }
         | ArtifactEmissionRecipe::TermThunk { .. }
         | ArtifactEmissionRecipe::IntegerBody { .. }

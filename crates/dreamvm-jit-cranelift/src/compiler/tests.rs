@@ -1064,10 +1064,11 @@ fn independently_enumerated_identity_dimensions(
             | ArtifactEmissionRecipe::FusedCall { members, .. }
             | ArtifactEmissionRecipe::FusedSharedBody { members }
             | ArtifactEmissionRecipe::FusedTail { members, .. } => Some(members),
+            #[cfg(feature = "scoped-transaction-jit")]
             ArtifactEmissionRecipe::TransactionEntry { .. }
             | ArtifactEmissionRecipe::TransactionBody { .. }
-            | ArtifactEmissionRecipe::TransactionThunk { .. }
-            | ArtifactEmissionRecipe::TermEntry { .. }
+            | ArtifactEmissionRecipe::TransactionThunk { .. } => None,
+            ArtifactEmissionRecipe::TermEntry { .. }
             | ArtifactEmissionRecipe::TermBody { .. }
             | ArtifactEmissionRecipe::TermThunk { .. }
             | ArtifactEmissionRecipe::IntegerEntryWrapper { .. }
@@ -3181,8 +3182,11 @@ fn complete_product_emission_consumes_every_canonical_recipe_shape() {
                 ArtifactEmissionRecipe::FusedSharedBody { .. } => "fused-body",
                 ArtifactEmissionRecipe::FusedEntryWrapper { .. } => "fused-wrapper",
                 ArtifactEmissionRecipe::FusedTail { .. } => "fused-tail",
+                #[cfg(feature = "scoped-transaction-jit")]
                 ArtifactEmissionRecipe::TransactionEntry { .. } => "transaction-entry",
+                #[cfg(feature = "scoped-transaction-jit")]
                 ArtifactEmissionRecipe::TransactionBody { .. } => "transaction-body",
+                #[cfg(feature = "scoped-transaction-jit")]
                 ArtifactEmissionRecipe::TransactionThunk { .. } => "transaction-thunk",
                 ArtifactEmissionRecipe::TermEntry { .. } => "term-entry",
                 ArtifactEmissionRecipe::TermBody { .. } => "term-body",
