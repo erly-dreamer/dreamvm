@@ -338,21 +338,24 @@ admission through the existing receiver before claiming metadata fairness.
   producer and do not close this binding-specific acceptance.
 - Qualify data-copy preparation through the selected-send transaction described
   above; physical detach work and portable OTP copy charges remain distinct.
-- Qualify the existing allocation-owned map stock and persistent-value
-  occupancy through retained sibling versions, shared-root debit and OTP heap
-  geometry. Complete magic/resource backing policy separately from admitted
-  shell charges. Atomics and both counters backends reproduce a shared-backing
-  heap-limit divergence against pinned OTP. Their current cut carries immutable
-  producer cost through birth, recovery, semantic copies and actual collection;
-  retained unread Fragments preserve their prior credit until collecting
-  movement. Native resource backing remains a separate producer contract.
+- Complete remaining persistent-value occupancy and portable map geometry
+  qualification. Retained Flat/HAMT sibling controls exercise the existing
+  allocation-owned stock through collection, literal release and unread
+  placement; they do not prove every map topology.
+- Qualify remaining unpriced magic producers and native resource backing
+  through their actual allocation and recovery contracts. The owning BIF, ETS
+  and resource scopes identify these gaps. Atomics and both counters backends
+  carry immutable producer cost through birth, recovery, semantic copies and
+  collection. Retained unread Fragments preserve their prior credit until
+  collecting movement. Shell words and physical backing remain separate.
 - Qualify the selected Young-only Minor across real Old-to-Young writers,
   literal release, binary-vheap escalation and runtime consumer boundaries.
   Preserve the exact generic attribution fallback for arbitrary roots.
 
 Ordinary occupancy includes the admitted direct and cold shell families.
-Sharing-aware map stock is implemented; its complete retained-version consumer
-qualification and magic/resource backing accounting remain open.
+Sharing-aware map stock and its retained-sibling consumers use the existing
+allocation authority. Remaining magic/resource producer pricing and broader
+geometry qualification stay explicit.
 Exclusive-unread accounting still depends on graph reachability and cannot be
 replaced by message receipts. The ordinary Minor stops at qualified Old coordinates; arbitrary exact attribution
 can still trace Old graphs. Continue qualifying strong Old retention, legal

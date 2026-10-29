@@ -686,7 +686,10 @@ canonical Flat key tuples, shared BinRefs and HAMT allocation identities decide
 sharing; equal values alone do not. Direct resident HAMTs use their checked
 allocation locations, so path-copied nodes shared by two roots count once.
 Private nodes borrowed from a literal area are validated at their bound offset
-and excluded with the rest of that area. External copied fun shells retain their
+and excluded with the rest of that area. Retained Flat and HAMT sibling controls
+check committed stock against the independent census through Minor and Full;
+real runtime consumers preserve sibling leaves across literal release and
+unread placement. External copied fun shells retain their
 physical identity and two-word cost. Resource and magic shells count separately
 from their payload allocation.
 
