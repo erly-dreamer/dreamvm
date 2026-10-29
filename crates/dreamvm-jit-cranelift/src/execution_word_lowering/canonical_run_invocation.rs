@@ -346,7 +346,10 @@ unsafe fn with_leaf(
         let (observed_plan, observed_depth) =
             (scope.slots.plan_fingerprint(scope.active_slot), scope.depth);
         #[cfg(test)]
-        let semantic = scope.slots.is_semantic_source(scope.active_slot, ordinal);
+        let (semantic, before_steps) = (
+            scope.slots.is_semantic_source(scope.active_slot, ordinal),
+            receipt.instruction_steps,
+        );
         let status = operation(scope, &mut receipt, run);
         run.source_ordinal = receipt.source_ordinal;
         run.source_ip = receipt.source_ip;
@@ -374,7 +377,7 @@ unsafe fn with_leaf(
             run.allocation_pressure != 0,
             reason,
             status,
-            semantic,
+            semantic && receipt.instruction_steps > before_steps,
         );
         status
     }));
