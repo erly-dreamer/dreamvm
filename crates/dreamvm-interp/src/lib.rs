@@ -20880,6 +20880,28 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         step
     }
 
+    /// Commit the original resolved tail entry after the dispatch chain falls through.
+    fn commit_resolved_user_module_tail_with_nomination(
+        &mut self,
+        target_owner: ExecutionModuleOwner,
+        entry_ip: usize,
+        arity: u32,
+        nominate_native: bool,
+    ) -> Result<DispatchStep, InterpError> {
+        let return_trace_mark = self.selected_call_trace_preflight(
+            &target_owner.dispatch_borrow(), entry_ip, true,
+        )?;
+        drop(self.process.commit_native_external_caller(
+            self.cur_module.owner(), self.process.ip, true,
+        ));
+        self.enter_tail_module(target_owner);
+        self.push_tail_trace_return_frame(return_trace_mark);
+        self.process.ip = entry_ip;
+        self.finish_resolved_beam_entry_with_nomination(
+            arity, entry_ip, Some(NativeLocalCallKind::Only), nominate_native,
+        )
+    }
+
     /// CallExtOnly user-module / autoload tail (Fallback 3, tail-call variant),
     /// reached when [`Self::dispatch_resolved_mfa`] returns `FallThrough`.
     ///
@@ -20952,30 +20974,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 // unconditionally (OTP beam_bp.c model);
                 // call_time/call_memory and emit gated on TRACE_CALLS.
 
-                let return_trace_mark = self.selected_call_trace_preflight(
-                    &target_owner.dispatch_borrow(),
-                    entry_ip,
-                    true,
-                )?;
-                // Tail call: swap modules without pushing a frame. Repair the
-                // active return boundary before the optional tail-trace frame
-                // is pushed. The existing stack may already end in a trace
-                // sentinel, so the shared helper searches past that transparent
-                // frame while still stopping at an apply-fun owner boundary.
-                drop(self.process.commit_native_external_caller(
-                    self.cur_module.owner(),
-                    self.process.ip,
-                    true,
-                ));
-                self.enter_tail_module(target_owner);
-                self.push_tail_trace_return_frame(return_trace_mark);
-                self.process.ip = entry_ip;
-                // The original caller boundary and exact callee owner are
-                // committed before the selected consumer borrows this entry.
-                return self.finish_resolved_beam_entry(
-                    dest_arity,
-                    entry_ip,
-                    Some(NativeLocalCallKind::Only),
+                return self.commit_resolved_user_module_tail_with_nomination(
+                    target_owner, entry_ip, dest_arity, true,
                 );
             } else {
                 false

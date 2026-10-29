@@ -411,6 +411,7 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
         receipt: &mut NativeCanonicalRunReceipt,
         coordinate: u32,
         arity: u32,
+        tail: bool,
         observers_current: impl FnOnce() -> bool,
         bind: impl FnOnce(
             &CallableGenerationLease,
@@ -427,19 +428,18 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
         let result = self.with_dispatcher(|dispatcher| {
             let owner = dispatcher.cur_module.owner().dispatch_borrow();
             let ip = dispatcher.process.ip;
-            let Some(
-                instruction @ Instruction::CallExt {
-                    arity: original_arity,
-                    dest,
-                },
-            ) = owner.module().instructions.get(ip)
-            else {
+            let Some(instruction) = owner.module().instructions.get(ip) else {
                 return (Outcome::BeforeSource, None, None);
+            };
+            let (original_arity, dest) = match instruction {
+                Instruction::CallExt { arity, dest } if !tail => (arity, dest),
+                Instruction::CallExtOnly { arity, dest } if tail => (arity, dest),
+                _ => return (Outcome::BeforeSource, None, None),
             };
             if *original_arity != arity
                 || dest.arity != arity
                 || dispatcher.process.gates.bits() != 0
-                || dispatcher.process.try_reserve_return_frames(1).is_err()
+                || (!tail && dispatcher.process.try_reserve_return_frames(1).is_err())
             {
                 return (Outcome::BeforeSource, None, None);
             }
@@ -524,7 +524,7 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
                 target_module.atom(),
                 target_function.atom(),
                 arity,
-                DispatchSite::CallExt,
+                if tail { DispatchSite::CallExtOnly } else { DispatchSite::CallExt },
                 MfaDispatchHints {
                     static_bif: dest.bif_ref(),
                     process_bif: dest.process_bif_index(),
@@ -534,14 +534,11 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
             let (step, entered) = match outcome {
                 MfaDispatchOutcome::Handled(step) => (step, false),
                 MfaDispatchOutcome::FallThrough => (
-                    dispatcher.commit_resolved_user_module_call_with_nomination(
-                        target_owner,
-                        entry_ip,
-                        arity,
-                        None,
-                        None,
-                        false,
-                    ),
+                    if tail {
+                        dispatcher.commit_resolved_user_module_tail_with_nomination(target_owner, entry_ip, arity, false)
+                    } else {
+                        dispatcher.commit_resolved_user_module_call_with_nomination(target_owner, entry_ip, arity, None, None, false)
+                    },
                     true,
                 ),
             };
@@ -568,7 +565,7 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
                                     == target_identity;
                             (
                                 if matching {
-                                    Outcome::CallReady
+                                    if tail { Outcome::TailReady } else { Outcome::CallReady }
                                 } else {
                                     Outcome::Handoff
                                 },
@@ -1796,6 +1793,23 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
         })
     }
 
+    /// Select the original tuple-arity table edge through its canonical operation.
+    #[doc(hidden)]
+    pub fn select_tuple_arity(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, coordinate: u32, predicate: &mut u32) -> dreamvm_native_code::CanonicalRunOutcome {
+        if coordinate != receipt.source_ip { return dreamvm_native_code::CanonicalRunOutcome::ProtocolError; }
+        self.zero_cost_action(receipt, |dispatcher| {
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            let Some(Instruction::SelectTupleArity { fail, cases, .. }) = owner.module().instructions.get(coordinate as usize) else { return Ok(false); };
+            let step = dispatcher.op_select_tuple_arity(&Operand::Register(source), fail, cases, owner.module()).map_err(DispatchStop::Error)?;
+            Dispatcher::continue_or_stop(step)?;
+            let selected = dispatcher.process.ip;
+            *predicate = cases.iter().enumerate().find_map(|(index, (_, label))| {
+                (resolve_label(owner.module(), *label).ok() == Some(selected)).then(|| u32::try_from(index).ok()).flatten()
+            }).unwrap_or(u32::MAX);
+            Ok(true)
+        })
+    }
+
     /// Inspect the original receive cursor and publish its actual candidate.
     #[doc(hidden)]
     pub fn loop_rec(
@@ -1846,6 +1860,45 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
                 .map_err(DispatchStop::Error)
                 .and_then(Dispatcher::continue_or_stop)
                 .map(|()| true)
+        })
+    }
+
+    /// Execute the original timeout receive operation and publish its chosen edge.
+    #[doc(hidden)]
+    pub fn wait_timeout(&mut self, receipt: &mut NativeCanonicalRunReceipt, start: u32, coordinate: u32, predicate: &mut bool) -> dreamvm_native_code::CanonicalRunOutcome {
+        if coordinate != receipt.source_ip { return dreamvm_native_code::CanonicalRunOutcome::ProtocolError; }
+        self.zero_cost_action(receipt, |dispatcher| {
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            let Some(Instruction::WaitTimeout { start: original, timeout }) = owner.module().instructions.get(coordinate as usize) else { return Ok(false); };
+            if original.0 != start { return Ok(false); }
+            let target = resolve_label(owner.module(), *original).map_err(DispatchStop::Error)?;
+            let step = dispatcher.op_wait_timeout(original, timeout, owner.module()).map_err(DispatchStop::Error)?;
+            Dispatcher::continue_or_stop(step)?;
+            *predicate = dispatcher.process.ip == target;
+            Ok(true)
+        })
+    }
+
+    /// Run the source-qualified erlang:self/0 process BIF through its original owner.
+    #[doc(hidden)]
+    pub fn self_bif(&mut self, receipt: &mut NativeCanonicalRunReceipt, coordinate: u32, destination: Register) -> dreamvm_native_code::CanonicalRunOutcome {
+        if coordinate != receipt.source_ip { return dreamvm_native_code::CanonicalRunOutcome::ProtocolError; }
+        self.zero_cost_action(receipt, |dispatcher| {
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            let Some(Instruction::Bif0 { dest, dst }) = owner.module().instructions.get(coordinate as usize) else { return Ok(false); };
+            if *dst != destination || dest.arity != 0 || dest.bif_ref().is_some()
+                || owner.atom(dest.module).atom().as_str() != "erlang"
+                || owner.atom(dest.function).atom().as_str() != "self" { return Ok(false); }
+            let Some(context) = dispatcher.proc_ctx.as_deref() else { return Ok(false); };
+            let index = dest.process_bif_index().map(|index| index as usize)
+                .or_else(|| context.process_bif_table.lookup("erlang", "self", 0));
+            let Some(index) = index else { return Ok(false); };
+            let Some(entry) = context.process_bif_table.entry_view(index) else { return Ok(false); };
+            if entry.module != "erlang" || entry.function != "self" || entry.arity != 0 { return Ok(false); }
+            let Some(bif) = context.process_bif_table.selected_index(index) else { return Ok(false); };
+            dispatcher.dispatch_direct_process_bif_x_prefix(
+                bif, ResidentStatelessBifSite::Bif, destination, Label::NO_FAIL, false, owner, 0, None,
+            ).map_err(DispatchStop::Error).and_then(Dispatcher::continue_or_stop).map(|()| true)
         })
     }
 
