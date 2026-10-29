@@ -759,8 +759,12 @@ impl PersistentArtifactKey {
         out.u8(self.dimensions.product.artifact_discriminant());
         match self.inputs {
             PersistentProductInputs::ScopedTermControl { plan, layout }
-            | PersistentProductInputs::ScopedTransaction { plan, layout }
-            | PersistentProductInputs::CanonicalRun { plan, layout } => {
+            | PersistentProductInputs::ScopedTransaction { plan, layout } => {
+                out.fixed(plan.as_bytes());
+                out.fixed(layout.as_bytes());
+            }
+            PersistentProductInputs::CanonicalRun { plan, layout } => {
+                out.fixed(b"DREAM-ABI-3.6\0");
                 out.fixed(plan.as_bytes());
                 out.fixed(layout.as_bytes());
             }
@@ -885,10 +889,15 @@ impl PersistentArtifactKey {
                     layout: Fingerprint::new(decoder.array()?),
                 }
             }
-            NativeExecutionProduct::CanonicalRunAbi36 => PersistentProductInputs::CanonicalRun {
-                plan: Fingerprint::new(decoder.array()?),
-                layout: Fingerprint::new(decoder.array()?),
-            },
+            NativeExecutionProduct::CanonicalRunAbi36 => {
+                if decoder.take(b"DREAM-ABI-3.6\0".len())? != b"DREAM-ABI-3.6\0" {
+                    return Err(ArtifactKeyDecodeError::InvalidMagic);
+                }
+                PersistentProductInputs::CanonicalRun {
+                    plan: Fingerprint::new(decoder.array()?),
+                    layout: Fingerprint::new(decoder.array()?),
+                }
+            }
             NativeExecutionProduct::LegacyOwningAbi12 => PersistentProductInputs::Legacy,
             NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
                 PersistentProductInputs::ExecutionWordInteger {
@@ -1435,6 +1444,30 @@ mod tests {
             invalid[42] = retired;
             assert!(PersistentArtifactKey::decode_canonical(&invalid).is_err());
         }
+    }
+
+    #[test]
+    fn canonical_run_key_rejects_transaction_retagging() {
+        let mut dimensions = dimensions(false);
+        dimensions.product = NativeExecutionProduct::CanonicalRunAbi36;
+        let plan = Fingerprint::new([0x31; 32]);
+        let layout = Fingerprint::new([0x32; 32]);
+        let key = PersistentArtifactKey::try_new_canonical_run(
+            fixture_source(), dimensions.clone(), plan, layout,
+        ).unwrap();
+        let bytes = key.canonical_bytes();
+        assert_eq!(bytes[42], 12);
+        assert_eq!(PersistentArtifactKey::decode_canonical(&bytes), Ok(key));
+        let mut retagged = bytes;
+        retagged[42] = 11;
+        assert!(PersistentArtifactKey::decode_canonical(&retagged).is_err());
+        dimensions.product = NativeExecutionProduct::ScopedTransactionAbi35;
+        let old = PersistentArtifactKey::try_new_scoped_transaction(
+            fixture_source(), dimensions, plan, layout,
+        ).unwrap();
+        let mut retagged = old.canonical_bytes();
+        retagged[42] = 12;
+        assert!(PersistentArtifactKey::decode_canonical(&retagged).is_err());
     }
 
     #[test]
