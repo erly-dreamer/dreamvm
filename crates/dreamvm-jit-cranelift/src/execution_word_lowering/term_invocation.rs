@@ -477,6 +477,17 @@ extern "C" fn transaction_operation<'outer, 'scope, 'dispatch, 'ctx, 'term_scope
                 frame.lender.current_ordinal(),
             ),
         };
+        // A fused operation returns Completed or Handoff only after its
+        // selected frontier runs and the original outcome is settled.
+        #[cfg(test)]
+        if phase == Phase::ExecuteFrontier
+            && matches!(status, ResultCode::Completed | ResultCode::Handoff)
+        {
+            transaction_observation::completed_frontier(
+                code.plan.fingerprint(),
+                code.plan.sites()[frontier as usize].kind,
+            );
+        }
         #[cfg(test)]
         if status == ResultCode::Pending {
             transaction_observation::panic_after_pending(code.plan.fingerprint(), frontier);
@@ -660,6 +671,8 @@ pub(crate) mod transaction_observation {
         pub(crate) preparations: u64,
         pub(crate) publications: u64,
         pub(crate) frontiers: u64,
+        pub(crate) returns: u64,
+        pub(crate) removed_messages: u64,
         pub(crate) scalar_publications: u64,
         pub(crate) interrupts: u64,
         pub(crate) max_steps: u32,
@@ -833,6 +846,23 @@ pub(crate) mod transaction_observation {
     }
     pub(super) fn entry(plan: &[u8; 32]) {
         COUNTS.with(|counts| counts.borrow_mut().entry(*plan).or_default().entries += 1);
+    }
+    pub(super) fn completed_frontier(
+        plan: &[u8; 32],
+        kind: dreamvm_native_statepoint::TransactionSiteKind,
+    ) {
+        use dreamvm_native_statepoint::{TransactionFrontier as Frontier, TransactionSiteKind};
+        COUNTS.with(|counts| {
+            let mut counts = counts.borrow_mut();
+            let counts = counts.entry(*plan).or_default();
+            match kind {
+                TransactionSiteKind::Frontier(Frontier::Return) => counts.returns += 1,
+                TransactionSiteKind::Frontier(Frontier::RemoveMessage) => {
+                    counts.removed_messages += 1
+                }
+                _ => {}
+            }
+        });
     }
     pub(super) fn scalar_publication(plan: &[u8; 32]) {
         COUNTS.with(|counts| {

@@ -6592,6 +6592,8 @@ mod tests {
     #[cfg(feature = "scoped-term-control-jit")]
     #[test]
     fn real_gen_server_transaction_returns_after_native_effects() {
+        #[cfg(feature = "scoped-transaction-jit")]
+        use crate::execution_word_lowering::term_invocation::transaction_observation;
         use linked_rustler_consumer as _;
 
         struct TransactionFactory {
@@ -6690,6 +6692,13 @@ mod tests {
                 BeamSourceIdentity::RawBeam(source) => source,
                 _ => panic!("real source"),
             };
+            #[cfg(feature = "scoped-transaction-jit")]
+            let callback_plan = (native && (ordinary || cold_reentry)).then(|| {
+                transaction_observation::clear();
+                *dreamvm_native_statepoint::prepare_transaction_plan(&module, head)
+                    .expect("real callback transaction plan")
+                    .fingerprint()
+            });
             let refused_source = refused.then(|| {
                 let plan = dreamvm_native_statepoint::prepare_term_control_plan(&module, head)
                     .expect("real callback plan");
@@ -6909,6 +6918,25 @@ mod tests {
                 // its ordinary interpreter suffix can complete.
                 assert_eq!(calls.term_calls, 0, "{function_name}: interpreter route");
                 continue;
+            }
+            #[cfg(feature = "scoped-transaction-jit")]
+            if let Some(plan) = callback_plan {
+                let counts = transaction_observation::snapshot();
+                let callback = counts.get(&plan).copied().unwrap_or_default();
+                // Transaction control can take over individual operations
+                // while the rest of this callback runs through other paths.
+                // Check a completed callback effect for the transaction
+                // workload and a completed return for the retained counter.
+                let completed = if retained {
+                    callback.returns > 0
+                } else if cold_reentry {
+                    callback.returns > 0 && callback.removed_messages > 0
+                } else {
+                    callback.removed_messages > 0
+                };
+                if completed {
+                    continue;
+                }
             }
             assert!(
                 calls.term_calls > 0,
