@@ -5503,7 +5503,7 @@ fn get_map_elements_rejects_a_stale_current_y_destination_before_result_publish(
 
 #[cfg(target_pointer_width = "64")]
 #[test]
-fn retained_map_query_selection_survives_custody_rollback_and_collection() {
+fn map_query_roots_collect_then_selection_survives_custody_rollback() {
     exercise_retained_map_query_selection(false);
 }
 
