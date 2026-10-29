@@ -540,7 +540,9 @@ in the runtime. The candidate is not forwarded through the public facade.
 Real workload controls cover the client, server, callback, reply reference guard,
 and naturally admitted ring loop, together with receive, pending-effect, and
 collection continuations. The candidate remains subject to release performance
-and full product qualification.
+and full product qualification. The interpreter's direct adjacent tuple
+projection experiment advances only to a source-derived complete terminal;
+the compiled helper protocol is included in the provider layout commitment.
 `unsafe-jit` remains inspection forwarding and supplies no generated execution
 entry. No feature permits raw owner reconstruction or parallel BEAM semantics.
 

@@ -1186,6 +1186,8 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             self.dispatcher.process.fcalls = fcalls;
             let walked = adjacent_tuple_projection::walk(
                 self.dispatcher.process, ctx, owner, ip, steps, self.dispatcher.preemptible,
+                #[cfg(feature = "test-observability")]
+                true,
                 |process, next_ip| {
                     let Some(delta) = next_ip.checked_sub(start_ip).and_then(|n| u32::try_from(n).ok()) else { return false };
                     let Some(next) = ordinal.checked_add(delta) else { return false };
@@ -1457,8 +1459,11 @@ type OperationFn =
 /// Original invocation observer values used between adjacent fields.
 #[doc(hidden)]
 pub struct NativeTransactionObservers<'a> {
+    /// The live trace-generation authority for this invocation.
     pub trace_generation: &'a std::sync::atomic::AtomicU64,
+    /// The generation captured at invocation admission.
     pub expected_trace_generation: u64,
+    /// The live debugger attachment gate.
     pub debugger_attached: &'a std::sync::atomic::AtomicBool,
 }
 

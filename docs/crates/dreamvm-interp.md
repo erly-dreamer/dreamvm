@@ -250,6 +250,12 @@ A pending operation or collection ends the loan; completion and fresh entry
 must qualify the original source and unpaid state. This experiment remains
 default off while the complete consumer and its controls are qualified.
 
+The direct default-off `adjacent-tuple-projection` experiment shares a checked
+tuple loan between consecutive same-root projections in ordinary and scoped
+transaction execution. Each source retains its own destination reservation,
+preflight and postlude, and a stop preserves the completed prefix. Literal
+projection continues through the original scheduler request.
+
 Pressure, instruction-cap and heap-reservation stops return instruction Service
 without authoring a call checkpoint. After GC spends an allowance, ordinary
 bytecode still performs zero-cost preparation and reaches its real call or

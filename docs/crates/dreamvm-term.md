@@ -40,7 +40,9 @@ mutation, collection or resident handoff.
 under the same immutable source, so related field projections reuse that
 checked tuple without turning each child into a cached root. `tuple_arity` and
 `with_tuple_element` remain the single-query conveniences over this scoped
-view.
+view. Checked child publication on the tuple view uses the same locus and
+backing validation as the single-field projection, and leaves its output
+unchanged on rejection.
 
 `RegionSetSegment` and callback-scoped read loans may reuse qualified geometry
 and an immutable source within one exclusive scope. Mutation invalidates that

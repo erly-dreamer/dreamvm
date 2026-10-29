@@ -419,6 +419,12 @@ pub use selected_native_transaction::{
 #[cfg(feature = "adjacent-tuple-projection")]
 mod adjacent_tuple_projection;
 
+#[cfg(feature = "test-observability")]
+mod adjacent_projection_observation;
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub use adjacent_projection_observation::{adjacent_projection_counts, observe_adjacent_projection};
+
 mod selected_atomic_load;
 mod selected_atomic_load_input;
 mod selected_process_flag;
@@ -10610,6 +10616,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 self.process.fcalls = fcalls;
                 let walked = adjacent_tuple_projection::walk(
                     self.process, ctx, &module_arc, ip, steps, self.preemptible,
+                    #[cfg(feature = "test-observability")]
+                    false,
                     |_, _| true,
                 );
                 match walked {

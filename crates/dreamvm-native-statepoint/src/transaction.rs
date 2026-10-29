@@ -407,6 +407,9 @@ impl TransactionPlan {
     /// field still requires its original runtime qualification and accounting.
     pub fn adjacent_tuple_projection_terminal(&self, start: u32) -> Option<u32> {
         use dreamvm_ir::ControlFlowEdgeKind;
+        // The emitter queries each source. Bound the repeated scan without
+        // retaining another span directory or accepting a partial terminal.
+        const MAX_PROJECTION_SCAN: u32 = 64;
         let first = self.sites.get(start as usize)?;
         if first.kind != TransactionSiteKind::Frontier(TransactionFrontier::GetTupleElement) {
             return None;
@@ -447,6 +450,9 @@ impl TransactionPlan {
                 || next_node.term_uses() != [*root]
             {
                 return (fields >= 2).then_some(next);
+            }
+            if fields >= MAX_PROJECTION_SCAN {
+                return None;
             }
             current = next;
         }
@@ -1250,6 +1256,21 @@ mod tests {
             &[],
             false,
         );
+    }
+
+    #[test]
+    fn real_server_adjacent_projection_terminals_follow_original_sources() {
+        let module = lower_fixture("otp/gen_server");
+        for (name, arity, expected) in [("decode_msg", 6, 3), ("handle_msg", 3, 2)] {
+            let function = module.functions.iter().find(|function| {
+                function.arity == arity && module.atom(function.name).unwrap().as_str() == name
+            }).unwrap();
+            let plan = prepare_transaction_plan(&module, function).unwrap();
+            assert!(plan.sites().iter().enumerate().any(|(ordinal, _)| {
+                plan.adjacent_tuple_projection_terminal(ordinal as u32)
+                    .is_some_and(|end| end - ordinal as u32 == expected)
+            }), "{name}/{arity} retains its real adjacent {expected}-field projection");
+        }
     }
 
     #[test]

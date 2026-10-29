@@ -20,6 +20,7 @@ pub(super) fn walk(
     start: usize,
     mut steps: u32,
     preemptible: bool,
+    #[cfg(feature = "test-observability")] native: bool,
     mut qualify_next: impl FnMut(&ProcessImpl, usize) -> bool,
 ) -> ProjectionWalk {
     let Some(Instruction::GetTupleElement { src: Operand::Register(root), dst, .. }) =
@@ -32,6 +33,8 @@ pub(super) fn walk(
         return ProjectionWalk::Declined;
     }
     let root = *root;
+    #[cfg(feature = "test-observability")]
+    let watched = super::adjacent_projection_observation::matches(module.semantic_identity(), start);
     let first_destination = match process.reserve_operand_destination(*dst) {
         Ok(destination) => destination,
         Err(error) => return ProjectionWalk::Error { ip: start, steps, error },
@@ -93,6 +96,8 @@ pub(super) fn walk(
                     prepared_destination: destination,
                     _thread_bound: core::marker::PhantomData,
                 }, output);
+                #[cfg(feature = "test-observability")]
+                super::adjacent_projection_observation::field(watched, native);
                 let action = resident_ops.take_instruction_action(preemptible);
                 if action != ResidentInstructionAction::Continue {
                     return ProjectionWalk::Action { ip: next, steps, action };
@@ -103,6 +108,14 @@ pub(super) fn walk(
                 let Some(Instruction::GetTupleElement { src: Operand::Register(next_root), .. }) = module.instructions.get(next) else {
                     return ProjectionWalk::Continue { ip: next, steps };
                 };
+                #[cfg(feature = "test-observability")]
+                if super::adjacent_projection_observation::stop_after_field(watched, native) {
+                    return ProjectionWalk::Continue { ip: next, steps };
+                }
+                #[cfg(feature = "test-observability")]
+                if dispatch_observation::all_slow() {
+                    return ProjectionWalk::Continue { ip: next, steps };
+                }
                 if *next_root != root || process.gates.bits() != 0 || !qualify_next(process, next)
                     || (preemptible && LatencyPolicy::ALLOW_PREEMPTION
                         && (steps.saturating_add(1) >= SLOT_STEP_CAP || dreamvm_gc::young_alloc_pressure()))
@@ -125,5 +138,10 @@ pub(super) fn walk(
     if read.is_err() {
         return ProjectionWalk::Error { ip: start, steps, error: InterpError::MalformedLexicalOperand };
     }
-    result.expect("the original tuple read invokes its callback once")
+    let result = result.expect("the original tuple read invokes its callback once");
+    #[cfg(feature = "test-observability")]
+    if let ProjectionWalk::Continue { ip, .. } = &result {
+        super::adjacent_projection_observation::terminal(watched, native, *ip);
+    }
+    result
 }
