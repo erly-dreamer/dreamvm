@@ -65,18 +65,24 @@ pub(crate) fn lower_canonical_run(
             builder.ins().return_(&[outcome]);
             continue;
         }
-        if let CanonicalRunOperation::LocalCall { label, arity } = source.operation {
+        let call = match source.operation {
+            CanonicalRunOperation::LocalCall { label, arity } => Some((offset_of!(CanonicalRunHelpers, local_call_prepare), label, arity)),
+            CanonicalRunOperation::ExternalCall { coordinate, arity } => Some((offset_of!(CanonicalRunHelpers, external_call_prepare), coordinate, arity)),
+            CanonicalRunOperation::FunCall { register, arity } => Some((offset_of!(CanonicalRunHelpers, fun_call_prepare), register, arity)),
+            _ => None,
+        };
+        if let Some((helper_offset, target, arity)) = call {
             if let Some(next) = source.successor.and_then(|next| blocks.get(next as usize).copied()) {
                 let helper = builder.ins().load(I64, MemFlagsData::new(), run,
-                    (offset_of!(CanonicalRunPrefix, helpers) + offset_of!(CanonicalRunHelpers, local_call_prepare)) as i32);
+                    (offset_of!(CanonicalRunPrefix, helpers) + helper_offset) as i32);
                 let mut sig = object.make_signature();
                 sig.call_conv = CallConv::SystemV;
                 sig.params.extend([AbiParam::new(I64), AbiParam::new(I64), AbiParam::new(I32), AbiParam::new(I32), AbiParam::new(I32)]);
                 sig.returns.push(AbiParam::new(I32));
                 let sig = builder.import_signature(sig);
-                let label = builder.ins().iconst(I32, i64::from(label));
+                let target = builder.ins().iconst(I32, i64::from(target));
                 let arity = builder.ins().iconst(I32, i64::from(arity));
-                let prepare = builder.ins().call_indirect(sig, helper, &[run, code, ordinal, label, arity]);
+                let prepare = builder.ins().call_indirect(sig, helper, &[run, code, ordinal, target, arity]);
                 let outcome = builder.inst_results(prepare)[0];
                 let ready = builder.ins().icmp_imm(IntCC::Equal, outcome, CanonicalRunOutcome::CallReady as i64);
                 let call_child = builder.create_block();
@@ -105,6 +111,8 @@ pub(crate) fn lower_canonical_run(
             }
         }
         let selected_leaf = match source.operation {
+            CanonicalRunOperation::TaggedTuple { source, arity, tag_coordinate } => Some((offset_of!(CanonicalRunHelpers, tagged_tuple), vec![u64::from(source), u64::from(arity), u64::from(tag_coordinate)], false)),
+            CanonicalRunOperation::PutTuple { destination, operand_coordinate } => Some((offset_of!(CanonicalRunHelpers, put_tuple), vec![u64::from(destination), u64::from(operand_coordinate)], false)),
             CanonicalRunOperation::Label => Some((offset_of!(CanonicalRunHelpers, label), vec![], false)),
             CanonicalRunOperation::Line => Some((offset_of!(CanonicalRunHelpers, line), vec![], false)),
             CanonicalRunOperation::Allocate { slots, live } => Some((offset_of!(CanonicalRunHelpers, allocate), vec![u64::from(slots), u64::from(live)], false)),
@@ -122,7 +130,9 @@ pub(crate) fn lower_canonical_run(
             _ => None,
         };
         let successor = source.successor.and_then(|next| blocks.get(next as usize).copied());
-        if let Some((offset, operands, mask)) = selected_leaf.filter(|_| source.debit == 0 && successor.is_some()) {
+        let failure = source.failure.and_then(|next| blocks.get(next as usize).copied());
+        let branch_valid = !matches!(source.operation, CanonicalRunOperation::TaggedTuple { .. }) || failure.is_some();
+        if let Some((offset, operands, mask)) = selected_leaf.filter(|_| source.debit == 0 && successor.is_some() && branch_valid) {
             let pointer_offset = offset_of!(CanonicalRunPrefix, helpers) + offset;
             let helper = builder.ins().load(I64, MemFlagsData::new(), run, pointer_offset as i32);
             let mut signature = object.make_signature();
@@ -140,9 +150,18 @@ pub(crate) fn lower_canonical_run(
             let outcome = builder.inst_results(call)[0];
             let completed = builder.ins().icmp_imm(IntCC::Equal, outcome, CanonicalRunOutcome::Continue as i64);
             let escaped = builder.create_block();
-            builder.ins().brif(completed, successor.expect("checked above"), &[], escaped, &[]);
+            let success = builder.create_block();
+            builder.ins().brif(completed, success, &[], escaped, &[]);
             builder.switch_to_block(escaped);
             builder.ins().return_(&[outcome]);
+            builder.switch_to_block(success);
+            if matches!(source.operation, CanonicalRunOperation::TaggedTuple { .. }) {
+                let predicate = builder.ins().load(I32, MemFlagsData::new(), run, offset_of!(CanonicalRunPrefix, predicate) as i32);
+                let pass = builder.ins().icmp_imm(IntCC::NotEqual, predicate, 0);
+                builder.ins().brif(pass, successor.expect("checked above"), &[], failure.expect("checked above"), &[]);
+            } else {
+                builder.ins().jump(successor.expect("checked above"), &[]);
+            }
         } else {
             let outcome = builder.ins().iconst(I32, CanonicalRunOutcome::BeforeSource as i64);
             builder.ins().return_(&[outcome]);

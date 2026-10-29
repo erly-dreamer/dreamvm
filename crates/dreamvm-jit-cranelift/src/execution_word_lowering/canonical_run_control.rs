@@ -14,6 +14,8 @@ use dreamvm_native_statepoint::{TransactionPlan, TransactionPlanRejection};
 pub(crate) enum CanonicalRunOperation {
     Label,
     Line,
+    TaggedTuple { source: u32, arity: u32, tag_coordinate: u32 },
+    PutTuple { destination: u32, operand_coordinate: u32 },
     Move { source: u32, destination: u32 },
     Swap { left: u32, right: u32 },
     TupleElement { source: u32, index: u32, destination: u32 },
@@ -27,6 +29,8 @@ pub(crate) enum CanonicalRunOperation {
     TryBegin { y: u32, handler: u32 },
     TryEnd { y: u32 },
     LocalCall { label: u32, arity: u32 },
+    ExternalCall { coordinate: u32, arity: u32 },
+    FunCall { register: u32, arity: u32 },
     Return,
     BeforeSource,
 }
@@ -38,6 +42,7 @@ pub(crate) struct CanonicalRunSource {
     pub(crate) debit: u32,
     pub(crate) operation: CanonicalRunOperation,
     pub(crate) successor: Option<u32>,
+    pub(crate) failure: Option<u32>,
 }
 
 fn register(reg: Register) -> u32 {
@@ -70,6 +75,8 @@ pub(crate) fn canonical_run_sources(
             match instruction {
                 Instruction::Label { .. } => Some(CanonicalRunOperation::Label),
                 Instruction::Line { .. } => Some(CanonicalRunOperation::Line),
+                Instruction::IsTaggedTuple { src, arity, .. } => register_operand(src).map(|source| CanonicalRunOperation::TaggedTuple { source, arity: *arity, tag_coordinate: ip }),
+                Instruction::PutTuple { dst, .. } => Some(CanonicalRunOperation::PutTuple { destination: register(*dst), operand_coordinate: ip }),
                 Instruction::Move { src, dst } => register_operand(src)
                     .map(|source| CanonicalRunOperation::Move { source, destination: register(*dst) }),
                 Instruction::Swap { a, b } => Some(CanonicalRunOperation::Swap { left: register(*a), right: register(*b) }),
@@ -87,6 +94,8 @@ pub(crate) fn canonical_run_sources(
                 Instruction::Try { y, fail } => Some(CanonicalRunOperation::TryBegin { y: u32::from(*y), handler: fail.0 }),
                 Instruction::TryEnd { y } => Some(CanonicalRunOperation::TryEnd { y: u32::from(*y) }),
                 Instruction::Call { arity, label } => Some(CanonicalRunOperation::LocalCall { label: label.0, arity: *arity }),
+                Instruction::CallExt { arity, .. } => Some(CanonicalRunOperation::ExternalCall { coordinate: ip, arity: *arity }),
+                Instruction::CallFun2 { arity, fun_reg } => Some(CanonicalRunOperation::FunCall { register: register(*fun_reg), arity: *arity }),
                 Instruction::Return => Some(CanonicalRunOperation::Return),
                 _ => None,
             }
@@ -96,7 +105,10 @@ pub(crate) fn canonical_run_sources(
         let successor = plan.successors(ordinal)
             .find(|edge| matches!(edge.action.kind, ControlFlowEdgeKind::FallThrough | ControlFlowEdgeKind::CallReturn { .. }))
             .and_then(|edge| edge.ordinal);
-        sources.push(CanonicalRunSource { ordinal, ip, debit: StandardCost::cost(instruction), operation, successor });
+        let failure = plan.successors(ordinal)
+            .find(|edge| matches!(edge.action.kind, ControlFlowEdgeKind::BranchFailure))
+            .and_then(|edge| edge.ordinal);
+        sources.push(CanonicalRunSource { ordinal, ip, debit: StandardCost::cost(instruction), operation, successor, failure });
     }
     Ok(sources)
 }
