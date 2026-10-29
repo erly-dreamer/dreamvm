@@ -590,6 +590,69 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
         })
     }
 
+    /// Execute an exact equality guard using its source-bound operands.
+    #[doc(hidden)]
+    pub fn is_eq_exact(&mut self, receipt: &mut NativeCanonicalRunReceipt, left: Option<Register>, right: Option<Register>, predicate: &mut bool)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        self.zero_cost_action(receipt, |dispatcher| {
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            let ip = dispatcher.process.ip;
+            let Some(Instruction::IsEqExact { fail, a, b }) = owner.module().instructions.get(ip) else { return Ok(false) };
+            let left = left.map(Operand::Register);
+            let right = right.map(Operand::Register);
+            let passed = dispatcher.selected_equality(left.as_ref().unwrap_or(a), right.as_ref().unwrap_or(b), ip,
+                PreparedLexicalSemanticPurpose::ExactEquality).map_err(DispatchStop::Error)?;
+            if passed { dispatcher.process.ip += 1; } else {
+                Dispatcher::continue_or_stop(dispatcher.record_guard_fail(fail).map_err(DispatchStop::Error)?)?;
+            }
+            *predicate = passed;
+            Ok(true)
+        })
+    }
+
+    /// Test the original tagged tuple under its activated atom owner.
+    #[doc(hidden)]
+    pub fn tagged_tuple(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, arity: u32, coordinate: u32, predicate: &mut bool)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        if coordinate != receipt.source_ip { return dreamvm_native_code::CanonicalRunOutcome::ProtocolError; }
+        self.zero_cost_action(receipt, |dispatcher| {
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            let Some(Instruction::IsTaggedTuple { fail, tag, .. }) = owner.module().instructions.get(coordinate as usize) else { return Ok(false) };
+            let terms = dispatcher.proc_ctx.as_ref().and_then(|ctx| ctx.term_context)
+                .ok_or(DispatchStop::Error(InterpError::MissingLexicalTermLender))?;
+            let passed = with_lexical_operand(&Operand::Register(source), dispatcher.process,
+                dispatcher.cur_module.activated_module(), terms, |term| {
+                    term.is_tagged_tuple(arity as usize, owner.atom(*tag)).map_err(|_| InterpError::MalformedLexicalOperand)
+                }).map_err(DispatchStop::Error)?;
+            if passed { dispatcher.process.ip += 1; } else {
+                Dispatcher::continue_or_stop(dispatcher.record_guard_fail(fail).map_err(DispatchStop::Error)?)?;
+            }
+            *predicate = passed;
+            Ok(true)
+        })
+    }
+
+    /// Select an original source table edge using its canonical operation.
+    #[doc(hidden)]
+    pub fn select_val(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, coordinate: u32, predicate: &mut u32)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        if coordinate != receipt.source_ip { return dreamvm_native_code::CanonicalRunOutcome::ProtocolError; }
+        self.zero_cost_action(receipt, |dispatcher| {
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            let Some(Instruction::SelectVal { fail, cases, .. }) = owner.module().instructions.get(coordinate as usize) else { return Ok(false) };
+            let step = dispatcher.op_select_val(&Operand::Register(source), fail, cases, &owner).map_err(DispatchStop::Error)?;
+            Dispatcher::continue_or_stop(step)?;
+            let selected = dispatcher.process.ip;
+            *predicate = cases.iter().enumerate().find_map(|(index, (_, label))| {
+                (resolve_label(owner.module(), *label).ok() == Some(selected)).then(|| u32::try_from(index).ok()).flatten()
+            }).unwrap_or(u32::MAX);
+            Ok(true)
+        })
+    }
+
     /// Inspect the original receive cursor and publish its actual candidate.
     #[doc(hidden)]
     pub fn loop_rec(&mut self, receipt: &mut NativeCanonicalRunReceipt, destination: Register, fail: u32, predicate: &mut bool)

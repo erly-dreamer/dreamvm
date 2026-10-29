@@ -302,3 +302,33 @@ pub(super) extern "C" fn wait(run: *mut CanonicalRunPrefix, code: *const Canonic
 pub(super) extern "C" fn send(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32) -> u32 {
     with_leaf(run, code, source, |context, receipt, _run| context.scope.send(receipt))
 }
+
+pub(super) extern "C" fn is_eq_exact(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, left: u32, right: u32, kinds: u32) -> u32 {
+    if kinds & !3 != 0 { return Outcome::ProtocolError as u32; }
+    let decode = |value, bit| if kinds & bit == 0 { register(value).map(Some) } else { Some(None) };
+    let (Some(left_reg), Some(right_reg)) = (decode(left, 1), decode(right, 2)) else { return Outcome::ProtocolError as u32 };
+    with_leaf(run, code, source, |context, receipt, run| {
+        if (kinds & 1 != 0 && left != receipt.source_ip) || (kinds & 2 != 0 && right != receipt.source_ip) { return Outcome::ProtocolError; }
+        let mut passed = false;
+        let status = context.scope.is_eq_exact(receipt, left_reg, right_reg, &mut passed);
+        if status == Outcome::Continue { run.predicate = u32::from(passed); }
+        status
+    })
+}
+
+pub(super) extern "C" fn tagged_tuple(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, operand: u32, arity: u32, coordinate: u32) -> u32 {
+    let Some(operand) = register(operand) else { return Outcome::ProtocolError as u32 };
+    with_leaf(run, code, source, |context, receipt, run| {
+        let mut passed = false;
+        let status = context.scope.tagged_tuple(receipt, operand, arity, coordinate, &mut passed);
+        if status == Outcome::Continue { run.predicate = u32::from(passed); }
+        status
+    })
+}
+
+pub(super) extern "C" fn select_val(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, operand: u32, coordinate: u32) -> u32 {
+    let Some(operand) = register(operand) else { return Outcome::ProtocolError as u32 };
+    with_leaf(run, code, source, |context, receipt, run| {
+        context.scope.select_val(receipt, operand, coordinate, &mut run.predicate)
+    })
+}
