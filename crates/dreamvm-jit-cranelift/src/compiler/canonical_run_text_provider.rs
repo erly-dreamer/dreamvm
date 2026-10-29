@@ -1186,6 +1186,12 @@ mod tests {
             ("g1_counter", "increment", 1, vec![
                 core::mem::offset_of!(CanonicalRunHelpers, external_tail_prepare),
             ]),
+            ("otp/gen", "do_call", 4, vec![
+                core::mem::offset_of!(CanonicalRunHelpers, self_bif),
+            ]),
+            ("otp/gen_server", "handle_msg", 3, vec![
+                core::mem::offset_of!(CanonicalRunHelpers, select_tuple_arity),
+            ]),
         ] {
             let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
                 .expect("committed pinned fixture");
