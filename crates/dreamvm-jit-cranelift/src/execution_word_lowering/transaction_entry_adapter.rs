@@ -88,7 +88,9 @@ pub(crate) fn transaction_provider_layout_fingerprint() -> dreamvm_native_code::
     )
 }
 
-fn transaction_provider_layout_fingerprint_for(advancing: bool) -> dreamvm_native_code::Fingerprint {
+fn transaction_provider_layout_fingerprint_for(
+    advancing: bool,
+) -> dreamvm_native_code::Fingerprint {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
     digest.update(b"DREAM.scoped-transaction.provider-layout.v1\0");
@@ -696,7 +698,13 @@ mod projection_protocol_tests {
         let immediate = transaction_provider_layout_fingerprint_for(false);
         let advancing = transaction_provider_layout_fingerprint_for(true);
         assert_ne!(immediate, advancing);
-        assert_eq!(transaction_provider_layout_fingerprint(),
-            if dreamvm_interp::TRANSACTION_ADVANCES_ADJACENT_PROJECTIONS { advancing } else { immediate });
+        assert_eq!(
+            transaction_provider_layout_fingerprint(),
+            if dreamvm_interp::TRANSACTION_ADVANCES_ADJACENT_PROJECTIONS {
+                advancing
+            } else {
+                immediate
+            }
+        );
     }
 }

@@ -1008,18 +1008,12 @@ impl TransactionFrontierDraft {
             let (phase, targets): (Phase, Vec<u32>) = if let Some((interval, _)) = scalar {
                 let (_, end) = interval.successors();
                 match fused_frontier(plan, interval) {
-                    Some(frontier) => (
-                        Phase::ExecuteFrontier,
-                        frontier_targets(plan, frontier),
-                    ),
+                    Some(frontier) => (Phase::ExecuteFrontier, frontier_targets(plan, frontier)),
                     None => (Phase::PublishPrefix, vec![end]),
                 }
             } else if let Some(end) = pure {
                 match frontier_at(plan, end) {
-                    Some(frontier) => (
-                        Phase::ExecuteFrontier,
-                        frontier_targets(plan, frontier),
-                    ),
+                    Some(frontier) => (Phase::ExecuteFrontier, frontier_targets(plan, frontier)),
                     None => (Phase::PublishPrefix, vec![end]),
                 }
             } else {
@@ -1955,7 +1949,10 @@ fn pure_successor(plan: &TransactionPlan, ordinal: u32) -> Option<u32> {
 }
 
 fn frontier_targets(plan: &TransactionPlan, ordinal: u32) -> Vec<u32> {
-    let mut targets: Vec<_> = plan.successors(ordinal).filter_map(|edge| edge.ordinal).collect();
+    let mut targets: Vec<_> = plan
+        .successors(ordinal)
+        .filter_map(|edge| edge.ordinal)
+        .collect();
     if dreamvm_interp::TRANSACTION_ADVANCES_ADJACENT_PROJECTIONS
         && let Some(terminal) = plan.adjacent_tuple_projection_terminal(ordinal)
         && !targets.contains(&terminal)

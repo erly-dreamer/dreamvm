@@ -20,26 +20,43 @@ thread_local! {
 /// Watch one real source and force one native stop after its first field.
 #[doc(hidden)]
 pub fn observe_adjacent_projection(source: dreamvm_ir::InstructionSource, terminal: usize) {
-    OBSERVATION.set(Observation { source: Some(source), terminal, force_native_stop: true, ..Observation::default() });
+    OBSERVATION.set(Observation {
+        source: Some(source),
+        terminal,
+        force_native_stop: true,
+        ..Observation::default()
+    });
 }
 
 /// Return ordinary fields, native fields, full native terminals and forced stops.
 #[doc(hidden)]
 pub fn adjacent_projection_counts() -> (u64, u64, u64, u64) {
     let value = OBSERVATION.get();
-    (value.ordinary_fields, value.native_fields, value.native_terminals, value.native_stops)
+    (
+        value.ordinary_fields,
+        value.native_fields,
+        value.native_terminals,
+        value.native_stops,
+    )
 }
 
 #[cfg(feature = "adjacent-tuple-projection")]
 pub(super) fn matches(module: dreamvm_ir::ModuleSemanticIdentity, start: usize) -> bool {
-    OBSERVATION.get().source.is_some_and(|source| source.function.module == module && source.offset.index() == start)
+    OBSERVATION
+        .get()
+        .source
+        .is_some_and(|source| source.function.module == module && source.offset.index() == start)
 }
 
 #[cfg(feature = "adjacent-tuple-projection")]
 pub(super) fn field(watched: bool, native: bool) {
     if watched {
         let mut value = OBSERVATION.get();
-        if native { value.native_fields += 1; } else { value.ordinary_fields += 1; }
+        if native {
+            value.native_fields += 1;
+        } else {
+            value.ordinary_fields += 1;
+        }
         OBSERVATION.set(value);
     }
 }
@@ -61,7 +78,9 @@ pub(super) fn stop_after_field(watched: bool, native: bool) -> bool {
 pub(super) fn terminal(watched: bool, native: bool, ip: usize) {
     if watched && native {
         let mut value = OBSERVATION.get();
-        if ip == value.terminal { value.native_terminals += 1; }
+        if ip == value.terminal {
+            value.native_terminals += 1;
+        }
         OBSERVATION.set(value);
     }
 }

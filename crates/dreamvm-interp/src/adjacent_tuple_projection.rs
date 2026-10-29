@@ -5,9 +5,20 @@ use dreamvm_process::ResidentInstructionAction;
 
 pub(super) enum ProjectionWalk {
     Declined,
-    Continue { ip: usize, steps: u32 },
-    Action { ip: usize, steps: u32, action: ResidentInstructionAction },
-    Error { ip: usize, steps: u32, error: InterpError },
+    Continue {
+        ip: usize,
+        steps: u32,
+    },
+    Action {
+        ip: usize,
+        steps: u32,
+        action: ResidentInstructionAction,
+    },
+    Error {
+        ip: usize,
+        steps: u32,
+        error: InterpError,
+    },
 }
 
 /// The first source has already passed the original debit and preflight.
@@ -23,39 +34,70 @@ pub(super) fn walk(
     #[cfg(feature = "test-observability")] native: bool,
     mut qualify_next: impl FnMut(&ProcessImpl, usize) -> bool,
 ) -> ProjectionWalk {
-    let Some(Instruction::GetTupleElement { src: Operand::Register(root), dst, .. }) =
-        module.instructions.get(start)
-    else { return ProjectionWalk::Declined };
-    let Some(Instruction::GetTupleElement { src: Operand::Register(next_root), .. }) =
-        start.checked_add(1).and_then(|ip| module.instructions.get(ip))
-    else { return ProjectionWalk::Declined };
+    let Some(Instruction::GetTupleElement {
+        src: Operand::Register(root),
+        dst,
+        ..
+    }) = module.instructions.get(start)
+    else {
+        return ProjectionWalk::Declined;
+    };
+    let Some(Instruction::GetTupleElement {
+        src: Operand::Register(next_root),
+        ..
+    }) = start
+        .checked_add(1)
+        .and_then(|ip| module.instructions.get(ip))
+    else {
+        return ProjectionWalk::Declined;
+    };
     if root != next_root || dst == root || context.term_context.is_none() {
         return ProjectionWalk::Declined;
     }
     let root = *root;
     #[cfg(feature = "test-observability")]
-    let watched = super::adjacent_projection_observation::matches(module.semantic_identity(), start);
+    let watched =
+        super::adjacent_projection_observation::matches(module.semantic_identity(), start);
     let first_destination = match process.reserve_operand_destination(*dst) {
         Ok(destination) => destination,
-        Err(error) => return ProjectionWalk::Error { ip: start, steps, error },
+        Err(error) => {
+            return ProjectionWalk::Error {
+                ip: start,
+                steps,
+                error,
+            };
+        }
     };
     let Some(first_next) = start.checked_add(1) else {
         return ProjectionWalk::Error {
-            ip: start, steps,
+            ip: start,
+            steps,
             error: TupleElementProjectionFailure::DestinationReservation.into(),
         };
     };
     let source = match root {
         Register::X(index) => {
             let index = usize::from(index);
-            if let Some(word) = process.x_regs.get(index) { *word }
-            else if index < X_REG_COUNT { process.nil_word }
-            else { return ProjectionWalk::Error { ip: start, steps, error: InterpError::RegisterOutOfBounds { reg: root } } }
+            if let Some(word) = process.x_regs.get(index) {
+                *word
+            } else if index < X_REG_COUNT {
+                process.nil_word
+            } else {
+                return ProjectionWalk::Error {
+                    ip: start,
+                    steps,
+                    error: InterpError::RegisterOutOfBounds { reg: root },
+                };
+            }
         }
         Register::Y(index) => {
             let index = usize::from(index);
             if index >= process.y_top {
-                return ProjectionWalk::Error { ip: start, steps, error: InterpError::RegisterOutOfBounds { reg: root } };
+                return ProjectionWalk::Error {
+                    ip: start,
+                    steps,
+                    error: InterpError::RegisterOutOfBounds { reg: root },
+                };
             }
             process.y_stack[process.y_top - 1 - index]
         }
@@ -68,44 +110,67 @@ pub(super) fn walk(
         let projected = term.with_tuple(|tuple| {
             let mut ip = start;
             loop {
-                let Instruction::GetTupleElement { index, dst, .. } = &module.instructions[ip] else {
+                let Instruction::GetTupleElement { index, dst, .. } = &module.instructions[ip]
+                else {
                     unreachable!("the next original projection is checked before entry")
                 };
                 let (destination, next) = if ip == start {
-                    (first_destination.take().expect("first destination is used once"), first_next)
+                    (
+                        first_destination
+                            .take()
+                            .expect("first destination is used once"),
+                        first_next,
+                    )
                 } else {
                     let destination = match process.reserve_operand_destination(*dst) {
                         Ok(destination) => destination,
                         Err(error) => return ProjectionWalk::Error { ip, steps, error },
                     };
                     let Some(next) = ip.checked_add(1) else {
-                        return ProjectionWalk::Error { ip, steps, error: TupleElementProjectionFailure::DestinationReservation.into() };
+                        return ProjectionWalk::Error {
+                            ip,
+                            steps,
+                            error: TupleElementProjectionFailure::DestinationReservation.into(),
+                        };
                     };
                     (destination, next)
                 };
                 let mut output = process.nil_word;
                 if let Err(error) = tuple.project_element_into(*index as usize, &mut output) {
                     let error = match error {
-                        dreamvm_term::RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. } => ProcessImpl::tuple_element_source_error(true),
+                        dreamvm_term::RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
+                            ..
+                        } => ProcessImpl::tuple_element_source_error(true),
                         _ => InterpError::MalformedLexicalOperand,
                     };
                     return ProjectionWalk::Error { ip, steps, error };
                 }
-                process.commit_tuple_element_projection(PreparedTupleElementProjectionTarget {
-                    continuation_ip: next,
-                    prepared_destination: destination,
-                    _thread_bound: core::marker::PhantomData,
-                }, output);
+                process.commit_tuple_element_projection(
+                    PreparedTupleElementProjectionTarget {
+                        continuation_ip: next,
+                        prepared_destination: destination,
+                        _thread_bound: core::marker::PhantomData,
+                    },
+                    output,
+                );
                 #[cfg(feature = "test-observability")]
                 super::adjacent_projection_observation::field(watched, native);
                 let action = resident_ops.take_instruction_action(preemptible);
                 if action != ResidentInstructionAction::Continue {
-                    return ProjectionWalk::Action { ip: next, steps, action };
+                    return ProjectionWalk::Action {
+                        ip: next,
+                        steps,
+                        action,
+                    };
                 }
                 if *dst == root {
                     return ProjectionWalk::Continue { ip: next, steps };
                 }
-                let Some(Instruction::GetTupleElement { src: Operand::Register(next_root), .. }) = module.instructions.get(next) else {
+                let Some(Instruction::GetTupleElement {
+                    src: Operand::Register(next_root),
+                    ..
+                }) = module.instructions.get(next)
+                else {
                     return ProjectionWalk::Continue { ip: next, steps };
                 };
                 #[cfg(feature = "test-observability")]
@@ -116,9 +181,13 @@ pub(super) fn walk(
                 if dispatch_observation::all_slow() {
                     return ProjectionWalk::Continue { ip: next, steps };
                 }
-                if *next_root != root || process.gates.bits() != 0 || !qualify_next(process, next)
-                    || (preemptible && LatencyPolicy::ALLOW_PREEMPTION
-                        && (steps.saturating_add(1) >= SLOT_STEP_CAP || dreamvm_gc::young_alloc_pressure()))
+                if *next_root != root
+                    || process.gates.bits() != 0
+                    || !qualify_next(process, next)
+                    || (preemptible
+                        && LatencyPolicy::ALLOW_PREEMPTION
+                        && (steps.saturating_add(1) >= SLOT_STEP_CAP
+                            || dreamvm_gc::young_alloc_pressure()))
                 {
                     return ProjectionWalk::Continue { ip: next, steps };
                 }
@@ -131,12 +200,24 @@ pub(super) fn walk(
         });
         result = Some(match projected {
             Ok(Some(result)) => result,
-            Ok(None) => ProjectionWalk::Error { ip: start, steps, error: ProcessImpl::tuple_element_source_error(false) },
-            Err(_) => ProjectionWalk::Error { ip: start, steps, error: InterpError::MalformedLexicalOperand },
+            Ok(None) => ProjectionWalk::Error {
+                ip: start,
+                steps,
+                error: ProcessImpl::tuple_element_source_error(false),
+            },
+            Err(_) => ProjectionWalk::Error {
+                ip: start,
+                steps,
+                error: InterpError::MalformedLexicalOperand,
+            },
         });
     });
     if read.is_err() {
-        return ProjectionWalk::Error { ip: start, steps, error: InterpError::MalformedLexicalOperand };
+        return ProjectionWalk::Error {
+            ip: start,
+            steps,
+            error: InterpError::MalformedLexicalOperand,
+        };
     }
     let result = result.expect("the original tuple read invokes its callback once");
     #[cfg(feature = "test-observability")]

@@ -423,7 +423,9 @@ mod adjacent_tuple_projection;
 mod adjacent_projection_observation;
 #[cfg(feature = "test-observability")]
 #[doc(hidden)]
-pub use adjacent_projection_observation::{adjacent_projection_counts, observe_adjacent_projection};
+pub use adjacent_projection_observation::{
+    adjacent_projection_counts, observe_adjacent_projection,
+};
 
 mod selected_atomic_load;
 mod selected_atomic_load_input;
@@ -10609,38 +10611,68 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             // change. A later park must publish its own exact context.
             self.process.gates.expire_debugger_x_context();
             #[cfg(feature = "adjacent-tuple-projection")]
-            if !gated && !semantic_continuation && consumed_native_debit.is_none()
+            if !gated
+                && !semantic_continuation
+                && consumed_native_debit.is_none()
                 && let Some(ctx) = self.proc_ctx.as_deref_mut()
             {
                 self.process.ip = ip;
                 self.process.fcalls = fcalls;
                 let walked = adjacent_tuple_projection::walk(
-                    self.process, ctx, &module_arc, ip, steps, self.preemptible,
+                    self.process,
+                    ctx,
+                    &module_arc,
+                    ip,
+                    steps,
+                    self.preemptible,
                     #[cfg(feature = "test-observability")]
                     false,
                     |_, _| true,
                 );
                 match walked {
                     adjacent_tuple_projection::ProjectionWalk::Declined => {}
-                    adjacent_tuple_projection::ProjectionWalk::Continue { ip: next, steps: next_steps } => {
+                    adjacent_tuple_projection::ProjectionWalk::Continue {
+                        ip: next,
+                        steps: next_steps,
+                    } => {
                         ip = next;
                         steps = next_steps;
                         continue;
                     }
-                    adjacent_tuple_projection::ProjectionWalk::Action { ip: next, steps: next_steps, action } => {
+                    adjacent_tuple_projection::ProjectionWalk::Action {
+                        ip: next,
+                        steps: next_steps,
+                        action,
+                    } => {
                         ip = next;
                         steps = next_steps;
                         self.settle_successful_instruction_action(action, &mut ip, &mut fcalls)?;
                         continue;
                     }
-                    adjacent_tuple_projection::ProjectionWalk::Error { ip: failed, steps: failed_steps, error } => {
+                    adjacent_tuple_projection::ProjectionWalk::Error {
+                        ip: failed,
+                        steps: failed_steps,
+                        error,
+                    } => {
                         ip = failed;
                         steps = failed_steps;
                         match self.finish_original_instruction(
-                            Err(DispatchStop::Error(error)), &module_arc, ip, fcalls,
-                            fcalls_before_instruction, cost, steps, false, false, false, None,
+                            Err(DispatchStop::Error(error)),
+                            &module_arc,
+                            ip,
+                            fcalls,
+                            fcalls_before_instruction,
+                            cost,
+                            steps,
+                            false,
+                            false,
+                            false,
+                            None,
                         )? {
-                            DispatchInstructionOutcome::Continue { ip: next, fcalls: next_fcalls } => {
+                            DispatchInstructionOutcome::Continue {
+                                ip: next,
+                                fcalls: next_fcalls,
+                            } => {
                                 ip = next;
                                 fcalls = next_fcalls;
                                 continue;

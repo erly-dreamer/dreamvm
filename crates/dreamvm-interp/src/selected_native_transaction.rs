@@ -486,7 +486,9 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             || dispatcher.process.gates.bits() != 0
             || !context_matches
             || initial.is_none_or(|initialized| {
-                !dispatcher.transaction_source_shape_matches(
+                !Dispatcher::transaction_source_shape_matches(
+                    dispatcher.process,
+                    &dispatcher.cur_module,
                     plan,
                     ordinal,
                     dispatcher.process.ip,
@@ -558,7 +560,12 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         };
         initialized.is_some_and(|initialized| {
             Dispatcher::transaction_source_shape_matches(
-                self.dispatcher.process, &self.dispatcher.cur_module, self.plan, ordinal, ip, initialized,
+                self.dispatcher.process,
+                &self.dispatcher.cur_module,
+                self.plan,
+                ordinal,
+                ip,
+                initialized,
             )
         })
     }
@@ -1185,14 +1192,28 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
             self.dispatcher.process.ip = ip;
             self.dispatcher.process.fcalls = fcalls;
             let walked = adjacent_tuple_projection::walk(
-                self.dispatcher.process, ctx, owner, ip, steps, self.dispatcher.preemptible,
+                self.dispatcher.process,
+                ctx,
+                owner,
+                ip,
+                steps,
+                self.dispatcher.preemptible,
                 #[cfg(feature = "test-observability")]
                 true,
                 |process, next_ip| {
-                    let Some(delta) = next_ip.checked_sub(start_ip).and_then(|n| u32::try_from(n).ok()) else { return false };
-                    let Some(next) = ordinal.checked_add(delta) else { return false };
-                    if next >= terminal || epoch.load(Ordering::Acquire) != observed_epoch
-                        || observers.trace_generation.load(Ordering::Acquire) != observers.expected_trace_generation
+                    let Some(delta) = next_ip
+                        .checked_sub(start_ip)
+                        .and_then(|n| u32::try_from(n).ok())
+                    else {
+                        return false;
+                    };
+                    let Some(next) = ordinal.checked_add(delta) else {
+                        return false;
+                    };
+                    if next >= terminal
+                        || epoch.load(Ordering::Acquire) != observed_epoch
+                        || observers.trace_generation.load(Ordering::Acquire)
+                            != observers.expected_trace_generation
                         || observers.debugger_attached.load(Ordering::Acquire)
                     {
                         return false;
@@ -1201,25 +1222,46 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
                         Some(kinds) => kinds.get(next as usize).copied().flatten(),
                         None => plan.entry_kind(next),
                     };
-                    if kind != Some(dreamvm_native_statepoint::TransactionSiteKind::Frontier(Frontier::GetTupleElement)) {
+                    if kind
+                        != Some(dreamvm_native_statepoint::TransactionSiteKind::Frontier(
+                            Frontier::GetTupleElement,
+                        ))
+                    {
                         return false;
                     }
                     let initialized = match return_path {
                         Some(path) => path.source_initialization(plan, next),
-                        None => plan.sites().get(next as usize).and_then(|site| site.initialized),
+                        None => plan
+                            .sites()
+                            .get(next as usize)
+                            .and_then(|site| site.initialized),
                     };
-                    initialized.is_some_and(|initialized| Dispatcher::transaction_source_shape_matches(
-                        process, current_module, plan, next, next_ip, initialized,
-                    ))
+                    initialized.is_some_and(|initialized| {
+                        Dispatcher::transaction_source_shape_matches(
+                            process,
+                            current_module,
+                            plan,
+                            next,
+                            next_ip,
+                            initialized,
+                        )
+                    })
                 },
             );
             match walked {
                 adjacent_tuple_projection::ProjectionWalk::Declined => {}
-                adjacent_tuple_projection::ProjectionWalk::Continue { ip: next_ip, steps: next_steps } => {
+                adjacent_tuple_projection::ProjectionWalk::Continue {
+                    ip: next_ip,
+                    steps: next_steps,
+                } => {
                     self.dispatcher.process.ip = next_ip;
                     self.dispatcher.process.fcalls = fcalls;
                     self.dispatcher.slot_steps = next_steps;
-                    let next = ordinal.checked_add(u32::try_from(next_ip - start_ip).map_err(|_| NativeLocalCallEntryRefusal::Publication)?)
+                    let next = ordinal
+                        .checked_add(
+                            u32::try_from(next_ip - start_ip)
+                                .map_err(|_| NativeLocalCallEntryRefusal::Publication)?,
+                        )
                         .ok_or(NativeLocalCallEntryRefusal::Publication)?;
                     self.ordinal = next;
                     if next != terminal || !self.source_qualifies(next) {
@@ -1227,34 +1269,75 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
                     }
                     return Ok((ResultCode::Completed, next));
                 }
-                adjacent_tuple_projection::ProjectionWalk::Action { ip: next_ip, steps: next_steps, action } => {
+                adjacent_tuple_projection::ProjectionWalk::Action {
+                    ip: next_ip,
+                    steps: next_steps,
+                    action,
+                } => {
                     self.dispatcher.slot_steps = next_steps;
                     ip = next_ip;
-                    let next = ordinal.checked_add(u32::try_from(next_ip - start_ip).map_err(|_| NativeLocalCallEntryRefusal::Publication)?)
+                    let next = ordinal
+                        .checked_add(
+                            u32::try_from(next_ip - start_ip)
+                                .map_err(|_| NativeLocalCallEntryRefusal::Publication)?,
+                        )
                         .ok_or(NativeLocalCallEntryRefusal::Publication)?;
                     self.ordinal = next;
-                    match self.dispatcher.settle_successful_instruction_action(action, &mut ip, &mut fcalls) {
+                    match self.dispatcher.settle_successful_instruction_action(
+                        action,
+                        &mut ip,
+                        &mut fcalls,
+                    ) {
                         Ok(_) => return Ok((ResultCode::Handoff, next)),
-                        Err(error) => { self.escape = Some(error); return Ok((ResultCode::Pending, next)); }
+                        Err(error) => {
+                            self.escape = Some(error);
+                            return Ok((ResultCode::Pending, next));
+                        }
                     }
                 }
-                adjacent_tuple_projection::ProjectionWalk::Error { ip: failed, steps: failed_steps, error } => {
+                adjacent_tuple_projection::ProjectionWalk::Error {
+                    ip: failed,
+                    steps: failed_steps,
+                    error,
+                } => {
                     self.dispatcher.slot_steps = failed_steps;
-                    let failed_ordinal = ordinal.checked_add(u32::try_from(failed - start_ip).map_err(|_| NativeLocalCallEntryRefusal::Publication)?)
+                    let failed_ordinal = ordinal
+                        .checked_add(
+                            u32::try_from(failed - start_ip)
+                                .map_err(|_| NativeLocalCallEntryRefusal::Publication)?,
+                        )
                         .ok_or(NativeLocalCallEntryRefusal::Publication)?;
                     self.ordinal = failed_ordinal;
                     let outcome = self.dispatcher.finish_original_instruction(
-                        Err(DispatchStop::Error(error)), owner, failed, fcalls, before, cost,
-                        failed_steps, false, false, false, None,
+                        Err(DispatchStop::Error(error)),
+                        owner,
+                        failed,
+                        fcalls,
+                        before,
+                        cost,
+                        failed_steps,
+                        false,
+                        false,
+                        false,
+                        None,
                     );
                     match outcome {
-                        Ok(DispatchInstructionOutcome::Continue { ip: next_ip, fcalls: next_fcalls }) => {
+                        Ok(DispatchInstructionOutcome::Continue {
+                            ip: next_ip,
+                            fcalls: next_fcalls,
+                        }) => {
                             self.dispatcher.process.ip = next_ip;
                             self.dispatcher.process.fcalls = next_fcalls;
                             return Ok((ResultCode::Handoff, failed_ordinal));
                         }
-                        Ok(DispatchInstructionOutcome::Finished(_)) => { self.terminal = true; return Ok((ResultCode::Terminal, failed_ordinal)); }
-                        Err(error) => { self.escape = Some(error); return Ok((ResultCode::Pending, failed_ordinal)); }
+                        Ok(DispatchInstructionOutcome::Finished(_)) => {
+                            self.terminal = true;
+                            return Ok((ResultCode::Terminal, failed_ordinal));
+                        }
+                        Err(error) => {
+                            self.escape = Some(error);
+                            return Ok((ResultCode::Pending, failed_ordinal));
+                        }
                     }
                 }
             }
@@ -1424,9 +1507,7 @@ impl Dispatcher<'_, '_, '_> {
             (Some(expected), Some((frame, owner))) => {
                 let saved_slot =
                     (frame.y_stack_depth as usize).checked_sub(1 + usize::from(owner.y_register));
-                let current_slot = process
-                    .y_top
-                    .checked_sub(1 + usize::from(expected.tag));
+                let current_slot = process.y_top.checked_sub(1 + usize::from(expected.tag));
                 let restored_words = match expected.restore_frame {
                     FrameState::NoFrame => 0,
                     FrameState::Open { slots } => usize::from(slots),
