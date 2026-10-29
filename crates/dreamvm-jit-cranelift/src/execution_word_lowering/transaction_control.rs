@@ -403,35 +403,6 @@ impl TransactionFrontierDraft {
         *offset = (i32::from(*offset) + 8).into();
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_corrupt_projection_terminal(&mut self, source: u32) {
-        use cranelift_codegen::ir::{InstructionData, ValueDef};
-        let receipt = self
-            .outcomes
-            .iter()
-            .find(|receipt| receipt.source == source)
-            .expect("the projection source has an outcome");
-        let branch = *receipt
-            .target_branches
-            .last()
-            .expect("projection terminal branch");
-        let InstructionData::Brif { arg, .. } = self.context.func.dfg.insts[branch] else {
-            panic!("projection terminal uses a branch")
-        };
-        let ValueDef::Result(compare, _) = self.context.func.dfg.value_def(arg) else {
-            panic!("projection terminal is compared")
-        };
-        let target = self.context.func.dfg.inst_args(compare)[1];
-        let ValueDef::Result(constant, _) = self.context.func.dfg.value_def(target) else {
-            panic!("projection terminal has a constant")
-        };
-        let InstructionData::UnaryImm { imm, .. } = &mut self.context.func.dfg.insts[constant]
-        else {
-            panic!("projection terminal is an immediate")
-        };
-        *imm = (imm.bits() + 1).into();
-    }
-
     /// Verify every emitted call is the exact direct edge to the local thunk.
     pub(crate) fn verify_calls(
         &self,
@@ -1032,37 +1003,36 @@ impl TransactionFrontierDraft {
             if receipt.source as usize != ordinal {
                 return Err(TransactionPlanRejection::Semantic);
             }
-            // Reconstruct the legal completion set from the original source,
-            // independently of the producer's emitted target list.
-            let verified_targets = |frontier| {
-                let mut targets: Vec<u32> = plan
-                    .successors(frontier)
-                    .filter_map(|edge| edge.ordinal)
-                    .collect();
-                if let Some(terminal) = dreamvm_interp::TRANSACTION_ADVANCES_ADJACENT_PROJECTIONS
-                    .then(|| plan.adjacent_tuple_projection_terminal(frontier))
-                    .flatten()
-                    .filter(|terminal| !targets.contains(terminal))
-                {
-                    targets.push(terminal);
-                }
-                targets
-            };
             let scalar = scalar_operator(plan, costs, receipt.source);
             let pure = pure_successor(plan, receipt.source);
             let (phase, targets): (Phase, Vec<u32>) = if let Some((interval, _)) = scalar {
                 let (_, end) = interval.successors();
                 match fused_frontier(plan, interval) {
-                    Some(frontier) => (Phase::ExecuteFrontier, verified_targets(frontier)),
+                    Some(frontier) => (
+                        Phase::ExecuteFrontier,
+                        plan.successors(frontier)
+                            .filter_map(|edge| edge.ordinal)
+                            .collect(),
+                    ),
                     None => (Phase::PublishPrefix, vec![end]),
                 }
             } else if let Some(end) = pure {
                 match frontier_at(plan, end) {
-                    Some(frontier) => (Phase::ExecuteFrontier, verified_targets(frontier)),
+                    Some(frontier) => (
+                        Phase::ExecuteFrontier,
+                        plan.successors(frontier)
+                            .filter_map(|edge| edge.ordinal)
+                            .collect(),
+                    ),
                     None => (Phase::PublishPrefix, vec![end]),
                 }
             } else {
-                (Phase::ExecuteFrontier, verified_targets(receipt.source))
+                (
+                    Phase::ExecuteFrontier,
+                    plan.successors(receipt.source)
+                        .filter_map(|edge| edge.ordinal)
+                        .collect(),
+                )
             };
             let expected_call = if let Some((interval, _)) = scalar {
                 fused_frontier(plan, interval).unwrap_or(receipt.source)
@@ -1869,7 +1839,9 @@ pub(crate) fn lower_transaction_frontiers(
             calls.push((call_ordinal, call));
             let (_, end) = interval.successors();
             let targets: Vec<u32> = if let Some(frontier) = fused {
-                frontier_targets(plan, frontier)
+                plan.successors(frontier)
+                    .filter_map(|edge| edge.ordinal)
+                    .collect()
             } else {
                 vec![end]
             };
@@ -1919,11 +1891,15 @@ pub(crate) fn lower_transaction_frontiers(
         );
         calls.push((call_ordinal, call));
         let targets: Vec<u32> = if let Some(frontier) = fused_pure {
-            frontier_targets(plan, frontier)
+            plan.successors(frontier)
+                .filter_map(|edge| edge.ordinal)
+                .collect()
         } else if let Some(target) = pure_target {
             vec![target]
         } else {
-            frontier_targets(plan, ordinal as u32)
+            plan.successors(ordinal as u32)
+                .filter_map(|edge| edge.ordinal)
+                .collect()
         };
         outcomes.push(emit_transaction_outcome(
             &mut builder,
@@ -1988,20 +1964,6 @@ fn pure_successor(plan: &TransactionPlan, ordinal: u32) -> Option<u32> {
     let end = ordinal.checked_add(u32::try_from(prefix.len()).ok()?)?;
     plan.sites().get(end as usize)?;
     Some(end)
-}
-
-fn frontier_targets(plan: &TransactionPlan, ordinal: u32) -> Vec<u32> {
-    let mut targets: Vec<_> = plan
-        .successors(ordinal)
-        .filter_map(|edge| edge.ordinal)
-        .collect();
-    if dreamvm_interp::TRANSACTION_ADVANCES_ADJACENT_PROJECTIONS
-        && let Some(terminal) = plan.adjacent_tuple_projection_terminal(ordinal)
-        && !targets.contains(&terminal)
-    {
-        targets.push(terminal);
-    }
-    targets
 }
 
 fn fused_frontier(

@@ -401,70 +401,6 @@ impl TransactionPlan {
             })
     }
 
-    /// Derive the terminal after adjacent same-register tuple projections.
-    ///
-    /// This is a source query, not permission to execute any field. Every
-    /// field still requires its original runtime qualification and accounting.
-    pub fn adjacent_tuple_projection_terminal(&self, start: u32) -> Option<u32> {
-        // The emitter queries each source. Bound the repeated scan without
-        // retaining another span directory or accepting a partial terminal.
-        const MAX_PROJECTION_SCAN: u32 = 64;
-        self.adjacent_tuple_projection_terminal_bounded(start, MAX_PROJECTION_SCAN)
-    }
-
-    fn adjacent_tuple_projection_terminal_bounded(&self, start: u32, limit: u32) -> Option<u32> {
-        use dreamvm_ir::ControlFlowEdgeKind;
-        let first = self.sites.get(start as usize)?;
-        if first.kind != TransactionSiteKind::Frontier(TransactionFrontier::GetTupleElement) {
-            return None;
-        }
-        let first_node = self.execution.instruction(first.source.offset)?;
-        let [root] = first_node.term_uses() else {
-            return None;
-        };
-        let mut current = start;
-        let mut fields = 0u32;
-        loop {
-            let site = self.sites.get(current as usize)?;
-            let node = self.execution.instruction(site.source.offset)?;
-            if site.kind != TransactionSiteKind::Frontier(TransactionFrontier::GetTupleElement)
-                || node.term_uses() != [*root]
-            {
-                return None;
-            }
-            let [action] = node.actions() else {
-                return None;
-            };
-            if !matches!(action.kind, ControlFlowEdgeKind::FallThrough) {
-                return None;
-            }
-            let next = current.checked_add(1)?;
-            let next_site = self.sites.get(next as usize)?;
-            if site.source.offset.index().checked_add(1) != Some(next_site.source.offset.index())
-                || !action.target.is_some_and(|target| {
-                    target.source() == next_site.source
-                        && target.subsite() == dreamvm_ir::InstructionSubsite::Instruction
-                })
-            {
-                return None;
-            }
-            fields += 1;
-            let next_node = self.execution.instruction(next_site.source.offset)?;
-            if node.term_definitions().contains(root)
-                || self.predecessors.get(next as usize) != Some(&1)
-                || next_site.kind
-                    != TransactionSiteKind::Frontier(TransactionFrontier::GetTupleElement)
-                || next_node.term_uses() != [*root]
-            {
-                return (fields >= 2).then_some(next);
-            }
-            if fields >= limit {
-                return None;
-            }
-            current = next;
-        }
-    }
-
     /// Prove one exact successful returning call within its original function.
     /// Exceptional edges and later calls end this proof rather than inheriting it.
     /// The binding must belong to this exact plan and can be reused for all
@@ -1263,41 +1199,6 @@ mod tests {
             &[],
             false,
         );
-    }
-
-    #[test]
-    fn real_server_adjacent_projection_terminals_follow_original_sources() {
-        let module = lower_fixture("otp/gen_server");
-        for (name, arity, expected) in [("decode_msg", 6, 3), ("handle_msg", 3, 2)] {
-            let function = module
-                .functions
-                .iter()
-                .find(|function| {
-                    function.arity == arity && module.atom(function.name).unwrap().as_str() == name
-                })
-                .unwrap();
-            let plan = prepare_transaction_plan(&module, function).unwrap();
-            let start = plan
-                .sites()
-                .iter()
-                .enumerate()
-                .find_map(|(ordinal, _)| {
-                    let end = plan.adjacent_tuple_projection_terminal(ordinal as u32)?;
-                    (end - ordinal as u32 == expected).then_some(ordinal as u32)
-                })
-                .unwrap_or_else(|| {
-                    panic!("{name}/{arity} retains its real adjacent {expected}-field projection")
-                });
-            assert_eq!(
-                plan.adjacent_tuple_projection_terminal_bounded(start, expected - 1),
-                None,
-                "an exhausted scan must refuse rather than invent a partial terminal"
-            );
-            assert_eq!(
-                plan.adjacent_tuple_projection_terminal_bounded(start, expected),
-                Some(start + expected)
-            );
-        }
     }
 
     #[test]

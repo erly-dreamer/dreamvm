@@ -146,33 +146,6 @@ fn real_gen_server_transaction_enters_client_server_and_callback() {
         }
         panic!("original request workload did not complete (native={native})")
     };
-    if dreamvm_interp::TRANSACTION_ADVANCES_ADJACENT_PROJECTIONS {
-        let function = server
-            .functions
-            .iter()
-            .find(|function| {
-                function.arity == 6
-                    && server
-                        .atom(function.name)
-                        .is_some_and(|name| name.as_str() == "decode_msg")
-            })
-            .expect("real decode_msg/6");
-        let plan = dreamvm_native_statepoint::prepare_transaction_plan(&server, function)
-            .expect("decode source plan");
-        let (start, terminal) = plan
-            .sites()
-            .iter()
-            .enumerate()
-            .find_map(|(ordinal, site)| {
-                let terminal = plan.adjacent_tuple_projection_terminal(ordinal as u32)?;
-                (terminal - ordinal as u32 == 3).then_some((
-                    site.source,
-                    plan.sites()[terminal as usize].source.offset.index(),
-                ))
-            })
-            .expect("real three-field decode projection");
-        dreamvm_interp::observe_adjacent_projection(start, terminal);
-    }
     let interpreted = run_workload(false);
     transaction_observation::clear();
     let callback_function = counter
@@ -237,19 +210,6 @@ fn real_gen_server_transaction_enters_client_server_and_callback() {
         matches!(actual, Term::Integer(1024)),
         "original request workload output: {actual:?}"
     );
-    if dreamvm_interp::TRANSACTION_ADVANCES_ADJACENT_PROJECTIONS {
-        let (ordinary_fields, native_fields, terminals, stops, handoffs) =
-            dreamvm_interp::adjacent_projection_counts();
-        assert!(
-            ordinary_fields >= 3
-                && native_fields >= 3
-                && terminals > 0
-                && stops == 1
-                && handoffs == 1,
-            "original decode projection must complete in both consumers and preserve a stopped prefix: {:?}",
-            (ordinary_fields, native_fields, terminals, stops, handoffs)
-        );
-    }
     assert!(
         dreamvm_interp::transaction_successor_was_refused(),
         "the completed callback tuple handed off at its exact refused successor"

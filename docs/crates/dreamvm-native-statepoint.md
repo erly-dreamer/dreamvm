@@ -94,10 +94,9 @@ verify actual stores, reloads and the exact paid reduction phase.
 The transaction plan owns the original compiler execution IR, exact source
 ordinals, frame and initialization facts, typed canonical frontiers including
 the original reference guard, and ordered transfer prefixes. Prefix boundaries
-and predecessor counts are derived once. The adjacent projection query derives
-only complete same-root terminals from those original edges, with bounded scan
-work and no retained span table. Scalar interval proofs retain original
-operands, destination, success action and ordered suffix; the JIT separately qualifies the BIF
+and predecessor counts are derived once. Scalar interval proofs retain original
+operands, destination,
+success action and ordered suffix; the JIT separately qualifies the BIF
 operator and canonical runtime cost. Logical X clobber is not permission to
 clear physical registers.
 

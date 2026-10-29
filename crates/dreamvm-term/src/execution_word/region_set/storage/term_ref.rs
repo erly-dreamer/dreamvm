@@ -5353,9 +5353,37 @@ impl<'owner> RegionSetTermRef<'owner> {
         index: usize,
         output_slot: &mut ExecutionWord,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
-        self.with_tuple(|tuple| tuple.project_element_into(index, output_slot))?
-            .transpose()
-            .map(|selected| selected.is_some())
+        self.with_tuple_element(index, |child| {
+            child.with_published_source(|source| {
+                match child
+                    .word
+                    .decode()
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                {
+                    DecodedExecutionWord::Small(_)
+                    | DecodedExecutionWord::Atom(_)
+                    | DecodedExecutionWord::EmptyTuple
+                    | DecodedExecutionWord::Nil => {}
+                    DecodedExecutionWord::NonValue => {
+                        return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                    }
+                    DecodedExecutionWord::Direct(reference) => {
+                        source
+                            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    }
+                    DecodedExecutionWord::External(reference) => {
+                        source
+                            .validate_external(reference, RelocationWordLocation::Root(0))
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    }
+                }
+                *output_slot = child.word;
+                Ok(())
+            })
+        })?
+        .transpose()
+        .map(|selected| selected.is_some())
     }
 
     /// Hash a pair of atoms when its complete lexical work fits this slice.
@@ -6311,49 +6339,6 @@ impl RegionSetTupleRef<'_> {
     #[must_use]
     pub const fn arity(&self) -> usize {
         self.arity
-    }
-
-    /// Copy one checked child into an unpublished slot under this tuple loan.
-    ///
-    /// The output remains unchanged if the child or its backing is invalid.
-    ///
-    /// # Errors
-    /// Returns the original index or child qualification rejection.
-    #[doc(hidden)]
-    pub fn project_element_into(
-        &self,
-        index: usize,
-        output_slot: &mut ExecutionWord,
-    ) -> Result<(), RegionSetTermProjectionRejection> {
-        self.with_element(index, |child| {
-            child.with_published_source(|source| {
-                match child
-                    .word
-                    .decode()
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-                {
-                    DecodedExecutionWord::Small(_)
-                    | DecodedExecutionWord::Atom(_)
-                    | DecodedExecutionWord::EmptyTuple
-                    | DecodedExecutionWord::Nil => {}
-                    DecodedExecutionWord::NonValue => {
-                        return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
-                    }
-                    DecodedExecutionWord::Direct(reference) => {
-                        source
-                            .direct_coordinate(reference, RelocationWordLocation::Root(0))
-                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    }
-                    DecodedExecutionWord::External(reference) => {
-                        source
-                            .validate_external(reference, RelocationWordLocation::Root(0))
-                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    }
-                }
-                *output_slot = child.word;
-                Ok(())
-            })
-        })?
     }
 
     /// Lend one tuple child through the same immutable source.

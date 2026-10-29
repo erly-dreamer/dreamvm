@@ -83,14 +83,6 @@ pub(crate) fn transaction_provider_requirements() -> dreamvm_native_code::Artifa
 
 /// Bind actual field geometry and the four-argument operation protocol.
 pub(crate) fn transaction_provider_layout_fingerprint() -> dreamvm_native_code::Fingerprint {
-    transaction_provider_layout_fingerprint_for(
-        dreamvm_interp::TRANSACTION_ADVANCES_ADJACENT_PROJECTIONS,
-    )
-}
-
-fn transaction_provider_layout_fingerprint_for(
-    advancing: bool,
-) -> dreamvm_native_code::Fingerprint {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
     digest.update(b"DREAM.scoped-transaction.provider-layout.v1\0");
@@ -146,9 +138,6 @@ fn transaction_provider_layout_fingerprint_for(
     digest.update(b"system-v:entry(ptr,ptr,ptr)->u32;operation(ptr,ptr,ptr,u32)->u32\0");
     digest.update(b"two-i64-inputs;one-i64-result;i32-reductions;u32-steps-and-masks\0");
     digest.update(b"poll:preemptible,allocation-pressure,step-cap\0");
-    if advancing {
-        digest.update(b"adjacent-tuple-projection:complete-terminal-v1\0");
-    }
     digest.update(b"phase:prepare=0,publish=1,frontier=2\0");
     digest.update(b"result:completed=0,prepared=1,deopt=2,yield=3,interrupt=4,handoff=5,pending=6,terminal=7,panicked=8,entry-refused=9,protocol=4294967295\0");
     dreamvm_native_code::Fingerprint::new(digest.finalize().into())
@@ -687,24 +676,4 @@ pub(crate) fn emit_transaction_operation_thunk(
     }
     object.define_function(function, &mut context)?;
     Ok(function)
-}
-
-#[cfg(test)]
-mod projection_protocol_tests {
-    use super::*;
-
-    #[test]
-    fn advancing_projection_changes_the_provider_commitment() {
-        let immediate = transaction_provider_layout_fingerprint_for(false);
-        let advancing = transaction_provider_layout_fingerprint_for(true);
-        assert_ne!(immediate, advancing);
-        assert_eq!(
-            transaction_provider_layout_fingerprint(),
-            if dreamvm_interp::TRANSACTION_ADVANCES_ADJACENT_PROJECTIONS {
-                advancing
-            } else {
-                immediate
-            }
-        );
-    }
 }
