@@ -187,12 +187,8 @@ fingerprint and artifact-key domain; ABI 3.0 is not reinterpreted.
 The helper qualifies its sealed frontier and invokes the original typed
 `op_*` primitive directly, without `dispatch_instr` or another general opcode
 match. Original BIF settlement and successful-instruction postludes remain
-authoritative. Bound Rust primitives perform canonical settlement before
-returning compact control across their indirect call. A stopped outcome moves
-directly into the invocation's existing escape seat. Keep the small success
-path and one shared, noninlined stopped-outcome implementation; stateless BIF
-Direct/Replay can be routine work in that implementation. Return-frame
-nomination remains after the raw operation and before settlement, including
+authoritative. Return-frame nomination remains after the raw operation and
+before settlement, including
 pending calls. Fitting synchronous BIF completion retains its original
 continuation.
 

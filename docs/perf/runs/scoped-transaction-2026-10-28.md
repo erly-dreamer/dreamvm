@@ -4,8 +4,9 @@ The default-off ABI 3.5 candidate executes the real client, server loop and
 callback, but remains more expensive on the original gen_server workload.
 Moving immutable qualification to the existing artifact owner and reusing
 already qualified source ordinals lowers the observed cost substantially.
-The follow-up still increases CPU by 52.048% and instructions by 59.703%; the
-candidate is not selected for ordinary runtime use.
+The follow-up still increases CPU by 52.048% and instructions by 59.703%.
+A subsequent compact primitive boundary does not improve the observed cost;
+the candidate is not selected for ordinary runtime use.
 
 The ordinary default baseline source is
 `0ae37ea85cadb11c6c460643d361daa225594224`, CLI SHA-256
@@ -15,6 +16,9 @@ SHA-256 `4a4cb35376140182044ade48e06a1a4ea9d797367f1fd80c79c7c7331c649708`.
 The candidate with entry qualification at publication is
 `9d4ecb52881859e5f08702f90ac4188bcb0d51e1`, CLI SHA-256
 `7f9a38b9edae46e762011d7fdcf075754402b80cb44b5233fbfe3f84dd833ace`.
+The compact primitive candidate source is
+`1f980f6245db9a5fcffc626bff3911d75cd640b8`, CLI SHA-256
+`9fcdd090767b5f2b8962e901a38a57f0b6412e834e20958007e2f51be9a5c7b5`.
 Both use Rust 1.95, erly `28b5acf58fdad2925a9443cb035a42e8a4ac2ecb`, pinned
 OTP 29.0.5 and the same frozen fixtures. The candidate adds only the direct
 backend feature `dreamvm-jit-cranelift/scoped-transaction-jit` to the default
@@ -34,6 +38,7 @@ against the same immutable baseline.
 | --- | ---: | ---: | ---: | ---: |
 | Initial | 14,044.034 (13,947.571-14,076.729) | 48,362.187 (48,032.076-48,792.297) | +244.361% | +345.099% |
 | Entry qualified at publication and ordinal reuse | 13,931.469 (13,671.980-14,144.760) | 21,182.559 (21,023.127-21,365.666) | +52.048% | +59.703% |
+| Compact bound primitive and complete panic boundary | 13,605.602 (13,480.267-14,050.233) | 21,213.114 (20,895.480-21,513.088) | +55.915% | +62.154% |
 
 Every initial paired CPU observation is slower by 241.994% to 246.617%. A/A median
 CPU change is +0.417%, with overlapping ranges. The measured core is active
@@ -48,6 +53,27 @@ is active for over 99% of each sample and its sibling for 0.047% to 0.431%.
 The loss is much larger than the observed control noise. Candidate command
 peak RSS rises by 2.910% with separated ranges; this does not isolate heap
 storage or establish a population-density change.
+
+The compact boundary's CPU ranges overlap the preceding candidate's ranges;
+no CPU benefit is established. All five pairs remain slower than their
+ordinary baseline, by 48.720% to 59.589%. A/A CPU changes by -2.108% with
+overlapping ranges, and sibling activity stays below 0.496%. Its instruction
+work is higher than the preceding candidate's, with separated ranges.
+Command peak RSS rises by 3.108% against its matched baseline with separated
+ranges, without identifying a heap or density cause. Further wrapper tuning
+is paused; the next investigation attributes actual semantic helper work and
+read/projection intervals through the original consumers.
+
+The compact-carrier protocol is rejected. Retain its independent correctness
+work: complete helper panic containment, committed-successor handoff, and
+the stronger return, fused and retirement controls. An untimed real-consumer
+census finds repeated tuple projection and guard work, no generated Jump
+steps in the observed request plans, and no transaction execution in the hot
+ring:loop/3 path at the original workload. Only ring setup executes through
+the candidate. Actual grammar/admission coverage must be established before
+calling this a complete request/ring consumer. The missing IsReference
+frontier is an identified grammar gap; its exact reply-path connection still
+requires lowered-code attribution.
 
 The initial candidate's separate ordinary-release cycle profile completes the
 same workload and output with 4,759 samples and no lost samples. Flat self
@@ -71,7 +97,7 @@ with 4,183 samples and no lost samples. Its largest flat self shares include
 in ArcSwap loading, 2.44% in ordinal lookup and 2.06% in transaction entry.
 Repeated fingerprinting no longer dominates. These observations do not yet
 attribute the remaining whole-call loss to specific transfers or helpers;
-an ordinary default build of the same source supplies the next control.
+the ordinary default build of the same source is the control below.
 
 ## Ordinary default control
 
@@ -92,8 +118,8 @@ regression in the ordinary default build. It does not isolate the costs of
 feature-enabled interpreter checks from actual native execution, or establish
 a new default performance gain across the basket. Peak RSS rises by 5.966%
 with separated ranges; that does not identify heap storage or population
-density. The next implementation prices compact primitive control and shared
-canonical settlement without weakening the existing effect owners.
+density. The compact-boundary comparison above retains the existing effect
+owners but establishes no CPU improvement.
 
 ## Qualification
 
@@ -107,6 +133,12 @@ open. This comparison does not refresh the other original workloads or
 establish pre-C1/C3 recovery. Ready transaction heads can supersede the bounded
 integer product; successful overlap on the original integer, mutual, tail
 and binary workloads also needs qualification before promotion.
+
+The compact source additionally checks completed conditional CatchEnd under
+the real gen_server:call/2 return certificate, qualification of a distinct
+fused frontier, post-effect refusal without replay and a post-settlement panic
+with its original pending outcome retained. These strengthen correctness
+evidence; they do not qualify native performance.
 
 ## Replay
 
