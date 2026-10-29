@@ -12078,9 +12078,16 @@ fn adjacent_projection_preserves_prefix_on_later_failure_and_service() {
                 ));
                 assert_eq!(dispatcher.process.fcalls, 23);
             } else {
-                assert!(matches!(walked, adjacent_tuple_projection::ProjectionWalk::Error {
-                    ip: 1, steps: 2, error: InterpError::UnsupportedInstruction { opcode: 66, .. }
-                }));
+                let adjacent_tuple_projection::ProjectionWalk::Error { ip, steps, error } = walked else {
+                    panic!("the second field must retain its original failure")
+                };
+                assert_eq!((ip, steps), (1, 2));
+                let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut ctx));
+                assert!(matches!(dispatcher.finish_original_instruction(
+                    Err(DispatchStop::Error(error)), &image, ip, 23, 23, 0, steps,
+                    false, false, false, None,
+                ), Err(InterpError::UnsupportedInstruction { opcode: 66, .. })));
+                assert_eq!((dispatcher.process.ip, dispatcher.process.fcalls), (1, 23));
             }
         });
     }
