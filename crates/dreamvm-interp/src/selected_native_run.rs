@@ -185,6 +185,76 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
         }).flatten()
     }
 
+    /// Commit one already-bound local call before entering its machine child.
+    /// The caller retains the admitted target and reserves machine depth first.
+    #[doc(hidden)]
+    pub fn commit_local_call(
+        &mut self, receipt: &mut NativeCanonicalRunReceipt,
+        label: u32, arity: u32, target_ip: usize,
+    ) -> dreamvm_native_code::CanonicalRunOutcome {
+        use dreamvm_native_code::CanonicalRunOutcome as Outcome;
+        if !self.publish_before_source(*receipt) { return Outcome::ProtocolError; }
+        let result = self.with_dispatcher(|dispatcher| {
+            if dispatcher.process.gates.bits() != 0
+                || resolve_label(&dispatcher.cur_module, Label(label)).ok() != Some(target_ip)
+                || dispatcher.local_public_bif(arity, Label(label), target_ip).is_some()
+                || Dispatcher::module_may_intercept(dispatcher.cur_module.module_name().as_str())
+                || dispatcher.process.try_reserve_return_frames(1).is_err()
+            { return (Outcome::BeforeSource, None); }
+            let steps = receipt.instruction_steps.saturating_add(1);
+            if dispatcher.preemptible && LatencyPolicy::ALLOW_PREEMPTION
+                && (steps >= SLOT_STEP_CAP || dreamvm_gc::young_alloc_pressure())
+            { return (Outcome::BeforeSource, None); }
+            let before = dispatcher.process.fcalls;
+            dispatcher.process.fcalls = before.saturating_sub(1);
+            dispatcher.slot_steps = steps;
+            receipt.instruction_steps = steps;
+            receipt.reductions = dispatcher.process.fcalls;
+            dispatcher.process.gates.expire_debugger_x_context();
+            #[cfg(feature = "test-observability")]
+            dispatch_observation::note_instruction();
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            let step = dispatcher.perform_local_call(&arity, &Label(label), &owner, false);
+            let mut ip = dispatcher.process.ip;
+            let mut fcalls = dispatcher.process.fcalls;
+            let stopped = match step {
+                Ok(DispatchStep::Continue) => {
+                    return match dispatcher.finish_successful_instruction_postlude(&mut ip, &mut fcalls) {
+                        Ok(_) => {
+                            dispatcher.process.ip = ip;
+                            dispatcher.process.fcalls = fcalls;
+                            receipt.reductions = fcalls;
+                            if ip == target_ip && owner.same_owner(dispatcher.cur_module.owner()) {
+                                (Outcome::CallReady, None)
+                            } else {
+                                (Outcome::Handoff, None)
+                            }
+                        }
+                        Err(error) => (Outcome::Pending, Some(NativeCanonicalRunOutput::Pending(error))),
+                    };
+                }
+                Ok(step) => DispatchStop::Step(step),
+                Err(error) => DispatchStop::Error(error),
+            };
+            match dispatcher.finish_original_instruction(
+                Err(stopped), &owner, ip, fcalls, before, 1, steps, false, false, false, None,
+            ) {
+                Ok(DispatchInstructionOutcome::Continue { ip, fcalls }) => {
+                    dispatcher.process.ip = ip;
+                    dispatcher.process.fcalls = fcalls;
+                    receipt.reductions = fcalls;
+                    (Outcome::Handoff, None)
+                }
+                Ok(DispatchInstructionOutcome::Finished(_)) => (Outcome::Terminal, Some(NativeCanonicalRunOutput::Finished)),
+                Err(error) => (Outcome::Pending, Some(NativeCanonicalRunOutput::Pending(error))),
+            }
+        });
+        match result {
+            Some((status, output)) => { self.output = output; status }
+            None => Outcome::ProtocolError,
+        }
+    }
+
     /// Retain an unwind until the original lender and run have ended.
     ///
     /// # Errors
