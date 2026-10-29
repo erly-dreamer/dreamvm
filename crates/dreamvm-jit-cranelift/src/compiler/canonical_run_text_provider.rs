@@ -235,6 +235,39 @@ mod tests {
             .expect("bound child source");
         assert!(prepared.sources.iter().any(|site| matches!(site.operation, CanonicalRunOperation::CrossTail { .. })),
             "the real child must use the cross-function tail transfer");
+        assert!(prepared.sources.iter().any(|site| matches!(site.operation, CanonicalRunOperation::IsInteger { .. })));
+        assert!(prepared.sources.iter().any(|site| matches!(site.operation, CanonicalRunOperation::IsGe { .. })));
+        assert!(prepared.sources.iter().any(|site| matches!(site.operation, CanonicalRunOperation::MoveLiteral { .. })));
+        assert!(prepared.sources.iter().any(|site| matches!(site.operation, CanonicalRunOperation::PutList { kinds, .. } if kinds != 0)));
+        let mut child_object = baseline_object_module(prepared.key()).expect("baseline child object");
+        let child_draft = lower_canonical_run(&mut child_object, &prepared.sources);
+        let helper_offsets: BTreeSet<i32> = child_draft.context.func.layout.blocks().flat_map(|block| child_draft.context.func.layout.block_insts(block))
+            .filter_map(|inst| {
+                use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
+                let function = &child_draft.context.func;
+                if function.dfg.insts[inst].opcode() != Opcode::CallIndirect { return None; }
+                let &callee = function.dfg.inst_args(inst).first()?;
+                let ValueDef::Result(load, _) = function.dfg.value_def(callee) else { return None; };
+                let InstructionData::Load { offset, .. } = function.dfg.insts[load] else { return None; };
+                Some(i32::from(offset))
+            }).collect();
+        use crate::execution_word_lowering::canonical_run_entry_adapter::{CanonicalRunHelpers, CanonicalRunPrefix};
+        let base = core::mem::offset_of!(CanonicalRunPrefix, helpers);
+        for offset in [core::mem::offset_of!(CanonicalRunHelpers, is_integer), core::mem::offset_of!(CanonicalRunHelpers, is_ge),
+            core::mem::offset_of!(CanonicalRunHelpers, move_literal), core::mem::offset_of!(CanonicalRunHelpers, put_list),
+            core::mem::offset_of!(CanonicalRunHelpers, local_tail_prepare)] {
+            assert!(helper_offsets.contains(&((base + offset) as i32)), "missing child helper at {offset}");
+        }
+        let loop_head = module.functions.iter().find(|function| function.arity == 2
+            && module.atom(function.name).is_some_and(|name| name.as_str() == "child_loop"))
+            .expect("real linked child loop");
+        let loop_runtime = prepared.key().dimensions().runtime.clone();
+        let loop_prepared = PreparedCanonicalRunTextArtifactBuild::prepare(&module, loop_head, &bifs, loop_runtime, u64::MAX)
+            .expect("bound child loop source");
+        assert!(loop_prepared.sources.iter().any(|site| matches!(site.operation, CanonicalRunOperation::IsNil { .. })));
+        assert!(loop_prepared.sources.iter().any(|site| matches!(site.operation, CanonicalRunOperation::LocalTail { .. })));
+        let emitted_loop = loop_prepared.emit(4 * 1024 * 1024).expect("audited child loop object");
+        assert!(emitted_loop.proof.matches(&emitted_loop.artifact));
         let emitted = prepared.emit(4 * 1024 * 1024).expect("audited child object");
         assert!(emitted.proof.matches(&emitted.artifact));
     }
