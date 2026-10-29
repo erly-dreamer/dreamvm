@@ -701,9 +701,34 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         })
     }
 
+    /// Reset the interpreter actor's selective cursor.
+    #[doc(hidden)]
+    pub fn reset_actor_receive_save(&mut self, pid: &Pid) -> bool {
+        self.write_actor_process(pid, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            process.inbox.reset_save();
+            true
+        })
+    }
+
     /// Finish the original receive timeout and reset its selective cursor.
     pub fn finish_receive_timeout(&mut self, pid: &Pid) -> bool {
         self.write_process(pid, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            process.inbox.reset_save();
+            process.flags.receive_timeout_started = false;
+            true
+        })
+    }
+
+    /// Finish the interpreter actor's timeout and reset its cursor.
+    #[doc(hidden)]
+    pub fn finish_actor_receive_timeout(&mut self, pid: &Pid) -> bool {
+        self.write_actor_process(pid, |process| {
             let Some(process) = process else {
                 return false;
             };
@@ -724,10 +749,31 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         })
     }
 
+    /// Retain the interpreter actor's classified receive timeout.
+    #[doc(hidden)]
+    pub fn mark_actor_receive_timeout_started(&mut self, pid: &Pid) -> bool {
+        self.write_actor_process(pid, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            process.flags.receive_timeout_started = true;
+            true
+        })
+    }
+
     /// Whether the original receive has already classified its timeout.
     #[must_use]
     pub fn receive_timeout_started(&self, pid: &Pid) -> bool {
         self.read_process(pid, |process| {
+            process.is_some_and(|process| process.flags.receive_timeout_started)
+        })
+    }
+
+    /// Observe the interpreter actor's classified receive timeout.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn actor_receive_timeout_started(&self, pid: &Pid) -> bool {
+        self.read_actor_process(pid, |process| {
             process.is_some_and(|process| process.flags.receive_timeout_started)
         })
     }

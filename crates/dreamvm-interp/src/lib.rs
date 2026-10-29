@@ -11896,7 +11896,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let Some(handler) = self
             .proc_ctx
             .as_ref()
-            .and_then(|ctx| ctx.resident_ops.error_handler(&self.process.pid))
+            .and_then(|ctx| ctx.resident_ops.actor_error_handler(&self.process.pid))
         else {
             return Ok(UndefinedFunctionHandlerDisposition::StockDefault);
         };
@@ -15335,7 +15335,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         if let Some(running) = ctx.running_slot {
             return running.pending_purge_scan;
         }
-        ctx.resident_ops.has_pending_purge_scan(&self.process.pid)
+        ctx.resident_ops
+            .actor_has_pending_purge_scan(&self.process.pid)
     }
 
     fn op_call(
@@ -22125,10 +22126,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             // OTP checks F_INSLPQUEUE/F_TIMO before reading the operand.
             // An accepted receive has already discarded its X arguments,
             // including a runtime infinity or finite timeout held there.
-            let timeout_started = self
-                .proc_ctx
-                .as_ref()
-                .is_some_and(|ctx| ctx.resident_ops.receive_timeout_started(&self.process.pid));
+            let timeout_started = self.proc_ctx.as_ref().is_some_and(|ctx| {
+                ctx.resident_ops
+                    .actor_receive_timeout_started(&self.process.pid)
+            });
             if timeout_started {
                 let resume_ip = resolve_label(&self.cur_module, *start)?;
                 self.save_dispatch_module();
@@ -22173,7 +22174,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     Err(()) => {
                         if let Some(ctx) = self.proc_ctx.as_mut() {
                             let caller = &self.process.pid;
-                            ctx.resident_ops.reset_receive_save(caller);
+                            ctx.resident_ops.reset_actor_receive_save(caller);
                         }
                         return Err(self
                             .process
@@ -22188,7 +22189,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 && let Some(ctx) = self.proc_ctx.as_mut()
             {
                 ctx.resident_ops
-                    .mark_receive_timeout_started(&self.process.pid);
+                    .mark_actor_receive_timeout_started(&self.process.pid);
             }
             match timeout_ms {
                 // infinity: park forever, no timer (identical to `wait`).
@@ -22233,7 +22234,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let _ = module;
         if let Some(ctx) = self.proc_ctx.as_mut() {
             let caller_erl_pid = &self.process.pid;
-            ctx.resident_ops.finish_receive_timeout(caller_erl_pid);
+            ctx.resident_ops
+                .finish_actor_receive_timeout(caller_erl_pid);
             ctx.resident_ops
                 .record_actor_saved_call(caller_erl_pid, dreamvm_process::SavedCallEvent::Timeout);
         }

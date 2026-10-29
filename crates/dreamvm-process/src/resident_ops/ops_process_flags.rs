@@ -42,6 +42,13 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         self.read_process(pid, |process| process?.flags.error_handler.clone())
     }
 
+    /// Read the bound interpreter actor's error handler.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn actor_error_handler(&self, pid: &Pid) -> Option<AtomIndex> {
+        self.read_actor_process(pid, |process| process?.flags.error_handler.clone())
+    }
+
     /// Set the initial-call observation for a pending child.
     pub fn set_initial_call(
         &mut self,

@@ -230,6 +230,19 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         })
     }
 
+    /// Observe the interpreter actor's pending purge scan.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn actor_has_pending_purge_scan(&self, pid: &Pid) -> bool {
+        self.read_actor_process(pid, |process| {
+            process.is_some_and(|process| {
+                process
+                    .rare_opt()
+                    .is_some_and(|rare| rare.pending_purge_scan.is_some())
+            })
+        })
+    }
+
     /// Whether one resident owns a parked hard-purge scan.
     #[must_use]
     pub fn has_pending_hard_purge(&self, pid: &Pid) -> bool {
