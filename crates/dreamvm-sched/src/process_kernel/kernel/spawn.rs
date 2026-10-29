@@ -1030,6 +1030,7 @@ impl ProcessKernel {
         expected_function: &AtomIndex,
         expected_arity: usize,
         module: Arc<dreamvm_code_server::ActivatedExecutionModule>,
+        callable: Option<dreamvm_code_server::CallableGenerationLease>,
         entry_ip: usize,
         plan: PreparedTermBuildPlan,
         activation: dreamvm_process::PendingSpawnActivation<'activation>,
@@ -1309,10 +1310,15 @@ impl ProcessKernel {
                 SelectedPendingBeamActivation::Fatal
             }
             SelectedPendingBeamBuild::Ready {
-                interp,
+                mut interp,
                 literal_area_admissions,
                 retirement_incident,
             } => {
+                if let Some(callable) = callable {
+                    interp
+                        .seed_callable_dispatch_module(Arc::clone(&module), callable)
+                        .expect("fresh spawn retains its exact admitted generation");
+                }
                 debug_assert!(owned.is_none());
                 debug_assert!(plan.is_none());
                 let arity = u32::try_from(expected_arity)

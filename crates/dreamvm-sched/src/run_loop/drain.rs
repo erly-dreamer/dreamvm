@@ -18326,6 +18326,16 @@ impl Scheduler {
                 }
                 continue;
             };
+            // Retain the exact published generation through the child's private
+            // birth, as direct scheduler spawn already does. A changed current
+            // module leaves the previously resolved activated owner intact.
+            let callable = self
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .admit_current_module(module.module().module_name())
+                .filter(|lease| std::ptr::eq(lease.module(), module.as_ref()));
             let plan = match selected_spawn_argument_plan(*arity) {
                 Ok(plan) => plan,
                 Err(()) => return,
@@ -18388,6 +18398,7 @@ impl Scheduler {
                 intent_function,
                 *arity,
                 module,
+                callable,
                 entry_ip,
                 plan,
                 directory_activation,
