@@ -154,3 +154,21 @@ pub(crate) fn canonical_run_provider_layout_fingerprint() -> dreamvm_native_code
     digest.update(b"continue=0;call-ready=1;return-restored=2;before=3;yield=4;interrupt=5;handoff=6;pending=7;terminal=8;panic=9;protocol=4294967295\0");
     dreamvm_native_code::Fingerprint::new(digest.finalize().into())
 }
+
+/// Exact physical requirements; the header-only frame slot carries no frame
+/// state. Canonical return frames remain process-owned.
+pub(crate) fn canonical_run_provider_requirements() -> dreamvm_native_code::ArtifactAbiRequirements {
+    use dreamvm_native_code::{AbiKind, AbiLayout, AbiRequirement, AbiVersion, HELPER_CATALOG_VERSION, NativeHelper};
+    let requirement = |kind, minimum_layout| AbiRequirement {
+        kind,
+        minimum_version: AbiVersion::new(3, 6),
+        minimum_layout,
+    };
+    dreamvm_native_code::ArtifactAbiRequirements::new(
+        requirement(AbiKind::RUNTIME_CTX, AbiLayout::of::<CanonicalRunPrefix>()),
+        requirement(AbiKind::CODE_CTX, AbiLayout::of::<CanonicalCodePrefix>()),
+        requirement(AbiKind::NATIVE_FRAME, AbiLayout::of::<AbiHeader>()),
+        HELPER_CATALOG_VERSION,
+        NativeHelper::COUNT as u32,
+    )
+}

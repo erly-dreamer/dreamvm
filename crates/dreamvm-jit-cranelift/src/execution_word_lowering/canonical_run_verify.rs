@@ -179,7 +179,7 @@ pub(crate) fn audit_source_receipts(function: &Function, sources: &[CanonicalRun
             stores[index] = Some((block, inst, ip_store, phase_store));
         }
     }
-    if stores.iter().any(Option::is_none) || other_receipts.len() != sources.len() * 2 { return false; }
+    if stores.iter().any(Option::is_none) || sources.len().checked_mul(2) != Some(other_receipts.len()) { return false; }
     let cfg = ControlFlowGraph::with_function(function);
     let dom = DominatorTree::with_function(function, &cfg);
     for index in 0..function.dfg.num_insts() {
@@ -203,6 +203,52 @@ pub(crate) fn audit_source_receipts(function: &Function, sources: &[CanonicalRun
             if next == call_block { return false; }
             if seen.insert(next) { pending.extend(cfg.succ_iter(next)); }
         }
+    }
+    true
+}
+
+/// Check every literal exchange write against its exact bound scalar input.
+/// Arithmetic result stores still require a separate dataflow proof.
+pub(crate) fn audit_scalar_inputs(function: &Function, sources: &[CanonicalRunSource]) -> bool {
+    let Some(entry) = function.layout.entry_block() else { return false; };
+    let Some(&run) = function.dfg.block_params(entry).first() else { return false; };
+    for block in function.layout.blocks() {
+        let mut source = None;
+        let mut written = [false; 2];
+        let mut prepared = false;
+        for inst in function.layout.block_insts(block) {
+            match function.dfg.insts[inst] {
+                InstructionData::Store { opcode: Opcode::Store, args, offset, .. }
+                    if function.dfg.resolve_aliases(args[1]) == function.dfg.resolve_aliases(run) => {
+                    let offset = i32::from(offset);
+                    if offset == offset_of!(CanonicalRunPrefix, source_ordinal) as i32 {
+                        let Some(index) = constant(function, args[0]).and_then(|n| usize::try_from(n).ok()) else { return false; };
+                        source = sources.get(index);
+                    }
+                    let input_offset = offset - offset_of!(CanonicalRunPrefix, scalar_inputs) as i32;
+                    if input_offset != 0 && input_offset != 8 { continue; }
+                    if prepared { return false; }
+                    let slot = (input_offset / 8) as usize;
+                    let Some(CanonicalRunSource { operation: CanonicalRunOperation::Scalar { inputs, .. }, .. }) = source else { return false; };
+                    let TransactionScalarInput::Small(value) = inputs[slot] else { return false; };
+                    if written[slot] || constant(function, args[0]) != Some(value as u64) { return false; }
+                    written[slot] = true;
+                }
+                InstructionData::CallIndirect { opcode: Opcode::CallIndirect, .. } => {
+                    let args = function.dfg.inst_args(inst);
+                    if args.is_empty() || !load_from(function, args[0], run,
+                        offset_of!(CanonicalRunPrefix, helpers) + offset_of!(CanonicalRunHelpers, scalar_prepare)) { continue; }
+                    if prepared { return false; }
+                    let Some(CanonicalRunSource { operation: CanonicalRunOperation::Scalar { inputs, .. }, .. }) = source else { return false; };
+                    for (index, input) in inputs.iter().enumerate() {
+                        if written[index] != matches!(input, TransactionScalarInput::Small(_)) { return false; }
+                    }
+                    prepared = true;
+                }
+                _ => {}
+            }
+        }
+        if written.iter().any(|written| *written) && !prepared { return false; }
     }
     true
 }
