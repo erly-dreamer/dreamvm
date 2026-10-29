@@ -8052,6 +8052,7 @@ fn root_host_first_visibility_has_exact_native_fields_and_attachment() {
     );
 }
 
+#[cfg(feature = "beam")]
 fn deferred_builder_root_count(process: &dreamvm_process::Process) -> usize {
     process.rare_opt().map_or(0, |rare| {
         rare.deferred_message_builders

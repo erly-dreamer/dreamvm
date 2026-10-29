@@ -10,13 +10,13 @@ impl ProcessKernel {
     }
 
     /// Number of coalesced resident-service nominations currently indexed.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn pending_resident_service_len(&self) -> usize {
         self.residents.pending_len(PendingResidentKind::Service)
     }
 
     /// Coalesce one resident-service retry under exact Store authority.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn nominate_pending_resident_service(
         &mut self,
         pid: &DreamPid,
@@ -28,7 +28,7 @@ impl ProcessKernel {
     }
 
     /// Observe one due service front without withdrawing its unwind authority.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn pending_resident_service_due(
         &mut self,
         now_ms: u64,
@@ -45,20 +45,20 @@ impl ProcessKernel {
     }
 
     /// Observe the exact-generation resident at the owner-action FIFO front.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn pending_resident_action_front(&self) -> Option<DreamPid> {
         self.residents.pending_action_front_pid()
     }
 
     /// Snapshot the finite owner-action frontier for one scheduler turn.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn pending_resident_action_len(&self) -> usize {
         self.residents
             .pending_len(crate::resident_store::PendingResidentKind::Action)
     }
 
     /// Commit one exact routed owner action after its sibling handoff arrives.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn commit_routed_resident_action(
         &mut self,
         request: dreamvm_process::PreparedResidentPostleaseReconcile,
@@ -74,7 +74,7 @@ impl ProcessKernel {
     }
 
     /// Re-arm one still-current service observation after a retryable result.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn renew_pending_resident_service(
         &mut self,
         observed: &PendingResidentServiceObservation,
@@ -86,7 +86,7 @@ impl ProcessKernel {
     }
 
     /// Remove one still-current completed service observation.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn complete_pending_resident_service(
         &mut self,
         observed: &PendingResidentServiceObservation,
@@ -334,7 +334,7 @@ impl ProcessKernel {
     }
 
     /// Whether `target` is currently migrating to another scheduler.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn owner_route_is_moving(&self, target: &DreamPid) -> bool {
         if target.local_parts(self.state.identity_domain()).is_none() {
             return false;
@@ -362,7 +362,7 @@ impl ProcessKernel {
 
     /// Establish a monitor on a registered name, answering whether the name
     /// resolved to a live target.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn monitor_by_name(
         &mut self,
         observer: &DreamPid,
@@ -531,7 +531,7 @@ impl ProcessKernel {
 
     /// Whether selected system-task work awaits the resident's exact FIFO
     /// ingress fold.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn resident_has_staged_system_task_work(&self, pid: &DreamPid) -> bool {
         self.with_resident(
             pid,
@@ -548,7 +548,7 @@ impl ProcessKernel {
     }
 
     /// Whether `pid` owns an unpublished receive-removal cutoff.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn resident_has_pending_receive_removal_service(&self, pid: &DreamPid) -> bool {
         self.residents
             .resident_has_pending_receive_removal_service(pid)
@@ -703,7 +703,7 @@ impl ProcessKernel {
     }
 
     /// Snapshot resident processes on this kernel for `system_info(procs)`.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn process_snapshots(&self) -> Vec<dreamvm_process::ProcessSnapshot> {
         let domain = self.state.identity_domain();
         let names: HashMap<(u32, u32), AtomIndex> = self

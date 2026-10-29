@@ -843,7 +843,7 @@ impl ResidentCallbackContext<'_, '_> {
     /// so a failed seat or stale resident must return the future intact. The
     /// caller can then abort the continuation before it retires the future,
     /// including when the future's destructor panics.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_pending_direct_process_bif_trap(
         &mut self,
         pid: &DreamPid,
@@ -853,7 +853,7 @@ impl ResidentCallbackContext<'_, '_> {
     }
 
     /// Install one selected trap future without consuming it on refusal.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_pending_trap_recovering(
         &mut self,
         pid: &DreamPid,
@@ -906,7 +906,7 @@ impl ResidentCallbackContext<'_, '_> {
                     PeerDisposition::Queued { .. } => self
                         .current_disposition
                         .set(CurrentLeaseDisposition::Queued),
-                    #[cfg(all(test, feature = "test-observability"))]
+                    #[cfg(all(test, feature = "beam", feature = "test-observability"))]
                     PeerDisposition::Close => unreachable!(
                         "a selected semantic action cannot close its destination resident"
                     ),
@@ -1898,7 +1898,7 @@ impl ResidentCallbackContext<'_, '_> {
     /// distributed demonitor before entering this allocation-free terminal.
     /// A same-home target is removed directly first. Passing no target records
     /// that the remote, sibling, or dead-target half has already settled.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "beam"))]
     pub(crate) fn prepare_selected_process_demonitor_flush(
         &mut self,
         observer: &DreamPid,
@@ -1928,7 +1928,7 @@ impl ResidentCallbackContext<'_, '_> {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "beam"))]
     pub(crate) fn commit_prepared_selected_process_demonitor(
         &mut self,
         observer: &DreamPid,

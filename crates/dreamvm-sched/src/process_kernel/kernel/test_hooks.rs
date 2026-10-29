@@ -156,7 +156,7 @@ impl ProcessKernel {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "beam"))]
     pub(crate) fn test_shutdown_residents_contained(&mut self) -> std::thread::Result<()> {
         self.shutdown_residents_contained()
     }

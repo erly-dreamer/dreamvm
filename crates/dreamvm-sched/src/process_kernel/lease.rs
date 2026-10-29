@@ -64,7 +64,7 @@ pub(crate) fn finish_selected_lease_disposition(
             let _queued = lease.finish_queued(front);
             Ok(())
         }
-        #[cfg(all(test, feature = "test-observability"))]
+        #[cfg(all(test, feature = "beam", feature = "test-observability"))]
         PeerDisposition::Close => {
             unreachable!("a selected publication cannot close its destination resident")
         }

@@ -2374,7 +2374,7 @@ impl ProcessKernel {
             was_application_controller,
         } = post_close.expect("selected owner exit hands off one exact close");
         // Native-only shutdown has no application-controller policy.
-        #[cfg(all(not(feature = "beam"), not(test)))]
+        #[cfg(not(feature = "beam"))]
         let _ = was_application_controller;
         let closing_disposition = lease.prepare_closing_disposition(&closing, &owner_exit);
         let source_retirement =
@@ -2395,7 +2395,7 @@ impl ProcessKernel {
             selected.prepared,
             PreparedSelectedResidentCloseState {
                 closing,
-                #[cfg(any(feature = "beam", test))]
+                #[cfg(feature = "beam")]
                 was_application_controller,
                 containment,
                 retry: selected.retry.take(),
@@ -2481,7 +2481,7 @@ impl ProcessKernel {
     /// original claim. Installing this purpose and restoring the index are
     /// therefore allocation-free, and the resident remains physically live
     /// until the scheduler can prepare every external retirement.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn park_prepared_selected_owner_exit_retry(
         &mut self,
         mut prepared: PreparedSelectedResidentTerminal,
@@ -3755,7 +3755,7 @@ impl ProcessKernel {
         let PreparedSelectedResidentTerminal { mut prepared } = selected;
         let PreparedSelectedResidentCloseState {
             closing,
-            #[cfg(any(feature = "beam", test))]
+            #[cfg(feature = "beam")]
                 was_application_controller: _,
             containment: _,
             retry,
@@ -3869,7 +3869,7 @@ impl ProcessKernel {
         let PreparedSelectedResidentTerminal { mut prepared } = selected;
         let PreparedSelectedResidentCloseState {
             closing,
-            #[cfg(any(feature = "beam", test))]
+            #[cfg(feature = "beam")]
                 was_application_controller: _,
             containment: _,
             retry,

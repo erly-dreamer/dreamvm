@@ -1486,7 +1486,7 @@ impl HostAttachmentStore {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "beam"))]
     pub(crate) fn exact_key_matches(
         &self,
         pid: &Pid,
@@ -2376,7 +2376,7 @@ impl HostAttachmentStore {
         (progressed, fatal_exits, retry)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "beam"))]
     pub(crate) fn install_pending_receive_recipe_for_test(
         &mut self,
         pid: &Pid,

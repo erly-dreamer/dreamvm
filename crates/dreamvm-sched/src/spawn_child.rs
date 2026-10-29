@@ -384,7 +384,7 @@ impl ChildReadyClaim {
     /// The same claim remains armed across parent destination retries. A fiber
     /// release only marks its startup park released; its runtime drive gate
     /// remains controlled by this original startup terminal until publication.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn prepare_selected_release(&mut self) -> Result<(), ChildReadyError> {
         if self.selected_release_prepared {
             return Ok(());
@@ -5412,6 +5412,7 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "beam")]
     fn armed_slot_for(
         kind: ChildExecutionKind,
     ) -> (

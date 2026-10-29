@@ -1335,7 +1335,7 @@ impl ProcessKernel {
 
     /// Fold native signals while an earlier Service marker retains exclusive
     /// authority to retry accepted selected system tasks.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "beam"))]
     pub(crate) fn drain_native_process_signals_without_service(
         &mut self,
         resident_pid: &DreamPid,
@@ -5431,7 +5431,7 @@ impl ProcessKernel {
     }
 
     /// Release one dead suspender under the target's current exact generation.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn commit_selected_release_suspend(
         &mut self,
         target: &DreamPid,

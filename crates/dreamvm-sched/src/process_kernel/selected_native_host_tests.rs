@@ -113,7 +113,7 @@ fn attached_alias_signal_state(
             let queued_carriers = process.literal_area_fragment_span_counts().0;
             let mbuf_words = process.inbox.effective_mbuf_words();
             let mut attached_words = None;
-            let census = process
+            let _ = process
                 .visit_execution_roots_with_message_trace_pairs_and_literal_message_carriers_mut(
                     |_, _| {},
                     |_, _, _, _, _, _, _| {},
@@ -129,7 +129,6 @@ fn attached_alias_signal_state(
                         }
                     },
                 );
-            drop(census);
             (
                 message_count,
                 signal_count,
@@ -506,12 +505,11 @@ fn native_full_collection_retains_attached_alias_signal_without_mailbox_messages
         lease
             .with_native_selected_action_gc_scope(|process, mut heap, _, _| {
                 let mut message = None;
-                let census = process.visit_execution_roots_mut(|kind, slot| {
+                let _ = process.visit_execution_roots_mut(|kind, slot| {
                     if kind == ProcessExecutionRootKind::InboxMessage {
                         assert!(message.replace(*slot).is_none());
                     }
                 });
-                drop(census);
                 heap.with_term_ref(
                     message.expect("folded message has an original root"),
                     |term| {

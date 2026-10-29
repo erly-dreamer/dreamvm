@@ -1086,7 +1086,7 @@ pub(crate) enum RequiredInboxPrefix {
         reason: RequiredInboxPrefixReason,
         staged_left: usize,
     },
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     Ready(RequiredInboxPrefixReason),
 }
 
@@ -1094,13 +1094,18 @@ pub(crate) enum RequiredInboxPrefix {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequiredInboxPrefixReason {
     SelfSignals,
+    #[cfg(feature = "beam")]
     SelfSnapshot,
+    #[cfg(feature = "beam")]
     SelfSignalSnapshot,
+    #[cfg(feature = "beam")]
     Fetch {
         kind: dreamvm_process::ResidentInboxFetchKind,
         bypass_middle: bool,
     },
+    #[cfg(feature = "beam")]
     PrivateSignals,
+    #[cfg(feature = "beam")]
     ControlSignals,
 }
 
@@ -1113,7 +1118,7 @@ impl RequiredInboxPrefix {
     pub(crate) fn needs_service(self) -> bool {
         match self {
             Self::Idle => false,
-            #[cfg(any(feature = "beam", test))]
+            #[cfg(feature = "beam")]
             Self::Ready(_) => false,
             _ => true,
         }
@@ -1140,9 +1145,14 @@ impl RequiredInboxPrefix {
     }
 
     fn request(&mut self, process: &mut Process) {
-        #[cfg(any(feature = "beam", test))]
+        #[cfg(feature = "beam")]
         assert!(
             !matches!(self, Self::Draining { .. } | Self::Ready(_)),
+            "a self-signal producer cannot execute inside its retained Service"
+        );
+        #[cfg(all(test, not(feature = "beam")))]
+        assert!(
+            !matches!(self, Self::Draining { .. }),
             "a self-signal producer cannot execute inside its retained Service"
         );
         let owner = process.take_arrival_owner_claim();
@@ -1670,7 +1680,7 @@ pub(crate) enum PeerDisposition {
     Queued {
         front: bool,
     },
-    #[cfg(all(test, feature = "test-observability"))]
+    #[cfg(all(test, feature = "beam", feature = "test-observability"))]
     Close,
 }
 
@@ -3192,7 +3202,7 @@ impl PendingResidentIndex {
         }
     }
 
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     fn restore_prepared_front(&mut self, address: ResidentAddress) {
         debug_assert!(
             self.order.len() < self.order.capacity(),
@@ -5578,7 +5588,7 @@ impl ResidentStore {
         }
     }
 
-    #[cfg(all(test, feature = "test-observability"))]
+    #[cfg(all(test, feature = "beam", feature = "test-observability"))]
     pub(crate) fn exhaust_route_epoch_for_test(&mut self, pid: &Pid) {
         let address = self
             .observe(pid)
@@ -6051,7 +6061,7 @@ impl ResidentStore {
         Ok(Some(state))
     }
 
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn resident_execution_kind(
         &self,
         pid: &Pid,
@@ -6654,7 +6664,7 @@ impl ResidentStore {
             PeerDisposition::Queued { front } => {
                 let _queued = lease.finish_queued(front);
             }
-            #[cfg(all(test, feature = "test-observability"))]
+            #[cfg(all(test, feature = "beam", feature = "test-observability"))]
             PeerDisposition::Close => {
                 return Err(ResidentSeatError::StaleDirectory);
             }
@@ -6680,7 +6690,7 @@ impl ResidentStore {
             PeerDisposition::Queued { front } => {
                 let _queued = lease.finish_queued(front);
             }
-            #[cfg(all(test, feature = "test-observability"))]
+            #[cfg(all(test, feature = "beam", feature = "test-observability"))]
             PeerDisposition::Close => return Err(ResidentSeatError::StaleDirectory),
         }
         Ok(value)
@@ -6871,7 +6881,7 @@ impl ResidentStore {
     }
 
     /// Visit every resident without allocating a PID staging vector.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn visit_residents(&self, mut visit: impl for<'resident> FnMut(&'resident Process)) {
         for slot in &self.arena {
             if let Some(body) = slot.body.as_deref() {
@@ -7562,7 +7572,7 @@ impl ResidentStore {
     }
 
     /// Whether one exact live resident retains the stable-ingress Action.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn resident_has_pending_action(&self, pid: &Pid) -> Result<bool, ResidentSeatError> {
         let Some(address) = self.observe(pid)? else {
             return Ok(false);
@@ -7572,7 +7582,7 @@ impl ResidentStore {
     }
 
     /// Whether one exact live resident owns a receive-removal cutoff.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn resident_has_pending_receive_removal_service(
         &self,
         pid: &Pid,
@@ -8149,7 +8159,7 @@ impl ResidentStore {
     /// Ordinary dequeue remains blocked while any recovery is pending. The
     /// scheduler must either restore the saved membership or reclaim the exact
     /// address and select a fresh parked, queued, or terminal disposition.
-    #[cfg(test)]
+    #[cfg(all(test, any(feature = "beam", feature = "test-observability")))]
     pub(crate) fn recover(
         &mut self,
         address: ResidentAddress,
@@ -9696,7 +9706,7 @@ impl<'store> RunLease<'store> {
         self.store_mut().commit_prepared_pending(prepared);
     }
 
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     fn restore_pending_front(&mut self, prepared: PreparedPendingResident) {
         assert!(
             prepared.insert,
@@ -9735,7 +9745,7 @@ impl<'store> RunLease<'store> {
     /// runnable. The holder remains the execution authority, so the Action
     /// consumer restores `TrapWaiting` and uses this allocation-complete
     /// purpose instead of publishing the saved bytecode continuation.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn retain_immediate_receive_removal_service(&mut self) -> bool {
         self.retain_immediate_service(PendingResidentServiceKind::ReceiveRemoval)
     }
@@ -9786,7 +9796,7 @@ impl<'store> RunLease<'store> {
         true
     }
 
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn origin_is_queued(&self) -> bool {
         matches!(self.origin, LeaseOrigin::Queued(_))
     }
@@ -11062,7 +11072,7 @@ impl<'store> RunLease<'store> {
         self.store().pid_key(pid) == Some(self.address.key)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "beam"))]
     fn addresses_key(&self, key: &dreamvm_process::LocalPidKey) -> bool {
         ResidentKey::from_local_key(&self.store().identity_domain, key) == Some(self.address.key)
     }
@@ -11071,7 +11081,7 @@ impl<'store> RunLease<'store> {
         self.store().writable_address(pid)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "beam"))]
     fn address_by_key(
         &self,
         key: &dreamvm_process::LocalPidKey,
@@ -11098,7 +11108,7 @@ impl<'store> RunLease<'store> {
     /// reachable through the shared store borrow. Reads therefore need neither
     /// the withdrawal ledger nor a mutable lease, which is what lets shared
     /// `ResidentOps` callbacks observe a peer under `&self`.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "beam"))]
     pub(crate) fn visit_any_process(
         &self,
         pid: &Pid,
@@ -11117,7 +11127,7 @@ impl<'store> RunLease<'store> {
 
     /// Read any resident of this owner by packed local key, without a
     /// withdrawal. See [`RunLease::visit_any_process`].
-    #[cfg(test)]
+    #[cfg(all(test, feature = "beam"))]
     pub(crate) fn visit_any_process_by_key(
         &self,
         key: &dreamvm_process::LocalPidKey,
@@ -11138,7 +11148,7 @@ impl<'store> RunLease<'store> {
     ///
     /// The address is revalidated first, so a stale coordinate cannot alias a
     /// recycled slot.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "beam"))]
     fn read_peer_body(&self, peer: ResidentAddress) -> &ResidentBody {
         assert_ne!(
             peer.slot, self.address.slot,
@@ -11252,7 +11262,7 @@ impl<'store> RunLease<'store> {
     /// lease's saved gap. This narrow surface exists for semantic operations
     /// such as an I/O-reply intercept which must retire both halves of a
     /// monitor owned by two residents other than the current sender.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "beam"))]
     pub(crate) fn with_two_peer_bodies_mut<R>(
         &mut self,
         first: &Pid,
@@ -11699,7 +11709,7 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
     }
 
     /// Whether the withdrawn current resident retains a service retry marker.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn has_pending_service(&self) -> bool {
         self.store
             .pending_service
@@ -11708,7 +11718,7 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
     }
 
     /// Current allocation-retry attempt for a semantic Service barrier.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn lexical_semantic_service_attempt(&self) -> Option<u8> {
         self.pending_service.as_ref().and_then(|pending| {
             (pending.kind == PendingResidentServiceKind::LexicalSemantic).then_some(pending.attempt)
@@ -11716,7 +11726,7 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
     }
 
     /// Current allocation retry attempt for a selected receive removal.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn receive_removal_service_attempt(&self) -> Option<u8> {
         self.pending_service.as_ref().and_then(|pending| {
             (pending.kind == PendingResidentServiceKind::ReceiveRemoval).then_some(pending.attempt)
@@ -11724,7 +11734,7 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
     }
 
     /// Retire the semantic Service marker after its instruction settles.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn complete_lexical_semantic_service(&mut self) -> bool {
         if !self
             .pending_service
@@ -11738,7 +11748,7 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
     }
 
     /// Retire the selected receive Service marker after removal or abort.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn complete_receive_removal_service(&mut self) -> bool {
         if !self
             .pending_service
@@ -11812,7 +11822,7 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
         self.address.directory
     }
 
-    #[cfg(any(test, feature = "beam"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn address(&self) -> ResidentAddress {
         self.address
     }
@@ -12036,7 +12046,7 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
     }
 
     /// Whether the active resident owns this exact pending action.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn has_current_pending_action(&self) -> bool {
         self.store
             .pending_action
@@ -12046,7 +12056,7 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
     }
 
     /// Retire the active resident's exact action after its transaction settles.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn complete_current_pending_action(&mut self) {
         assert!(
             self.has_current_pending_action(),
@@ -12185,7 +12195,7 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
         self.slot_requests
     }
 
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn has_required_inbox_prefix(&self) -> bool {
         self.required_inbox_prefix.is_pending()
     }
@@ -13335,7 +13345,7 @@ impl<'store> PeerWithdrawal<'store> {
                 self.store.enqueue_prevalidated(self.address.slot, plan);
                 Ok(())
             }
-            #[cfg(all(test, feature = "test-observability"))]
+            #[cfg(all(test, feature = "beam", feature = "test-observability"))]
             PeerDisposition::Close => {
                 self.prevalidate()?;
                 let repaired = self.repair_current_origin_after_withdrawal(*current_origin)?;
@@ -14271,6 +14281,7 @@ mod tests {
             pid
         }
 
+        #[cfg(feature = "beam")]
         fn queue_state(&self) -> ([Lane; 3], Vec<Membership>) {
             (
                 self.store.lanes,
@@ -14282,6 +14293,7 @@ mod tests {
             )
         }
 
+        #[cfg(feature = "beam")]
         fn corrupt_normal_endpoint(&mut self, front: bool) {
             let lane = self.store.lanes[QueueLane::Normal.index()];
             let endpoint = if front { lane.head } else { lane.tail };
@@ -15682,6 +15694,7 @@ mod tests {
     }
 
     /// Deterministic xorshift so a failing seed reproduces exactly.
+    #[cfg(feature = "beam")]
     fn next_random(state: &mut u64) -> u64 {
         *state ^= *state << 13;
         *state ^= *state >> 7;

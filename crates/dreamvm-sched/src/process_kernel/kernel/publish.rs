@@ -3479,7 +3479,7 @@ impl ProcessKernel {
     }
 
     /// Resume one autoload waiter through an exact-generation owner action.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn publish_selected_autoload_ready(&mut self, target: &DreamPid) -> bool {
         let route = match self.state.pid_directory_handle().resolve_route(target) {
             Ok(route) => route,

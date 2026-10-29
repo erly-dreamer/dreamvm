@@ -39,9 +39,9 @@ use dreamvm_resources::{
 };
 #[cfg(feature = "beam")]
 use dreamvm_sched::Scheduler;
+use dreamvm_term::VmIdentityDomain;
 #[cfg(feature = "beam")]
 use dreamvm_term::{OwnedTerm, ResourceRef};
-use dreamvm_term::VmIdentityDomain;
 #[cfg(feature = "beam")]
 use erly_etf::Term as EtfTerm;
 

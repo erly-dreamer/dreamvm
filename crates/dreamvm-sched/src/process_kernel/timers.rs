@@ -960,7 +960,7 @@ impl ProcessKernel {
     }
 
     /// Whether one removed selected timer still owns the FIFO delivery head.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn has_pending_selected_timer_delivery(&self) -> bool {
         self.pending_selected_timer_delivery.is_some()
     }

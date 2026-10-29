@@ -563,7 +563,7 @@ use crate::resident_store::{BeamResidentStoreRootAuthority, TasklessResidentStor
 
 #[cfg(feature = "beam")]
 use crate::Task;
-#[cfg(any(feature = "beam", test))]
+#[cfg(feature = "beam")]
 use crate::resident_store::PendingResidentServiceObservation;
 use crate::resident_store::PreparedClosingResident;
 #[cfg(feature = "beam")]
@@ -2980,7 +2980,7 @@ pub struct ProcessKernel {
     fibers: NativeFiberRegistry,
     /// Test-only proof that a non-collecting arena slot does not inspect opaque
     /// native-owner registries before the physical collection gate.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "beam"))]
     native_gc_owner_proof_checks: u64,
     eval_pending: EvalPending,
     live_node: LiveNodeIdentity,
@@ -3361,7 +3361,7 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
             file_device_service: None,
             fibers: NativeFiberRegistry::new(identity_domain.clone()),
-            #[cfg(test)]
+            #[cfg(all(test, feature = "beam"))]
             native_gc_owner_proof_checks: 0,
             eval_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
             live_node,
@@ -3531,7 +3531,7 @@ impl ProcessKernel {
     }
 
     /// Coalesce one same-IP lexical semantic Service nomination.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn nominate_pending_lexical_semantic_service(
         &mut self,
         pid: &DreamPid,

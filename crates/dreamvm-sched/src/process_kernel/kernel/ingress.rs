@@ -2186,7 +2186,7 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "beam"))]
     pub(crate) fn replace_bounded_ingress_for_test(
         &mut self,
         capacity: usize,
@@ -2198,7 +2198,7 @@ impl ProcessKernel {
         self.host_op_bounded_sender()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "beam"))]
     pub(crate) fn bounded_ingress_len_for_test(&self) -> usize {
         self.bounded_rx.len()
     }
@@ -2895,7 +2895,7 @@ impl ProcessKernel {
     }
 
     /// Route one cross-scheduler signal to its owning sibling.
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn try_route_cross_sched(
         &self,
         signal: dreamvm_resources::cross_sched::CrossSchedSignal,

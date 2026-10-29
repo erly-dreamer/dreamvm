@@ -327,7 +327,7 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
                 file_device_service: _,
             fibers,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "beam"))]
                 native_gc_owner_proof_checks: _,
             eval_pending: _,
             live_node,
@@ -699,7 +699,7 @@ impl ProcessKernel {
             host_attachments,
             file_device_service: _file_device_service,
             fibers,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "beam"))]
             native_gc_owner_proof_checks,
             eval_pending: _eval_pending,
             live_node: _live_node,
@@ -731,7 +731,7 @@ impl ProcessKernel {
                 retained_spawn_child_request: _,
             literal_release_queue: _,
         } = self;
-        #[cfg(test)]
+        #[cfg(all(test, feature = "beam"))]
         {
             *native_gc_owner_proof_checks = native_gc_owner_proof_checks.saturating_add(1);
         }

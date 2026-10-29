@@ -85,7 +85,7 @@ impl ProcessKernel {
             host_attachments,
             file_device_service: _,
             fibers,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "beam"))]
             native_gc_owner_proof_checks,
             eval_pending: _,
             live_node: _,
@@ -114,7 +114,7 @@ impl ProcessKernel {
                 retained_spawn_child_request: _,
             literal_release_queue: _,
         } = self;
-        #[cfg(test)]
+        #[cfg(all(test, feature = "beam"))]
         {
             *native_gc_owner_proof_checks = native_gc_owner_proof_checks.saturating_add(1);
         }
@@ -4020,7 +4020,7 @@ impl ProcessKernel {
         (progressed, Vec::new(), retry)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "beam"))]
     pub(crate) fn drive_rust_hosts_with(
         &mut self,
         #[cfg(feature = "beam")] mut port_table: Option<&mut dreamvm_port::PortTable>,

@@ -1675,7 +1675,7 @@ pub(crate) fn assemble_selected_owner_exit_post_close(
         .take()
         .expect("the process close was prevalidated");
     // Native-only shutdown has no application-controller policy.
-    #[cfg(all(not(feature = "beam"), not(test)))]
+    #[cfg(not(feature = "beam"))]
     let _ = was_application_controller;
     let mut prepared = prepared;
     prepared.cleanup.install_owner_exit(owner_exit);
@@ -1683,7 +1683,7 @@ pub(crate) fn assemble_selected_owner_exit_post_close(
         prepared,
         PreparedSelectedResidentCloseState {
             closing,
-            #[cfg(any(feature = "beam", test))]
+            #[cfg(feature = "beam")]
             was_application_controller,
             containment: false,
             retry: None,
@@ -1938,7 +1938,7 @@ impl Drop for PendingSelectedOwnerExitClaim<'_> {
             } = selected;
             debug_assert!(selected_retry.is_none());
             // Native-only shutdown has no application-controller policy.
-            #[cfg(all(not(feature = "beam"), not(test)))]
+            #[cfg(not(feature = "beam"))]
             let _ = was_application_controller;
             let mut prepared = prepared;
             prepared.cleanup.install_owner_exit(owner_exit);
@@ -1946,7 +1946,7 @@ impl Drop for PendingSelectedOwnerExitClaim<'_> {
                 prepared,
                 PreparedSelectedResidentCloseState {
                     closing,
-                    #[cfg(any(feature = "beam", test))]
+                    #[cfg(feature = "beam")]
                     was_application_controller,
                     containment: true,
                     retry: None,
@@ -3572,7 +3572,7 @@ pub(crate) fn wait_selected_cleanup_admission(attempt: &mut u8) {
 
 pub(crate) struct PreparedSelectedResidentCloseState {
     pub(crate) closing: PreparedClosingResident,
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) was_application_controller: bool,
     pub(crate) containment: bool,
     pub(crate) retry: Option<PreparedPendingResident>,
@@ -4631,7 +4631,7 @@ impl PreparedSelectedResidentCloseState {
     fn assert_detached_terminal_field_contract(&self) {
         let Self {
             closing,
-            #[cfg(any(feature = "beam", test))]
+            #[cfg(feature = "beam")]
             was_application_controller,
             containment,
             retry,
@@ -4650,7 +4650,7 @@ impl PreparedSelectedResidentCloseState {
             schedule_close_handed_off,
         } = self;
         let _: &PreparedClosingResident = closing;
-        #[cfg(any(feature = "beam", test))]
+        #[cfg(feature = "beam")]
         let _: &bool = was_application_controller;
         let _: &bool = containment;
         let _: &Option<PreparedPendingResident> = retry;
@@ -5102,12 +5102,12 @@ impl PreparedSelectedResidentTerminal {
         Ok(false)
     }
 
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn reason(&self) -> &OwnedTerm {
         self.prepared.cleanup.owner_exit().external_reason()
     }
 
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn take_reason(&mut self) -> OwnedTerm {
         self.prepared
             .cleanup
@@ -5115,7 +5115,7 @@ impl PreparedSelectedResidentTerminal {
             .take_external_reason()
     }
 
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn take_exit_traces(&mut self) -> Vec<dreamvm_process::SelectedPreparedExitTrace> {
         self.prepared.cleanup.owner_exit_mut().take_exit_traces()
     }
@@ -5136,12 +5136,12 @@ impl PreparedSelectedResidentTerminal {
             .is_some_and(|completion| completion.preserves_transient_route())
     }
 
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn port_monitors_out(&self) -> &[(DreamRef, dreamvm_process::PortMonitorOut)] {
         self.prepared.cleanup.owner_exit().port_monitors_out()
     }
 
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn was_application_controller(&self) -> bool {
         self.was_application_controller
     }
@@ -5158,7 +5158,7 @@ impl PreparedSelectedResidentTerminal {
         self.retry_attempt = attempt;
     }
 
-    #[cfg(any(feature = "beam", test))]
+    #[cfg(feature = "beam")]
     pub(crate) fn take_retry(&mut self) -> PreparedPendingResident {
         self.retry
             .take()
