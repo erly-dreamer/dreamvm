@@ -759,6 +759,70 @@ impl Drop for SelectedBinding {
 pub(crate) struct CodeBindingLease {
     binding: Arc<SelectedBinding>,
 }
+// Each slot retains only text and its exact generation binding. The fixed box
+// keeps every code prefix stable until the lexical lender and machine frames
+// have both returned. Exhaustion declines the next call before its debit.
+#[cfg(feature = "canonical-run-jit")]
+struct CanonicalCodeSlot {
+    prefix: crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalCodePrefix,
+    binding: Option<CodeBindingLease>,
+}
+
+#[cfg(feature = "canonical-run-jit")]
+struct CanonicalCodeSlots {
+    slots: Box<[CanonicalCodeSlot]>,
+    used: usize,
+}
+
+#[cfg(feature = "canonical-run-jit")]
+impl CanonicalCodeSlots {
+    // Bounds both retained text custody and the native machine call chain.
+    const CAPACITY: usize = 64;
+
+    fn try_new() -> Option<Self> {
+        use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, AbiVersion};
+        use crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalCodePrefix;
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(Self::CAPACITY).ok()?;
+        slots.resize_with(Self::CAPACITY, || CanonicalCodeSlot {
+            prefix: CanonicalCodePrefix {
+                header: AbiHeader::new(AbiKind::CODE_CTX, AbiVersion::new(3, 6), AbiLayout::of::<CanonicalCodePrefix>()),
+                view: core::ptr::null(),
+            },
+            binding: None,
+        });
+        Some(Self { slots: slots.into_boxed_slice(), used: 0 })
+    }
+
+    fn has_capacity(&self) -> bool { self.used < self.slots.len() }
+
+    fn binding(&self, index: usize) -> Option<&CodeBindingLease> {
+        self.slots.get(index)?.binding.as_ref()
+    }
+
+    fn insert(
+        &mut self, binding: CodeBindingLease,
+        callable: &dreamvm_code_server::CallableGenerationLease, entry_ip: usize,
+    ) -> Result<crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView, CodeBindingLease> {
+        let qualified = (|| {
+            if self.used == self.slots.len() || !binding.matches_activation(callable) { return None; }
+            let artifact = binding.binding.artifact.as_ref()?;
+            let (plan, _) = artifact.canonical_run_packet()?;
+            let ordinal = plan.entry();
+            if plan.sites().get(ordinal as usize)?.source.offset.index() != entry_ip { return None; }
+            Some((artifact.canonical_run_entry()?.as_ptr(), ordinal))
+        })();
+        let Some((entry, ordinal)) = qualified else { return Err(binding); };
+        let slot = &mut self.slots[self.used];
+        slot.prefix.view = Arc::as_ptr(&binding.binding).cast();
+        slot.binding = Some(binding);
+        self.used += 1;
+        Ok(crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView {
+            entry, code: &slot.prefix, ordinal,
+        })
+    }
+}
+
 impl CodeBindingLease {
     #[cfg(feature = "scoped-transaction-jit")]
     fn transaction_parts(
@@ -826,6 +890,11 @@ enum SelectedPacket {
         plan: dreamvm_native_statepoint::TransactionPlan,
         costs: crate::execution_word_lowering::transaction_control::TransactionSourceCosts,
     },
+    #[cfg(feature = "canonical-run-jit")]
+    CanonicalRun {
+        plan: dreamvm_native_statepoint::TransactionPlan,
+        sources: Box<[crate::execution_word_lowering::canonical_run_control::CanonicalRunSource]>,
+    },
 }
 impl SelectedPacket {
     fn retained_heap_bytes(&self) -> Option<u64> {
@@ -837,6 +906,16 @@ impl SelectedPacket {
             Self::Transaction { plan, costs } => plan
                 .retained_heap_bytes()?
                 .checked_add(costs.retained_heap_bytes()?),
+            #[cfg(feature = "canonical-run-jit")]
+            Self::CanonicalRun { plan, sources } => {
+                let mut bytes = plan.retained_heap_bytes()?.checked_add(
+                    u64::try_from(sources.len().checked_mul(size_of::<crate::execution_word_lowering::canonical_run_control::CanonicalRunSource>())?).ok()?
+                )?;
+                for source in sources.iter() {
+                    bytes = bytes.checked_add(u64::try_from(source.select_targets.capacity().checked_mul(size_of::<(u32, u32)>())?).ok()?)?;
+                }
+                Some(bytes)
+            }
         }
     }
     fn bind(&self, module: &DreamModule) -> Result<(), SelectedBindingError> {
@@ -861,6 +940,10 @@ impl SelectedPacket {
                     .bind(module)
                     .map_err(|_| SelectedBindingError::Source)?;
             }
+            #[cfg(feature = "canonical-run-jit")]
+            Self::CanonicalRun { plan, .. } => {
+                plan.execution().bind(module).map_err(|_| SelectedBindingError::Source)?;
+            }
         }
         Ok(())
     }
@@ -870,6 +953,8 @@ struct SelectedArtifactOwner {
     packet: Option<SelectedPacket>,
     #[cfg(feature = "scoped-transaction-jit")]
     transaction_entry: Option<std::ops::Range<usize>>,
+    #[cfg(feature = "canonical-run-jit")]
+    canonical_run_entry: Option<std::ops::Range<usize>>,
     actual: BuildActual,
     accounting: BuildProductAccounting,
     retirement: Mutex<Option<Arc<ServiceInner>>>,
@@ -890,6 +975,8 @@ impl SelectedArtifactOwner {
             SelectedPacket::Term(_) => None,
             #[cfg(feature = "scoped-transaction-jit")]
             SelectedPacket::Transaction { .. } => None,
+            #[cfg(feature = "canonical-run-jit")]
+            SelectedPacket::CanonicalRun { .. } => None,
         }
     }
     #[cfg(feature = "scoped-term-control-jit")]
@@ -899,6 +986,8 @@ impl SelectedArtifactOwner {
             SelectedPacket::Integer(_) => None,
             #[cfg(feature = "scoped-transaction-jit")]
             SelectedPacket::Transaction { .. } => None,
+            #[cfg(feature = "canonical-run-jit")]
+            SelectedPacket::CanonicalRun { .. } => None,
         }
     }
     #[cfg(feature = "scoped-transaction-jit")]
@@ -913,6 +1002,19 @@ impl SelectedArtifactOwner {
             _ => None,
         }
     }
+    #[cfg(feature = "canonical-run-jit")]
+    fn canonical_run_packet(&self) -> Option<(&dreamvm_native_statepoint::TransactionPlan, &[crate::execution_word_lowering::canonical_run_control::CanonicalRunSource])> {
+        match self.packet.as_ref()? {
+            SelectedPacket::CanonicalRun { plan, sources } => Some((plan, sources)),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "canonical-run-jit")]
+    fn canonical_run_entry(&self) -> Option<crate::safe_artifact_loader::QualifiedCanonicalRunEntry<'_>> {
+        self.text.as_ref()?.canonical_run_entry(self.canonical_run_entry.clone()?)
+    }
+
     fn arm_retirement(&self, inner: Arc<ServiceInner>) {
         let mut retirement = lock(&self.retirement);
         assert!(retirement.is_none(), "an admitted artifact retires once");
@@ -3632,6 +3734,8 @@ enum SelectedProductProof {
     Integer(crate::compiler::integer_machine_child_proof::IntegerMachineChildObjectProof),
     #[cfg(feature = "scoped-transaction-jit")]
     Transaction(crate::compiler::transaction_text_provider::TransactionObjectProof),
+    #[cfg(feature = "canonical-run-jit")]
+    CanonicalRun(crate::compiler::canonical_run_text_provider::CanonicalRunObjectProof),
 }
 
 fn finish_selected_product(
@@ -3659,6 +3763,10 @@ fn finish_selected_product(
                 &inner.accounting,
             )
         }
+        #[cfg(feature = "canonical-run-jit")]
+        SelectedProductProof::CanonicalRun(proof) => {
+            crate::safe_artifact_loader::load_canonical_run_artifact_for_store(artifact, proof, &inner.accounting)
+        }
         #[cfg(feature = "scoped-term-control-jit")]
         SelectedProductProof::None
             if key.dimensions().product
@@ -3679,6 +3787,13 @@ fn finish_selected_product(
             artifact
                 .qualify_transaction_extent(plan, costs)
                 .ok_or(NativeTextTerminal::BackendRejected)?,
+        ),
+        _ => None,
+    };
+    #[cfg(feature = "canonical-run-jit")]
+    let canonical_run_entry = match &packet {
+        SelectedPacket::CanonicalRun { plan, sources } => Some(
+            artifact.qualify_canonical_run_extent(plan, sources).ok_or(NativeTextTerminal::BackendRejected)?
         ),
         _ => None,
     };
@@ -3710,6 +3825,8 @@ fn finish_selected_product(
         packet: Some(packet),
         #[cfg(feature = "scoped-transaction-jit")]
         transaction_entry,
+        #[cfg(feature = "canonical-run-jit")]
+        canonical_run_entry,
         actual,
         accounting: inner.product_accounting.clone(),
         retirement: Mutex::new(None),
