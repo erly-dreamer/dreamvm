@@ -351,6 +351,9 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
                     dispatcher.commit_resolved_user_module_call_with_nomination(target_owner, entry_ip, arity, None, None, false), true,
                 ),
             };
+            if parked_call_requires_register_publication(&step) {
+                dispatcher.process.record_saved_otp_argument_register_count(arity as usize);
+            }
             dispatcher.reconcile_canonical_run_transition(&step);
             let mut next_ip = dispatcher.process.ip;
             let mut fcalls = dispatcher.process.fcalls;
