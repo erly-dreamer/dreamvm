@@ -714,17 +714,18 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
     /// Inspect the actual waiting caller Y0 through the complete root visitor.
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]
-    pub fn test_parent_y_root_inventory(&mut self) -> Option<(dreamvm_term::Pid, usize, usize, usize, bool)> {
+    pub fn test_parent_y_root_inventory(&mut self) -> Option<(dreamvm_term::Pid, usize, usize, usize, bool, bool)> {
         self.with_dispatcher(|dispatcher| {
             let frame = dispatcher.process.call_stack.last()?;
             let index = frame.caller_y_top.checked_sub(1)?;
             let word = *dispatcher.process.y_stack.get(index)?;
             let terms = dispatcher.proc_ctx.as_ref()?.term_context?;
-            let mut is_tuple = false;
+            let mut tuple = None;
             terms.with_term_ref(word, &mut |term| {
-                is_tuple = term.tuple_arity().ok().flatten() == Some(2);
+                tuple = term.with_tuple(|tuple| (tuple.arity(), tuple.test_is_young_direct())).ok().flatten();
             }).ok()?;
-            if !is_tuple { return None; }
+            let (arity, young) = tuple?;
+            if arity != 2 { return None; }
             let x_extent = dispatcher.process.x_regs.len();
             let y_extent = dispatcher.process.y_stack.len();
             let mut x = 0usize;
@@ -746,7 +747,7 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
                 |_, _, _, _, _| retained_workspace.set(true),
                 |_, _, _, _, _, _| retained_workspace.set(true),
             );
-            Some((dispatcher.process.pid.clone(), x, y, other, retained_workspace.get()))
+            Some((dispatcher.process.pid.clone(), x, y, other, retained_workspace.get(), young))
         }).flatten()
     }
 

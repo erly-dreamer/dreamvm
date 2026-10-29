@@ -38,6 +38,7 @@ test-observability = [
     "dreamvm-native-code/test-observability",
     "dreamvm-bif-erlang/test-observability",
     "dreamvm-process/test-observability",
+    "dreamvm-term/test-observability",
 ]
 
 [dependencies]
