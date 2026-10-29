@@ -786,6 +786,10 @@ impl ResidentCallbackContext<'_, '_> {
         let mut callbacks = ResidentCallbacks::new(
             Self::visit_process,
             Self::visit_process_mut,
+            |context, current| match &context.residents {
+                ResidentAccess::Split { current: bound, .. } => std::ptr::addr_eq(*bound, current),
+                ResidentAccess::Current(_) | ResidentAccess::Unleased(_) => false,
+            },
             #[cfg(feature = "beam")]
             Self::native_quiet_ready,
             #[cfg(not(feature = "beam"))]

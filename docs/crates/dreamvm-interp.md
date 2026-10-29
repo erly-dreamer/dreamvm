@@ -21,6 +21,9 @@ full scheduler, code-path, trap, or distribution runtime.
 
 `Dispatcher` drives a `ProcessImpl` under scheduler-supplied
 `ProcessBifCtx`, resident operations and a call-scoped process term lender.
+The scheduler joins the interpreter PID to the original current resident once
+at binding. Actor-known signal, receive, trace and GC observations use that
+resident loan, while explicit target identities retain their live lookup checks.
 Read-mostly service handles borrow their existing VM owners for one dispatcher
 entry. Only an escaping trap, code request or retained operation clones its
 required handle. The module snapshot is immutable for that entry, then is

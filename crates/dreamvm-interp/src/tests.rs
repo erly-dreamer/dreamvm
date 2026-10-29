@@ -6865,17 +6865,9 @@ fn link_exit_for_unlinking_link_is_dropped() {
 
     process.ip = 0;
 
-    let caller_key = process_table
-        .local_pid_key(&caller_erl_pid)
-        .expect("the published receiver belongs to this exact process table");
-    let current = dreamvm_process::CurrentResident::new(&caller_erl_pid, &caller_key);
     let bif_services = crate::resident::lexical::TestBifServices::new();
-    let mut ctx = ProcessBifCtx::for_test_with_current(
-        &mut process_table,
-        &process_bif_table,
-        &atom_table,
-        &bif_services,
-        Some(current),
+    let mut ctx = ProcessBifCtx::for_test(
+        &mut process_table, &process_bif_table, &atom_table, &bif_services,
     );
 
     let result = dispatch_loop(&mut process, &module, &bif_table, Some(&mut ctx), false);
@@ -6887,7 +6879,7 @@ fn link_exit_for_unlinking_link_is_dropped() {
         Err(InterpError::ResidentSignalServiceBoundary)
     ));
     assert_eq!(process.ip, 1, "the receive remains at its service entry");
-    assert!(ctx.resident_ops.exact_current_has_pending_signal());
+    assert!(ctx.resident_ops.actor_has_pending_signal(&caller_erl_pid));
     assert!(ctx.resident_ops.has_link(&caller_erl_pid, &sender));
     assert!(
         ctx.resident_ops

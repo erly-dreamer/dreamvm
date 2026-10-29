@@ -314,6 +314,10 @@ pub enum ResidentInboxFetchStep {
 }
 
 trait ResidentBackend: ResidentSemanticBackend {
+    fn matches_current_lender(&self, _current: &CurrentResident<'_>) -> bool {
+        false
+    }
+
     fn try_fitting_owner_local_effect(
         &mut self,
         _source: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -709,6 +713,10 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         let Some(current) = current else {
             return;
         };
+        assert!(
+            backend.matches_current_lender(current),
+            "the current lender belongs to this resident backend"
+        );
         let domain = backend.identity_domain();
         let supplied_parts = current
             .pid

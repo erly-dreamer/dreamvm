@@ -191,6 +191,7 @@ declare_resident_semantic_callbacks! {
 pub struct ResidentCallbacks<C> {
     pub(super) visit_process: VisitProcess<C>,
     pub(super) visit_process_mut: VisitProcessMut<C>,
+    pub(super) matches_current_lender: for<'owner> fn(&C, &CurrentResident<'owner>) -> bool,
     native_quiet_ready:
         fn(&C, &LocalPidKey, u64, usize, dreamvm_gc::ProcessHeapObservation) -> bool,
     identity_domain: IdentityDomain<C>,
@@ -220,6 +221,7 @@ impl<C> ResidentCallbacks<C> {
     pub const fn new(
         visit_process: VisitProcess<C>,
         visit_process_mut: VisitProcessMut<C>,
+        matches_current_lender: for<'owner> fn(&C, &CurrentResident<'owner>) -> bool,
         native_quiet_ready: fn(
             &C,
             &LocalPidKey,
@@ -238,6 +240,7 @@ impl<C> ResidentCallbacks<C> {
         Self {
             visit_process,
             visit_process_mut,
+            matches_current_lender,
             native_quiet_ready,
             identity_domain,
             atom_table,
@@ -406,6 +409,10 @@ impl<'context, 'callbacks, C> ResidentCallbackBackend<'context, 'callbacks, C> {
 }
 
 impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
+    fn matches_current_lender(&self, current: &CurrentResident<'_>) -> bool {
+        (self.callbacks.matches_current_lender)(self.context, current)
+    }
+
     fn try_fitting_owner_local_effect(
         &mut self,
         source: &mut dreamvm_gc::ProcessTermScope<'_>,

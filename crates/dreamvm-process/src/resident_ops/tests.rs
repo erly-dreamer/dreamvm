@@ -60,6 +60,7 @@ pub(super) fn table_callbacks() -> ResidentCallbacks<ProcessTable> {
     let callbacks = ResidentCallbacks::new(
         visit_table_process,
         visit_table_process_mut,
+        |_, _| false,
         |_, _, _, _, _| false,
         ProcessTable::identity_domain,
         ProcessTable::atom_table,
@@ -73,6 +74,15 @@ pub(super) fn table_callbacks() -> ResidentCallbacks<ProcessTable> {
         ProcessTable::record_selective_receive_scan,
         ProcessTable::record_selective_receive_removal,
     );
+    callbacks
+}
+
+// The standalone lender tests explicitly own their Process and heap outside
+// the unleased table. They exercise process operations, not scheduler seating;
+// scheduler lease tests check the physical lender identity at binding.
+pub(super) fn detached_lender_callbacks() -> ResidentCallbacks<ProcessTable> {
+    let mut callbacks = table_callbacks();
+    callbacks.matches_current_lender = |_, _| true;
     callbacks
 }
 
@@ -152,7 +162,7 @@ fn current_mailbox_observations_do_not_use_generic_addressing() {
     let key = table.local_pid_key(&current).expect("current key");
     let domain = table.identity_domain().clone();
     let lender = CurrentResident::new(&current, &key, &domain, &mut process);
-    let mut callbacks = table_callbacks();
+    let mut callbacks = detached_lender_callbacks();
     callbacks.visit_process = |_, _, _| panic!("current operation cannot use pid lookup");
     callbacks.visit_process_mut = |_, _, _| panic!("current operation cannot use pid lookup");
     ResidentOps::with_callbacks(&mut table, &callbacks, Some(&lender), |ops| {

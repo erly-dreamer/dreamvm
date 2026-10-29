@@ -34,6 +34,10 @@ lifecycle services. `ResidentStore` alone composes those services with tasks,
 run lanes, Rust attachments and fibers. `ProcessKernel` is the common owner
 boundary for resident visits, effects, native receive, close and resource
 callbacks; callers do not choose between resident storage implementations.
+During a bound operation, the active lease lends its original `Process`
+separately from Store and lease metadata. Shared callbacks observe the same
+resident through a short read scope; peer effects briefly rejoin the existing
+full scope. Both return the process loan on unwind before lease settlement.
 
 The default `beam` feature includes the interpreter, loader, code server, ETS,
 ports, distribution integration and OTP services. `native-processes` provides

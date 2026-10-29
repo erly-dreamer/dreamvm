@@ -84,19 +84,9 @@ impl<'a, 'heap> ProcessBifCtx<'a, 'heap> {
         atom_table: &'a AtomTable,
         handles: &'a TestBifServices,
     ) -> Self {
-        Self::for_test_with_current(table, process_bif_table, atom_table, handles, None)
-    }
-
-    pub(crate) fn for_test_with_current(
-        table: &'a mut ProcessTable,
-        process_bif_table: &'a ProcessBifTable,
-        atom_table: &'a AtomTable,
-        handles: &'a TestBifServices,
-        current: Option<dreamvm_process::CurrentResident<'a>>,
-    ) -> Self {
         let services = table.process_services();
         ProcessBifCtx {
-            resident_ops: ResidentOps::bind(table, current),
+            resident_ops: ResidentOps::bind(table),
 
             term_context: None,
 

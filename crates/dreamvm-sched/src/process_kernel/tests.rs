@@ -6884,9 +6884,18 @@ fn the_lease_callback_context_answers_process_aware_operations() {
             );
             assert_eq!(current_matches, Some(true));
 
+            let (mut other_process, _other_heap) = dreamvm_process::Process::new_in_term_domain(
+                context.state.identity_domain().clone(),
+                current.clone(),
+                SpawnOpts::default(),
+                context.state.term_domain_lease(),
+            ).expect("a distinct fixture process can carry the same visible identity").into_parts();
             let (state, process, metadata, disposition, pending) = context.split_current();
             let lender =
                 CurrentResident::new(&current, &current_key, state.identity_domain(), process);
+            let other_lender = CurrentResident::new(
+                &current, &current_key, state.identity_domain(), &mut other_process,
+            );
             let mut split = ResidentCallbackContext {
                 state,
                 residents: ResidentAccess::Split {
@@ -6896,6 +6905,17 @@ fn the_lease_callback_context_answers_process_aware_operations() {
                 current_disposition: disposition,
                 pending_selected_timer_delivery: pending,
             };
+            let wrong = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ResidentOps::with_callbacks(
+                    &mut split, &ResidentCallbackContext::CALLBACKS, Some(&other_lender),
+                    |_| panic!("a foreign lender cannot enter the callback"),
+                );
+            }));
+            let panic = wrong.expect_err("a same-PID different lender is rejected at binding");
+            let message = panic.downcast_ref::<&str>().copied().or_else(|| {
+                panic.downcast_ref::<String>().map(String::as_str)
+            }).expect("the binding assertion carries a diagnostic");
+            assert!(message.contains("current lender belongs to this resident backend"));
             ResidentOps::with_callbacks(
                 &mut split,
                 &ResidentCallbackContext::CALLBACKS,
