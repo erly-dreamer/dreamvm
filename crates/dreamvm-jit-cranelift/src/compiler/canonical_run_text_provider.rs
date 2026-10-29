@@ -213,6 +213,33 @@ mod tests {
     }
 
     #[test]
+    fn real_child_emits_cross_function_tail_transfer() {
+        use crate::execution_word_lowering::canonical_run_control::CanonicalRunOperation;
+        let _ = dreamvm_bif_erlang::process::selected_process_bif_link_anchor();
+        let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("native_canonical_run"))
+            .expect("committed pinned real child fixture");
+        let module = dreamvm_ir::lower(&beam, &bifs).expect("real source lowers");
+        let function = module.functions.iter().find(|function| function.arity == 1
+            && module.atom(function.name).is_some_and(|name| name.as_str() == "child"))
+            .expect("real linked child");
+        let runtime = RuntimeIdentity {
+            otp_release: "test".to_owned(), runtime_profile: "test".to_owned(),
+            runtime_archives: BTreeMap::new(), features: BTreeSet::new(), capabilities: BTreeSet::new(),
+            helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+            bif_abi: crate::static_catalog::static_bif_abi_fingerprint(&bifs).expect("BIF ABI"),
+        };
+        let prepared = PreparedCanonicalRunTextArtifactBuild::prepare(&module, function, &bifs, runtime, u64::MAX)
+            .expect("bound child source");
+        assert!(prepared.sources.iter().any(|site| matches!(site.operation, CanonicalRunOperation::CrossTail { .. })),
+            "the real child must use the cross-function tail transfer");
+        let emitted = prepared.emit(4 * 1024 * 1024).expect("audited child object");
+        assert!(emitted.proof.matches(&emitted.artifact));
+    }
+
+    #[test]
     fn real_ring_loop_emits_mailbox_and_self_tail_control() {
         use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
         use crate::execution_word_lowering::canonical_run_entry_adapter::{CanonicalRunHelpers, CanonicalRunPrefix};
