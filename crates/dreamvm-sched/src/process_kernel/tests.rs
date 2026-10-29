@@ -1037,7 +1037,7 @@ fn bound_receive_hands_pending_unlink_exit_to_service() {
                     None,
                     |scope| {
                         let (task, _heap, mut resident) = scope.into_parts();
-                        let wait_ip = task
+                        let receive_ip = task
                             .module
                             .module()
                             .instructions
@@ -1046,7 +1046,7 @@ fn bound_receive_hands_pending_unlink_exit_to_service() {
                                 matches!(instruction, dreamvm_ir::Instruction::LoopRec { .. })
                             })
                             .expect("the real fixture contains a receive entry");
-                        task.interp.ip = wait_ip;
+                        task.interp.ip = receive_ip;
                         task.interp.seed_activated_dispatch_module(&task.module);
                         let peer = resident
                             .context
@@ -1130,7 +1130,7 @@ fn bound_receive_hands_pending_unlink_exit_to_service() {
                                 Err(dreamvm_interp::InterpError::ResidentSignalServiceBoundary)
                             ));
                         }
-                        assert_eq!(task.interp.ip, wait_ip);
+                        assert_eq!(task.interp.ip, receive_ip);
                         lender.with_process(|process| {
                             assert_ne!(process.pending_signal_len(), 0);
                             let rare = process.rare_opt().unwrap();
@@ -6980,11 +6980,16 @@ fn store_name_monitor_reassignment_demonitors_the_exact_original_ref() {
 #[test]
 fn the_lease_callback_context_answers_process_aware_operations() {
     let atoms = Arc::new(AtomTable::default());
-    let mut state = dreamvm_process::ProcessState::new_with_runtime_limits(
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let runtime_owner = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+    let (term_owner, term_lease) = runtime_owner.claim_term_domain_owner().unwrap();
+    let mut state = dreamvm_process::ProcessState::new_with_runtime_limits_in_term_domain(
         atoms,
         Arc::new(SpawnDefaultsStore::new()),
         Arc::new(PendingWorkDefaultsStore::new()),
         ProcessLimit::new(64).expect("the fixture process limit is valid"),
+        domain,
+        term_lease,
     );
     let mut store = crate::resident_store::ResidentStore::new(
         state.identity_domain().clone(),
@@ -7036,14 +7041,26 @@ fn the_lease_callback_context_answers_process_aware_operations() {
             );
             assert_eq!(current_matches, Some(true));
 
-            let (mut other_process, _other_heap) = dreamvm_process::Process::new_in_term_domain(
-                context.state.identity_domain().clone(),
-                current.clone(),
-                SpawnOpts::default(),
-                context.state.term_domain_lease(),
-            )
-            .expect("a distinct fixture process can carry the same visible identity")
-            .into_parts();
+            let mut other_table =
+                dreamvm_process::ProcessTable::new_with_runtime_limits_in_term_domain(
+                    context.state.arc_atom_table(),
+                    Arc::new(SpawnDefaultsStore::new()),
+                    Arc::new(PendingWorkDefaultsStore::new()),
+                    ProcessLimit::new(64).unwrap(),
+                    context.state.identity_domain().clone(),
+                    term_owner.acquire_scheduler_lease().unwrap(),
+                );
+            let other_pid = other_table
+                .reserve_direct_process(SpawnOpts::default())
+                .expect("reserve a distinct reference process")
+                .publish(&mut other_table);
+            assert_eq!(
+                other_pid, current,
+                "both fresh owners issue the same first PID"
+            );
+            let other_process = other_table
+                .get_mut(&other_pid)
+                .expect("reference process is seated");
             let (state, process, metadata, disposition, pending) = context.split_current();
             let lender =
                 CurrentResident::new(&current, &current_key, state.identity_domain(), process);
@@ -7051,7 +7068,7 @@ fn the_lease_callback_context_answers_process_aware_operations() {
                 &current,
                 &current_key,
                 state.identity_domain(),
-                &mut other_process,
+                other_process,
             );
             let mut split = ResidentCallbackContext {
                 state,
