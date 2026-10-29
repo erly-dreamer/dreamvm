@@ -1510,18 +1510,14 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
         receipt: &mut NativeCanonicalRunReceipt,
         source: Register,
         fail: u32,
-        integer: bool,
+        accepts: impl FnOnce(LexicalTermClass) -> bool,
         predicate: &mut bool,
     ) -> dreamvm_native_code::CanonicalRunOutcome {
         self.zero_cost_action(receipt, |dispatcher| {
             let class = dispatcher
                 .selected_operand_class(&Operand::Register(source))
                 .map_err(DispatchStop::Error)?;
-            let passed = if integer {
-                matches!(class, LexicalTermClass::Integer)
-            } else {
-                matches!(class, LexicalTermClass::Nil)
-            };
+            let passed = accepts(class);
             if passed {
                 dispatcher.process.ip += 1;
             } else {
@@ -1545,7 +1541,7 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
         fail: u32,
         predicate: &mut bool,
     ) -> dreamvm_native_code::CanonicalRunOutcome {
-        self.class_guard(receipt, source, fail, true, predicate)
+        self.class_guard(receipt, source, fail, |class| matches!(class, LexicalTermClass::Integer), predicate)
     }
 
     /// Test the original nil guard.
@@ -1557,7 +1553,31 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
         fail: u32,
         predicate: &mut bool,
     ) -> dreamvm_native_code::CanonicalRunOutcome {
-        self.class_guard(receipt, source, fail, false, predicate)
+        self.class_guard(receipt, source, fail, |class| matches!(class, LexicalTermClass::Nil), predicate)
+    }
+
+    /// Test the original tuple guard.
+    #[doc(hidden)]
+    pub fn is_tuple(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, fail: u32, predicate: &mut bool) -> dreamvm_native_code::CanonicalRunOutcome {
+        self.class_guard(receipt, source, fail, |class| matches!(class, LexicalTermClass::Tuple { .. }), predicate)
+    }
+
+    /// Test the original nonempty-list guard.
+    #[doc(hidden)]
+    pub fn is_nonempty_list(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, fail: u32, predicate: &mut bool) -> dreamvm_native_code::CanonicalRunOutcome {
+        self.class_guard(receipt, source, fail, |class| matches!(class, LexicalTermClass::ListCell), predicate)
+    }
+
+    /// Test the original reference guard, including resource references.
+    #[doc(hidden)]
+    pub fn is_reference(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, fail: u32, predicate: &mut bool) -> dreamvm_native_code::CanonicalRunOutcome {
+        self.class_guard(receipt, source, fail, |class| matches!(class, LexicalTermClass::Reference | LexicalTermClass::Resource), predicate)
+    }
+
+    /// Test the original tuple arity guard.
+    #[doc(hidden)]
+    pub fn test_arity(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, arity: u32, fail: u32, predicate: &mut bool) -> dreamvm_native_code::CanonicalRunOutcome {
+        self.class_guard(receipt, source, fail, |class| matches!(class, LexicalTermClass::Tuple { arity: actual } if actual == arity as usize), predicate)
     }
 
     /// Execute the original arithmetic order guard under its lexical owner.
@@ -1570,6 +1590,16 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
         fail: u32,
         predicate: &mut bool,
     ) -> dreamvm_native_code::CanonicalRunOutcome {
+        self.order_guard(receipt, left, right, fail, predicate, false)
+    }
+
+    /// Execute the original less-than guard under its lexical owner.
+    #[doc(hidden)]
+    pub fn is_lt(&mut self, receipt: &mut NativeCanonicalRunReceipt, left: Option<Register>, right: Option<Register>, fail: u32, predicate: &mut bool) -> dreamvm_native_code::CanonicalRunOutcome {
+        self.order_guard(receipt, left, right, fail, predicate, true)
+    }
+
+    fn order_guard(&mut self, receipt: &mut NativeCanonicalRunReceipt, left: Option<Register>, right: Option<Register>, fail: u32, predicate: &mut bool, less: bool) -> dreamvm_native_code::CanonicalRunOutcome {
         self.zero_cost_action(receipt, |dispatcher| {
             let owner = dispatcher.cur_module.owner().dispatch_borrow();
             let ip = dispatcher.process.ip;
@@ -1578,17 +1608,20 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
             let (a, b) = match (left.as_ref(), right.as_ref()) {
                 (Some(a), Some(b)) => (a, b),
                 _ => {
-                    let Some(Instruction::IsGe { a, b, .. }) = owner.module().instructions.get(ip)
-                    else {
-                        return Ok(false);
+                    let operands = match owner.module().instructions.get(ip) {
+                        Some(Instruction::IsLt { a, b, .. }) if less => Some((a, b)),
+                        Some(Instruction::IsGe { a, b, .. }) if !less => Some((a, b)),
+                        _ => None,
                     };
+                    let Some((a, b)) = operands else { return Ok(false); };
                     (left.as_ref().unwrap_or(a), right.as_ref().unwrap_or(b))
                 }
             };
             let mut fcalls = dispatcher.process.fcalls;
             let order = dispatcher.selected_arithmetic_order(a, b, ip, &mut fcalls);
             dispatcher.process.fcalls = fcalls;
-            let passed = order.map_err(DispatchStop::Error)? != std::cmp::Ordering::Less;
+            let is_less = order.map_err(DispatchStop::Error)? == std::cmp::Ordering::Less;
+            let passed = if less { is_less } else { !is_less };
             if passed {
                 dispatcher.process.ip += 1;
             } else {
