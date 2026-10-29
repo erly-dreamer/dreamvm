@@ -401,6 +401,57 @@ impl TransactionPlan {
             })
     }
 
+    /// Derive the terminal after adjacent same-register tuple projections.
+    ///
+    /// This is a source query, not permission to execute any field. Every
+    /// field still requires its original runtime qualification and accounting.
+    pub fn adjacent_tuple_projection_terminal(&self, start: u32) -> Option<u32> {
+        use dreamvm_ir::ControlFlowEdgeKind;
+        let first = self.sites.get(start as usize)?;
+        if first.kind != TransactionSiteKind::Frontier(TransactionFrontier::GetTupleElement) {
+            return None;
+        }
+        let first_node = self.execution.instruction(first.source.offset)?;
+        let [root] = first_node.term_uses() else {
+            return None;
+        };
+        let mut current = start;
+        let mut fields = 0u32;
+        loop {
+            let site = self.sites.get(current as usize)?;
+            let node = self.execution.instruction(site.source.offset)?;
+            if site.kind != TransactionSiteKind::Frontier(TransactionFrontier::GetTupleElement)
+                || node.term_uses() != [*root]
+            {
+                return None;
+            }
+            let [action] = node.actions() else { return None };
+            if !matches!(action.kind, ControlFlowEdgeKind::FallThrough) {
+                return None;
+            }
+            let next = current.checked_add(1)?;
+            let next_site = self.sites.get(next as usize)?;
+            if site.source.offset.index().checked_add(1) != Some(next_site.source.offset.index())
+                || !action.target.is_some_and(|target| {
+                    target.source() == next_site.source
+                        && target.subsite() == dreamvm_ir::InstructionSubsite::Instruction
+                })
+            {
+                return None;
+            }
+            fields += 1;
+            let next_node = self.execution.instruction(next_site.source.offset)?;
+            if node.term_definitions().contains(root)
+                || self.predecessors.get(next as usize) != Some(&1)
+                || next_site.kind != TransactionSiteKind::Frontier(TransactionFrontier::GetTupleElement)
+                || next_node.term_uses() != [*root]
+            {
+                return (fields >= 2).then_some(next);
+            }
+            current = next;
+        }
+    }
+
     /// Prove one exact successful returning call within its original function.
     /// Exceptional edges and later calls end this proof rather than inheriting it.
     /// The binding must belong to this exact plan and can be reused for all
