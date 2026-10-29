@@ -1776,8 +1776,7 @@ pub(crate) fn audit_closed_control(function: &Function, sources: &[CanonicalRunS
                 && function.dfg.resolve_aliases(args[1]) == function.dfg.resolve_aliases(run)
                 && i32::from(offset) == offset_of!(CanonicalRunPrefix, source_ordinal) as i32
             {
-                let Some(index) =
-                    constant(function, args[0]).and_then(|n| usize::try_from(n).ok())
+                let Some(index) = constant(function, args[0]).and_then(|n| usize::try_from(n).ok())
                 else {
                     return false;
                 };

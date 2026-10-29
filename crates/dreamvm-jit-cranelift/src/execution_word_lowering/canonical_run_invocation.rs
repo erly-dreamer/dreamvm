@@ -1605,7 +1605,12 @@ pub(crate) mod observation {
         LOOP_PLAN.set(None);
         COUNTS.set(Counts::default());
         FORCE_MINOR.set(false);
-        GEN_PLANS.set(Some(GenPlans { client, reply, servers: server, callback }));
+        GEN_PLANS.set(Some(GenPlans {
+            client,
+            reply,
+            servers: server,
+            callback,
+        }));
     }
     pub(crate) fn begin(parent_plan: [u8; 32], child_plan: [u8; 32], loop_plan: [u8; 32]) {
         GEN_PLANS.set(None);
@@ -1734,7 +1739,8 @@ pub(crate) mod observation {
         semantic: bool,
     ) {
         let mut counts = COUNTS.get();
-        if semantic && status == super::Outcome::Continue
+        if semantic
+            && status == super::Outcome::Continue
             && let (Some(plan), Some(plans)) = (plan, GEN_PLANS.get())
         {
             if plan == plans.client {

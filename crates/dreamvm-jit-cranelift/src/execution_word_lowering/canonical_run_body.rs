@@ -126,8 +126,7 @@ pub(crate) fn lower_canonical_run(
                 MemFlagsData::new(),
                 run,
                 (offset_of!(CanonicalRunPrefix, helpers)
-                    + offset_of!(CanonicalRunHelpers, scalar_prepare))
-                    as i32,
+                    + offset_of!(CanonicalRunHelpers, scalar_prepare)) as i32,
             );
             let mut sig = object.make_signature();
             sig.call_conv = CallConv::SystemV;
@@ -150,11 +149,10 @@ pub(crate) fn lower_canonical_run(
                 &[run, code, ordinal, left_arg, right_arg, kinds],
             );
             let outcome = builder.inst_results(call)[0];
-            let ready = builder.ins().icmp_imm(
-                IntCC::Equal,
-                outcome,
-                CanonicalRunOutcome::Continue as i64,
-            );
+            let ready =
+                builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, outcome, CanonicalRunOutcome::Continue as i64);
             let calculate = builder.create_block();
             let refused = builder.create_block();
             builder.ins().brif(ready, calculate, &[], refused, &[]);
@@ -218,8 +216,7 @@ pub(crate) fn lower_canonical_run(
                 MemFlagsData::new(),
                 run,
                 (offset_of!(CanonicalRunPrefix, helpers)
-                    + offset_of!(CanonicalRunHelpers, scalar_publish))
-                    as i32,
+                    + offset_of!(CanonicalRunHelpers, scalar_publish)) as i32,
             );
             let mut sig = object.make_signature();
             sig.call_conv = CallConv::SystemV;
@@ -234,16 +231,14 @@ pub(crate) fn lower_canonical_run(
             let sig = builder.import_signature(sig);
             let dst = builder.ins().iconst(I32, i64::from(destination));
             let live = builder.ins().iconst(I32, i64::from(live));
-            let call =
+            let call = builder
+                .ins()
+                .call_indirect(sig, helper, &[run, code, ordinal, dst, live]);
+            let outcome = builder.inst_results(call)[0];
+            let completed =
                 builder
                     .ins()
-                    .call_indirect(sig, helper, &[run, code, ordinal, dst, live]);
-            let outcome = builder.inst_results(call)[0];
-            let completed = builder.ins().icmp_imm(
-                IntCC::Equal,
-                outcome,
-                CanonicalRunOutcome::Continue as i64,
-            );
+                    .icmp_imm(IntCC::Equal, outcome, CanonicalRunOutcome::Continue as i64);
             let escaped = builder.create_block();
             builder.ins().brif(completed, next, &[], escaped, &[]);
             builder.switch_to_block(escaped);
@@ -262,8 +257,7 @@ pub(crate) fn lower_canonical_run(
                 MemFlagsData::new(),
                 run,
                 (offset_of!(CanonicalRunPrefix, helpers)
-                    + offset_of!(CanonicalRunHelpers, local_tail_prepare))
-                    as i32,
+                    + offset_of!(CanonicalRunHelpers, local_tail_prepare)) as i32,
             );
             let mut sig = object.make_signature();
             sig.call_conv = CallConv::SystemV;
@@ -493,10 +487,9 @@ pub(crate) fn lower_canonical_run(
                 .extend([AbiParam::new(I64), AbiParam::new(I64), AbiParam::new(I32)]);
             sig.returns.push(AbiParam::new(I32));
             let sig = builder.import_signature(sig);
-            let child =
-                builder
-                    .ins()
-                    .call_indirect(sig, entry, &[run, child_code, child_ordinal]);
+            let child = builder
+                .ins()
+                .call_indirect(sig, entry, &[run, child_code, child_ordinal]);
             let outcome = builder.inst_results(child)[0];
             let restored = builder.ins().icmp_imm(
                 IntCC::Equal,
