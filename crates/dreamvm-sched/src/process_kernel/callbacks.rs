@@ -9,11 +9,11 @@ use crate::resident_store::{ActiveBeamResidentMetadata, ActiveBeamResidentReadSc
 /// boundary work constructs it from the same store with no current lease.
 ///
 /// The two halves are disjoint fields, so the borrow checker alone separates
-/// the resident-independent state from the resident owner: shared callbacks
-/// receive `&Self` and reach the lease's read surface, mutating callbacks
-/// receive `&mut Self` and reach its withdrawal surface. There is no interior
-/// mutability and therefore no dynamic-borrow failure mode. Higher-ranked
-/// visitors keep every resident reference inside its call.
+/// the resident-independent state from the resident owner. A split callback
+/// lends the original current process for each observation or effect, and
+/// rejoins mutable lease metadata only for operations that need the Store.
+/// Each loan ends before another begins, including during unwinding.
+/// Higher-ranked visitors keep every resident reference inside its call.
 /// The resident half of one callback context.
 ///
 /// A scheduler reaches its residents in exactly two situations, and the
@@ -1614,13 +1614,9 @@ impl ResidentCallbackContext<'_, '_> {
             .visit_residents_with_heap_observation(|process, heap| {
                 let live_words = heap
                     .map(|heap| heap.live_words as u64)
-                    .or_else(|| {
-                        if self.residents.is_current_pid(&process.pid) {
-                            active_live_words.map(|w| w as u64)
-                        } else {
-                            None
-                        }
-                    })
+                    // Only the leased current resident lacks a store-owned
+                    // heap observation in this visit.
+                    .or_else(|| active_live_words.map(|w| w as u64))
                     .unwrap_or(0);
                 snapshots.push(snapshot_resident_process(
                     domain, &names, process, live_words,

@@ -211,10 +211,9 @@ pub struct ResidentCallbacks<C> {
 impl<C> ResidentCallbacks<C> {
     /// Assemble the primitive resident callbacks for one scoped backend.
     ///
-    /// The current visitors project the backend's executing resident, using
-    /// the key only when its storage requires lookup. Binding verifies that
-    /// this projection, supplied pid and key identify the same process once
-    /// before operations run. Each visitor invokes its continuation once.
+    /// Target visitors resolve explicit PID arguments and invoke their
+    /// continuation once. A running owner supplies its original current
+    /// process separately through [`CurrentResident`].
     #[doc(hidden)]
     #[must_use]
     #[allow(clippy::too_many_arguments)]

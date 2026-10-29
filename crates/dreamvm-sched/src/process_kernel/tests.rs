@@ -6918,8 +6918,26 @@ fn the_lease_callback_context_answers_process_aware_operations() {
                     let mut expected = vec![current.clone(), peer.clone()];
                     expected.sort();
                     assert_eq!(pids, expected);
+                    let snapshots = ops.process_snapshots();
+                    assert_eq!(snapshots.len(), 2);
+                    assert!(
+                        snapshots
+                            .iter()
+                            .any(|snapshot| snapshot.pid == current.to_erly().to_string())
+                    );
+                    assert!(
+                        snapshots
+                            .iter()
+                            .any(|snapshot| snapshot.pid == peer.to_erly().to_string())
+                    );
                 },
             );
+            let snapshots = split.process_snapshots_with_active_heap(Some(137));
+            let current_snapshot = snapshots
+                .iter()
+                .find(|snapshot| snapshot.pid == current.to_erly().to_string())
+                .expect("the split view contains its current resident");
+            assert_eq!(current_snapshot.stack_heap_words, 137);
             assert_eq!(task.pid, current);
             assert_eq!(task.interp.stack_words, 17);
             task.interp.stack_words = 23;

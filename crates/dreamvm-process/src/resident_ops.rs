@@ -867,8 +867,8 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
 
     /// Run one lexical semantic-operation scope over typed callbacks.
     ///
-    /// The backend must resolve any supplied current pid and key to the same
-    /// exact VM-local resident row before the continuation runs.
+    /// A supplied current lender and callback context must come from the same
+    /// active resident owner. Binding checks their VM-local identity.
     ///
     /// The higher-ranked continuation cannot retain this facade, its callback
     /// backend, or any resident reference visited through it.
@@ -953,8 +953,8 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     ///
     /// The value-shaped counterpart of [`Self::with_callbacks`], for a
     /// consumer that must retain the facade past the call that made it. The
-    /// backend must resolve any supplied current pid and key to the same exact
-    /// VM-local resident row before this returns.
+    /// caller supplies a current lender from the same active resident owner
+    /// as the callback context. Binding checks their VM-local identity.
     #[doc(hidden)]
     #[must_use]
     pub fn bind_callbacks<'context, 'callbacks, C>(
@@ -982,7 +982,8 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     ///
     /// The controller remains borrowed from the scheduler's active slot and
     /// supplies only scalar observation and named policy updates. The resident
-    /// backend continues to own nonheap process state and every peer lookup.
+    /// current lender owns the original process borrow, while the backend
+    /// retains lease metadata and every peer lookup.
     #[doc(hidden)]
     #[must_use]
     pub fn bind_callbacks_with_current_heap<'context, 'callbacks, C>(
