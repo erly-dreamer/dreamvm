@@ -23,9 +23,10 @@ fn with_leaf(
     operation: impl FnOnce(&mut NativeCanonicalRunScope<'_, '_, '_, '_>, &mut NativeCanonicalRunReceipt) -> Outcome,
 ) -> u32 {
     if run.is_null() || code.is_null() { return Outcome::ProtocolError as u32; }
-    // SAFETY: Verified artifact-local calls receive only the live prefix and
-    // code view admitted by this invocation; no call or child overlaps this
-    // unique Rust borrow. Their pointer pair is checked before dereference.
+    // SAFETY: The producer and independent completed-object verification
+    // establish that artifact-local calls receive the live invocation prefix.
+    // No helper or child overlaps this unique borrow. The checks below verify
+    // its contents; they do not establish the provenance of `run`.
     let run = unsafe { &mut *run };
     if run.scope.is_null() || run.active_code != code || run.source_ordinal != ordinal
         || run.code_epoch.is_null() || run.trace_generation.is_null() || run.debugger_attached.is_null()
@@ -38,15 +39,18 @@ fn with_leaf(
     };
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _caught = dreamvm_resources::CaughtDispatch::new();
-        if epoch.load(Ordering::Acquire) != run.expected_epoch
-            || trace.load(Ordering::Acquire) != run.expected_trace_generation
-            || debugger.load(Ordering::Acquire)
-        { return Outcome::Interrupt; }
         let mut receipt = NativeCanonicalRunReceipt {
             source_ordinal: run.source_ordinal, source_ip: run.source_ip,
             paid_phase: run.paid_phase, reductions: run.reductions,
             instruction_steps: run.instruction_steps,
         };
+        // Generated pure control may have advanced since the last helper.
+        // Publish that verified unpaid position before observing an interrupt.
+        if !scope.publish_before_source(receipt) { return Outcome::ProtocolError; }
+        if epoch.load(Ordering::Acquire) != run.expected_epoch
+            || trace.load(Ordering::Acquire) != run.expected_trace_generation
+            || debugger.load(Ordering::Acquire)
+        { return Outcome::Interrupt; }
         let status = operation(scope, &mut receipt);
         run.source_ordinal = receipt.source_ordinal;
         run.source_ip = receipt.source_ip;

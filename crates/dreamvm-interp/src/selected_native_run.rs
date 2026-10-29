@@ -161,6 +161,30 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
         }).flatten()
     }
 
+    /// Borrow the exact current callable and code service for a local target.
+    /// The callback may retain only its own admitted binding, never this loan.
+    #[doc(hidden)]
+    pub fn with_local_call_target<R>(
+        &mut self, receipt: NativeCanonicalRunReceipt, label: u32, arity: u32,
+        callback: impl FnOnce(&CallableGenerationLease, &mut dreamvm_code_server::CodeServer,
+            &dreamvm_bif_erlang::BifTable, usize, u32) -> R,
+    ) -> Option<R> {
+        if !self.publish_before_source(receipt) { return None; }
+        self.with_dispatcher(|dispatcher| {
+            let target = resolve_label(&dispatcher.cur_module, Label(label)).ok()?;
+            if dispatcher.cur_module.function_at_ip(target).is_none_or(|function| function.arity != arity) {
+                return None;
+            }
+            let ExecutionModuleOwnerKind::Callable(callable) = &dispatcher.cur_module.owner().record.kind else {
+                return None;
+            };
+            let context = dispatcher.proc_ctx.as_deref_mut()?;
+            let server = context.code_server?;
+            let mut server = server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Some(callback(callable, &mut server, dispatcher.bif_table, target, arity))
+        }).flatten()
+    }
+
     /// Retain an unwind until the original lender and run have ended.
     ///
     /// # Errors
@@ -190,7 +214,7 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
     fn zero_cost_leaf(
         &mut self,
         receipt: &mut NativeCanonicalRunReceipt,
-        operation: impl FnOnce(&mut Dispatcher<'_, '_, '_>) -> Result<(), InterpError>,
+        operation: impl FnOnce(&mut Dispatcher<'_, '_, '_>) -> Result<bool, InterpError>,
     ) -> dreamvm_native_code::CanonicalRunOutcome {
         use dreamvm_native_code::CanonicalRunOutcome as Outcome;
         use std::sync::atomic::Ordering;
@@ -218,7 +242,18 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
             receipt.instruction_steps = steps;
             #[cfg(feature = "test-observability")]
             dispatch_observation::note_instruction();
-            if let Err(error) = operation(dispatcher) {
+            let error = match operation(dispatcher) {
+                Ok(true) => None,
+                Ok(false) => {
+                    // The fitting leaf declined before publishing its source.
+                    // Replay enters original preflight with its step unpaid.
+                    dispatcher.slot_steps = receipt.instruction_steps.saturating_sub(1);
+                    receipt.instruction_steps = dispatcher.slot_steps;
+                    return (Outcome::BeforeSource, None);
+                }
+                Err(error) => Some(error),
+            };
+            if let Some(error) = error {
                 // The original narrow operation owns this failure. The
                 // generic stopped path is used only for that rare escape.
                 let owner = dispatcher.cur_module.owner().dispatch_borrow();
@@ -263,7 +298,7 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
             let prepared = dispatcher.process.prepare_operand(&Operand::Register(source), destination, &owner, ip)?;
             dispatcher.process.publish_prepared_operand(prepared, destination)?;
             dispatcher.process.ip = ip.checked_add(1).ok_or(OperandMaterializationFailure::DestinationReservation)?;
-            Ok(())
+            Ok(true)
         })
     }
 
@@ -275,7 +310,7 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
         self.zero_cost_leaf(receipt, |dispatcher| {
             dispatcher.process.swap_resident_register_words(left, right)?;
             dispatcher.process.ip += 1;
-            Ok(())
+            Ok(true)
         })
     }
 
@@ -291,7 +326,7 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
             let owner = dispatcher.cur_module.owner().dispatch_borrow();
             dispatcher.process.selected_tuple_element_projection(
                 terms, &owner, &Operand::Register(source), index as usize, destination,
-            )
+            ).map(|()| true)
         })
     }
 
@@ -309,7 +344,7 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
                 Some(index)
             }));
             dispatcher.process.ip += 1;
-            Ok(())
+            Ok(true)
         })
     }
     /// Execute a coverage-qualified original label marker.
@@ -325,7 +360,7 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
             let owner = dispatcher.cur_module.owner().dispatch_borrow();
             Dispatcher::record_label_coverage(&owner, dispatcher.process.ip);
             dispatcher.process.ip += 1;
-            Ok(())
+            Ok(true)
         })
     }
 
@@ -338,7 +373,86 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
             let owner = dispatcher.cur_module.owner().dispatch_borrow();
             Dispatcher::record_line_coverage(&owner, dispatcher.process.ip);
             dispatcher.process.ip += 1;
-            Ok(())
+            Ok(true)
+        })
+    }
+
+    /// Deconstruct a checked canonical cons into its original destinations.
+    #[doc(hidden)]
+    pub fn get_list(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, head: Register, tail: Register)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        self.zero_cost_leaf(receipt, |dispatcher| {
+            let terms = dispatcher.proc_ctx.as_deref().and_then(|context| context.term_context)
+                .ok_or(InterpError::MissingLexicalTermLender)?;
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            dispatcher.process.selected_list_deconstruction(
+                terms, owner, &Operand::Register(source), Some(head), Some(tail),
+            ).map(|()| true)
+        })
+    }
+
+    /// Build a fitting cons from canonical register operands.
+    #[doc(hidden)]
+    pub fn put_list_registers(&mut self, receipt: &mut NativeCanonicalRunReceipt, head: Register, tail: Register, destination: Register)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        self.zero_cost_leaf(receipt, |dispatcher| {
+            let context = dispatcher.proc_ctx.as_deref().ok_or(InterpError::MissingLexicalTermLender)?;
+            let terms = context.term_context.ok_or(InterpError::MissingLexicalTermLender)?;
+            let owner = dispatcher.cur_module.activated_module();
+            if !owner.belongs_to_vm(context.services.identity_domain()) { return Ok(false); }
+            dispatcher.process.put_list_in_place(
+                owner, terms, &Operand::Register(head), &Operand::Register(tail), destination,
+            )
+        })
+    }
+
+    /// Read verifier-qualified Small register inputs without paying the source.
+    #[doc(hidden)]
+    pub fn prepare_small_inputs(
+        &mut self, receipt: &NativeCanonicalRunReceipt,
+        registers: [Option<Register>; 2], inputs: &mut [i64; 2],
+    ) -> dreamvm_native_code::CanonicalRunOutcome {
+        use dreamvm_native_code::CanonicalRunOutcome as Outcome;
+        use std::sync::atomic::Ordering;
+        if self.epoch.load(Ordering::Acquire) != self.expected_epoch { return Outcome::Interrupt; }
+        self.with_dispatcher(|dispatcher| {
+            if receipt.paid_phase != 0 || receipt.reductions != dispatcher.process.fcalls
+                || receipt.instruction_steps < dispatcher.slot_steps
+                || dispatcher.process.gates.bits() != 0
+                || !dispatcher.selected_small_arithmetic_ready()
+            {
+                return Outcome::BeforeSource;
+            }
+            dispatcher.process.ip = receipt.source_ip as usize;
+            dispatcher.slot_steps = receipt.instruction_steps;
+            for (index, register) in registers.into_iter().enumerate() {
+                let Some(register) = register else { continue };
+                let Ok(word) = dispatcher.process.resident_process_word(register) else { return Outcome::BeforeSource };
+                match dreamvm_term::execution_word_proof().classify_public(word) {
+                    Ok(dreamvm_term::DecodedExecutionWord::Small(value)) => inputs[index] = value,
+                    _ => return Outcome::BeforeSource,
+                }
+            }
+            Outcome::Continue
+        }).unwrap_or(Outcome::ProtocolError)
+    }
+
+    /// Publish one verified generated Small result through the canonical bank.
+    #[doc(hidden)]
+    pub fn publish_small_result(
+        &mut self, receipt: &mut NativeCanonicalRunReceipt,
+        destination: Register, live: Option<u32>, result: i64,
+    ) -> dreamvm_native_code::CanonicalRunOutcome {
+        self.zero_cost_leaf(receipt, |dispatcher| {
+            let terms = dispatcher.proc_ctx.as_deref().and_then(|context| context.term_context)
+                .ok_or(InterpError::MissingLexicalTermLender)?;
+            let word = terms.small_word(result).map_err(|_| InterpError::MalformedLexicalOperand)?;
+            if let Some(live) = live { dispatcher.process.record_gc_live(live); }
+            dispatcher.process.write_process_word(destination, word)?;
+            dispatcher.process.ip += 1;
+            Ok(true)
         })
     }
 
