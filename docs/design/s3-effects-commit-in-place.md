@@ -8,7 +8,7 @@ and the [S2 design](s2-slot-scoped-storage-access.md)
 
 Eligible peer/self sends, alias replies and local monitor/demonitor effects
 already have production dispatcher consumers. The remaining work is the full
-transaction, payload and workspace envelope described by the
+transaction, payload and resource envelope described by the
 [performance plan](../plans/otp-performance-gap-closure.md). Historical source
 locations and measurements below describe the pre-cut baseline; current law
 tests in `dreamvm-sched/tests/inline_effect_laws.rs` retain the accepted bounds.
@@ -23,9 +23,8 @@ has nothing pending. A gen_server call then takes two slots, as on OTP.
 
 Local message delivery copies once, from the sender heap into the receiver
 heap, for every family the basket sends (tuples, lists, immediates, pids and
-refs). A self-send with an on-heap queue copies nothing, as on OTP. The scratch
-that each effect allocates today comes from a per-scheduler workspace that is
-filled once and reused.
+refs). A self-send with an on-heap queue copies nothing, as on OTP. Copy
+preparation remains fallible and scoped to the original delivery transaction.
 
 The selected allocation-origin provider uses jemalloc placement on opted-in
 scheduler threads and the exact slim index on other threads/backends.
@@ -264,54 +263,33 @@ compatibility source depends on completing its remaining producers and
 release/accounting consumers. The literal-area path preserves the source
 identity needed for `erts_debug:same/2` across a same-VM copy.
 
-### 2.6 The per-scheduler effect workspace
+### 2.6 Copy preparation and effect custody
 
-```rust
-/// Scratch for bounded effects that commit inside the dispatcher.
-///
-/// One per scheduler thread. Filled fallibly at slot entry; every effect
-/// checks capacity before its first visible mutation and allocates nothing.
-pub(crate) struct EffectWorkspace {
-    /// The current dispatcher run's postpublication containment.
-    containment: Option<PreparedRunningProcessBifContainment>,
-    /// A boxed, empty terminal cleanup owner, ready to bind.
-    cleanup_spare: Option<PreparedResidentTerminalCleanupOwner>,
-    arrival_spare: Option<PreparedOwnerLocalArrivalStorage>,
-    copy: dreamvm_term::MessageCopyScratch,
-    receive_routes: Vec<SelectedReceiveTraceRoute>,
-}
-```
+The original gen_server request and alias reply contain nested identity-bearing
+values, so the scalar tuple-copy path does not cover them. Eligible local
+copies use the generic graph preparation and commit loan. Compact construction
+and scalar tuple copying have lowered the current gen-call allocation
+diagnostic to about 42.1 per call, within the existing ceiling of 52.
 
-- **Owner.** The scheduler's slot driver. It is lent `&mut` to the effect
-  callback for one dispatcher run (E1). It replaces `fitting_send_containment`
-  (`run_loop/mod.rs:7449`, `:7793`), which already has the right scope.
-- **Containment.** Prepared at the first inline effect of a dispatcher run,
-  not per effect. Binding is allocation-free: the cleanup owner comes from
-  `cleanup_spare` and is still in its `empty()` state; the pending-index
-  reservation is capacity-backed (E10); the terminal record is a join of
-  scheduler-local tables. It is released when the dispatcher returns to the
-  slot loop, because settlement there can change the resident's attachments.
-  A caught panic consumes it (`PublishedStop`), and later effects in that
-  slot miss, as today (`send.rs:409`, `:451-455`).
-- **Copy scratch.** `MessageCopyScratch` (dreamvm-term) owns the plan vectors
-  and a single tuple-field arena. The plan becomes a view borrowed from the
-  scratch for the lexical copy loan (`RegionSetGraphCopyCommitLoan` never
-  escapes, `direct_copy.rs:6-12`), so the per-tuple boxes and the reseal step
-  go away. Charged to the VM's system category. Capacity above 64 KiB is
-  released at slot end (reversible policy, ADR 0051).
-- **Refill.** At slot entry, any spare that a panic consumed is refilled with
-  `try_new`. A refused refill leaves the spare empty; every inline effect then
-  misses and settlement handles it. Nothing panics or aborts.
+The [field-view and scratch candidate](../perf/rejected/dreamvm-term.md#message-copy-field-views-and-scheduler-scratch)
+and [borrowing refinement](../perf/rejected/dreamvm-term.md#refined-message-copy-writer)
+were rejected after complete CLI measurements increased CPU. The report
+records the controls and the condition for reopening that decision. Reusable
+copy scratch is not a selected unimplemented cut.
 
-This is the "reserve first, commit once" boundary that
-`docs/design/runtime-operation-costs.md` already selects, with the
-reservation hoisted from the effect to the scheduler.
+Preparation reserves destination and fragment custody and establishes the
+copy debit before publication. A pending MONITOR must be preadmitted and
+published before its PID message. Alias delivery retains the receiver's ordered
+alias signal fold, including liveness and priority checks. A prepublication
+miss retains the original source for the owning fallback; an accepted send is
+never replayed. These requirements apply to any future change to the copy
+boundary.
 
 ### 2.7 One effect callback
 
 `FittingOwnerLocalSendCallback` (`crates/dreamvm-process/src/resident_ops/backend.rs:297`)
 and its ten-argument closure (`run_loop/mod.rs:7496-7501`) become one trait in
-dreamvm-process, implemented by a sched struct holding the workspace, hosts,
+dreamvm-process, implemented by a sched struct holding its effect state, hosts,
 fibers and VM registries:
 
 ```rust
@@ -389,17 +367,17 @@ a current whole-VM allocator change.
 
 | # | Invariant | Evidence | Holds? |
 | --- | --- | --- | --- |
-| E1 | One slot runs at a time per scheduler thread, and the workspace is used only under that slot's lease. | `RunLease` holds `&'store mut ResidentStore` and is `!Send` (`resident_store.rs:8693`); the fitting callback is built inside the lease projection (`run_loop/mod.rs:7486-7503`). | Yes |
+| E1 | One slot runs at a time per scheduler thread, and effect state is used only under that slot's lease. | `RunLease` holds `&'store mut ResidentStore` and is `!Send` (`resident_store.rs:8693`); the fitting callback is built inside the lease projection (`run_loop/mod.rs:7486-7503`). | Yes |
 | E2 | A same-owner receiver is not running and is exclusively borrowed for the commit. | `with_stopped_send_peer_terms` (`resident_store.rs:11899`) through `PeerWithdrawal`, which flips membership to `Leased` (`:12505`, S1 I8). | Yes |
 | E3 | The quiet predicate admits direct application only with nothing pending at R. | `send.rs:642-651`; `Process::has_pending_signals` (`process.rs:10485`); `with_empty_owner_local_arrival_frontier` asserts the frontier stays empty through publication (`process.rs:5303-5316`). | Yes |
 | E4 | A missed effect is applied or lane-appended before the dispatcher resumes. | Settlement runs in the slot loop before `continue` (`run_loop/mod.rs:8616-8660`, `:9041-9055`). | Yes |
 | E5 | Alias liveness and monitor-in state at R change only through R. | Alias reservation at R's own monitor call (`process_bif.rs:3176-3190`); reply consumption in R's fold (`signals.rs:1784`); monitor-in entries applied by R's drain or, under S3, by S under E2/E3. | Yes |
 | E6 | Self-send needs no copy for an on-heap queue. | OTP `erl_message.c:824-826`. DREAM's on-heap placement is a fit test on R's young heap (`scope_read.rs:694-716`); for R = S the word is already there. | Yes: the current owner-local path installs the existing word |
 | E7 | Monitor and demonitor signals emit no trace event at the target. | Procs tracing covers spawn, exit, link, unlink, getting_linked, getting_unlinked, register and unregister; links are kept off the envelope (2.3). | Yes |
-| E8 | Prevalidate-then-commit holds per effect. | Fallible steps: workspace capacity, alias seat (`process_bif.rs:3176`), inbox slot (`prepare_owner_local_direct_message`, `send.rs:654`), copy plan and capacity (`direct_copy.rs:446-620`). The publication tail allocates nothing (`send.rs:690-697`). ADR 0043, "Every consuming disposition prevalidates ...". | Yes |
+| E8 | Prevalidate-then-commit holds per effect. | Fallible steps: effect preparation, alias seat (`process_bif.rs:3176`), inbox slot (`prepare_owner_local_direct_message`, `send.rs:654`), copy plan and capacity (`direct_copy.rs:446-620`). The publication tail allocates nothing (`send.rs:690-697`). ADR 0043, "Every consuming disposition prevalidates ...". | Yes |
 | E9 | At most one containment is consumed per slot. | `PublishedStop` ends the slot and `retained.is_some()` misses later sends (`send.rs:409`, `:451-455`, `run_loop/mod.rs:7793`). | Yes |
 | E10 | Binding a containment for the current resident does not allocate. | `prepare_insert` reserves one entry in `order` and `members` (`resident_store.rs:3002-3013`). The OwnerExit index capacity is bounded by live residents at seat time (`prepare_live_resident_bound`, `:3015`), so the reservation is a membership test. | Yes |
-| E11 | Attachments change only through settlement or slot boundaries, never inside one dispatcher run. | Host and fiber attachment changes are process BIF effects (`NativeSpawn`, `LocalSpawn`, fiber relationships) that settle in the slot loop. The containment is released at every return to that loop (2.6). | Yes |
+| E11 | Attachments change only through settlement or slot boundaries, never inside one dispatcher run. | Host and fiber attachment changes are process BIF effects (`NativeSpawn`, `LocalSpawn`, fiber relationships) that settle in the slot loop. The containment is released at every return to that loop. | Yes |
 | A1 | A block's origin never changes after allocation. | Chunks never leave their arena (`ehooks.h:126-132` with `dalloc = NULL`); `rallocx` with the origin's flags moves within the arena. | Yes |
 | A2 | Placement-tracked VM blocks stay in their origin's explicit tcache; indexed fallback blocks use ordinary backend caches. | The chunk map selects arena deallocation, including `TCACHE_NONE` outside opted-in threads; the slim index retains fallback origins. | Yes |
 | A3 | The size released equals the size charged. | Rust passes `dealloc` the allocation's own `Layout`; `realloc` charges `new_size - old.size()` on the same origin. | Yes |
@@ -410,7 +388,7 @@ a current whole-VM allocator change.
 
 | Event | Under S3 |
 | --- | --- |
-| Workspace refill refused at slot entry | Every inline effect in the slot misses; settlement handles it exactly as today. |
+| Effect preparation refused | The inline effect misses; settlement retains the original source. |
 | Copy capacity miss in R | The copier declines before the first write; the effect misses or is lane-appended per today's fallback (`send.rs:518-566`). |
 | Panic in the commit tail after publication | Contained: the containment is consumed, the slot ends `PublishedStop`, the sender is terminated by the prepared terminal. The send is never replayed. |
 | Panic before publication | The commit is abandoned; R is restored by `PeerWithdrawal::drop` (S1); the effect misses. |
@@ -419,7 +397,7 @@ a current whole-VM allocator change.
 | R gains a pending signal between S's effects | Later effects are lane-appended; order preserved (2.2). |
 | Trace or seq_trace becomes active mid-slot | It arrives as an epoch or signal and is seen by the next gate; the envelope gates are evaluated per effect. |
 | Node rename mid-slot | Pid and ref descriptors copy wire identity per identity-bearing operation (S2 J7). |
-| GC between two effects | Views end before `owner_mut`; the copy loan is lexical. The workspace holds no term word. |
+| GC between two effects | Views end before `owner_mut`; the copy loan is lexical. |
 | Origin slots exhausted | `VmAccounting::try_new` returns `OriginsExhausted`; `new` falls back to an account that refuses snapshots, so `erlang:memory` reports `notsup`. |
 | Explicit tcache unavailable | An opted-in table can fall back to arena allocation with `TCACHE_NONE`; a thread with no table uses the backend and slim index. Both retain exact origin accounting. |
 | Extent hook gets `new_addr != NULL` | Hook returns `NULL`; jemalloc moves the block instead of expanding in place. |
@@ -431,8 +409,8 @@ a current whole-VM allocator change.
 
 - the direct-application law for owner-local effects, as a clarification of
   ADR 0043's owner-local arrival paragraph;
-- that a reservation retained by the scheduler's workspace satisfies ADR
-  0043's prevalidation, when checked before the first visible mutation;
+- that retained reservations satisfy ADR 0043 prevalidation when checked
+  before the first visible mutation;
 - single-copy same-owner delivery through the direct copier, with the Fragment
   path kept for cross-owner, legacy literal-origin and not-yet-supported
   families (an ADR 0051 clarification, not a change of its installation
@@ -467,7 +445,7 @@ a current whole-VM allocator change.
   Slice 5c attachment question, not S3's.
 - **Map construction settlement** (`MapUpdateSettlementRequested`, the 2-key map
   row at 43x). It is construction, not an effect, and belongs to the S5 data
-  program. `MessageCopyScratch` is the pattern it can adopt.
+  program.
 
 ## 7. Test plan
 
@@ -477,7 +455,7 @@ Each item names what a broken in-place commit would look like.
 
 Per-thread counts of: `Requested` and `SettlementReady` stops by kind;
 settlement iterations; Fragment detaches per same-owner send; direct versus
-lane-appended applications by effect kind; workspace refills and refusals;
+lane-appended applications by effect kind; preparation refusals;
 alias-table reads; slot entries; context switches; mallocs. Laws in
 `crates/dreamvm-sched/tests/inline_effect_laws.rs` on real `.beam` fixtures
 (`g1_counter` gen_server call, ring hop, `msgp` self-send and alias-reply
@@ -545,7 +523,7 @@ regression.
 ### 7.4 Miri
 
 - dreamvm-term: the existing B5 Miri suite plus the identity-record message
-  copy, scratch reuse across two copies, and a declined copy that leaves both
+  copy and a declined copy that leaves both
   owners unchanged. No new unsafe; `direct_copy.rs` gains
   `#![forbid(unsafe_code)]`.
 - dreamvm-alloc: Miri runs the Rust side of the provider (origin table, chunk
@@ -556,11 +534,11 @@ regression.
 
 ### 7.5 Fault injection
 
-Refuse each workspace refill; refuse the alias seat, the inbox slot and the
+Refuse effect preparation, the alias seat, the inbox slot and the
 copy capacity; panic inside the copy commit, the alias fold and the monitor
 commit, before and after publication. Assert: no lost or duplicated message,
 monitor or DOWN; the sender's exit reason matches today's contained exit; the
-receiver is restored; the next slot refills the workspace.
+receiver is restored and later effects retain their normal fallback.
 
 ### 7.6 Differential corpus (ADR 0008, pinned OTP)
 
@@ -588,13 +566,13 @@ invocation for settlement without body replay.
 The S1 run lease and S2 typed segment remain the ownership authorities. Native
 execution uses the same dispatcher effect interface when it needs these
 consumers. The [performance plan](../plans/otp-performance-gap-closure.md)
-owns remaining transaction, payload, workspace and integrated qualification
+owns remaining transaction, payload, resource and integrated qualification
 work. Historical cut labels and old file ranges do not define current
 prerequisites or implementation boundaries.
 
 ## 9. Expected gain
 
-Fitting delivery, retained effect scratch and shared receiver folding remove
+Fitting delivery and shared receiver folding remove
 specific source copies, allocations and settlement boundaries. Their combined
 cost still needs matched release measurements on complete ring and gen_server
 transactions, alongside self-send, alias reply, monitor/demonitor and spawn
