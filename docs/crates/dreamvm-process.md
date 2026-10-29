@@ -39,7 +39,8 @@ while dropping or substituting its heap.
 semantic facade used by runtime consumers; it exposes neither `&mut Process`
 nor a mutable scheduler table. Exact-current operations bind the actual
 VM-qualified current resident before running, while peer operations retain
-lookup qualification. The active owner lends its original `Process` through
+lookup qualification. The callback binding checks the same lender identity
+once. The active owner lends its original `Process` through
 one unwind-restored current lender, while retaining the disjoint lease and
 Store metadata for scoped peer effects. The standalone `ProcessTable` remains
 unleased and resolves explicit target PIDs. `ProcessTermContext` lends the

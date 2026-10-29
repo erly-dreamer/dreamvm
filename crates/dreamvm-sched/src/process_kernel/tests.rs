@@ -1009,9 +1009,12 @@ fn bound_receive_hands_pending_unlink_exit_to_service() {
             let env = scheduler.arc_environment();
             let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
                 "selected_send_destinations",
-            )).unwrap();
+            ))
+            .unwrap();
             let portable = dreamvm_ir::lower(&beam, env.bifs.bif_table.as_ref()).unwrap();
-            let module = scheduler.activate_portable_module(Arc::new(portable)).unwrap();
+            let module = scheduler
+                .activate_portable_module(Arc::new(portable))
+                .unwrap();
             let pid = scheduler.spawn_activated_module(
                 module,
                 crate::EntryPoint {
@@ -1022,68 +1025,128 @@ fn bound_receive_hands_pending_unlink_exit_to_service() {
             );
             let address = scheduler.kernel.residents.observe(&pid).unwrap().unwrap();
             let limit = std::sync::atomic::AtomicU64::new(0);
-            scheduler.kernel.drive_selected_beam(
-                None, usize::MAX, Some((&pid, address)), false, &Cell::new(true),
-                &limit, None,
-                |scope| {
-                    let (task, _heap, mut resident) = scope.into_parts();
-                    let wait_ip = task.module.module().instructions.iter()
-                        .position(|instruction| matches!(instruction, dreamvm_ir::Instruction::Wait { .. }))
-                        .expect("the real fixture contains a receive wait");
-                    task.interp.ip = wait_ip;
-                    task.interp.seed_activated_dispatch_module(&task.module);
-                    let peer = resident.context.state.identity_domain().mint_pid(42, 0).unwrap();
-                    let process = resident.process_mut();
-                    process.rare_mut().links.insert(peer.clone());
-                    process.rare_mut().links_unlinking.insert(peer.clone(), 1);
-                    process.push_signal(Signal::Exit {
-                        from: peer.clone(), reason: dreamvm_process::ExitReason::Kill,
-                        origin: dreamvm_process::ResidentSignalExitOrigin::LocalSource,
-                        link_exit: true, normal_kills: false, trace_token: None, priority: false,
-                    });
-                    let key = LocalPidKey::validated(resident.context.state.identity_domain(), &pid).unwrap();
-                    let services = resident.services();
-                    let (state, process, metadata, disposition, pending) = resident.context.split_current();
-                    let lender = CurrentResident::new(&pid, &key, state.identity_domain(), process);
-                    let mut split = ResidentCallbackContext {
-                        state, residents: ResidentAccess::Split { metadata, current: &lender },
-                        current_disposition: disposition, pending_selected_timer_delivery: pending,
-                    };
-                    {
-                        let mut backend = dreamvm_process::ResidentCallbackBackend::new(
-                            &mut split, &ResidentCallbackContext::CALLBACKS,
-                        );
-                        let ops = ResidentOps::bind_callbacks(&mut backend, Some(&lender));
-                        let mut context = dreamvm_interp::ProcessBifCtx {
-                            resident_ops: ops, term_context: None, lexical_semantics: None,
-                            services: services.into(), vm_registries: None,
-                            current_process: Some(dreamvm_interp::CurrentProcessSlot { pid: &pid, key: &key }),
-                            running_slot: None, process_bif_table: &env.bifs.process_bif_table,
-                            native_entry_lookup: None, atom_table: &env.atom_table,
-                            prepared_code: &env.vm_registries.prepared_code,
-                            native_local_entry_probe: None, code_load_epoch: &env.code_load_epoch,
-                            resident_ets_registry: None, port_table: None, module_table: None,
-                            code_server: None, code_path: None, code_service: None, init_args: None,
-                            init_started_gate: &env.init_started_gate, halt_request: None,
-                            halt_caller: false, persistent_term_table: None, scheduler_info: None,
+            scheduler
+                .kernel
+                .drive_selected_beam(
+                    None,
+                    usize::MAX,
+                    Some((&pid, address)),
+                    false,
+                    &Cell::new(true),
+                    &limit,
+                    None,
+                    |scope| {
+                        let (task, _heap, mut resident) = scope.into_parts();
+                        let wait_ip = task
+                            .module
+                            .module()
+                            .instructions
+                            .iter()
+                            .position(|instruction| {
+                                matches!(instruction, dreamvm_ir::Instruction::LoopRec { .. })
+                            })
+                            .expect("the real fixture contains a receive entry");
+                        task.interp.ip = wait_ip;
+                        task.interp.seed_activated_dispatch_module(&task.module);
+                        let peer = resident
+                            .context
+                            .state
+                            .identity_domain()
+                            .mint_pid(42, 0)
+                            .unwrap();
+                        let process = resident.process_mut();
+                        process.rare_mut().links.insert(peer.clone());
+                        process.rare_mut().links_unlinking.insert(peer.clone(), 1);
+                        process.push_signal(Signal::Exit {
+                            from: peer.clone(),
+                            reason: dreamvm_process::ExitReason::Kill,
+                            origin: dreamvm_process::ResidentSignalExitOrigin::LocalSource,
+                            link_exit: true,
+                            normal_kills: false,
+                            trace_token: None,
+                            priority: false,
+                        });
+                        let key =
+                            LocalPidKey::validated(resident.context.state.identity_domain(), &pid)
+                                .unwrap();
+                        let services = resident.services();
+                        let (state, process, metadata, disposition, pending) =
+                            resident.context.split_current();
+                        let lender =
+                            CurrentResident::new(&pid, &key, state.identity_domain(), process);
+                        let mut split = ResidentCallbackContext {
+                            state,
+                            residents: ResidentAccess::Split {
+                                metadata,
+                                current: &lender,
+                            },
+                            current_disposition: disposition,
+                            pending_selected_timer_delivery: pending,
                         };
-                        let result = dreamvm_interp::run(
-                            &mut task.interp, &task.module, &env.bifs.bif_table, Some(&mut context),
-                        );
-                        assert!(matches!(result, Err(dreamvm_interp::InterpError::ResidentSignalServiceBoundary)));
-                    }
-                    assert_eq!(task.interp.ip, wait_ip);
-                    lender.with_process(|process| {
-                        assert_ne!(process.pending_signal_len(), 0);
-                        let rare = process.rare_opt().unwrap();
-                        assert!(rare.links.contains(&peer));
-                        assert!(rare.links_unlinking.contains_key(&peer));
-                        assert_eq!(process.inbox.message_len(), 0);
-                    });
-                },
-                |_, _, _| {},
-            ).unwrap().unwrap();
-        }).unwrap().join().unwrap();
+                        {
+                            let mut backend = dreamvm_process::ResidentCallbackBackend::new(
+                                &mut split,
+                                &ResidentCallbackContext::CALLBACKS,
+                            );
+                            let ops = ResidentOps::bind_callbacks(&mut backend, Some(&lender));
+                            let mut context = dreamvm_interp::ProcessBifCtx {
+                                resident_ops: ops,
+                                term_context: None,
+                                lexical_semantics: None,
+                                services: services.into(),
+                                vm_registries: None,
+                                current_process: Some(dreamvm_interp::CurrentProcessSlot {
+                                    pid: &pid,
+                                    key: &key,
+                                }),
+                                running_slot: None,
+                                process_bif_table: &env.bifs.process_bif_table,
+                                native_entry_lookup: None,
+                                atom_table: &env.atom_table,
+                                prepared_code: &env.vm_registries.prepared_code,
+                                native_local_entry_probe: None,
+                                code_load_epoch: &env.code_load_epoch,
+                                resident_ets_registry: None,
+                                port_table: None,
+                                module_table: None,
+                                code_server: None,
+                                code_path: None,
+                                code_service: None,
+                                init_args: None,
+                                init_started_gate: &env.init_started_gate,
+                                halt_request: None,
+                                halt_caller: false,
+                                persistent_term_table: None,
+                                scheduler_info: None,
+                            };
+                            let result = dreamvm_interp::run(
+                                &mut task.interp,
+                                &task.module,
+                                &env.bifs.bif_table,
+                                Some(&mut context),
+                            );
+                            assert!(matches!(
+                                result,
+                                Err(dreamvm_interp::InterpError::ResidentSignalServiceBoundary)
+                            ));
+                        }
+                        assert_eq!(task.interp.ip, wait_ip);
+                        lender.with_process(|process| {
+                            assert_ne!(process.pending_signal_len(), 0);
+                            let rare = process.rare_opt().unwrap();
+                            assert!(rare.links.contains(&peer));
+                            assert!(rare.links_unlinking.contains_key(&peer));
+                            assert_eq!(process.inbox.message_len(), 0);
+                        });
+                    },
+                    |_, _, _| {},
+                )
+                .unwrap()
+                .unwrap();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[cfg(all(feature = "beam", feature = "test-observability"))]
@@ -6978,12 +7041,17 @@ fn the_lease_callback_context_answers_process_aware_operations() {
                 current.clone(),
                 SpawnOpts::default(),
                 context.state.term_domain_lease(),
-            ).expect("a distinct fixture process can carry the same visible identity").into_parts();
+            )
+            .expect("a distinct fixture process can carry the same visible identity")
+            .into_parts();
             let (state, process, metadata, disposition, pending) = context.split_current();
             let lender =
                 CurrentResident::new(&current, &current_key, state.identity_domain(), process);
             let other_lender = CurrentResident::new(
-                &current, &current_key, state.identity_domain(), &mut other_process,
+                &current,
+                &current_key,
+                state.identity_domain(),
+                &mut other_process,
             );
             let mut split = ResidentCallbackContext {
                 state,
@@ -6996,14 +7064,18 @@ fn the_lease_callback_context_answers_process_aware_operations() {
             };
             let wrong = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 ResidentOps::with_callbacks(
-                    &mut split, &ResidentCallbackContext::CALLBACKS, Some(&other_lender),
+                    &mut split,
+                    &ResidentCallbackContext::CALLBACKS,
+                    Some(&other_lender),
                     |_| panic!("a foreign lender cannot enter the callback"),
                 );
             }));
             let panic = wrong.expect_err("a same-PID different lender is rejected at binding");
-            let message = panic.downcast_ref::<&str>().copied().or_else(|| {
-                panic.downcast_ref::<String>().map(String::as_str)
-            }).expect("the binding assertion carries a diagnostic");
+            let message = panic
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                .expect("the binding assertion carries a diagnostic");
             assert!(message.contains("current lender belongs to this resident backend"));
             ResidentOps::with_callbacks(
                 &mut split,

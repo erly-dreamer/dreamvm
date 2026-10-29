@@ -86,7 +86,11 @@ pub(super) fn with_detached_lender<'owner, R>(
     current: &CurrentResident<'owner>,
     run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'owner>) -> R,
 ) -> R {
-    let mut backend = CallbackBackend { context: table, callbacks, fitting_effect: None };
+    let mut backend = CallbackBackend {
+        context: table,
+        callbacks,
+        fitting_effect: None,
+    };
     let mut residents = ResidentOps {
         backend: &mut backend,
         current: Some(current),

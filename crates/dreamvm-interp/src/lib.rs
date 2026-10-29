@@ -9791,7 +9791,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .is_some_and(|slot| slot.drain_high_priority_signals_before_dispatch)
             && let Some(context) = self.proc_ctx.as_deref_mut()
         {
-            drain_signals(context, &self.process.pid)?;
+            drain_signals(context)?;
         }
 
         if let Some(holder) = self.process.completed_return.as_ref() {
@@ -9853,7 +9853,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             // slot, so carry one exact drain obligation through the private
             // handshake and never execute post-load bytecode first.
             if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                drain_signals(ctx, &self.process.pid)?;
+                drain_signals(ctx)?;
             }
         }
 
@@ -9866,7 +9866,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             // batches can be discarded. Now that the barrier is complete,
             // apply the signal before the post-purge continuation can execute.
             if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                drain_signals(ctx, &self.process.pid)?;
+                drain_signals(ctx)?;
             }
         }
 
@@ -9896,7 +9896,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
         {
             fetch_inbox_for_vm_operation(ctx)?;
-            drain_signals(ctx, &self.process.pid)?;
+            drain_signals(ctx)?;
         }
 
         // Clear the parked lifecycle immediately before resumed code runs.
@@ -10543,7 +10543,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     && !self.original_persistent_term_release_dependency()
                     && let Some(ctx) = self.proc_ctx.as_deref_mut()
                 {
-                    drain_signals(ctx, &self.process.pid)?;
+                    drain_signals(ctx)?;
                 }
                 self.process.release_saved_call_refresh();
                 self.save_dispatch_module();
@@ -11307,7 +11307,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // converted to a mailbox message, or a normal exit silently consumed)
         // drains harmlessly and the process still Halts with X[0].
         if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-            drain_signals(ctx, &self.process.pid)?;
+            drain_signals(ctx)?;
         }
         Ok(DispatchStep::Halt)
     }
@@ -15761,7 +15761,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         if !self.process.has_active_resident_receive_candidate()
             && let Some(context) = self.proc_ctx.as_deref_mut()
         {
-            drain_signals(context, &self.process.pid)?;
+            drain_signals(context)?;
         }
         Ok(())
     }
@@ -22015,7 +22015,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let _ = module;
 
         if let Some(ctx) = self.proc_ctx.as_mut() {
-            drain_signals(ctx, &self.process.pid)?;
+            drain_signals(ctx)?;
         }
         let resume_ip = resolve_label(&self.cur_module, *start)?;
         // Save self.cur_module so the self.process resumes in the correct module
@@ -22110,7 +22110,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
 
         let start_scans_mailbox = self.receive_start_scans_mailbox(*start)?;
         if let Some(ctx) = self.proc_ctx.as_mut() {
-            drain_signals(ctx, &self.process.pid)?;
+            drain_signals(ctx)?;
         }
 
         let has_msg = start_scans_mailbox
@@ -23654,7 +23654,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let _ = module;
 
         if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-            drain_signals(ctx, &self.process.pid)?;
+            drain_signals(ctx)?;
             let ref_word = self.process.resident_process_word(*reference)?;
             let ref_words = ctx
                 .term_context
@@ -23879,8 +23879,8 @@ pub fn run(
 
 // Keep the canonical move-only interpreter handoff inline on the Err path.
 #[allow(clippy::result_large_err)]
-fn drain_signals(ctx: &mut ProcessBifCtx<'_, '_>, actor: &Pid) -> Result<(), InterpError> {
-    if ctx.resident_ops.actor_has_pending_signal(actor) {
+fn drain_signals(ctx: &mut ProcessBifCtx<'_, '_>) -> Result<(), InterpError> {
+    if ctx.resident_ops.exact_current_has_pending_signal() {
         Err(InterpError::ResidentSignalServiceBoundary)
     } else {
         Ok(())

@@ -3,15 +3,6 @@
 use super::*;
 
 impl<'a, 'heap> ResidentOps<'a, 'heap> {
-    /// Observe pending signals for the interpreter actor.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn actor_has_pending_signal(&self, pid: &Pid) -> bool {
-        self.read_actor_process(pid, |process| {
-            process.is_some_and(|process| process.pending_signal_len() != 0)
-        })
-    }
-
     /// Reserve one exact current-process signal publication and mint its inert
     /// role slots. The scheduler must next supply the complete RootInventory
     /// cohort install; this process facade exposes no mutable slot.

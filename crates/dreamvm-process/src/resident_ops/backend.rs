@@ -214,7 +214,8 @@ impl<C> ResidentCallbacks<C> {
     ///
     /// Target visitors resolve explicit PID arguments and invoke their
     /// continuation once. A running owner supplies its original current
-    /// process separately through [`CurrentResident`].
+    /// process separately through [`CurrentResident`]. The lender predicate
+    /// checks its identity against the active callback context at binding.
     #[doc(hidden)]
     #[must_use]
     #[allow(clippy::too_many_arguments)]
