@@ -35,6 +35,7 @@ pub fn test_canonical_run_leaf_refusal() -> u8 {
 
 /// The original terminal retained until the lexical Dispatcher loan ends.
 #[doc(hidden)]
+#[allow(clippy::large_enum_variant, reason = "the original pending request leaves the lender without allocation")]
 pub enum NativeCanonicalRunOutput {
     /// The process reached its ordinary terminal boundary.
     Finished,
@@ -406,6 +407,7 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
     /// Bind and commit an exact resolved external BEAM call in one loan.
     /// The callback retains text separately and cannot retain this Dispatcher.
     #[doc(hidden)]
+    #[allow(clippy::too_many_arguments, reason = "the exact call source and bound target retain their original receipts")]
     pub fn commit_external_call<R: Copy>(
         &mut self,
         receipt: &mut NativeCanonicalRunReceipt,
@@ -1267,6 +1269,7 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
     }
 }
 
+#[allow(clippy::result_large_err, reason = "canonical operations retain their move-only errors without allocation")]
 impl NativeCanonicalRunScope<'_, '_, '_, '_> {
     /// Publish verified generated control before a narrow zero-cost leaf.
     /// The immutable text verifier seals the source and operand immediates;
@@ -1596,6 +1599,7 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
         self.order_guard(receipt, left, right, fail, predicate, true)
     }
 
+    #[allow(clippy::too_many_arguments, reason = "the original guard operands and failure edge remain explicit")]
     fn order_guard(&mut self, receipt: &mut NativeCanonicalRunReceipt, left: Option<Register>, right: Option<Register>, fail: u32, predicate: &mut bool, less: bool) -> dreamvm_native_code::CanonicalRunOutcome {
         self.zero_cost_action(receipt, |dispatcher| {
             let owner = dispatcher.cur_module.owner().dispatch_borrow();
@@ -1860,22 +1864,6 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
                 .map_err(DispatchStop::Error)
                 .and_then(Dispatcher::continue_or_stop)
                 .map(|()| true)
-        })
-    }
-
-    /// Execute the original timeout receive operation and publish its chosen edge.
-    #[doc(hidden)]
-    pub fn wait_timeout(&mut self, receipt: &mut NativeCanonicalRunReceipt, start: u32, coordinate: u32, predicate: &mut bool) -> dreamvm_native_code::CanonicalRunOutcome {
-        if coordinate != receipt.source_ip { return dreamvm_native_code::CanonicalRunOutcome::ProtocolError; }
-        self.zero_cost_action(receipt, |dispatcher| {
-            let owner = dispatcher.cur_module.owner().dispatch_borrow();
-            let Some(Instruction::WaitTimeout { start: original, timeout }) = owner.module().instructions.get(coordinate as usize) else { return Ok(false); };
-            if original.0 != start { return Ok(false); }
-            let target = resolve_label(owner.module(), *original).map_err(DispatchStop::Error)?;
-            let step = dispatcher.op_wait_timeout(original, timeout, owner.module()).map_err(DispatchStop::Error)?;
-            Dispatcher::continue_or_stop(step)?;
-            *predicate = dispatcher.process.ip == target;
-            Ok(true)
         })
     }
 

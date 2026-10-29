@@ -15849,6 +15849,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         )
     }
 
+    #[allow(clippy::too_many_arguments, reason = "the original entry hooks and nomination remain explicit")]
     fn finish_local_call_entry_with_nomination(
         &mut self,
         arity: u32,

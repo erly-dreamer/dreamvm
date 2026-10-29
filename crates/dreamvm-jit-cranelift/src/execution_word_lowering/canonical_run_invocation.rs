@@ -949,6 +949,13 @@ pub(super) unsafe extern "C" fn wait(
     }
 }
 
+pub(super) unsafe extern "C" fn self_bif(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, coordinate: u32, destination: u32) -> u32 {
+    let Some(destination) = register(destination) else { return Outcome::ProtocolError as u32; };
+    unsafe { with_leaf(run, code, source, |context, receipt, _run| {
+        context.scope.self_bif(receipt, coordinate, destination)
+    }) }
+}
+
 pub(super) unsafe extern "C" fn send(
     run: *mut CanonicalRunPrefix,
     code: *const CanonicalCodePrefix,
@@ -1363,6 +1370,7 @@ pub(crate) fn invoke_canonical_run<'invoke, 'scope, 'dispatch, 'ctx, 'heap>(
             remove_message,
             wait,
             send,
+            self_bif,
             allocate,
             allocate_heap,
             deallocate,

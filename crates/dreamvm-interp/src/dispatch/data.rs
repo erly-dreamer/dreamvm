@@ -647,7 +647,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     /// Opcode helper for [`Instruction::InitYregs`].
     pub(crate) fn op_init_yregs(
         &mut self,
-        regs: &Vec<u16>,
+        regs: &[u16],
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
