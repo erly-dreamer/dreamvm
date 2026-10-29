@@ -390,6 +390,11 @@ pub use selected_native_entry::{
     NativeTermControlInvocationEscape, NativeTermControlInvocationScope, NativeTermControlLoan,
     NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
 };
+#[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
+#[doc(hidden)]
+pub use selected_native_entry::{
+    TransactionHeadObservation, observe_transaction_head, transaction_head_observation,
+};
 #[cfg(feature = "test-observability")]
 #[doc(hidden)]
 pub use selected_native_entry::{

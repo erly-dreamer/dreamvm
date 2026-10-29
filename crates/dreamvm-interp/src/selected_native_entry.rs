@@ -2259,6 +2259,8 @@ impl Dispatcher<'_, '_, '_> {
         target_ip: usize,
         kind: Option<NativeLocalCallKind>,
     ) -> bool {
+        #[cfg(feature = "test-observability")]
+        observe_transaction_head_offer(self, target_ip);
         if self.transaction_entry_enabled
             && self.process.native_local_call.active.is_none()
             && self.process.native_local_call.pending_external.is_none()
@@ -2276,6 +2278,8 @@ impl Dispatcher<'_, '_, '_> {
                 .and_then(|ctx| ctx.native_local_entry_probe)
             && probe.should_nominate_transaction(callable, target_ip, arity, self.bif_table)
         {
+            #[cfg(feature = "test-observability")]
+            record_transaction_head_accept(self, target_ip);
             self.transaction_entry_hint = Some(NativeTransactionEntryHint::Head {
                 ip: target_ip,
                 arity,
@@ -6305,4 +6309,88 @@ pub fn with_native_transaction_fallback_observation<R>(
             .get()
             .and_then(|(_, receipt)| receipt),
     )
+}
+
+/// Test-only admission observations for one exact original call head.
+#[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TransactionHeadObservation {
+    pub calls: u64,
+    pub enabled: u64,
+    pub no_active: u64,
+    pub no_pending: u64,
+    pub callable: u64,
+    pub probe: u64,
+    pub accepted: u64,
+}
+
+#[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
+thread_local! {
+    static TRANSACTION_HEAD_WATCH: std::cell::Cell<Option<(dreamvm_ir::InstructionSource, TransactionHeadObservation)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Observe one real source head without changing admission.
+#[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
+#[doc(hidden)]
+pub fn observe_transaction_head(source: dreamvm_ir::InstructionSource) {
+    TRANSACTION_HEAD_WATCH.set(Some((source, TransactionHeadObservation::default())));
+}
+
+/// Read the exact watched head's admission observations.
+#[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
+#[doc(hidden)]
+pub fn transaction_head_observation() -> Option<TransactionHeadObservation> {
+    TRANSACTION_HEAD_WATCH.get().map(|(_, counts)| counts)
+}
+
+#[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
+fn observe_transaction_head_offer(dispatcher: &Dispatcher<'_, '_, '_>, ip: usize) {
+    TRANSACTION_HEAD_WATCH.with(|slot| {
+        let Some((source, mut counts)) = slot.get() else {
+            return;
+        };
+        if source.offset.index() != ip
+            || source.function.module != dispatcher.cur_module.semantic_identity()
+        {
+            return;
+        }
+        counts.calls += 1;
+        counts.enabled += u64::from(dispatcher.transaction_entry_enabled);
+        counts.no_active += u64::from(dispatcher.process.native_local_call.active.is_none());
+        counts.no_pending += u64::from(
+            dispatcher
+                .process
+                .native_local_call
+                .pending_external
+                .is_none(),
+        );
+        counts.callable += u64::from(matches!(
+            &dispatcher.cur_module.owner().record.kind,
+            ExecutionModuleOwnerKind::Callable(_)
+        ));
+        counts.probe += u64::from(
+            dispatcher
+                .proc_ctx
+                .as_deref()
+                .and_then(|ctx| ctx.native_local_entry_probe)
+                .is_some(),
+        );
+        slot.set(Some((source, counts)));
+    });
+}
+
+#[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
+fn record_transaction_head_accept(dispatcher: &Dispatcher<'_, '_, '_>, ip: usize) {
+    TRANSACTION_HEAD_WATCH.with(|slot| {
+        let Some((source, mut counts)) = slot.get() else {
+            return;
+        };
+        if source.offset.index() == ip
+            && source.function.module == dispatcher.cur_module.semantic_identity()
+        {
+            counts.accepted += 1;
+            slot.set(Some((source, counts)));
+        }
+    });
 }

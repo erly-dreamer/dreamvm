@@ -46,6 +46,7 @@ fn original_ring_executes_hot_transaction_loop() {
         .expect("real ring source plan");
     let fingerprint = *plan.fingerprint();
     let head = plan.sites()[plan.entry() as usize].source.offset.index();
+    dreamvm_interp::observe_transaction_head(plan.sites()[plan.entry() as usize].source);
     let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
         panic!("real fixture")
     };
@@ -129,6 +130,7 @@ fn original_ring_executes_hot_transaction_loop() {
     let artifact = state.find_product_head(source, head, 3, product).is_some();
     assert!(
         count.entries > 0 && count.frontiers > 0,
-        "original ring hot loop must execute generated work: {count:?}, cold={observations:?}, artifact={artifact}"
+        "original ring hot loop must execute generated work: {count:?}, cold={observations:?}, artifact={artifact}, head={:?}",
+        dreamvm_interp::transaction_head_observation()
     );
 }
