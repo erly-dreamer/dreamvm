@@ -670,7 +670,7 @@ impl SlotRequestBinding<'_> {
 /// can borrow operations briefly while reusing the scheduler's current slot.
 pub struct ResidentOps<'a, 'heap> {
     backend: &'a mut dyn ResidentBackend,
-    current: Option<&'a CurrentResident<'a>>,
+    current: Option<&'a CurrentResident<'heap>>,
 
     current_heap: Option<&'a ProcessTermContext<'heap>>,
     native_mailbox_detach_retirement:
@@ -705,7 +705,7 @@ enum NativeMailboxOutput<'scope> {
 }
 
 impl<'a, 'heap> ResidentOps<'a, 'heap> {
-    fn validate_current(backend: &dyn ResidentBackend, current: Option<&CurrentResident<'_>>) {
+    fn validate_current(backend: &dyn ResidentBackend, current: Option<&CurrentResident<'heap>>) {
         let Some(current) = current else {
             return;
         };
@@ -730,11 +730,11 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
 
     fn with_backend<'ops, R>(
         backend: &'ops mut dyn ResidentBackend,
-        current: Option<&'ops CurrentResident<'ops>>,
+        current: Option<&'ops CurrentResident<'heap>>,
         native_mailbox_detach_retirement: Option<
             &'ops mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
         >,
-        run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'scope>) -> R,
+        run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'heap>) -> R,
     ) -> R {
         Self::validate_current(backend, current);
         let mut residents = ResidentOps {
@@ -751,7 +751,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
 
     fn with_backend_and_current_heap<'ops, R>(
         backend: &'ops mut dyn ResidentBackend,
-        current: &'ops CurrentResident<'ops>,
+        current: &'ops CurrentResident<'heap>,
         current_heap: &'ops ProcessTermContext<'heap>,
         native_mailbox_detach_retirement: Option<
             &'ops mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
@@ -850,8 +850,8 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     pub fn with_callbacks<C, R>(
         context: &mut C,
         callbacks: &ResidentCallbacks<C>,
-        current: Option<&CurrentResident<'_>>,
-        run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'scope>) -> R,
+        current: Option<&CurrentResident<'heap>>,
+        run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'heap>) -> R,
     ) -> R {
         let mut backend = CallbackBackend {
             context,
@@ -866,9 +866,9 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     pub fn with_callbacks_and_native_mailbox_detach_retirement<C, R>(
         context: &mut C,
         callbacks: &ResidentCallbacks<C>,
-        current: Option<&CurrentResident<'_>>,
+        current: Option<&CurrentResident<'heap>>,
         retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
-        run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'scope>) -> R,
+        run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'heap>) -> R,
     ) -> R {
         let mut backend = CallbackBackend {
             context,
@@ -887,7 +887,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     pub fn with_callbacks_with_current_heap<C, R>(
         context: &mut C,
         callbacks: &ResidentCallbacks<C>,
-        current: &CurrentResident<'_>,
+        current: &CurrentResident<'heap>,
         current_heap: &ProcessTermContext<'heap>,
         run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'heap>) -> R,
     ) -> R {
@@ -904,7 +904,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     pub fn with_callbacks_with_current_heap_and_native_mailbox_detach_retirement<C, R>(
         context: &mut C,
         callbacks: &ResidentCallbacks<C>,
-        current: &CurrentResident<'_>,
+        current: &CurrentResident<'heap>,
         current_heap: &ProcessTermContext<'heap>,
         retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
         run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'heap>) -> R,
@@ -933,7 +933,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     #[must_use]
     pub fn bind_callbacks<'context, 'callbacks, C>(
         backend: &'a mut ResidentCallbackBackend<'context, 'callbacks, C>,
-        current: Option<&'a CurrentResident<'a>>,
+        current: Option<&'a CurrentResident<'heap>>,
     ) -> Self
     where
         'context: 'a,
@@ -961,7 +961,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     #[must_use]
     pub fn bind_callbacks_with_current_heap<'context, 'callbacks, C>(
         backend: &'a mut ResidentCallbackBackend<'context, 'callbacks, C>,
-        current: &'a CurrentResident<'a>,
+        current: &'a CurrentResident<'heap>,
         current_heap: &'a ProcessTermContext<'heap>,
         slot_requests: &'a ResidentSlotRequests,
     ) -> Self
