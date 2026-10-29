@@ -167,7 +167,7 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
     pub fn with_local_call_target<R>(
         &mut self, receipt: NativeCanonicalRunReceipt, label: u32, arity: u32,
         callback: impl FnOnce(&CallableGenerationLease, &mut dreamvm_code_server::CodeServer,
-            &dreamvm_bif_erlang::BifTable, usize, u32) -> R,
+            &dreamvm_bif_erlang::BifTable, usize, u32, usize) -> R,
     ) -> Option<R> {
         if !self.publish_before_source(receipt) { return None; }
         self.with_dispatcher(|dispatcher| {
@@ -181,7 +181,7 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
             let context = dispatcher.proc_ctx.as_deref_mut()?;
             let server = context.code_server?;
             let mut server = server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            Some(callback(callable, &mut server, dispatcher.bif_table, target, arity))
+            Some(callback(callable, &mut server, dispatcher.bif_table, target, arity, dispatcher.process.call_stack.len()))
         }).flatten()
     }
 
@@ -260,14 +260,25 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
     #[doc(hidden)]
     pub fn restore_call_return(
         &mut self, receipt: &mut NativeCanonicalRunReceipt, expected_ip: usize,
-        matches_caller: impl FnOnce(&CallableGenerationLease) -> bool,
+        expected_depth: usize, matches_caller: impl Fn(&CallableGenerationLease) -> bool,
     ) -> dreamvm_native_code::CanonicalRunOutcome {
         use dreamvm_native_code::CanonicalRunOutcome as Outcome;
         if !self.publish_before_source(*receipt) { return Outcome::ProtocolError; }
         let result = self.with_dispatcher(|dispatcher| {
-            if dispatcher.process.gates.bits() != 0 || dispatcher.process.call_stack.is_empty() {
+            let Some(frame) = dispatcher.process.call_stack.last() else {
                 return (Outcome::BeforeSource, None);
-            }
+            };
+            let caller = frame.return_module.as_ref().unwrap_or(dispatcher.cur_module.owner());
+            let matching = match &caller.record.kind {
+                ExecutionModuleOwnerKind::Callable(callable) => matches_caller(callable),
+                _ => false,
+            };
+            if dispatcher.process.gates.bits() != 0
+                || dispatcher.process.call_stack.len() != expected_depth
+                || frame.return_ip != expected_ip || !matching
+                || frame.return_attachment.is_some() || frame.resident_ets_fold.is_some()
+                || frame.debugger_saved_x.is_some() || frame.native_caller.is_some()
+            { return (Outcome::BeforeSource, None); }
             let steps = receipt.instruction_steps.saturating_add(1);
             if dispatcher.preemptible && LatencyPolicy::ALLOW_PREEMPTION
                 && (steps >= SLOT_STEP_CAP || dreamvm_gc::young_alloc_pressure())
