@@ -264,6 +264,116 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
         }
     }
 
+    /// Bind and commit an exact resolved external BEAM call in one loan.
+    /// The callback retains text separately and cannot retain this Dispatcher.
+    #[doc(hidden)]
+    pub fn commit_external_call<R: Copy>(
+        &mut self, receipt: &mut NativeCanonicalRunReceipt, coordinate: u32, arity: u32,
+        bind: impl FnOnce(&CallableGenerationLease, &mut dreamvm_code_server::CodeServer, usize, u32, usize) -> Option<R>,
+    ) -> (dreamvm_native_code::CanonicalRunOutcome, Option<R>) {
+        use dreamvm_native_code::CanonicalRunOutcome as Outcome;
+        if coordinate != receipt.source_ip || !self.publish_before_source(*receipt) { return (Outcome::ProtocolError, None); }
+        let result = self.with_dispatcher(|dispatcher| {
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            let ip = dispatcher.process.ip;
+            let Some(instruction @ Instruction::CallExt { arity: original_arity, dest }) = owner.module().instructions.get(ip) else {
+                return (Outcome::BeforeSource, None, None);
+            };
+            if *original_arity != arity || dest.arity != arity || dispatcher.process.gates.bits() != 0
+                || dispatcher.process.try_reserve_return_frames(1).is_err() {
+                return (Outcome::BeforeSource, None, None);
+            }
+            let target_module = owner.atom(dest.module);
+            let target_function = owner.atom(dest.function);
+            let Some(context) = dispatcher.proc_ctx.as_ref() else { return (Outcome::BeforeSource, None, None) };
+            let Some(server) = context.code_server else { return (Outcome::BeforeSource, None, None) };
+            let resolution = resolve_direct_mfa_target(
+                &dispatcher.cur_module, ip, context.module_table, dispatcher.process.code_load_epoch(),
+                Some(server.as_ref()), DirectCallTarget { dest, module: target_module, function: target_function },
+            );
+            let DirectMfaTargetResolution::CurrentExport { owner: target_owner, entry_ip } = resolution else {
+                return (Outcome::BeforeSource, None, None);
+            };
+            let ExecutionModuleOwnerKind::Callable(callable) = &target_owner.record.kind else {
+                return (Outcome::BeforeSource, None, None);
+            };
+            let frame_depth = dispatcher.process.call_stack.len();
+            let Some(target) = bind(callable, &mut server.lock().unwrap_or_else(std::sync::PoisonError::into_inner), entry_ip, arity, frame_depth) else {
+                return (Outcome::BeforeSource, None, None);
+            };
+            let cost = dispatcher.selected_instruction_cost(instruction, &owner, ip);
+            let before = dispatcher.process.fcalls;
+            let after = before.saturating_sub(cost as i32);
+            let steps = receipt.instruction_steps.saturating_add(1);
+            if dispatcher.preemptible && LatencyPolicy::ALLOW_PREEMPTION
+                && (steps >= SLOT_STEP_CAP || dreamvm_gc::young_alloc_pressure()) {
+                return (Outcome::BeforeSource, Some(target), None);
+            }
+            dispatcher.process.fcalls = after;
+            dispatcher.slot_steps = steps;
+            receipt.instruction_steps = steps;
+            receipt.reductions = after;
+            let mut settlement_before = before;
+            let mut settlement_cost = cost;
+            if dispatcher.preemptible && LatencyPolicy::ALLOW_PREEMPTION
+                && (LatencyPolicy::should_yield(after) || dispatcher.original_call_has_pending_controls()) {
+                *dispatcher.process.gates.paid_call_source_mut() = Some(PaidCallSource {
+                    owner: Arc::clone(&dispatcher.cur_module.owner().record), ip,
+                });
+                settlement_before = after;
+                settlement_cost = 0;
+            }
+            dispatcher.process.gates.expire_debugger_x_context();
+            #[cfg(feature = "test-observability")]
+            dispatch_observation::note_instruction();
+            let target_identity = Arc::as_ptr(&target_owner.record);
+            let outcome = dispatcher.dispatch_resolved_mfa_after_preflight(
+                target_module.atom(), target_function.atom(), arity, DispatchSite::CallExt,
+                MfaDispatchHints { static_bif: dest.bif_ref(), process_bif: dest.process_bif_index() }, None,
+            );
+            let (step, entered) = match outcome {
+                MfaDispatchOutcome::Handled(step) => (step, false),
+                MfaDispatchOutcome::FallThrough => (
+                    dispatcher.commit_resolved_user_module_call_with_nomination(target_owner, entry_ip, arity, None, None, false), true,
+                ),
+            };
+            let mut next_ip = dispatcher.process.ip;
+            let mut fcalls = dispatcher.process.fcalls;
+            let stopped = match step {
+                Ok(DispatchStep::Continue) => {
+                    return match dispatcher.finish_successful_instruction_postlude(&mut next_ip, &mut fcalls) {
+                        Ok(_) => {
+                            dispatcher.process.ip = next_ip;
+                            dispatcher.process.fcalls = fcalls;
+                            receipt.reductions = fcalls;
+                            let matching = entered && next_ip == entry_ip
+                                && Arc::as_ptr(&dispatcher.cur_module.owner().record) == target_identity;
+                            (if matching { Outcome::CallReady } else { Outcome::Handoff }, Some(target), None)
+                        }
+                        Err(error) => (Outcome::Pending, Some(target), Some(NativeCanonicalRunOutput::Pending(error))),
+                    };
+                }
+                Ok(step) => DispatchStop::Step(step),
+                Err(error) => DispatchStop::Error(error),
+            };
+            let settled = dispatcher.finish_original_instruction(
+                Err(stopped), &owner, next_ip, fcalls, settlement_before, settlement_cost, steps, false, false, false, None,
+            );
+            match settled {
+                Ok(DispatchInstructionOutcome::Continue { ip, fcalls }) => {
+                    dispatcher.process.ip = ip; dispatcher.process.fcalls = fcalls;
+                    (Outcome::Handoff, Some(target), None)
+                }
+                Ok(DispatchInstructionOutcome::Finished(_)) => (Outcome::Terminal, Some(target), Some(NativeCanonicalRunOutput::Finished)),
+                Err(error) => (Outcome::Pending, Some(target), Some(NativeCanonicalRunOutput::Pending(error))),
+            }
+        });
+        match result {
+            Some((status, target, output)) => { self.output = output; (status, target) }
+            None => (Outcome::ProtocolError, None),
+        }
+    }
+
     /// Execute the original paid send, retaining its exact effect owner on stop.
     #[doc(hidden)]
     pub fn send(&mut self, receipt: &mut NativeCanonicalRunReceipt)
