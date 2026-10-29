@@ -11662,6 +11662,105 @@ pub(crate) struct ActiveBeamResidentScope<'scope> {
     _thread_bound: PhantomData<Rc<()>>,
 }
 
+/// The non-process half of an active resident lease. It can be rejoined with
+/// the original process for an operation that also needs the store.
+pub(crate) struct ActiveBeamResidentMetadata<'scope> {
+    runtime_owner: Option<&'scope dreamvm_term::VmIdentityRuntimeOwner>,
+    #[cfg(feature = "beam")]
+    startup_child_kind: Option<crate::spawn_child::ChildExecutionKind>,
+    #[cfg(feature = "beam")]
+    terminal_attachment: ResidentTerminalAttachment,
+    #[cfg(feature = "beam")]
+    startup_cleanup: &'scope mut Option<ExactChildCleanup>,
+    slot_requests: &'scope dreamvm_process::ResidentSlotRequests,
+    required_inbox_prefix: &'scope mut RequiredInboxPrefix,
+    pending_service: &'scope mut Option<PendingResidentServiceRetry>,
+    #[cfg(feature = "beam")]
+    pending_gc: &'scope mut Option<crate::run_loop::GcRetrySeat>,
+    store: &'scope mut ResidentStore,
+    address: ResidentAddress,
+    lease_generation: LeaseGeneration,
+    origin: &'scope mut LeaseOrigin,
+    closing: Option<&'scope PreparedClosingLeaseDisposition>,
+}
+
+impl<'scope> ActiveBeamResidentScope<'scope> {
+    pub(crate) fn split(self) -> (&'scope mut Process, ActiveBeamResidentMetadata<'scope>) {
+        let Self {
+            runtime_owner,
+            #[cfg(feature = "beam")]
+            startup_child_kind,
+            #[cfg(feature = "beam")]
+            terminal_attachment,
+            #[cfg(feature = "beam")]
+            startup_cleanup,
+            slot_requests,
+            required_inbox_prefix,
+            pending_service,
+            #[cfg(feature = "beam")]
+            pending_gc,
+            process,
+            store,
+            address,
+            lease_generation,
+            origin,
+            closing,
+            _thread_bound: _,
+        } = self;
+        (
+            process,
+            ActiveBeamResidentMetadata {
+                runtime_owner,
+                #[cfg(feature = "beam")]
+                startup_child_kind,
+                #[cfg(feature = "beam")]
+                terminal_attachment,
+                #[cfg(feature = "beam")]
+                startup_cleanup,
+                slot_requests,
+                required_inbox_prefix,
+                pending_service,
+                #[cfg(feature = "beam")]
+                pending_gc,
+                store,
+                address,
+                lease_generation,
+                origin,
+                closing,
+            },
+        )
+    }
+}
+
+impl ActiveBeamResidentMetadata<'_> {
+    pub(crate) fn rejoin<'short>(
+        &'short mut self,
+        process: &'short mut Process,
+    ) -> ActiveBeamResidentScope<'short> {
+        ActiveBeamResidentScope {
+            runtime_owner: self.runtime_owner,
+            #[cfg(feature = "beam")]
+            startup_child_kind: self.startup_child_kind,
+            #[cfg(feature = "beam")]
+            terminal_attachment: self.terminal_attachment,
+            #[cfg(feature = "beam")]
+            startup_cleanup: self.startup_cleanup,
+            slot_requests: self.slot_requests,
+            required_inbox_prefix: self.required_inbox_prefix,
+            pending_service: self.pending_service,
+            #[cfg(feature = "beam")]
+            pending_gc: self.pending_gc,
+            process,
+            store: self.store,
+            address: self.address,
+            lease_generation: self.lease_generation,
+            origin: self.origin,
+            closing: self.closing,
+            _thread_bound: PhantomData,
+        }
+    }
+}
+
 impl<'scope> ActiveBeamResidentScope<'scope> {
     /// Observe the live generation's ingress before its notice is folded.
     #[cfg(feature = "beam")]

@@ -1109,12 +1109,10 @@ impl ResidentSemanticBackend for ProcessTable {
     }
 }
 
-/// Exact identity of the process executing the current scheduler call.
-///
-/// This carries identity only. It grants no resident, route, lifecycle, or
-/// queue authority.
-#[derive(Clone, Copy)]
+/// Exact process lent by the owner of the current scheduler call.
 pub struct CurrentResident<'a> {
     pub(super) pid: &'a Pid,
     pub(super) key: &'a LocalPidKey,
+    pub(super) process: Cell<Option<&'a mut Process>>,
+    pub(super) _thread_bound: PhantomData<Rc<()>>,
 }

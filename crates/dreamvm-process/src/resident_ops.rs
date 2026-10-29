@@ -471,20 +471,81 @@ impl ResidentExitWatch {
 }
 
 impl<'a> CurrentResident<'a> {
-    /// Pair a scheduler-owned pid with its claimed local resident key.
+    /// Join the original process with its claimed VM-local identity.
     ///
-    /// [`ResidentOps`] validates the VM, key and backend's actual current
-    /// projection before it exposes any operation scope.
+    /// # Panics
+    /// Panics if the pid, key and process do not identify the same VM-local
+    /// resident.
     #[doc(hidden)]
     #[must_use]
-    pub const fn new(pid: &'a Pid, key: &'a LocalPidKey) -> Self {
-        Self { pid, key }
+    pub fn new(
+        pid: &'a Pid,
+        key: &'a LocalPidKey,
+        domain: &VmIdentityDomain,
+        process: &'a mut Process,
+    ) -> Self {
+        let parts = pid
+            .local_parts(domain)
+            .expect("current pid belongs to the resident VM");
+        assert_eq!(
+            key.local_parts(domain),
+            Some(parts),
+            "current key identifies the resident"
+        );
+        assert_eq!(
+            process.pid.local_parts(domain),
+            Some(parts),
+            "current process identifies the resident"
+        );
+        Self {
+            pid,
+            key,
+            process: Cell::new(Some(process)),
+            _thread_bound: PhantomData,
+        }
     }
 
     /// Borrow the exact current pid identity.
     #[must_use]
     pub const fn pid(&self) -> &'a Pid {
         self.pid
+    }
+}
+
+struct CurrentProcessBorrow<'context, 'scope> {
+    context: &'context CurrentResident<'scope>,
+    process: Option<&'scope mut Process>,
+}
+
+impl Drop for CurrentProcessBorrow<'_, '_> {
+    fn drop(&mut self) {
+        let process = self
+            .process
+            .take()
+            .expect("a current process loan retains its owner");
+        assert!(
+            self.context.process.replace(Some(process)).is_none(),
+            "a current process loan restores into its empty lender"
+        );
+    }
+}
+
+impl CurrentResident<'_> {
+    /// Borrow the original process for one nonescaping operation.
+    #[doc(hidden)]
+    pub fn with_process<R>(&self, run: impl for<'short> FnOnce(&'short mut Process) -> R) -> R {
+        let mut loan = CurrentProcessBorrow {
+            context: self,
+            process: Some(
+                self.process
+                    .take()
+                    .expect("current process is not already borrowed"),
+            ),
+        };
+        run(loan
+            .process
+            .as_deref_mut()
+            .expect("a current process loan retains its owner"))
     }
 }
 
