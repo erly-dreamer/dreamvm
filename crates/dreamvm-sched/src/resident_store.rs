@@ -15952,7 +15952,11 @@ mod tests {
         for parked in [false, true] {
             let mut fixture = Fixture::new();
             let (current_pid, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
-            let (queued_pid, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+            let queued_pid = (!parked).then(|| {
+                fixture
+                    .seat(ProcessPriority::Normal, InitialMembership::Queued)
+                    .0
+            });
             let (target_pid, target) = fixture.seat(
                 ProcessPriority::Normal,
                 if parked {
@@ -15987,7 +15991,8 @@ mod tests {
                 })
                 .unwrap();
             lease.restore_origin().unwrap();
-            for expected in [current_pid, queued_pid, target_pid] {
+            let expected = [Some(current_pid), queued_pid, Some(target_pid)];
+            for expected in expected.into_iter().flatten() {
                 let next = fixture.store.dequeue().unwrap().unwrap();
                 assert_eq!(next.process().pid, expected);
                 next.finish_parked();
@@ -16023,7 +16028,7 @@ mod tests {
             Membership::Queued(_)
         ));
         lease.restore_origin().unwrap();
-        for expected in [current_pid, peer_pid] {
+        for expected in [current_pid, peer_pid.clone()] {
             let next = fixture.store.dequeue().unwrap().unwrap();
             assert_eq!(next.process().pid, expected);
             if expected == peer_pid {
