@@ -215,14 +215,15 @@ fn prepare_local_call(
     let target = context.scope.with_local_call_target(*receipt, label, arity,
         |callable, server, _bifs, ip, arity, frame_depth| {
             let frame_depth = if tail { frame_depth } else { frame_depth.checked_add(1)? };
-            if tail && let Some(target) = slots.entry_target(active_slot, callable, ip) {
-                return Some((target, active_slot, ip, frame_depth));
+            let target_ip = u32::try_from(ip).ok()?;
+            if tail && let Some((index, target)) = slots.find_entry(callable, ip) {
+                return Some((target, index, target_ip, frame_depth));
             }
             if !slots.has_capacity() { return None; }
             let binding = service.bind_ready_canonical_run(server, callable, ip, arity)?;
             let index = slots.used();
             match slots.insert(binding, callable, ip) {
-                Ok(target) => Some((target, index, ip, frame_depth)),
+                Ok(target) => Some((target, index, target_ip, frame_depth)),
                 Err(binding) => {
                     // Capacity was checked with the same unique slot borrow.
                     // An impossible failure must not drop a lease under the lender.
@@ -232,7 +233,7 @@ fn prepare_local_call(
             }
         }).flatten();
     let Some((target, slot, target_ip, frame_depth)) = target else { return Outcome::BeforeSource; };
-    let status = context.scope.commit_local_call(receipt, label, arity, target_ip, tail);
+    let status = context.scope.commit_local_call(receipt, label, arity, target_ip as usize, tail);
     if status != Outcome::CallReady { return status; }
     run.target = target;
     if tail {
@@ -240,6 +241,9 @@ fn prepare_local_call(
         // machine frame starts only after this one returns to the trampoline.
         context.active_slot = slot;
         run.active_code = target.code;
+        receipt.source_ordinal = target.ordinal;
+        receipt.source_ip = target_ip;
+        receipt.paid_phase = 0;
         return Outcome::TailReady;
     } else {
         let (successor, ip) = continuation.expect("non-tail call retained its continuation");

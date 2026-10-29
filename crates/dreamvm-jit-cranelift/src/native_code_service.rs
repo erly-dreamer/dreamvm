@@ -833,6 +833,10 @@ impl CanonicalCodeSlots {
         Some((successor, ip))
     }
 
+    pub(crate) fn find_entry(&self, callable: &dreamvm_code_server::CallableGenerationLease, ip: usize) -> Option<(usize, crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView)> {
+        (0..self.used).find_map(|index| self.entry_target(index, callable, ip).map(|target| (index, target)))
+    }
+
     pub(crate) fn entry_target(&self, index: usize, callable: &dreamvm_code_server::CallableGenerationLease, ip: usize) -> Option<crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView> {
         let binding = self.binding(index)?;
         if !binding.matches_activation(callable) { return None; }
