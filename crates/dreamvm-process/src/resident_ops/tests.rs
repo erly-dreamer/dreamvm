@@ -77,13 +77,25 @@ pub(super) fn table_callbacks() -> ResidentCallbacks<ProcessTable> {
     callbacks
 }
 
-// The standalone lender tests explicitly own their Process and heap outside
-// the unleased table. They exercise process operations, not scheduler seating;
-// scheduler lease tests check the physical lender identity at binding.
-pub(super) fn detached_lender_callbacks() -> ResidentCallbacks<ProcessTable> {
-    let mut callbacks = table_callbacks();
-    callbacks.matches_current_lender = |_, _| true;
-    callbacks
+// The standalone process laws lend an explicit Process and heap, without
+// asserting that the unrelated unleased table owns that Process. Scheduler
+// lease tests exercise the separate physical binding check.
+pub(super) fn with_detached_lender<'owner, R>(
+    table: &mut ProcessTable,
+    callbacks: &ResidentCallbacks<ProcessTable>,
+    current: &CurrentResident<'owner>,
+    run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'owner>) -> R,
+) -> R {
+    let mut backend = CallbackBackend { context: table, callbacks, fitting_effect: None };
+    let mut residents = ResidentOps {
+        backend: &mut backend,
+        current: Some(current),
+        current_heap: None,
+        native_mailbox_detach_retirement: None,
+        slot_requests: SlotRequestBinding::Owned(ResidentSlotRequests::new()),
+        _thread_bound: PhantomData,
+    };
+    run(&mut residents)
 }
 
 #[test]
@@ -162,10 +174,10 @@ fn current_mailbox_observations_do_not_use_generic_addressing() {
     let key = table.local_pid_key(&current).expect("current key");
     let domain = table.identity_domain().clone();
     let lender = CurrentResident::new(&current, &key, &domain, &mut process);
-    let mut callbacks = detached_lender_callbacks();
+    let mut callbacks = table_callbacks();
     callbacks.visit_process = |_, _, _| panic!("current operation cannot use pid lookup");
     callbacks.visit_process_mut = |_, _, _| panic!("current operation cannot use pid lookup");
-    ResidentOps::with_callbacks(&mut table, &callbacks, Some(&lender), |ops| {
+    with_detached_lender(&mut table, &callbacks, &lender, |ops| {
         assert!(!ops.exact_current_has_pending_signal());
         assert!(!ops.exact_current_has_unscanned_message());
         assert!(!ops.is_waiting(&current));
