@@ -14,6 +14,20 @@ pub enum NativeCanonicalRunOutput {
     Pending(InterpError),
 }
 
+/// Scalar source and budget receipts exchanged with verified generated code.
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub struct NativeCanonicalRunReceipt {
+    /// Original function source ordinal.
+    pub source_ordinal: u32,
+    /// Canonical debit phase, zero before an unpaid source.
+    pub paid_phase: u32,
+    /// Original signed remaining reduction budget.
+    pub reductions: i32,
+    /// Original dispatched source count in the current slot.
+    pub instruction_steps: u32,
+}
+
 /// The unique Dispatcher capability for one synchronous native run.
 ///
 /// This carries no term bank, return stack, heap root or persistent owner.
@@ -21,6 +35,8 @@ pub enum NativeCanonicalRunOutput {
 #[doc(hidden)]
 pub struct NativeCanonicalRunScope<'scope, 'dispatch, 'ctx, 'heap> {
     dispatcher: Option<&'scope mut Dispatcher<'dispatch, 'ctx, 'heap>>,
+    epoch: &'scope std::sync::atomic::AtomicU64,
+    expected_epoch: u64,
     output: Option<NativeCanonicalRunOutput>,
     panic: Option<Box<dyn core::any::Any + Send>>,
 }
@@ -51,8 +67,23 @@ impl Drop for DispatcherLoan<'_, '_, '_, '_, '_> {
 impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 'ctx, 'heap> {
     /// Borrow the current Dispatcher for one synchronous selected run.
     #[doc(hidden)]
-    pub fn new(dispatcher: &'scope mut Dispatcher<'dispatch, 'ctx, 'heap>) -> Self {
-        Self { dispatcher: Some(dispatcher), output: None, panic: None }
+    pub fn new(
+        dispatcher: &'scope mut Dispatcher<'dispatch, 'ctx, 'heap>,
+        epoch: &'scope std::sync::atomic::AtomicU64,
+        expected_epoch: u64,
+    ) -> Result<Self, NativeLocalCallEntryRefusal> {
+        use std::sync::atomic::Ordering;
+        if !core::ptr::eq(epoch, dispatcher.process.code_load_epoch().as_atomic())
+            || epoch.load(Ordering::Acquire) != expected_epoch
+            || dispatcher.process.gates.bits() != 0
+            || dispatcher.process.native_local_call.active.is_some()
+            || dispatcher.proc_ctx.as_deref().is_none_or(|context| {
+                context.term_context.is_none() || context.lexical_semantics.is_none()
+            })
+        {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        Ok(Self { dispatcher: Some(dispatcher), epoch, expected_epoch, output: None, panic: None })
     }
 
     fn with_dispatcher<R>(&mut self, operation: impl FnOnce(&mut Dispatcher<'dispatch, 'ctx, 'heap>) -> R) -> Option<R> {

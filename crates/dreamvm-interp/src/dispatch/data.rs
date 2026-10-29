@@ -7,7 +7,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     /// Publish a literal immediate through this run slice's exact term lender.
     /// A retained cohort always remains the original same-IP authority.
     #[inline(always)]
-    fn try_publish_move_literal_immediate(
+    pub(crate) fn try_publish_move_literal_immediate(
         &mut self,
         src: &Operand,
         dst: Register,
