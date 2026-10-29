@@ -636,7 +636,7 @@ pub(super) fn advance(
                 cursor: if retry(&result) { cursor } else { next },
                 remaining: remaining - if retry(&result) { 0 } else { count },
             });
-            return Ok(result);
+            Ok(result)
         }
         Frame::MapStream {
             source,

@@ -394,6 +394,61 @@ fn real_encode_options_keep_first_tiny_budget_through_refusal_and_host_refill() 
 }
 
 #[test]
+fn real_improper_list_prefix_keeps_tiny_budget_across_refill() {
+    use erly_etf::Term;
+    with_fixture(|scheduler, module| {
+        scheduler.test_surrender_slot_per_yielded_slice(true);
+        let mut elements = vec![Term::SmallInteger(42); 512];
+        elements.extend([Term::Integer(256), Term::SmallInteger(99)]);
+        let term = Term::List {
+            elements,
+            tail: Box::new(Term::SmallInteger(7)),
+        };
+        let expected = erly_etf::encode_with_prefix(&term);
+        let entry = scheduler
+            .prepare_selected_direct_entry(
+                scheduler.atom_table().intern("encode1_tail").unwrap(),
+                &[term],
+            )
+            .unwrap();
+        let pid = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
+        PROBE.with(|probe| {
+            let mut probe = probe.borrow_mut();
+            probe.pid = Some(pid.clone());
+            probe.initial_budget = Some(7);
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < deadline, "improper list encoding deadline");
+            match scheduler.run_one() {
+                crate::RunResult::Exited(exited, crate::SchedulerExitReason::Normal, value)
+                    if exited == pid =>
+                {
+                    assert_eq!(
+                        dreamvm_etf::owned_to_etf(value).unwrap(),
+                        Term::Binary(expected)
+                    );
+                    break;
+                }
+                crate::RunResult::Exception(exited, error) if exited == pid => {
+                    panic!("improper list encoding: {error:?}")
+                }
+                crate::RunResult::NodeTerminated(_) | crate::RunResult::HaltRequested(_) => {
+                    panic!("improper list encoding stopped VM")
+                }
+                _ => {}
+            }
+        }
+        PROBE.with(|probe| {
+            let probe = probe.borrow();
+            assert_eq!(probe.resume_fcalls[0], 7);
+            assert_eq!(probe.charged_steps.first(), Some(&7));
+            assert!(probe.resume_fcalls[1..].contains(&4000));
+        });
+    });
+}
+
+#[test]
 fn real_deterministic_map_sort_keeps_tiny_budget_across_host_refills() {
     use erly_etf::Term;
     use erly_symbols::Atom;
