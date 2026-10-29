@@ -88,7 +88,7 @@ fn run_fixture(force_minor: bool) {
         _ => None,
         }
     }).expect("fixture completes");
-    let Term::Tuple(result) = result else { panic!("fixture returns a tuple") };
+    let Term::Tuple(ref result) = result else { panic!("fixture returns a tuple") };
     assert_eq!(result.len(), 2);
     assert!(matches!(result[1], Term::Integer(value) if value == steps) ||
         matches!(result[1], Term::SmallInteger(value) if i32::from(value) == steps));
