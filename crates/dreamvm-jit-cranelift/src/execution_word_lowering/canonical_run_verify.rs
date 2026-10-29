@@ -76,13 +76,13 @@ fn helper_operands(operation: CanonicalRunOperation, offset: usize) -> Option<Ve
     use CanonicalRunOperation as O;
     let words = match operation {
         O::Label | O::Line | O::Return | O::RemoveMessage | O::Send => vec![],
-        O::IsInteger { source } | O::IsNil { source } => vec![source],
-        O::IsGe { left, right, kinds } => vec![left, right, kinds],
+        O::IsInteger { source, fail } | O::IsNil { source, fail } => vec![source, fail],
+        O::IsGe { left, right, kinds, fail } => vec![left, right, kinds, fail],
         O::MoveLiteral { coordinate, destination } => vec![coordinate, destination],
         O::LoopRec { destination, fail } => vec![destination, fail],
         O::LoopRecEnd { start } | O::Wait { start } => vec![start],
-        O::IsEqExact { left, right, kinds } => vec![left, right, kinds],
-        O::TaggedTuple { source, arity, tag_coordinate } => vec![source, arity, tag_coordinate],
+        O::IsEqExact { left, right, kinds, fail } => vec![left, right, kinds, fail],
+        O::TaggedTuple { source, arity, tag_coordinate, fail } => vec![source, arity, tag_coordinate, fail],
         O::PutTuple { destination, operand_coordinate } => vec![destination, operand_coordinate],
         O::SelectVal { source, table_coordinate } => vec![source, table_coordinate],
         O::Move { source, destination } => vec![source, destination],

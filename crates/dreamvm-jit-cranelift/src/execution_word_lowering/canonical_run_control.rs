@@ -16,11 +16,11 @@ use dreamvm_native_statepoint::{TransactionPlan, TransactionPlanRejection};
 pub(crate) enum CanonicalRunOperation {
     Label,
     Line,
-    TaggedTuple { source: u32, arity: u32, tag_coordinate: u32 },
-    IsEqExact { left: u32, right: u32, kinds: u32 },
-    IsInteger { source: u32 },
-    IsNil { source: u32 },
-    IsGe { left: u32, right: u32, kinds: u32 },
+    TaggedTuple { source: u32, arity: u32, tag_coordinate: u32, fail: u32 },
+    IsEqExact { left: u32, right: u32, kinds: u32, fail: u32 },
+    IsInteger { source: u32, fail: u32 },
+    IsNil { source: u32, fail: u32 },
+    IsGe { left: u32, right: u32, kinds: u32, fail: u32 },
     MoveLiteral { coordinate: u32, destination: u32 },
     LoopRec { destination: u32, fail: u32 },
     LoopRecEnd { start: u32 },
@@ -110,19 +110,19 @@ pub(crate) fn canonical_run_sources(
                 Instruction::RemoveMessage => Some(CanonicalRunOperation::RemoveMessage),
                 Instruction::Wait { start } => Some(CanonicalRunOperation::Wait { start: start.0 }),
                 Instruction::Send => Some(CanonicalRunOperation::Send),
-                Instruction::IsInteger { src, .. } => register_operand(src).map(|source| CanonicalRunOperation::IsInteger { source }),
-                Instruction::IsNil { src, .. } => register_operand(src).map(|source| CanonicalRunOperation::IsNil { source }),
-                Instruction::IsGe { a, b, .. } => {
+                Instruction::IsInteger { src, fail } => register_operand(src).map(|source| CanonicalRunOperation::IsInteger { source, fail: fail.0 }),
+                Instruction::IsNil { src, fail } => register_operand(src).map(|source| CanonicalRunOperation::IsNil { source, fail: fail.0 }),
+                Instruction::IsGe { a, b, fail } => {
                     let (left, left_literal) = register_operand(a).map_or((ip, true), |value| (value, false));
                     let (right, right_literal) = register_operand(b).map_or((ip, true), |value| (value, false));
-                    Some(CanonicalRunOperation::IsGe { left, right, kinds: u32::from(left_literal) | (u32::from(right_literal) << 1) })
+                    Some(CanonicalRunOperation::IsGe { left, right, kinds: u32::from(left_literal) | (u32::from(right_literal) << 1), fail: fail.0 })
                 }
-                Instruction::IsEqExact { a, b, .. } => {
+                Instruction::IsEqExact { a, b, fail } => {
                     let (left, left_literal) = register_operand(a).map_or((ip, true), |value| (value, false));
                     let (right, right_literal) = register_operand(b).map_or((ip, true), |value| (value, false));
-                    Some(CanonicalRunOperation::IsEqExact { left, right, kinds: u32::from(left_literal) | (u32::from(right_literal) << 1) })
+                    Some(CanonicalRunOperation::IsEqExact { left, right, kinds: u32::from(left_literal) | (u32::from(right_literal) << 1), fail: fail.0 })
                 }
-                Instruction::IsTaggedTuple { src, arity, .. } => register_operand(src).map(|source| CanonicalRunOperation::TaggedTuple { source, arity: *arity, tag_coordinate: ip }),
+                Instruction::IsTaggedTuple { src, arity, fail, .. } => register_operand(src).map(|source| CanonicalRunOperation::TaggedTuple { source, arity: *arity, tag_coordinate: ip, fail: fail.0 }),
                 Instruction::PutTuple { dst, .. } => Some(CanonicalRunOperation::PutTuple { destination: register(*dst), operand_coordinate: ip }),
                 Instruction::SelectVal { src, .. } => register_operand(src).map(|source| CanonicalRunOperation::SelectVal { source, table_coordinate: ip }),
                 Instruction::Move { src, dst } => Some(match register_operand(src) {
@@ -239,7 +239,7 @@ pub(crate) fn source_fingerprint(
         let (tag, words): (u8, Vec<u64>) = match source.operation {
             CanonicalRunOperation::Label => (0, vec![]),
             CanonicalRunOperation::Line => (1, vec![]),
-            CanonicalRunOperation::TaggedTuple { source, arity, tag_coordinate } => (2, vec![source.into(), arity.into(), tag_coordinate.into()]),
+            CanonicalRunOperation::TaggedTuple { source, arity, tag_coordinate, fail } => (2, vec![source.into(), arity.into(), tag_coordinate.into(), fail.into()]),
             CanonicalRunOperation::PutTuple { destination, operand_coordinate } => (3, vec![destination.into(), operand_coordinate.into()]),
             CanonicalRunOperation::SelectVal { source, table_coordinate } => (4, vec![source.into(), table_coordinate.into()]),
             CanonicalRunOperation::Move { source, destination } => (5, vec![source.into(), destination.into()]),
@@ -271,16 +271,16 @@ pub(crate) fn source_fingerprint(
                 }
                 (20, words)
             }
-            CanonicalRunOperation::IsInteger { source } => (31, vec![source.into()]),
-            CanonicalRunOperation::IsNil { source } => (32, vec![source.into()]),
-            CanonicalRunOperation::IsGe { left, right, kinds } => (33, vec![left.into(), right.into(), kinds.into()]),
+            CanonicalRunOperation::IsInteger { source, fail } => (31, vec![source.into(), fail.into()]),
+            CanonicalRunOperation::IsNil { source, fail } => (32, vec![source.into(), fail.into()]),
+            CanonicalRunOperation::IsGe { left, right, kinds, fail } => (33, vec![left.into(), right.into(), kinds.into(), fail.into()]),
             CanonicalRunOperation::MoveLiteral { coordinate, destination } => (34, vec![coordinate.into(), destination.into()]),
             CanonicalRunOperation::LoopRec { destination, fail } => (25, vec![destination.into(), fail.into()]),
             CanonicalRunOperation::LoopRecEnd { start } => (26, vec![start.into()]),
             CanonicalRunOperation::RemoveMessage => (27, vec![]),
             CanonicalRunOperation::Wait { start } => (28, vec![start.into()]),
             CanonicalRunOperation::Send => (29, vec![]),
-            CanonicalRunOperation::IsEqExact { left, right, kinds } => (24, vec![left.into(), right.into(), kinds.into()]),
+            CanonicalRunOperation::IsEqExact { left, right, kinds, fail } => (24, vec![left.into(), right.into(), kinds.into(), fail.into()]),
             CanonicalRunOperation::CrossTail { label, arity } => (30, vec![label.into(), arity.into()]),
             CanonicalRunOperation::LocalTail { label, arity, entry } => (23, vec![label.into(), arity.into(), entry.into()]),
             CanonicalRunOperation::Return => (21, vec![]),
