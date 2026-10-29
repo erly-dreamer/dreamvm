@@ -12615,12 +12615,12 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
         .map(Option::flatten)
     }
 
-    /// Lend the stopped receiver's seated body for this prepared send only.
-    /// The fitting send callbacks do not execute the receiver, collect, or
-    /// access the Store while this lexical loan is active.
+    /// Complete only this send's newly nominated Action under the original peer.
+    /// A failed queue finish restores the peer and leaves its Action necessary.
     #[cfg(feature = "beam")]
     pub(crate) fn with_stopped_send_peer_terms<R>(
         &mut self,
+        pid: &Pid,
         action: PreparedPendingResident,
         visit: impl for<'heap> FnOnce(
             &mut Process,
@@ -12629,38 +12629,23 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
             bool,
         ) -> (R, bool),
     ) -> Result<Option<(R, bool)>, ResidentSeatError> {
-        let address = action.address;
-        if address.slot == self.address.slot {
+        if self.addresses_pid(pid) {
             return Err(ResidentSeatError::Duplicate);
         }
-        if action.kind != PendingResidentKind::Action {
-            return Err(ResidentSeatError::StaleDirectory);
-        }
-        self.prevalidate()?;
-        if self.store.recovery.is_some() {
-            return Err(ResidentSeatError::RecoveryPending);
-        }
-        self.store
-            .prevalidate_address_with_runtime(address, self.runtime_owner)?;
-        let queued = match self.store.arena[address.slot.index()].membership {
-            Membership::Parked => false,
-            Membership::Queued(gap) => {
-                self.store.prevalidate_gap(address.slot, gap)?;
-                true
-            }
-            _ => return Err(ResidentSeatError::StaleDirectory),
+        let Some(address) = self.address_by_pid(pid)? else {
+            return Ok(None);
         };
-        let pending_special = self.store.pending_trap.members.contains(&address.slot)
-            || self.store.pending_service.members.contains(&address.slot)
-            || self
+        self.prevalidate()?;
+        let mut peer = PeerWithdrawal::new_with_runtime(self.store, address, self.runtime_owner)?;
+        let queued = matches!(peer.origin, LeaseOrigin::Queued(_));
+        let pending_special = peer.store.pending_trap.members.contains(&address.slot)
+            || peer.store.pending_service.members.contains(&address.slot)
+            || peer
                 .store
                 .pending_owner_exit
                 .members
                 .contains(&address.slot);
-        let body = self.store.arena[address.slot.index()]
-            .body
-            .as_ref()
-            .expect("a validated stopped resident retains its body");
+        let body = peer.body_mut();
         if body.process.persistent_literal_release_freezes_source()
             || body
                 .pending_gc
@@ -12668,15 +12653,19 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
                 .and_then(|seat| seat[0].as_ref())
                 .is_some_and(crate::run_loop::PendingGc::freezes_source)
         {
+            // Drop restores the untouched peer and leaves the original Action
+            // for owned Inbox publication after the collection phase.
             return Ok(None);
         }
         let stopped_stack_words = match &body.execution {
             ResidentExecution::Active(ActiveExecution::Beam(task)) => Some(task.interp.stack_words),
             _ => None,
         };
-        let mut ready = !body.required_inbox_prefix.is_pending()
+        let ready = !body.required_inbox_prefix.is_pending()
             && !pending_special
             && action.insert
+            && action.address == address
+            && action.kind == PendingResidentKind::Action
             && matches!(
                 &body.execution,
                 ResidentExecution::Active(ActiveExecution::Beam(task))
@@ -12687,48 +12676,28 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
             && body.deferred_owner_exit.is_none()
             && body.pending_service.is_none()
             && body.process.pending_trap.is_none();
-        let enqueue = if ready && !queued {
-            let priority = body.execution.priority(&body.process);
-            match self
-                .store
-                .prevalidate_enqueue(priority, false)
-                .and_then(|plan| {
-                    repair_origin_after_peer_enqueue(*self.origin, address.slot, plan)
-                        .map(|origin| (plan, origin))
-                }) {
-                Ok(plan) => Some(plan),
-                Err(_) => {
-                    ready = false;
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let body = self.store.arena[address.slot.index()]
-            .body
-            .as_mut()
-            .expect("the qualified stopped resident stays seated");
         let ResidentBodyContents { process, heap, .. } = body
             .contents
             .as_mut()
-            .expect("the stopped resident retains its body");
+            .expect("a withdrawn peer retains its body");
         let (value, completed) =
             heap.with_term_scope(|scope| visit(process, scope, stopped_stack_words, ready));
-        if completed
-            && ready
-            && let Some((plan, repaired)) = enqueue
-        {
-            commit_current_peer_origin(
-                self.store,
+        let disposition = if completed && ready && !queued {
+            PeerDisposition::Queued { front: false }
+        } else {
+            PeerDisposition::Restore
+        };
+        let finished = peer
+            .finish(
+                disposition,
                 self.address,
                 self.lease_generation,
                 self.origin,
-                repaired,
-            );
-            self.store.enqueue_prevalidated(address.slot, plan);
-        }
-        Ok(Some((value, completed && ready)))
+            )
+            .is_ok();
+        // On finish refusal Drop restores the exact original gap. The caller
+        // must publish its prepared Action rather than replay the accepted send.
+        Ok(Some((value, completed && ready && finished)))
     }
 
     pub(crate) fn with_peer_body_mut<R>(
@@ -13223,55 +13192,6 @@ fn repair_origin_after_peer_withdrawal(
     Ok(LeaseOrigin::Queued(current))
 }
 
-fn repair_origin_after_peer_enqueue(
-    current_origin: LeaseOrigin,
-    peer_slot: SlotId,
-    plan: EnqueuePlan,
-) -> Result<LeaseOrigin, ResidentSeatError> {
-    let LeaseOrigin::Queued(mut current) = current_origin else {
-        return Ok(current_origin);
-    };
-    if current.lane != plan.lane {
-        return Ok(current_origin);
-    }
-    if plan.front && current.prev == SlotId::NONE {
-        if plan.endpoint != current.next {
-            return Err(ResidentSeatError::StaleDirectory);
-        }
-        current.prev = peer_slot;
-    } else if !plan.front && current.next == SlotId::NONE {
-        if plan.endpoint != current.prev {
-            return Err(ResidentSeatError::StaleDirectory);
-        }
-        current.next = peer_slot;
-    }
-    Ok(LeaseOrigin::Queued(current))
-}
-
-fn commit_current_peer_origin(
-    store: &mut ResidentStore,
-    current_address: ResidentAddress,
-    current_lease: LeaseGeneration,
-    current_origin: &mut LeaseOrigin,
-    replacement: LeaseOrigin,
-) {
-    let slot = &mut store.arena[current_address.slot.index()];
-    assert_eq!(
-        slot.membership,
-        Membership::Leased {
-            lease: current_lease,
-            origin: *current_origin
-        },
-        "the current lease retains its saved queue gap"
-    );
-    assert!(slot.body.is_none());
-    slot.membership = Membership::Leased {
-        lease: current_lease,
-        origin: replacement,
-    };
-    *current_origin = replacement;
-}
-
 impl<'store> PeerWithdrawal<'store> {
     fn new(
         store: &'store mut ResidentStore,
@@ -13523,7 +13443,24 @@ impl<'store> PeerWithdrawal<'store> {
         current_origin: LeaseOrigin,
         plan: EnqueuePlan,
     ) -> Result<LeaseOrigin, ResidentSeatError> {
-        repair_origin_after_peer_enqueue(current_origin, self.address.slot, plan)
+        let LeaseOrigin::Queued(mut current) = current_origin else {
+            return Ok(current_origin);
+        };
+        if current.lane != plan.lane {
+            return Ok(current_origin);
+        }
+        if plan.front && current.prev == SlotId::NONE {
+            if plan.endpoint != current.next {
+                return Err(ResidentSeatError::StaleDirectory);
+            }
+            current.prev = self.address.slot;
+        } else if !plan.front && current.next == SlotId::NONE {
+            if plan.endpoint != current.prev {
+                return Err(ResidentSeatError::StaleDirectory);
+            }
+            current.next = self.address.slot;
+        }
+        Ok(LeaseOrigin::Queued(current))
     }
 
     fn commit_current_origin(
@@ -13533,13 +13470,21 @@ impl<'store> PeerWithdrawal<'store> {
         current_origin: &mut LeaseOrigin,
         replacement: LeaseOrigin,
     ) {
-        commit_current_peer_origin(
-            self.store,
-            current_address,
-            current_lease,
-            current_origin,
-            replacement,
+        let slot = &mut self.store.arena[current_address.slot.index()];
+        assert_eq!(
+            slot.membership,
+            Membership::Leased {
+                lease: current_lease,
+                origin: *current_origin,
+            },
+            "the current lease retains its saved queue gap"
         );
+        assert!(slot.body.is_none());
+        slot.membership = Membership::Leased {
+            lease: current_lease,
+            origin: replacement,
+        };
+        *current_origin = replacement;
     }
 
     fn prevalidate(&self) -> Result<(), ResidentSeatError> {
@@ -15948,7 +15893,7 @@ mod tests {
 
     #[cfg(feature = "beam")]
     #[test]
-    fn seated_send_preserves_queued_peer_and_repairs_parked_wake_gap() {
+    fn stopped_send_preserves_queued_peer_and_repairs_parked_wake_gap() {
         for parked in [false, true] {
             let mut fixture = Fixture::new();
             let (current_pid, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
@@ -15976,7 +15921,7 @@ mod tests {
                     let before = resident.store.arena[target.slot.index()].membership;
                     let generation = resident.store.next_lease_generation;
                     let result = resident
-                        .with_stopped_send_peer_terms(action, |process, _, _, ready| {
+                        .with_stopped_send_peer_terms(&target_pid, action, |process, _, _, ready| {
                             assert_eq!(process.pid, target_pid);
                             assert!(ready);
                             process.flags.trap_exit = true;
@@ -15984,7 +15929,7 @@ mod tests {
                         })
                         .unwrap();
                     assert_eq!(result, Some(((), true)));
-                    assert_eq!(resident.store.next_lease_generation, generation);
+                    assert_eq!(resident.store.next_lease_generation, LeaseGeneration(generation.0 + 1));
                     if !parked {
                         assert_eq!(resident.store.arena[target.slot.index()].membership, before);
                     }
@@ -16002,7 +15947,7 @@ mod tests {
 
     #[cfg(feature = "beam")]
     #[test]
-    fn seated_send_panic_leaves_receiver_in_place() {
+    fn stopped_send_panic_restores_receiver_in_place() {
         let mut fixture = Fixture::new();
         let (current_pid, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
         let (peer_pid, peer) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
@@ -16015,7 +15960,7 @@ mod tests {
                         .prepare_pending_pid(&peer_pid, PendingResidentKind::Action)
                         .unwrap();
                     let _: Result<Option<((), bool)>, _> =
-                        resident.with_stopped_send_peer_terms(action, |process, _, _, _| {
+                        resident.with_stopped_send_peer_terms(&peer_pid, action, |process, _, _, _| {
                             process.flags.trap_exit = true;
                             panic!("send publication incident")
                         });

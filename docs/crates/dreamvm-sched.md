@@ -92,12 +92,10 @@ A non-cloneable thread-bound `RunLease` extracts the body while exclusively
 borrowing the Store. Its normal disposition validates before an infallible
 consuming tail. Armed drop restores the body as `RecoveryPending` without
 queue publication; the owner must recover or close it before another lease.
-Shared peer reads do not withdraw a body or disturb queue order. Fitting local
-send copies borrow the stopped receiver's seated process and heap at the
-prepared Action address. A queued receiver keeps its position; a parked BEAM
-receiver's direct completion uses a prevalidated wake and sender-gap repair.
-Other mutable peer visits retain their withdrawal and restoration boundary.
-No borrowed resident or heap authority escapes a scoped visit.
+Shared peer reads do not withdraw a body or disturb queue order. Mutable peer
+visits preserve the exact seat and restore scheduling membership from the
+status they leave behind. No borrowed resident or heap authority escapes a
+scoped visit.
 
 Close is one composite transaction. It claims Closing, withdraws execution
 and the live directory claim, performs lifecycle fanout and cleanup, destroys

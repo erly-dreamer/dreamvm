@@ -1351,7 +1351,7 @@ fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
 
 #[cfg(feature = "beam")]
 #[test]
-fn accepted_seated_send_panic_keeps_one_message_and_wakes_receiver() {
+fn accepted_stopped_send_panic_keeps_one_message_and_wakes_receiver() {
     std::thread::Builder::new()
         .stack_size(crate::BEAM_INTERP_STACK_SIZE)
         .spawn(|| {
