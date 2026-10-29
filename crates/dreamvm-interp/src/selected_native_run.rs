@@ -5,6 +5,17 @@
 
 use super::*;
 
+impl Dispatcher<'_, '_, '_> {
+    fn reconcile_canonical_run_transition(&mut self, result: &Result<DispatchStep, InterpError>) {
+        self.retire_paid_call_source_after_transition();
+        self.process.retire_uncommitted_native_external_caller(
+            self.cur_module.0.as_ref(),
+            matches!(result, Err(InterpError::ResidentExceptionMaterializationRequested { .. }
+                | InterpError::ResidentExceptionUnwindRequested { .. })),
+        );
+    }
+}
+
 /// The original terminal retained until the lexical Dispatcher loan ends.
 #[doc(hidden)]
 pub enum NativeCanonicalRunOutput {
@@ -224,6 +235,7 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
             } else {
                 dispatcher.perform_local_call(&arity, &Label(label), &owner, false)
             };
+            dispatcher.reconcile_canonical_run_transition(&step);
             let mut ip = dispatcher.process.ip;
             let mut fcalls = dispatcher.process.fcalls;
             let stopped = match step {
@@ -337,6 +349,7 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
                     dispatcher.commit_resolved_user_module_call_with_nomination(target_owner, entry_ip, arity, None, None, false), true,
                 ),
             };
+            dispatcher.reconcile_canonical_run_transition(&step);
             let mut next_ip = dispatcher.process.ip;
             let mut fcalls = dispatcher.process.fcalls;
             let stopped = match step {
@@ -399,6 +412,7 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
             dispatch_observation::note_instruction();
             let owner = dispatcher.cur_module.owner().dispatch_borrow();
             let step = dispatcher.op_send(owner.module());
+            dispatcher.reconcile_canonical_run_transition(&step);
             let mut ip = dispatcher.process.ip;
             let mut fcalls = dispatcher.process.fcalls;
             let stopped = match step {
@@ -474,6 +488,7 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
             dispatch_observation::note_instruction();
             let owner = dispatcher.cur_module.owner().dispatch_borrow();
             let step = dispatcher.op_return();
+            dispatcher.reconcile_canonical_run_transition(&step);
             let mut ip = dispatcher.process.ip;
             let mut fcalls = dispatcher.process.fcalls;
             let stopped = match step {
