@@ -12077,6 +12077,14 @@ fn adjacent_projection_preserves_prefix_on_later_failure_and_service() {
                     Err(InterpError::InstructionService { resume_ip: 1 })
                 ));
                 assert_eq!(dispatcher.process.fcalls, 23);
+                drop(dispatcher);
+                let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut ctx));
+                let mut ip = 1;
+                let mut fcalls = 23;
+                assert!(matches!(dispatcher.settle_successful_instruction_action(
+                    dreamvm_process::ResidentInstructionAction::DrainSignals, &mut ip, &mut fcalls,
+                ), Err(InterpError::ResidentSignalServiceBoundary)));
+                assert_eq!((dispatcher.process.ip, dispatcher.process.fcalls), (1, 23));
             } else {
                 let adjacent_tuple_projection::ProjectionWalk::Error { ip, steps, error } = walked else {
                     panic!("the second field must retain its original failure")
