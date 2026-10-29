@@ -29,6 +29,8 @@ pub(crate) struct CanonicalRunContext<'invoke, 'scope, 'dispatch, 'ctx, 'heap> {
     active_slot: usize,
     waiting: [Option<WaitingCaller>; crate::native_code_service::CanonicalCodeSlots::CAPACITY],
     depth: usize,
+    #[cfg(test)]
+    observed_pair_depth: Option<usize>,
 }
 
 #[cfg(test)]
@@ -49,6 +51,8 @@ pub(crate) mod observation {
         pub(crate) parent_exit_status: Option<u32>,
         pub(crate) external_ready: u32,
         pub(crate) external_declined: u32,
+        pub(crate) pair_completed: u32,
+        pub(crate) pair_escapes: u32,
         pub(crate) linked_child_steps: u32,
         pub(crate) restored_calls: u32,
         pub(crate) tail_transfers: u32,
@@ -62,7 +66,7 @@ pub(crate) mod observation {
         static LOOP_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
         static CHILD_PID: std::cell::RefCell<Option<dreamvm_term::Pid>> = const { std::cell::RefCell::new(None) };
         static FORCE_MINOR: Cell<bool> = const { Cell::new(false) };
-        static COUNTS: Cell<Counts> = const { Cell::new(Counts { ring_steps: 0, ring_scalar_publications: 0, parent_entries: 0, parent_steps: 0, parent_before_source: None, parent_last_before_source: None, parent_helper_before: None, parent_pressure_on_refusal: false, parent_refusal_reason: 0, parent_exit_status: None, external_ready: 0, external_declined: 0, linked_child_steps: 0, restored_calls: 0, tail_transfers: 0, forced_minor: false, root_inventory: None }) };
+        static COUNTS: Cell<Counts> = const { Cell::new(Counts { ring_steps: 0, ring_scalar_publications: 0, parent_entries: 0, parent_steps: 0, parent_before_source: None, parent_last_before_source: None, parent_helper_before: None, parent_pressure_on_refusal: false, parent_refusal_reason: 0, parent_exit_status: None, external_ready: 0, external_declined: 0, pair_completed: 0, pair_escapes: 0, linked_child_steps: 0, restored_calls: 0, tail_transfers: 0, forced_minor: false, root_inventory: None }) };
     }
     pub(crate) fn begin(parent_plan: [u8; 32], child_plan: [u8; 32], loop_plan: [u8; 32]) {
         RING_PLAN.set(None);
@@ -106,6 +110,15 @@ pub(crate) mod observation {
             }
             COUNTS.set(counts);
         }
+    }
+    pub(super) fn is_fixture_pair(parent: Option<[u8; 32]>, child: Option<[u8; 32]>) -> bool {
+        parent.is_some() && parent == PARENT_PLAN.get() && child.is_some() && child == CHILD_PLAN.get()
+    }
+    pub(super) fn pair_completed() {
+        let mut counts = COUNTS.get(); counts.pair_completed = counts.pair_completed.saturating_add(1); COUNTS.set(counts);
+    }
+    pub(super) fn pair_escaped() {
+        let mut counts = COUNTS.get(); counts.pair_escapes = counts.pair_escapes.saturating_add(1); COUNTS.set(counts);
     }
     pub(super) fn external(plan: Option<[u8; 32]>, status: super::Outcome) {
         if plan == PARENT_PLAN.get() {
@@ -439,6 +452,11 @@ pub(super) unsafe extern "C" fn return_restore(run: *mut CanonicalRunPrefix, cod
         receipt.source_ordinal = waiting.successor;
         let Ok(ip) = u32::try_from(waiting.ip) else { return Outcome::Handoff; };
         receipt.source_ip = ip;
+        #[cfg(test)]
+        if context.observed_pair_depth == Some(index + 1) {
+            observation::pair_completed();
+            context.observed_pair_depth = None;
+        }
         Outcome::ReturnRestored
     }) }
 }
@@ -531,6 +549,10 @@ pub(super) unsafe extern "C" fn external_call_prepare(run: *mut CanonicalRunPref
         let Some((target, slot, frame_depth)) = target else { return Outcome::ProtocolError; };
         context.waiting[context.depth] = Some(WaitingCaller { slot: active_slot, successor, ip, frame_depth });
         context.depth += 1;
+        #[cfg(test)]
+        if observation::is_fixture_pair(context.slots.plan_fingerprint(active_slot), context.slots.plan_fingerprint(slot)) {
+            context.observed_pair_depth = Some(context.depth);
+        }
         context.active_slot = slot;
         run.target = target;
         run.active_code = target.code;
@@ -594,6 +616,8 @@ pub(crate) fn invoke_canonical_run<'invoke, 'scope, 'dispatch, 'ctx, 'heap>(
     let mut context = CanonicalRunContext {
         scope, service, slots, active_slot: 0,
         waiting: [None; crate::native_code_service::CanonicalCodeSlots::CAPACITY], depth: 0,
+        #[cfg(test)]
+        observed_pair_depth: None,
     };
     let valid_initial = context.scope.current_source_is(source_ip)
         && context.slots.target(0, initial.ordinal).is_some_and(|qualified| {
@@ -655,7 +679,10 @@ pub(crate) fn invoke_canonical_run<'invoke, 'scope, 'dispatch, 'ctx, 'heap>(
         current = target;
     };
     #[cfg(test)]
-    observation::escaped(context.slots.plan_fingerprint(context.active_slot), run.source_ip, status);
+    {
+        observation::escaped(context.slots.plan_fingerprint(context.active_slot), run.source_ip, status);
+        if context.observed_pair_depth.is_some() { observation::pair_escaped(); }
+    }
     if matches!(Outcome::from_wire(status), Some(Outcome::BeforeSource | Outcome::Interrupt | Outcome::Yield)) {
         let receipt = NativeCanonicalRunReceipt {
             source_ordinal: run.source_ordinal, source_ip: run.source_ip,
