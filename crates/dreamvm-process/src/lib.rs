@@ -382,9 +382,7 @@ pub use resident_ops::{
     ResidentInboxFetchKind, ResidentInboxFetchStep, ResidentInstructionAction, ResidentOps,
     ResidentSemanticCallbacks, ResidentSlotRequests,
     TraceCodeBarrierCallback as ResidentTraceCodeBarrierCallback,
-    VisitProcess as ResidentVisitProcess, VisitProcessByKey as ResidentVisitProcessByKey,
-    VisitProcessByKeyMut as ResidentVisitProcessByKeyMut,
-    VisitProcessMut as ResidentVisitProcessMut,
+    VisitProcess as ResidentVisitProcess, VisitProcessMut as ResidentVisitProcessMut,
 };
 
 #[doc(hidden)]

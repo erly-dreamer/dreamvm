@@ -560,8 +560,6 @@ impl ResidentCallbackContext<'_, '_> {
         let mut callbacks = ResidentCallbacks::new(
             Self::visit_process,
             Self::visit_process_mut,
-            Self::visit_current,
-            Self::visit_current_mut,
             #[cfg(feature = "beam")]
             Self::native_quiet_ready,
             #[cfg(not(feature = "beam"))]
@@ -730,28 +728,6 @@ impl ResidentCallbackContext<'_, '_> {
         visit: &mut dyn for<'resident> FnMut(Option<&'resident mut dreamvm_process::Process>),
     ) {
         self.residents.visit_any_process_mut(pid, visit);
-    }
-
-    fn visit_current(
-        &self,
-        _key: &LocalPidKey,
-        visit: &mut dyn for<'r> FnMut(Option<&'r dreamvm_process::Process>),
-    ) {
-        match &self.residents {
-            ResidentAccess::Current(scope) => visit(Some(scope.process())),
-            ResidentAccess::Unleased(_) => visit(None),
-        }
-    }
-
-    fn visit_current_mut(
-        &mut self,
-        _key: &LocalPidKey,
-        visit: &mut dyn for<'r> FnMut(Option<&'r mut dreamvm_process::Process>),
-    ) {
-        match &mut self.residents {
-            ResidentAccess::Current(scope) => visit(Some(scope.process_mut())),
-            ResidentAccess::Unleased(_) => visit(None),
-        }
     }
 
     fn record_demonitor(&mut self) {
