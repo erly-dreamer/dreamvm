@@ -101,7 +101,9 @@ pub(crate) fn canonical_run_sources(
         let ip = u32::try_from(site.source.offset.index()).map_err(|_| TransactionPlanRejection::Semantic)?;
         let instruction = binding.resolve_instruction(site.source).ok_or(TransactionPlanRejection::Semantic)?;
         let unresolved_tail = unresolved.binary_search(&site.source.offset).is_ok();
-        let operation = if site.state.is_some() && site.initialized.is_some() && !unresolved_tail {
+        let node = plan.execution().instruction(site.source.offset).ok_or(TransactionPlanRejection::Semantic)?;
+        let initialized = site.initialized.is_some_and(|state| node.term_uses().iter().all(|register| state.contains(*register)));
+        let operation = if site.state.is_some() && initialized && !unresolved_tail {
             match instruction {
                 Instruction::Label { .. } => Some(CanonicalRunOperation::Label),
                 Instruction::Line { .. } => Some(CanonicalRunOperation::Line),
