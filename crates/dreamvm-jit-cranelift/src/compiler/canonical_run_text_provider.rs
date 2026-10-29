@@ -236,7 +236,7 @@ mod tests {
             .expect("bound ring source");
         let expected = source_fingerprint(&prepared.plan, &prepared.sources);
         let mut object = baseline_object_module(prepared.key()).expect("baseline object");
-        let draft = lower_canonical_run(&mut object, &prepared.sources);
+        let mut draft = lower_canonical_run(&mut object, &prepared.sources);
         assert!(verify_completed_canonical_run(&draft.context.func, &prepared.verification_plan, &prepared.verification_sources, expected).is_some());
         let helper_calls: BTreeSet<i32> = draft.context.func.layout.blocks().flat_map(|block| draft.context.func.layout.block_insts(block))
             .filter_map(|inst| {
@@ -256,6 +256,23 @@ mod tests {
             core::mem::offset_of!(CanonicalRunHelpers, local_tail_prepare)] {
             assert!(helper_calls.contains(&((base + offset) as i32)), "missing ring helper at {offset}");
         }
+        let tail_offset = (base + core::mem::offset_of!(CanonicalRunHelpers, local_tail_prepare)) as i32;
+        let tail = draft.context.func.layout.blocks().flat_map(|block| draft.context.func.layout.block_insts(block))
+            .find(|&inst| {
+                let function = &draft.context.func;
+                if function.dfg.insts[inst].opcode() != Opcode::CallIndirect { return false; }
+                let Some(&callee) = function.dfg.inst_args(inst).first() else { return false; };
+                let ValueDef::Result(load, _) = function.dfg.value_def(callee) else { return false; };
+                matches!(function.dfg.insts[load], InstructionData::Load { offset, .. } if i32::from(offset) == tail_offset)
+            }).expect("self-tail prepare call");
+        let source_block = draft.context.func.layout.inst_block(tail).expect("tail source block");
+        let ready = draft.context.func.layout.last_inst(source_block).expect("tail ready guard");
+        let InstructionData::Brif { blocks, .. } = &draft.context.func.dfg.insts[ready] else { panic!("tail ready branch") };
+        let target_check = blocks[0].block(&draft.context.func.dfg.value_lists);
+        let guard = draft.context.func.layout.last_inst(target_check).expect("tail target guard");
+        let InstructionData::Brif { blocks, .. } = &mut draft.context.func.dfg.insts[guard] else { panic!("tail target branch") };
+        blocks.swap(0, 1);
+        assert!(verify_completed_canonical_run(&draft.context.func, &prepared.verification_plan, &prepared.verification_sources, expected).is_none(), "self-tail must check exact target before looping");
         let emitted = prepared.emit(4 * 1024 * 1024).expect("inspected ring object");
         assert!(emitted.proof.matches(&emitted.artifact));
     }
