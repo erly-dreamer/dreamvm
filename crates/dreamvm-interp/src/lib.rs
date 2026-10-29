@@ -410,6 +410,12 @@ pub use selected_native_transaction::{
     transaction_successor_was_refused,
 };
 
+#[cfg(feature = "canonical-run-jit")]
+mod selected_native_run;
+#[cfg(feature = "canonical-run-jit")]
+#[doc(hidden)]
+pub use selected_native_run::{NativeCanonicalRunOutput, NativeCanonicalRunScope};
+
 mod selected_atomic_load;
 mod selected_atomic_load_input;
 mod selected_process_flag;
