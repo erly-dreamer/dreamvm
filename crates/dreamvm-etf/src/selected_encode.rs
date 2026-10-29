@@ -144,9 +144,8 @@ impl SelectedEtfEncodeOptions {
 
 /// One host-only semantic event emitted by the resident selected traversal.
 ///
-/// Compound events are balanced by [`Self::End`]. Lists are already flattened
-/// by the traversal so the lower stream can emit one exact `LIST_EXT` header;
-/// byte lists use the bounded string events instead.
+/// Compound events are balanced by [`Self::End`]. A streaming list supplies
+/// its final length at [`Self::EndStreamingList`]; byte lists use string events.
 #[doc(hidden)]
 pub enum SelectedEtfEncodeEvent {
     /// A small signed integer.
@@ -201,6 +200,10 @@ pub enum SelectedEtfEncodeEvent {
     BeginTuple { arity: usize },
     /// Begin a flattened list with this many elements, followed by its tail.
     BeginList { length: usize },
+    /// Begin a flattened list whose length is supplied when it ends.
+    BeginStreamingList,
+    /// End a streaming list after its elements and exactly one tail.
+    EndStreamingList { length: u32 },
     /// Begin a compact proper byte list.
     BeginString { byte_len: usize },
     /// One bounded run of compact string bytes.
@@ -482,6 +485,9 @@ fn write_nonnegative_u32_field(value: u32, out: &mut SelectedEtfSegment) {
 
 enum SelectedEtfFrame {
     Plain,
+    StreamingList {
+        header_chunk: usize,
+    },
     LocalFun {
         header_chunk: usize,
         size_base: usize,
@@ -1158,6 +1164,35 @@ impl SelectedEtfChunkVisitor {
         self.push_frame(SelectedEtfFrame::Plain)
     }
 
+    fn begin_streaming_list(&mut self) -> Result<(), EtfError> {
+        self.admit_container(5)?;
+        let mut header = self.allocate_segment(5, "ETF list header allocation rejected")?;
+        header.extend_from_slice(&[TAG_LIST_EXT, 0, 0, 0, 0]);
+        if !self.size_only {
+            self.chunks
+                .try_reserve(2)
+                .map_err(|_| projection("ETF segment table allocation rejected"))?;
+        }
+        self.flush_scalar_bytes()?;
+        let header_chunk = self.chunks.len();
+        self.append(header)?;
+        self.push_frame(SelectedEtfFrame::StreamingList { header_chunk })
+    }
+
+    fn end_streaming_list(&mut self, length: u32) -> Result<(), EtfError> {
+        let Some(SelectedEtfFrame::StreamingList { header_chunk }) = self.frames.last() else {
+            return Err(projection("streaming list ended outside a list"));
+        };
+        if !self.size_only {
+            self.chunks[*header_chunk]
+                .owned_bytes_mut()
+                .expect("ETF headers retain copied storage")[1..5]
+                .copy_from_slice(&length.to_be_bytes());
+        }
+        self.frames.pop();
+        Ok(())
+    }
+
     fn begin_fun(&mut self, header: OwnedTermFunHeader) -> Result<(), EtfError> {
         if header.env_len > 255 {
             return Err(EtfError::UnsupportedTermShape {
@@ -1455,6 +1490,8 @@ impl SelectedEtfChunkVisitor {
             SelectedEtfEncodeEvent::EndBinary => self.end_binary(),
             SelectedEtfEncodeEvent::BeginTuple { arity } => self.begin_tuple(arity),
             SelectedEtfEncodeEvent::BeginList { length } => self.begin_list(length),
+            SelectedEtfEncodeEvent::BeginStreamingList => self.begin_streaming_list(),
+            SelectedEtfEncodeEvent::EndStreamingList { length } => self.end_streaming_list(length),
             SelectedEtfEncodeEvent::BeginString { byte_len } => self.begin_string(byte_len),
             SelectedEtfEncodeEvent::StringChunk(bytes) => self.string_chunk(bytes),
             SelectedEtfEncodeEvent::EndString => self.end_string(),
@@ -1514,7 +1551,7 @@ pub struct SelectedEtfEncodeStream {
     last_scattered_binary: Option<(usize, usize)>,
     deferred_magic: Vec<SelectedEtfMagicSave>,
     wire_limit: usize,
-    shape_frames: Vec<(usize, usize)>,
+    shape_frames: Vec<(Option<usize>, usize)>,
     root_values: usize,
 }
 
@@ -1756,7 +1793,7 @@ impl SelectedEtfEncodeStream {
             return Err((SelectedEtfEncodeFailure::WireLimit, chunks));
         }
         if let Some((expected, seen)) = self.shape_frames.last() {
-            if seen >= expected {
+            if expected.is_some_and(|expected| *seen >= expected) {
                 return Err((
                     SelectedEtfEncodeFailure::Etf(projection(
                         "preencoded ETF child exceeds its enclosing arity",
@@ -1795,7 +1832,7 @@ impl SelectedEtfEncodeStream {
             *seen = seen
                 .checked_add(1)
                 .ok_or(SelectedEtfEncodeFailure::Capacity)?;
-            if *seen > *expected {
+            if expected.is_some_and(|expected| *seen > expected) {
                 return Err(SelectedEtfEncodeFailure::Etf(projection(
                     "ETF container received more children than declared",
                 )));
@@ -1818,7 +1855,7 @@ impl SelectedEtfEncodeStream {
         self.shape_frames
             .try_reserve(1)
             .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
-        self.shape_frames.push((expected, 0));
+        self.shape_frames.push((Some(expected), 0));
         Ok(())
     }
 
@@ -1828,7 +1865,7 @@ impl SelectedEtfEncodeStream {
                 "ETF container ended outside a container",
             )));
         };
-        if expected != seen {
+        if expected != Some(seen) {
             return Err(SelectedEtfEncodeFailure::Etf(projection(
                 "ETF container ended before every declared child",
             )));
@@ -2012,6 +2049,28 @@ impl SelectedEtfEncodeStream {
     /// before a complete output or MagicRef publication becomes visible.
     pub fn push(&mut self, event: SelectedEtfEncodeEvent) -> Result<(), SelectedEtfEncodeFailure> {
         self.ensure_local_iovec_prefix()?;
+        if matches!(event, SelectedEtfEncodeEvent::BeginStreamingList) {
+            self.shape_frames
+                .try_reserve(1)
+                .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
+            self.visitor.begin_streaming_list()?;
+            self.shape_frames.push((None, 0));
+            return Ok(());
+        }
+        if let SelectedEtfEncodeEvent::EndStreamingList { length } = event {
+            let expected = usize::try_from(length)
+                .ok()
+                .and_then(|n| n.checked_add(1))
+                .ok_or(SelectedEtfEncodeFailure::Capacity)?;
+            if self.shape_frames.last() != Some(&(None, expected)) {
+                return Err(SelectedEtfEncodeFailure::Etf(projection(
+                    "streaming list has an invalid element or tail count",
+                )));
+            }
+            self.visitor.end_streaming_list(length)?;
+            self.shape_frames.pop();
+            return self.complete_shape_value();
+        }
         match &event {
             SelectedEtfEncodeEvent::Small(_)
             | SelectedEtfEncodeEvent::Atom(_)
@@ -2050,6 +2109,8 @@ impl SelectedEtfEncodeStream {
             | SelectedEtfEncodeEvent::StringChunk(_)
             | SelectedEtfEncodeEvent::NativeRecordField { .. }
             | SelectedEtfEncodeEvent::NativeRecordValue => {}
+            SelectedEtfEncodeEvent::BeginStreamingList
+            | SelectedEtfEncodeEvent::EndStreamingList { .. } => unreachable!(),
         }
         match event {
             SelectedEtfEncodeEvent::BeginBinary {

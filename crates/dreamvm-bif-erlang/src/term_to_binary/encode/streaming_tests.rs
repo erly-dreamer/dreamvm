@@ -14,6 +14,8 @@ fn retained_coordinates(frames: &[Frame]) -> usize {
             | Frame::BigInt { .. }
             | Frame::Binary { .. }
             | Frame::Record { .. }
+            | Frame::ListBegin { .. }
+            | Frame::ListStream { .. }
             | Frame::ListEmit { .. } => 1,
             Frame::ListScan { .. } => 2,
             Frame::MapStream { pending, .. } => 1 + 2 * usize::from(pending.is_some()),
@@ -22,7 +24,7 @@ fn retained_coordinates(frames: &[Frame]) -> usize {
             }
             Frame::Map { pairs, .. } => 2 * pairs.len(),
             // Collection already exposes the complete pair bank before sorting.
-            Frame::MapSort { .. } | Frame::End => 0,
+            Frame::MapSort { .. } | Frame::End | Frame::ListEnd { .. } => 0,
         })
         .sum()
 }
@@ -293,10 +295,13 @@ fn list_scan_keeps_string_limit_and_prefix_debit() {
                             SelectedEtfEncodeAdvance::Advanced
                         ));
                     }
-                    assert!(
-                        matches!(frames.as_slice(), [Frame::ListScan { count, bytes, prefix, .. }]
-                    if *count == length && *bytes == expected_bytes && *prefix == length)
-                    );
+                    if expected_bytes {
+                        assert!(matches!(frames.as_slice(), [Frame::ListScan { count, bytes, prefix, .. }]
+                            if *count == length && *bytes && *prefix == length));
+                    } else {
+                        assert!(matches!(frames.as_slice(), [Frame::ListBegin { prefix, .. }]
+                            if *prefix == length));
+                    }
                     assert!(matches!(
                         advance(
                             reader,
@@ -310,10 +315,12 @@ fn list_scan_keeps_string_limit_and_prefix_debit() {
                         .unwrap(),
                         SelectedEtfEncodeAdvance::Advanced
                     ));
-                    assert!(
-                        matches!(frames.as_slice(), [Frame::ListEmit { remaining, bytes, .. }]
-                    if *remaining == length && *bytes == expected_bytes)
-                    );
+                    if expected_bytes {
+                        assert!(matches!(frames.as_slice(), [Frame::ListEmit { remaining, bytes, .. }]
+                            if *remaining == length && *bytes));
+                    } else {
+                        assert!(matches!(frames.as_slice(), [Frame::ListStream { count: 0, .. }]));
+                    }
                     assert_eq!(units, 100_000 - expected_debit);
                     loop {
                         match advance(

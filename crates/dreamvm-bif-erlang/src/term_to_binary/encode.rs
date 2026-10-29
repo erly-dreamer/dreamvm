@@ -63,6 +63,17 @@ pub(super) enum Frame {
         remaining: usize,
         bytes: bool,
     },
+    ListBegin {
+        source: Value,
+        prefix: usize,
+    },
+    ListStream {
+        cursor: Value,
+        count: u32,
+    },
+    ListEnd {
+        count: u32,
+    },
     MapStream {
         source: Value,
         cursor: MapCursor,
@@ -526,6 +537,10 @@ pub(super) fn advance(
                 let count = count
                     .checked_add(1)
                     .ok_or(YieldingResumeFailure::Projection)?;
+                if !byte {
+                    frames.push(Frame::ListBegin { source, prefix });
+                    return Ok(SelectedEtfEncodeAdvance::Advanced);
+                }
                 frames.push(Frame::ListScan {
                     source,
                     cursor: tail,
@@ -537,6 +552,10 @@ pub(super) fn advance(
             }
             let terminal_class = project(reader.etf_encode_class(&cursor))?;
             let bytes = bytes && terminal_class == Class::Nil;
+            if !bytes {
+                frames.push(Frame::ListBegin { source, prefix });
+                return Ok(SelectedEtfEncodeAdvance::Advanced);
+            }
             let result = push(
                 stream,
                 if bytes {
@@ -569,6 +588,42 @@ pub(super) fn advance(
                     remaining: count,
                     bytes,
                 });
+            }
+            Ok(result)
+        }
+        Frame::ListBegin { source, prefix } => {
+            let result = push(stream, Event::BeginStreamingList);
+            if retry(&result) {
+                frames.push(Frame::ListBegin { source, prefix });
+            } else {
+                *units -= (prefix / 2) as i64;
+                frames.push(Frame::ListStream {
+                    cursor: source,
+                    count: 0,
+                });
+            }
+            Ok(result)
+        }
+        Frame::ListStream { cursor, count } => {
+            if let Some((head, tail, _)) = project(reader.etf_encode_list_cell(&cursor, false))? {
+                let count = count
+                    .checked_add(1)
+                    .ok_or(YieldingResumeFailure::Projection)?;
+                frames.push(Frame::ListStream {
+                    cursor: tail,
+                    count,
+                });
+                frames.push(Frame::Value(head));
+            } else {
+                frames.push(Frame::ListEnd { count });
+                frames.push(Frame::Value(cursor));
+            }
+            Ok(SelectedEtfEncodeAdvance::Advanced)
+        }
+        Frame::ListEnd { count } => {
+            let result = push(stream, Event::EndStreamingList { length: count });
+            if retry(&result) {
+                frames.push(Frame::ListEnd { count });
             }
             Ok(result)
         }
