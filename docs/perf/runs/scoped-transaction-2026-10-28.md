@@ -66,14 +66,20 @@ read/projection intervals through the original consumers.
 
 The compact-carrier protocol is rejected. Retain its independent correctness
 work: complete helper panic containment, committed-successor handoff, and
-the stronger return, fused and retirement controls. An untimed real-consumer
-census finds repeated tuple projection and guard work, no generated Jump
-steps in the observed request plans, and no transaction execution in the hot
-ring:loop/3 path at the original workload. Only ring setup executes through
-the candidate. Actual grammar/admission coverage must be established before
-calling this a complete request/ring consumer. The missing IsReference
-frontier is an identified grammar gap; its exact reply-path connection still
-requires lowered-code attribution.
+the stronger return, fused and retirement controls. An untimed census of the
+measured source finds repeated tuple projection and guard work, no generated
+Jump steps in the observed request plans, and only setup transaction work in
+the original ring workload.
+
+The subsequent unpromoted implementation restores the original operation
+interface and closes two real coverage gaps. The reference guard in
+`gen:reply/2` completes through its canonical primitive. Selected MFA child
+birth retains the existing exact published callable generation, following
+direct-spawn admission; Activated-only ownership had prevented the hot ring
+loop from reaching native nomination. The original ring returns 750 and
+publishes generated arithmetic in `ring:loop/3`. Focused transaction and
+spawn lifecycle controls pass. These are behavioral observations, not new
+release timings or a complete performance acceptance claim.
 
 The initial candidate's separate ordinary-release cycle profile completes the
 same workload and output with 4,759 samples and no lost samples. Flat self

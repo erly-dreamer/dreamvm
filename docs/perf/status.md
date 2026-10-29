@@ -8,14 +8,16 @@ per-row minima from incompatible products. The
 [historical baseline](runs/pre-c1-c3-baseline-summary.md) preserves its workloads
 and settings. Current pinned OTP separately owns semantic correctness.
 
-The unpromoted [scoped native transaction candidate](runs/scoped-transaction-2026-10-28.md)
+The latest measured, unpromoted [scoped native transaction candidate](runs/scoped-transaction-2026-10-28.md)
 costs 1.559x CPU and 1.622x instructions on the original gen_server workload
 against its ordinary default baseline with separated ranges in five pairs.
 The compact primitive boundary establishes no CPU benefit over the preceding
 candidate, which costs 1.520x CPU and 1.597x instructions after removing repeated
 immutable entry qualification. The initial prototype costs 3.444x CPU and
 4.451x instructions. It remains default off while actual semantic helper work
-and read/projection intervals are investigated.
+and read/projection intervals are investigated. Subsequent coverage fixes
+exercise the real reply reference guard and generated hot ring-loop arithmetic;
+they do not establish a new release timing result.
 This experiment does not replace the selected-product standing below.
 
 ## Latest focused comparison
