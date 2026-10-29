@@ -1179,6 +1179,12 @@ impl TextArtifact {
 }
 
 #[cfg(feature = "canonical-run-jit")]
+pub(crate) struct QualifiedCanonicalRunExtent {
+    commitment: (dreamvm_native_code::ArtifactKeyDigest, dreamvm_native_code::Fingerprint),
+    range: std::ops::Range<usize>,
+}
+
+#[cfg(feature = "canonical-run-jit")]
 pub(crate) struct QualifiedCanonicalRunEntry<'text>(&'text [u8]);
 
 #[cfg(feature = "canonical-run-jit")]
@@ -1188,11 +1194,11 @@ impl QualifiedCanonicalRunEntry<'_> {
 
 #[cfg(feature = "canonical-run-jit")]
 impl TextArtifact {
-    pub(super) fn qualified_canonical_run_entry(
+    pub(super) fn qualify_canonical_run_extent(
         &self,
         plan: &dreamvm_native_statepoint::TransactionPlan,
         sources: &[crate::execution_word_lowering::canonical_run_control::CanonicalRunSource],
-    ) -> Option<QualifiedCanonicalRunEntry<'_>> {
+    ) -> Option<QualifiedCanonicalRunExtent> {
         use dreamvm_native_code::{NativeFunctionIdentity, NativeFunctionRole, PersistentArtifactKey};
         if self.descriptor.product() != NativeExecutionProduct::CanonicalRunAbi36
             || self.canonical_run_commitment.as_ref().is_none_or(|(key, _)| *key != text_artifact_digest(self)) { return None; }
@@ -1208,7 +1214,13 @@ impl TextArtifact {
         let length = usize::try_from(definition.code_size()).ok()?;
         if length == 0 { return None; }
         let range = start..start.checked_add(length)?;
-        self.text.bytes().get(range).map(QualifiedCanonicalRunEntry)
+        self.text.bytes().get(range.clone())?;
+        Some(QualifiedCanonicalRunExtent { commitment: self.canonical_run_commitment?, range })
+    }
+
+    pub(super) fn canonical_run_entry(&self, extent: &QualifiedCanonicalRunExtent) -> Option<QualifiedCanonicalRunEntry<'_>> {
+        if self.canonical_run_commitment != Some(extent.commitment) { return None; }
+        self.text.bytes().get(extent.range.clone()).map(QualifiedCanonicalRunEntry)
     }
 }
 
