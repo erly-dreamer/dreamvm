@@ -14,6 +14,7 @@ use cranelift_codegen::{dominator_tree::DominatorTree, flowgraph::ControlFlowGra
 use std::collections::BTreeSet;
 use dreamvm_ir::Register;
 use dreamvm_native_statepoint::TransactionScalarInput;
+use dreamvm_bif_erlang::SelectedSmallArithmeticOperator as ScalarOp;
 
 fn constant(function: &Function, value: Value) -> Option<u64> {
     let ValueDef::Result(inst, _) = function.dfg.value_def(function.dfg.resolve_aliases(value)) else { return None; };
@@ -337,6 +338,129 @@ pub(crate) fn audit_helper_outcomes(function: &Function, sources: &[CanonicalRun
             let Some(last) = function.layout.last_inst(success) else { return false; };
             let InstructionData::Jump { destination, .. } = function.dfg.insts[last] else { return false; };
             if !source.successor.is_some_and(|next| starts_source(function, destination.block(&function.dfg.value_lists), run, next)) { return false; }
+        }
+    }
+    true
+}
+
+fn definition(function: &Function, value: Value) -> Option<Inst> {
+    match function.dfg.value_def(function.dfg.resolve_aliases(value)) {
+        ValueDef::Result(inst, _) => Some(inst),
+        _ => None,
+    }
+}
+
+fn binary(function: &Function, value: Value, opcode: Opcode) -> Option<[Value; 2]> {
+    let inst = definition(function, value)?;
+    match function.dfg.insts[inst] {
+        InstructionData::Binary { opcode: actual, args } if actual == opcode => Some(args),
+        _ => None,
+    }
+}
+
+fn constant_return(function: &Function, block: cranelift_codegen::ir::Block, outcome: CanonicalRunOutcome) -> bool {
+    let Some(last) = function.layout.last_inst(block) else { return false; };
+    function.dfg.insts[last].opcode() == Opcode::Return
+        && function.dfg.inst_args(last).len() == 1
+        && function.dfg.inst_args(last).first().and_then(|&value| constant(function, value)) == Some(outcome as u64)
+}
+
+/// Check scalar preparation, exact arithmetic and range guards against the
+/// independently bound BIF and operands. The publish helper owns the original
+/// source step and postlude; overflow resumes before the untouched source.
+pub(crate) fn audit_scalar_flow(function: &Function, sources: &[CanonicalRunSource]) -> bool {
+    let Some(entry) = function.layout.entry_block() else { return false; };
+    let Some(&run) = function.dfg.block_params(entry).first() else { return false; };
+    let cfg = ControlFlowGraph::with_function(function);
+    let mut covered_stores = BTreeSet::new();
+    let mut covered_publishes = BTreeSet::new();
+    for index in 0..function.dfg.num_insts() {
+        let Ok(index) = u32::try_from(index) else { return false; };
+        let prepare = Inst::from_u32(index);
+        if function.dfg.insts[prepare].opcode() != Opcode::CallIndirect { continue; }
+        let args = function.dfg.inst_args(prepare);
+        if args.len() < 4 || !load_from(function, args[0], run, offset_of!(CanonicalRunPrefix, helpers) + offset_of!(CanonicalRunHelpers, scalar_prepare)) { continue; }
+        let Some(source) = constant(function, args[3]).and_then(|value| usize::try_from(value).ok()).and_then(|index| sources.get(index)) else { return false; };
+        let CanonicalRunOperation::Scalar { operator, .. } = source.operation else { return false; };
+        if source.debit != 0 { return false; }
+        let Some(block) = function.layout.inst_block(prepare) else { return false; };
+        let Some(branch) = function.layout.last_inst(block) else { return false; };
+        let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[branch] else { return false; };
+        let Some(&result) = function.dfg.inst_results(prepare).first() else { return false; };
+        if !compare(function, arg, result, CanonicalRunOutcome::Continue as u64, IntCC::Equal)
+            || !return_value(function, blocks[1].block(&function.dfg.value_lists), result) { return false; }
+        let calculate = blocks[0].block(&function.dfg.value_lists);
+        if function.layout.block_insts(calculate).any(|inst| function.dfg.insts[inst].opcode().is_call()) { return false; }
+        let mut predecessors = cfg.pred_iter(calculate);
+        if predecessors.next().is_none_or(|pred| pred.inst != branch) || predecessors.next().is_some() { return false; }
+        let Some(branch) = function.layout.last_inst(calculate) else { return false; };
+        let InstructionData::Brif { arg: fits, blocks, .. } = function.dfg.insts[branch] else { return false; };
+        let publish = blocks[0].block(&function.dfg.value_lists);
+        if !constant_return(function, blocks[1].block(&function.dfg.value_lists), CanonicalRunOutcome::BeforeSource) { return false; }
+        let mut predecessors = cfg.pred_iter(publish);
+        if predecessors.next().is_none_or(|pred| pred.inst != branch) || predecessors.next().is_some() { return false; }
+        let mut result_stores = function.layout.block_insts(publish).filter_map(|inst| match function.dfg.insts[inst] {
+            InstructionData::Store { opcode: Opcode::Store, args, offset, .. }
+                if function.dfg.resolve_aliases(args[1]) == function.dfg.resolve_aliases(run)
+                    && i32::from(offset) == offset_of!(CanonicalRunPrefix, scalar_result) as i32 => Some((inst, args[0])),
+            _ => None,
+        });
+        let Some((store, value)) = result_stores.next() else { return false; };
+        if result_stores.next().is_some() { return false; }
+        let publishes: Vec<_> = function.layout.block_insts(publish).filter(|&inst| {
+            if function.dfg.insts[inst].opcode() != Opcode::CallIndirect { return false; }
+            let args = function.dfg.inst_args(inst);
+            !args.is_empty() && load_from(function, args[0], run, offset_of!(CanonicalRunPrefix, helpers) + offset_of!(CanonicalRunHelpers, scalar_publish)
+        }).collect();
+        if publishes.len() != 1 || !function.layout.block_insts(publish).take_while(|&inst| inst != publishes[0]).any(|inst| inst == store)
+            || !covered_stores.insert(store) || !covered_publishes.insert(publishes[0]) { return false; }
+        let publish_args = function.dfg.inst_args(publishes[0]);
+        if publish_args.len() < 4 || constant(function, publish_args[3]) != Some(u64::from(source.ordinal)) { return false; }
+        let opcode = match operator {
+            ScalarOp::Add => Opcode::Iadd, ScalarOp::Subtract => Opcode::Isub,
+            ScalarOp::Multiply => Opcode::Imul, ScalarOp::BitAnd => Opcode::Band,
+            ScalarOp::BitOr => Opcode::Bor, ScalarOp::BitXor => Opcode::Bxor,
+            ScalarOp::Divide | ScalarOp::Remainder => return false,
+        };
+        let Some([left, right]) = binary(function, value, opcode) else { return false; };
+        if !load_from(function, left, run, offset_of!(CanonicalRunPrefix, scalar_inputs))
+            || !load_from(function, right, run, offset_of!(CanonicalRunPrefix, scalar_inputs) + 8)
+            || definition(function, value).and_then(|inst| function.layout.inst_block(inst)) != Some(calculate) { return false; }
+        let (range, wide) = if operator == ScalarOp::Multiply {
+            let Some([range, wide]) = binary(function, fits, Opcode::Band) else { return false; };
+            (range, Some(wide))
+        } else { (fits, None) };
+        let Some(range_inst) = definition(function, range) else { return false; };
+        let InstructionData::IntCompare { opcode: Opcode::Icmp, cond: IntCC::UnsignedLessThanOrEqual, args } = function.dfg.insts[range_inst] else { return false; };
+        if constant(function, args[1]) != Some((dreamvm_term::fixnum::FIXNUM_MAX - dreamvm_term::fixnum::FIXNUM_MIN) as u64) { return false; }
+        let Some([biased_value, bias]) = binary(function, args[0], Opcode::Iadd) else { return false; };
+        if function.dfg.resolve_aliases(biased_value) != function.dfg.resolve_aliases(value)
+            || constant(function, bias) != Some((-dreamvm_term::fixnum::FIXNUM_MIN) as u64) { return false; }
+        if let Some(wide) = wide {
+            let Some(wide_inst) = definition(function, wide) else { return false; };
+            let InstructionData::IntCompare { opcode: Opcode::Icmp, cond: IntCC::Equal, args } = function.dfg.insts[wide_inst] else { return false; };
+            let Some(high) = binary(function, args[0], Opcode::Smulhi) else { return false; };
+            let Some(sign) = binary(function, args[1], Opcode::Sshr) else { return false; };
+            if high.map(|v| function.dfg.resolve_aliases(v)) != [left, right].map(|v| function.dfg.resolve_aliases(v))
+                || function.dfg.resolve_aliases(sign[0]) != function.dfg.resolve_aliases(value)
+                || constant(function, sign[1]) != Some(63) { return false; }
+        }
+    }
+    for index in 0..function.dfg.num_insts() {
+        let Ok(index) = u32::try_from(index) else { return false; };
+        let inst = Inst::from_u32(index);
+        match function.dfg.insts[inst] {
+            InstructionData::Store { opcode: Opcode::Store, args, offset, .. }
+                if function.dfg.resolve_aliases(args[1]) == function.dfg.resolve_aliases(run)
+                    && i32::from(offset) == offset_of!(CanonicalRunPrefix, scalar_result) as i32
+                    && !covered_stores.contains(&inst) => return false,
+            InstructionData::CallIndirect { opcode: Opcode::CallIndirect, .. } => {
+                let args = function.dfg.inst_args(inst);
+                if !args.is_empty() && load_from(function, args[0], run,
+                    offset_of!(CanonicalRunPrefix, helpers) + offset_of!(CanonicalRunHelpers, scalar_publish)
+                    && !covered_publishes.contains(&inst) { return false; }
+            }
+            _ => {}
         }
     }
     true
