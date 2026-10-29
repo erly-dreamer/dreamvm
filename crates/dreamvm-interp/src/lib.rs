@@ -15352,6 +15352,16 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         label: &Label,
         module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
+        self.perform_local_call(arity, label, module, true)
+    }
+
+    fn perform_local_call(
+        &mut self,
+        arity: &u32,
+        label: &Label,
+        module: &ExecutionModuleDispatchBorrow,
+        nominate_native: bool,
+    ) -> Result<DispatchStep, InterpError> {
         let target_ip = resolve_label(&self.cur_module, *label)?;
 
         let return_trace_mark = self.selected_call_trace_preflight(module, target_ip, false)?;
@@ -15403,13 +15413,14 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 resume_ip: target_ip,
             });
         }
-        self.finish_local_call_entry(
+        self.finish_local_call_entry_with_nomination(
             *arity,
             *label,
             target_ip,
             NativeLocalCallKind::Call,
             None,
             false,
+            nominate_native,
         )
         .map(|step| match step {
             NativeTermCallOnlyStep::Dispatch(step) => step,
@@ -15782,6 +15793,21 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         native_entry: Option<usize>,
         has_trace_mark: bool,
     ) -> Result<NativeTermCallOnlyStep, InterpError> {
+        self.finish_local_call_entry_with_nomination(
+            arity, label, target_ip, kind, native_entry, has_trace_mark, true,
+        )
+    }
+
+    fn finish_local_call_entry_with_nomination(
+        &mut self,
+        arity: u32,
+        label: Label,
+        target_ip: usize,
+        kind: NativeLocalCallKind,
+        native_entry: Option<usize>,
+        has_trace_mark: bool,
+        nominate_native: bool,
+    ) -> Result<NativeTermCallOnlyStep, InterpError> {
         self.process
             .record_saved_otp_argument_register_count(arity as usize);
         let local_bif = self.local_public_bif(arity, label, target_ip);
@@ -15836,8 +15862,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 };
             }
         }
-        self.selected_native_local_call_entry(arity, target_ip, kind)
-            .map(NativeTermCallOnlyStep::Dispatch)
+        if nominate_native {
+            self.selected_native_local_call_entry(arity, target_ip, kind)
+                .map(NativeTermCallOnlyStep::Dispatch)
+        } else {
+            Ok(NativeTermCallOnlyStep::Dispatch(DispatchStep::Continue))
+        }
     }
 
     /// Write one resident `value` to X[0] and finish a single-result intercept. Non-tail
