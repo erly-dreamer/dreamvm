@@ -15716,6 +15716,16 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         entry_ip: usize,
         native: Option<NativeLocalCallKind>,
     ) -> Result<DispatchStep, InterpError> {
+        self.finish_resolved_beam_entry_with_nomination(argument_arity, entry_ip, native, true)
+    }
+
+    fn finish_resolved_beam_entry_with_nomination(
+        &mut self,
+        argument_arity: u32,
+        entry_ip: usize,
+        native: Option<NativeLocalCallKind>,
+        nominate_native: bool,
+    ) -> Result<DispatchStep, InterpError> {
         self.process
             .record_saved_otp_argument_register_count(argument_arity as usize);
         // The receipt still qualifies the original native action's pending
@@ -15747,6 +15757,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 resume_ip: entry_ip,
             });
         }
+        if !nominate_native { return Ok(DispatchStep::Continue); }
         match native {
             Some(kind) => self.selected_native_local_call_entry(argument_arity, entry_ip, kind),
             None => {
@@ -20416,6 +20427,22 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             Option<ReturnAttachmentBox>,
         )>,
     ) -> Result<DispatchStep, InterpError> {
+        self.commit_resolved_user_module_call_with_nomination(target_owner, entry_ip, arity, native, prepared, true)
+    }
+
+    fn commit_resolved_user_module_call_with_nomination(
+        &mut self,
+        target_owner: ExecutionModuleOwner,
+        entry_ip: usize,
+        arity: u32,
+        native: Option<NativeLocalCallKind>,
+        prepared: Option<(
+            &NativeLocalCallEntryRequest,
+            selected_native_entry::NativeLocalCallEntryCommit,
+            Option<ReturnAttachmentBox>,
+        )>,
+        nominate_native: bool,
+    ) -> Result<DispatchStep, InterpError> {
         // Consume the named preflight's synthetic frame before installing the
         // ordinary continuation, retaining its exact return/exception mark.
         let (return_trace, prepared) = match prepared {
@@ -20476,7 +20503,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             self.commit_native_local_call_entry(request, commit);
             Ok(DispatchStep::Continue)
         } else {
-            self.finish_resolved_beam_entry(arity, entry_ip, native)
+            self.finish_resolved_beam_entry_with_nomination(arity, entry_ip, native, nominate_native)
         }
     }
 
