@@ -4,8 +4,11 @@ use std::cell::Cell;
 
 #[derive(Clone, Copy, Default)]
 struct Observation {
+    #[cfg(feature = "adjacent-tuple-projection")]
     source: Option<dreamvm_ir::InstructionSource>,
+    #[cfg(feature = "adjacent-tuple-projection")]
     terminal: usize,
+    #[cfg(feature = "adjacent-tuple-projection")]
     force_native_stop: bool,
     ordinary_fields: u64,
     native_fields: u64,
@@ -20,9 +23,14 @@ thread_local! {
 /// Watch one real source and force one native stop after its first field.
 #[doc(hidden)]
 pub fn observe_adjacent_projection(source: dreamvm_ir::InstructionSource, terminal: usize) {
+    #[cfg(not(feature = "adjacent-tuple-projection"))]
+    let _ = (source, terminal);
     OBSERVATION.set(Observation {
+        #[cfg(feature = "adjacent-tuple-projection")]
         source: Some(source),
+        #[cfg(feature = "adjacent-tuple-projection")]
         terminal,
+        #[cfg(feature = "adjacent-tuple-projection")]
         force_native_stop: true,
         ..Observation::default()
     });
