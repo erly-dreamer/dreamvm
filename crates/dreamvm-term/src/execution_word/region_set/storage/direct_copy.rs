@@ -1285,7 +1285,9 @@ fn expand_message_graph(
                             .map_err(|_| invalid())?
                             .ok_or_else(invalid)?;
                         TermBuildNode::MagicRef {
-                            descriptor: Some(ContainedMagicRefDescriptor::deferred(identity, payload)),
+                            descriptor: Some(ContainedMagicRefDescriptor::deferred(
+                                identity, payload,
+                            )),
                         }
                     }
                     DescriptorRecordKind::ResidentFloat => TermBuildNode::Float {

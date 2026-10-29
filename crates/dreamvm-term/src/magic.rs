@@ -154,7 +154,11 @@ impl MagicPayload {
         save_hook: MagicReferenceSaveHook,
         orig_size_bytes: usize,
     ) -> Self {
-        Self { opaque: Some(program), save_hook: Some(save_hook), orig_size_bytes }
+        Self {
+            opaque: Some(program),
+            save_hook: Some(save_hook),
+            orig_size_bytes,
+        }
     }
 
     /// Original backing size supplied by the producer, in bytes.

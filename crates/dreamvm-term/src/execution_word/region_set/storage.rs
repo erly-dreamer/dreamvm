@@ -585,7 +585,11 @@ impl ResidentMagicRefDescriptor {
     }
 
     fn policy_credited_words(&self) -> usize {
-        if self.policy_settled { self.policy_charge_words() } else { 0 }
+        if self.policy_settled {
+            self.policy_charge_words()
+        } else {
+            0
+        }
     }
 
     #[cfg(test)]
@@ -618,11 +622,19 @@ struct ContainedMagicRefDescriptor(Option<ResidentMagicRefDescriptor>);
 
 impl ContainedMagicRefDescriptor {
     fn settled(identity: Ref, payload: MagicPayload) -> Self {
-        Self(Some(ResidentMagicRefDescriptor { identity, payload, policy_settled: true }))
+        Self(Some(ResidentMagicRefDescriptor {
+            identity,
+            payload,
+            policy_settled: true,
+        }))
     }
 
     fn deferred(identity: Ref, payload: MagicPayload) -> Self {
-        Self(Some(ResidentMagicRefDescriptor { identity, payload, policy_settled: false }))
+        Self(Some(ResidentMagicRefDescriptor {
+            identity,
+            payload,
+            policy_settled: false,
+        }))
     }
 
     fn duplicate(source: &ResidentMagicRefDescriptor) -> Self {
@@ -6590,6 +6602,7 @@ struct PreparedB5MinorSlotUpdate {
     age: HeapObjectAge,
     placement: HeapObjectPlacement,
     binary_generation: Option<BinaryLeaseGeneration>,
+    settle_magic: bool,
 }
 
 struct PreparedFragmentHeapCopy {
@@ -16109,7 +16122,18 @@ fn initialize_relocated_descriptors(
                 source_descriptor
                     .validate_marker(source.marker())
                     .map_err(DescriptorPayloadRejection::MagicRef)?;
-                ResidentDescriptorInput::MagicRef(ContainedMagicRefDescriptor::duplicate(source_descriptor))
+                let mut descriptor = ContainedMagicRefDescriptor::duplicate(source_descriptor);
+                if collection.is_some_and(|plan| {
+                    plan.mode != B5CollectionMode::Preserve
+                        && plan.retained_cold_mark(source_index) == 0
+                }) {
+                    descriptor
+                        .0
+                        .as_mut()
+                        .expect("duplicated magic shell")
+                        .policy_settled = true;
+                }
+                ResidentDescriptorInput::MagicRef(descriptor)
             }
             DescriptorRecordKind::ResidentFun => {
                 // SAFETY: same validated concrete-record premise. The copied
@@ -21797,7 +21821,7 @@ fn extend_b5_reachability(
                 {
                     continue;
                 }
-                let (_slot, plan, record) = source.record_pointer(index)?;
+                let (slot, plan, record) = source.record_pointer(index)?;
                 if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
                     // The exact source-qualified object start is the root.
                     // Its immutable children stay in the area and are never
@@ -21854,10 +21878,13 @@ fn extend_b5_reachability(
                     DescriptorRecordKind::ResidentMagicRef => {
                         // SAFETY: checked record kind and extent select this
                         // complete payload-bearing reference owner.
-                        record
-                            .magic_ref()
+                        let magic = record.magic_ref();
+                        magic
                             .validate_marker(source.marker())
                             .map_err(DescriptorPayloadRejection::MagicRef)?;
+                        if index >= reachability.binary_charge_descriptor_start {
+                            reachability.mark_magic_policy(magic, slot.age)?;
+                        }
                     }
                     DescriptorRecordKind::ResidentFun => {
                         // SAFETY: checked record kind and extent select this

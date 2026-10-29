@@ -59,9 +59,9 @@ fn duplicate_node(source: &TermBuildNode) -> Result<TermBuildNode, ()> {
             identity: identity.clone(),
         }),
         TermBuildNode::MagicRef { descriptor } => Ok(TermBuildNode::MagicRef {
-            descriptor: descriptor.as_ref().map(|descriptor| {
-                ContainedMagicRefDescriptor::duplicate(descriptor.get())
-            }),
+            descriptor: descriptor
+                .as_ref()
+                .map(|descriptor| ContainedMagicRefDescriptor::duplicate(descriptor.get())),
         }),
         TermBuildNode::Port { identity } => Ok(TermBuildNode::Port {
             identity: identity.clone(),
@@ -1578,12 +1578,18 @@ impl TermBuildNode {
                 Ok(placement)
             }
             Self::MagicRef { descriptor } => {
-                let descriptor = descriptor.as_ref().ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let descriptor = descriptor
+                    .as_ref()
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                 *young_binary_words = young_binary_words
                     .checked_add(descriptor.get().policy_credited_words())
                     .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                let placement = TermBuildNodePlacement::Cold { ordinal: *cold_descriptors };
-                *cold_descriptors = cold_descriptors.checked_add(1).ok_or(RegionSetTermBuildRejection::Capacity)?;
+                let placement = TermBuildNodePlacement::Cold {
+                    ordinal: *cold_descriptors,
+                };
+                *cold_descriptors = cold_descriptors
+                    .checked_add(1)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
                 Ok(placement)
             }
             _ => {

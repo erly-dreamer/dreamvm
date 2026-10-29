@@ -43,6 +43,29 @@ impl B5Reachability {
         .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)
     }
 
+    pub(super) fn mark_magic_policy(
+        &mut self,
+        magic: &ResidentMagicRefDescriptor,
+        age: HeapObjectAge,
+    ) -> Result<(), B5RelocationRejection> {
+        let generation = age.binary_generation();
+        let index = usize::from(generation == BinaryLeaseGeneration::Old);
+        let overflow = || B5RelocationRejection::BinaryVHeapAccountingOverflow { generation };
+        self.binary_policy_credit[index] = self.binary_policy_credit[index]
+            .checked_add(magic.policy_credited_words())
+            .ok_or_else(overflow)?;
+        self.binary_policy_charge[index] = self.binary_policy_charge[index]
+            .checked_add(magic.policy_charge_words())
+            .ok_or_else(overflow)?;
+        if age == HeapObjectAge::Survivor {
+            self.young_binary_policy_survivors = self
+                .young_binary_policy_survivors
+                .checked_add(magic.policy_charge_words())
+                .ok_or_else(overflow)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn mark_binary_lease(
         &mut self,
         lease: ValidatedBinaryLease,
@@ -813,6 +836,14 @@ impl RegionSetOwner {
                 update.age,
                 update.placement,
             );
+            if update.settle_magic {
+                match &mut source.cold[update.slot].record {
+                    ColdRecord::MagicRef(record) => {
+                        record.0.as_mut().expect("live magic shell").policy_settled = true
+                    }
+                    _ => panic!("magic settlement retains a magic shell"),
+                }
+            }
             if let Some(generation) = update.binary_generation {
                 match &mut source.cold[update.slot].record {
                     ColdRecord::BinaryLease(record) => {
@@ -1230,6 +1261,8 @@ impl RegionSetOwner {
                             .filter(|(index, _)| !attached_root(*index))
                             .map(|(index, word)| (word, RelocationWordLocation::Root(index))),
                     )?;
+                    let mut retained_magic =
+                        adjust_retained_magic(&source, &mut reachability, fragments, 0)?;
                     let ordinary_binary_credit = reachability.binary_policy_credit;
                     let ordinary_binary_charge = reachability.binary_policy_charge;
                     let ordinary_binary_survivors = reachability.young_binary_policy_survivors;
@@ -1250,6 +1283,12 @@ impl RegionSetOwner {
                                 .map(|(index, word)| (word, RelocationWordLocation::Root(index))),
                         )?;
                     }
+                    retained_magic = adjust_retained_magic(
+                        &source,
+                        &mut reachability,
+                        fragments,
+                        retained_magic,
+                    )?;
                     let ordinary = b5_reachability_totals(
                         &source,
                         &reachability,
@@ -1284,6 +1323,7 @@ impl RegionSetOwner {
                         &mut reachability,
                         fragments,
                     )?;
+                    adjust_retained_magic(&source, &mut reachability, fragments, retained_magic)?;
                     let with_excluded = b5_reachability_totals(
                         &source,
                         &reachability,
@@ -2392,7 +2432,13 @@ impl RegionSetOwner {
                 (_, None) => false,
                 _ => unreachable!("binary generation updates retain a binary-bearing record"),
             };
-            if age != slot.age || placement != slot.placement || binary_generation_changed {
+            let settle_magic = matches!(record, ColdRecord::MagicRef(magic) if !magic.get().policy_settled)
+                && collection.retained_cold_mark(index) == 0;
+            if age != slot.age
+                || placement != slot.placement
+                || binary_generation_changed
+                || settle_magic
+            {
                 slot_updates
                     .try_reserve(1)
                     .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
@@ -2401,6 +2447,7 @@ impl RegionSetOwner {
                     age,
                     placement,
                     binary_generation,
+                    settle_magic,
                 });
             }
             Ok(())
@@ -2684,6 +2731,7 @@ fn seed_trace_retained_fragments(
     }
     let (direct, cold) =
         extend_retained_fragment_reachability(source, &mut trace.reachability, fragments)?;
+    adjust_retained_magic(source, &mut trace.reachability, fragments, 0)?;
     trace.retained_fragment_starts = direct;
     trace.retained_fragment_cold = cold;
     trace.marked_geometry = None;
@@ -5144,6 +5192,32 @@ fn minor_reachability_totals(
                 .marked_heap_words
                 .include_cold(slot.age, slot.placement, words)?;
         }
+        if let ColdRecord::MagicRef(magic) = record {
+            let generation = slot.age.binary_generation();
+            let index = usize::from(generation == BinaryLeaseGeneration::Old);
+            let overflow = || B5RelocationRejection::BinaryVHeapAccountingOverflow { generation };
+            totals.binary_policy_credit[index] = totals.binary_policy_credit[index]
+                .checked_add(magic.get().policy_credited_words())
+                .ok_or_else(overflow)?;
+            let retained = marks
+                .minor_cold
+                .as_ref()
+                .is_some_and(|young| young.retained.contains_key(&(raw_index as usize)));
+            let charge = if retained {
+                magic.get().policy_credited_words()
+            } else {
+                magic.get().policy_charge_words()
+            };
+            totals.binary_policy_charge[index] = totals.binary_policy_charge[index]
+                .checked_add(charge)
+                .ok_or_else(overflow)?;
+            if slot.age == HeapObjectAge::Survivor {
+                totals.young_binary_policy_survivors = totals
+                    .young_binary_policy_survivors
+                    .checked_add(magic.get().policy_charge_words())
+                    .ok_or_else(overflow)?;
+            }
+        }
         if let ColdRecord::BinaryLease(lease) = record
             && !lease.borrowed_immutable
         {
@@ -5288,6 +5362,61 @@ fn exclusive_retained_fragment_words(
     Ok(words)
 }
 
+// Retained message fragments are physically relocated without collecting their
+// shells. Replace the prospective charge with their already settled credit.
+fn retained_magic_deferred_words(
+    source: &LiveB5Source<'_>,
+    marks: &B5Reachability,
+    fragments: &dyn RegionSetRetainedFragmentSource,
+) -> Result<usize, B5RelocationRejection> {
+    let mut seen = HashSet::new();
+    let mut words = 0_usize;
+    for ordinal in 0..fragments.retained_fragment_count() {
+        let span = fragments
+            .retained_fragment_span(ordinal)
+            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+        seen.try_reserve(span.cold_loci().len())
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        literal_area_scan::visit_fragment_allocations(
+            source,
+            span,
+            |error| error,
+            |allocation| {
+                if let literal_area_scan::FragmentAllocation::Cold {
+                    index,
+                    record: ColdRecord::MagicRef(magic),
+                } = allocation
+                    && marks.cold_mark(index) != 0
+                    && seen.insert(index)
+                    && !magic.get().policy_settled
+                {
+                    words = words
+                        .checked_add(magic.get().policy_charge_words())
+                        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+                }
+                Ok(())
+            },
+        )?;
+    }
+    Ok(words)
+}
+
+fn adjust_retained_magic(
+    source: &LiveB5Source<'_>,
+    marks: &mut B5Reachability,
+    fragments: &dyn RegionSetRetainedFragmentSource,
+    previous: usize,
+) -> Result<usize, B5RelocationRejection> {
+    let total = retained_magic_deferred_words(source, marks, fragments)?;
+    let newly_deferred = total
+        .checked_sub(previous)
+        .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+    marks.binary_policy_charge[0] = marks.binary_policy_charge[0]
+        .checked_sub(newly_deferred)
+        .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+    Ok(total)
+}
+
 /// Attribute actual attached garbage without adding it to physical live marks.
 /// OffHeap retained allocations are already traced; OnHeap attached garbage
 /// can disappear in this collection while still owning original policy credit.
@@ -5314,6 +5443,21 @@ fn untraced_attached_binary_credit(
             span,
             |error| error,
             |allocation| {
+                if let literal_area_scan::FragmentAllocation::Cold {
+                    index,
+                    record: ColdRecord::MagicRef(magic),
+                } = allocation
+                    && traced.cold_mark(index) == 0
+                    && seen.insert(index)
+                {
+                    let generation = source.slot(index)?.age.binary_generation();
+                    let ordinal = usize::from(generation == BinaryLeaseGeneration::Old);
+                    credit[ordinal] = credit[ordinal]
+                        .checked_add(magic.get().policy_credited_words())
+                        .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow {
+                            generation,
+                        })?;
+                }
                 if let literal_area_scan::FragmentAllocation::Cold {
                     index,
                     record: ColdRecord::BinaryLease(lease),
@@ -6844,10 +6988,19 @@ pub(super) fn semantic_heap_observation(
             continue;
         }
         match plan.kind {
-            DescriptorRecordKind::ResidentMagicRef => record
-                .magic_ref()
-                .validate_marker(source.marker())
-                .map_err(DescriptorPayloadRejection::MagicRef)?,
+            DescriptorRecordKind::ResidentMagicRef => {
+                let magic = record.magic_ref();
+                magic
+                    .validate_marker(source.marker())
+                    .map_err(DescriptorPayloadRejection::MagicRef)?;
+                if binary_placement.is_none_or(|placement| placement == slot.placement) {
+                    let generation =
+                        usize::from(slot.age.binary_generation() == BinaryLeaseGeneration::Old);
+                    binaries[generation] = binaries[generation]
+                        .checked_add(magic.policy_credited_words())
+                        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+                }
+            }
             DescriptorRecordKind::ResidentMatchContext => record
                 .match_context()
                 .validate_cursor()

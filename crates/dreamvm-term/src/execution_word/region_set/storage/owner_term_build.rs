@@ -54,6 +54,16 @@ impl RegionSetOwner {
     ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
         self.root_scan_identity(lease)
             .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        let magic_credit = match node {
+            TermBuildNode::MagicRef {
+                descriptor: Some(magic),
+            } => magic.get().policy_credited_words(),
+            _ => 0,
+        };
+        let replacement_young_binary_words = binary_base
+            .young_binary_words
+            .checked_add(magic_credit)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
         let (
             descriptor,
             cold_end,
@@ -226,7 +236,7 @@ impl RegionSetOwner {
                 0
             },
             fragment_span,
-            replacement_young_binary_words: binary_base.young_binary_words,
+            replacement_young_binary_words,
             replacement_old_binary_words: binary_base.old_binary_words,
             retirement_incident: false,
         }))
@@ -564,6 +574,16 @@ impl RegionSetOwner {
         first_tuple_child: bool,
         flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
     ) -> Result<(RegionSetTermBuildCommit, Box<[ExecutionWord]>), RegionSetTermBuildRejection> {
+        let magic_credit = match &node {
+            TermBuildNode::MagicRef {
+                descriptor: Some(magic),
+            } => magic.get().policy_credited_words(),
+            _ => 0,
+        };
+        let replacement_young_binary_words = base
+            .young_binary_words
+            .checked_add(magic_credit)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
         let (mut candidate, rewritten, exported_root, fragment_span, retirement, slot_index) = {
             let source = LiveB5Source::open(self).map_err(map_term_build_relocation_rejection)?;
             retain_term_build_identities(&source, lease, core::slice::from_mut(&mut node))?;
@@ -597,7 +617,9 @@ impl RegionSetOwner {
                         .map_err(|_| RegionSetTermBuildRejection::RefIdentity)?;
                     (
                         DescriptorRecordKind::ResidentMagicRef,
-                        ResidentDescriptorInput::MagicRef(ContainedMagicRefDescriptor::duplicate(magic.get())),
+                        ResidentDescriptorInput::MagicRef(ContainedMagicRefDescriptor::duplicate(
+                            magic.get(),
+                        )),
                     )
                 }
                 _ => {
@@ -810,7 +832,7 @@ impl RegionSetOwner {
                     0
                 },
                 fragment_span,
-                replacement_young_binary_words: base.young_binary_words,
+                replacement_young_binary_words,
                 replacement_old_binary_words: base.old_binary_words,
                 retirement_incident: incident.is_some(),
             },
