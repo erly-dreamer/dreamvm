@@ -233,6 +233,52 @@ and retire caught panics and displaced user values after the heap lender ends.
 The new helper signature needs its own emitted-call, loader and scoped-entry
 qualification; existing unsafe entry authority does not supply that evidence.
 
+### Adjacent projection candidate
+
+A proposed experiment shares one checked tuple projection walker
+between ordinary dispatch and the transaction frontier. Actual OTP server
+code has adjacent same-root runs of two and three `GetTupleElement` sources;
+the handler's six observed projections are not one run. Labels, lines,
+guards, `TestHeap`, joins and source overwrite end a run. Literal sources
+keep their original scheduler projection request.
+
+Move checked child publication onto `RegionSetTupleRef` and delegate the
+existing single-field method to it. The Dispatcher walks actual instructions
+under one exclusive term-context loan without another retained plan or cache.
+Both consumers enter after the first original preflight and debit. Reserve
+that destination and check continuation arithmetic before opening the loan.
+Each later source retains its original fallible destination reservation,
+debit, step, publication and postlude. A later failure preserves earlier
+fields and paid work. Zero-cost instructions keep their original budget rule.
+
+Select the resident action after each published field, then close the loan
+before settling a non-Continue action. A successful postlude signal boundary
+must not enter the pre-body error path which refunds the instruction. The
+shared walker owns that source's postlude once; the enclosing one-operation
+wrapper cannot settle it again. No broad dispatch, heap mutation, collection,
+suspension or reentry runs under the tuple loan.
+
+Complete the native producer and verifier with the runtime consumer. Derive
+the complete adjacent chain from existing plan source kinds, IR register
+uses and definitions, adjacency, successful edges and predecessor facts.
+Keep semantic CFG edges unchanged. Generated completion accepts the immediate
+successor and the complete chain's terminal successor; a partial dynamic stop
+uses an existing handoff or interrupt with its prefix published. Do not emit
+every prefix endpoint or retain another span inventory. All frontier emission
+forms, including transfer and scalar fusion, use the same rule.
+
+Version the advancing helper protocol in the existing provider layout
+fingerprint so immediate-only text cannot bind to it. Between fields retain
+the invocation's original code epoch, expected trace generation, debugger,
+process gates and exact source/frame/initialization checks. Resampling trace
+expectations cannot erase an intervening publication.
+
+This remains a bounded experiment, not selected behavior. Measure complete
+ordinary and native consumers with exact output and reductions. Retain it
+only when benefit pays for the added control code without harming readability
+or the ordinary path. Reconsider broad dispatcher extraction, persistent span
+metadata or routinely ending useful native execution after a projection run.
+
 ### Fresh source entry
 
 An interpreted child needs no rootless caller attachment for this product.
