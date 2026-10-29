@@ -10580,16 +10580,16 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             // With no native call state published there is nothing to retire.
             // Keep the large record local and lend it to settlement so the
             // empty case does not require moving it through the hot path.
-            let mut consumed_native_debit =
-                (self.process.gates.bits() & dispatch_gates::NATIVE_STATE != 0
-                    && self.process.has_native_call_state())
-                .then(|| {
-                    self.process.consume_native_instruction_debit(
-                        ip,
-                        self.cur_module.owner(),
-                        deferred_saved_call_refresh || native_trace_prebody,
-                    )
-                });
+            let mut consumed_native_debit = None;
+            if self.process.gates.bits() & dispatch_gates::NATIVE_STATE != 0
+                && self.process.has_native_call_state()
+            {
+                consumed_native_debit = Some(self.process.consume_native_instruction_debit(
+                    ip,
+                    self.cur_module.owner(),
+                    deferred_saved_call_refresh || native_trace_prebody,
+                ));
+            }
             // The stopped view expires before the original register bank can
             // change. A later park must publish its own exact context.
             self.process.gates.expire_debugger_x_context();
