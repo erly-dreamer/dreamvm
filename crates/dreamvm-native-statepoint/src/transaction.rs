@@ -406,10 +406,14 @@ impl TransactionPlan {
     /// This is a source query, not permission to execute any field. Every
     /// field still requires its original runtime qualification and accounting.
     pub fn adjacent_tuple_projection_terminal(&self, start: u32) -> Option<u32> {
-        use dreamvm_ir::ControlFlowEdgeKind;
         // The emitter queries each source. Bound the repeated scan without
         // retaining another span directory or accepting a partial terminal.
         const MAX_PROJECTION_SCAN: u32 = 64;
+        self.adjacent_tuple_projection_terminal_bounded(start, MAX_PROJECTION_SCAN)
+    }
+
+    fn adjacent_tuple_projection_terminal_bounded(&self, start: u32, limit: u32) -> Option<u32> {
+        use dreamvm_ir::ControlFlowEdgeKind;
         let first = self.sites.get(start as usize)?;
         if first.kind != TransactionSiteKind::Frontier(TransactionFrontier::GetTupleElement) {
             return None;
@@ -451,7 +455,7 @@ impl TransactionPlan {
             {
                 return (fields >= 2).then_some(next);
             }
-            if fields >= MAX_PROJECTION_SCAN {
+            if fields >= limit {
                 return None;
             }
             current = next;
@@ -1266,10 +1270,13 @@ mod tests {
                 function.arity == arity && module.atom(function.name).unwrap().as_str() == name
             }).unwrap();
             let plan = prepare_transaction_plan(&module, function).unwrap();
-            assert!(plan.sites().iter().enumerate().any(|(ordinal, _)| {
-                plan.adjacent_tuple_projection_terminal(ordinal as u32)
-                    .is_some_and(|end| end - ordinal as u32 == expected)
-            }), "{name}/{arity} retains its real adjacent {expected}-field projection");
+            let start = plan.sites().iter().enumerate().find_map(|(ordinal, _)| {
+                let end = plan.adjacent_tuple_projection_terminal(ordinal as u32)?;
+                (end - ordinal as u32 == expected).then_some(ordinal as u32)
+            }).unwrap_or_else(|| panic!("{name}/{arity} retains its real adjacent {expected}-field projection"));
+            assert_eq!(plan.adjacent_tuple_projection_terminal_bounded(start, expected - 1), None,
+                "an exhausted scan must refuse rather than invent a partial terminal");
+            assert_eq!(plan.adjacent_tuple_projection_terminal_bounded(start, expected), Some(start + expected));
         }
     }
 
