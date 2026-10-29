@@ -2022,6 +2022,11 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
             {
                 return Ok(false);
             }
+            if dest.process_bif_index().is_none()
+                && dispatcher.bif_table.lookup("erlang", "self", 0).is_some()
+            {
+                return Ok(false);
+            }
             let Some(context) = dispatcher.proc_ctx.as_deref() else {
                 return Ok(false);
             };
