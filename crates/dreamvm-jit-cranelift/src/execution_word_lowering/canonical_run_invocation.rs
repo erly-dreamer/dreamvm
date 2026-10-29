@@ -146,3 +146,13 @@ pub(super) extern "C" fn deallocate(run: *mut CanonicalRunPrefix, code: *const C
     let Ok(slots) = u16::try_from(slots) else { return Outcome::ProtocolError as u32 };
     with_leaf(run, code, source, |scope, receipt, _run| scope.deallocate_frame(receipt, slots))
 }
+
+pub(super) extern "C" fn try_begin(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, y: u32, handler: u32) -> u32 {
+    let Ok(y) = u16::try_from(y) else { return Outcome::ProtocolError as u32 };
+    with_leaf(run, code, source, |scope, receipt, _run| scope.try_begin(receipt, y, handler))
+}
+
+pub(super) extern "C" fn try_end(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, y: u32) -> u32 {
+    let Ok(y) = u16::try_from(y) else { return Outcome::ProtocolError as u32 };
+    with_leaf(run, code, source, |scope, receipt, _run| scope.try_end(receipt, y))
+}

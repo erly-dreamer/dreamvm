@@ -498,6 +498,30 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
         })
     }
 
+    /// Install the original try handler under the current callable owner.
+    #[doc(hidden)]
+    pub fn try_begin(&mut self, receipt: &mut NativeCanonicalRunReceipt, y: u16, handler: u32)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        self.zero_cost_action(receipt, |dispatcher| {
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            dispatcher.op_try(&y, &Label(handler), owner.module())
+                .map_err(DispatchStop::Error).and_then(Dispatcher::continue_or_stop).map(|()| true)
+        })
+    }
+
+    /// Complete the original try handler.
+    #[doc(hidden)]
+    pub fn try_end(&mut self, receipt: &mut NativeCanonicalRunReceipt, y: u16)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        self.zero_cost_action(receipt, |dispatcher| {
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            dispatcher.op_try_end(&y, owner.module())
+                .map_err(DispatchStop::Error).and_then(Dispatcher::continue_or_stop).map(|()| true)
+        })
+    }
+
     /// Transfer one canonical register using the ordinary operand owner.
     #[doc(hidden)]
     pub fn move_register(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, destination: Register)
