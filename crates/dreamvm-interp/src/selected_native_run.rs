@@ -651,6 +651,12 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
         }
     }
 
+    /// Check the original source before entering any generated frame.
+    #[doc(hidden)]
+    pub fn current_source_is(&mut self, ip: u32) -> bool {
+        self.with_dispatcher(|dispatcher| dispatcher.process.ip == ip as usize).unwrap_or(false)
+    }
+
     /// Check the actual current callable without retaining its owner.
     #[doc(hidden)]
     pub fn matches_current_callable(&mut self, predicate: impl FnOnce(&CallableGenerationLease) -> bool) -> bool {
