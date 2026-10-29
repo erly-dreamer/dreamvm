@@ -5,6 +5,8 @@
 //! emitted operand and control edge against the same bound source.
 
 use dreamvm_interp::StandardCost;
+use dreamvm_bif_erlang::{BifTable, SelectedSmallArithmeticOperator};
+use dreamvm_native_statepoint::TransactionScalarInput;
 use dreamvm_ir::{ControlFlowEdgeKind, DreamModule, Instruction, Operand, Register};
 use dreamvm_native_statepoint::{TransactionPlan, TransactionPlanRejection};
 
@@ -16,6 +18,7 @@ pub(crate) enum CanonicalRunOperation {
     Line,
     TaggedTuple { source: u32, arity: u32, tag_coordinate: u32 },
     PutTuple { destination: u32, operand_coordinate: u32 },
+    SelectVal { source: u32, table_coordinate: u32 },
     Move { source: u32, destination: u32 },
     Swap { left: u32, right: u32 },
     TupleElement { source: u32, index: u32, destination: u32 },
@@ -31,11 +34,12 @@ pub(crate) enum CanonicalRunOperation {
     LocalCall { label: u32, arity: u32 },
     ExternalCall { coordinate: u32, arity: u32 },
     FunCall { register: u32, arity: u32 },
+    Scalar { operator: SelectedSmallArithmeticOperator, inputs: [TransactionScalarInput; 2], destination: u32, live: u32 },
     Return,
     BeforeSource,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CanonicalRunSource {
     pub(crate) ordinal: u32,
     pub(crate) ip: u32,
@@ -43,6 +47,7 @@ pub(crate) struct CanonicalRunSource {
     pub(crate) operation: CanonicalRunOperation,
     pub(crate) successor: Option<u32>,
     pub(crate) failure: Option<u32>,
+    pub(crate) select_targets: Vec<(u32, u32)>,
 }
 
 fn register(reg: Register) -> u32 {
@@ -63,6 +68,7 @@ fn register_operand(operand: &Operand) -> Option<u32> {
 pub(crate) fn canonical_run_sources(
     module: &DreamModule,
     plan: &TransactionPlan,
+    bif_table: &BifTable,
 ) -> Result<Vec<CanonicalRunSource>, TransactionPlanRejection> {
     let binding = plan.execution().bind(module).map_err(|_| TransactionPlanRejection::Semantic)?;
     let mut sources = Vec::new();
@@ -77,6 +83,7 @@ pub(crate) fn canonical_run_sources(
                 Instruction::Line { .. } => Some(CanonicalRunOperation::Line),
                 Instruction::IsTaggedTuple { src, arity, .. } => register_operand(src).map(|source| CanonicalRunOperation::TaggedTuple { source, arity: *arity, tag_coordinate: ip }),
                 Instruction::PutTuple { dst, .. } => Some(CanonicalRunOperation::PutTuple { destination: register(*dst), operand_coordinate: ip }),
+                Instruction::SelectVal { src, .. } => register_operand(src).map(|source| CanonicalRunOperation::SelectVal { source, table_coordinate: ip }),
                 Instruction::Move { src, dst } => register_operand(src)
                     .map(|source| CanonicalRunOperation::Move { source, destination: register(*dst) }),
                 Instruction::Swap { a, b } => Some(CanonicalRunOperation::Swap { left: register(*a), right: register(*b) }),
@@ -96,19 +103,61 @@ pub(crate) fn canonical_run_sources(
                 Instruction::Call { arity, label } => Some(CanonicalRunOperation::LocalCall { label: label.0, arity: *arity }),
                 Instruction::CallExt { arity, .. } => Some(CanonicalRunOperation::ExternalCall { coordinate: ip, arity: *arity }),
                 Instruction::CallFun2 { arity, fun_reg } => Some(CanonicalRunOperation::FunCall { register: register(*fun_reg), arity: *arity }),
+                Instruction::Bif2 { bif, .. } | Instruction::GcBif2 { bif, .. } => {
+                    let live = match instruction {
+                        Instruction::GcBif2 { live, .. } if *live != u32::MAX => Some(*live),
+                        Instruction::Bif2 { .. } => Some(u32::MAX),
+                        _ => None,
+                    };
+                    bif_table.selected_small_arithmetic_operator(*bif).zip(plan.scalar_interval(&binding, ordinal)).zip(live)
+                        .and_then(|((operator, interval), live)| {
+                            (!matches!(operator, SelectedSmallArithmeticOperator::Divide | SelectedSmallArithmeticOperator::Remainder))
+                                .then_some(CanonicalRunOperation::Scalar { operator, inputs: interval.inputs(), destination: register(interval.destination()), live })
+                        })
+                }
                 Instruction::Return => Some(CanonicalRunOperation::Return),
                 _ => None,
             }
         } else {
             None
         }.unwrap_or(CanonicalRunOperation::BeforeSource);
-        let successor = plan.successors(ordinal)
-            .find(|edge| matches!(edge.action.kind, ControlFlowEdgeKind::FallThrough | ControlFlowEdgeKind::CallReturn { .. }))
-            .and_then(|edge| edge.ordinal);
+        let successor = if matches!(operation, CanonicalRunOperation::Scalar { .. }) {
+            plan.scalar_interval(&binding, ordinal).map(|interval| interval.successors().0)
+        } else {
+            plan.successors(ordinal)
+                .find(|edge| matches!(edge.action.kind, ControlFlowEdgeKind::FallThrough | ControlFlowEdgeKind::CallReturn { .. }))
+                .and_then(|edge| edge.ordinal)
+        };
         let failure = plan.successors(ordinal)
             .find(|edge| matches!(edge.action.kind, ControlFlowEdgeKind::BranchFailure))
             .and_then(|edge| edge.ordinal);
-        sources.push(CanonicalRunSource { ordinal, ip, debit: StandardCost::cost(instruction), operation, successor, failure });
+        let mut select_targets = Vec::new();
+        if matches!(operation, CanonicalRunOperation::SelectVal { .. }) {
+            for edge in plan.successors(ordinal) {
+                let index = match &edge.action.kind {
+                    ControlFlowEdgeKind::SelectCase { index } => *index,
+                    ControlFlowEdgeKind::SelectDefault => u32::MAX,
+                    _ => continue,
+                };
+                let target = edge.ordinal.ok_or(TransactionPlanRejection::Semantic)?;
+                select_targets.try_reserve(1).map_err(|_| TransactionPlanRejection::Storage)?;
+                select_targets.push((index, target));
+            }
+            let Instruction::SelectVal { cases, .. } = instruction else {
+                return Err(TransactionPlanRejection::Semantic);
+            };
+            if select_targets.len() != cases.len().checked_add(1).ok_or(TransactionPlanRejection::Storage)?
+                || select_targets.iter().filter(|&&(index, _)| index == u32::MAX).count() != 1
+                || (0..cases.len()).any(|case| {
+                    u32::try_from(case).ok().is_none_or(|index| {
+                        select_targets.iter().filter(|&&(candidate, _)| candidate == index).count() != 1
+                    })
+                })
+            {
+                return Err(TransactionPlanRejection::Semantic);
+            }
+        }
+        sources.push(CanonicalRunSource { ordinal, ip, debit: StandardCost::cost(instruction), operation, successor, failure, select_targets });
     }
     Ok(sources)
 }

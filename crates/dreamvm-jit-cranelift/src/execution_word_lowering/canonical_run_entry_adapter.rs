@@ -58,7 +58,7 @@ pub(crate) struct CanonicalRunHelpers {
     pub(crate) test_heap: CanonicalRunHelper2,
     pub(crate) put_tuple: CanonicalRunHelper2,
     pub(crate) scalar_prepare: CanonicalRunHelper3,
-    pub(crate) scalar_publish: CanonicalRunHelper1,
+    pub(crate) scalar_publish: CanonicalRunHelper2,
     pub(crate) local_call_prepare: CanonicalRunHelper2,
     pub(crate) local_tail_prepare: CanonicalRunHelper2,
     pub(crate) external_call_prepare: CanonicalRunHelper2,
@@ -150,7 +150,7 @@ pub(crate) fn canonical_run_provider_layout_fingerprint() -> dreamvm_native_code
         digest.update((value as u64).to_le_bytes());
     }
     digest.update(b"abi=3.6;target:entry,code,ordinal;system-v:entry(ptr,ptr,u32)->u32;helpers(ptr,ptr,u32,operands)->u32\0");
-    digest.update(b"label:source-ip;line:source-ip;register:u32-high-y-low-index;init-y-mask:u64;tagged-tuple:reg,arity,tag;allocate:slots,live;allocate-heap:slots,words,live;get-list:src,head,tail;put-list:head,tail,dst,kinds;local-tail:label,arity;deallocate:slots;select-val:src,table;move:src,dst;swap:left,right;tuple-read:src,index,dst;try:y,handler;try-end:y;test-heap:words,live;put-tuple:dst,span;scalar-prepare:left,right,input-kind-mask;scalar-publish:dst;call:target,arity;return:none\0");
+    digest.update(b"label:source-ip;line:source-ip;register:u32-high-y-low-index;init-y-mask:u64;tagged-tuple:reg,arity,tag;allocate:slots,live;allocate-heap:slots,words,live;get-list:src,head,tail;put-list:head,tail,dst,kinds;local-tail:label,arity;deallocate:slots;select-val:src,table;move:src,dst;swap:left,right;tuple-read:src,index,dst;try:y,handler;try-end:y;test-heap:words,live;put-tuple:dst,span;scalar-prepare:left,right,input-kind-mask;scalar-publish:dst,live-or-nongc;call:target,arity;return:none\0");
     digest.update(b"continue=0;call-ready=1;return-restored=2;before=3;yield=4;interrupt=5;handoff=6;pending=7;terminal=8;panic=9;protocol=4294967295\0");
     dreamvm_native_code::Fingerprint::new(digest.finalize().into())
 }
