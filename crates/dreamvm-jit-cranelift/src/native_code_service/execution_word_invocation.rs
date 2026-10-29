@@ -243,7 +243,18 @@ impl NativeLocalCallEntryProbe for Executor {
         }
         false
     }
-    #[cfg(feature = "scoped-transaction-jit")]
+    #[cfg(feature = "canonical-run-jit")]
+    fn ready_transaction_entry(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+    ) -> bool {
+        self.service
+            .upgrade()
+            .is_some_and(|service| service.canonical_run_entry_ready(callable, entry_ip, arity))
+    }
+    #[cfg(all(feature = "scoped-transaction-jit", not(feature = "canonical-run-jit")))]
     fn ready_transaction_entry(
         &self,
         callable: &dreamvm_code_server::CallableGenerationLease,
@@ -254,7 +265,43 @@ impl NativeLocalCallEntryProbe for Executor {
             .upgrade()
             .is_some_and(|service| service.transaction_entry_ready(callable, entry_ip, arity))
     }
-    #[cfg(feature = "scoped-transaction-jit")]
+    #[cfg(feature = "canonical-run-jit")]
+    fn should_nominate_transaction(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+        bifs: &BifTable,
+    ) -> bool {
+        let Some(service) = self.service.upgrade() else {
+            return false;
+        };
+        if service.canonical_run_entry_ready(callable, entry_ip, arity) {
+            return true;
+        }
+        let product = dreamvm_native_code::NativeExecutionProduct::CanonicalRunAbi36;
+        if !service.observe_cold_product_entry(callable, entry_ip, arity, product) {
+            return false;
+        }
+        let declaration = service
+            .inner
+            .plan
+            .limits()
+            .artifact()
+            .prebuild_declaration();
+        let request = service.request_canonical_run_head(
+            callable.module().module(),
+            entry_ip,
+            arity,
+            bifs,
+            declaration,
+        );
+        let ready = matches!(&request, NativeTextRequest::Owned)
+            && service.canonical_run_entry_ready(callable, entry_ip, arity);
+        service.observe_cold_product_result(callable, entry_ip, arity, &request, product);
+        ready
+    }
+    #[cfg(all(feature = "scoped-transaction-jit", not(feature = "canonical-run-jit")))]
     fn should_nominate_transaction(
         &self,
         callable: &dreamvm_code_server::CallableGenerationLease,
@@ -630,9 +677,8 @@ impl SelectedNativeExecutor for Executor {
         }
     }
 
-    // The shared rootless offer is used by the direct canonical feature, but
-    // its probe stays closed until runtime and completed-object proof join.
-    #[cfg(all(feature = "canonical-run-jit", not(feature = "scoped-transaction-jit")))]
+    // The direct canonical feature uses the original rootless offer.
+    #[cfg(feature = "canonical-run-jit")]
     fn enter_transaction_in_scope(
         &self,
         mut scope: SelectedNativeRunScope<'_, '_, '_, '_>,
@@ -682,7 +728,7 @@ impl SelectedNativeExecutor for Executor {
         Some(SelectedNativeScopedRunResult::new(outcome, None))
     }
 
-    #[cfg(feature = "scoped-transaction-jit")]
+    #[cfg(all(feature = "scoped-transaction-jit", not(feature = "canonical-run-jit")))]
     fn enter_transaction_in_scope(
         &self,
         mut scope: SelectedNativeRunScope<'_, '_, '_, '_>,
