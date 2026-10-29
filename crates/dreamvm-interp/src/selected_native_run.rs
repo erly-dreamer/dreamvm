@@ -255,6 +255,72 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
         }
     }
 
+    /// Restore the real caller and qualify its waiting machine continuation.
+    /// The child text remains retained until after its machine frame returns.
+    #[doc(hidden)]
+    pub fn restore_call_return(
+        &mut self, receipt: &mut NativeCanonicalRunReceipt, expected_ip: usize,
+        matches_caller: impl FnOnce(&CallableGenerationLease) -> bool,
+    ) -> dreamvm_native_code::CanonicalRunOutcome {
+        use dreamvm_native_code::CanonicalRunOutcome as Outcome;
+        if !self.publish_before_source(*receipt) { return Outcome::ProtocolError; }
+        let result = self.with_dispatcher(|dispatcher| {
+            if dispatcher.process.gates.bits() != 0 || dispatcher.process.call_stack.is_empty() {
+                return (Outcome::BeforeSource, None);
+            }
+            let steps = receipt.instruction_steps.saturating_add(1);
+            if dispatcher.preemptible && LatencyPolicy::ALLOW_PREEMPTION
+                && (steps >= SLOT_STEP_CAP || dreamvm_gc::young_alloc_pressure())
+            { return (Outcome::BeforeSource, None); }
+            let before = dispatcher.process.fcalls;
+            dispatcher.process.fcalls = before.saturating_sub(1);
+            dispatcher.slot_steps = steps;
+            receipt.instruction_steps = steps;
+            receipt.reductions = dispatcher.process.fcalls;
+            dispatcher.process.gates.expire_debugger_x_context();
+            #[cfg(feature = "test-observability")]
+            dispatch_observation::note_instruction();
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            let step = dispatcher.op_return();
+            let mut ip = dispatcher.process.ip;
+            let mut fcalls = dispatcher.process.fcalls;
+            let stopped = match step {
+                Ok(DispatchStep::Continue) => {
+                    return match dispatcher.finish_successful_instruction_postlude(&mut ip, &mut fcalls) {
+                        Ok(_) => {
+                            dispatcher.process.ip = ip;
+                            dispatcher.process.fcalls = fcalls;
+                            receipt.reductions = fcalls;
+                            let matching = ip == expected_ip && match &dispatcher.cur_module.owner().record.kind {
+                                ExecutionModuleOwnerKind::Callable(callable) => matches_caller(callable),
+                                _ => false,
+                            };
+                            (if matching { Outcome::ReturnRestored } else { Outcome::Handoff }, None)
+                        }
+                        Err(error) => (Outcome::Pending, Some(NativeCanonicalRunOutput::Pending(error))),
+                    };
+                }
+                Ok(step) => DispatchStop::Step(step),
+                Err(error) => DispatchStop::Error(error),
+            };
+            match dispatcher.finish_original_instruction(
+                Err(stopped), &owner, ip, fcalls, before, 1, steps, false, false, false, None,
+            ) {
+                Ok(DispatchInstructionOutcome::Continue { ip, fcalls }) => {
+                    dispatcher.process.ip = ip;
+                    dispatcher.process.fcalls = fcalls;
+                    (Outcome::Handoff, None)
+                }
+                Ok(DispatchInstructionOutcome::Finished(_)) => (Outcome::Terminal, Some(NativeCanonicalRunOutput::Finished)),
+                Err(error) => (Outcome::Pending, Some(NativeCanonicalRunOutput::Pending(error))),
+            }
+        });
+        match result {
+            Some((status, output)) => { self.output = output; status }
+            None => Outcome::ProtocolError,
+        }
+    }
+
     /// Retain an unwind until the original lender and run have ended.
     ///
     /// # Errors
