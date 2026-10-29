@@ -1185,7 +1185,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         }
         self.dispatcher.slot_steps = steps;
         let outcome = self.dispatcher.finish_original_instruction(
-            result, owner, ip, fcalls, before, cost, steps, false, false, false, &mut None,
+            result, owner, ip, fcalls, before, cost, steps, false, false, false, None,
         );
         match outcome {
             Ok(DispatchInstructionOutcome::Continue {
