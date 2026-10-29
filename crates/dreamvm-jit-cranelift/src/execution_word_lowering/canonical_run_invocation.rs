@@ -633,6 +633,14 @@ pub(crate) fn invoke_canonical_run<'invoke, 'scope, 'dispatch, 'ctx, 'heap>(
         return None;
     }
     let epoch = context.scope.code_epoch() as *const _;
+    // SAFETY: These pointers were borrowed from the live Dispatcher and its
+    // VM registry, both retained for the entire lexical invocation.
+    let observers_ready = unsafe {
+        (*epoch).load(Ordering::Acquire) == expected_epoch
+            && (*trace).load(Ordering::Acquire) == expected_trace
+            && !(*debugger).load(Ordering::Acquire)
+    };
+    if !observers_ready { return None; }
     let expected_code = AbiHeader::new(AbiKind::CODE_CTX, AbiVersion::new(3, 6), AbiLayout::of::<CanonicalCodePrefix>());
     // SAFETY: The slot box is finalized before entry and owns this exact code
     // prefix and its bound text for the complete lexical invocation.
