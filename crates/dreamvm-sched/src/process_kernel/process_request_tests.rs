@@ -430,7 +430,7 @@ fn finite_cleanup_receives_published_duplicate_but_preserves_later_direct_and_pr
             RequestStep::Advanced if member.phase == RequestPhase::Cleanup => break,
             RequestStep::Advanced => {}
             // Retry ends the bounded drive turn. The next turn receives a
-            // fresh budget just like drive_process_requests does.
+            // fresh budget as service_process_request and drive_fiber_requests do.
             RequestStep::Retry => work_performed = 0,
             _ => {
                 panic!("the first published reply must reach its actual alias-withdrawal boundary")
