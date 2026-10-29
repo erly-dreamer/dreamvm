@@ -838,7 +838,12 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
             if let Some(error) = error {
                 // The original narrow operation owns this failure. The
                 // generic stopped path is used only for that rare escape.
-                let owner = dispatcher.cur_module.owner().dispatch_borrow();
+                // Wait can move the active owner into the process before it
+                // returns its stop, so use that saved owner in that case.
+                let owner = dispatcher.cur_module.0.as_ref()
+                    .or(dispatcher.process.dispatch_module.as_ref())
+                    .expect("a stopped source retains its dispatch owner")
+                    .dispatch_borrow();
                 let ip = dispatcher.process.ip;
                 let fcalls = dispatcher.process.fcalls;
                 let settled = dispatcher.finish_original_instruction(
