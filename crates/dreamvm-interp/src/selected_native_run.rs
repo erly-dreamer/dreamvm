@@ -20,6 +20,8 @@ pub enum NativeCanonicalRunOutput {
 pub struct NativeCanonicalRunReceipt {
     /// Original function source ordinal.
     pub source_ordinal: u32,
+    /// Original module instruction coordinate.
+    pub source_ip: u32,
     /// Canonical debit phase, zero before an unpaid source.
     pub paid_phase: u32,
     /// Original signed remaining reduction budget.
@@ -110,5 +112,137 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
     pub fn into_output(self) -> (Option<NativeCanonicalRunOutput>, Option<Box<dyn core::any::Any + Send>>) {
         assert!(self.dispatcher.is_some(), "the Dispatcher is restored before run settlement");
         (self.output, self.panic)
+    }
+}
+
+
+impl NativeCanonicalRunScope<'_, '_, '_, '_> {
+    /// Publish verified generated control before a narrow zero-cost leaf.
+    /// The immutable text verifier seals the source and operand immediates;
+    /// this path checks only live ownership, clocks, gates and pressure.
+    fn zero_cost_leaf(
+        &mut self,
+        receipt: &mut NativeCanonicalRunReceipt,
+        operation: impl FnOnce(&mut Dispatcher<'_, '_, '_>) -> Result<(), InterpError>,
+    ) -> dreamvm_native_code::CanonicalRunOutcome {
+        use dreamvm_native_code::CanonicalRunOutcome as Outcome;
+        use std::sync::atomic::Ordering;
+        if self.epoch.load(Ordering::Acquire) != self.expected_epoch {
+            return Outcome::Interrupt;
+        }
+        let result = self.with_dispatcher(|dispatcher| {
+            if receipt.paid_phase != 0
+                || receipt.reductions != dispatcher.process.fcalls
+                || receipt.instruction_steps < dispatcher.slot_steps
+                || dispatcher.process.gates.bits() != 0
+            {
+                return (Outcome::BeforeSource, None);
+            }
+            dispatcher.process.ip = receipt.source_ip as usize;
+            dispatcher.slot_steps = receipt.instruction_steps;
+            let steps = receipt.instruction_steps.saturating_add(1);
+            if dispatcher.preemptible && LatencyPolicy::ALLOW_PREEMPTION
+                && (steps >= SLOT_STEP_CAP || dreamvm_gc::young_alloc_pressure())
+            {
+                return (Outcome::BeforeSource, None);
+            }
+            dispatcher.process.gates.expire_debugger_x_context();
+            dispatcher.slot_steps = steps;
+            receipt.instruction_steps = steps;
+            #[cfg(feature = "test-observability")]
+            dispatch_observation::note_instruction();
+            if let Err(error) = operation(dispatcher) {
+                // The original narrow operation owns this failure. The
+                // generic stopped path is used only for that rare escape.
+                let owner = dispatcher.cur_module.owner().dispatch_borrow();
+                let ip = dispatcher.process.ip;
+                let fcalls = dispatcher.process.fcalls;
+                let settled = dispatcher.finish_original_instruction(
+                    Err(DispatchStop::Error(error)), &owner, ip, fcalls, fcalls,
+                    0, steps, false, false, false, None,
+                );
+                return match settled {
+                    Err(error) => (Outcome::Pending, Some(NativeCanonicalRunOutput::Pending(error))),
+                    Ok(DispatchInstructionOutcome::Finished(_)) => (Outcome::Terminal, Some(NativeCanonicalRunOutput::Finished)),
+                    Ok(DispatchInstructionOutcome::Continue { .. }) => (Outcome::Handoff, None),
+                };
+            }
+            let mut ip = dispatcher.process.ip;
+            let mut fcalls = dispatcher.process.fcalls;
+            match dispatcher.finish_successful_instruction_postlude(&mut ip, &mut fcalls) {
+                Ok(_) => {
+                    dispatcher.process.ip = ip;
+                    dispatcher.process.fcalls = fcalls;
+                    receipt.reductions = fcalls;
+                    (Outcome::Continue, None)
+                }
+                Err(error) => (Outcome::Pending, Some(NativeCanonicalRunOutput::Pending(error))),
+            }
+        });
+        match result {
+            Some((status, output)) => { self.output = output; status }
+            None => Outcome::ProtocolError,
+        }
+    }
+
+    /// Transfer one canonical register using the ordinary operand owner.
+    #[doc(hidden)]
+    pub fn move_register(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, destination: Register)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        self.zero_cost_leaf(receipt, |dispatcher| {
+            let ip = dispatcher.process.ip;
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            let prepared = dispatcher.process.prepare_operand(&Operand::Register(source), destination, &owner, ip)?;
+            dispatcher.process.publish_prepared_operand(prepared, destination)?;
+            dispatcher.process.ip = ip.checked_add(1).ok_or(OperandMaterializationFailure::DestinationReservation)?;
+            Ok(())
+        })
+    }
+
+    /// Swap two canonical register values.
+    #[doc(hidden)]
+    pub fn swap_registers(&mut self, receipt: &mut NativeCanonicalRunReceipt, left: Register, right: Register)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        self.zero_cost_leaf(receipt, |dispatcher| {
+            dispatcher.process.swap_resident_register_words(left, right)?;
+            dispatcher.process.ip += 1;
+            Ok(())
+        })
+    }
+
+    /// Project a checked tuple child directly into its canonical destination.
+    #[doc(hidden)]
+    pub fn tuple_element(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, index: u32, destination: Register)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        self.zero_cost_leaf(receipt, |dispatcher| {
+            let terms = dispatcher.proc_ctx.as_deref()
+                .and_then(|context| context.term_context)
+                .ok_or(InterpError::MissingLexicalTermLender)?;
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            dispatcher.process.selected_tuple_element_projection(
+                terms, &owner, &Operand::Register(source), index as usize, destination,
+            )
+        })
+    }
+
+    /// Initialize exactly the verifier-qualified set of Y slots.
+    #[doc(hidden)]
+    pub fn init_yregs(&mut self, receipt: &mut NativeCanonicalRunReceipt, mask: u64)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        self.zero_cost_leaf(receipt, |dispatcher| {
+            let top = dispatcher.process.y_top;
+            let nil = dispatcher.process.nil_value();
+            for index in 0..u64::BITS {
+                if mask & (1u64 << index) != 0 && (index as usize) < top {
+                    dispatcher.process.y_stack[top - 1 - index as usize] = nil;
+                }
+            }
+            dispatcher.process.ip += 1;
+            Ok(())
+        })
     }
 }

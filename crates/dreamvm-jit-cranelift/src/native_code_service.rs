@@ -2727,6 +2727,9 @@ impl NativeCodeService {
                     dreamvm_native_code::NativeExecutionProduct::ScopedTransactionAbi35 => {
                         state.find_product_head(source, entry_ip, arity, product)
                     }
+                    // Canonical-run admission is wired only after its complete
+                    // producer, scoped lender and target binding are joined.
+                    dreamvm_native_code::NativeExecutionProduct::CanonicalRunAbi36 => None,
                     dreamvm_native_code::NativeExecutionProduct::LegacyOwningAbi12 => None,
                 };
                 #[cfg(not(any(
