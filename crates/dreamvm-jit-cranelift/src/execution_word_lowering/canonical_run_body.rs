@@ -171,6 +171,20 @@ pub(crate) fn lower_canonical_run(
                 continue;
             }
         }
+        if let CanonicalRunOperation::Wait { start } = source.operation {
+            let helper = builder.ins().load(I64, MemFlagsData::new(), run,
+                (offset_of!(CanonicalRunPrefix, helpers) + offset_of!(CanonicalRunHelpers, wait)) as i32);
+            let mut sig = object.make_signature();
+            sig.call_conv = CallConv::SystemV;
+            sig.params.extend([AbiParam::new(I64), AbiParam::new(I64), AbiParam::new(I32), AbiParam::new(I32)]);
+            sig.returns.push(AbiParam::new(I32));
+            let sig = builder.import_signature(sig);
+            let start = builder.ins().iconst(I32, i64::from(start));
+            let call = builder.ins().call_indirect(sig, helper, &[run, code, ordinal, start]);
+            let outcome = builder.inst_results(call)[0];
+            builder.ins().return_(&[outcome]);
+            continue;
+        }
         if source.operation == CanonicalRunOperation::Return {
             let helper = builder.ins().load(I64, MemFlagsData::new(), run,
                 (offset_of!(CanonicalRunPrefix, helpers) + offset_of!(CanonicalRunHelpers, return_restore)) as i32);
@@ -231,6 +245,10 @@ pub(crate) fn lower_canonical_run(
         }
         let selected_leaf = match source.operation {
             CanonicalRunOperation::SelectVal { source, table_coordinate } => Some((offset_of!(CanonicalRunHelpers, select_val), vec![u64::from(source), u64::from(table_coordinate)], false)),
+            CanonicalRunOperation::LoopRec { destination, fail } => Some((offset_of!(CanonicalRunHelpers, loop_rec), vec![u64::from(destination), u64::from(fail)], false)),
+            CanonicalRunOperation::LoopRecEnd { start } => Some((offset_of!(CanonicalRunHelpers, loop_rec_end), vec![u64::from(start)], false)),
+            CanonicalRunOperation::RemoveMessage => Some((offset_of!(CanonicalRunHelpers, remove_message), vec![], false)),
+            CanonicalRunOperation::Send => Some((offset_of!(CanonicalRunHelpers, send), vec![], false)),
             CanonicalRunOperation::IsEqExact { left, right, kinds } => Some((offset_of!(CanonicalRunHelpers, is_eq_exact), vec![u64::from(left), u64::from(right), u64::from(kinds)], false)),
             CanonicalRunOperation::TaggedTuple { source, arity, tag_coordinate } => Some((offset_of!(CanonicalRunHelpers, tagged_tuple), vec![u64::from(source), u64::from(arity), u64::from(tag_coordinate)], false)),
             CanonicalRunOperation::PutTuple { destination, operand_coordinate } => Some((offset_of!(CanonicalRunHelpers, put_tuple), vec![u64::from(destination), u64::from(operand_coordinate)], false)),
@@ -253,9 +271,9 @@ pub(crate) fn lower_canonical_run(
         let successor = source.successor.and_then(|next| blocks.get(next as usize).copied());
         let failure = source.failure.and_then(|next| blocks.get(next as usize).copied());
         let is_select = matches!(source.operation, CanonicalRunOperation::SelectVal { .. });
-        let branch_valid = (!matches!(source.operation, CanonicalRunOperation::TaggedTuple { .. } | CanonicalRunOperation::IsEqExact { .. }) || failure.is_some())
+        let branch_valid = (!matches!(source.operation, CanonicalRunOperation::TaggedTuple { .. } | CanonicalRunOperation::IsEqExact { .. } | CanonicalRunOperation::LoopRec { .. }) || failure.is_some())
             && (!is_select || source.select_targets.iter().all(|&(_, target)| blocks.get(target as usize).is_some()));
-        if let Some((offset, operands, mask)) = selected_leaf.filter(|_| source.debit == 0 && (successor.is_some() || is_select) && branch_valid) {
+        if let Some((offset, operands, mask)) = selected_leaf.filter(|_| (source.debit == 0 || (source.debit == 1 && matches!(source.operation, CanonicalRunOperation::Send))) && (successor.is_some() || is_select) && branch_valid) {
             let pointer_offset = offset_of!(CanonicalRunPrefix, helpers) + offset;
             let helper = builder.ins().load(I64, MemFlagsData::new(), run, pointer_offset as i32);
             let mut signature = object.make_signature();
@@ -288,7 +306,7 @@ pub(crate) fn lower_canonical_run(
                 }
                 let bad = builder.ins().iconst(I32, CanonicalRunOutcome::ProtocolError as i64);
                 builder.ins().return_(&[bad]);
-            } else if matches!(source.operation, CanonicalRunOperation::TaggedTuple { .. } | CanonicalRunOperation::IsEqExact { .. }) {
+            } else if matches!(source.operation, CanonicalRunOperation::TaggedTuple { .. } | CanonicalRunOperation::IsEqExact { .. } | CanonicalRunOperation::LoopRec { .. }) {
                 let predicate = builder.ins().load(I32, MemFlagsData::new(), run, offset_of!(CanonicalRunPrefix, predicate) as i32);
                 let pass = builder.ins().icmp_imm(IntCC::NotEqual, predicate, 0);
                 builder.ins().brif(pass, successor.expect("checked above"), &[], failure.expect("checked above"), &[]);

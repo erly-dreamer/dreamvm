@@ -18,6 +18,11 @@ pub(crate) enum CanonicalRunOperation {
     Line,
     TaggedTuple { source: u32, arity: u32, tag_coordinate: u32 },
     IsEqExact { left: u32, right: u32, kinds: u32 },
+    LoopRec { destination: u32, fail: u32 },
+    LoopRecEnd { start: u32 },
+    RemoveMessage,
+    Wait { start: u32 },
+    Send,
     PutTuple { destination: u32, operand_coordinate: u32 },
     SelectVal { source: u32, table_coordinate: u32 },
     Move { source: u32, destination: u32 },
@@ -88,6 +93,11 @@ pub(crate) fn canonical_run_sources(
             match instruction {
                 Instruction::Label { .. } => Some(CanonicalRunOperation::Label),
                 Instruction::Line { .. } => Some(CanonicalRunOperation::Line),
+                Instruction::LoopRec { fail, dst } => Some(CanonicalRunOperation::LoopRec { destination: register(*dst), fail: fail.0 }),
+                Instruction::LoopRecEnd { start } => Some(CanonicalRunOperation::LoopRecEnd { start: start.0 }),
+                Instruction::RemoveMessage => Some(CanonicalRunOperation::RemoveMessage),
+                Instruction::Wait { start } => Some(CanonicalRunOperation::Wait { start: start.0 }),
+                Instruction::Send => Some(CanonicalRunOperation::Send),
                 Instruction::IsEqExact { a, b, .. } => {
                     let (left, left_literal) = register_operand(a).map_or((ip, true), |value| (value, false));
                     let (right, right_literal) = register_operand(b).map_or((ip, true), |value| (value, false));
@@ -143,7 +153,8 @@ pub(crate) fn canonical_run_sources(
             plan.scalar_interval(&binding, ordinal).map(|interval| interval.successors().0)
         } else {
             plan.successors(ordinal)
-                .find(|edge| matches!(edge.action.kind, ControlFlowEdgeKind::FallThrough | ControlFlowEdgeKind::CallReturn { .. }))
+                .find(|edge| matches!(edge.action.kind, ControlFlowEdgeKind::FallThrough | ControlFlowEdgeKind::CallReturn { .. } | ControlFlowEdgeKind::Resume { kind: dreamvm_ir::ResumeKind::RuntimeCompletion })
+                    || (matches!(operation, CanonicalRunOperation::LoopRecEnd { .. }) && matches!(edge.action.kind, ControlFlowEdgeKind::Jump)))
                 .and_then(|edge| edge.ordinal)
         };
         let failure = plan.successors(ordinal)
@@ -230,6 +241,11 @@ pub(crate) fn source_fingerprint(
                 }
                 (20, words)
             }
+            CanonicalRunOperation::LoopRec { destination, fail } => (25, vec![destination.into(), fail.into()]),
+            CanonicalRunOperation::LoopRecEnd { start } => (26, vec![start.into()]),
+            CanonicalRunOperation::RemoveMessage => (27, vec![]),
+            CanonicalRunOperation::Wait { start } => (28, vec![start.into()]),
+            CanonicalRunOperation::Send => (29, vec![]),
             CanonicalRunOperation::IsEqExact { left, right, kinds } => (24, vec![left.into(), right.into(), kinds.into()]),
             CanonicalRunOperation::LocalTail { label, arity, entry } => (23, vec![label.into(), arity.into(), entry.into()]),
             CanonicalRunOperation::Return => (21, vec![]),

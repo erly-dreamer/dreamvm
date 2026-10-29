@@ -37,6 +37,11 @@ fn helper_offsets(operation: CanonicalRunOperation) -> &'static [usize] {
     match operation {
         CanonicalRunOperation::Label => &[offset_of!(CanonicalRunHelpers, label)],
         CanonicalRunOperation::Line => &[offset_of!(CanonicalRunHelpers, line)],
+        CanonicalRunOperation::LoopRec { .. } => &[offset_of!(CanonicalRunHelpers, loop_rec)],
+        CanonicalRunOperation::LoopRecEnd { .. } => &[offset_of!(CanonicalRunHelpers, loop_rec_end)],
+        CanonicalRunOperation::RemoveMessage => &[offset_of!(CanonicalRunHelpers, remove_message)],
+        CanonicalRunOperation::Wait { .. } => &[offset_of!(CanonicalRunHelpers, wait)],
+        CanonicalRunOperation::Send => &[offset_of!(CanonicalRunHelpers, send)],
         CanonicalRunOperation::IsEqExact { .. } => &[offset_of!(CanonicalRunHelpers, is_eq_exact)],
         CanonicalRunOperation::TaggedTuple { .. } => &[offset_of!(CanonicalRunHelpers, tagged_tuple)],
         CanonicalRunOperation::PutTuple { .. } => &[offset_of!(CanonicalRunHelpers, put_tuple)],
@@ -66,7 +71,9 @@ fn helper_offsets(operation: CanonicalRunOperation) -> &'static [usize] {
 fn helper_operands(operation: CanonicalRunOperation, offset: usize) -> Option<Vec<(u64, cranelift_codegen::ir::Type)>> {
     use CanonicalRunOperation as O;
     let words = match operation {
-        O::Label | O::Line | O::Return => vec![],
+        O::Label | O::Line | O::Return | O::RemoveMessage | O::Send => vec![],
+        O::LoopRec { destination, fail } => vec![destination, fail],
+        O::LoopRecEnd { start } | O::Wait { start } => vec![start],
         O::IsEqExact { left, right, kinds } => vec![left, right, kinds],
         O::TaggedTuple { source, arity, tag_coordinate } => vec![source, arity, tag_coordinate],
         O::PutTuple { destination, operand_coordinate } => vec![destination, operand_coordinate],
@@ -295,7 +302,7 @@ pub(crate) fn audit_helper_outcomes(function: &Function, sources: &[CanonicalRun
         if args.len() < 4 { return false; }
         let Some(ordinal) = constant(function, args[3]).and_then(|n| usize::try_from(n).ok()) else { continue; };
         let Some(source) = sources.get(ordinal) else { return false; };
-        if matches!(source.operation, CanonicalRunOperation::LocalCall { .. } | CanonicalRunOperation::ExternalCall { .. } | CanonicalRunOperation::FunCall { .. } | CanonicalRunOperation::LocalTail { .. } | CanonicalRunOperation::Return) { continue; }
+        if matches!(source.operation, CanonicalRunOperation::LocalCall { .. } | CanonicalRunOperation::ExternalCall { .. } | CanonicalRunOperation::FunCall { .. } | CanonicalRunOperation::LocalTail { .. } | CanonicalRunOperation::Return | CanonicalRunOperation::Wait { .. }) { continue; }
         if matches!(source.operation, CanonicalRunOperation::Scalar { .. })
             && load_from(function, args[0], run, offset_of!(CanonicalRunPrefix, helpers) + offset_of!(CanonicalRunHelpers, scalar_prepare)) { continue; }
         let Some(block) = function.layout.inst_block(call) else { return false; };
@@ -311,7 +318,7 @@ pub(crate) fn audit_helper_outcomes(function: &Function, sources: &[CanonicalRun
         }
         if matches!(source.operation, CanonicalRunOperation::Scalar { .. }) {
             if !source.successor.is_some_and(|next| starts_source(function, success, run, next)) { return false; }
-        } else if matches!(source.operation, CanonicalRunOperation::TaggedTuple { .. } | CanonicalRunOperation::IsEqExact { .. }) {
+        } else if matches!(source.operation, CanonicalRunOperation::TaggedTuple { .. } | CanonicalRunOperation::IsEqExact { .. } | CanonicalRunOperation::LoopRec { .. }) {
             let Some(last) = function.layout.last_inst(success) else { return false; };
             let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[last] else { return false; };
             let ValueDef::Result(compare_inst, _) = function.dfg.value_def(function.dfg.resolve_aliases(arg)) else { return false; };
@@ -697,16 +704,18 @@ pub(crate) fn audit_closed_control(function: &Function, sources: &[CanonicalRunS
         let args = function.dfg.inst_args(calls[0]);
         if args.len() < 4 || constant(function, args[3]) != Some(index as u64) { return false; }
         match source.operation {
-            CanonicalRunOperation::Return => {
+            CanonicalRunOperation::Return | CanonicalRunOperation::Wait { .. } => {
                 let Some(&result) = function.dfg.inst_results(calls[0]).first() else { return false; };
-                if source.debit != 1 || !return_value(function, block, result) { return false; }
+                let expected_debit = u32::from(matches!(source.operation, CanonicalRunOperation::Return));
+                if source.debit != expected_debit || !return_value(function, block, result) { return false; }
             }
             CanonicalRunOperation::LocalCall { .. } | CanonicalRunOperation::ExternalCall { .. } | CanonicalRunOperation::FunCall { .. } | CanonicalRunOperation::LocalTail { .. } => {
                 if source.debit != 1 || function.dfg.insts[last].opcode() != Opcode::Brif { return false; }
             }
             CanonicalRunOperation::BeforeSource => return false,
             _ => {
-                if source.debit != 0 || function.dfg.insts[last].opcode() != Opcode::Brif { return false; }
+                let expected_debit = u32::from(matches!(source.operation, CanonicalRunOperation::Send));
+                if source.debit != expected_debit || function.dfg.insts[last].opcode() != Opcode::Brif { return false; }
             }
         }
     }
