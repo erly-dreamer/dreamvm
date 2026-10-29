@@ -39,8 +39,8 @@ These are same-child marginal PSS, not type attribution or native/Fiber density.
 The active wide-query repeat costs about 0.9% CPU while using fewer instructions;
 the density and active cost trade is accepted subject to integration checks.
 Original ring and ETF CPU ranges improve; gen_server ranges overlap with larger
-A/A drift. Gate and workspace tests are pending. Historical recovery remains
-open.
+A/A drift. All integrated gate stages pass; workspace nextest is running.
+Historical recovery remains open.
 
 ## Earlier focused comparison
 

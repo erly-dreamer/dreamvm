@@ -105,7 +105,7 @@ The current cold map-holder candidate admits complete query and update holders
 at their existing fallible boundaries, retaining exact roots and typed transfer
 storage. Its [density and active-operation comparison](../perf/runs/cold-map-holders-2026-10-29.md)
 shows lower parked BEAM PSS and a repeated small wide-query CPU cost. The trade
-is accepted subject to the integrated gate and workspace tests. Native and
+is accepted subject to workspace tests; the integrated gate passes. Native and
 Fiber density and wider lifecycle qualification remain open.
 
 Continue moving other large infrequent holders out of idle processes at their

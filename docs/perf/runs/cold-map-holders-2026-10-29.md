@@ -13,7 +13,10 @@ trade-off and integrated acceptance remain under review.
 | Candidate | `0c31268cd6` | `ed17958ee71d9dd1f1d7c28da9ee3844fcb6df090de279484b187f96127664b0` |
 
 The parent runtime is identical to the current parent at `c07b010cc1`. Both
-CLI products are ordinary default release builds. The complete query and
+CLI products use Rust 1.95.0 and erly
+`28b5acf58fdad2925a9443cb035a42e8a4ac2ecb`, built with
+`cargo build --release --locked -p dreamvm-cli --bin dreamvm` and default
+features, without observer or profiling overrides. The complete query and
 update holders retain their existing root, transfer and retirement semantics;
 their boxes are admitted fallibly at the actual operation. The `maps:take`
 transition reserves its update holder before withdrawing the query holder.
@@ -179,6 +182,6 @@ literal release and Minor/Full collection, and checks identity in the receiver.
 This qualifies that scenario, not every shared HAMT interior or backing policy.
 
 The density and active-operation trade is accepted for this candidate subject
-to the integrated gate and workspace tests, which are pending. Native and Fiber population density,
-full preflight, wider resource and lifecycle qualification, and original
-pre-C1/C3 performance recovery remain open.
+to workspace nextest, which is running. All integrated gate stages pass. Native
+and Fiber population density, full preflight, wider resource and lifecycle
+qualification, and original pre-C1/C3 performance recovery remain open.
