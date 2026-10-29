@@ -7,6 +7,26 @@ use dreamvm_ir::Register;
 use dreamvm_native_code::CanonicalRunOutcome as Outcome;
 use std::sync::atomic::Ordering;
 
+#[derive(Clone, Copy)]
+struct WaitingCaller {
+    slot: usize,
+    successor: u32,
+    ip: usize,
+    frame_depth: usize,
+}
+
+/// Invocation-local text custody and the unique canonical Dispatcher loan.
+/// Waiting records carry only machine-control scalars; BEAM frames and terms
+/// remain owned by the process.
+pub(crate) struct CanonicalRunContext<'invoke, 'scope, 'dispatch, 'ctx, 'heap> {
+    scope: NativeCanonicalRunScope<'scope, 'dispatch, 'ctx, 'heap>,
+    service: &'invoke crate::native_code_service::NativeCodeService,
+    slots: &'invoke mut crate::native_code_service::CanonicalCodeSlots,
+    active_slot: usize,
+    waiting: [Option<WaitingCaller>; crate::native_code_service::CanonicalCodeSlots::CAPACITY],
+    depth: usize,
+}
+
 fn register(wire: u32) -> Option<Register> {
     let index = u16::try_from(wire & 0x7fff_ffff).ok()?;
     Some(if wire & 0x8000_0000 == 0 { Register::X(index) } else { Register::Y(index) })
@@ -20,7 +40,7 @@ fn with_leaf(
     run: *mut CanonicalRunPrefix,
     code: *const CanonicalCodePrefix,
     ordinal: u32,
-    operation: impl FnOnce(&mut NativeCanonicalRunScope<'_, '_, '_, '_>, &mut NativeCanonicalRunReceipt, &mut CanonicalRunPrefix) -> Outcome,
+    operation: impl FnOnce(&mut CanonicalRunContext<'_, '_, '_, '_, '_>, &mut NativeCanonicalRunReceipt, &mut CanonicalRunPrefix) -> Outcome,
 ) -> u32 {
     if run.is_null() || code.is_null() { return Outcome::ProtocolError as u32; }
     // SAFETY: The producer and independent completed-object verification
@@ -34,7 +54,7 @@ fn with_leaf(
     // SAFETY: The invocation owns these observer references and the scope for
     // the whole lexical call; generated code cannot alter their provenance.
     let (scope, epoch, trace, debugger) = unsafe {
-        (&mut *(run.scope as *mut NativeCanonicalRunScope<'_, '_, '_, '_>),
+        (&mut *(run.scope as *mut CanonicalRunContext<'_, '_, '_, '_, '_>),
          &*run.code_epoch, &*run.trace_generation, &*run.debugger_attached)
     };
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -46,7 +66,7 @@ fn with_leaf(
         };
         // Generated pure control may have advanced since the last helper.
         // Publish that verified unpaid position before observing an interrupt.
-        if !scope.publish_before_source(receipt) { return Outcome::ProtocolError; }
+        if !scope.scope.publish_before_source(receipt) { return Outcome::ProtocolError; }
         if epoch.load(Ordering::Acquire) != run.expected_epoch
             || trace.load(Ordering::Acquire) != run.expected_trace_generation
             || debugger.load(Ordering::Acquire)
@@ -57,7 +77,7 @@ fn with_leaf(
         run.paid_phase = receipt.paid_phase;
         run.reductions = receipt.reductions;
         run.instruction_steps = receipt.instruction_steps;
-        if let Some((reductions, steps, preemptible, pressure, cap)) = scope.slot_observations() {
+        if let Some((reductions, steps, preemptible, pressure, cap)) = scope.scope.slot_observations() {
             run.reductions = reductions;
             run.instruction_steps = steps;
             run.preemptible = u32::from(preemptible);
@@ -68,7 +88,7 @@ fn with_leaf(
     }));
     match outcome {
         Ok(status) => status as u32,
-        Err(payload) => match scope.retain_framework_panic(payload) {
+        Err(payload) => match scope.scope.retain_framework_panic(payload) {
             Ok(()) => Outcome::Panicked as u32,
             Err(_payload) => std::process::abort(),
         },
@@ -76,36 +96,36 @@ fn with_leaf(
 }
 
 pub(super) extern "C" fn label(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32) -> u32 {
-    with_leaf(run, code, source, |scope, receipt, _run| scope.label(receipt))
+    with_leaf(run, code, source, |scope, receipt, _run| scope.scope.label(receipt))
 }
 
 pub(super) extern "C" fn line(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32) -> u32 {
-    with_leaf(run, code, source, |scope, receipt, _run| scope.line(receipt))
+    with_leaf(run, code, source, |scope, receipt, _run| scope.scope.line(receipt))
 }
 
 pub(super) extern "C" fn move_value(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, from: u32, to: u32) -> u32 {
     let (Some(from), Some(to)) = (register(from), register(to)) else { return Outcome::ProtocolError as u32 };
-    with_leaf(run, code, source, |scope, receipt, _run| scope.move_register(receipt, from, to))
+    with_leaf(run, code, source, |scope, receipt, _run| scope.scope.move_register(receipt, from, to))
 }
 
 pub(super) extern "C" fn swap(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, left: u32, right: u32) -> u32 {
     let (Some(left), Some(right)) = (register(left), register(right)) else { return Outcome::ProtocolError as u32 };
-    with_leaf(run, code, source, |scope, receipt, _run| scope.swap_registers(receipt, left, right))
+    with_leaf(run, code, source, |scope, receipt, _run| scope.scope.swap_registers(receipt, left, right))
 }
 
 pub(super) extern "C" fn tuple_element(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, from: u32, index: u32, to: u32) -> u32 {
     let (Some(from), Some(to)) = (register(from), register(to)) else { return Outcome::ProtocolError as u32 };
-    with_leaf(run, code, source, |scope, receipt, _run| scope.tuple_element(receipt, from, index, to))
+    with_leaf(run, code, source, |scope, receipt, _run| scope.scope.tuple_element(receipt, from, index, to))
 }
 
 pub(super) extern "C" fn init_yregs(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, mask: u64) -> u32 {
-    with_leaf(run, code, source, |scope, receipt, _run| scope.init_yregs(receipt, mask))
+    with_leaf(run, code, source, |scope, receipt, _run| scope.scope.init_yregs(receipt, mask))
 }
 
 
 pub(super) extern "C" fn get_list(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, from: u32, head: u32, tail: u32) -> u32 {
     let (Some(from), Some(head), Some(tail)) = (register(from), register(head), register(tail)) else { return Outcome::ProtocolError as u32 };
-    with_leaf(run, code, source, |scope, receipt, _run| scope.get_list(receipt, from, head, tail))
+    with_leaf(run, code, source, |scope, receipt, _run| scope.scope.get_list(receipt, from, head, tail))
 }
 
 pub(super) extern "C" fn put_list(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, head: u32, tail: u32, destination: u32, kinds: u32) -> u32 {
@@ -114,60 +134,145 @@ pub(super) extern "C" fn put_list(run: *mut CanonicalRunPrefix, code: *const Can
     let (Some(head_reg), Some(tail_reg), Some(destination)) = (decode(head, 1), decode(tail, 2), register(destination)) else { return Outcome::ProtocolError as u32 };
     with_leaf(run, code, source, |scope, receipt, _run| {
         if kinds == 0 {
-            scope.put_list_registers(receipt, head_reg.expect("register kind"), tail_reg.expect("register kind"), destination)
+            scope.scope.put_list_registers(receipt, head_reg.expect("register kind"), tail_reg.expect("register kind"), destination)
         } else if (kinds & 1 != 0 && head != receipt.source_ip) || (kinds & 2 != 0 && tail != receipt.source_ip) {
             Outcome::ProtocolError
         } else {
             let coordinate = receipt.source_ip;
-            scope.put_list_bound(receipt, head_reg, tail_reg, destination, coordinate)
+            scope.scope.put_list_bound(receipt, head_reg, tail_reg, destination, coordinate)
         }
     })
 }
 
 pub(super) extern "C" fn put_tuple(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, destination: u32, coordinate: u32) -> u32 {
     let Some(destination) = register(destination) else { return Outcome::ProtocolError as u32 };
-    with_leaf(run, code, source, |scope, receipt, _run| scope.put_tuple(receipt, destination, coordinate))
+    with_leaf(run, code, source, |scope, receipt, _run| scope.scope.put_tuple(receipt, destination, coordinate))
 }
 
 pub(super) extern "C" fn scalar_prepare(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, left: u32, right: u32, kinds: u32) -> u32 {
     if kinds & !3 != 0 { return Outcome::ProtocolError as u32; }
     let decode = |value, bit| if kinds & bit == 0 { register(value).map(Some) } else { Some(None) };
     let (Some(left), Some(right)) = (decode(left, 1), decode(right, 2)) else { return Outcome::ProtocolError as u32 };
-    with_leaf(run, code, source, |scope, receipt, run| scope.prepare_small_inputs(receipt, [left, right], &mut run.scalar_inputs))
+    with_leaf(run, code, source, |scope, receipt, run| scope.scope.prepare_small_inputs(receipt, [left, right], &mut run.scalar_inputs))
 }
 
 pub(super) extern "C" fn scalar_publish(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, destination: u32, live: u32) -> u32 {
     let Some(destination) = register(destination) else { return Outcome::ProtocolError as u32 };
     with_leaf(run, code, source, |scope, receipt, run| {
-        scope.publish_small_result(receipt, destination, (live != u32::MAX).then_some(live), run.scalar_result)
+        scope.scope.publish_small_result(receipt, destination, (live != u32::MAX).then_some(live), run.scalar_result)
     })
 }
 
 pub(super) extern "C" fn allocate(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, slots: u32, live: u32) -> u32 {
     let (Ok(slots), Ok(live)) = (u16::try_from(slots), u16::try_from(live)) else { return Outcome::ProtocolError as u32 };
-    with_leaf(run, code, source, |scope, receipt, _run| scope.allocate_frame(receipt, slots, live))
+    with_leaf(run, code, source, |scope, receipt, _run| scope.scope.allocate_frame(receipt, slots, live))
 }
 
 pub(super) extern "C" fn allocate_heap(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, slots: u32, words: u32, live: u32) -> u32 {
     let (Ok(slots), Ok(live)) = (u16::try_from(slots), u16::try_from(live)) else { return Outcome::ProtocolError as u32 };
-    with_leaf(run, code, source, |scope, receipt, _run| scope.allocate_heap_frame(receipt, slots, words, live))
+    with_leaf(run, code, source, |scope, receipt, _run| scope.scope.allocate_heap_frame(receipt, slots, words, live))
 }
 
 pub(super) extern "C" fn test_heap(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, words: u32, live: u32) -> u32 {
-    with_leaf(run, code, source, |scope, receipt, _run| scope.test_heap(receipt, words, live))
+    with_leaf(run, code, source, |scope, receipt, _run| scope.scope.test_heap(receipt, words, live))
 }
 
 pub(super) extern "C" fn deallocate(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, slots: u32) -> u32 {
     let Ok(slots) = u16::try_from(slots) else { return Outcome::ProtocolError as u32 };
-    with_leaf(run, code, source, |scope, receipt, _run| scope.deallocate_frame(receipt, slots))
+    with_leaf(run, code, source, |scope, receipt, _run| scope.scope.deallocate_frame(receipt, slots))
 }
 
 pub(super) extern "C" fn try_begin(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, y: u32, handler: u32) -> u32 {
     let Ok(y) = u16::try_from(y) else { return Outcome::ProtocolError as u32 };
-    with_leaf(run, code, source, |scope, receipt, _run| scope.try_begin(receipt, y, handler))
+    with_leaf(run, code, source, |scope, receipt, _run| scope.scope.try_begin(receipt, y, handler))
 }
 
 pub(super) extern "C" fn try_end(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, y: u32) -> u32 {
     let Ok(y) = u16::try_from(y) else { return Outcome::ProtocolError as u32 };
-    with_leaf(run, code, source, |scope, receipt, _run| scope.try_end(receipt, y))
+    with_leaf(run, code, source, |scope, receipt, _run| scope.scope.try_end(receipt, y))
+}
+
+fn prepare_local_call(
+    context: &mut CanonicalRunContext<'_, '_, '_, '_, '_>,
+    receipt: &mut NativeCanonicalRunReceipt,
+    run: &mut CanonicalRunPrefix,
+    label: u32,
+    arity: u32,
+    tail: bool,
+) -> Outcome {
+    if !tail && (context.depth == context.waiting.len() || !context.slots.has_capacity()) {
+        return Outcome::BeforeSource;
+    }
+    let continuation = if tail { None } else {
+        let Some(value) = context.slots.continuation(context.active_slot, receipt.source_ordinal) else {
+            return Outcome::BeforeSource;
+        };
+        Some(value)
+    };
+    let active_slot = context.active_slot;
+    let service = context.service;
+    let slots = &mut *context.slots;
+    let target = context.scope.with_local_call_target(*receipt, label, arity,
+        |callable, server, _bifs, ip, arity, frame_depth| {
+            if tail && let Some(target) = slots.entry_target(active_slot, callable, ip) {
+                return Some((target, active_slot, ip, frame_depth));
+            }
+            if !slots.has_capacity() { return None; }
+            let binding = service.bind_ready_canonical_run(server, callable, ip, arity)?;
+            let index = slots.used();
+            match slots.insert(binding, callable, ip) {
+                Ok(target) => Some((target, index, ip, frame_depth)),
+                Err(binding) => {
+                    // Capacity was checked with the same unique slot borrow.
+                    // An impossible failure must not drop a lease under the lender.
+                    if let Err(_binding) = slots.retain_refused(binding) { std::process::abort(); }
+                    None
+                }
+            }
+        }).flatten();
+    let Some((target, slot, target_ip, frame_depth)) = target else { return Outcome::BeforeSource; };
+    let status = context.scope.commit_local_call(receipt, label, arity, target_ip, tail);
+    if status != Outcome::CallReady { return status; }
+    run.target = target;
+    if tail {
+        // A different target has already committed, so the canonical child
+        // continues after all machine frames leave.
+        if slot != active_slot { return Outcome::Handoff; }
+    } else {
+        let Some(frame_depth) = frame_depth.checked_add(1) else { return Outcome::Handoff; };
+        let (successor, ip) = continuation.expect("non-tail call retained its continuation");
+        context.waiting[context.depth] = Some(WaitingCaller { slot: active_slot, successor, ip, frame_depth });
+        context.depth += 1;
+        context.active_slot = slot;
+        run.active_code = target.code;
+    }
+    Outcome::CallReady
+}
+
+pub(super) extern "C" fn local_call_prepare(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, label: u32, arity: u32) -> u32 {
+    with_leaf(run, code, source, |context, receipt, run| prepare_local_call(context, receipt, run, label, arity, false))
+}
+
+pub(super) extern "C" fn local_tail_prepare(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, label: u32, arity: u32) -> u32 {
+    with_leaf(run, code, source, |context, receipt, run| prepare_local_call(context, receipt, run, label, arity, true))
+}
+
+pub(super) extern "C" fn return_restore(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32) -> u32 {
+    with_leaf(run, code, source, |context, receipt, run| {
+        let Some(index) = context.depth.checked_sub(1) else { return Outcome::BeforeSource; };
+        let Some(waiting) = context.waiting[index] else { return Outcome::ProtocolError; };
+        let Some(binding) = context.slots.binding(waiting.slot) else { return Outcome::ProtocolError; };
+        let status = context.scope.restore_call_return(receipt, waiting.ip, waiting.frame_depth,
+            |callable| binding.matches_activation(callable));
+        if status != Outcome::ReturnRestored { return status; }
+        let Some(parent) = context.slots.target(waiting.slot, waiting.successor) else { return Outcome::Handoff; };
+        context.waiting[index] = None;
+        context.depth = index;
+        context.active_slot = waiting.slot;
+        run.active_code = parent.code;
+        receipt.source_ordinal = waiting.successor;
+        let Ok(ip) = u32::try_from(waiting.ip) else { return Outcome::Handoff; };
+        receipt.source_ip = ip;
+        Outcome::ReturnRestored
+    })
 }

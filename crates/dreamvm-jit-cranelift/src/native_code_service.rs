@@ -809,6 +809,34 @@ impl CanonicalCodeSlots {
         self.slots.get(index)?.binding.as_ref()
     }
 
+    pub(crate) fn continuation(&self, index: usize, call_ordinal: u32) -> Option<(u32, usize)> {
+        let artifact = self.binding(index)?.binding.artifact.as_ref()?;
+        let (plan, sources) = artifact.canonical_run_packet()?;
+        let successor = sources.get(call_ordinal as usize)?.successor?;
+        let ip = plan.sites().get(successor as usize)?.source.offset.index();
+        Some((successor, ip))
+    }
+
+    pub(crate) fn entry_target(&self, index: usize, callable: &dreamvm_code_server::CallableGenerationLease, ip: usize) -> Option<crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView> {
+        let binding = self.binding(index)?;
+        if !binding.matches_activation(callable) { return None; }
+        let artifact = binding.binding.artifact.as_ref()?;
+        let (plan, _) = artifact.canonical_run_packet()?;
+        let ordinal = plan.entry();
+        if plan.sites().get(ordinal as usize)?.source.offset.index() != ip { return None; }
+        self.target(index, ordinal)
+    }
+
+    pub(crate) fn target(&self, index: usize, ordinal: u32) -> Option<crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView> {
+        let slot = self.slots.get(index)?;
+        let artifact = slot.binding.as_ref()?.binding.artifact.as_ref()?;
+        let (plan, _) = artifact.canonical_run_packet()?;
+        if plan.sites().get(ordinal as usize).is_none() { return None; }
+        Some(crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView {
+            entry: artifact.canonical_run_entry()?.as_ptr(), code: &slot.prefix, ordinal,
+        })
+    }
+
     pub(crate) fn insert(
         &mut self, binding: CodeBindingLease,
         callable: &dreamvm_code_server::CallableGenerationLease, entry_ip: usize,
