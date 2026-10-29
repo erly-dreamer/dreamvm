@@ -36,6 +36,8 @@
 %%     holding floats, bignums, references and lists). Each worker constructs
 %%     its own payload from its population ordinal, performs a full GC and
 %%     answers a payload hash probe before its final waiting-status check.
+%%     Mode=map_work runs Flat and HAMT updates and queries, then drops the
+%%     maps, collects and parks with only a verified scalar digest.
 %%
 %% N >= 0; HoldMs >= 0.  N=0 provides the baseline (VM floor with no
 %% idle workers).
@@ -72,7 +74,7 @@ run_chunked(Target, ChunkSize, ControlPath, HoldMs)
 
 run_chunked(Target, ChunkSize, ControlPath, HoldMs, Mode)
   when Target >= 0, ChunkSize > 0, is_list(ControlPath), HoldMs >= 0,
-       (Mode =:= floats orelse Mode =:= mixed) ->
+       (Mode =:= floats orelse Mode =:= mixed orelse Mode =:= map_work) ->
     emit_progress(Target, 0),
     {ok, Control} = prim_file:open(ControlPath, [read, raw, binary]),
     emit_progress(Target, 0),
@@ -179,14 +181,25 @@ spawn_payload_ready(N, Mode, Seed) when N > 0 ->
     receive dreamvm_process_density_worker_ready -> ok end,
     ok = wait_until_waiting(Pid, 2000),
     Pid ! {probe, self()},
-    ExpectedLength = case Mode of floats -> 256; mixed -> 64 end,
-    receive
-        {dreamvm_process_density_payload, Pid, ExpectedLength, Digest}
-          when is_integer(Digest), Digest >= 0 -> ok
+    case Mode of
+        map_work ->
+            ExpectedDigest = 4 * Seed + 484,
+            receive
+                {dreamvm_process_density_payload, Pid, 0, ExpectedDigest} -> ok
+            end;
+        _ ->
+            ExpectedLength = case Mode of floats -> 256; mixed -> 64 end,
+            receive
+                {dreamvm_process_density_payload, Pid, ExpectedLength, Digest}
+                  when is_integer(Digest), Digest >= 0 -> ok
+            end
     end,
     ok = wait_until_waiting(Pid, 2000),
     spawn_payload_ready(N - 1, Mode, Seed + 1).
 
+payload_worker(Parent, map_work, Seed) ->
+    Digest = map_work(Seed),
+    map_work_park_start(Parent, Digest);
 payload_worker(Parent, Mode, Seed) ->
     Payload = case Mode of
         floats -> float_payload(256, Seed, []);
@@ -216,4 +229,44 @@ payload_park(Payload) ->
                     length(Payload), erlang:phash2(Payload)},
             true = erlang:garbage_collect(),
             payload_park(Payload)
+    end.
+
+%% Runtime tuple keys force the ordinary map operation path. Each shape
+%% performs update, query and take before returning only a scalar.
+map_work(Seed) ->
+    map_work_shape(Seed, 3) + map_work_shape(Seed, 40).
+
+map_work_shape(Seed, Size) ->
+    Map = map_work_build(Seed, Size, #{}),
+    Key = {Seed, 2},
+    LastKey = {Seed, Size},
+    UpdatedValue = Seed + 200,
+    Updated = maps:put(Key, UpdatedValue, Map),
+    {ok, UpdatedValue} = maps:find(Key, Updated),
+    {ok, LastValue} = maps:find(LastKey, Updated),
+    {UpdatedValue, Remaining} = maps:take(Key, Updated),
+    error = maps:find(Key, Remaining),
+    RemainingSize = map_size(Remaining),
+    true = RemainingSize =:= Size - 1,
+    true = LastValue =:= Seed + Size,
+    UpdatedValue + LastValue + RemainingSize.
+
+map_work_build(_Seed, 0, Map) ->
+    Map;
+map_work_build(Seed, N, Map) ->
+    map_work_build(Seed, N - 1, maps:put({Seed, N}, Seed + N, Map)).
+
+%% This call receives no map roots. Full collection happens before readiness
+%% and again after the scalar probe, before the final waiting-status check.
+map_work_park_start(Parent, Digest) ->
+    true = erlang:garbage_collect(),
+    Parent ! dreamvm_process_density_worker_ready,
+    map_work_park(Digest).
+
+map_work_park(Digest) ->
+    receive
+        {probe, From} ->
+            From ! {dreamvm_process_density_payload, self(), 0, Digest},
+            true = erlang:garbage_collect(),
+            map_work_park(Digest)
     end.

@@ -229,7 +229,8 @@ class PerfProcessDensityTest(unittest.TestCase):
             empty["otp"][-1].endswith("spawn_idle:run_chunked(10,4,[99],20),halt().")
         )
         self.assertEqual(HARNESS.arguments([]).payload, "empty")
-        for mode in ("floats", "mixed"):
+        self.assertEqual(HARNESS.PAYLOAD_ENTRY_COUNTS["map_work"], 0)
+        for mode in ("floats", "mixed", "map_work"):
             with self.subTest(mode=mode):
                 commands = HARNESS.subject_commands(*inputs, payload_mode=mode)
                 self.assertEqual(

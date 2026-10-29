@@ -31,7 +31,7 @@ MARKER = re.compile(
     rb"([0-9]+),([0-9]+)\}$"
 )
 METRICS = ("pss_kib", "rss_kib", "private_kib", "anonymous_kib", "hwm_kib")
-PAYLOAD_ENTRY_COUNTS = {"empty": 0, "floats": 256, "mixed": 64}
+PAYLOAD_ENTRY_COUNTS = {"empty": 0, "floats": 256, "mixed": 64, "map_work": 0}
 STATUS_REQUIRED_FIELDS = ("VmRSS", "VmHWM", "RssAnon")
 STATUS_OPTIONAL_FIELDS = (
     "VmPeak",
@@ -1892,7 +1892,7 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--payload",
         choices=tuple(PAYLOAD_ENTRY_COUNTS),
         default="empty",
-        help="retained worker payload: empty, 256 floats, or 64 mixed tuples",
+        help="worker mode: empty, 256 floats, 64 mixed tuples, or map_work then park",
     )
     parser.add_argument("--repetitions", type=positive_integer, default=3)
     parser.add_argument(
