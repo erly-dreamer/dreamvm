@@ -150,7 +150,7 @@ pub(crate) fn lower_canonical_run(
                 let arity = builder.ins().iconst(I32, i64::from(arity));
                 let prepare = builder.ins().call_indirect(sig, helper, &[run, code, ordinal, label, arity]);
                 let outcome = builder.inst_results(prepare)[0];
-                let ready = builder.ins().icmp_imm(IntCC::Equal, outcome, CanonicalRunOutcome::CallReady as i64);
+                let ready = builder.ins().icmp_imm(IntCC::Equal, outcome, CanonicalRunOutcome::TailReady as i64);
                 let target_check = builder.create_block();
                 let escaped = builder.create_block();
                 builder.ins().brif(ready, target_check, &[], escaped, &[]);
@@ -166,10 +166,25 @@ pub(crate) fn lower_canonical_run(
                 let handoff = builder.create_block();
                 builder.ins().brif(same_target, next, &[], handoff, &[]);
                 builder.switch_to_block(handoff);
-                let handoff_status = builder.ins().iconst(I32, CanonicalRunOutcome::Handoff as i64);
-                builder.ins().return_(&[handoff_status]);
+                let tail_ready = builder.ins().iconst(I32, CanonicalRunOutcome::TailReady as i64);
+                builder.ins().return_(&[tail_ready]);
                 continue;
             }
+        }
+        if let CanonicalRunOperation::CrossTail { label, arity } = source.operation {
+            let helper = builder.ins().load(I64, MemFlagsData::new(), run,
+                (offset_of!(CanonicalRunPrefix, helpers) + offset_of!(CanonicalRunHelpers, local_tail_prepare)) as i32);
+            let mut sig = object.make_signature();
+            sig.call_conv = CallConv::SystemV;
+            sig.params.extend([AbiParam::new(I64), AbiParam::new(I64), AbiParam::new(I32), AbiParam::new(I32), AbiParam::new(I32)]);
+            sig.returns.push(AbiParam::new(I32));
+            let sig = builder.import_signature(sig);
+            let label = builder.ins().iconst(I32, i64::from(label));
+            let arity = builder.ins().iconst(I32, i64::from(arity));
+            let call = builder.ins().call_indirect(sig, helper, &[run, code, ordinal, label, arity]);
+            let outcome = builder.inst_results(call)[0];
+            builder.ins().return_(&[outcome]);
+            continue;
         }
         if let CanonicalRunOperation::Wait { start } = source.operation {
             let helper = builder.ins().load(I64, MemFlagsData::new(), run,
@@ -236,8 +251,12 @@ pub(crate) fn lower_canonical_run(
                 let child = builder.ins().call_indirect(sig, entry, &[run, child_code, child_ordinal]);
                 let outcome = builder.inst_results(child)[0];
                 let restored = builder.ins().icmp_imm(IntCC::Equal, outcome, CanonicalRunOutcome::ReturnRestored as i64);
+                let tail_check = builder.create_block();
+                builder.ins().brif(restored, next, &[], tail_check, &[]);
+                builder.switch_to_block(tail_check);
+                let tail_ready = builder.ins().icmp_imm(IntCC::Equal, outcome, CanonicalRunOutcome::TailReady as i64);
                 let child_escape = builder.create_block();
-                builder.ins().brif(restored, next, &[], child_escape, &[]);
+                builder.ins().brif(tail_ready, call_child, &[], child_escape, &[]);
                 builder.switch_to_block(child_escape);
                 builder.ins().return_(&[outcome]);
                 continue;

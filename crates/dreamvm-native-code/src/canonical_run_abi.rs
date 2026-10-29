@@ -24,6 +24,8 @@ pub enum CanonicalRunOutcome {
     Terminal = 8,
     /// A caught panic is awaiting settlement outside the lender.
     Panicked = 9,
+    /// A committed tail target is ready after the current machine frame ends.
+    TailReady = 10,
     /// An impossible or unknown protocol input was rejected.
     ProtocolError = u32::MAX,
 }
@@ -42,6 +44,7 @@ impl CanonicalRunOutcome {
             7 => Some(Self::Pending),
             8 => Some(Self::Terminal),
             9 => Some(Self::Panicked),
+            10 => Some(Self::TailReady),
             u32::MAX => Some(Self::ProtocolError),
             _ => None,
         }
