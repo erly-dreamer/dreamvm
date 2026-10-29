@@ -699,6 +699,33 @@ impl<'scope, 'heap, 'dispatch, 'ctx> SelectedNativeRunScope<'scope, 'heap, 'disp
         }
     }
 
+    /// Lend the current Dispatcher to a source-qualified canonical run.
+    ///
+    /// # Errors
+    /// Refuses an absent Dispatcher or a stale source and generation.
+    #[cfg(feature = "canonical-run-jit")]
+    pub fn with_native_canonical_run_entry<R>(
+        &mut self,
+        plan: &dreamvm_native_statepoint::TransactionPlan,
+        ordinal: u32,
+        observed_epoch: u64,
+        callback: impl for<'lend> FnOnce(
+            dreamvm_interp::NativeCanonicalRunScope<'lend, 'dispatch, 'ctx, 'heap>,
+        ) -> R,
+    ) -> Result<R, SelectedNativeLoanRefusal> {
+        match &mut self.source {
+            SelectedNativeRunScopeSource::Dispatcher { dispatcher, identity_runtime_owner } => {
+                let invocation = dreamvm_interp::NativeCanonicalRunScope::new(
+                    dispatcher, plan, ordinal, *identity_runtime_owner, self.epoch, observed_epoch,
+                ).map_err(SelectedNativeLoanRefusal::Entry)?;
+                Ok(callback(invocation))
+            }
+            SelectedNativeRunScopeSource::Direct { .. } => Err(SelectedNativeLoanRefusal::Entry(
+                dreamvm_interp::NativeLocalCallEntryRefusal::Stale,
+            )),
+        }
+    }
+
     /// Lend the original accepted invocation in this already active quantum.
     /// The callback receives the same pre-loan pending-retirement snapshot used
     /// by quiet polling, so its result can retain that scalar for ready entry.
