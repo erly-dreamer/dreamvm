@@ -478,9 +478,9 @@ pub(super) unsafe extern "C" fn external_call_prepare(run: *mut CanonicalRunPref
         let Some((successor, ip)) = context.slots.continuation(context.active_slot, receipt.source_ordinal) else { return Outcome::BeforeSource; };
         let active_slot = context.active_slot;
         let service = context.service;
-        let slots = &mut *context.slots;
         #[cfg(test)]
         let observed_parent = context.slots.plan_fingerprint(context.active_slot);
+        let slots = &mut *context.slots;
         let (status, target) = context.scope.commit_external_call(receipt, coordinate, arity,
             || observers_current(run), |callable, server, target_ip, arity, frame_depth| {
                 let frame_depth = frame_depth.checked_add(1)?;
