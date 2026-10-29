@@ -205,6 +205,54 @@ mod tests {
     }
 
     #[test]
+    fn real_ring_loop_emits_mailbox_and_self_tail_control() {
+        use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
+        use crate::execution_word_lowering::canonical_run_entry_adapter::{CanonicalRunHelpers, CanonicalRunPrefix};
+        let _ = dreamvm_bif_erlang::process::selected_process_bif_link_anchor();
+        let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("ring"))
+            .expect("committed pinned ring fixture");
+        let module = dreamvm_ir::lower(&beam, &bifs).expect("real source lowers");
+        let function = module.functions.iter().find(|function| function.arity == 3
+            && module.atom(function.name).is_some_and(|name| name.as_str() == "loop"))
+            .expect("original ring token loop");
+        let runtime = RuntimeIdentity {
+            otp_release: "test".to_owned(), runtime_profile: "test".to_owned(),
+            runtime_archives: BTreeMap::new(), features: BTreeSet::new(), capabilities: BTreeSet::new(),
+            helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+            bif_abi: crate::static_catalog::static_bif_abi_fingerprint(&bifs).expect("BIF ABI"),
+        };
+        let prepared = PreparedCanonicalRunTextArtifactBuild::prepare(&module, function, &bifs, runtime, u64::MAX)
+            .expect("bound ring source");
+        let expected = source_fingerprint(&prepared.plan, &prepared.sources);
+        let mut object = baseline_object_module(prepared.key()).expect("baseline object");
+        let draft = lower_canonical_run(&mut object, &prepared.sources);
+        assert!(verify_completed_canonical_run(&draft.context.func, &prepared.verification_plan, &prepared.verification_sources, expected).is_some());
+        let helper_calls: BTreeSet<i32> = draft.context.func.layout.blocks().flat_map(|block| draft.context.func.layout.block_insts(block))
+            .filter_map(|inst| {
+                let function = &draft.context.func;
+                if function.dfg.insts[inst].opcode() != Opcode::CallIndirect { return None; }
+                let &callee = function.dfg.inst_args(inst).first()?;
+                let ValueDef::Result(load, _) = function.dfg.value_def(callee) else { return None; };
+                let InstructionData::Load { offset, .. } = function.dfg.insts[load] else { return None; };
+                Some(i32::from(offset))
+            }).collect();
+        let base = core::mem::offset_of!(CanonicalRunPrefix, helpers);
+        for offset in [core::mem::offset_of!(CanonicalRunHelpers, loop_rec),
+            core::mem::offset_of!(CanonicalRunHelpers, loop_rec_end),
+            core::mem::offset_of!(CanonicalRunHelpers, remove_message),
+            core::mem::offset_of!(CanonicalRunHelpers, wait),
+            core::mem::offset_of!(CanonicalRunHelpers, send),
+            core::mem::offset_of!(CanonicalRunHelpers, local_tail_prepare)] {
+            assert!(helper_calls.contains(&((base + offset) as i32)), "missing ring helper at {offset}");
+        }
+        let emitted = prepared.emit(4 * 1024 * 1024).expect("inspected ring object");
+        assert!(emitted.proof.matches(&emitted.artifact));
+    }
+
+    #[test]
     fn real_counter_producer_rejects_changed_source_receipt() {
         let _ = dreamvm_bif_erlang::process::selected_process_bif_link_anchor();
         let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
