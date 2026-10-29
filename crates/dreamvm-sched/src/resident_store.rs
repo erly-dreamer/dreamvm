@@ -11666,6 +11666,7 @@ pub(crate) struct ActiveBeamResidentScope<'scope> {
 /// the original process for an operation that also needs the store.
 pub(crate) struct ActiveBeamResidentMetadata<'scope> {
     current_process: *const Process,
+    _thread_bound: PhantomData<Rc<()>>,
     runtime_owner: Option<&'scope dreamvm_term::VmIdentityRuntimeOwner>,
     #[cfg(feature = "beam")]
     startup_child_kind: Option<crate::spawn_child::ChildExecutionKind>,
@@ -11769,6 +11770,7 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
             process,
             ActiveBeamResidentMetadata {
                 current_process,
+                _thread_bound: PhantomData,
                 runtime_owner,
                 #[cfg(feature = "beam")]
                 startup_child_kind,
