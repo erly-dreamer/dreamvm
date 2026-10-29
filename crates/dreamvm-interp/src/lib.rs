@@ -10611,8 +10611,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             // change. A later park must publish its own exact context.
             self.process.gates.expire_debugger_x_context();
             #[cfg(feature = "adjacent-tuple-projection")]
-            if matches!(instr, Instruction::GetTupleElement { src: Operand::Register(_), .. })
-                && !gated
+            if matches!(
+                instr,
+                Instruction::GetTupleElement {
+                    src: Operand::Register(_),
+                    ..
+                }
+            ) && !gated
                 && !semantic_continuation
                 && consumed_native_debit.is_none()
                 && let Some(ctx) = self.proc_ctx.as_deref_mut()

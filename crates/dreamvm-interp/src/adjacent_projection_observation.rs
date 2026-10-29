@@ -85,13 +85,24 @@ pub(super) fn field(watched: bool, native: bool) {
 }
 
 #[cfg(feature = "adjacent-tuple-projection")]
-pub(super) fn stop_after_field(watched: bool, native: bool, next: usize, steps: u32, reductions: i32, published: bool) -> bool {
+pub(super) fn stop_after_field(
+    watched: bool,
+    native: bool,
+    next: usize,
+    steps: u32,
+    reductions: i32,
+    published: bool,
+) -> bool {
     let mut value = OBSERVATION.get();
     if watched && native && value.force_native_stop {
         value.force_native_stop = false;
         value.native_stops += 1;
-        value.pending_handoff = Some((next, steps, reductions,
-            published && value.starting_receipt == Some((steps, reductions))));
+        value.pending_handoff = Some((
+            next,
+            steps,
+            reductions,
+            published && value.starting_receipt == Some((steps, reductions)),
+        ));
         OBSERVATION.set(value);
         true
     } else {
@@ -113,8 +124,12 @@ pub(super) fn terminal(watched: bool, native: bool, ip: usize) {
 #[cfg(feature = "adjacent-tuple-projection")]
 pub(super) fn handoff(ip: usize, steps: u32, reductions: i32) {
     let mut value = OBSERVATION.get();
-    if let Some((next, expected_steps, expected_reductions, published)) = value.pending_handoff.take() {
-        if value.source.is_some_and(|source| source.offset.index().checked_add(1) == Some(ip))
+    if let Some((next, expected_steps, expected_reductions, published)) =
+        value.pending_handoff.take()
+    {
+        if value
+            .source
+            .is_some_and(|source| source.offset.index().checked_add(1) == Some(ip))
             && (ip, steps, reductions) == (next, expected_steps, expected_reductions)
             && published
         {

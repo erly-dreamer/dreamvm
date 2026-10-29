@@ -3,7 +3,10 @@
 use super::*;
 use dreamvm_process::ResidentInstructionAction;
 
-#[allow(clippy::large_enum_variant, reason = "retain the original move-only instruction error")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "retain the original move-only instruction error"
+)]
 pub(super) enum ProjectionWalk {
     Declined,
     Continue {
@@ -25,7 +28,10 @@ pub(super) enum ProjectionWalk {
 /// The first source has already passed the original debit and preflight.
 /// Later sources stop before their original preflight whenever the loan cannot
 /// safely proceed; the caller settles those boundaries after the loan closes.
-#[allow(clippy::too_many_arguments, reason = "the original accounting and lexical owners remain explicit")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the original accounting and lexical owners remain explicit"
+)]
 pub(super) fn walk(
     process: &mut ProcessImpl,
     context: &mut ProcessBifCtx<'_, '_>,
@@ -179,11 +185,23 @@ pub(super) fn walk(
                 };
                 #[cfg(feature = "test-observability")]
                 if super::adjacent_projection_observation::stop_after_field(
-                    watched, native, next, steps, process.fcalls,
+                    watched,
+                    native,
+                    next,
+                    steps,
+                    process.fcalls,
                     match *dst {
-                        Register::X(index) => process.x_regs.get(usize::from(index)).copied() == Some(output),
-                        Register::Y(index) => process.y_top.checked_sub(1 + usize::from(index))
-                            .and_then(|slot| process.y_stack.get(slot)).copied() == Some(output),
+                        Register::X(index) => {
+                            process.x_regs.get(usize::from(index)).copied() == Some(output)
+                        }
+                        Register::Y(index) => {
+                            process
+                                .y_top
+                                .checked_sub(1 + usize::from(index))
+                                .and_then(|slot| process.y_stack.get(slot))
+                                .copied()
+                                == Some(output)
+                        }
                     },
                 ) {
                     return ProjectionWalk::Continue { ip: next, steps };

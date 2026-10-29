@@ -241,7 +241,11 @@ fn real_gen_server_transaction_enters_client_server_and_callback() {
         let (ordinary_fields, native_fields, terminals, stops, handoffs) =
             dreamvm_interp::adjacent_projection_counts();
         assert!(
-            ordinary_fields >= 3 && native_fields >= 3 && terminals > 0 && stops == 1 && handoffs == 1,
+            ordinary_fields >= 3
+                && native_fields >= 3
+                && terminals > 0
+                && stops == 1
+                && handoffs == 1,
             "original decode projection must complete in both consumers and preserve a stopped prefix: {:?}",
             (ordinary_fields, native_fields, terminals, stops, handoffs)
         );

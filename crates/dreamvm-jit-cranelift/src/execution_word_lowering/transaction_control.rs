@@ -406,9 +406,15 @@ impl TransactionFrontierDraft {
     #[cfg(test)]
     pub(crate) fn test_corrupt_projection_terminal(&mut self, source: u32) {
         use cranelift_codegen::ir::{InstructionData, ValueDef};
-        let receipt = self.outcomes.iter().find(|receipt| receipt.source == source)
+        let receipt = self
+            .outcomes
+            .iter()
+            .find(|receipt| receipt.source == source)
             .expect("the projection source has an outcome");
-        let branch = *receipt.target_branches.last().expect("projection terminal branch");
+        let branch = *receipt
+            .target_branches
+            .last()
+            .expect("projection terminal branch");
         let InstructionData::Brif { arg, .. } = self.context.func.dfg.insts[branch] else {
             panic!("projection terminal uses a branch")
         };
@@ -419,7 +425,8 @@ impl TransactionFrontierDraft {
         let ValueDef::Result(constant, _) = self.context.func.dfg.value_def(target) else {
             panic!("projection terminal has a constant")
         };
-        let InstructionData::UnaryImm { imm, .. } = &mut self.context.func.dfg.insts[constant] else {
+        let InstructionData::UnaryImm { imm, .. } = &mut self.context.func.dfg.insts[constant]
+        else {
             panic!("projection terminal is an immediate")
         };
         *imm = (imm.bits() + 1).into();
@@ -1028,12 +1035,16 @@ impl TransactionFrontierDraft {
             // Reconstruct the legal completion set from the original source,
             // independently of the producer's emitted target list.
             let verified_targets = |frontier| {
-                let mut targets: Vec<u32> = plan.successors(frontier)
-                    .filter_map(|edge| edge.ordinal).collect();
-                if dreamvm_interp::TRANSACTION_ADVANCES_ADJACENT_PROJECTIONS {
-                    if let Some(terminal) = plan.adjacent_tuple_projection_terminal(frontier) {
-                        if !targets.contains(&terminal) { targets.push(terminal); }
-                    }
+                let mut targets: Vec<u32> = plan
+                    .successors(frontier)
+                    .filter_map(|edge| edge.ordinal)
+                    .collect();
+                if let Some(terminal) = dreamvm_interp::TRANSACTION_ADVANCES_ADJACENT_PROJECTIONS
+                    .then(|| plan.adjacent_tuple_projection_terminal(frontier))
+                    .flatten()
+                    .filter(|terminal| !targets.contains(terminal))
+                {
+                    targets.push(terminal);
                 }
                 targets
             };
@@ -1051,10 +1062,7 @@ impl TransactionFrontierDraft {
                     None => (Phase::PublishPrefix, vec![end]),
                 }
             } else {
-                (
-                    Phase::ExecuteFrontier,
-                    verified_targets(receipt.source),
-                )
+                (Phase::ExecuteFrontier, verified_targets(receipt.source))
             };
             let expected_call = if let Some((interval, _)) = scalar {
                 fused_frontier(plan, interval).unwrap_or(receipt.source)
