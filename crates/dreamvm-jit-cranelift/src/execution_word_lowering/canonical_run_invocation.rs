@@ -29,6 +29,8 @@ pub(crate) struct CanonicalRunContext<'invoke, 'scope, 'dispatch, 'ctx, 'heap> {
     active_slot: usize,
     waiting: [Option<WaitingCaller>; crate::native_code_service::CanonicalCodeSlots::CAPACITY],
     depth: usize,
+    #[cfg(all(test, feature = "test-observability"))]
+    fresh_parent_tuple: bool,
 }
 
 #[cfg(test)]
@@ -42,20 +44,33 @@ pub(crate) mod observation {
         pub(crate) tail_transfers: u32,
         pub(crate) forced_minor: bool,
         pub(crate) root_inventory: Option<(usize, usize, usize)>,
+        pub(crate) fresh_parent_tuple: bool,
     }
     thread_local! {
+        static PARENT_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
         static CHILD_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
         static LOOP_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
+        static CHILD_PID: std::cell::RefCell<Option<dreamvm_term::Pid>> = const { std::cell::RefCell::new(None) };
         static FORCE_MINOR: Cell<bool> = const { Cell::new(false) };
-        static COUNTS: Cell<Counts> = const { Cell::new(Counts { linked_child_steps: 0, restored_calls: 0, tail_transfers: 0, forced_minor: false, root_inventory: None }) };
+        static COUNTS: Cell<Counts> = const { Cell::new(Counts { linked_child_steps: 0, restored_calls: 0, tail_transfers: 0, forced_minor: false, root_inventory: None, fresh_parent_tuple: false }) };
     }
-    pub(crate) fn begin(child_plan: [u8; 32], loop_plan: [u8; 32]) {
+    pub(crate) fn begin(parent_plan: [u8; 32], child_plan: [u8; 32], loop_plan: [u8; 32]) {
+        PARENT_PLAN.set(Some(parent_plan));
+        CHILD_PID.with_borrow_mut(|pid| *pid = None);
         CHILD_PLAN.set(Some(child_plan));
         LOOP_PLAN.set(Some(loop_plan));
         COUNTS.set(Counts::default());
         FORCE_MINOR.set(false);
     }
     pub(crate) fn force_minor_once() { FORCE_MINOR.set(true); }
+    pub(crate) fn child_pid() -> Option<dreamvm_term::Pid> { CHILD_PID.with_borrow(|pid| pid.clone()) }
+    #[cfg(feature = "test-observability")]
+    pub(super) fn note_parent_tuple(context: &mut super::CanonicalRunContext<'_, '_, '_, '_, '_>, destination: dreamvm_ir::Register, status: super::Outcome) {
+        if context.slots.plan_fingerprint(context.active_slot) == PARENT_PLAN.get()
+            && destination == dreamvm_ir::Register::Y(0) && status == super::Outcome::Continue {
+            context.fresh_parent_tuple = true;
+        }
+    }
     pub(crate) fn snapshot() -> Counts { COUNTS.get() }
     #[cfg(feature = "test-observability")]
     pub(super) fn force_at_child(context: &mut super::CanonicalRunContext<'_, '_, '_, '_, '_>) -> bool {
@@ -63,12 +78,16 @@ pub(crate) mod observation {
             || context.slots.plan_fingerprint(context.active_slot) != CHILD_PLAN.get() { return false; }
         FORCE_MINOR.set(false);
         let inventory = context.scope.test_parent_y_root_inventory();
+        let (pid, x, y, other) = match inventory { Some(value) => value, None => return false };
+        CHILD_PID.with_borrow_mut(|seat| *seat = Some(pid));
+        dreamvm_gc::reset_gc_observation();
         let Some(capacity) = dreamvm_gc::snapshot_young_capacity(0) else { return false; };
         if capacity.cap_words() == 0 { return false; }
         let forced = !dreamvm_gc::request_young_capacity(capacity.cap_words().saturating_add(1));
         let mut counts = COUNTS.get();
         counts.forced_minor = forced;
-        counts.root_inventory = inventory;
+        counts.root_inventory = Some((x, y, other));
+        counts.fresh_parent_tuple = context.fresh_parent_tuple;
         COUNTS.set(counts);
         forced
     }
@@ -223,7 +242,12 @@ pub(super) unsafe extern "C" fn put_list(run: *mut CanonicalRunPrefix, code: *co
 
 pub(super) unsafe extern "C" fn put_tuple(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, destination: u32, coordinate: u32) -> u32 {
     let Some(destination) = register(destination) else { return Outcome::ProtocolError as u32 };
-    unsafe { with_leaf(run, code, source, |scope, receipt, _run| scope.scope.put_tuple(receipt, destination, coordinate)) }
+    unsafe { with_leaf(run, code, source, |context, receipt, _run| {
+        let status = context.scope.put_tuple(receipt, destination, coordinate);
+        #[cfg(all(test, feature = "test-observability"))]
+        observation::note_parent_tuple(context, destination, status);
+        status
+    }) }
 }
 
 pub(super) unsafe extern "C" fn scalar_prepare(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, left: u32, right: u32, kinds: u32) -> u32 {
@@ -509,6 +533,8 @@ pub(crate) fn invoke_canonical_run<'invoke, 'scope, 'dispatch, 'ctx, 'heap>(
     let mut context = CanonicalRunContext {
         scope, service, slots, active_slot: 0,
         waiting: [None; crate::native_code_service::CanonicalCodeSlots::CAPACITY], depth: 0,
+        #[cfg(all(test, feature = "test-observability"))]
+        fresh_parent_tuple: false,
     };
     let valid_initial = context.scope.current_source_is(source_ip)
         && context.slots.target(0, initial.ordinal).is_some_and(|qualified| {

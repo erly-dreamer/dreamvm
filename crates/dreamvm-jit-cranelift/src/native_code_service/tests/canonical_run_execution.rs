@@ -38,6 +38,8 @@ fn run_fixture(force_minor: bool) {
     }).expect("fixture function");
     let child_plan = dreamvm_native_statepoint::prepare_transaction_plan(&module, find_function("child", 1))
         .expect("child source plan");
+    let parent_fingerprint = *dreamvm_native_statepoint::prepare_transaction_plan(&module, find_function("handle_call", 3))
+        .expect("callback source plan").fingerprint();
     let child_fingerprint = *child_plan.fingerprint();
     let loop_fingerprint = *dreamvm_native_statepoint::prepare_transaction_plan(&module, find_function("child_loop", 2))
         .expect("child loop source plan").fingerprint();
@@ -71,15 +73,18 @@ fn run_fixture(force_minor: bool) {
     let run = scheduler.atom_table().intern("run").expect("run atom");
     let entry = scheduler.prepare_selected_direct_entry(run, &[Term::Integer(10), Term::Integer(steps)]).expect("entry");
     let pid = scheduler.try_spawn_activated_boot_driver(owner, entry).expect("driver");
-    observation::begin(child_fingerprint, loop_fingerprint);
+    observation::begin(parent_fingerprint, child_fingerprint, loop_fingerprint);
     dreamvm_gc::reset_gc_observation();
     if force_minor { observation::force_minor_once(); }
     let mut forced_slot_end = false;
+    let mut forced_minor_completed = false;
     let result = (0..1_000_000).find_map(|_| {
         let was_forced = observation::snapshot().forced_minor;
         let run = scheduler.run_one();
         if !was_forced && observation::snapshot().forced_minor {
-            forced_slot_end = matches!(&run, RunResult::Yielded(_));
+            let child_pid = observation::child_pid().expect("forced child identity");
+            forced_slot_end = matches!(&run, RunResult::Yielded(owner) if owner == &child_pid);
+            forced_minor_completed = dreamvm_gc::take_gc_observation().minor_passes > 0;
         }
         match run {
         RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => Some(dreamvm_etf::owned_to_etf(value).expect("result")),
@@ -103,9 +108,10 @@ fn run_fixture(force_minor: bool) {
     let counts = observation::snapshot();
     if force_minor {
         assert!(counts.forced_minor, "the actual linked child reached the forced pressure boundary: {counts:?}");
+        assert!(counts.fresh_parent_tuple, "the tuple was allocated in this uninterrupted parent-child run");
         assert_eq!(counts.root_inventory, Some((0, 1, 0)), "the freshly built tuple has exactly one canonical Y root");
-        assert!(forced_slot_end, "the child pressure ended its actual scheduler slot");
-        assert!(dreamvm_gc::take_gc_observation().minor_passes > 0, "the real minor collector completed");
+        assert!(forced_slot_end, "the exact child pressure ended its scheduler slot");
+        assert!(forced_minor_completed, "the actual child slot completed a Minor pass");
     }
     assert!(counts.linked_child_steps > 0, "the actual child executes under a waiting machine caller: {counts:?}");
     if !force_minor {
