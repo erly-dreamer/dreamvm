@@ -115,7 +115,8 @@ fn run_fixture(force_minor: bool) {
         assert!(forced_minor_completed, "the actual child slot completed a Minor pass");
     }
     let before = counts.parent_before_source.and_then(|ip| source_module.instructions.get(ip as usize));
-    assert!(counts.linked_child_steps > 0, "the actual child executes under a waiting machine caller: {counts:?}, first parent refusal: {before:?}");
+    let last = counts.parent_last_before_source.and_then(|ip| source_module.instructions.get(ip as usize));
+    assert!(counts.linked_child_steps > 0, "the actual child executes under a waiting machine caller: {counts:?}, first parent refusal: {before:?}, last: {last:?}");
     if !force_minor {
         assert!(counts.restored_calls > 0, "the real canonical caller frame is restored: {counts:?}");
         assert!(counts.tail_transfers > 0, "the actual child crosses its canonical tail edge: {counts:?}");
