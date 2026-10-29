@@ -73,6 +73,7 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
         dispatcher: &'scope mut Dispatcher<'dispatch, 'ctx, 'heap>,
         plan: &dreamvm_native_statepoint::TransactionPlan,
         ordinal: u32,
+        identity_runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
         epoch: &'scope std::sync::atomic::AtomicU64,
         expected_epoch: u64,
     ) -> Result<Self, NativeLocalCallEntryRefusal> {
@@ -90,7 +91,17 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
             || dispatcher.process.gates.bits() != 0
             || dispatcher.process.native_local_call.active.is_some()
             || dispatcher.proc_ctx.as_deref().is_none_or(|context| {
+                let domain = context.services.identity_domain();
                 context.term_context.is_none() || context.lexical_semantics.is_none()
+                    || !context.resident_ops.identity_domain().same_vm(domain)
+                    || !dispatcher.cur_module.activated_module().belongs_to_vm(domain)
+                    || context.current_process.as_ref().is_none_or(|current| {
+                        current.pid != &dispatcher.process.pid
+                            || !identity_runtime_owner.map_or_else(
+                                || current.key.matches(domain, &dispatcher.process.pid),
+                                |owner| owner.belongs_to_vm(domain),
+                            )
+                    })
             })
         {
             return Err(NativeLocalCallEntryRefusal::Stale);
