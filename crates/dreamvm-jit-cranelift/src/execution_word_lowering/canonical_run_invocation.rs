@@ -20,7 +20,7 @@ fn with_leaf(
     run: *mut CanonicalRunPrefix,
     code: *const CanonicalCodePrefix,
     ordinal: u32,
-    operation: impl FnOnce(&mut NativeCanonicalRunScope<'_, '_, '_, '_>, &mut NativeCanonicalRunReceipt) -> Outcome,
+    operation: impl FnOnce(&mut NativeCanonicalRunScope<'_, '_, '_, '_>, &mut NativeCanonicalRunReceipt, &mut CanonicalRunPrefix) -> Outcome,
 ) -> u32 {
     if run.is_null() || code.is_null() { return Outcome::ProtocolError as u32; }
     // SAFETY: The producer and independent completed-object verification
@@ -51,7 +51,7 @@ fn with_leaf(
             || trace.load(Ordering::Acquire) != run.expected_trace_generation
             || debugger.load(Ordering::Acquire)
         { return Outcome::Interrupt; }
-        let status = operation(scope, &mut receipt);
+        let status = operation(scope, &mut receipt, run);
         run.source_ordinal = receipt.source_ordinal;
         run.source_ip = receipt.source_ip;
         run.paid_phase = receipt.paid_phase;
@@ -76,28 +76,54 @@ fn with_leaf(
 }
 
 pub(super) extern "C" fn label(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32) -> u32 {
-    with_leaf(run, code, source, |scope, receipt| scope.label(receipt))
+    with_leaf(run, code, source, |scope, receipt, _run| scope.label(receipt))
 }
 
 pub(super) extern "C" fn line(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32) -> u32 {
-    with_leaf(run, code, source, |scope, receipt| scope.line(receipt))
+    with_leaf(run, code, source, |scope, receipt, _run| scope.line(receipt))
 }
 
 pub(super) extern "C" fn move_value(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, from: u32, to: u32) -> u32 {
     let (Some(from), Some(to)) = (register(from), register(to)) else { return Outcome::ProtocolError as u32 };
-    with_leaf(run, code, source, |scope, receipt| scope.move_register(receipt, from, to))
+    with_leaf(run, code, source, |scope, receipt, _run| scope.move_register(receipt, from, to))
 }
 
 pub(super) extern "C" fn swap(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, left: u32, right: u32) -> u32 {
     let (Some(left), Some(right)) = (register(left), register(right)) else { return Outcome::ProtocolError as u32 };
-    with_leaf(run, code, source, |scope, receipt| scope.swap_registers(receipt, left, right))
+    with_leaf(run, code, source, |scope, receipt, _run| scope.swap_registers(receipt, left, right))
 }
 
 pub(super) extern "C" fn tuple_element(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, from: u32, index: u32, to: u32) -> u32 {
     let (Some(from), Some(to)) = (register(from), register(to)) else { return Outcome::ProtocolError as u32 };
-    with_leaf(run, code, source, |scope, receipt| scope.tuple_element(receipt, from, index, to))
+    with_leaf(run, code, source, |scope, receipt, _run| scope.tuple_element(receipt, from, index, to))
 }
 
 pub(super) extern "C" fn init_yregs(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, mask: u64) -> u32 {
-    with_leaf(run, code, source, |scope, receipt| scope.init_yregs(receipt, mask))
+    with_leaf(run, code, source, |scope, receipt, _run| scope.init_yregs(receipt, mask))
+}
+
+
+pub(super) extern "C" fn get_list(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, from: u32, head: u32, tail: u32) -> u32 {
+    let (Some(from), Some(head), Some(tail)) = (register(from), register(head), register(tail)) else { return Outcome::ProtocolError as u32 };
+    with_leaf(run, code, source, |scope, receipt, _run| scope.get_list(receipt, from, head, tail))
+}
+
+pub(super) extern "C" fn put_list(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, head: u32, tail: u32, destination: u32, kinds: u32) -> u32 {
+    if kinds != 0 { return with_leaf(run, code, source, |_scope, _receipt, _run| Outcome::BeforeSource); }
+    let (Some(head), Some(tail), Some(destination)) = (register(head), register(tail), register(destination)) else { return Outcome::ProtocolError as u32 };
+    with_leaf(run, code, source, |scope, receipt, _run| scope.put_list_registers(receipt, head, tail, destination))
+}
+
+pub(super) extern "C" fn scalar_prepare(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, left: u32, right: u32, kinds: u32) -> u32 {
+    if kinds & !3 != 0 { return Outcome::ProtocolError as u32; }
+    let decode = |value, bit| if kinds & bit == 0 { register(value).map(Some) } else { Some(None) };
+    let (Some(left), Some(right)) = (decode(left, 1), decode(right, 2)) else { return Outcome::ProtocolError as u32 };
+    with_leaf(run, code, source, |scope, receipt, run| scope.prepare_small_inputs(receipt, [left, right], &mut run.scalar_inputs))
+}
+
+pub(super) extern "C" fn scalar_publish(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, destination: u32, live: u32) -> u32 {
+    let Some(destination) = register(destination) else { return Outcome::ProtocolError as u32 };
+    with_leaf(run, code, source, |scope, receipt, run| {
+        scope.publish_small_result(receipt, destination, (live != u32::MAX).then_some(live), run.scalar_result)
+    })
 }
