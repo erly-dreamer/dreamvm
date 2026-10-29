@@ -494,6 +494,11 @@ enum SelectedEtfFrame {
     },
 }
 
+#[cfg(test)]
+thread_local! {
+    static REFUSE_STREAMING_LIST_HEADER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 enum SelectedEtfScalar {
     BigInt {
         header_chunk: usize,
@@ -1177,6 +1182,10 @@ impl SelectedEtfChunkVisitor {
             SelectedEtfSegment::Size(0)
         } else {
             let mut bytes = Vec::new();
+            #[cfg(test)]
+            if REFUSE_STREAMING_LIST_HEADER.with(|refuse| refuse.replace(false)) {
+                return Err(SelectedEtfEncodeFailure::Capacity);
+            }
             bytes
                 .try_reserve_exact(5)
                 .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
@@ -2961,6 +2970,67 @@ mod tests {
         TAG_COMPRESSED, TAG_FLOAT_EXT, TAG_LARGE_BIG_EXT, TAG_LIST_EXT, TAG_LOCAL_EXT, TAG_NIL_EXT,
         TAG_SMALL_BIG_EXT, TAG_SMALL_INTEGER_EXT, TAG_STRING_EXT, VERSION_BYTE,
     };
+
+    #[test]
+    fn streaming_lists_patch_nested_improper_values_after_header_refusal() {
+        use super::{REFUSE_STREAMING_LIST_HEADER, SelectedEtfEncodeFailure};
+        use SelectedEtfEncodeEvent as Event;
+
+        let mut stream =
+            SelectedEtfEncodeStream::new(SelectedEtfEncodeOptions::otp_default(), usize::MAX);
+        stream.push(Event::BeginTuple { arity: 2 }).unwrap();
+        stream.push(Event::Small(42)).unwrap();
+        let original_scalar = stream.visitor.scalar_bytes.clone();
+        let original_len = stream.visitor.total_len;
+        REFUSE_STREAMING_LIST_HEADER.with(|refuse| refuse.set(true));
+        assert!(matches!(
+            stream.push(Event::BeginStreamingList),
+            Err(SelectedEtfEncodeFailure::Capacity)
+        ));
+        assert_eq!(stream.visitor.scalar_bytes, original_scalar);
+        assert_eq!(stream.visitor.total_len, original_len);
+        assert_eq!(stream.shape_frames, vec![(Some(2), 1)]);
+
+        let bytes = finish_selected(
+            stream,
+            vec![
+                Event::BeginStreamingList,
+                Event::BeginStreamingList,
+                Event::Small(256),
+                Event::Small(7),
+                Event::EndStreamingList { length: 1 },
+                Event::Atom(Atom::known("tail")),
+                Event::EndStreamingList { length: 1 },
+                Event::End,
+            ],
+        );
+        let expected = Term::Tuple(vec![
+            Term::SmallInteger(42),
+            Term::List {
+                elements: vec![Term::List {
+                    elements: vec![Term::Integer(256)],
+                    tail: Box::new(Term::SmallInteger(7)),
+                }],
+                tail: Box::new(Term::Atom(Atom::known("tail"))),
+            },
+        ]);
+        assert_eq!(bytes, erly_etf::encode_with_prefix(&expected));
+    }
+
+    #[test]
+    fn streaming_list_rejects_wrong_count_and_missing_tail() {
+        use SelectedEtfEncodeEvent as Event;
+        for (children, length) in [(1, 1), (2, 2), (3, 1)] {
+            let mut stream =
+                SelectedEtfEncodeStream::new(SelectedEtfEncodeOptions::otp_default(), usize::MAX);
+            stream.push(Event::BeginStreamingList).unwrap();
+            for _ in 0..children {
+                stream.push(Event::Small(1)).unwrap();
+            }
+            assert!(stream.push(Event::EndStreamingList { length }).is_err());
+            assert!(stream.finish_in_place().is_err());
+        }
+    }
 
     #[test]
     fn retained_iovec_scatter_finishes_without_copying_its_payload() {

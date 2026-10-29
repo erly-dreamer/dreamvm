@@ -564,3 +564,60 @@ fn actual_deterministic_flat_sort_debit_matches_pinned_otp() {
         );
     }
 }
+
+#[test]
+fn nonbyte_prefix_and_improper_tail_debit_match_pinned_otp() {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().unwrap();
+    otp.require_canonical_beam().unwrap();
+    let output = std::process::Command::new("timeout")
+        .arg("20s")
+        .arg(otp.executable("erl").unwrap())
+        .args(["+S", "1:1", "+A", "1", "-noshell", "-eval"])
+        .arg(
+            "Path=filename:join(hd(init:get_plain_arguments()),\"fenced_etf_encode\"), \
+            {module,fenced_etf_encode}=code:load_abs(Path), P=self(), \
+            Cases=[lists:duplicate(N,42) ++ [256,99|Tail] || \
+                N<-[2,31,32,1023,1024], Tail<-[[],7]], \
+            Rows=[begin spawn_opt(fun()->P!{self(),fenced_etf_encode:encode_reductions(T,[])} end, \
+                [{min_heap_size,100000}]), receive {_,R}->R end end || T<-Cases], \
+            ok=file:write_file(\"/dev/stdout\",term_to_binary(Rows)),halt().",
+        )
+        .arg("-extra")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../dreamvm-test-fixtures/fixtures"
+        ))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let oracle = erly_etf::decode_with_prefix(&output.stdout).unwrap();
+    let Term::List { elements: rows, .. } = &oracle else {
+        panic!("reduction rows");
+    };
+    let mut rows = rows.iter();
+    for prefix in [2, 31, 32, 1023, 1024] {
+        for improper in [false, true] {
+            let mut elements = vec![Term::SmallInteger(42); prefix];
+            elements.extend([Term::Integer(256), Term::SmallInteger(99)]);
+            let term = Term::List {
+                elements,
+                tail: Box::new(if improper {
+                    Term::SmallInteger(7)
+                } else {
+                    Term::Nil
+                }),
+            };
+            let (actual, _) = run_fixture("encode_reductions", &[term, Term::Nil]);
+            assert_eq!(
+                &actual,
+                rows.next().expect("OTP row"),
+                "prefix={prefix}, improper={improper}"
+            );
+        }
+    }
+    assert!(rows.next().is_none());
+}
