@@ -678,7 +678,7 @@ impl ProcessKernel {
     #[cfg(all(test, not(feature = "beam")))]
     pub(crate) fn test_with_resident_ops<R>(
         &mut self,
-        run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'scope>) -> R,
+        run: impl for<'scope, 'owner> FnOnce(&mut ResidentOps<'scope, 'owner>) -> R,
     ) -> R {
         self.claim_resident_home()
             .expect("test resident operations run on the scheduler home thread");

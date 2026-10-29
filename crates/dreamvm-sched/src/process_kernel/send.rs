@@ -434,15 +434,15 @@ fn prepare_send_postpublication_containment_inner(
         .prepare_pending_pid(sender, PendingResidentKind::OwnerExit)
         .map_err(seat_failure)?;
     let terminal = {
-        let ResidentAccess::Current(resident) = &mut context.residents else {
-            return Err(dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall);
-        };
-        let prepared = match cleanup_spare {
-            Some(spare) => {
-                prepare_active_resident_terminal_with_spare(resident, hosts, fibers, spare)
-            }
-            None => prepare_active_resident_terminal(resident, hosts, fibers),
-        };
+        let prepared = context
+            .residents
+            .with_current_scope(|resident| match cleanup_spare {
+                Some(spare) => {
+                    prepare_active_resident_terminal_with_spare(resident, hosts, fibers, spare)
+                }
+                None => prepare_active_resident_terminal(resident, hosts, fibers),
+            })
+            .ok_or(dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall)?;
         prepared.map_err(|rejection| match rejection {
             ResidentTerminalPrepareError::CleanupAllocation => {
                 dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation
@@ -481,13 +481,17 @@ pub(crate) fn try_dispatcher_owner_local_send(
         return Outcome::Miss;
     }
     retire_empty_current_action(context);
-    let ResidentAccess::Current(resident) = &context.residents else {
-        return Outcome::Miss;
-    };
     // The original Store and sender body remain exclusively borrowed. Shared
     // arrivals cannot install a sender Action or self-signal flag inside this
     // loan. Those queues retain ordinary bounded-slot service.
-    if resident.process().has_selected_seq_trace_token() || resident.has_current_pending_action() {
+    if context
+        .residents
+        .with_current_read(|resident| {
+            resident.process().has_selected_seq_trace_token()
+                || resident.has_current_pending_action()
+        })
+        .unwrap_or(true)
+    {
         return Outcome::Miss;
     }
     if context.residents.has_required_inbox_prefix() {
@@ -602,30 +606,29 @@ pub(crate) fn try_dispatcher_owner_local_send(
 /// Retire only the current Action whose original arrival frontier is empty.
 #[cfg(feature = "beam")]
 fn retire_empty_current_action(context: &mut ResidentCallbackContext<'_, '_>) {
-    let ResidentAccess::Current(current) = &mut context.residents else {
-        return;
-    };
-    if !current.has_current_pending_action()
-        || current.has_required_inbox_prefix()
-        || current.process().has_pending_signals()
-        || current.process().has_pending_fatal_exit()
-        || current.process().has_selected_receive_trace_holder()
-        || current.process().resident_signal_fold_request().is_some()
-    {
-        return;
-    }
-    let owner = current.process_mut().take_arrival_owner_claim();
-    let retained = owner.and_then(|owner| {
-        let mut drain = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
-        drain
-            .claim_front()
-            .map(|front| front.restore_and_take_owner_claim())
+    context.residents.with_current_scope(|current| {
+        if !current.has_current_pending_action()
+            || current.has_required_inbox_prefix()
+            || current.process().has_pending_signals()
+            || current.process().has_pending_fatal_exit()
+            || current.process().has_selected_receive_trace_holder()
+            || current.process().resident_signal_fold_request().is_some()
+        {
+            return;
+        }
+        let owner = current.process_mut().take_arrival_owner_claim();
+        let retained = owner.and_then(|owner| {
+            let mut drain = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
+            drain
+                .claim_front()
+                .map(|front| front.restore_and_take_owner_claim())
+        });
+        if let Some(owner) = retained {
+            current.process_mut().restore_arrival_owner_claim(owner);
+        } else {
+            current.complete_current_pending_action();
+        }
     });
-    if let Some(owner) = retained {
-        current.process_mut().restore_arrival_owner_claim(owner);
-    } else {
-        current.complete_current_pending_action();
-    }
 }
 
 #[cfg(feature = "beam")]
@@ -829,10 +832,13 @@ fn try_dispatcher_relationship(
         return Outcome::Miss;
     }
     retire_empty_current_action(context);
-    let ResidentAccess::Current(current) = &context.residents else {
-        return Outcome::Miss;
-    };
-    if current.has_current_pending_action() || current.process().has_selected_seq_trace_token() {
+    if context
+        .residents
+        .with_current_read(|current| {
+            current.has_current_pending_action() || current.process().has_selected_seq_trace_token()
+        })
+        .unwrap_or(true)
+    {
         return Outcome::Miss;
     }
     if context.residents.has_required_inbox_prefix() {
@@ -854,22 +860,34 @@ fn try_dispatcher_relationship(
             if reference.as_ref().is_some_and(|reference| {
                 context
                     .residents
-                    .current_process()
-                    .and_then(|process| process.rare_opt())
-                    .is_some_and(|rare| rare.selected_monitor_tags.contains_key(reference))
+                    .with_current_read(|scope| {
+                        scope
+                            .process()
+                            .rare_opt()
+                            .is_some_and(|rare| rare.selected_monitor_tags.contains_key(reference))
+                    })
+                    .unwrap_or(false)
             }) {
                 return Outcome::Miss;
             }
-            match reference.as_ref().and_then(|reference| {
-                context
-                    .residents
-                    .current_process()
-                    .and_then(|process| process.rare_opt())
-                    .and_then(|rare| rare.monitors_out.get(reference))
-            }) {
-                Some(OutgoingMonitorTarget::Pid(target)) => Some(target.clone()),
-                None => None,
-                _ => return Outcome::Miss,
+            let target = context
+                .residents
+                .with_current_read(|scope| {
+                    match reference.as_ref().and_then(|reference| {
+                        scope
+                            .process()
+                            .rare_opt()
+                            .and_then(|rare| rare.monitors_out.get(reference))
+                    }) {
+                        Some(OutgoingMonitorTarget::Pid(target)) => Ok(Some(target.clone())),
+                        None => Ok(None),
+                        _ => Err(()),
+                    }
+                })
+                .unwrap_or(Ok(None));
+            match target {
+                Ok(target) => target,
+                Err(()) => return Outcome::Miss,
             }
         }
         _ => return Outcome::Miss,
@@ -888,9 +906,13 @@ fn try_dispatcher_relationship(
         let origin_only = matches!(effect, Effect::Monitor { .. })
             && context
                 .residents
-                .current_process()
-                .and_then(|process| process.rare_opt())
-                .is_none_or(|rare| rare.pending_local_monitor.is_none());
+                .with_current_read(|scope| {
+                    scope
+                        .process()
+                        .rare_opt()
+                        .is_none_or(|rare| rare.pending_local_monitor.is_none())
+                })
+                .unwrap_or(true);
         let quiet = origin_only
             || context.write_process(target, |peer| {
                 peer.is_some_and(|peer| {
@@ -1174,93 +1196,97 @@ pub(super) fn try_dispatcher_self_send(
     copy_debit: &mut Option<u32>,
 ) -> dreamvm_process::FittingOwnerLocalEffectResult {
     use dreamvm_process::FittingOwnerLocalEffectResult as Outcome;
-    let ResidentAccess::Current(resident) = &mut context.residents else {
-        return Outcome::Miss;
-    };
-    // Wire equality with the caller also admits an External-origin PID carrying
-    // the same node incarnation. Only the current resident's domain-qualified
-    // target may use its private heap word and Inbox.
-    if !resident.is_current_pid(target) || resident.generation_has_staged_arrival() {
-        return Outcome::Miss;
-    }
-    let process = resident.process_mut();
-    if process.effective_message_queue_data_off_heap()
-        || process.has_selected_receive_trace_holder()
-        || process.trap_wants_mailbox
-        || process.has_staged_arrival()
-    {
-        return Outcome::Miss;
-    }
-    if priority && process.try_prepare_signal_count_units().is_err() {
-        return Outcome::Miss;
-    }
-    let routes = match prepare_selected_receive_trace_routes(vm, process) {
-        Ok(routes) => routes,
-        Err(()) => return Outcome::Miss,
-    };
-    let has_receive_trace = !routes.is_empty();
-    // The direct message appends after existing signals without folding them.
-    // A receive trace must instead follow the receiver's ordered signal fold.
-    if has_receive_trace && process.has_pending_signals() {
-        return Outcome::Miss;
-    }
-    if has_receive_trace && resident.prepare_general_service(target).is_err() {
-        return Outcome::Miss;
-    }
-    let process = resident.process_mut();
-    let placeholder = source.nil();
-    let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
-        process.effective_message_queue_data_off_heap(),
-    );
-    let accepted = source
-        .with_term_ref(message, |term| {
-            let mut prepared = process
-                .inbox
-                .prepare_owner_local_direct_message(placeholder, priority, data_mode)
-                .ok()?;
-            if priority
-                && term
-                    .visit_internal_refs(|reference| {
-                        prepared.observe_priority_marker_reference(reference);
-                    })
-                    .is_err()
-            {
-                return None;
+    context
+        .residents
+        .with_current_scope(|resident| {
+            // Wire equality with the caller also admits an External-origin PID carrying
+            // the same node incarnation. Only the current resident's domain-qualified
+            // target may use its private heap word and Inbox.
+            if !resident.is_current_pid(target) || resident.generation_has_staged_arrival() {
+                return Outcome::Miss;
             }
-            process.with_empty_owner_local_arrival_frontier(|process| {
-                prepared.install_existing_owner_word(message);
-                let (bookmark, marker_units) =
-                    process.inbox.publish_owner_local_direct_message(prepared);
-                *copy_debit = Some(0);
-                process.add_signal_count_units(marker_units);
-                if !routes.is_empty() {
-                    process.install_selected_receive_trace_holder(
-                        dreamvm_process::SelectedPendingReceiveTrace {
-                            bookmark,
-                            from: dreamvm_resources::SelectedMessageFrom::Process(target.clone()),
-                            routes,
-                            message_source: None,
-                            batch_prepared: false,
-                        },
-                    );
+            let process = resident.process_mut();
+            if process.effective_message_queue_data_off_heap()
+                || process.has_selected_receive_trace_holder()
+                || process.trap_wants_mailbox
+                || process.has_staged_arrival()
+            {
+                return Outcome::Miss;
+            }
+            if priority && process.try_prepare_signal_count_units().is_err() {
+                return Outcome::Miss;
+            }
+            let routes = match prepare_selected_receive_trace_routes(vm, process) {
+                Ok(routes) => routes,
+                Err(()) => return Outcome::Miss,
+            };
+            let has_receive_trace = !routes.is_empty();
+            // The direct message appends after existing signals without folding them.
+            // A receive trace must instead follow the receiver's ordered signal fold.
+            if has_receive_trace && process.has_pending_signals() {
+                return Outcome::Miss;
+            }
+            if has_receive_trace && resident.prepare_general_service(target).is_err() {
+                return Outcome::Miss;
+            }
+            let process = resident.process_mut();
+            let placeholder = source.nil();
+            let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
+                process.effective_message_queue_data_off_heap(),
+            );
+            let accepted = source
+                .with_term_ref(message, |term| {
+                    let mut prepared = process
+                        .inbox
+                        .prepare_owner_local_direct_message(placeholder, priority, data_mode)
+                        .ok()?;
+                    if priority
+                        && term
+                            .visit_internal_refs(|reference| {
+                                prepared.observe_priority_marker_reference(reference);
+                            })
+                            .is_err()
+                    {
+                        return None;
+                    }
+                    process.with_empty_owner_local_arrival_frontier(|process| {
+                        prepared.install_existing_owner_word(message);
+                        let (bookmark, marker_units) =
+                            process.inbox.publish_owner_local_direct_message(prepared);
+                        *copy_debit = Some(0);
+                        process.add_signal_count_units(marker_units);
+                        if !routes.is_empty() {
+                            process.install_selected_receive_trace_holder(
+                                dreamvm_process::SelectedPendingReceiveTrace {
+                                    bookmark,
+                                    from: dreamvm_resources::SelectedMessageFrom::Process(
+                                        target.clone(),
+                                    ),
+                                    routes,
+                                    message_source: None,
+                                    batch_prepared: false,
+                                },
+                            );
+                        }
+                        Some(())
+                    })
+                })
+                .ok()
+                .flatten()
+                .is_some();
+            if accepted {
+                #[cfg(feature = "test-observability")]
+                crate::effect_counters::record_fitting_send_publication();
+                if has_receive_trace {
+                    Outcome::PublishedStop
+                } else {
+                    Outcome::Published
                 }
-                Some(())
-            })
+            } else {
+                Outcome::Miss
+            }
         })
-        .ok()
-        .flatten()
-        .is_some();
-    if accepted {
-        #[cfg(feature = "test-observability")]
-        crate::effect_counters::record_fitting_send_publication();
-        if has_receive_trace {
-            Outcome::PublishedStop
-        } else {
-            Outcome::Published
-        }
-    } else {
-        Outcome::Miss
-    }
+        .unwrap_or(Outcome::Miss)
 }
 
 // Commit one original OwnerLocal send through disjoint borrowed owners.

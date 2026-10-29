@@ -46,7 +46,7 @@ pub(crate) enum ResidentAccess<'store> {
 }
 
 impl ResidentAccess<'_> {
-    fn with_current_read<R>(
+    pub(crate) fn with_current_read<R>(
         &self,
         read: impl FnOnce(ActiveBeamResidentReadScope<'_>) -> R,
     ) -> Option<R> {
@@ -59,13 +59,26 @@ impl ResidentAccess<'_> {
         }
     }
 
-    fn with_current_mut<R>(
+    pub(crate) fn with_current_mut<R>(
         &mut self,
         run: impl FnOnce(&mut dreamvm_process::Process) -> R,
     ) -> Option<R> {
         match self {
             Self::Current(scope) => Some(run(scope.process_mut())),
             Self::Split { current, .. } => Some(current.with_process(run)),
+            Self::Unleased(_) => None,
+        }
+    }
+
+    pub(crate) fn with_current_scope<R>(
+        &mut self,
+        run: impl FnOnce(&mut ActiveBeamResidentScope<'_>) -> R,
+    ) -> Option<R> {
+        match self {
+            Self::Current(scope) => Some(run(scope)),
+            Self::Split { metadata, current } => {
+                Some(Self::with_split_scope(metadata, current, run))
+            }
             Self::Unleased(_) => None,
         }
     }
@@ -91,6 +104,7 @@ impl ResidentAccess<'_> {
     pub(crate) fn current_process(&self) -> Option<&dreamvm_process::Process> {
         match self {
             Self::Current(lease) => Some(lease.process()),
+            Self::Split { .. } => unreachable!("a split callback must use a scoped process read"),
             Self::Unleased(_) => None,
         }
     }
@@ -576,6 +590,28 @@ pub(crate) struct ResidentCallbackContext<'context, 'store> {
 }
 
 impl ResidentCallbackContext<'_, '_> {
+    pub(crate) fn split_current(
+        &mut self,
+    ) -> (
+        &mut ProcessState,
+        &mut dreamvm_process::Process,
+        ActiveBeamResidentMetadata<'_>,
+        &Cell<CurrentLeaseDisposition>,
+        Option<&Option<PendingSelectedTimerDelivery>>,
+    ) {
+        let ResidentAccess::Current(scope) = &mut self.residents else {
+            panic!("a current lender requires an active resident lease");
+        };
+        let (process, metadata) = scope.split_borrow();
+        (
+            self.state,
+            process,
+            metadata,
+            self.current_disposition,
+            self.pending_selected_timer_delivery,
+        )
+    }
+
     /// Admit the existing General Service for this exact resident.
     pub(crate) fn prepare_general_service(
         &mut self,
@@ -583,6 +619,11 @@ impl ResidentCallbackContext<'_, '_> {
     ) -> Result<(), crate::resident_store::ResidentSeatError> {
         match &mut self.residents {
             ResidentAccess::Current(resident) => resident.prepare_general_service(target),
+            ResidentAccess::Split { metadata, current } => {
+                ResidentAccess::with_split_scope(metadata, current, |resident| {
+                    resident.prepare_general_service(target)
+                })
+            }
             ResidentAccess::Unleased(store) => store.nominate_pending_service(target, 0, 0),
         }
     }
@@ -691,6 +732,24 @@ impl ResidentCallbackContext<'_, '_> {
                 trace,
                 vm,
             ),
+            ResidentAccess::Split { metadata, current } => {
+                ResidentAccess::with_split_scope(metadata, current, |lease| {
+                    lease.admit_selected_dist_spawn_child(
+                        self.state,
+                        opts,
+                        intent,
+                        peer_node,
+                        remote_parent,
+                        group_leader,
+                        request_ref,
+                        link,
+                        monitor,
+                        reply,
+                        trace,
+                        vm,
+                    )
+                })
+            }
             ResidentAccess::Unleased(store) => store.admit_selected_dist_spawn_child(
                 self.state,
                 opts,
@@ -860,25 +919,26 @@ impl ResidentCallbackContext<'_, '_> {
         } = context;
         let identity_domain = state.identity_domain();
         let term_lease = state.term_domain_lease();
-        let ResidentAccess::Current(resident) = residents else {
-            return dreamvm_process::ResidentNativeMailboxTakeOutcome {
+        residents
+            .with_current_mut(|process| {
+                if process.pid != *pid {
+                    return dreamvm_process::ResidentNativeMailboxTakeOutcome {
+                        work_performed: 0,
+                        result: Ok(None),
+                    };
+                }
+                heap.take(
+                    process,
+                    term_lease,
+                    identity_domain,
+                    crate::process_kernel::REQUEST_SERVICE_WORK,
+                    retirement,
+                )
+            })
+            .unwrap_or(dreamvm_process::ResidentNativeMailboxTakeOutcome {
                 work_performed: 0,
                 result: Ok(None),
-            };
-        };
-        if resident.process().pid != *pid {
-            return dreamvm_process::ResidentNativeMailboxTakeOutcome {
-                work_performed: 0,
-                result: Ok(None),
-            };
-        }
-        heap.take(
-            resident.process_mut(),
-            term_lease,
-            identity_domain,
-            crate::process_kernel::REQUEST_SERVICE_WORK,
-            retirement,
-        )
+            })
     }
 
     fn visit_process(
@@ -1060,6 +1120,31 @@ impl ResidentCallbackContext<'_, '_> {
                 .with_peer_process_address_mut(address, |_, process| {
                     apply_status_disposed(process, write)
                 }),
+            ResidentAccess::Split { metadata, current } => {
+                ResidentAccess::with_split_scope(metadata, current, |resident| {
+                    if !resident.is_current_address(address) {
+                        return resident.with_peer_process_address_mut(address, |_, process| {
+                            apply_status_disposed(process, write)
+                        });
+                    }
+                    resident.prevalidate_close()?;
+                    let (value, disposition) = apply_status_disposed(resident.process_mut(), write);
+                    match disposition {
+                        PeerDisposition::Restore => {}
+                        PeerDisposition::Parked => self
+                            .current_disposition
+                            .set(CurrentLeaseDisposition::Parked),
+                        PeerDisposition::Queued { .. } => self
+                            .current_disposition
+                            .set(CurrentLeaseDisposition::Queued),
+                        #[cfg(all(test, feature = "beam", feature = "test-observability"))]
+                        PeerDisposition::Close => unreachable!(
+                            "a selected semantic action cannot close its destination resident"
+                        ),
+                    }
+                    Ok(value)
+                })
+            }
             ResidentAccess::Unleased(store) => store
                 .with_resident_address_disposed(address, |resident| {
                     apply_status_disposed(&mut resident.process, write)
@@ -1564,6 +1649,12 @@ impl ResidentCallbackContext<'_, '_> {
             ResidentAccess::Current(resident) => resident
                 .process_heap_observation(pid)
                 .expect("an active resident callback observes a coherent store"),
+            ResidentAccess::Split { metadata, current } => {
+                ResidentAccess::with_split_read(metadata, current, |resident| {
+                    resident.process_heap_observation(pid)
+                })
+                .expect("an active resident callback observes a coherent store")
+            }
             ResidentAccess::Unleased(store) => store
                 .process_heap_observation(pid)
                 .expect("an idle resident callback observes a coherent store"),
@@ -1575,6 +1666,12 @@ impl ResidentCallbackContext<'_, '_> {
             ResidentAccess::Current(resident) => resident
                 .set_process_fullsweep_after(pid, value)
                 .expect("an active resident callback mutates a coherent store"),
+            ResidentAccess::Split { metadata, current } => {
+                ResidentAccess::with_split_scope(metadata, current, |resident| {
+                    resident.set_process_fullsweep_after(pid, value)
+                })
+                .expect("an active resident callback mutates a coherent store")
+            }
             ResidentAccess::Unleased(store) => store
                 .set_process_fullsweep_after(pid, value)
                 .expect("an idle resident callback mutates a coherent store"),
@@ -1591,6 +1688,12 @@ impl ResidentCallbackContext<'_, '_> {
             ResidentAccess::Current(resident) => resident
                 .set_process_min_bin_vheap_size(pid, value, vm_floor)
                 .expect("an active resident callback mutates a coherent store"),
+            ResidentAccess::Split { metadata, current } => {
+                ResidentAccess::with_split_scope(metadata, current, |resident| {
+                    resident.set_process_min_bin_vheap_size(pid, value, vm_floor)
+                })
+                .expect("an active resident callback mutates a coherent store")
+            }
             ResidentAccess::Unleased(store) => store
                 .set_process_min_bin_vheap_size(pid, value, vm_floor)
                 .expect("an idle resident callback mutates a coherent store"),
@@ -2153,6 +2256,8 @@ impl ResidentCallbackContext<'_, '_> {
             ResidentAccess::Current(resident) => resident
                 .process_mut()
                 .commit_prepared_timer_cancellation(timer_ref),
+            ResidentAccess::Split { current, .. } => current
+                .with_process(|process| process.commit_prepared_timer_cancellation(timer_ref)),
             ResidentAccess::Unleased(_) => None,
         };
         match prepared {
@@ -2315,6 +2420,14 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
             ResidentAccess::Current(resident) if resident.is_current_pid(pid) => {
                 Some(visit(state, resident.process_mut()))
             }
+            ResidentAccess::Split { metadata, current }
+                if ResidentAccess::with_split_read(metadata, current, |scope| {
+                    scope.is_current_pid(pid)
+                }) =>
+            {
+                Some(current.with_process(|process| visit(state, process)))
+            }
+            ResidentAccess::Split { .. } => None,
             ResidentAccess::Current(_) | ResidentAccess::Unleased(_) => None,
         }
     }

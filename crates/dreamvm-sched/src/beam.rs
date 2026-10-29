@@ -5158,7 +5158,7 @@ impl Scheduler {
     #[doc(hidden)]
     pub fn test_with_resident_ops<R>(
         &mut self,
-        run: impl for<'scope> FnOnce(&mut dreamvm_process::ResidentOps<'scope, 'scope>) -> R,
+        run: impl for<'scope, 'owner> FnOnce(&mut dreamvm_process::ResidentOps<'scope, 'owner>) -> R,
     ) -> R {
         self.claim_test_resident_home();
         self.kernel.with_resident_ops(run)

@@ -3669,16 +3669,26 @@ impl ProcessKernel {
                         break;
                     };
                     let admission = lease.with_exact_resident(|resident, _heap| {
+                        let (process, metadata) = resident.split();
+                        let current = CurrentResident::new(
+                            &resident_pid,
+                            &key,
+                            self.state.identity_domain(),
+                            process,
+                        );
                         let mut context = ResidentCallbackContext {
                             state: &mut self.state,
-                            residents: ResidentAccess::Current(resident),
+                            residents: ResidentAccess::Split {
+                                metadata,
+                                current: &current,
+                            },
                             current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                             pending_selected_timer_delivery: None,
                         };
                         ResidentOps::with_callbacks(
                             &mut context,
                             &ResidentCallbackContext::CALLBACKS,
-                            Some(CurrentResident::new(&resident_pid, &key)),
+                            Some(&current),
                             |residents| {
                                 residents.admit_next_selected_internal_system_task(
                                     &resident_pid,

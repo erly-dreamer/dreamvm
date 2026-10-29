@@ -11835,18 +11835,41 @@ impl ActiveBeamResidentReadScope<'_> {
     }
 
     #[cfg(feature = "beam")]
+    pub(crate) fn has_current_pending_action(&self) -> bool {
+        self.store
+            .pending_action
+            .members
+            .contains(&self.address.slot)
+            && self.store.pending_action.order.contains(&self.address)
+    }
+
+    pub(crate) fn process_heap_observation(
+        &self,
+        pid: &Pid,
+    ) -> Result<Option<dreamvm_process::ProcessHeapObservation>, ResidentSeatError> {
+        if self.is_current_pid(pid) {
+            return Ok(None);
+        }
+        let Some(address) = self
+            .store
+            .writable_address_with_runtime(pid, self.runtime_owner)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            read_active_peer_body(self.store, self.address, self.runtime_owner, address)
+                .heap_observation(),
+        ))
+    }
+
+    #[cfg(feature = "beam")]
     pub(crate) fn native_quiet_ready(&self, key: &dreamvm_process::LocalPidKey) -> bool {
         if ResidentKey::from_local_key(&self.store.identity_domain, key) != Some(self.address.key)
             || self.store.queued_count() != 0
             || self.slot_requests.has_pending_yield_requests()
             || self.required_inbox_prefix.is_pending()
             || self.pending_service.is_some()
-            || (self
-                .store
-                .pending_action
-                .members
-                .contains(&self.address.slot)
-                && self.store.pending_action.order.contains(&self.address))
+            || self.has_current_pending_action()
         {
             return false;
         }
@@ -12080,13 +12103,7 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
         &self,
         pid: &Pid,
     ) -> Result<Option<dreamvm_process::ProcessHeapObservation>, ResidentSeatError> {
-        if self.addresses_pid(pid) {
-            return Ok(None);
-        }
-        let Some(address) = self.address_by_pid(pid)? else {
-            return Ok(None);
-        };
-        Ok(Some(self.read_peer_body(address).heap_observation()))
+        self.read().process_heap_observation(pid)
     }
 
     pub(crate) fn set_process_fullsweep_after(
@@ -12292,11 +12309,7 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
     /// Whether the active resident owns this exact pending action.
     #[cfg(feature = "beam")]
     pub(crate) fn has_current_pending_action(&self) -> bool {
-        self.store
-            .pending_action
-            .members
-            .contains(&self.address.slot)
-            && self.store.pending_action.order.contains(&self.address)
+        self.read().has_current_pending_action()
     }
 
     /// Retire the active resident's exact action after its transaction settles.

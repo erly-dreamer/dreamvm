@@ -8781,13 +8781,8 @@ impl Scheduler {
                                             pending,
                                         );
                                         assert_eq!(interp.pid, erl_pid, "the interpreter and active resident have one pid");
-                                        let crate::process_kernel::ResidentCallbackContext {
-                                            state, residents, current_disposition, pending_selected_timer_delivery,
-                                        } = resident_context;
-                                        let crate::process_kernel::ResidentAccess::Current(scope) = residents else {
-                                            unreachable!("dispatch retains its active resident lease");
-                                        };
-                                        let (process, metadata) = scope.split_borrow();
+                                        let (state, process, metadata, current_disposition, pending_selected_timer_delivery) =
+                                            resident_context.split_current();
                                         let current = CurrentResident::new(
                                             &erl_pid, &current_pid_key, state.identity_domain(), process,
                                         );
@@ -8797,7 +8792,7 @@ impl Scheduler {
                                                 metadata, current: &current,
                                             },
                                             current_disposition,
-                                            pending_selected_timer_delivery: *pending_selected_timer_delivery,
+                                            pending_selected_timer_delivery,
                                         };
                                         let mut resident_backend = dreamvm_process::ResidentCallbackBackend::with_fitting_effects(
                                             &mut split_context, &crate::process_kernel::ResidentCallbackContext::CALLBACKS, &mut fitting_effect,

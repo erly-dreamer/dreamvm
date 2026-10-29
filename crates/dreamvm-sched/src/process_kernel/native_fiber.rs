@@ -3690,17 +3690,22 @@ impl ProcessKernel {
             .expect("a native fiber belongs to this VM");
         let mut detach_retirement = None;
         let taken = lease.with_exact_resident(|resident, mut heap_scope| {
+            let (process, metadata) = resident.split();
+            let current = CurrentResident::new(pid, &key, state.identity_domain(), process);
             let term_context = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
             let mut context = ResidentCallbackContext {
                 state,
-                residents: ResidentAccess::Current(resident),
+                residents: ResidentAccess::Split {
+                    metadata,
+                    current: &current,
+                },
                 current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
                 pending_selected_timer_delivery: None,
             };
             ResidentOps::with_callbacks_with_current_heap_and_native_mailbox_detach_retirement(
                 &mut context,
                 &ResidentCallbackContext::CALLBACKS,
-                CurrentResident::new(pid, &key),
+                &current,
                 &term_context,
                 &mut detach_retirement,
                 |residents| {
