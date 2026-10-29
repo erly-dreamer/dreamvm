@@ -398,6 +398,23 @@ fn persistent_release_keeps_sharing_across_resident_map_versions() {
 }
 
 #[test]
+fn shared_map_versions_and_unread_literal_obey_gc_and_heap_limits() {
+    compare_entry(
+        "shared_map_unread_accounting",
+        concat!(
+            "[{flat,on_heap,survive,{0,0},true,{0,0},true,{200000,0},true,{true,true,true,true,true,1600000,4}},",
+            "{flat,on_heap,kill,{0,0},true,{0,0},true,{200000,0},true,killed},",
+            "{flat,off_heap,survive,{0,0},true,{0,0},true,{200000,0},true,{false,true,false,true,true,1600000,4}},",
+            "{flat,off_heap,kill,{0,0},true,{0,0},true,{200000,0},true,killed},",
+            "{hamt,on_heap,survive,{0,0},true,{0,0},true,{200000,0},true,{true,true,true,true,true,1600000,41}},",
+            "{hamt,on_heap,kill,{0,0},true,{0,0},true,{200000,0},true,killed},",
+            "{hamt,off_heap,survive,{0,0},true,{0,0},true,{200000,0},true,{false,true,false,true,true,1600000,41}},",
+            "{hamt,off_heap,kill,{0,0},true,{0,0},true,{200000,0},true,killed}]",
+        ),
+    );
+}
+
+#[test]
 fn persistent_release_preserves_each_unread_message_copy_purpose() {
     compare_entry(
         "persistent_unread_release",

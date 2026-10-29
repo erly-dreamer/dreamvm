@@ -30,7 +30,8 @@
          persistent_unread_bare_release/0, persistent_unread_bare_target/1,
          persistent_release_dependency_target/2,
          persistent_unread_nested_release/0, persistent_unread_nested_target/2,
-         persistent_map_head_origins/0, persistent_map_version_release/0]).
+         persistent_map_head_origins/0, persistent_map_version_release/0,
+         shared_map_unread_accounting/0]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -1529,3 +1530,73 @@ persistent_map_version_identity(Original, Again, First, Second) ->
      erts_debug:same(Leaf, maps:get(18, Original)),
      erts_debug:same(Leaf, maps:get(17, First)),
      erts_debug:same(Leaf, maps:get(17, Second))}.
+
+%% Keep a resident map version and an unread self-message rooted through
+%% retirement of their shared persistent literal and two collection modes.
+shared_map_unread_accounting() ->
+    [shared_map_unread_probe(Shape, Mode, Limit) ||
+        Shape <- [flat, hamt], Mode <- [on_heap, off_heap],
+        Limit <- [survive, kill]].
+
+shared_map_unread_base(flat) -> #{1 => one, 2 => two, 3 => three};
+shared_map_unread_base(hamt) -> map_age_base().
+
+shared_map_unread_probe(Shape, Mode, Limit) ->
+    Key = {?MODULE, shared_map_unread, Shape, Mode, Limit},
+    Leaf = {erlang:unique_integer([positive]), binary:copy(<<73>>, 1600000)},
+    Map = maps:put(bin, Leaf, shared_map_unread_base(Shape)),
+    ok = persistent_term:put(Key, Map),
+    Parent = self(),
+    Deadline = erlang:monotonic_time(millisecond) + 5000,
+    {Pid, Monitor} = spawn_opt(fun() ->
+        Original = persistent_term:get(Key),
+        Version = maps:put(1, updated, Original),
+        self() ! {unread_map, Original},
+        Parent ! {shared_ready, self()},
+        receive {limit, Include} ->
+            process_flag(max_heap_size, #{size => 100000, kill => true,
+                error_logger => false, include_shared_binaries => Include})
+        after 5000 -> error(shared_limit_timeout) end,
+        Parent ! {shared_limited, self()},
+        receive inspect ->
+            Received = receive {unread_map, Value} -> Value
+                       after 5000 -> error(shared_payload_timeout) end,
+            OriginalLeaf = maps:get(bin, Original),
+            VersionLeaf = maps:get(bin, Version),
+            ReceivedLeaf = maps:get(bin, Received),
+            Report = {erts_debug:same(Original, Received),
+                erts_debug:same(OriginalLeaf, VersionLeaf),
+                erts_debug:same(OriginalLeaf, ReceivedLeaf),
+                Original =:= Received, maps:get(1, Version) =:= updated,
+                byte_size(element(2, ReceivedLeaf)), map_size(Original)},
+            Parent ! {shared_report, self(), Report},
+            receive stop -> {Original, Version, Received} end
+        after 5000 -> error(shared_inspect_timeout) end
+    end, [monitor, {min_heap_size, 10000}, {message_queue_data, Mode}]),
+    receive {shared_ready, Pid} -> ok
+    after persistent_release_remaining(Deadline) -> error(shared_ready_timeout) end,
+    true = persistent_term:erase(Key),
+    _ = persistent_release_wait(Pid, Deadline),
+    Pid ! {limit, Limit =:= kill},
+    receive {shared_limited, Pid} -> ok
+    after persistent_release_remaining(Deadline) -> error(shared_limited_timeout) end,
+    Before = map_binary_usage(Pid),
+    Minor = erlang:garbage_collect(Pid, [{type, minor}]),
+    MinorUsage = map_binary_usage(Pid),
+    Full = erlang:garbage_collect(Pid, [{type, major}]),
+    FullUsage = map_binary_usage(Pid),
+    Final = erlang:garbage_collect(Pid, [{type, major}]),
+    Result = case Limit of
+        survive ->
+            Pid ! inspect,
+            Report = receive {shared_report, Pid, Value} -> Value
+                     after persistent_release_remaining(Deadline) -> error(shared_report_timeout) end,
+            Pid ! stop,
+            receive {'DOWN', Monitor, process, Pid, normal} -> ok
+            after persistent_release_remaining(Deadline) -> error(shared_down_timeout) end,
+            Report;
+        kill ->
+            receive {'DOWN', Monitor, process, Pid, Reason} -> Reason
+            after persistent_release_remaining(Deadline) -> error(shared_kill_timeout) end
+    end,
+    {Shape, Mode, Limit, Before, Minor, MinorUsage, Full, FullUsage, Final, Result}.
