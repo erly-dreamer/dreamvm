@@ -843,20 +843,14 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
         })
     }
 
-    fn class_guard(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, integer: bool, predicate: &mut bool)
+    fn class_guard(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, fail: u32, integer: bool, predicate: &mut bool)
         -> dreamvm_native_code::CanonicalRunOutcome
     {
         self.zero_cost_action(receipt, |dispatcher| {
-            let owner = dispatcher.cur_module.owner().dispatch_borrow();
-            let fail = match (integer, owner.module().instructions.get(dispatcher.process.ip)) {
-                (true, Some(Instruction::IsInteger { fail, .. })) => fail,
-                (false, Some(Instruction::IsNil { fail, .. })) => fail,
-                _ => return Ok(false),
-            };
             let class = dispatcher.selected_operand_class(&Operand::Register(source)).map_err(DispatchStop::Error)?;
             let passed = if integer { matches!(class, LexicalTermClass::Integer) } else { matches!(class, LexicalTermClass::Nil) };
             if passed { dispatcher.process.ip += 1; } else {
-                Dispatcher::continue_or_stop(dispatcher.record_guard_fail(fail).map_err(DispatchStop::Error)?)?;
+                Dispatcher::continue_or_stop(dispatcher.record_guard_fail(&Label(fail)).map_err(DispatchStop::Error)?)?;
             }
             *predicate = passed;
             Ok(true)
@@ -865,31 +859,37 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
 
     /// Test the original integer guard.
     #[doc(hidden)]
-    pub fn is_integer(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, predicate: &mut bool)
-        -> dreamvm_native_code::CanonicalRunOutcome { self.class_guard(receipt, source, true, predicate) }
+    pub fn is_integer(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, fail: u32, predicate: &mut bool)
+        -> dreamvm_native_code::CanonicalRunOutcome { self.class_guard(receipt, source, fail, true, predicate) }
 
     /// Test the original nil guard.
     #[doc(hidden)]
-    pub fn is_nil(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, predicate: &mut bool)
-        -> dreamvm_native_code::CanonicalRunOutcome { self.class_guard(receipt, source, false, predicate) }
+    pub fn is_nil(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, fail: u32, predicate: &mut bool)
+        -> dreamvm_native_code::CanonicalRunOutcome { self.class_guard(receipt, source, fail, false, predicate) }
 
     /// Execute the original arithmetic order guard under its lexical owner.
     #[doc(hidden)]
-    pub fn is_ge(&mut self, receipt: &mut NativeCanonicalRunReceipt, left: Option<Register>, right: Option<Register>, predicate: &mut bool)
+    pub fn is_ge(&mut self, receipt: &mut NativeCanonicalRunReceipt, left: Option<Register>, right: Option<Register>, fail: u32, predicate: &mut bool)
         -> dreamvm_native_code::CanonicalRunOutcome
     {
         self.zero_cost_action(receipt, |dispatcher| {
             let owner = dispatcher.cur_module.owner().dispatch_borrow();
             let ip = dispatcher.process.ip;
-            let Some(Instruction::IsGe { fail, a, b }) = owner.module().instructions.get(ip) else { return Ok(false) };
             let left = left.map(Operand::Register);
             let right = right.map(Operand::Register);
+            let (a, b) = match (left.as_ref(), right.as_ref()) {
+                (Some(a), Some(b)) => (a, b),
+                _ => {
+                    let Some(Instruction::IsGe { a, b, .. }) = owner.module().instructions.get(ip) else { return Ok(false) };
+                    (left.as_ref().unwrap_or(a), right.as_ref().unwrap_or(b))
+                }
+            };
             let mut fcalls = dispatcher.process.fcalls;
-            let order = dispatcher.selected_arithmetic_order(left.as_ref().unwrap_or(a), right.as_ref().unwrap_or(b), ip, &mut fcalls);
+            let order = dispatcher.selected_arithmetic_order(a, b, ip, &mut fcalls);
             dispatcher.process.fcalls = fcalls;
             let passed = order.map_err(DispatchStop::Error)? != std::cmp::Ordering::Less;
             if passed { dispatcher.process.ip += 1; } else {
-                Dispatcher::continue_or_stop(dispatcher.record_guard_fail(fail).map_err(DispatchStop::Error)?)?;
+                Dispatcher::continue_or_stop(dispatcher.record_guard_fail(&Label(fail)).map_err(DispatchStop::Error)?)?;
             }
             *predicate = passed;
             Ok(true)
@@ -913,19 +913,25 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
 
     /// Execute an exact equality guard using its source-bound operands.
     #[doc(hidden)]
-    pub fn is_eq_exact(&mut self, receipt: &mut NativeCanonicalRunReceipt, left: Option<Register>, right: Option<Register>, predicate: &mut bool)
+    pub fn is_eq_exact(&mut self, receipt: &mut NativeCanonicalRunReceipt, left: Option<Register>, right: Option<Register>, fail: u32, predicate: &mut bool)
         -> dreamvm_native_code::CanonicalRunOutcome
     {
         self.zero_cost_action(receipt, |dispatcher| {
             let owner = dispatcher.cur_module.owner().dispatch_borrow();
             let ip = dispatcher.process.ip;
-            let Some(Instruction::IsEqExact { fail, a, b }) = owner.module().instructions.get(ip) else { return Ok(false) };
             let left = left.map(Operand::Register);
             let right = right.map(Operand::Register);
-            let passed = dispatcher.selected_equality(left.as_ref().unwrap_or(a), right.as_ref().unwrap_or(b), ip,
+            let (a, b) = match (left.as_ref(), right.as_ref()) {
+                (Some(a), Some(b)) => (a, b),
+                _ => {
+                    let Some(Instruction::IsEqExact { a, b, .. }) = owner.module().instructions.get(ip) else { return Ok(false) };
+                    (left.as_ref().unwrap_or(a), right.as_ref().unwrap_or(b))
+                }
+            };
+            let passed = dispatcher.selected_equality(a, b, ip,
                 PreparedLexicalSemanticPurpose::ExactEquality).map_err(DispatchStop::Error)?;
             if passed { dispatcher.process.ip += 1; } else {
-                Dispatcher::continue_or_stop(dispatcher.record_guard_fail(fail).map_err(DispatchStop::Error)?)?;
+                Dispatcher::continue_or_stop(dispatcher.record_guard_fail(&Label(fail)).map_err(DispatchStop::Error)?)?;
             }
             *predicate = passed;
             Ok(true)
@@ -934,13 +940,13 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
 
     /// Test the original tagged tuple under its activated atom owner.
     #[doc(hidden)]
-    pub fn tagged_tuple(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, arity: u32, coordinate: u32, predicate: &mut bool)
+    pub fn tagged_tuple(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, arity: u32, coordinate: u32, fail: u32, predicate: &mut bool)
         -> dreamvm_native_code::CanonicalRunOutcome
     {
         if coordinate != receipt.source_ip { return dreamvm_native_code::CanonicalRunOutcome::ProtocolError; }
         self.zero_cost_action(receipt, |dispatcher| {
             let owner = dispatcher.cur_module.owner().dispatch_borrow();
-            let Some(Instruction::IsTaggedTuple { fail, tag, .. }) = owner.module().instructions.get(coordinate as usize) else { return Ok(false) };
+            let Some(Instruction::IsTaggedTuple { tag, .. }) = owner.module().instructions.get(coordinate as usize) else { return Ok(false) };
             let terms = dispatcher.proc_ctx.as_ref().and_then(|ctx| ctx.term_context)
                 .ok_or(DispatchStop::Error(InterpError::MissingLexicalTermLender))?;
             let passed = with_lexical_operand(&Operand::Register(source), dispatcher.process,
@@ -948,7 +954,7 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
                     term.is_tagged_tuple(arity as usize, owner.atom(*tag)).map_err(|_| InterpError::MalformedLexicalOperand)
                 }).map_err(DispatchStop::Error)?;
             if passed { dispatcher.process.ip += 1; } else {
-                Dispatcher::continue_or_stop(dispatcher.record_guard_fail(fail).map_err(DispatchStop::Error)?)?;
+                Dispatcher::continue_or_stop(dispatcher.record_guard_fail(&Label(fail)).map_err(DispatchStop::Error)?)?;
             }
             *predicate = passed;
             Ok(true)

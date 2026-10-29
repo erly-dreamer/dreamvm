@@ -309,24 +309,24 @@ pub(super) extern "C" fn send(run: *mut CanonicalRunPrefix, code: *const Canonic
     with_leaf(run, code, source, |context, receipt, _run| context.scope.send(receipt))
 }
 
-pub(super) extern "C" fn is_eq_exact(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, left: u32, right: u32, kinds: u32) -> u32 {
+pub(super) extern "C" fn is_eq_exact(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, left: u32, right: u32, kinds: u32, fail: u32) -> u32 {
     if kinds & !3 != 0 { return Outcome::ProtocolError as u32; }
     let decode = |value, bit| if kinds & bit == 0 { register(value).map(Some) } else { Some(None) };
     let (Some(left_reg), Some(right_reg)) = (decode(left, 1), decode(right, 2)) else { return Outcome::ProtocolError as u32 };
     with_leaf(run, code, source, |context, receipt, run| {
         if (kinds & 1 != 0 && left != receipt.source_ip) || (kinds & 2 != 0 && right != receipt.source_ip) { return Outcome::ProtocolError; }
         let mut passed = false;
-        let status = context.scope.is_eq_exact(receipt, left_reg, right_reg, &mut passed);
+        let status = context.scope.is_eq_exact(receipt, left_reg, right_reg, fail, &mut passed);
         if status == Outcome::Continue { run.predicate = u32::from(passed); }
         status
     })
 }
 
-pub(super) extern "C" fn tagged_tuple(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, operand: u32, arity: u32, coordinate: u32) -> u32 {
+pub(super) extern "C" fn tagged_tuple(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, operand: u32, arity: u32, coordinate: u32, fail: u32) -> u32 {
     let Some(operand) = register(operand) else { return Outcome::ProtocolError as u32 };
     with_leaf(run, code, source, |context, receipt, run| {
         let mut passed = false;
-        let status = context.scope.tagged_tuple(receipt, operand, arity, coordinate, &mut passed);
+        let status = context.scope.tagged_tuple(receipt, operand, arity, coordinate, fail, &mut passed);
         if status == Outcome::Continue { run.predicate = u32::from(passed); }
         status
     })
@@ -438,7 +438,7 @@ pub(crate) fn invoke_canonical_run<'invoke, 'scope, 'dispatch, 'ctx, 'heap>(
         scope: (&mut context as *mut CanonicalRunContext<'_, '_, '_, '_, '_>).cast(),
         active_code: initial.code,
         helpers: CanonicalRunHelpers {
-            label, line, tagged_tuple, is_eq_exact, loop_rec, loop_rec_end, remove_message, wait, send,
+            label, line, tagged_tuple, is_eq_exact, is_ge, is_integer, is_nil, move_literal, loop_rec, loop_rec_end, remove_message, wait, send,
             allocate, allocate_heap, deallocate, init_yregs, move_value, swap,
             get_tuple_element: tuple_element, get_list, put_list, select_val,
             try_begin, try_end, test_heap, put_tuple, scalar_prepare, scalar_publish,
@@ -488,4 +488,43 @@ pub(crate) fn invoke_canonical_run<'invoke, 'scope, 'dispatch, 'ctx, 'heap>(
     }
     let (output, panic) = context.scope.into_output();
     Some(CanonicalRunInvocationResult { status, output, panic })
+}
+
+
+pub(super) extern "C" fn is_integer(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, operand: u32, fail: u32) -> u32 {
+    let Some(operand) = register(operand) else { return Outcome::ProtocolError as u32 };
+    with_leaf(run, code, source, |context, receipt, run| {
+        let mut passed = false;
+        let status = context.scope.is_integer(receipt, operand, fail, &mut passed);
+        if status == Outcome::Continue { run.predicate = u32::from(passed); }
+        status
+    })
+}
+
+pub(super) extern "C" fn is_nil(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, operand: u32, fail: u32) -> u32 {
+    let Some(operand) = register(operand) else { return Outcome::ProtocolError as u32 };
+    with_leaf(run, code, source, |context, receipt, run| {
+        let mut passed = false;
+        let status = context.scope.is_nil(receipt, operand, fail, &mut passed);
+        if status == Outcome::Continue { run.predicate = u32::from(passed); }
+        status
+    })
+}
+
+pub(super) extern "C" fn is_ge(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, left: u32, right: u32, kinds: u32, fail: u32) -> u32 {
+    if kinds & !3 != 0 { return Outcome::ProtocolError as u32; }
+    let decode = |value, bit| if kinds & bit == 0 { register(value).map(Some) } else { Some(None) };
+    let (Some(left_reg), Some(right_reg)) = (decode(left, 1), decode(right, 2)) else { return Outcome::ProtocolError as u32 };
+    with_leaf(run, code, source, |context, receipt, run| {
+        if (kinds & 1 != 0 && left != receipt.source_ip) || (kinds & 2 != 0 && right != receipt.source_ip) { return Outcome::ProtocolError; }
+        let mut passed = false;
+        let status = context.scope.is_ge(receipt, left_reg, right_reg, fail, &mut passed);
+        if status == Outcome::Continue { run.predicate = u32::from(passed); }
+        status
+    })
+}
+
+pub(super) extern "C" fn move_literal(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, coordinate: u32, destination: u32) -> u32 {
+    let Some(destination) = register(destination) else { return Outcome::ProtocolError as u32 };
+    with_leaf(run, code, source, |context, receipt, _run| context.scope.move_literal(receipt, coordinate, destination))
 }
