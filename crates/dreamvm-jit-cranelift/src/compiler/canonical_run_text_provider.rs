@@ -161,6 +161,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn real_gen_server_child_transfer_rejects_reversed_return_guard() {
+        use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
+        let _ = dreamvm_bif_erlang::process::selected_process_bif_link_anchor();
+        let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/gen_server"))
+            .expect("committed pinned OTP gen_server");
+        let module = dreamvm_ir::lower(&beam, &bifs).expect("real source lowers");
+        let function = module.functions.iter().find(|function| function.arity == 3
+            && module.atom(function.name).is_some_and(|name| name.as_str() == "handle_msg"))
+            .expect("real gen_server request function");
+        let runtime = RuntimeIdentity {
+            otp_release: "test".to_owned(), runtime_profile: "test".to_owned(),
+            runtime_archives: BTreeMap::new(), features: BTreeSet::new(), capabilities: BTreeSet::new(),
+            helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+            bif_abi: crate::static_catalog::static_bif_abi_fingerprint(&bifs).expect("BIF ABI"),
+        };
+        let prepared = PreparedCanonicalRunTextArtifactBuild::prepare(&module, function, &bifs, runtime, u64::MAX)
+            .expect("bound gen_server source");
+        let expected = source_fingerprint(&prepared.plan, &prepared.sources);
+        let mut object = baseline_object_module(prepared.key()).expect("baseline object");
+        let mut draft = lower_canonical_run(&mut object, &prepared.sources);
+        assert!(verify_completed_canonical_run(&draft.context.func, &prepared.verification_plan, &prepared.verification_sources, expected).is_some());
+        let target_offset = (core::mem::offset_of!(crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalRunPrefix, target)
+            + core::mem::offset_of!(crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView, entry)) as i32;
+        let child = draft.context.func.layout.blocks().flat_map(|block| draft.context.func.layout.block_insts(block))
+            .find(|&inst| {
+                let function = &draft.context.func;
+                if function.dfg.insts[inst].opcode() != Opcode::CallIndirect { return false; }
+                let Some(&callee) = function.dfg.inst_args(inst).first() else { return false; };
+                let ValueDef::Result(load, _) = function.dfg.value_def(callee) else { return false; };
+                matches!(function.dfg.insts[load], InstructionData::Load { offset, .. } if i32::from(offset) == target_offset)
+            }).expect("real gen_server emits an indirect child call");
+        let block = draft.context.func.layout.inst_block(child).expect("child call block");
+        let branch = draft.context.func.layout.last_inst(block).expect("child return branch");
+        let InstructionData::Brif { blocks, .. } = &mut draft.context.func.dfg.insts[branch] else { panic!("child call must branch on return") };
+        blocks.swap(0, 1);
+        assert!(verify_completed_canonical_run(&draft.context.func, &prepared.verification_plan, &prepared.verification_sources, expected).is_none());
+        let emitted = prepared.emit(4 * 1024 * 1024).expect("inspected linked-call object");
+        assert!(emitted.proof.matches(&emitted.artifact));
+    }
+
+    #[test]
     fn real_counter_producer_rejects_changed_source_receipt() {
         let _ = dreamvm_bif_erlang::process::selected_process_bif_link_anchor();
         let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
