@@ -42,6 +42,8 @@ pub(crate) mod observation {
         pub(crate) parent_entries: u32,
         pub(crate) parent_steps: u32,
         pub(crate) parent_before_source: Option<u32>,
+        pub(crate) parent_helper_before: Option<u32>,
+        pub(crate) parent_pressure_on_refusal: bool,
         pub(crate) parent_exit_status: Option<u32>,
         pub(crate) external_ready: u32,
         pub(crate) external_declined: u32,
@@ -58,7 +60,7 @@ pub(crate) mod observation {
         static LOOP_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
         static CHILD_PID: std::cell::RefCell<Option<dreamvm_term::Pid>> = const { std::cell::RefCell::new(None) };
         static FORCE_MINOR: Cell<bool> = const { Cell::new(false) };
-        static COUNTS: Cell<Counts> = const { Cell::new(Counts { parent_entries: 0, parent_steps: 0, parent_before_source: None, parent_exit_status: None, external_ready: 0, external_declined: 0, linked_child_steps: 0, restored_calls: 0, tail_transfers: 0, forced_minor: false, root_inventory: None, fresh_parent_tuple: false }) };
+        static COUNTS: Cell<Counts> = const { Cell::new(Counts { parent_entries: 0, parent_steps: 0, parent_before_source: None, parent_helper_before: None, parent_pressure_on_refusal: false, parent_exit_status: None, external_ready: 0, external_declined: 0, linked_child_steps: 0, restored_calls: 0, tail_transfers: 0, forced_minor: false, root_inventory: None, fresh_parent_tuple: false }) };
     }
     pub(crate) fn begin(parent_plan: [u8; 32], child_plan: [u8; 32], loop_plan: [u8; 32]) {
         PARENT_PLAN.set(Some(parent_plan));
@@ -118,10 +120,14 @@ pub(crate) mod observation {
         COUNTS.set(counts);
         forced
     }
-    pub(super) fn completed(plan: Option<[u8; 32]>, depth: usize, status: super::Outcome) {
+    pub(super) fn completed(plan: Option<[u8; 32]>, depth: usize, ip: u32, pressure: bool, status: super::Outcome) {
         let mut counts = COUNTS.get();
         if plan == PARENT_PLAN.get() && status == super::Outcome::Continue {
             counts.parent_steps = counts.parent_steps.saturating_add(1);
+        }
+        if plan == PARENT_PLAN.get() && status == super::Outcome::BeforeSource {
+            counts.parent_helper_before.get_or_insert(ip);
+            counts.parent_pressure_on_refusal = pressure;
         }
         if depth > 0 && plan == CHILD_PLAN.get() && status == super::Outcome::Continue {
             counts.linked_child_steps = counts.linked_child_steps.saturating_add(1);
@@ -196,8 +202,6 @@ unsafe fn with_leaf(
         #[cfg(test)]
         let (observed_plan, observed_depth) = (scope.slots.plan_fingerprint(scope.active_slot), scope.depth);
         let status = operation(scope, &mut receipt, run);
-        #[cfg(test)]
-        observation::completed(observed_plan, observed_depth, status);
         run.source_ordinal = receipt.source_ordinal;
         run.source_ip = receipt.source_ip;
         run.paid_phase = receipt.paid_phase;
@@ -210,6 +214,8 @@ unsafe fn with_leaf(
             run.allocation_pressure = u32::from(pressure);
             run.step_cap = cap;
         }
+        #[cfg(test)]
+        observation::completed(observed_plan, observed_depth, receipt.source_ip, run.allocation_pressure != 0, status);
         status
     }));
     match outcome {
