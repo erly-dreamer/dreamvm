@@ -325,12 +325,18 @@ pub(crate) fn lower_canonical_run(
                 continue;
             }
         }
-        if let CanonicalRunOperation::CrossTail { label, arity } | CanonicalRunOperation::ExternalTail { coordinate: label, arity } = source.operation {
-            let helper_offset = if matches!(source.operation, CanonicalRunOperation::ExternalTail { .. }) {
-                offset_of!(CanonicalRunHelpers, external_tail_prepare)
-            } else {
-                offset_of!(CanonicalRunHelpers, local_tail_prepare)
-            };
+        if let CanonicalRunOperation::CrossTail { label, arity }
+        | CanonicalRunOperation::ExternalTail {
+            coordinate: label,
+            arity,
+        } = source.operation
+        {
+            let helper_offset =
+                if matches!(source.operation, CanonicalRunOperation::ExternalTail { .. }) {
+                    offset_of!(CanonicalRunHelpers, external_tail_prepare)
+                } else {
+                    offset_of!(CanonicalRunHelpers, local_tail_prepare)
+                };
             let helper = builder.ins().load(
                 I64,
                 MemFlagsData::new(),
@@ -518,7 +524,14 @@ pub(crate) fn lower_canonical_run(
             }
         }
         let selected_leaf = match source.operation {
-            CanonicalRunOperation::SelfBif { coordinate, destination } => Some((offset_of!(CanonicalRunHelpers, self_bif), vec![u64::from(coordinate), u64::from(destination)], false)),
+            CanonicalRunOperation::SelfBif {
+                coordinate,
+                destination,
+            } => Some((
+                offset_of!(CanonicalRunHelpers, self_bif),
+                vec![u64::from(coordinate), u64::from(destination)],
+                false,
+            )),
             CanonicalRunOperation::SelectVal {
                 source,
                 table_coordinate,
@@ -527,12 +540,53 @@ pub(crate) fn lower_canonical_run(
                 vec![u64::from(source), u64::from(table_coordinate)],
                 false,
             )),
-            CanonicalRunOperation::IsTuple { source, fail } => Some((offset_of!(CanonicalRunHelpers, is_tuple), vec![u64::from(source), u64::from(fail)], false)),
-            CanonicalRunOperation::IsNonemptyList { source, fail } => Some((offset_of!(CanonicalRunHelpers, is_nonempty_list), vec![u64::from(source), u64::from(fail)], false)),
-            CanonicalRunOperation::IsReference { source, fail } => Some((offset_of!(CanonicalRunHelpers, is_reference), vec![u64::from(source), u64::from(fail)], false)),
-            CanonicalRunOperation::TestArity { source, arity, fail } => Some((offset_of!(CanonicalRunHelpers, test_arity), vec![u64::from(source), u64::from(arity), u64::from(fail)], false)),
-            CanonicalRunOperation::IsLt { left, right, kinds, fail } => Some((offset_of!(CanonicalRunHelpers, is_lt), vec![u64::from(left), u64::from(right), u64::from(kinds), u64::from(fail)], false)),
-            CanonicalRunOperation::SelectTupleArity { source, table_coordinate } => Some((offset_of!(CanonicalRunHelpers, select_tuple_arity), vec![u64::from(source), u64::from(table_coordinate)], false)),
+            CanonicalRunOperation::IsTuple { source, fail } => Some((
+                offset_of!(CanonicalRunHelpers, is_tuple),
+                vec![u64::from(source), u64::from(fail)],
+                false,
+            )),
+            CanonicalRunOperation::IsNonemptyList { source, fail } => Some((
+                offset_of!(CanonicalRunHelpers, is_nonempty_list),
+                vec![u64::from(source), u64::from(fail)],
+                false,
+            )),
+            CanonicalRunOperation::IsReference { source, fail } => Some((
+                offset_of!(CanonicalRunHelpers, is_reference),
+                vec![u64::from(source), u64::from(fail)],
+                false,
+            )),
+            CanonicalRunOperation::TestArity {
+                source,
+                arity,
+                fail,
+            } => Some((
+                offset_of!(CanonicalRunHelpers, test_arity),
+                vec![u64::from(source), u64::from(arity), u64::from(fail)],
+                false,
+            )),
+            CanonicalRunOperation::IsLt {
+                left,
+                right,
+                kinds,
+                fail,
+            } => Some((
+                offset_of!(CanonicalRunHelpers, is_lt),
+                vec![
+                    u64::from(left),
+                    u64::from(right),
+                    u64::from(kinds),
+                    u64::from(fail),
+                ],
+                false,
+            )),
+            CanonicalRunOperation::SelectTupleArity {
+                source,
+                table_coordinate,
+            } => Some((
+                offset_of!(CanonicalRunHelpers, select_tuple_arity),
+                vec![u64::from(source), u64::from(table_coordinate)],
+                false,
+            )),
             CanonicalRunOperation::IsInteger { source, fail } => Some((
                 offset_of!(CanonicalRunHelpers, is_integer),
                 vec![u64::from(source), u64::from(fail)],
@@ -713,7 +767,11 @@ pub(crate) fn lower_canonical_run(
         let failure = source
             .failure
             .and_then(|next| blocks.get(next as usize).copied());
-        let is_select = matches!(source.operation, CanonicalRunOperation::SelectVal { .. } | CanonicalRunOperation::SelectTupleArity { .. });
+        let is_select = matches!(
+            source.operation,
+            CanonicalRunOperation::SelectVal { .. }
+                | CanonicalRunOperation::SelectTupleArity { .. }
+        );
         let branch_valid = !is_select
             || source
                 .select_targets

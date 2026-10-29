@@ -52,13 +52,21 @@ fn helper_offsets(operation: CanonicalRunOperation) -> &'static [usize] {
         CanonicalRunOperation::Label => &[offset_of!(CanonicalRunHelpers, label)],
         CanonicalRunOperation::Line => &[offset_of!(CanonicalRunHelpers, line)],
         CanonicalRunOperation::IsTuple { .. } => &[offset_of!(CanonicalRunHelpers, is_tuple)],
-        CanonicalRunOperation::IsNonemptyList { .. } => &[offset_of!(CanonicalRunHelpers, is_nonempty_list)],
-        CanonicalRunOperation::IsReference { .. } => &[offset_of!(CanonicalRunHelpers, is_reference)],
+        CanonicalRunOperation::IsNonemptyList { .. } => {
+            &[offset_of!(CanonicalRunHelpers, is_nonempty_list)]
+        }
+        CanonicalRunOperation::IsReference { .. } => {
+            &[offset_of!(CanonicalRunHelpers, is_reference)]
+        }
         CanonicalRunOperation::TestArity { .. } => &[offset_of!(CanonicalRunHelpers, test_arity)],
         CanonicalRunOperation::IsLt { .. } => &[offset_of!(CanonicalRunHelpers, is_lt)],
-        CanonicalRunOperation::SelectTupleArity { .. } => &[offset_of!(CanonicalRunHelpers, select_tuple_arity)],
+        CanonicalRunOperation::SelectTupleArity { .. } => {
+            &[offset_of!(CanonicalRunHelpers, select_tuple_arity)]
+        }
         CanonicalRunOperation::SelfBif { .. } => &[offset_of!(CanonicalRunHelpers, self_bif)],
-        CanonicalRunOperation::ExternalTail { .. } => &[offset_of!(CanonicalRunHelpers, external_tail_prepare)],
+        CanonicalRunOperation::ExternalTail { .. } => {
+            &[offset_of!(CanonicalRunHelpers, external_tail_prepare)]
+        }
         CanonicalRunOperation::IsInteger { .. } => &[offset_of!(CanonicalRunHelpers, is_integer)],
         CanonicalRunOperation::IsNil { .. } => &[offset_of!(CanonicalRunHelpers, is_nil)],
         CanonicalRunOperation::IsGe { .. } => &[offset_of!(CanonicalRunHelpers, is_ge)],
@@ -122,15 +130,32 @@ fn helper_operands(
     use CanonicalRunOperation as O;
     let words = match operation {
         O::Label | O::Line | O::Return | O::RemoveMessage | O::Send => vec![],
-        O::IsInteger { source, fail } | O::IsNil { source, fail } | O::IsTuple { source, fail } | O::IsNonemptyList { source, fail } | O::IsReference { source, fail } => vec![source, fail],
-        O::TestArity { source, arity, fail } => vec![source, arity, fail],
-        O::IsLt { left, right, kinds, fail } | O::IsGe {
+        O::IsInteger { source, fail }
+        | O::IsNil { source, fail }
+        | O::IsTuple { source, fail }
+        | O::IsNonemptyList { source, fail }
+        | O::IsReference { source, fail } => vec![source, fail],
+        O::TestArity {
+            source,
+            arity,
+            fail,
+        } => vec![source, arity, fail],
+        O::IsLt {
+            left,
+            right,
+            kinds,
+            fail,
+        }
+        | O::IsGe {
             left,
             right,
             kinds,
             fail,
         } => vec![left, right, kinds, fail],
-        O::SelfBif { coordinate, destination } => vec![coordinate, destination],
+        O::SelfBif {
+            coordinate,
+            destination,
+        } => vec![coordinate, destination],
         O::MoveLiteral {
             coordinate,
             destination,
@@ -153,7 +178,11 @@ fn helper_operands(
             destination,
             operand_coordinate,
         } => vec![destination, operand_coordinate],
-        O::SelectTupleArity { source, table_coordinate } | O::SelectVal {
+        O::SelectTupleArity {
+            source,
+            table_coordinate,
+        }
+        | O::SelectVal {
             source,
             table_coordinate,
         } => vec![source, table_coordinate],
@@ -184,7 +213,9 @@ fn helper_operands(
         O::LocalCall { label, arity }
         | O::LocalTail { label, arity, .. }
         | O::CrossTail { label, arity } => vec![label, arity],
-        O::ExternalTail { coordinate, arity } | O::ExternalCall { coordinate, arity } => vec![coordinate, arity],
+        O::ExternalTail { coordinate, arity } | O::ExternalCall { coordinate, arity } => {
+            vec![coordinate, arity]
+        }
         O::FunCall { register, arity } => vec![register, arity],
         O::Scalar {
             inputs,
@@ -763,7 +794,11 @@ pub(crate) fn audit_helper_outcomes(function: &Function, sources: &[CanonicalRun
                 None if constant_return(function, failure, CanonicalRunOutcome::Handoff) => {}
                 _ => return false,
             }
-        } else if matches!(source.operation, CanonicalRunOperation::SelectVal { .. } | CanonicalRunOperation::SelectTupleArity { .. }) {
+        } else if matches!(
+            source.operation,
+            CanonicalRunOperation::SelectVal { .. }
+                | CanonicalRunOperation::SelectTupleArity { .. }
+        ) {
             let mut current = success;
             for &(case, target) in &source.select_targets {
                 let Some(last) = function.layout.last_inst(current) else {
@@ -1237,7 +1272,10 @@ pub(crate) fn audit_tail_transfers(function: &Function, sources: &[CanonicalRunS
         let Some(block) = function.layout.inst_block(prepare) else {
             return false;
         };
-        if matches!(source.operation, CanonicalRunOperation::CrossTail { .. } | CanonicalRunOperation::ExternalTail { .. }) {
+        if matches!(
+            source.operation,
+            CanonicalRunOperation::CrossTail { .. } | CanonicalRunOperation::ExternalTail { .. }
+        ) {
             let Some(&result) = function.dfg.inst_results(prepare).first() else {
                 return false;
             };
@@ -1828,7 +1866,9 @@ pub(crate) fn audit_closed_control(function: &Function, sources: &[CanonicalRunS
                 };
                 let expected_debit = u32::from(matches!(
                     source.operation,
-                    CanonicalRunOperation::Return | CanonicalRunOperation::CrossTail { .. } | CanonicalRunOperation::ExternalTail { .. }
+                    CanonicalRunOperation::Return
+                        | CanonicalRunOperation::CrossTail { .. }
+                        | CanonicalRunOperation::ExternalTail { .. }
                 ));
                 if source.debit != expected_debit || !return_value(function, block, result) {
                     return false;

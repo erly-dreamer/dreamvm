@@ -1170,50 +1170,97 @@ mod tests {
     }
     #[test]
     fn real_reply_guards_and_external_tail_reject_wrong_helpers() {
+        use crate::execution_word_lowering::canonical_run_entry_adapter::{
+            CanonicalRunHelpers, CanonicalRunPrefix,
+        };
         use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
-        use crate::execution_word_lowering::canonical_run_entry_adapter::{CanonicalRunHelpers, CanonicalRunPrefix};
         let _ = dreamvm_bif_erlang::process::selected_process_bif_link_anchor();
         let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
         for (fixture, name, arity, required) in [
-            ("otp/gen", "reply", 2, vec![
-                core::mem::offset_of!(CanonicalRunHelpers, is_tuple),
-                core::mem::offset_of!(CanonicalRunHelpers, is_nonempty_list),
-                core::mem::offset_of!(CanonicalRunHelpers, test_arity),
-                core::mem::offset_of!(CanonicalRunHelpers, is_reference),
-            ]),
-            ("g1_counter", "increment", 1, vec![
-                core::mem::offset_of!(CanonicalRunHelpers, external_tail_prepare),
-            ]),
-            ("otp/gen", "do_call", 4, vec![
-                core::mem::offset_of!(CanonicalRunHelpers, self_bif),
-            ]),
-            ("otp/gen_server", "handle_msg", 3, vec![
-                core::mem::offset_of!(CanonicalRunHelpers, select_tuple_arity),
-            ]),
+            (
+                "otp/gen",
+                "reply",
+                2,
+                vec![
+                    core::mem::offset_of!(CanonicalRunHelpers, is_tuple),
+                    core::mem::offset_of!(CanonicalRunHelpers, is_nonempty_list),
+                    core::mem::offset_of!(CanonicalRunHelpers, test_arity),
+                    core::mem::offset_of!(CanonicalRunHelpers, is_reference),
+                ],
+            ),
+            (
+                "g1_counter",
+                "increment",
+                1,
+                vec![core::mem::offset_of!(
+                    CanonicalRunHelpers,
+                    external_tail_prepare
+                )],
+            ),
+            (
+                "otp/gen",
+                "do_call",
+                4,
+                vec![core::mem::offset_of!(CanonicalRunHelpers, self_bif)],
+            ),
+            (
+                "otp/gen_server",
+                "handle_msg",
+                3,
+                vec![core::mem::offset_of!(
+                    CanonicalRunHelpers,
+                    select_tuple_arity
+                )],
+            ),
         ] {
             let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
                 .expect("committed pinned fixture");
             let module = dreamvm_ir::lower(&beam, &bifs).expect("fixture lowers");
-            let function = module.functions.iter().find(|function| function.arity == arity
-                && module.atom(function.name).is_some_and(|atom| atom.as_str() == name))
+            let function = module
+                .functions
+                .iter()
+                .find(|function| {
+                    function.arity == arity
+                        && module
+                            .atom(function.name)
+                            .is_some_and(|atom| atom.as_str() == name)
+                })
                 .expect("original function");
             let runtime = RuntimeIdentity {
-                otp_release: "test".to_owned(), runtime_profile: "test".to_owned(),
-                runtime_archives: BTreeMap::new(), features: BTreeSet::new(), capabilities: BTreeSet::new(),
+                otp_release: "test".to_owned(),
+                runtime_profile: "test".to_owned(),
+                runtime_archives: BTreeMap::new(),
+                features: BTreeSet::new(),
+                capabilities: BTreeSet::new(),
                 helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
                 bif_abi: crate::static_catalog::static_bif_abi_fingerprint(&bifs).expect("BIF ABI"),
             };
-            let prepared = PreparedCanonicalRunTextArtifactBuild::prepare(&module, function, &bifs, runtime, u64::MAX)
-                .expect("original source plan");
+            let prepared = PreparedCanonicalRunTextArtifactBuild::prepare(
+                &module,
+                function,
+                &bifs,
+                runtime,
+                u64::MAX,
+            )
+            .expect("original source plan");
             let expected = source_fingerprint(&prepared.plan, &prepared.sources);
             let mut object = baseline_object_module(prepared.key()).expect("baseline object");
             for helper_offset in required {
                 let mut draft = lower_canonical_run(&mut object, &prepared.sources);
-                assert!(verify_completed_canonical_run(&draft.context.func, &prepared.verification_plan,
-                    &prepared.verification_sources, expected).is_some(), "original {fixture}:{name}");
-                let absolute = (core::mem::offset_of!(CanonicalRunPrefix, helpers) + helper_offset) as i32;
+                assert!(
+                    verify_completed_canonical_run(
+                        &draft.context.func,
+                        &prepared.verification_plan,
+                        &prepared.verification_sources,
+                        expected
+                    )
+                    .is_some(),
+                    "original {fixture}:{name}"
+                );
+                let absolute =
+                    (core::mem::offset_of!(CanonicalRunPrefix, helpers) + helper_offset) as i32;
                 let call = draft.context.func.layout.blocks().flat_map(|block| draft.context.func.layout.block_insts(block))
                     .find(|&inst| {
                         let function = &draft.context.func;
@@ -1223,13 +1270,25 @@ mod tests {
                         matches!(function.dfg.insts[load], InstructionData::Load { offset, .. } if i32::from(offset) == absolute)
                     }).unwrap_or_else(|| panic!("{fixture}:{name} missing required helper {helper_offset}"));
                 let callee = draft.context.func.dfg.inst_args(call)[0];
-                let ValueDef::Result(load, _) = draft.context.func.dfg.value_def(callee) else { unreachable!() };
-                let InstructionData::Load { offset, .. } = &mut draft.context.func.dfg.insts[load] else { unreachable!() };
+                let ValueDef::Result(load, _) = draft.context.func.dfg.value_def(callee) else {
+                    unreachable!()
+                };
+                let InstructionData::Load { offset, .. } = &mut draft.context.func.dfg.insts[load]
+                else {
+                    unreachable!()
+                };
                 *offset = (absolute + 8).into();
-                assert!(verify_completed_canonical_run(&draft.context.func, &prepared.verification_plan,
-                    &prepared.verification_sources, expected).is_none(), "changed {fixture}:{name} helper must refuse");
+                assert!(
+                    verify_completed_canonical_run(
+                        &draft.context.func,
+                        &prepared.verification_plan,
+                        &prepared.verification_sources,
+                        expected
+                    )
+                    .is_none(),
+                    "changed {fixture}:{name} helper must refuse"
+                );
             }
         }
     }
-
 }

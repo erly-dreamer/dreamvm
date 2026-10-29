@@ -35,7 +35,10 @@ pub fn test_canonical_run_leaf_refusal() -> u8 {
 
 /// The original terminal retained until the lexical Dispatcher loan ends.
 #[doc(hidden)]
-#[allow(clippy::large_enum_variant, reason = "the original pending request leaves the lender without allocation")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the original pending request leaves the lender without allocation"
+)]
 pub enum NativeCanonicalRunOutput {
     /// The process reached its ordinary terminal boundary.
     Finished,
@@ -407,7 +410,10 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
     /// Bind and commit an exact resolved external BEAM call in one loan.
     /// The callback retains text separately and cannot retain this Dispatcher.
     #[doc(hidden)]
-    #[allow(clippy::too_many_arguments, reason = "the exact call source and bound target retain their original receipts")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the exact call source and bound target retain their original receipts"
+    )]
     pub fn commit_external_call<R: Copy>(
         &mut self,
         receipt: &mut NativeCanonicalRunReceipt,
@@ -526,7 +532,11 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
                 target_module.atom(),
                 target_function.atom(),
                 arity,
-                if tail { DispatchSite::CallExtOnly } else { DispatchSite::CallExt },
+                if tail {
+                    DispatchSite::CallExtOnly
+                } else {
+                    DispatchSite::CallExt
+                },
                 MfaDispatchHints {
                     static_bif: dest.bif_ref(),
                     process_bif: dest.process_bif_index(),
@@ -537,9 +547,21 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
                 MfaDispatchOutcome::Handled(step) => (step, false),
                 MfaDispatchOutcome::FallThrough => (
                     if tail {
-                        dispatcher.commit_resolved_user_module_tail_with_nomination(target_owner, entry_ip, arity, false)
+                        dispatcher.commit_resolved_user_module_tail_with_nomination(
+                            target_owner,
+                            entry_ip,
+                            arity,
+                            false,
+                        )
                     } else {
-                        dispatcher.commit_resolved_user_module_call_with_nomination(target_owner, entry_ip, arity, None, None, false)
+                        dispatcher.commit_resolved_user_module_call_with_nomination(
+                            target_owner,
+                            entry_ip,
+                            arity,
+                            None,
+                            None,
+                            false,
+                        )
                     },
                     true,
                 ),
@@ -567,7 +589,11 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
                                     == target_identity;
                             (
                                 if matching {
-                                    if tail { Outcome::TailReady } else { Outcome::CallReady }
+                                    if tail {
+                                        Outcome::TailReady
+                                    } else {
+                                        Outcome::CallReady
+                                    }
                                 } else {
                                     Outcome::Handoff
                                 },
@@ -1269,7 +1295,10 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
     }
 }
 
-#[allow(clippy::result_large_err, reason = "canonical operations retain their move-only errors without allocation")]
+#[allow(
+    clippy::result_large_err,
+    reason = "canonical operations retain their move-only errors without allocation"
+)]
 impl NativeCanonicalRunScope<'_, '_, '_, '_> {
     /// Publish verified generated control before a narrow zero-cost leaf.
     /// The immutable text verifier seals the source and operand immediates;
@@ -1541,7 +1570,13 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
         fail: u32,
         predicate: &mut bool,
     ) -> dreamvm_native_code::CanonicalRunOutcome {
-        self.class_guard(receipt, source, fail, |class| matches!(class, LexicalTermClass::Integer), predicate)
+        self.class_guard(
+            receipt,
+            source,
+            fail,
+            |class| matches!(class, LexicalTermClass::Integer),
+            predicate,
+        )
     }
 
     /// Test the original nil guard.
@@ -1553,30 +1588,84 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
         fail: u32,
         predicate: &mut bool,
     ) -> dreamvm_native_code::CanonicalRunOutcome {
-        self.class_guard(receipt, source, fail, |class| matches!(class, LexicalTermClass::Nil), predicate)
+        self.class_guard(
+            receipt,
+            source,
+            fail,
+            |class| matches!(class, LexicalTermClass::Nil),
+            predicate,
+        )
     }
 
     /// Test the original tuple guard.
     #[doc(hidden)]
-    pub fn is_tuple(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, fail: u32, predicate: &mut bool) -> dreamvm_native_code::CanonicalRunOutcome {
-        self.class_guard(receipt, source, fail, |class| matches!(class, LexicalTermClass::Tuple { .. }), predicate)
+    pub fn is_tuple(
+        &mut self,
+        receipt: &mut NativeCanonicalRunReceipt,
+        source: Register,
+        fail: u32,
+        predicate: &mut bool,
+    ) -> dreamvm_native_code::CanonicalRunOutcome {
+        self.class_guard(
+            receipt,
+            source,
+            fail,
+            |class| matches!(class, LexicalTermClass::Tuple { .. }),
+            predicate,
+        )
     }
 
     /// Test the original nonempty-list guard.
     #[doc(hidden)]
-    pub fn is_nonempty_list(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, fail: u32, predicate: &mut bool) -> dreamvm_native_code::CanonicalRunOutcome {
-        self.class_guard(receipt, source, fail, |class| matches!(class, LexicalTermClass::ListCell), predicate)
+    pub fn is_nonempty_list(
+        &mut self,
+        receipt: &mut NativeCanonicalRunReceipt,
+        source: Register,
+        fail: u32,
+        predicate: &mut bool,
+    ) -> dreamvm_native_code::CanonicalRunOutcome {
+        self.class_guard(
+            receipt,
+            source,
+            fail,
+            |class| matches!(class, LexicalTermClass::ListCell),
+            predicate,
+        )
     }
 
     /// Test the original reference guard, including resource references.
     #[doc(hidden)]
-    pub fn is_reference(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, fail: u32, predicate: &mut bool) -> dreamvm_native_code::CanonicalRunOutcome {
-        self.class_guard(receipt, source, fail, |class| matches!(class, LexicalTermClass::Reference | LexicalTermClass::Resource), predicate)
+    pub fn is_reference(
+        &mut self,
+        receipt: &mut NativeCanonicalRunReceipt,
+        source: Register,
+        fail: u32,
+        predicate: &mut bool,
+    ) -> dreamvm_native_code::CanonicalRunOutcome {
+        self.class_guard(
+            receipt,
+            source,
+            fail,
+            |class| {
+                matches!(
+                    class,
+                    LexicalTermClass::Reference | LexicalTermClass::Resource
+                )
+            },
+            predicate,
+        )
     }
 
     /// Test the original tuple arity guard.
     #[doc(hidden)]
-    pub fn test_arity(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, arity: u32, fail: u32, predicate: &mut bool) -> dreamvm_native_code::CanonicalRunOutcome {
+    pub fn test_arity(
+        &mut self,
+        receipt: &mut NativeCanonicalRunReceipt,
+        source: Register,
+        arity: u32,
+        fail: u32,
+        predicate: &mut bool,
+    ) -> dreamvm_native_code::CanonicalRunOutcome {
         self.class_guard(receipt, source, fail, |class| matches!(class, LexicalTermClass::Tuple { arity: actual } if actual == arity as usize), predicate)
     }
 
@@ -1595,12 +1684,30 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
 
     /// Execute the original less-than guard under its lexical owner.
     #[doc(hidden)]
-    pub fn is_lt(&mut self, receipt: &mut NativeCanonicalRunReceipt, left: Option<Register>, right: Option<Register>, fail: u32, predicate: &mut bool) -> dreamvm_native_code::CanonicalRunOutcome {
+    pub fn is_lt(
+        &mut self,
+        receipt: &mut NativeCanonicalRunReceipt,
+        left: Option<Register>,
+        right: Option<Register>,
+        fail: u32,
+        predicate: &mut bool,
+    ) -> dreamvm_native_code::CanonicalRunOutcome {
         self.order_guard(receipt, left, right, fail, predicate, true)
     }
 
-    #[allow(clippy::too_many_arguments, reason = "the original guard operands and failure edge remain explicit")]
-    fn order_guard(&mut self, receipt: &mut NativeCanonicalRunReceipt, left: Option<Register>, right: Option<Register>, fail: u32, predicate: &mut bool, less: bool) -> dreamvm_native_code::CanonicalRunOutcome {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the original guard operands and failure edge remain explicit"
+    )]
+    fn order_guard(
+        &mut self,
+        receipt: &mut NativeCanonicalRunReceipt,
+        left: Option<Register>,
+        right: Option<Register>,
+        fail: u32,
+        predicate: &mut bool,
+        less: bool,
+    ) -> dreamvm_native_code::CanonicalRunOutcome {
         self.zero_cost_action(receipt, |dispatcher| {
             let owner = dispatcher.cur_module.owner().dispatch_borrow();
             let ip = dispatcher.process.ip;
@@ -1614,7 +1721,9 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
                         Some(Instruction::IsGe { a, b, .. }) if !less => Some((a, b)),
                         _ => None,
                     };
-                    let Some((a, b)) = operands else { return Ok(false); };
+                    let Some((a, b)) = operands else {
+                        return Ok(false);
+                    };
                     (left.as_ref().unwrap_or(a), right.as_ref().unwrap_or(b))
                 }
             };
@@ -1799,17 +1908,37 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
 
     /// Select the original tuple-arity table edge through its canonical operation.
     #[doc(hidden)]
-    pub fn select_tuple_arity(&mut self, receipt: &mut NativeCanonicalRunReceipt, source: Register, coordinate: u32, predicate: &mut u32) -> dreamvm_native_code::CanonicalRunOutcome {
-        if coordinate != receipt.source_ip { return dreamvm_native_code::CanonicalRunOutcome::ProtocolError; }
+    pub fn select_tuple_arity(
+        &mut self,
+        receipt: &mut NativeCanonicalRunReceipt,
+        source: Register,
+        coordinate: u32,
+        predicate: &mut u32,
+    ) -> dreamvm_native_code::CanonicalRunOutcome {
+        if coordinate != receipt.source_ip {
+            return dreamvm_native_code::CanonicalRunOutcome::ProtocolError;
+        }
         self.zero_cost_action(receipt, |dispatcher| {
             let owner = dispatcher.cur_module.owner().dispatch_borrow();
-            let Some(Instruction::SelectTupleArity { fail, cases, .. }) = owner.module().instructions.get(coordinate as usize) else { return Ok(false); };
-            let step = dispatcher.op_select_tuple_arity(&Operand::Register(source), fail, cases, owner.module()).map_err(DispatchStop::Error)?;
+            let Some(Instruction::SelectTupleArity { fail, cases, .. }) =
+                owner.module().instructions.get(coordinate as usize)
+            else {
+                return Ok(false);
+            };
+            let step = dispatcher
+                .op_select_tuple_arity(&Operand::Register(source), fail, cases, owner.module())
+                .map_err(DispatchStop::Error)?;
             Dispatcher::continue_or_stop(step)?;
             let selected = dispatcher.process.ip;
-            *predicate = cases.iter().enumerate().find_map(|(index, (_, label))| {
-                (resolve_label(owner.module(), *label).ok() == Some(selected)).then(|| u32::try_from(index).ok()).flatten()
-            }).unwrap_or(u32::MAX);
+            *predicate = cases
+                .iter()
+                .enumerate()
+                .find_map(|(index, (_, label))| {
+                    (resolve_label(owner.module(), *label).ok() == Some(selected))
+                        .then(|| u32::try_from(index).ok())
+                        .flatten()
+                })
+                .unwrap_or(u32::MAX);
             Ok(true)
         })
     }
@@ -1869,24 +1998,63 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
 
     /// Run the source-qualified erlang:self/0 process BIF through its original owner.
     #[doc(hidden)]
-    pub fn self_bif(&mut self, receipt: &mut NativeCanonicalRunReceipt, coordinate: u32, destination: Register) -> dreamvm_native_code::CanonicalRunOutcome {
-        if coordinate != receipt.source_ip { return dreamvm_native_code::CanonicalRunOutcome::ProtocolError; }
+    pub fn self_bif(
+        &mut self,
+        receipt: &mut NativeCanonicalRunReceipt,
+        coordinate: u32,
+        destination: Register,
+    ) -> dreamvm_native_code::CanonicalRunOutcome {
+        if coordinate != receipt.source_ip {
+            return dreamvm_native_code::CanonicalRunOutcome::ProtocolError;
+        }
         self.zero_cost_action(receipt, |dispatcher| {
             let owner = dispatcher.cur_module.owner().dispatch_borrow();
-            let Some(Instruction::Bif0 { dest, dst }) = owner.module().instructions.get(coordinate as usize) else { return Ok(false); };
-            if *dst != destination || dest.arity != 0 || dest.bif_ref().is_some()
+            let Some(Instruction::Bif0 { dest, dst }) =
+                owner.module().instructions.get(coordinate as usize)
+            else {
+                return Ok(false);
+            };
+            if *dst != destination
+                || dest.arity != 0
+                || dest.bif_ref().is_some()
                 || owner.atom(dest.module).atom().as_str() != "erlang"
-                || owner.atom(dest.function).atom().as_str() != "self" { return Ok(false); }
-            let Some(context) = dispatcher.proc_ctx.as_deref() else { return Ok(false); };
-            let index = dest.process_bif_index().map(|index| index as usize)
+                || owner.atom(dest.function).atom().as_str() != "self"
+            {
+                return Ok(false);
+            }
+            let Some(context) = dispatcher.proc_ctx.as_deref() else {
+                return Ok(false);
+            };
+            let index = dest
+                .process_bif_index()
+                .map(|index| index as usize)
                 .or_else(|| context.process_bif_table.lookup("erlang", "self", 0));
-            let Some(index) = index else { return Ok(false); };
-            let Some(entry) = context.process_bif_table.entry_view(index) else { return Ok(false); };
-            if entry.module != "erlang" || entry.function != "self" || entry.arity != 0 { return Ok(false); }
-            let Some(bif) = context.process_bif_table.selected_index(index) else { return Ok(false); };
-            dispatcher.dispatch_direct_process_bif_x_prefix(
-                bif, ResidentStatelessBifSite::Bif, destination, Label::NO_FAIL, false, owner, 0, None,
-            ).map_err(DispatchStop::Error).and_then(Dispatcher::continue_or_stop).map(|()| true)
+            let Some(index) = index else {
+                return Ok(false);
+            };
+            let Some(entry) = context.process_bif_table.entry_view(index) else {
+                return Ok(false);
+            };
+            if entry.module != "erlang" || entry.function != "self" || entry.arity != 0 {
+                return Ok(false);
+            }
+            let Some(bif) = context.process_bif_table.selected_index(index) else {
+                return Ok(false);
+            };
+            dispatcher
+                .dispatch_direct_process_bif_x_prefix(
+                    bif,
+                    ResidentStatelessBifSite::Bif,
+                    destination,
+                    Label::NO_FAIL,
+                    false,
+                    owner,
+                    0,
+                    None,
+                )
+                .map_err(DispatchStop::Error)
+                .and_then(Dispatcher::continue_or_stop)
+                .map(|()| true)
         })
     }
 

@@ -949,11 +949,21 @@ pub(super) unsafe extern "C" fn wait(
     }
 }
 
-pub(super) unsafe extern "C" fn self_bif(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, coordinate: u32, destination: u32) -> u32 {
-    let Some(destination) = register(destination) else { return Outcome::ProtocolError as u32; };
-    unsafe { with_leaf(run, code, source, |context, receipt, _run| {
-        context.scope.self_bif(receipt, coordinate, destination)
-    }) }
+pub(super) unsafe extern "C" fn self_bif(
+    run: *mut CanonicalRunPrefix,
+    code: *const CanonicalCodePrefix,
+    source: u32,
+    coordinate: u32,
+    destination: u32,
+) -> u32 {
+    let Some(destination) = register(destination) else {
+        return Outcome::ProtocolError as u32;
+    };
+    unsafe {
+        with_leaf(run, code, source, |context, receipt, _run| {
+            context.scope.self_bif(receipt, coordinate, destination)
+        })
+    }
 }
 
 pub(super) unsafe extern "C" fn send(
@@ -1167,26 +1177,43 @@ pub(super) unsafe extern "C" fn external_tail_prepare(
             let service = context.service;
             let slots = &mut *context.slots;
             let (status, target) = context.scope.commit_external_call(
-                receipt, coordinate, arity, true, || observers_current(run),
+                receipt,
+                coordinate,
+                arity,
+                true,
+                || observers_current(run),
                 |callable, server, target_ip, target_arity, _frame_depth| {
                     let target_ip_wire = u32::try_from(target_ip).ok()?;
                     if let Some((index, target)) = slots.find_entry(callable, target_ip) {
                         return Some((target, index, target_ip_wire));
                     }
-                    if !slots.has_capacity() { return None; }
-                    let binding = service.bind_ready_canonical_run(server, callable, target_ip, target_arity)?;
+                    if !slots.has_capacity() {
+                        return None;
+                    }
+                    let binding = service.bind_ready_canonical_run(
+                        server,
+                        callable,
+                        target_ip,
+                        target_arity,
+                    )?;
                     let index = slots.used();
                     match slots.insert(binding, callable, target_ip) {
                         Ok(target) => Some((target, index, target_ip_wire)),
                         Err(binding) => {
-                            if let Err(_binding) = slots.retain_refused(binding) { std::process::abort(); }
+                            if let Err(_binding) = slots.retain_refused(binding) {
+                                std::process::abort();
+                            }
                             None
                         }
                     }
                 },
             );
-            if status != Outcome::TailReady { return status; }
-            let Some((target, slot, target_ip)) = target else { return Outcome::ProtocolError; };
+            if status != Outcome::TailReady {
+                return status;
+            }
+            let Some((target, slot, target_ip)) = target else {
+                return Outcome::ProtocolError;
+            };
             context.active_slot = slot;
             run.target = target;
             run.active_code = target.code;
@@ -1556,9 +1583,7 @@ pub(super) unsafe extern "C" fn is_tuple(
     unsafe {
         with_leaf(run, code, source, |context, receipt, run| {
             let mut passed = false;
-            let status = context
-                .scope
-                .is_tuple(receipt, operand, fail, &mut passed);
+            let status = context.scope.is_tuple(receipt, operand, fail, &mut passed);
             if status == Outcome::Continue {
                 run.predicate = u32::from(passed);
             }
@@ -1615,14 +1640,29 @@ pub(super) unsafe extern "C" fn is_reference(
     }
 }
 
-pub(super) unsafe extern "C" fn test_arity(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, operand: u32, arity: u32, fail: u32) -> u32 {
-    let Some(operand) = register(operand) else { return Outcome::ProtocolError as u32; };
-    unsafe { with_leaf(run, code, source, |context, receipt, run| {
-        let mut passed = false;
-        let status = context.scope.test_arity(receipt, operand, arity, fail, &mut passed);
-        if status == Outcome::Continue { run.predicate = u32::from(passed); }
-        status
-    }) }
+pub(super) unsafe extern "C" fn test_arity(
+    run: *mut CanonicalRunPrefix,
+    code: *const CanonicalCodePrefix,
+    source: u32,
+    operand: u32,
+    arity: u32,
+    fail: u32,
+) -> u32 {
+    let Some(operand) = register(operand) else {
+        return Outcome::ProtocolError as u32;
+    };
+    unsafe {
+        with_leaf(run, code, source, |context, receipt, run| {
+            let mut passed = false;
+            let status = context
+                .scope
+                .test_arity(receipt, operand, arity, fail, &mut passed);
+            if status == Outcome::Continue {
+                run.predicate = u32::from(passed);
+            }
+            status
+        })
+    }
 }
 
 pub(super) unsafe extern "C" fn is_ge(

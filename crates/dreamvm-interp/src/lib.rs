@@ -15849,7 +15849,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         )
     }
 
-    #[allow(clippy::too_many_arguments, reason = "the original entry hooks and nomination remain explicit")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the original entry hooks and nomination remain explicit"
+    )]
     fn finish_local_call_entry_with_nomination(
         &mut self,
         arity: u32,
@@ -20889,17 +20892,21 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         arity: u32,
         nominate_native: bool,
     ) -> Result<DispatchStep, InterpError> {
-        let return_trace_mark = self.selected_call_trace_preflight(
-            &target_owner.dispatch_borrow(), entry_ip, true,
-        )?;
+        let return_trace_mark =
+            self.selected_call_trace_preflight(&target_owner.dispatch_borrow(), entry_ip, true)?;
         drop(self.process.commit_native_external_caller(
-            self.cur_module.owner(), self.process.ip, true,
+            self.cur_module.owner(),
+            self.process.ip,
+            true,
         ));
         self.enter_tail_module(target_owner);
         self.push_tail_trace_return_frame(return_trace_mark);
         self.process.ip = entry_ip;
         self.finish_resolved_beam_entry_with_nomination(
-            arity, entry_ip, Some(NativeLocalCallKind::Only), nominate_native,
+            arity,
+            entry_ip,
+            Some(NativeLocalCallKind::Only),
+            nominate_native,
         )
     }
 
@@ -20976,7 +20983,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 // call_time/call_memory and emit gated on TRACE_CALLS.
 
                 return self.commit_resolved_user_module_tail_with_nomination(
-                    target_owner, entry_ip, dest_arity, true,
+                    target_owner,
+                    entry_ip,
+                    dest_arity,
+                    true,
                 );
             } else {
                 false
