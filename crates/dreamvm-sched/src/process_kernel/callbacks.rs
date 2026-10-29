@@ -1,6 +1,7 @@
 //! The resident callback seam: ResidentAccess and ResidentCallbackContext.
 
 use crate::process_kernel::*;
+use crate::resident_store::{ActiveBeamResidentMetadata, ActiveBeamResidentReadScope};
 
 /// Stack-only L7 callback context for one exact resident lease.
 ///
@@ -35,11 +36,32 @@ use crate::process_kernel::*;
 pub(crate) enum ResidentAccess<'store> {
     /// One resident is leased for its run slice.
     Current(ActiveBeamResidentScope<'store>),
+    /// The same active lease split for a scoped current-process lender.
+    Split {
+        metadata: ActiveBeamResidentMetadata<'store>,
+        current: &'store CurrentResident<'store>,
+    },
     /// No resident is leased; the store is reached directly.
     Unleased(&'store mut ResidentStore),
 }
 
 impl ResidentAccess<'_> {
+    fn with_split_read<R>(
+        metadata: &ActiveBeamResidentMetadata<'_>,
+        current: &CurrentResident<'_>,
+        read: impl FnOnce(ActiveBeamResidentReadScope<'_>) -> R,
+    ) -> R {
+        current.with_process(|process| read(metadata.read(process)))
+    }
+
+    fn with_split_scope<R>(
+        metadata: &mut ActiveBeamResidentMetadata<'_>,
+        current: &CurrentResident<'_>,
+        run: impl FnOnce(&mut ActiveBeamResidentScope<'_>) -> R,
+    ) -> R {
+        current.with_process(|process| run(&mut metadata.rejoin(process)))
+    }
+
     /// The exact current resident, when one is leased.
     #[cfg(feature = "beam")]
     pub(crate) fn current_process(&self) -> Option<&dreamvm_process::Process> {
@@ -52,6 +74,9 @@ impl ResidentAccess<'_> {
     fn is_current_pid(&self, _pid: &DreamPid) -> bool {
         match self {
             Self::Current(lease) => lease.is_current_pid(_pid),
+            Self::Split { metadata, current } => {
+                Self::with_split_read(metadata, current, |lease| lease.is_current_pid(_pid))
+            }
             Self::Unleased(_) => false,
         }
     }
@@ -63,6 +88,11 @@ impl ResidentAccess<'_> {
     ) {
         match self {
             Self::Current(lease) => lease.visit_any_process(pid, visit),
+            Self::Split { metadata, current } => {
+                Self::with_split_read(metadata, current, |lease| {
+                    lease.visit_any_process(pid, visit)
+                })
+            }
             Self::Unleased(store) => store.visit_any_process(pid, visit),
         }
     }
@@ -74,6 +104,11 @@ impl ResidentAccess<'_> {
     ) {
         match self {
             Self::Current(lease) => lease.visit_any_process_mut(pid, visit),
+            Self::Split { metadata, current } => {
+                Self::with_split_scope(metadata, current, |lease| {
+                    lease.visit_any_process_mut(pid, visit)
+                })
+            }
             Self::Unleased(store) => store.visit_any_process_mut(pid, visit),
         }
     }
@@ -95,6 +130,11 @@ impl ResidentAccess<'_> {
             Self::Current(lease) => {
                 lease.with_peer_process_mut(pid, |current, peer| visit(Some(current), peer))
             }
+            Self::Split { metadata, current } => {
+                Self::with_split_scope(metadata, current, |lease| {
+                    lease.with_peer_process_mut(pid, |current, peer| visit(Some(current), peer))
+                })
+            }
             Self::Unleased(store) => store
                 .with_resident_body_disposed(pid, |resident| visit(None, &mut resident.process)),
         }
@@ -114,6 +154,11 @@ impl ResidentAccess<'_> {
     ) -> Result<Option<R>, ResidentSeatError> {
         match self {
             Self::Current(lease) => lease.with_stopped_peer_terms(pid, visit),
+            Self::Split { metadata, current } => {
+                Self::with_split_scope(metadata, current, |lease| {
+                    lease.with_stopped_peer_terms(pid, visit)
+                })
+            }
             Self::Unleased(_) => Ok(None),
         }
     }
@@ -132,6 +177,11 @@ impl ResidentAccess<'_> {
     ) -> Result<Option<(R, bool)>, ResidentSeatError> {
         match self {
             Self::Current(lease) => lease.with_stopped_send_peer_terms(pid, action, visit),
+            Self::Split { metadata, current } => {
+                Self::with_split_scope(metadata, current, |lease| {
+                    lease.with_stopped_send_peer_terms(pid, action, visit)
+                })
+            }
             Self::Unleased(_) => Ok(None),
         }
     }
@@ -147,6 +197,11 @@ impl ResidentAccess<'_> {
         match self {
             Self::Current(lease) => {
                 lease.with_peer_body_mut(pid, |current, peer| visit(Some(current), peer))
+            }
+            Self::Split { metadata, current } => {
+                Self::with_split_scope(metadata, current, |lease| {
+                    lease.with_peer_body_mut(pid, |current, peer| visit(Some(current), peer))
+                })
             }
             Self::Unleased(store) => {
                 store.with_resident_body_disposed(pid, |resident| visit(None, resident))
@@ -171,6 +226,13 @@ impl ResidentAccess<'_> {
                     visit(Some(current), first, second)
                 })
             }
+            Self::Split { metadata, current } => {
+                Self::with_split_scope(metadata, current, |lease| {
+                    lease.with_two_peer_bodies_mut(first, second, |current, first, second| {
+                        visit(Some(current), first, second)
+                    })
+                })
+            }
             Self::Unleased(store) => {
                 store.with_two_resident_bodies_mut(first, second, |a, b| visit(None, a, b))
             }
@@ -180,6 +242,9 @@ impl ResidentAccess<'_> {
     fn has_pending(&self, kind: crate::resident_store::PendingResidentKind) -> bool {
         match self {
             Self::Current(lease) => lease.has_pending(kind),
+            Self::Split { metadata, current } => {
+                Self::with_split_read(metadata, current, |lease| lease.has_pending(kind))
+            }
             Self::Unleased(store) => store.has_pending(kind),
         }
     }
@@ -196,7 +261,7 @@ impl ResidentAccess<'_> {
         reservation: dreamvm_process::FreshPidReservation,
     ) -> bool {
         match self {
-            Self::Current(_) => {
+            Self::Current(_) | Self::Split { .. } => {
                 drop(reservation);
                 Self::no_unleased_owner("seating a runtime mailbox")
             }
@@ -207,6 +272,9 @@ impl ResidentAccess<'_> {
     fn resident_pids(&self) -> Vec<DreamPid> {
         match self {
             Self::Current(lease) => lease.resident_pids(),
+            Self::Split { metadata, current } => {
+                Self::with_split_read(metadata, current, |lease| lease.resident_pids())
+            }
             Self::Unleased(store) => store.resident_pid_list(),
         }
     }
@@ -214,6 +282,9 @@ impl ResidentAccess<'_> {
     fn resident_count(&self) -> usize {
         match self {
             Self::Current(lease) => lease.resident_count(),
+            Self::Split { metadata, current } => {
+                Self::with_split_read(metadata, current, |lease| lease.resident_count())
+            }
             Self::Unleased(store) => store.resident_count(),
         }
     }
@@ -227,6 +298,11 @@ impl ResidentAccess<'_> {
     ) {
         match self {
             Self::Current(lease) => lease.visit_residents_with_heap_observation(visit),
+            Self::Split { metadata, current } => {
+                Self::with_split_read(metadata, current, |lease| {
+                    lease.visit_residents_with_heap_observation(visit)
+                })
+            }
             Self::Unleased(store) => store.visit_residents_with_heap_observation(visit),
         }
     }
@@ -244,6 +320,11 @@ impl ResidentAccess<'_> {
     > {
         match self {
             Self::Current(lease) => lease.prepare_postlease_reconcile(request),
+            Self::Split { metadata, current } => {
+                Self::with_split_scope(metadata, current, |lease| {
+                    lease.prepare_postlease_reconcile(request)
+                })
+            }
             Self::Unleased(store) => store.prepare_postlease_reconcile(request),
         }
     }
@@ -251,6 +332,11 @@ impl ResidentAccess<'_> {
     fn queue_fiber_apply_cancel(&mut self, runner: DreamPid) {
         match self {
             Self::Current(lease) => lease.queue_fiber_apply_cancel(runner),
+            Self::Split { metadata, current } => {
+                Self::with_split_scope(metadata, current, |lease| {
+                    lease.queue_fiber_apply_cancel(runner)
+                })
+            }
             Self::Unleased(store) => store.queue_fiber_apply_cancel(runner),
         }
     }
@@ -261,6 +347,11 @@ impl ResidentAccess<'_> {
     ) {
         match self {
             Self::Current(lease) => lease.commit_prepared_fiber_apply_cancels(runners),
+            Self::Split { metadata, current } => {
+                Self::with_split_scope(metadata, current, |lease| {
+                    lease.commit_prepared_fiber_apply_cancels(runners)
+                })
+            }
             Self::Unleased(store) => store.commit_prepared_fiber_apply_cancels(runners),
         }
     }
@@ -272,6 +363,11 @@ impl ResidentAccess<'_> {
     ) -> Result<PreparedPendingResident, ResidentSeatError> {
         match self {
             Self::Current(lease) => lease.prepare_pending_pid(pid, kind),
+            Self::Split { metadata, current } => {
+                Self::with_split_scope(metadata, current, |lease| {
+                    lease.prepare_pending_pid(pid, kind)
+                })
+            }
             Self::Unleased(store) => store.prepare_pending_pid(pid, kind),
         }
     }
@@ -279,6 +375,9 @@ impl ResidentAccess<'_> {
     pub(crate) fn commit_pending(&mut self, prepared: PreparedPendingResident) {
         match self {
             Self::Current(lease) => lease.commit_pending(prepared),
+            Self::Split { metadata, current } => {
+                Self::with_split_scope(metadata, current, |lease| lease.commit_pending(prepared))
+            }
             Self::Unleased(store) => store.commit_prepared_pending(prepared),
         }
     }
@@ -286,6 +385,9 @@ impl ResidentAccess<'_> {
     fn pending_pids(&mut self, kind: crate::resident_store::PendingResidentKind) -> Vec<DreamPid> {
         match self {
             Self::Current(lease) => lease.pending_pids(kind),
+            Self::Split { metadata, current } => {
+                Self::with_split_scope(metadata, current, |lease| lease.pending_pids(kind))
+            }
             Self::Unleased(store) => store.pending_pids(kind),
         }
     }
@@ -313,6 +415,9 @@ impl ResidentAccess<'_> {
     pub(crate) fn request_self_signal_drain(&mut self) {
         match self {
             Self::Current(lease) => lease.request_self_signal_drain(),
+            Self::Split { metadata, current } => {
+                Self::with_split_scope(metadata, current, |lease| lease.request_self_signal_drain())
+            }
             Self::Unleased(_) => Self::no_leased_owner("a self signal drain"),
         }
     }
@@ -321,6 +426,9 @@ impl ResidentAccess<'_> {
     pub(crate) fn has_required_inbox_prefix(&self) -> bool {
         match self {
             Self::Current(lease) => lease.has_required_inbox_prefix(),
+            Self::Split { metadata, current } => {
+                Self::with_split_read(metadata, current, |lease| lease.has_required_inbox_prefix())
+            }
             Self::Unleased(_) => Self::no_leased_owner("a self signal drain"),
         }
     }
@@ -328,6 +436,11 @@ impl ResidentAccess<'_> {
     fn required_inbox_prefix_needs_service(&self) -> bool {
         match self {
             Self::Current(lease) => lease.required_inbox_prefix_needs_service(),
+            Self::Split { metadata, current } => {
+                Self::with_split_read(metadata, current, |lease| {
+                    lease.required_inbox_prefix_needs_service()
+                })
+            }
             Self::Unleased(_) => false,
         }
     }
@@ -336,6 +449,11 @@ impl ResidentAccess<'_> {
     pub(crate) fn required_inbox_prefix_ready(&self) -> bool {
         match self {
             Self::Current(lease) => lease.required_inbox_prefix_ready(),
+            Self::Split { metadata, current } => {
+                Self::with_split_read(metadata, current, |lease| {
+                    lease.required_inbox_prefix_ready()
+                })
+            }
             Self::Unleased(_) => false,
         }
     }
@@ -382,6 +500,9 @@ impl ResidentAccess<'_> {
     pub(crate) fn prepare_self_snapshot(&mut self) -> bool {
         match self {
             Self::Current(lease) => lease.prepare_self_snapshot(),
+            Self::Split { metadata, current } => {
+                Self::with_split_scope(metadata, current, |lease| lease.prepare_self_snapshot())
+            }
             Self::Unleased(_) => Self::no_leased_owner("an original self snapshot"),
         }
     }
@@ -393,6 +514,9 @@ impl ResidentAccess<'_> {
     ) -> dreamvm_process::ResidentInboxFetchStep {
         match self {
             Self::Current(lease) => lease.begin_inbox_fetch(kind),
+            Self::Split { metadata, current } => {
+                Self::with_split_scope(metadata, current, |lease| lease.begin_inbox_fetch(kind))
+            }
             Self::Unleased(_) => Self::no_leased_owner("an instruction inbox fetch"),
         }
     }
