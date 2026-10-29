@@ -1429,8 +1429,29 @@ This is not the integer child's delayed-commit protocol. Synchronous return
 consumes that same frame with ordinary restoration and X-clobber ordering.
 On escape, propagate status out of all machine frames without popping,
 restoring or recommitting canonical frames; the actual child stays current.
-Tail recursion uses a loop or proven tail transfer, or escapes before growing
-the host stack. No separate NativeStack is selected.
+Same-function tail recursion uses a direct loop only when both target code
+and entry ordinal match. A cross-function tail uses a
+`TailReady` target trampoline: qualify capacity and the exact target before
+debit, commit the canonical tail and successful postlude once, then return from
+the current machine function. The nearest generated non-tail caller reloads
+that paired entry, code and ordinal and calls again without repeating its own
+call preparation or debit. Only `ReturnRestored` reaches its successor; other
+escapes propagate unchanged. The root driver uses the same target loop inside
+the existing lexical scope and allowance, without fresh entry nomination or
+source requalification. No interpreter operation is emulated by that loop.
+
+The target inherits the outgoing function's waiting-parent witness, including
+its absence at root. A tail creates no canonical frame or waiting parent.
+Outgoing text stays in bounded custody until machine frames and the lender
+end. Reuse an exact retained target before reserving another custody slot,
+including when the slot array is full; new capacity refusal precedes debit.
+Budget, pressure, observation and postlude stops retain their original
+canonical escape; they cannot become `TailReady`. Seal its distinct outcome
+and audit the target reload, loop, original debit and return propagation.
+Generated caller loops keep synchronous child tails in generated execution.
+Root-driver returns and reentries remain explicit native transitions in
+measurements. This replaces neither canonical frames nor their root inventory;
+no separate NativeStack or tail-cycle policy is selected.
 
 Allocation, collection, effects, suspension, interpreted children and observer
 takeover retain their current owners. A collecting request ends every machine

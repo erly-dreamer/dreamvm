@@ -106,8 +106,10 @@ Use one take-once Dispatcher capability, narrow semantic helpers and canonical
 X/Y and real return/catch frames. Commit a linked call's canonical frame and
 module before child machine entry. Escape unwinds machine frames without
 recommitting or popping those canonical frames. Bound machine depth, keep
-tails from growing the host stack, and collect only after machine frames and
-loans end. Preserve exact original preflight, paid phase and successful
+tails from growing the host stack through the S4 `TailReady` target trampoline,
+and collect only after machine frames and loans end. Cross-function tails
+inherit the existing waiting caller; generated child-call loops and the root
+driver reenter the committed target without repeating preparation or debit. Preserve exact original preflight, paid phase and successful
 postlude. No second scheduler, frame stack, root owner or binding directory
 is selected.
 
