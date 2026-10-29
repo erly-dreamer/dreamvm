@@ -253,10 +253,10 @@ pub(crate) fn audit_scalar_inputs(function: &Function, sources: &[CanonicalRunSo
     true
 }
 
-fn compare_equal(function: &Function, condition: Value, value: Value, expected: u64) -> bool {
+fn compare(function: &Function, condition: Value, value: Value, expected: u64, expected_cond: IntCC) -> bool {
     let ValueDef::Result(inst, _) = function.dfg.value_def(function.dfg.resolve_aliases(condition)) else { return false; };
-    matches!(function.dfg.insts[inst], InstructionData::IntCompare { opcode: Opcode::Icmp, cond: IntCC::Equal, args }
-        if function.dfg.resolve_aliases(args[0]) == function.dfg.resolve_aliases(value)
+    matches!(function.dfg.insts[inst], InstructionData::IntCompare { opcode: Opcode::Icmp, cond, args }
+        if cond == expected_cond && function.dfg.resolve_aliases(args[0]) == function.dfg.resolve_aliases(value)
             && constant(function, args[1]) == Some(expected))
 }
 
@@ -265,6 +265,81 @@ fn return_value(function: &Function, block: cranelift_codegen::ir::Block, value:
     function.dfg.insts[last].opcode() == Opcode::Return
         && function.dfg.inst_args(last).len() == 1
         && function.dfg.resolve_aliases(function.dfg.inst_args(last)[0]) == function.dfg.resolve_aliases(value)
+}
+
+fn starts_source(function: &Function, block: cranelift_codegen::ir::Block, run: Value, ordinal: u32) -> bool {
+    function.layout.block_insts(block).any(|inst| match function.dfg.insts[inst] {
+        InstructionData::Store { opcode: Opcode::Store, args, offset, .. } =>
+            function.dfg.resolve_aliases(args[1]) == function.dfg.resolve_aliases(run)
+                && i32::from(offset) == offset_of!(CanonicalRunPrefix, source_ordinal) as i32
+                && constant(function, args[0]) == Some(u64::from(ordinal)),
+        _ => false,
+    })
+}
+
+/// Verify ordinary helper result branches and their original source edges.
+/// Scalar preparation and call/return transfers have separate proof rules.
+pub(crate) fn audit_helper_outcomes(function: &Function, sources: &[CanonicalRunSource]) -> bool {
+    let Some(entry) = function.layout.entry_block() else { return false; };
+    let Some(&run) = function.dfg.block_params(entry).first() else { return false; };
+    let cfg = ControlFlowGraph::with_function(function);
+    for index in 0..function.dfg.num_insts() {
+        let Ok(index) = u32::try_from(index) else { return false; };
+        let call = Inst::from_u32(index);
+        if function.dfg.insts[call].opcode() != Opcode::CallIndirect { continue; }
+        let args = function.dfg.inst_args(call);
+        if args.len() < 4 { return false; }
+        let Some(ordinal) = constant(function, args[3]).and_then(|n| usize::try_from(n).ok()) else { continue; };
+        let Some(source) = sources.get(ordinal) else { return false; };
+        if matches!(source.operation, CanonicalRunOperation::LocalCall { .. } | CanonicalRunOperation::ExternalCall { .. } | CanonicalRunOperation::FunCall { .. } | CanonicalRunOperation::Return) { continue; }
+        if matches!(source.operation, CanonicalRunOperation::Scalar { .. })
+            && load_from(function, args[0], run, offset_of!(CanonicalRunPrefix, helpers) + offset_of!(CanonicalRunHelpers, scalar_prepare)) { continue; }
+        let Some(block) = function.layout.inst_block(call) else { return false; };
+        let Some(last) = function.layout.last_inst(block) else { return false; };
+        let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[last] else { return false; };
+        let Some(&result) = function.dfg.inst_results(call).first() else { return false; };
+        if !compare(function, arg, result, CanonicalRunOutcome::Continue as u64, IntCC::Equal)
+            || !return_value(function, blocks[1].block(&function.dfg.value_lists), result) { return false; }
+        let success = blocks[0].block(&function.dfg.value_lists);
+        if !matches!(source.operation, CanonicalRunOperation::Scalar { .. }) {
+            let mut predecessors = cfg.pred_iter(success);
+            if predecessors.next().is_none_or(|pred| pred.inst != last) || predecessors.next().is_some() { return false; }
+        }
+        if matches!(source.operation, CanonicalRunOperation::Scalar { .. }) {
+            if !source.successor.is_some_and(|next| starts_source(function, success, run, next)) { return false; }
+        } else if matches!(source.operation, CanonicalRunOperation::TaggedTuple { .. }) {
+            let Some(last) = function.layout.last_inst(success) else { return false; };
+            let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[last] else { return false; };
+            let ValueDef::Result(compare_inst, _) = function.dfg.value_def(function.dfg.resolve_aliases(arg)) else { return false; };
+            let InstructionData::IntCompare { opcode: Opcode::Icmp, cond: IntCC::NotEqual, args } = function.dfg.insts[compare_inst] else { return false; };
+            if constant(function, args[1]) != Some(0)
+                || !load_from(function, args[0], run, offset_of!(CanonicalRunPrefix, predicate))
+                || !source.successor.is_some_and(|next| starts_source(function, blocks[0].block(&function.dfg.value_lists), run, next))
+                || !source.failure.is_some_and(|next| starts_source(function, blocks[1].block(&function.dfg.value_lists), run, next)) { return false; }
+        } else if matches!(source.operation, CanonicalRunOperation::SelectVal { .. }) {
+            let mut current = success;
+            for &(case, target) in &source.select_targets {
+                let Some(last) = function.layout.last_inst(current) else { return false; };
+                let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[last] else { return false; };
+                let ValueDef::Result(cmp, _) = function.dfg.value_def(function.dfg.resolve_aliases(arg)) else { return false; };
+                let InstructionData::IntCompare { opcode: Opcode::Icmp, cond: IntCC::Equal, args } = function.dfg.insts[cmp] else { return false; };
+                if constant(function, args[1]) != Some(u64::from(case))
+                    || !load_from(function, args[0], run, offset_of!(CanonicalRunPrefix, predicate))
+                    || !starts_source(function, blocks[0].block(&function.dfg.value_lists), run, target) { return false; }
+                current = blocks[1].block(&function.dfg.value_lists);
+                let mut predecessors = cfg.pred_iter(current);
+                if predecessors.next().is_none_or(|pred| pred.inst != last) || predecessors.next().is_some() { return false; }
+            }
+            let Some(last) = function.layout.last_inst(current) else { return false; };
+            if function.dfg.insts[last].opcode() != Opcode::Return
+                || function.dfg.inst_args(last).first().and_then(|&value| constant(function, value)) != Some(CanonicalRunOutcome::ProtocolError as u64) { return false; }
+        } else {
+            let Some(last) = function.layout.last_inst(success) else { return false; };
+            let InstructionData::Jump { destination, .. } = function.dfg.insts[last] else { return false; };
+            if !source.successor.is_some_and(|next| starts_source(function, destination.block(&function.dfg.value_lists), run, next)) { return false; }
+        }
+    }
+    true
 }
 
 /// Verify the immediate committed-call and child-return transfer. This proof
@@ -302,7 +377,7 @@ pub(crate) fn audit_child_transfers(function: &Function, sources: &[CanonicalRun
         if prepares.len() != 1 { return false; }
         let prepare = prepares[0];
         let Some(&prepare_result) = function.dfg.inst_results(prepare).first() else { return false; };
-        if !compare_equal(function, arg, prepare_result, CanonicalRunOutcome::CallReady as u64)
+        if !compare(function, arg, prepare_result, CanonicalRunOutcome::CallReady as u64, IntCC::Equal)
             || !return_value(function, failure, prepare_result) { return false; }
         let prepare_args = function.dfg.inst_args(prepare);
         let Some(source) = prepare_args.get(3).and_then(|&value| constant(function, value))
@@ -312,7 +387,7 @@ pub(crate) fn audit_child_transfers(function: &Function, sources: &[CanonicalRun
         let Some(last) = function.layout.last_inst(child_block) else { return false; };
         let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[last] else { return false; };
         let Some(&child_result) = function.dfg.inst_results(child).first() else { return false; };
-        if !compare_equal(function, arg, child_result, CanonicalRunOutcome::ReturnRestored as u64)
+        if !compare(function, arg, child_result, CanonicalRunOutcome::ReturnRestored as u64, IntCC::Equal)
             || !return_value(function, blocks[1].block(&function.dfg.value_lists), child_result) { return false; }
         let next = blocks[0].block(&function.dfg.value_lists);
         let exact_successor = function.layout.block_insts(next).any(|inst| match function.dfg.insts[inst] {
