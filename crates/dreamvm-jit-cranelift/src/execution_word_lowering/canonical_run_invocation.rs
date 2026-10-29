@@ -39,6 +39,8 @@ pub(crate) mod observation {
 
     #[derive(Clone, Copy, Default, Debug)]
     pub(crate) struct Counts {
+        pub(crate) ring_steps: u32,
+        pub(crate) ring_scalar_publications: u32,
         pub(crate) parent_entries: u32,
         pub(crate) parent_steps: u32,
         pub(crate) parent_before_source: Option<u32>,
@@ -57,20 +59,37 @@ pub(crate) mod observation {
         pub(crate) fresh_parent_tuple: bool,
     }
     thread_local! {
+        static RING_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
         static PARENT_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
         static CHILD_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
         static LOOP_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
         static CHILD_PID: std::cell::RefCell<Option<dreamvm_term::Pid>> = const { std::cell::RefCell::new(None) };
         static FORCE_MINOR: Cell<bool> = const { Cell::new(false) };
-        static COUNTS: Cell<Counts> = const { Cell::new(Counts { parent_entries: 0, parent_steps: 0, parent_before_source: None, parent_last_before_source: None, parent_helper_before: None, parent_pressure_on_refusal: false, parent_refusal_reason: 0, parent_exit_status: None, external_ready: 0, external_declined: 0, linked_child_steps: 0, restored_calls: 0, tail_transfers: 0, forced_minor: false, root_inventory: None, fresh_parent_tuple: false }) };
+        static COUNTS: Cell<Counts> = const { Cell::new(Counts { ring_steps: 0, ring_scalar_publications: 0, parent_entries: 0, parent_steps: 0, parent_before_source: None, parent_last_before_source: None, parent_helper_before: None, parent_pressure_on_refusal: false, parent_refusal_reason: 0, parent_exit_status: None, external_ready: 0, external_declined: 0, linked_child_steps: 0, restored_calls: 0, tail_transfers: 0, forced_minor: false, root_inventory: None, fresh_parent_tuple: false }) };
     }
     pub(crate) fn begin(parent_plan: [u8; 32], child_plan: [u8; 32], loop_plan: [u8; 32]) {
+        RING_PLAN.set(None);
         PARENT_PLAN.set(Some(parent_plan));
         CHILD_PID.with_borrow_mut(|pid| *pid = None);
         CHILD_PLAN.set(Some(child_plan));
         LOOP_PLAN.set(Some(loop_plan));
         COUNTS.set(Counts::default());
         FORCE_MINOR.set(false);
+    }
+    pub(crate) fn begin_ring(plan: [u8; 32]) {
+        RING_PLAN.set(Some(plan));
+        PARENT_PLAN.set(None);
+        CHILD_PLAN.set(None);
+        LOOP_PLAN.set(None);
+        COUNTS.set(Counts::default());
+        FORCE_MINOR.set(false);
+    }
+    pub(super) fn scalar_published(plan: Option<[u8; 32]>, status: super::Outcome) {
+        if plan == RING_PLAN.get() && status == super::Outcome::Continue {
+            let mut counts = COUNTS.get();
+            counts.ring_scalar_publications = counts.ring_scalar_publications.saturating_add(1);
+            COUNTS.set(counts);
+        }
     }
     pub(crate) fn force_minor_once() { FORCE_MINOR.set(true); }
     pub(crate) fn child_pid() -> Option<dreamvm_term::Pid> { CHILD_PID.with_borrow(|pid| pid.clone()) }
@@ -127,6 +146,9 @@ pub(crate) mod observation {
     }
     pub(super) fn completed(plan: Option<[u8; 32]>, depth: usize, ip: u32, pressure: bool, reason: u8, status: super::Outcome) {
         let mut counts = COUNTS.get();
+        if plan == RING_PLAN.get() && status == super::Outcome::Continue {
+            counts.ring_steps = counts.ring_steps.saturating_add(1);
+        }
         if plan == PARENT_PLAN.get() && status == super::Outcome::Continue {
             counts.parent_steps = counts.parent_steps.saturating_add(1);
         }
@@ -305,8 +327,13 @@ pub(super) unsafe extern "C" fn scalar_prepare(run: *mut CanonicalRunPrefix, cod
 
 pub(super) unsafe extern "C" fn scalar_publish(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, destination: u32, live: u32) -> u32 {
     let Some(destination) = register(destination) else { return Outcome::ProtocolError as u32 };
-    unsafe { with_leaf(run, code, source, |scope, receipt, run| {
-        scope.scope.publish_small_result(receipt, destination, (live != u32::MAX).then_some(live), run.scalar_result)
+    unsafe { with_leaf(run, code, source, |context, receipt, run| {
+        #[cfg(test)]
+        let plan = context.slots.plan_fingerprint(context.active_slot);
+        let status = context.scope.publish_small_result(receipt, destination, (live != u32::MAX).then_some(live), run.scalar_result);
+        #[cfg(test)]
+        observation::scalar_published(plan, status);
+        status
     }) }
 }
 

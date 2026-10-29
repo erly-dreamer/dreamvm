@@ -4278,6 +4278,15 @@ mod tests {
     mod canonical_run_execution;
 
     #[cfg(all(
+        feature = "canonical-run-jit",
+        feature = "test-observability",
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri)
+    ))]
+    mod canonical_run_ring;
+
+    #[cfg(all(
         feature = "scoped-transaction-jit",
         target_arch = "x86_64",
         target_os = "linux",
