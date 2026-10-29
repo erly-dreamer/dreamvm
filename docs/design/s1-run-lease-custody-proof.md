@@ -164,20 +164,22 @@ terminal retirement. An exhausted source epoch selects ordinary
   `current_has_unscanned_message()`, `current_has_pending_signal()`, and the
   rest of the `exact_current_*` family. Interpreter and native mailbox
   consumers use the bound current projection.
-- The backend gains `visit_current(&self, ...)` and `visit_current_mut(&mut
-  self, ...)`. The sched implementation is `visit(self.process)`: no key
-  decode, no `addresses_key`, no dyn pid lookup.
+- The facade owns the original exclusive Process borrow. Current reads and
+  writes use ordinary reborrows without a backend current visitor. Named
+  Store effects receive that Process explicitly alongside their lease
+  metadata; they do not recover it through a second access route.
 - Generic pid operations retain `addresses_current` provenance validation for
   their arbitrary input. Binding also qualifies the supplied pid and key
-  against the backend's actual current Process. These identity checks are
-  retained costs, separate from directory generation or route observations;
-  their frequency remains part of the counter acceptance below.
-- `CurrentResident` is an identity descriptor, not a second custody owner.
-  Production scheduler callers construct it inside a live resident lease or
-  active scope. The callback backend projects that exact body, whose Process
-  retains the claim. Binding verifies the identity against the projection;
-  it neither stores another claim nor borrows the claim across mutable Process
-  access. A standalone backend must already supply its actual Process access.
+  against the original physical Process recorded by the lease split. These
+  identity checks are retained costs, separate from directory generation or
+  route observations; their frequency remains part of the counter acceptance
+  below.
+- `CurrentResident` carries a mutable Process borrow, not another Process
+  value or claim. Production callers obtain it from their actual live lease.
+  The canonical claim remains in that Process. Binding checks the physical
+  body association and exact VM/key; constructor identity alone cannot prove
+  that a same-PID body belongs to the callback context. The standalone table
+  remains unbound and resolves explicit targets normally.
 
 ### Why no path can act on a resident without the proof
 
@@ -236,9 +238,10 @@ Each item names what a missed revalidation would look like.
    A live claim or selected closing claim remains necessary for acquisition.
 3. **Compile-fail.** External tests reject claim cloning and construction,
    pid-only directory close, and plain runtime publication without claim
-   handoff. `CurrentResident` remains constructible as an identity descriptor;
-   binding checks it against actual backend access. `RunLease` remains thread
-   confined through its non-Send marker.
+   handoff. `CurrentResident` construction requires a mutable Process and
+   matching PID/key/VM; facade binding additionally checks the actual lease's
+   physical body. `RunLease`, its active metadata and the facade retain
+   explicit thread-bound markers.
 4. **Counter laws (`crates/dreamvm-sched/tests/slot_route_lookups.rs` and
    siblings).** Route resolutions per `erlang:yield/0` round trip: 0.
    Per generated external call from a native caller: 0. Directory

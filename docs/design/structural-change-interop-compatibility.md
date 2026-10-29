@@ -18,7 +18,7 @@ the alternative structure given.
 
 | Capability | Mechanism it rests on |
 | --- | --- |
-| Same-pid Rust processes and native hosts | Hosts are driven under a `RunLease` and an exact resident projection: `drive_rust_host_with` (`crates/dreamvm-sched/src/process_kernel/kernel/rust_host.rs:2783`) leases by pid (`:2824`), builds a `ProcessTermContext` (`:2843`) and binds `ResidentOps` to `CurrentResident::new(pid, ..)` (`:2849`, `:2852`). Typed receive goes through `RustProcess::take_message_owned(residents, pid)` (`crates/dreamvm-rust-process/src/trait_def.rs:71`), implemented by `TaskBridge` (`crates/dreamvm-host-runtime/src/process_tier/mailbox.rs:557`) and `take_native_message_with_residents` (`crates/dreamvm-rust-process/src/host.rs:25`). |
+| Same-pid Rust processes and native hosts | `drive_rust_host_with` admits the original `RunLease`, then separates Process, term scope and Store metadata. `ResidentOps` owns that exclusive Process borrow alongside `ProcessTermContext`; binding verifies identity and the original physical body. `RustProcess::take_message_owned`, `TaskBridge` and `take_native_message_with_residents` use this same bound receiver. Their existing explicit PID parameters still retain their validation. |
 | Borrow law | `TermRef<'view>` borrows a `RegionSetTermRef` and is `!Send` (`crates/dreamvm-bif-traits/src/selected.rs:152`); `NativeCall` builds results by argument index, not through a held view (`:1938`). Rust bodies and user `Decode` run after every resident and heap borrow ends ([ProcessHome mailbox](process/process-home-mailbox.md)). No `RunLease`, machine frame or heap borrow crosses a handoff ([process contract](process/rust-beam-process-convergence.md)). |
 | Fibers and thread affinity | The Store claims one home thread; every lease, fiber poll, close and drop stays there; the hard thread stamp checks every poll and drop ([ADR 0033](../decisions/0033-fiber-tier-unsafe-send-and-park-arms.md)). Fibers are immovable: owner transfer admits attachments and fibers through `admit_beam_owner_transfer_inventory` (`crates/dreamvm-sched/src/process_kernel/kernel/owner_transfer.rs:76`). Fiber receivers are excluded from direct same-owner delivery (`process.flags.is_fiber`, `crates/dreamvm-sched/src/process_kernel/send.rs:640`). Fiber bootstrap tasks are built under a prepublication term scope (`crates/dreamvm-process/src/table.rs:13729`). |
 | Typed mailboxes | `ctx.recv::<T>()` decodes from the one resident mailbox through the native detach session; replies go through the host send path (`drive_rust_host_selected_send`, `rust_host.rs:1696`; `accept_selected_rust_host_reply_source`, `:2171`). |
@@ -51,28 +51,36 @@ thread affinity, or the one-mailbox contract.
 **Native hosts: adapt.** The host drive is a lease holder like any other, so it
 inherits the claim, but three of its sites are outside the S1 fence:
 
-- `drive_rust_host_with` reads the directory generation before every drive
-  (`rust_host.rs:2793`), and `release_runtime_host_gate_for_effect`
-  (`crates/dreamvm-sched/src/process_kernel.rs:3363`) reads it again, then takes
-  and restores a second lease (`:3382`, `:3391`) just to test the startup gate.
-  Under S1 both read `claim.generation()` from the lease the drive already
-  takes, and the gate test runs inside that lease. This removes two directory
-  reads and one lease round trip per host drive, which is the mixed-language
-  equivalent of the ring-hop saving.
-- `CurrentResident::new(pid, &current_key)` (`rust_host.rs:2852`) takes the
-  claim like the interpreter's binding does.
-- The pid-less current-only `ResidentOps` operations reach the native host
-  trait: `RustProcess::take_message_owned(residents, pid)`
-  (`trait_def.rs:71`), `take_native_message_with_residents` (`host.rs:25`), and
-  `TaskBridge`'s `cancel_native_mailbox_receive(pid)` (`mailbox.rs:583`) drop
-  their pid argument. The trait method is `#[doc(hidden)]`, so no public SDK
-  surface changes.
+- The ordinary host drive reads the directory generation, and
+  `release_runtime_host_gate_for_effect` repeats that observation. Its extra
+  qualifying lease is conditional on an `ActiveGated` attachment whose latch
+  is already released, not a cost on every host drive. Removing the repeated
+  proof needs a coherent ordering change: gated entries are excluded before
+  the present drive closure, and request service between gate release and
+  drive can itself access residents. A lease cannot simply span that service.
+  Qualification under the original generation claim must preserve successful
+  restoration, exact attachment key/gate matching, ready/close/migration and
+  cancellation races, and idempotent queued `ReleaseDrive`. Neither a copied
+  generation nor a presumed per-drive lease saving establishes this cut.
+- `CurrentResident::new` joins the supplied PID/key/VM to the mutable Process
+  borrow. Facade binding matches the body recorded by the actual lease split.
+  The claim stays in Process; construction does not move or clone it.
+- Normal owned receive is current-bound, so its hidden PID argument can be
+  reconsidered through `RustProcess::take_message_owned` and
+  `take_native_message_with_residents`. The existing foreign-PID rejection
+  remains part of that API until its consumers change together. Cancellation
+  also has a genuine unleased target operation: `service_cancelled_receive`
+  uses the PID and ends resident access before endpoint retirement and wakes.
+  Do not make that path current-only or retain a heap lease through cleanup.
+  Any PID-argument cleanup must keep this separate boundary, or split its
+  phases explicitly. The direct Process-borrow adaptation alone does not
+  remove those parameters.
 
 Add these files to the S1 fence and the host paths to the mirror-audit model
 (a Rust host and a fiber among the 2 to 8 residents).
 
-**Typed mailboxes: adapt** through the same three signature changes; the
-receive contract is unchanged.
+**Typed mailboxes: adapt** through the same bound receive and unleased
+cancellation boundaries; the receive contract is unchanged.
 
 **Fibers: unchanged.** The claim moves with the body only through owner
 transfer, which already refuses fibers and attached hosts through
