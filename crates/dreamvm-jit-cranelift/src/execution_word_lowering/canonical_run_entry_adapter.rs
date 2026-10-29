@@ -7,12 +7,22 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU64};
 use dreamvm_native_code::AbiHeader;
 
-/// One source-bound semantic operation. The source ordinal selects operands
-/// from the exact immutable code view; it does not select an operation.
-pub(crate) type CanonicalRunHelper = extern "C" fn(
-    *mut CanonicalRunPrefix,
-    *const CanonicalCodePrefix,
-    u32,
+/// The source ordinal identifies the published instruction. Further arguments
+/// are bounded scalar operands sealed against the bound source by the verifier.
+pub(crate) type CanonicalRunHelper0 = extern "C" fn(
+    *mut CanonicalRunPrefix, *const CanonicalCodePrefix, u32,
+) -> u32;
+pub(crate) type CanonicalRunHelper1 = extern "C" fn(
+    *mut CanonicalRunPrefix, *const CanonicalCodePrefix, u32, u32,
+) -> u32;
+pub(crate) type CanonicalRunHelper2 = extern "C" fn(
+    *mut CanonicalRunPrefix, *const CanonicalCodePrefix, u32, u32, u32,
+) -> u32;
+pub(crate) type CanonicalRunHelper3 = extern "C" fn(
+    *mut CanonicalRunPrefix, *const CanonicalCodePrefix, u32, u32, u32, u32,
+) -> u32;
+pub(crate) type CanonicalRunMaskHelper = extern "C" fn(
+    *mut CanonicalRunPrefix, *const CanonicalCodePrefix, u32, u64,
 ) -> u32;
 
 /// Entry and code belong to the same qualified target and are consumed together.
@@ -26,20 +36,22 @@ pub(crate) struct CanonicalTargetView {
 /// Exact semantic operations used by the emitted graph.
 #[repr(C)]
 pub(crate) struct CanonicalRunHelpers {
-    pub(crate) tagged_tuple: CanonicalRunHelper,
-    pub(crate) allocate: CanonicalRunHelper,
-    pub(crate) init_yregs: CanonicalRunHelper,
-    pub(crate) move_value: CanonicalRunHelper,
-    pub(crate) swap: CanonicalRunHelper,
-    pub(crate) get_tuple_element: CanonicalRunHelper,
-    pub(crate) try_begin: CanonicalRunHelper,
-    pub(crate) try_end: CanonicalRunHelper,
-    pub(crate) test_heap: CanonicalRunHelper,
-    pub(crate) put_tuple: CanonicalRunHelper,
-    pub(crate) scalar_prepare: CanonicalRunHelper,
-    pub(crate) scalar_publish: CanonicalRunHelper,
-    pub(crate) call_prepare: CanonicalRunHelper,
-    pub(crate) return_restore: CanonicalRunHelper,
+    pub(crate) tagged_tuple: CanonicalRunHelper3,
+    pub(crate) allocate: CanonicalRunHelper2,
+    pub(crate) init_yregs: CanonicalRunMaskHelper,
+    pub(crate) move_value: CanonicalRunHelper2,
+    pub(crate) swap: CanonicalRunHelper2,
+    pub(crate) get_tuple_element: CanonicalRunHelper3,
+    pub(crate) try_begin: CanonicalRunHelper2,
+    pub(crate) try_end: CanonicalRunHelper1,
+    pub(crate) test_heap: CanonicalRunHelper2,
+    pub(crate) put_tuple: CanonicalRunHelper2,
+    pub(crate) scalar_prepare: CanonicalRunHelper2,
+    pub(crate) scalar_publish: CanonicalRunHelper1,
+    pub(crate) local_call_prepare: CanonicalRunHelper2,
+    pub(crate) external_call_prepare: CanonicalRunHelper2,
+    pub(crate) fun_call_prepare: CanonicalRunHelper2,
+    pub(crate) return_restore: CanonicalRunHelper0,
 }
 
 /// Invocation-local exchange. Scalar fields are receipts, never term storage.
@@ -57,6 +69,7 @@ pub(crate) struct CanonicalRunPrefix {
     pub(crate) scalar_result: i64,
     pub(crate) predicate: u32,
     pub(crate) source_ordinal: u32,
+    pub(crate) source_ip: u32,
     pub(crate) paid_phase: u32,
     pub(crate) reductions: i32,
     pub(crate) instruction_steps: u32,
@@ -80,7 +93,13 @@ pub(crate) fn canonical_run_provider_layout_fingerprint() -> dreamvm_native_code
 
     let mut digest = Sha256::new();
     digest.update(b"DREAM.canonical-run.provider-layout.v1\0");
+    digest.update(dreamvm_native_code::ABI_MAGIC);
     for value in [
+        AbiHeader::magic_offset(), AbiHeader::kind_offset(),
+        AbiHeader::version_offset() + dreamvm_native_code::AbiVersion::major_offset(),
+        AbiHeader::version_offset() + dreamvm_native_code::AbiVersion::minor_offset(),
+        AbiHeader::layout_offset() + dreamvm_native_code::AbiLayout::size_offset(),
+        AbiHeader::layout_offset() + dreamvm_native_code::AbiLayout::align_offset(),
         size_of::<CanonicalRunPrefix>(), align_of::<CanonicalRunPrefix>(),
         size_of::<CanonicalCodePrefix>(), align_of::<CanonicalCodePrefix>(),
         size_of::<CanonicalRunHelpers>(), align_of::<CanonicalRunHelpers>(),
@@ -91,6 +110,7 @@ pub(crate) fn canonical_run_provider_layout_fingerprint() -> dreamvm_native_code
         offset_of!(CanonicalRunPrefix, expected_epoch), offset_of!(CanonicalRunPrefix, expected_trace_generation),
         offset_of!(CanonicalRunPrefix, scalar_inputs), offset_of!(CanonicalRunPrefix, scalar_result),
         offset_of!(CanonicalRunPrefix, predicate), offset_of!(CanonicalRunPrefix, source_ordinal),
+        offset_of!(CanonicalRunPrefix, source_ip),
         offset_of!(CanonicalRunPrefix, paid_phase), offset_of!(CanonicalRunPrefix, reductions),
         offset_of!(CanonicalRunPrefix, instruction_steps), offset_of!(CanonicalRunPrefix, preemptible),
         offset_of!(CanonicalRunPrefix, allocation_pressure), offset_of!(CanonicalRunPrefix, step_cap),
@@ -103,11 +123,15 @@ pub(crate) fn canonical_run_provider_layout_fingerprint() -> dreamvm_native_code
         offset_of!(CanonicalRunHelpers, try_begin), offset_of!(CanonicalRunHelpers, try_end),
         offset_of!(CanonicalRunHelpers, test_heap), offset_of!(CanonicalRunHelpers, put_tuple),
         offset_of!(CanonicalRunHelpers, scalar_prepare), offset_of!(CanonicalRunHelpers, scalar_publish),
-        offset_of!(CanonicalRunHelpers, call_prepare), offset_of!(CanonicalRunHelpers, return_restore),
+        offset_of!(CanonicalRunHelpers, local_call_prepare),
+        offset_of!(CanonicalRunHelpers, external_call_prepare),
+        offset_of!(CanonicalRunHelpers, fun_call_prepare),
+        offset_of!(CanonicalRunHelpers, return_restore),
     ] {
         digest.update((value as u64).to_le_bytes());
     }
-    digest.update(b"abi=3.6;system-v:entry(ptr,ptr,u32)->u32;helper(ptr,ptr,u32)->u32\0");
+    digest.update(b"abi=3.6;system-v:entry(ptr,ptr,u32)->u32;helpers(ptr,ptr,u32,operands)->u32\0");
+    digest.update(b"register:u32-high-y-low-index;init-y-mask:u64;tagged-tuple:reg,arity,tag;allocate:slots,live;move:src,dst;swap:left,right;tuple-read:src,index,dst;try:y,handler;try-end:y;test-heap:words,live;put-tuple:dst,span;scalar-prepare:left,right;scalar-publish:dst;call:target,arity;return:none\0");
     digest.update(b"continue=0;call-ready=1;return-restored=2;before=3;yield=4;interrupt=5;handoff=6;pending=7;terminal=8;panic=9;protocol=4294967295\0");
     dreamvm_native_code::Fingerprint::new(digest.finalize().into())
 }
