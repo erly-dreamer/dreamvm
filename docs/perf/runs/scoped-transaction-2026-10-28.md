@@ -1,12 +1,55 @@
 # Scoped native transaction, 2026-10-28
 
-The default-off ABI 3.5 candidate executes the real client, server loop and
-callback, but remains more expensive on the original gen_server workload.
+The default-off ABI 3.5 candidate remains unpromoted. After the reference-guard
+and spawned-child generation corrections, a matched-source ordinary-release
+comparison costs 38.463% more CPU for ring and 59.001% more for gen_server.
+Useful native coverage does not establish a faster runtime.
+
+## Matched-source coverage comparison, 2026-10-29
+
+Both executables use source `80cfbf1323083cd4659bc9785c464f2416047bdd`, Rust
+1.95.0, erly `28b5acf58fdad2925a9443cb035a42e8a4ac2ecb`, pinned OTP 29.0.5
+and identical frozen fixtures. The ordinary default CLI SHA-256 is
+`dcb11cb98f636199c2a5e06082de44f3b930f551326400929b5fd3cebb53b359`.
+The transaction-enabled CLI SHA-256 is
+`006fa5c0b11d0144ba1dd737af1720ef7262d875f284d602a19143a11e17423a`.
+It adds only the direct backend feature documented below. Neither build uses
+test observation or diagnostic compiler flags. The projection experiment is
+not part of either executable.
+
+Each original workload uses five A/A and five alternating A/B pairs, with
+the same controls and whole-child CPU metric described below. Complete OTP
+stdout and exit status agree: ring returns 750 and gen_server returns 300000.
+The comparison prices the native configuration, including startup and JIT
+preparation, rather than isolated generated-body cost. Central values are
+medians, changes are ratios of medians, and ranges are observed minima and
+maxima rather than confidence intervals.
+
+| Workload | Default CPU ms (range) | Native CPU ms (range) | CPU change | Instruction change |
+| --- | ---: | ---: | ---: | ---: |
+| Ring, 1000 processes and 750K hops | 3,359.444 (3,334.235-3,385.839) | 4,651.587 (4,635.487-4,705.862) | +38.463% | +57.069% |
+| Gen_server, 300K requests | 13,503.326 (13,473.597-13,575.494) | 21,470.381 (21,050.512-21,700.035) | +59.001% | +66.023% |
+
+Every paired CPU observation is slower: ring by 37.039% to 40.220%, and
+gen_server by 55.063% to 60.582%. CPU and instruction ranges separate in both
+rows. A/A CPU changes are +1.057% and -0.295%, respectively, with overlapping
+ranges. Sibling activity remains below 0.875% for ring and 0.292% for
+gen_server; the losses are much larger than the observed control noise.
+Counter scheduling checks pass. Ring command peak RSS rises by 2.371% with
+separated ranges; gen_server ranges overlap. Neither result isolates heap
+cost or establishes population density.
+
+These rows share one source and two binaries; they are not combined with
+earlier candidates' best rows. They qualify neither an ordinary-default gain
+nor original pre-C1/C3 recovery. The shared ordinary/native projection
+experiment is the next separately measured candidate.
+
+## Earlier gen_server experiments
+
 Moving immutable qualification to the existing artifact owner and reusing
-already qualified source ordinals lowers the observed cost substantially.
+already qualified source ordinals lowers the initial observed cost substantially.
 The follow-up still increases CPU by 52.048% and instructions by 59.703%.
-A subsequent compact primitive boundary does not improve the observed cost;
-the candidate is not selected for ordinary runtime use.
+A subsequent compact primitive boundary does not improve the observed cost.
 
 The ordinary default baseline source is
 `0ae37ea85cadb11c6c460643d361daa225594224`, CLI SHA-256
@@ -19,7 +62,7 @@ The candidate with entry qualification at publication is
 The compact primitive candidate source is
 `1f980f6245db9a5fcffc626bff3911d75cd640b8`, CLI SHA-256
 `9fcdd090767b5f2b8962e901a38a57f0b6412e834e20958007e2f51be9a5c7b5`.
-Both use Rust 1.95, erly `28b5acf58fdad2925a9443cb035a42e8a4ac2ecb`, pinned
+These use Rust 1.95, erly `28b5acf58fdad2925a9443cb035a42e8a4ac2ecb`, pinned
 OTP 29.0.5 and the same frozen fixtures. The candidate adds only the direct
 backend feature `dreamvm-jit-cranelift/scoped-transaction-jit` to the default
 CLI release configuration. Neither executable enables test observation or
@@ -78,8 +121,9 @@ birth retains the existing exact published callable generation, following
 direct-spawn admission; Activated-only ownership had prevented the hot ring
 loop from reaching native nomination. The original ring returns 750 and
 publishes generated arithmetic in `ring:loop/3`. Focused transaction and
-spawn lifecycle controls pass. These are behavioral observations, not new
-release timings or a complete performance acceptance claim.
+spawn lifecycle controls pass. Those controls establish behavioral coverage;
+the matched-source table above supplies the subsequent release timings.
+Neither establishes complete performance acceptance.
 
 The initial candidate's separate ordinary-release cycle profile completes the
 same workload and output with 4,759 samples and no lost samples. Flat self
@@ -129,6 +173,13 @@ owners but establishes no CPU improvement.
 
 ## Qualification
 
+The published coverage correction passes focused transaction and spawn
+controls, strict workspace and transaction-enabled lint, formatting and
+documentation checks. The integrated gate's remaining stages pass, including
+SDK consumers and native benchmark smoke; its default-feature recipe lint
+failure is corrected and the affected lint rerun passes. This candidate has
+not repeated workspace nextest or the final preflights.
+
 The corrected source passes the source-plan suite, focused transaction
 controls and affected strict lint. Controls include the real request, exact
 receive-wake and selected-send successors, queued and rooted major GC,
@@ -170,6 +221,17 @@ taskset -c "$CONTROL_CPU" python3 scripts/perf-fixed-compare.py \
   --expected-stdout "$EXPECTED" --output "$WORKDIR/gen-server.json" -- \
   run "$FIXTURE_DIR/ping_pong_bench.beam" ping_pong_bench:run/1 300000 \
   --pa "$FIXTURE_DIR" --pa "$FIXTURE_DIR/otp"
+```
+
+For the original ring row, set `RING_EXPECTED` to a file containing `750`
+followed by a newline:
+
+```sh
+taskset -c "$CONTROL_CPU" python3 scripts/perf-fixed-compare.py \
+  --baseline "$BASELINE" --candidate "$CANDIDATE" --cpu "$MEASURE_CPU" \
+  --reps 5 --timeout 90 --task-cpu wait4-total --peak-rss \
+  --expected-stdout "$RING_EXPECTED" --output "$WORKDIR/ring.json" -- \
+  run "$FIXTURE_DIR/ring.beam" ring:run/2 1000 750000 --pa "$FIXTURE_DIR"
 ```
 
 Serialize builds, tests and profiles separately from comparative timing. Raw
