@@ -84,46 +84,28 @@ until their complete supported consumers are replaced. Measure both useful
 entries and refused/unrelated-return overhead before acceptance. The broader
 ABI 4.0 stack/link proposal remains unselected.
 
-### Canonical-state native execution amendment
+### Rejected canonical-state native execution experiment
 
-The scoped ABI 3.5 implementation is an unpromoted correctness checkpoint.
-Matched ordinary releases show substantial native configuration losses on
-both the original request and ring workloads. Repeated per-frontier source,
-shape, instruction and settlement work, plus fresh call entry, remains visible
-in paired profiles. Those profiles do not attribute the entire loss or prove
-ordinary recovery.
+The canonical-state run is rejected and removed after completing its original
+request and ring comparison against same-source ordinary release. It preserves
+canonical frames, uses narrow semantic helpers and actual linked machine calls,
+and passes its focused semantic and root controls. Both workloads still
+regress in CPU and instructions. The
+[measurement report](../perf/runs/scoped-transaction-2026-10-28.md#canonical-state-run-rejection-2026-10-29)
+records the result and limits; [S4](../design/s4-native-frames-and-links.md#canonical-state-native-run)
+records the stop decision.
 
-The next substantial consumer is the
-[canonical-state native run](../design/s4-native-frames-and-links.md#canonical-state-native-run).
-Select `CanonicalRunAbi36`, persistent discriminant 12 and exact ABI 3.6,
-under a direct default-off `canonical-run-jit` backend feature. It has its own
-helper graph, schema, signatures, lowering and physical commitments. Exact
-binding and invocation reject old or differently versioned providers even if
-sizes match. ABI 4/tag 9 and the broader NativeStack/cell proposal remain
-unselected; the candidate grants no new foundation unsafe exception.
-
-Use one take-once Dispatcher capability, narrow semantic helpers and canonical
-X/Y and real return/catch frames. Commit a linked call's canonical frame and
-module before child machine entry. Escape unwinds machine frames without
-recommitting or popping those canonical frames. Bound machine depth, keep
-tails from growing the host stack, and collect only after machine frames and
-loans end. Preserve exact original preflight, paid phase and successful
-postlude. No second scheduler, frame stack, root owner or binding directory
-is selected.
-
-The S4 contract owns the complete producer/consumer, safety and deletion fence.
-The real linked child with parent Y, forced Minor and slot end is an early
-feasibility control within that batch. Complete original request/ring behavior
-and performance against ordinary default decides selection, not improvement
-over ABI 3.5. Delete the replaced one-op bridge only after that full consumer
-is established; keep still-supported integer and ABI 3.0 boundaries. The
-broader proposal below remains conditional on a concrete consumer, not this
-implementation's default design.
+Remove the ABI 3.6 provider, feature, product identity, helper graph and private
+fixture. Git retains the experiment source. Address shared ordinary execution
+costs before another native protocol. The rejected experiment grants no unsafe
+exception, native stack selection or new retirement authority. Existing integer
+and ABI 3.0 consumers remain; the broader proposal below stays conditional.
 
 ### First complete producer and consumer boundary
 
 The following current-ABI integer boundaries and later ABI 4.0 proposal are
-separate conditional designs, not prerequisites for ABI 3.6.
+separate conditional designs, not an automatic continuation of the rejected
+canonical-state experiment.
 
 Before selecting a new artifact ABI, retain the current product's native
 caller across a non-tail `CallExt` and its ordinary interpreter dispatch. The

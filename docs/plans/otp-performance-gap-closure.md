@@ -37,6 +37,14 @@ Its message-loop instruction savings came with a reproducible external-call
 CPU regression. Current-slot and selected-send consumers retain their original
 lifecycle-qualified projections.
 
+The canonical-state native experiment is rejected and removed after both
+original request and ring regress against ordinary default. Its focused
+semantic controls pass, but it fails the explicit performance fence. See the
+[comparison](../perf/runs/scoped-transaction-2026-10-28.md#canonical-state-run-rejection-2026-10-29).
+Resume attribution of shared ordinary transaction costs before another native
+helper protocol. Verify candidates against current consumers: the compact
+construction and scalar tuple-copy cuts already meet the allocation ceiling.
+
 ## Implementation priorities
 
 Use current source and matched measurements to choose the highest-value

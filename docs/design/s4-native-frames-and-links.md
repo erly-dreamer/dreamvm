@@ -8,11 +8,11 @@ and [S3](s3-effects-commit-in-place.md) designs and ADRs 0059 to 0061.
 
 ## Outcome
 
-The next implementation candidate is the
-[canonical-state native run](#canonical-state-native-run). The
-[scoped transaction](#scoped-transaction-implementation) is an unpromoted
+The [canonical-state native run](#canonical-state-native-run) is rejected and
+removed after its ordinary-default comparison. The
+[scoped transaction](#scoped-transaction-implementation) remains an unpromoted
 correctness checkpoint. The NativeStack, link cells and ABI 4.0 design below
-remain conditional, not prerequisites or selected physical authorities.
+remain conditional. The rejection selects none of those alternatives.
 
 In the broader ABI 4.0 target, generated code runs inside the dispatcher's
 slot, under the dispatcher's lease
@@ -1373,137 +1373,32 @@ Evidence, not products; each runs the differential and the laws' semantic half:
 The stage list from the interop analysis, plus the ejected AOT link probe on
 ABI 4.0 and the SDK consumer modes.
 
-## 9. Next implementation boundary and file fence
-
-The next complete consumer is the canonical-state native run below, through
-the original gen_server request and ring loop. The published
-[scoped transaction](#scoped-transaction-implementation) remains an unpromoted
-correctness checkpoint, not the selected execution design. Its one-operation
-bridge and repeated fresh entry do not meet ordinary-default performance.
+## 9. Implementation decision and remaining boundary
 
 ### Canonical-state native run
 
-Select the closed implementation candidate `CanonicalRunAbi36`, persistent
-discriminant 12 and exact ABI 3.6. Assign entry, body and helper roles only to
-the graph actually emitted. Do not reinterpret ABI 3.5 objects or activate
-ABI 4/tag 9. Product, ABI, helper schema, signature, layout and lowering
-commitments must match at decoding, binding and invocation; a minimum-version
-check alone cannot admit another 3.x provider. Use one direct default-off
-backend `canonical-run-jit` feature, with required internal runtime support
-forwarding and no facade or CLI runtime selector.
+The canonical-state experiment is rejected and removed. It uses canonical
+X/Y and real return/catch frames, a take-once Dispatcher capability, narrow
+semantic helpers, bounded text custody and actual linked calls. Cross-function
+tails return to the nearest generated caller or root trampoline without adding
+a BEAM frame or repeating debit. Its focused semantic and root controls pass,
+but both original request and ring workloads regress against ordinary release.
+The [measurement report](../perf/runs/scoped-transaction-2026-10-28.md#canonical-state-run-rejection-2026-10-29)
+owns the numerical result, replay and qualification limits.
 
-One invocation-local run scope owns the unique Dispatcher capability. A Rust
-helper takes it, performs its operation under ordinary typed borrows, and
-restores it through an unwind-safe guard before returning to generated code.
-A nested machine call receives the same scope. No mutable Dispatcher,
-ProcessImpl, register slice, term view or term-scope reborrow survives a helper
-or generated child call. Immutable binding metadata and existing observation
-atomics may remain borrowed under their exact owners.
+The stop condition applies: remove the provider, helper graph, ABI, feature and
+private fixture, and address shared ordinary execution costs. Do not resume
+this line with more per-opcode helpers or assume a broader native stack/cell
+design will cure the measured loss. Any future native experiment needs a new
+measured cause and a complete consumer. The original pre-C1/C3 recovery target
+is unchanged; beating a regressed native checkpoint is insufficient.
 
-Seal source, instruction semantics, initialized roles, frame/handler transfer,
-fixed cost and successors from the original IR and exact binding. Narrow
-helpers expose one precise semantic operation and permitted state changes;
-they cannot call an arbitrary op_* and return generic Continue. Share semantic
-leaves with ordinary execution. Generate useful scalar, branch and transfer
-work; use safe TERM reads and fitting writes through S2. Runtime operand,
-storage, capacity, call-target and observation checks remain. Do not add a
-recipe interpreter, generated heap dereference or a helper per individual
-register access. This bridge needs its own audited helper and indirect-call
-qualification; existing unsafe entry evidence grants no new permission.
-
-Canonical X/Y, IP, reductions and real return/catch frames remain the sole
-execution and root authority. Keep restorable Y ceilings, physical root
-extent and logical X clobber distinct. Before a helper observation, call or escape, publish completed X/Y writes,
-frame and handler geometry, IP/source, reductions, instruction steps and paid
-phase. Every original instruction retains its steps, costs, pressure and
-preemption checks
-and successful postlude. A successful signal-service boundary cannot take the
-pre-body refund path. Return restoration precedes its budget and stop checks.
-
-For a linked call, admit bounded machine depth and fallibly reserve the exact
-callable/text target and frame capacity before the original debit or commit.
-Depth refusal is a before-source fallback. Qualify original call gates and
-debit, then commit the real ReturnFrame, module switch, argument prefix and
-entry semantics before the machine call.
-This is not the integer child's delayed-commit protocol. Synchronous return
-consumes that same frame with ordinary restoration and X-clobber ordering.
-On escape, propagate status out of all machine frames without popping,
-restoring or recommitting canonical frames; the actual child stays current.
-Tail recursion uses a loop or proven tail transfer, or escapes before growing
-the host stack. No separate NativeStack is selected.
-
-Allocation, collection, effects, suspension, interpreted children and observer
-takeover retain their current owners. A collecting request ends every machine
-frame and term/register loan before the scheduler visits complete roots.
-Canonical caller Y values and current/return/catch code owners survive that
-escape. Later ordinary return may use the existing one-shot fresh-entry hint;
-it does not retain a native address or a second continuation authority.
-
-An invocation-local eager target is sufficient initially. Local calls retain
-the entered generation; external calls resolve current code at their actual
-edge. Keep callable authority in real frame owners and native text alive for
-active machine return addresses. The unique run scope retains each exact
-entered target CodeBindingLease and borrowed parent binding by bounded machine
-depth until its matching machine return or all machine frames unwind. Release
-text only after leaving it. This holds text, not terms or continuation state;
-canonical current, return and catch owners retain callable generations.
-No idle strong link cache or permanent cell
-retirement protocol is selected. Release callable ownership at the real
-return/tail transition; retire text and displaced panic/user owners at their
-existing safe postlender boundaries.
-
-The producer and independent completed-object consumer enumerate every call,
-including unreachable blocks. Verify approved helper/target provenance, exact
-signature, same-target entry/code/view, bounds and initialization, guard
-dominance, publication/debit order, allowed effects, normal restoration and
-child-escape propagation. Reject unregistered stores, calls and returns.
-Producer receipts alone are insufficient.
-
-The file fence joins native-statepoint planning, native-code identity, JIT
-lowering and verifier, binding, the FFI scope and narrow interpreter/TERM
-seams. Scheduler work uses existing run/terminal owners. Add no scheduler,
-mailbox, root inventory, frame stack or binding directory.
-
-Use a real gen_server linked child early: a parent Y term is its sole surviving
-reference, the child does tuple/list work, and controls force Minor and a real
-slot end. Prove the emitted indirect call with no native exit on synchronous
-success; escape preserves roots, exact code ownership, one paid call and no
-replay. Then complete original request and ring execution before selection.
-
-Acceptance compares original gen_server and ring CPU/instructions with the
-same-source ordinary default, exact output and reductions, plus existing
-integer-policy controls. ABI 3.5 improvement alone is diagnostic. If the full
-candidate cannot beat ordinary default without ring regression, stop this
-native line and advance shared ordinary execution costs. Historical recovery
-remains separate. After complete replacement, delete ABI 3.5's operation
-pointer/thunk, generic frontier bridge, repeated shape/ordinal qualification
-and native-to-native fresh-entry cycle. Retain integer ABI 2.1 and ABI 3.0
-until their supported consumers are actually replaced.
-
-The following current-ABI integer boundary remains a separate conditional
-design, not a prerequisite for ABI 3.6. The current integer ABI has already
-cut over Direct entry, quiet in-slot refill and process-owned typed banks
-across real budget yields. Section 2.1.1 defines its retained external-caller boundary. Section 2.1.2 describes the
-bounded integer machine-link boundary, reusing its banks and Task controls
-rather than requiring a packed stack. Its source fence includes the integer producer,
-completed-product verifier/consumer, invocation, interpreter attachment and
-return consumers, Task controls, and the joined code-server/native-service
-close barrier. The implementation must close that full boundary before entry
-is admitted; a ready transfer alone cannot earn the machine-link law.
-
-The broader ABI 4.0, helper catalog and segment representation stay proposed.
-Each later complete producer/consumer switch deletes only the actual old
-paths it replaces. One persistent schema describes features its real consumer
-admits; unused helper slots and parallel production selectors are not a
-prelude. The helper bridge separately proves its take-once loan, writable
-roots, relocation reload, refusal and panic containment. No performance claim
-or architectural acceptance follows from this documentation amendment.
-
-The ABI 3.6 run and separate bounded integer machine-link proposal consume
-the existing S1 resident lease and S2 term segment; neither changes those
-owners or S3's effect semantics. The bounded integer proposal does not include
-a send helper. ABI 3.6 uses the canonical send primitive and its original
-paid effect and retirement owners.
+The supported integer ABI 2.1 and ABI 3.0 consumers remain. ABI 3.5 remains
+unpromoted and is not a faster execution claim. Later authority cuts delete
+only the actual paths they replace and preserve exact callable/text lifetime,
+complete roots, observer behavior and paid effect settlement. The broader
+ABI 4.0 proposal remains conditional; no new NativeStack, scheduler, root owner
+or retirement protocol is selected by this rejection.
 
 ## 10. Expected gain
 

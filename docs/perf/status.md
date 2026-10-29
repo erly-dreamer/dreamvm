@@ -8,18 +8,19 @@ per-row minima from incompatible products. The
 [historical baseline](runs/pre-c1-c3-baseline-summary.md) preserves its workloads
 and settings. Current pinned OTP separately owns semantic correctness.
 
-The latest measured, unpromoted [scoped native transaction candidate](runs/scoped-transaction-2026-10-28.md#matched-source-coverage-comparison-2026-10-29)
-costs 1.385x CPU and 1.571x instructions for ring, and 1.590x CPU and 1.660x
-instructions for gen_server, against ordinary default builds of the same
-source. Five pairs have separated ranges. Source controls exercise the real
-reply reference guard and generated hot ring-loop arithmetic; useful coverage
-does not make this native configuration faster. It remains default off. The
-subsequent [adjacent projection experiment](runs/scoped-transaction-2026-10-28.md#adjacent-projection-experiment)
-is rejected and removed: ordinary ring improves, but native gen_server slows
-with separated ranges. The next candidate is the canonical-state native run,
-replacing the generic per-frontier operation bridge. Earlier qualification and
-rejected compact-boundary results remain in the report.
-This experiment does not replace the selected-product standing below.
+The latest [canonical-state native run](runs/scoped-transaction-2026-10-28.md#canonical-state-run-rejection-2026-10-29)
+is rejected and removed. Against matched ordinary releases, ring CPU rises
+33.766% and instructions 24.156%; gen_server CPU rises 46.904% and instructions
+28.079%. Both original workloads have separated ranges and every pair is slower
+in five A/B pairs, with overlapping A/A controls and low sibling activity.
+Its semantic and source controls pass, but the result fails the ordinary-default
+selection fence. Shared ordinary execution costs take priority over another
+helper-protocol extension. This does not change selected-product standing or
+establish historical recovery.
+
+The earlier default-off [ABI 3.5 transaction checkpoint](runs/scoped-transaction-2026-10-28.md#matched-source-coverage-comparison-2026-10-29)
+remains unpromoted. The adjacent projection and compact-boundary experiments
+are also rejected. Their dated report retains distinct sources and methods.
 
 ## Latest focused comparison
 

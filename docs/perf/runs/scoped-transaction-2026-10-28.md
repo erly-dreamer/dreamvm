@@ -1,9 +1,79 @@
 # Scoped native transaction, 2026-10-28
 
-The default-off ABI 3.5 candidate remains unpromoted. After the reference-guard
+The canonical-state ABI 3.6 experiment is rejected and removed. The default-off
+ABI 3.5 candidate remains unpromoted. After the reference-guard
 and spawned-child generation corrections, a matched-source ordinary-release
 comparison costs 38.463% more CPU for ring and 59.001% more for gen_server.
 Useful native coverage does not establish a faster runtime.
+
+## Canonical-state run rejection, 2026-10-29
+
+The canonical-state run fails its ordinary-default selection fence. It keeps
+canonical registers and frames, uses narrow typed helpers and actual linked
+machine calls, and avoids host-stack growth on cross-function tails. Those
+structural changes still cost more CPU and instructions on both original
+workloads. Remove the experiment rather than extend its helper protocol.
+Investigate remaining shared ordinary execution costs next.
+
+Both releases use source `9220a2e5386dec328d7e84e1c46daedd6862dae1`, Rust
+1.95.0, erly `28b5acf58fdad2925a9443cb035a42e8a4ac2ecb`, pinned OTP 29.0.5
+and the same frozen original fixtures. The ordinary CLI SHA-256 is
+`e419cc363b8091dd04fc570c980fba0c8c6adeabc8424f4ed58334aea2bd932b`;
+the candidate SHA-256 is
+`0507ddc8b87f27a8303482d8bffa5b1e946a7c2715f8554796a4232540b6d8ed`.
+Only the candidate enables the direct backend `canonical-run-jit` feature.
+Neither enables test observation or diagnostic compiler flags.
+
+Five A/A and five interleaved A/B pairs per workload use the fixed-work method
+below, the same pinned CPU and fixed governor, complete expected OTP stdout
+and exit checks, whole-child CPU, and hardware-counter scheduling checks.
+Central values are medians; ranges are observed minima and maxima, not
+confidence intervals.
+
+| Workload | Ordinary CPU ms (range) | Candidate CPU ms (range) | CPU change | Instruction change |
+| --- | ---: | ---: | ---: | ---: |
+| Ring, 1000 processes and 750K hops | 3,316.808 (3,288.426-3,363.682) | 4,436.762 (4,357.306-4,471.249) | +33.766% | +24.156% |
+| Gen_server, 300K requests | 13,705.971 (13,590.633-14,039.506) | 20,134.667 (19,654.394-20,624.750) | +46.904% | +28.079% |
+
+CPU and instruction ranges separate in both rows. Every paired CPU result is
+slower: ring by 30.047% to 34.921%, and gen_server by 43.400% to 51.757%.
+A/A CPU medians differ by +0.530% and +2.072%, with overlapping ranges.
+Sibling activity stays below 0.875% throughout; the losses exceed the observed
+control noise. These samples establish the rejection without further tuning.
+Ring command peak RSS rises 3.288% with separated ranges; gen_server RSS ranges
+overlap. Command peaks do not establish density or explain its cause.
+
+The discarded source passes the coherent producer and runtime controls for
+original request/ring results, non-GC semantic debit agreement with independent
+ordinary execution, an actual synchronous linked child, and a sole caller-Y
+Young value across a real Minor and slot end. Fixture provenance, transient
+build-budget rejection, affected strict lint and both independent source
+reviews pass. A narrow Dispatcher loan/unwind test passes Miri; it does not
+qualify the whole FFI bridge. Partial native work is observed in the actual
+client, server, callback and reply. WaitTimeout retains ordinary execution.
+Broader observer, lifecycle, resource, fairness and integer-priority acceptance
+is not claimed. Correctness controls do not establish a performance benefit.
+
+The implementation, feature, ABI/product definitions, helper graph and private
+fixture are removed. Git retains the experiment source; there is no dormant
+provider or preservation branch. The preceding runtime remains selected.
+The result does not establish recovery against the original pre-C1/C3 metrics.
+
+To reproduce, use the recorded experiment source. Build ordinary release and
+freeze it, then build with the direct candidate feature and freeze that
+executable separately. Set `BUILD_TARGET` to the isolated Cargo target and
+`BASELINE` and `CANDIDATE` to external frozen binary paths:
+
+```sh
+cargo build --release --locked -p dreamvm-cli
+cp "$BUILD_TARGET/release/dreamvm" "$BASELINE"
+cargo build --release --locked -p dreamvm-cli \
+  --features dreamvm-jit-cranelift/canonical-run-jit
+cp "$BUILD_TARGET/release/dreamvm" "$CANDIDATE"
+```
+
+Use the original ring and request replay commands below with those frozen
+binaries. Keep raw captures outside the repository.
 
 ## Matched-source coverage comparison, 2026-10-29
 
@@ -49,9 +119,9 @@ experiment below is rejected.
 The shared adjacent tuple projection is rejected and removed. Its ordinary ring
 CPU improvement does not justify the added complexity alongside a separated
 native gen_server regression. Do not continue with smaller projection
-experiments. The next candidate is the larger
-[canonical-state native run](../../design/s4-native-frames-and-links.md#canonical-state-native-run),
-which replaces the per-frontier generic operation bridge. A profile of the
+experiments. The subsequent
+[canonical-state run](#canonical-state-run-rejection-2026-10-29) is also
+rejected after completing its matched ordinary-default comparison. A profile of the
 matched parent identifies entry, binding, shape and frontier costs; the profile
 is diagnostic, not release timing.
 
