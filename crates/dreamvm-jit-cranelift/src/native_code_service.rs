@@ -2195,6 +2195,11 @@ enum WorkerBuild {
         source: RawBeamSha256,
         prepared: crate::compiler::transaction_text_provider::PreparedTransactionTextArtifactBuild,
     },
+    #[cfg(feature = "canonical-run-jit")]
+    CanonicalRunProduction {
+        source: RawBeamSha256,
+        prepared: crate::compiler::canonical_run_text_provider::PreparedCanonicalRunTextArtifactBuild,
+    },
     #[cfg(test)]
     Test(TestBuild),
 }
@@ -2638,6 +2643,55 @@ impl NativeCodeService {
         )
     }
 
+    #[cfg(feature = "canonical-run-jit")]
+    fn request_canonical_run_head(
+        &self,
+        module: &DreamModule,
+        entry_ip: usize,
+        arity: u32,
+        bifs: &BifTable,
+        declaration: VmNativeTextPrebuildDeclaration,
+    ) -> NativeTextRequest {
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            return self.inner.reject_invalid_source();
+        };
+        {
+            let mut state = lock(&self.inner.state);
+            let existing = state
+                .find_product_head(
+                    source,
+                    entry_ip,
+                    arity,
+                    dreamvm_native_code::NativeExecutionProduct::CanonicalRunAbi36,
+                )
+                .map(|index| state.entry(index).identity);
+            if let Some(identity) = existing
+                && let Some(request) = self.inner.join_identity_locked(&mut state, identity)
+            {
+                increment_counter!(state.counters, requests);
+                return request;
+            }
+            if state.lifecycle != ServiceLifecycle::Open {
+                return NativeTextRequest::Bypass(NativeTextTerminal::StoreClosed);
+            }
+        }
+        let Some(head) = module.function_at_ip(entry_ip) else {
+            return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
+        };
+        if head.arity != arity || module.label_offsets.get(&head.entry) != Some(&entry_ip) {
+            return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
+        }
+        let prepared = match crate::compiler::canonical_run_text_provider::PreparedCanonicalRunTextArtifactBuild::prepare(module, head, bifs, self.inner.plan.runtime().clone(), declaration.metadata_bytes().get()) {
+            Ok(prepared) => prepared,
+            Err(_) => return NativeTextRequest::Bypass(NativeTextTerminal::BackendRejected),
+        };
+        self.submit(
+            source,
+            declaration,
+            WorkerBuild::CanonicalRunProduction { source, prepared },
+        )
+    }
+
     fn submit(
         &self,
         source: RawBeamSha256,
@@ -2666,6 +2720,14 @@ impl NativeCodeService {
                 canonical: Some(prepared.key().digest()),
                 term_head: Some(prepared.entry_shape()),
                 product: Some(dreamvm_native_code::NativeExecutionProduct::ScopedTransactionAbi35),
+            },
+            #[cfg(feature = "canonical-run-jit")]
+            WorkerBuild::CanonicalRunProduction { prepared, .. } => AdmissionIdentity {
+                source,
+                integer_head: None,
+                canonical: Some(prepared.key().digest()),
+                term_head: Some(prepared.entry_shape()),
+                product: Some(dreamvm_native_code::NativeExecutionProduct::CanonicalRunAbi36),
             },
             _ => AdmissionIdentity::integer(source),
         };
@@ -3718,6 +3780,21 @@ fn build_product(
                 },
                 0,
                 SelectedProductProof::Transaction(emitted.proof),
+            )
+        }
+        #[cfg(feature = "canonical-run-jit")]
+        WorkerBuild::CanonicalRunProduction { source, prepared } => {
+            let inner = inner.upgrade().ok_or(NativeTextTerminal::StoreClosed)?;
+            let key = prepared.key().clone();
+            if key.beam() != source { return Err(NativeTextTerminal::InvalidSourceIdentity); }
+            let max = usize::try_from(declaration.object_bytes().get()).map_err(|_| {
+                NativeTextTerminal::Capacity(VmNativeTextBudgetDimension::ObjectBytes)
+            })?;
+            let emitted = prepared.emit(max).map_err(|_| NativeTextTerminal::BackendRejected)?;
+            finish_selected_product(
+                &inner, source, &key, emitted.artifact,
+                SelectedPacket::CanonicalRun { plan: emitted.plan, sources: emitted.sources },
+                0, SelectedProductProof::CanonicalRun(emitted.proof),
             )
         }
         #[cfg(test)]
