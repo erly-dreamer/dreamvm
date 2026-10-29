@@ -204,7 +204,7 @@ pub(crate) fn lower_canonical_run(
             CanonicalRunOperation::Allocate { slots, live } => Some((offset_of!(CanonicalRunHelpers, allocate), vec![u64::from(slots), u64::from(live)], false)),
             CanonicalRunOperation::AllocateHeap { slots, words, live } => Some((offset_of!(CanonicalRunHelpers, allocate_heap), vec![u64::from(slots), u64::from(words), u64::from(live)], false)),
             CanonicalRunOperation::GetList { source, head, tail } => Some((offset_of!(CanonicalRunHelpers, get_list), vec![u64::from(source), u64::from(head), u64::from(tail)], false)),
-            CanonicalRunOperation::PutList { head, tail, destination } => Some((offset_of!(CanonicalRunHelpers, put_list), vec![u64::from(head), u64::from(tail), u64::from(destination), 0], false)),
+            CanonicalRunOperation::PutList { head, tail, destination, kinds } => Some((offset_of!(CanonicalRunHelpers, put_list), vec![u64::from(head), u64::from(tail), u64::from(destination), u64::from(kinds)], false)),
             CanonicalRunOperation::Deallocate { slots } => Some((offset_of!(CanonicalRunHelpers, deallocate), vec![u64::from(slots)], false)),
             CanonicalRunOperation::TestHeap { words, live } => Some((offset_of!(CanonicalRunHelpers, test_heap), vec![u64::from(words), u64::from(live)], false)),
             CanonicalRunOperation::TryBegin { y, handler } => Some((offset_of!(CanonicalRunHelpers, try_begin), vec![u64::from(y), u64::from(handler)], false)),

@@ -26,7 +26,7 @@ pub(crate) enum CanonicalRunOperation {
     Allocate { slots: u32, live: u32 },
     AllocateHeap { slots: u32, words: u32, live: u32 },
     GetList { source: u32, head: u32, tail: u32 },
-    PutList { head: u32, tail: u32, destination: u32 },
+    PutList { head: u32, tail: u32, destination: u32, kinds: u32 },
     Deallocate { slots: u32 },
     TestHeap { words: u32, live: u32 },
     TryBegin { y: u32, handler: u32 },
@@ -100,7 +100,11 @@ pub(crate) fn canonical_run_sources(
                 Instruction::Allocate { stack_need, live } => Some(CanonicalRunOperation::Allocate { slots: u32::from(*stack_need), live: u32::from(*live) }),
                 Instruction::AllocateHeap { stack_need, heap_need, live } => Some(CanonicalRunOperation::AllocateHeap { slots: u32::from(*stack_need), words: *heap_need, live: u32::from(*live) }),
                 Instruction::GetList { src, hd, tl } => register_operand(src).map(|source| CanonicalRunOperation::GetList { source, head: register(*hd), tail: register(*tl) }),
-                Instruction::PutList { head, tail, dst } => register_operand(head).zip(register_operand(tail)).map(|(head, tail)| CanonicalRunOperation::PutList { head, tail, destination: register(*dst) }),
+                Instruction::PutList { head, tail, dst } => {
+                    let (head, head_literal) = register_operand(head).map_or((ip, true), |value| (value, false));
+                    let (tail, tail_literal) = register_operand(tail).map_or((ip, true), |value| (value, false));
+                    Some(CanonicalRunOperation::PutList { head, tail, destination: register(*dst), kinds: u32::from(head_literal) | (u32::from(tail_literal) << 1) })
+                }
                 Instruction::Deallocate { n } => Some(CanonicalRunOperation::Deallocate { slots: u32::from(*n) }),
                 Instruction::TestHeap { heap_need, live } => Some(CanonicalRunOperation::TestHeap { words: *heap_need, live: *live }),
                 Instruction::Try { y, fail } => Some(CanonicalRunOperation::TryBegin { y: u32::from(*y), handler: fail.0 }),
@@ -196,7 +200,7 @@ pub(crate) fn source_fingerprint(
             CanonicalRunOperation::AllocateHeap { slots, words, live } => (10, vec![slots.into(), words.into(), live.into()]),
             CanonicalRunOperation::Deallocate { slots } => (11, vec![slots.into()]),
             CanonicalRunOperation::GetList { source, head, tail } => (12, vec![source.into(), head.into(), tail.into()]),
-            CanonicalRunOperation::PutList { head, tail, destination } => (13, vec![head.into(), tail.into(), destination.into()]),
+            CanonicalRunOperation::PutList { head, tail, destination, kinds } => (13, vec![head.into(), tail.into(), destination.into(), kinds.into()]),
             CanonicalRunOperation::TestHeap { words, live } => (14, vec![words.into(), live.into()]),
             CanonicalRunOperation::TryBegin { y, handler } => (15, vec![y.into(), handler.into()]),
             CanonicalRunOperation::TryEnd { y } => (16, vec![y.into()]),

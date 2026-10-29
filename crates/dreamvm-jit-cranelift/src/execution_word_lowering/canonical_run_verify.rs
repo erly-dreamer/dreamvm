@@ -76,7 +76,7 @@ fn helper_operands(operation: CanonicalRunOperation, offset: usize) -> Option<Ve
         O::AllocateHeap { slots, words, live } => vec![slots, words, live],
         O::Deallocate { slots } => vec![slots],
         O::GetList { source, head, tail } => vec![source, head, tail],
-        O::PutList { head, tail, destination } => vec![head, tail, destination, 0],
+        O::PutList { head, tail, destination, kinds } => vec![head, tail, destination, kinds],
         O::TestHeap { words, live } => vec![words, live],
         O::TryBegin { y, handler } => vec![y, handler],
         O::TryEnd { y } => vec![y],
