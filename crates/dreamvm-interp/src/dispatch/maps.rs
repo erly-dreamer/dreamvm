@@ -336,7 +336,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .process
                 .next_get_map_elements_generation
                 .ok_or(GetMapElementsSettlementFailure::Allocation)?;
-            self.process.resident_get_map_elements = Some(ResidentGetMapElementsHolder {
+            let holder_storage = try_map_holder_storage().map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
+            self.process.resident_get_map_elements = Some(ResidentGetMapElementsOwner::from_reserved(holder_storage, ResidentGetMapElementsHolder {
                 generation,
                 resume_ip: ip,
                 owner: owner.shared_dispatch_borrow(),
@@ -359,7 +360,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 result: self.process.nil_word,
                 result_initialized: false,
                 result_complete: false,
-            });
+            }));
             self.process.next_get_map_elements_generation = generation
                 .get()
                 .checked_add(1)
@@ -635,7 +636,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .process
                 .next_get_map_elements_generation
                 .ok_or(GetMapElementsSettlementFailure::Allocation)?;
-            self.process.resident_get_map_elements = Some(ResidentGetMapElementsHolder {
+            let holder_storage = try_map_holder_storage().map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
+            self.process.resident_get_map_elements = Some(ResidentGetMapElementsOwner::from_reserved(holder_storage, ResidentGetMapElementsHolder {
                 generation,
                 resume_ip: ip,
                 owner: owner.shared_dispatch_borrow(),
@@ -658,7 +660,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 result: self.process.nil_word,
                 result_initialized: false,
                 result_complete: false,
-            });
+            }));
             self.process.next_get_map_elements_generation = generation
                 .get()
                 .checked_add(1)

@@ -2,6 +2,65 @@
 
 use crate::*;
 
+// The complete operation is admitted only while it is active. Its roots and
+// semantic state remain in the existing holder and are released at settlement.
+pub(crate) fn try_map_holder_storage<T>() -> Result<Vec<T>, ()> {
+    let mut storage = Vec::new();
+    storage.try_reserve_exact(1).map_err(|_| ())?;
+    if storage.capacity() != 1 {
+        return Err(());
+    }
+    Ok(storage)
+}
+
+pub(crate) struct ResidentGetMapElementsOwner(pub(crate) Box<[ResidentGetMapElementsHolder; 1]>);
+
+impl ResidentGetMapElementsOwner {
+    pub(crate) fn from_reserved(mut storage: Vec<ResidentGetMapElementsHolder>, holder: ResidentGetMapElementsHolder) -> Self {
+        storage.push(holder);
+        Self(storage.into_boxed_slice().try_into().unwrap_or_else(|_| {
+            unreachable!("one reserved map holder")
+        }))
+    }
+}
+
+impl core::ops::Deref for ResidentGetMapElementsOwner {
+    type Target = ResidentGetMapElementsHolder;
+    fn deref(&self) -> &Self::Target {
+        &self.0[0]
+    }
+}
+
+impl core::ops::DerefMut for ResidentGetMapElementsOwner {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0[0]
+    }
+}
+
+pub(crate) struct ResidentMapUpdateOwner(pub(crate) Box<[ResidentMapUpdateHolder; 1]>);
+
+impl ResidentMapUpdateOwner {
+    pub(crate) fn from_reserved(mut storage: Vec<ResidentMapUpdateHolder>, holder: ResidentMapUpdateHolder) -> Self {
+        storage.push(holder);
+        Self(storage.into_boxed_slice().try_into().unwrap_or_else(|_| {
+            unreachable!("one reserved map holder")
+        }))
+    }
+}
+
+impl core::ops::Deref for ResidentMapUpdateOwner {
+    type Target = ResidentMapUpdateHolder;
+    fn deref(&self) -> &Self::Target {
+        &self.0[0]
+    }
+}
+
+impl core::ops::DerefMut for ResidentMapUpdateOwner {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0[0]
+    }
+}
+
 pub(crate) struct ResidentGetMapElementsHolder {
     pub(crate) generation: core::num::NonZeroU64,
     pub(crate) resume_ip: usize,
@@ -2659,13 +2718,15 @@ impl ProcessImpl {
         pair_order.push(0);
         pair_scratch.push(0);
         resolved.resize(query.activated_values.len(), None);
+        let holder_storage = try_map_holder_storage().map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
         // All storage is ready before moving the sole query authority. The
         // captured value becomes an ordinary inventoried semantic-prefix seat.
         let query = self
             .resident_get_map_elements
             .take()
             .expect("validated take query");
-        self.resident_map_update = Some(ResidentMapUpdateHolder {
+        let [query] = *query.0;
+        self.resident_map_update = Some(ResidentMapUpdateOwner::from_reserved(holder_storage, ResidentMapUpdateHolder {
             completion: ResidentMapUpdateCompletion::Take {
                 value_semantic_ordinal: 0,
                 wrapped: false,
@@ -2716,7 +2777,7 @@ impl ProcessImpl {
             pending_point: None,
             prepared_action: None,
             stage: ResidentMapUpdateStage::ClassifySource,
-        });
+        }));
         self.next_map_update_generation = generation
             .get()
             .checked_add(1)
@@ -8403,7 +8464,8 @@ impl ProcessImpl {
             let generation = self
                 .next_map_update_generation
                 .ok_or(MapUpdateSettlementFailure::InvalidInstruction)?;
-            self.resident_map_update = Some(ResidentMapUpdateHolder {
+            let holder_storage = try_map_holder_storage().map_err(|_| MapUpdateSettlementFailure::Allocation)?;
+            self.resident_map_update = Some(ResidentMapUpdateOwner::from_reserved(holder_storage, ResidentMapUpdateHolder {
                 completion: ResidentMapUpdateCompletion::Opcode,
                 generation,
                 resume_ip,
@@ -8447,7 +8509,7 @@ impl ProcessImpl {
                 pending_point: None,
                 prepared_action: None,
                 stage: ResidentMapUpdateStage::ClassifySource,
-            });
+            }));
             self.next_map_update_generation = generation
                 .get()
                 .checked_add(1)
@@ -8601,7 +8663,8 @@ impl ProcessImpl {
             let generation = self
                 .next_get_map_elements_generation
                 .ok_or(GetMapElementsSettlementFailure::Allocation)?;
-            self.resident_get_map_elements = Some(ResidentGetMapElementsHolder {
+            let holder_storage = try_map_holder_storage().map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
+            self.resident_get_map_elements = Some(ResidentGetMapElementsOwner::from_reserved(holder_storage, ResidentGetMapElementsHolder {
                 generation,
                 resume_ip: ip,
                 owner: owner.shared_dispatch_borrow(),
@@ -8624,7 +8687,7 @@ impl ProcessImpl {
                 result: self.nil_word,
                 result_initialized: false,
                 result_complete: false,
-            });
+            }));
             self.next_get_map_elements_generation = generation
                 .get()
                 .checked_add(1)

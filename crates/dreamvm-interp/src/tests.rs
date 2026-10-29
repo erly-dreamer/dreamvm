@@ -4988,7 +4988,8 @@ fn map_update_failure_test_holder(
     let generation = core::num::NonZeroU64::MIN;
     let pair_count = pairs.len();
     let activated_count = activated_values.len();
-    process.resident_map_update = Some(ResidentMapUpdateHolder {
+    let holder_storage = try_map_holder_storage().unwrap();
+    process.resident_map_update = Some(ResidentMapUpdateOwner::from_reserved(holder_storage, ResidentMapUpdateHolder {
         completion: ResidentMapUpdateCompletion::Opcode,
         generation,
         resume_ip: 0,
@@ -5032,7 +5033,7 @@ fn map_update_failure_test_holder(
         pending_point: None,
         prepared_action: None,
         stage,
-    });
+    }));
     let request = MapUpdateSettlementRequest {
         generation,
         resume_ip: 0,
@@ -5068,7 +5069,8 @@ fn map_query_failure_test_holder(
         prepared_destinations.push((destination, prepared));
     }
     let generation = core::num::NonZeroU64::MIN;
-    process.resident_get_map_elements = Some(ResidentGetMapElementsHolder {
+    let holder_storage = try_map_holder_storage().unwrap();
+    process.resident_get_map_elements = Some(ResidentGetMapElementsOwner::from_reserved(holder_storage, ResidentGetMapElementsHolder {
         generation,
         resume_ip: 0,
         owner: dispatch.shared_dispatch_borrow(),
@@ -5091,7 +5093,7 @@ fn map_query_failure_test_holder(
         result: process.nil_word,
         result_initialized: false,
         result_complete: false,
-    });
+    }));
     let request = GetMapElementsSettlementRequest {
         prepared_progress: None,
         generation,
@@ -5144,7 +5146,8 @@ fn get_map_elements_rejects_a_stale_current_y_destination_before_result_publish(
         .collect::<Vec<_>>()
         .into_boxed_slice();
     let generation = core::num::NonZeroU64::MIN;
-    process.resident_get_map_elements = Some(ResidentGetMapElementsHolder {
+    let holder_storage = try_map_holder_storage().unwrap();
+    process.resident_get_map_elements = Some(ResidentGetMapElementsOwner::from_reserved(holder_storage, ResidentGetMapElementsHolder {
         generation,
         resume_ip: 0,
         owner: dispatch.shared_dispatch_borrow(),
@@ -5170,7 +5173,7 @@ fn get_map_elements_rejects_a_stale_current_y_destination_before_result_publish(
         result: process.nil_word,
         result_initialized: false,
         result_complete: false,
-    });
+    }));
     let request = GetMapElementsSettlementRequest {
         prepared_progress: None,
         generation,
@@ -9829,8 +9832,8 @@ fn populated_map_point_preserves_custody_and_rewrites_its_pending_roots() {
     process.resident_map_update = Some(heap.with_term_scope(|mut scope| {
         let (forward, inverse) = holder.prepare(&mut scope, lease).unwrap();
         let flight = holder.withdraw(forward);
-        ResidentMapUpdateHolder::validate_restore(&flight, &mut scope, lease).unwrap();
-        ResidentMapUpdateHolder::restore(flight, inverse)
+        ResidentMapUpdateOwner::validate_restore(&flight, &mut scope, lease).unwrap();
+        ResidentMapUpdateOwner::restore(flight, inverse)
     }));
     assert_eq!(
         allocation(

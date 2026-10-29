@@ -260,9 +260,9 @@ pub use resident::map::{
     MapUpdateSettlementRequest, ResidentMapUpdateOperation,
 };
 use resident::map::{
-    GetMapElementsOpcodeProgress, MapUpdateSemanticRootFulfillmentState,
-    ResidentGetMapElementsHolder, ResidentMapQueryBifOperation, ResidentMapQueryKind,
-    ResidentMapUpdateCompletion, ResidentMapUpdateExceptionKind, ResidentMapUpdateHolder,
+    try_map_holder_storage, GetMapElementsOpcodeProgress, MapUpdateSemanticRootFulfillmentState,
+    ResidentGetMapElementsHolder, ResidentGetMapElementsOwner, ResidentMapQueryBifOperation, ResidentMapQueryKind,
+    ResidentMapUpdateCompletion, ResidentMapUpdateExceptionKind, ResidentMapUpdateHolder, ResidentMapUpdateOwner,
     ResidentMapUpdateOperandLocus, ResidentMapUpdateSelection, ResidentMapUpdateStage,
 };
 pub use resident::nif_init::{
@@ -4729,11 +4729,11 @@ pub struct ProcessImpl {
     /// Next nonwrapping identity for a SelectVal materialization request.
     next_resident_select_val_generation: Option<core::num::NonZeroU64>,
 
-    resident_get_map_elements: Option<ResidentGetMapElementsHolder>,
+    resident_get_map_elements: Option<ResidentGetMapElementsOwner>,
 
     next_get_map_elements_generation: Option<core::num::NonZeroU64>,
 
-    resident_map_update: Option<ResidentMapUpdateHolder>,
+    resident_map_update: Option<ResidentMapUpdateOwner>,
 
     next_map_update_generation: Option<core::num::NonZeroU64>,
 
@@ -7199,7 +7199,7 @@ impl ProcessImpl {
                         candidate_semantics,
                         pending_point,
                         ..
-                    } = holder;
+                    } = &mut **holder;
                     let roots_len = roots.len();
                     let semantic_roots_len = semantic_roots.len();
                     for root in roots {

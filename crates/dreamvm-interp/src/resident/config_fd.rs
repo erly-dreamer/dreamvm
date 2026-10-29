@@ -629,7 +629,8 @@ impl ProcessImpl {
         let dst = self
             .reserve_operand_destination(Register::X(0))
             .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
-        self.resident_map_update = Some(ResidentMapUpdateHolder {
+        let holder_storage = try_map_holder_storage().map_err(|_| MapUpdateSettlementFailure::Allocation)?;
+        self.resident_map_update = Some(ResidentMapUpdateOwner::from_reserved(holder_storage, ResidentMapUpdateHolder {
             completion: ResidentMapUpdateCompletion::InitConfigFd {
                 generation: target.generation,
                 imported: false,
@@ -673,7 +674,7 @@ impl ProcessImpl {
             pending_point: None,
             prepared_action: None,
             stage: ResidentMapUpdateStage::ClassifySource,
-        });
+        }));
         self.next_map_update_generation = generation
             .get()
             .checked_add(1)
