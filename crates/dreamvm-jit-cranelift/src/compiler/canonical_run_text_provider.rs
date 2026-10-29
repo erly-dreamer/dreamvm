@@ -208,6 +208,26 @@ mod tests {
         let InstructionData::Brif { blocks, .. } = &mut draft.context.func.dfg.insts[branch] else { panic!("child call must branch on return") };
         blocks.swap(0, 1);
         assert!(verify_completed_canonical_run(&draft.context.func, &prepared.verification_plan, &prepared.verification_sources, expected).is_none());
+        // TailReady may reload the paired target, but no other child outcome
+        // may loop through that call or repeat the parent's preparation.
+        let mut bad_tail = lower_canonical_run(&mut object, &prepared.sources);
+        let child = bad_tail.context.func.layout.blocks().flat_map(|block| bad_tail.context.func.layout.block_insts(block))
+            .find(|&inst| {
+                let function = &bad_tail.context.func;
+                if function.dfg.insts[inst].opcode() != Opcode::CallIndirect { return false; }
+                let Some(&callee) = function.dfg.inst_args(inst).first() else { return false; };
+                let ValueDef::Result(load, _) = function.dfg.value_def(callee) else { return false; };
+                matches!(function.dfg.insts[load], InstructionData::Load { offset, .. } if i32::from(offset) == target_offset)
+            }).expect("real child trampoline");
+        let child_block = bad_tail.context.func.layout.inst_block(child).expect("child call block");
+        let child_branch = bad_tail.context.func.layout.last_inst(child_block).expect("child outcome branch");
+        let InstructionData::Brif { blocks, .. } = &bad_tail.context.func.dfg.insts[child_branch] else { panic!("child outcome") };
+        let tail_check = blocks[1].block(&bad_tail.context.func.dfg.value_lists);
+        let tail_branch = bad_tail.context.func.layout.last_inst(tail_check).expect("tail outcome branch");
+        let InstructionData::Brif { blocks, .. } = &mut bad_tail.context.func.dfg.insts[tail_branch] else { panic!("tail outcome") };
+        blocks.swap(0, 1);
+        assert!(verify_completed_canonical_run(&bad_tail.context.func, &prepared.verification_plan, &prepared.verification_sources, expected).is_none(),
+            "only TailReady may reload the paired child target");
         // A guard predicate must be read after the helper produces it.
         let mut stale = lower_canonical_run(&mut object, &prepared.sources);
         let tagged_offset = (core::mem::offset_of!(crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalRunPrefix, helpers)
