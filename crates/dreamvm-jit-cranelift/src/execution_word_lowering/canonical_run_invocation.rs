@@ -269,7 +269,8 @@ pub(super) unsafe extern "C" fn try_end(run: *mut CanonicalRunPrefix, code: *con
     unsafe { with_leaf(run, code, source, |scope, receipt, _run| scope.scope.try_end(receipt, y)) }
 }
 
-fn prepare_local_call(
+// The run carries the live observer pointers checked by `with_leaf`.
+unsafe fn prepare_local_call(
     context: &mut CanonicalRunContext<'_, '_, '_, '_, '_>,
     receipt: &mut NativeCanonicalRunReceipt,
     run: &mut CanonicalRunPrefix,
