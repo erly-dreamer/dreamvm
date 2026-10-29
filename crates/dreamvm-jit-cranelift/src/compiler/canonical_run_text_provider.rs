@@ -161,6 +161,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn uninitialized_original_operand_refuses_native_source() {
+        use crate::execution_word_lowering::canonical_run_control::{CanonicalRunOperation, canonical_run_sources};
+        use dreamvm_ir::{Instruction, Operand, Register};
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("g1_counter"))
+            .expect("committed pinned BEAM fixture");
+        let mut module = dreamvm_ir::lower(&beam, &bifs).expect("real source lowers");
+        let head = module.functions.iter().find(|function| function.arity == 3
+            && module.atom(function.name).is_some_and(|name| name.as_str() == "handle_call"))
+            .expect("counter callback").clone();
+        let ip = module.label_offsets.get(&head.entry).copied().expect("entry") + 1;
+        module.instructions[ip] = Instruction::Move { src: Operand::Register(Register::X(127)), dst: Register::X(0) };
+        let plan = prepare_transaction_plan(&module, &head).expect("constructed unit invariant analyzes");
+        let sources = canonical_run_sources(&module, &plan, &bifs).expect("bounded source preparation");
+        let source = sources.iter().find(|source| source.ip as usize == ip).expect("mutated source");
+        assert_eq!(source.operation, CanonicalRunOperation::BeforeSource,
+            "the uninitialized input cannot become an admitted native leaf");
+    }
+
+    #[test]
     fn real_gen_server_child_transfer_rejects_reversed_return_guard() {
         use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
         let _ = dreamvm_bif_erlang::process::selected_process_bif_link_anchor();
