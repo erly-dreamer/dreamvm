@@ -17,15 +17,15 @@ use dreamvm_ir::{
 };
 
 #[cfg(feature = "canonical-run-jit")]
-pub(crate) mod canonical_run_entry_adapter;
+pub(crate) mod canonical_run_body;
 #[cfg(feature = "canonical-run-jit")]
 pub(crate) mod canonical_run_control;
 #[cfg(feature = "canonical-run-jit")]
-pub(crate) mod canonical_run_body;
-#[cfg(feature = "canonical-run-jit")]
-pub(crate) mod canonical_run_verify;
+pub(crate) mod canonical_run_entry_adapter;
 #[cfg(feature = "canonical-run-jit")]
 pub(crate) mod canonical_run_invocation;
+#[cfg(feature = "canonical-run-jit")]
+pub(crate) mod canonical_run_verify;
 pub(crate) mod entry_adapter;
 mod integer_body;
 pub(crate) mod term_control;

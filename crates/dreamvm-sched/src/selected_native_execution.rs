@@ -714,10 +714,19 @@ impl<'scope, 'heap, 'dispatch, 'ctx> SelectedNativeRunScope<'scope, 'heap, 'disp
         ) -> R,
     ) -> Result<R, SelectedNativeLoanRefusal> {
         match &mut self.source {
-            SelectedNativeRunScopeSource::Dispatcher { dispatcher, identity_runtime_owner } => {
+            SelectedNativeRunScopeSource::Dispatcher {
+                dispatcher,
+                identity_runtime_owner,
+            } => {
                 let invocation = dreamvm_interp::NativeCanonicalRunScope::new(
-                    dispatcher, plan, ordinal, *identity_runtime_owner, self.epoch, observed_epoch,
-                ).map_err(SelectedNativeLoanRefusal::Entry)?;
+                    dispatcher,
+                    plan,
+                    ordinal,
+                    *identity_runtime_owner,
+                    self.epoch,
+                    observed_epoch,
+                )
+                .map_err(SelectedNativeLoanRefusal::Entry)?;
                 Ok(callback(invocation))
             }
             SelectedNativeRunScopeSource::Direct { .. } => Err(SelectedNativeLoanRefusal::Entry(

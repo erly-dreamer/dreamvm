@@ -1266,7 +1266,6 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
     }
 }
 
-
 type OperationFn =
     for<'a, 'b, 'c> fn(
         &mut Dispatcher<'a, 'b, 'c>,

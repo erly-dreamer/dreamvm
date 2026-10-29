@@ -789,26 +789,42 @@ impl CanonicalCodeSlots {
     pub(crate) const CAPACITY: usize = 64;
 
     pub(crate) fn try_new() -> Option<Self> {
-        use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, AbiVersion};
         use crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalCodePrefix;
+        use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, AbiVersion};
         let mut slots = Vec::new();
         slots.try_reserve_exact(Self::CAPACITY).ok()?;
         slots.resize_with(Self::CAPACITY, || CanonicalCodeSlot {
             prefix: CanonicalCodePrefix {
-                header: AbiHeader::new(AbiKind::CODE_CTX, AbiVersion::new(3, 6), AbiLayout::of::<CanonicalCodePrefix>()),
+                header: AbiHeader::new(
+                    AbiKind::CODE_CTX,
+                    AbiVersion::new(3, 6),
+                    AbiLayout::of::<CanonicalCodePrefix>(),
+                ),
                 view: core::ptr::null(),
             },
             binding: None,
         });
-        Some(Self { slots: slots.into_boxed_slice(), used: 0 })
+        Some(Self {
+            slots: slots.into_boxed_slice(),
+            used: 0,
+        })
     }
 
-    pub(crate) fn has_capacity(&self) -> bool { self.used < self.slots.len() }
+    pub(crate) fn has_capacity(&self) -> bool {
+        self.used < self.slots.len()
+    }
 
-    pub(crate) fn used(&self) -> usize { self.used }
+    pub(crate) fn used(&self) -> usize {
+        self.used
+    }
 
-    pub(crate) fn retain_refused(&mut self, binding: CodeBindingLease) -> Result<(), CodeBindingLease> {
-        let Some(slot) = self.slots.get_mut(self.used) else { return Err(binding); };
+    pub(crate) fn retain_refused(
+        &mut self,
+        binding: CodeBindingLease,
+    ) -> Result<(), CodeBindingLease> {
+        let Some(slot) = self.slots.get_mut(self.used) else {
+            return Err(binding);
+        };
         slot.binding = Some(binding);
         self.used += 1;
         Ok(())
@@ -825,7 +841,8 @@ impl CanonicalCodeSlots {
     }
 
     pub(crate) fn matches_source(&self, index: usize, ordinal: u32, ip: u32) -> bool {
-        self.binding(index).and_then(|binding| binding.binding.artifact.as_ref())
+        self.binding(index)
+            .and_then(|binding| binding.binding.artifact.as_ref())
             .and_then(|artifact| artifact.canonical_run_packet())
             .and_then(|(plan, _)| plan.sites().get(ordinal as usize))
             .is_some_and(|site| site.source.offset.index() == ip as usize)
@@ -839,50 +856,96 @@ impl CanonicalCodeSlots {
         Some((successor, ip))
     }
 
-    pub(crate) fn find_entry(&self, callable: &dreamvm_code_server::CallableGenerationLease, ip: usize) -> Option<(usize, crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView)> {
-        (0..self.used).find_map(|index| self.entry_target(index, callable, ip).map(|target| (index, target)))
-    }
-
-    pub(crate) fn entry_target(&self, index: usize, callable: &dreamvm_code_server::CallableGenerationLease, ip: usize) -> Option<crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView> {
-        let binding = self.binding(index)?;
-        if !binding.matches_activation(callable) { return None; }
-        let artifact = binding.binding.artifact.as_ref()?;
-        let (plan, _) = artifact.canonical_run_packet()?;
-        let ordinal = plan.entry();
-        if plan.sites().get(ordinal as usize)?.source.offset.index() != ip { return None; }
-        self.target(index, ordinal)
-    }
-
-    pub(crate) fn target(&self, index: usize, ordinal: u32) -> Option<crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView> {
-        let slot = self.slots.get(index)?;
-        let artifact = slot.binding.as_ref()?.binding.artifact.as_ref()?;
-        let (plan, _) = artifact.canonical_run_packet()?;
-        if plan.sites().get(ordinal as usize).is_none() { return None; }
-        Some(crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView {
-            entry: artifact.canonical_run_entry()?.as_ptr(), code: &slot.prefix, ordinal,
+    pub(crate) fn find_entry(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        ip: usize,
+    ) -> Option<(
+        usize,
+        crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView,
+    )> {
+        (0..self.used).find_map(|index| {
+            self.entry_target(index, callable, ip)
+                .map(|target| (index, target))
         })
     }
 
+    pub(crate) fn entry_target(
+        &self,
+        index: usize,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        ip: usize,
+    ) -> Option<crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView>
+    {
+        let binding = self.binding(index)?;
+        if !binding.matches_activation(callable) {
+            return None;
+        }
+        let artifact = binding.binding.artifact.as_ref()?;
+        let (plan, _) = artifact.canonical_run_packet()?;
+        let ordinal = plan.entry();
+        if plan.sites().get(ordinal as usize)?.source.offset.index() != ip {
+            return None;
+        }
+        self.target(index, ordinal)
+    }
+
+    pub(crate) fn target(
+        &self,
+        index: usize,
+        ordinal: u32,
+    ) -> Option<crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView>
+    {
+        let slot = self.slots.get(index)?;
+        let artifact = slot.binding.as_ref()?.binding.artifact.as_ref()?;
+        let (plan, _) = artifact.canonical_run_packet()?;
+        if plan.sites().get(ordinal as usize).is_none() {
+            return None;
+        }
+        Some(
+            crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView {
+                entry: artifact.canonical_run_entry()?.as_ptr(),
+                code: &slot.prefix,
+                ordinal,
+            },
+        )
+    }
+
     pub(crate) fn insert(
-        &mut self, binding: CodeBindingLease,
-        callable: &dreamvm_code_server::CallableGenerationLease, entry_ip: usize,
-    ) -> Result<crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView, CodeBindingLease> {
+        &mut self,
+        binding: CodeBindingLease,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+    ) -> Result<
+        crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView,
+        CodeBindingLease,
+    > {
         let qualified = (|| {
-            if self.used == self.slots.len() || !binding.matches_activation(callable) { return None; }
+            if self.used == self.slots.len() || !binding.matches_activation(callable) {
+                return None;
+            }
             let artifact = binding.binding.artifact.as_ref()?;
             let (plan, _) = artifact.canonical_run_packet()?;
             let ordinal = plan.entry();
-            if plan.sites().get(ordinal as usize)?.source.offset.index() != entry_ip { return None; }
+            if plan.sites().get(ordinal as usize)?.source.offset.index() != entry_ip {
+                return None;
+            }
             Some((artifact.canonical_run_entry()?.as_ptr(), ordinal))
         })();
-        let Some((entry, ordinal)) = qualified else { return Err(binding); };
+        let Some((entry, ordinal)) = qualified else {
+            return Err(binding);
+        };
         let slot = &mut self.slots[self.used];
         slot.prefix.view = Arc::as_ptr(&binding.binding).cast();
         slot.binding = Some(binding);
         self.used += 1;
-        Ok(crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView {
-            entry, code: &slot.prefix, ordinal,
-        })
+        Ok(
+            crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalTargetView {
+                entry,
+                code: &slot.prefix,
+                ordinal,
+            },
+        )
     }
 }
 
@@ -972,10 +1035,20 @@ impl SelectedPacket {
             #[cfg(feature = "canonical-run-jit")]
             Self::CanonicalRun { plan, sources } => {
                 let mut bytes = plan.retained_heap_bytes()?.checked_add(
-                    u64::try_from(sources.len().checked_mul(size_of::<crate::execution_word_lowering::canonical_run_control::CanonicalRunSource>())?).ok()?
+                    u64::try_from(sources.len().checked_mul(size_of::<
+                        crate::execution_word_lowering::canonical_run_control::CanonicalRunSource,
+                    >())?)
+                    .ok()?,
                 )?;
                 for source in sources.iter() {
-                    bytes = bytes.checked_add(u64::try_from(source.select_targets.capacity().checked_mul(size_of::<(u32, u32)>())?).ok()?)?;
+                    bytes = bytes.checked_add(
+                        u64::try_from(source.select_targets.capacity().checked_mul(size_of::<(
+                            u32,
+                            u32,
+                        )>(
+                        ))?)
+                        .ok()?,
+                    )?;
                 }
                 Some(bytes)
             }
@@ -1005,7 +1078,9 @@ impl SelectedPacket {
             }
             #[cfg(feature = "canonical-run-jit")]
             Self::CanonicalRun { plan, .. } => {
-                plan.execution().bind(module).map_err(|_| SelectedBindingError::Source)?;
+                plan.execution()
+                    .bind(module)
+                    .map_err(|_| SelectedBindingError::Source)?;
             }
         }
         Ok(())
@@ -1066,7 +1141,12 @@ impl SelectedArtifactOwner {
         }
     }
     #[cfg(feature = "canonical-run-jit")]
-    fn canonical_run_packet(&self) -> Option<(&dreamvm_native_statepoint::TransactionPlan, &[crate::execution_word_lowering::canonical_run_control::CanonicalRunSource])> {
+    fn canonical_run_packet(
+        &self,
+    ) -> Option<(
+        &dreamvm_native_statepoint::TransactionPlan,
+        &[crate::execution_word_lowering::canonical_run_control::CanonicalRunSource],
+    )> {
         match self.packet.as_ref()? {
             SelectedPacket::CanonicalRun { plan, sources } => Some((plan, sources)),
             _ => None,
@@ -1074,8 +1154,12 @@ impl SelectedArtifactOwner {
     }
 
     #[cfg(feature = "canonical-run-jit")]
-    fn canonical_run_entry(&self) -> Option<crate::safe_artifact_loader::QualifiedCanonicalRunEntry<'_>> {
-        self.text.as_ref()?.canonical_run_entry(self.canonical_run_entry.as_ref()?)
+    fn canonical_run_entry(
+        &self,
+    ) -> Option<crate::safe_artifact_loader::QualifiedCanonicalRunEntry<'_>> {
+        self.text
+            .as_ref()?
+            .canonical_run_entry(self.canonical_run_entry.as_ref()?)
     }
 
     fn arm_retirement(&self, inner: Arc<ServiceInner>) {
@@ -2269,7 +2353,8 @@ enum WorkerBuild {
     #[cfg(feature = "canonical-run-jit")]
     CanonicalRunProduction {
         source: RawBeamSha256,
-        prepared: crate::compiler::canonical_run_text_provider::PreparedCanonicalRunTextArtifactBuild,
+        prepared:
+            crate::compiler::canonical_run_text_provider::PreparedCanonicalRunTextArtifactBuild,
     },
     #[cfg(test)]
     Test(TestBuild),
@@ -3373,8 +3458,13 @@ impl NativeCodeService {
         entry_ip: usize,
         arity: u32,
     ) -> Option<CodeBindingLease> {
-        self.bind_callable_product_head(code_server, callable, Some((entry_ip, arity)),
-            Some(dreamvm_native_code::NativeExecutionProduct::CanonicalRunAbi36)).ok()
+        self.bind_callable_product_head(
+            code_server,
+            callable,
+            Some((entry_ip, arity)),
+            Some(dreamvm_native_code::NativeExecutionProduct::CanonicalRunAbi36),
+        )
+        .ok()
     }
 
     fn bind_callable_product_head(
@@ -3914,15 +4004,26 @@ fn build_product(
         WorkerBuild::CanonicalRunProduction { source, prepared } => {
             let inner = inner.upgrade().ok_or(NativeTextTerminal::StoreClosed)?;
             let key = prepared.key().clone();
-            if key.beam() != source { return Err(NativeTextTerminal::InvalidSourceIdentity); }
+            if key.beam() != source {
+                return Err(NativeTextTerminal::InvalidSourceIdentity);
+            }
             let max = usize::try_from(declaration.object_bytes().get()).map_err(|_| {
                 NativeTextTerminal::Capacity(VmNativeTextBudgetDimension::ObjectBytes)
             })?;
-            let emitted = prepared.emit(max).map_err(|_| NativeTextTerminal::BackendRejected)?;
+            let emitted = prepared
+                .emit(max)
+                .map_err(|_| NativeTextTerminal::BackendRejected)?;
             finish_selected_product(
-                &inner, source, &key, emitted.artifact,
-                SelectedPacket::CanonicalRun { plan: emitted.plan, sources: emitted.sources },
-                0, SelectedProductProof::CanonicalRun(emitted.proof),
+                &inner,
+                source,
+                &key,
+                emitted.artifact,
+                SelectedPacket::CanonicalRun {
+                    plan: emitted.plan,
+                    sources: emitted.sources,
+                },
+                0,
+                SelectedProductProof::CanonicalRun(emitted.proof),
             )
         }
         #[cfg(test)]
@@ -3970,7 +4071,11 @@ fn finish_selected_product(
         }
         #[cfg(feature = "canonical-run-jit")]
         SelectedProductProof::CanonicalRun(proof) => {
-            crate::safe_artifact_loader::load_canonical_run_artifact_for_store(artifact, proof, &inner.accounting)
+            crate::safe_artifact_loader::load_canonical_run_artifact_for_store(
+                artifact,
+                proof,
+                &inner.accounting,
+            )
         }
         #[cfg(feature = "scoped-term-control-jit")]
         SelectedProductProof::None
@@ -3998,7 +4103,9 @@ fn finish_selected_product(
     #[cfg(feature = "canonical-run-jit")]
     let canonical_run_entry = match &packet {
         SelectedPacket::CanonicalRun { plan, sources } => Some(
-            artifact.qualify_canonical_run_extent(plan, sources).ok_or(NativeTextTerminal::BackendRejected)?
+            artifact
+                .qualify_canonical_run_extent(plan, sources)
+                .ok_or(NativeTextTerminal::BackendRejected)?,
         ),
         _ => None,
     };

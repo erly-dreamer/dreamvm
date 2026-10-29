@@ -38,7 +38,9 @@ pub(super) enum ArtifactCallConvention {
 #[cfg_attr(not(test), allow(dead_code))] // Object emission activates this private AOT pipeline.
 pub(super) enum ArtifactEmissionRecipe {
     #[cfg(feature = "canonical-run-jit")]
-    CanonicalRunEntry { entry_label: u32 },
+    CanonicalRunEntry {
+        entry_label: u32,
+    },
     #[cfg(feature = "scoped-transaction-jit")]
     TransactionEntry {
         entry_label: u32,
@@ -1010,7 +1012,11 @@ impl ArtifactModuleBindingArena {
                 ArtifactEmissionRecipe::CanonicalRunEntry { .. } => {
                     let mut signature = module_backend.make_signature();
                     signature.call_conv = CallConv::SystemV;
-                    signature.params.extend([AbiParam::new(I64), AbiParam::new(I64), AbiParam::new(I32)]);
+                    signature.params.extend([
+                        AbiParam::new(I64),
+                        AbiParam::new(I64),
+                        AbiParam::new(I32),
+                    ]);
                     signature.returns.push(AbiParam::new(I32));
                     signature
                 }

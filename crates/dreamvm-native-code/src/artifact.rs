@@ -1453,8 +1453,12 @@ mod tests {
         let plan = Fingerprint::new([0x31; 32]);
         let layout = Fingerprint::new([0x32; 32]);
         let key = PersistentArtifactKey::try_new_canonical_run(
-            fixture_source(), dimensions.clone(), plan, layout,
-        ).unwrap();
+            fixture_source(),
+            dimensions.clone(),
+            plan,
+            layout,
+        )
+        .unwrap();
         let bytes = key.canonical_bytes();
         assert_eq!(bytes[42], 12);
         assert_eq!(PersistentArtifactKey::decode_canonical(&bytes), Ok(key));
@@ -1463,8 +1467,12 @@ mod tests {
         assert!(PersistentArtifactKey::decode_canonical(&retagged).is_err());
         dimensions.product = NativeExecutionProduct::ScopedTransactionAbi35;
         let old = PersistentArtifactKey::try_new_scoped_transaction(
-            fixture_source(), dimensions, plan, layout,
-        ).unwrap();
+            fixture_source(),
+            dimensions,
+            plan,
+            layout,
+        )
+        .unwrap();
         let mut retagged = old.canonical_bytes();
         retagged[42] = 12;
         assert!(PersistentArtifactKey::decode_canonical(&retagged).is_err());

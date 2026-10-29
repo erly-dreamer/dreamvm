@@ -97,6 +97,7 @@
 
 mod abi;
 mod artifact;
+mod canonical_run_abi;
 mod diagnostic_storage;
 mod diagnostics;
 mod helper;
@@ -109,7 +110,6 @@ mod symbol;
 mod target;
 mod text_artifact;
 mod transaction_abi;
-mod canonical_run_abi;
 mod vm_text_plan;
 mod wire;
 
@@ -122,6 +122,7 @@ pub use artifact::{
     ArtifactKeyDecodeError, ArtifactKeyDigest, ArtifactSchemaVersions, CodegenPolicy,
     CompilerIdentity, Fingerprint, PersistentArtifactError, PersistentArtifactKey, RuntimeIdentity,
 };
+pub use canonical_run_abi::CanonicalRunOutcome;
 pub use diagnostic_storage::{
     NativeDiagnosticDirectory, NativeDiagnosticFileName, NativeDiagnosticStorageError,
     NativeDiagnosticWrite,
@@ -183,7 +184,6 @@ pub use text_artifact::{
     TextArtifactUnavailableCost,
 };
 pub use transaction_abi::{TransactionOperationPhase, TransactionOperationResult};
-pub use canonical_run_abi::CanonicalRunOutcome;
 pub use vm_text_plan::{
     PartialRuntimeIdentity, VmNativeTextArtifactLimits, VmNativeTextBudgetDimension,
     VmNativeTextCapacityLimits, VmNativeTextLimitError, VmNativeTextLimits,

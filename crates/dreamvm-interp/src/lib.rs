@@ -414,12 +414,14 @@ pub use selected_native_transaction::{
 mod native_source_shape;
 #[cfg(feature = "canonical-run-jit")]
 mod selected_native_run;
-#[cfg(feature = "canonical-run-jit")]
-#[doc(hidden)]
-pub use selected_native_run::{NativeCanonicalRunOutput, NativeCanonicalRunReceipt, NativeCanonicalRunScope};
 #[cfg(all(feature = "canonical-run-jit", feature = "test-observability"))]
 #[doc(hidden)]
 pub use selected_native_run::test_canonical_run_leaf_refusal;
+#[cfg(feature = "canonical-run-jit")]
+#[doc(hidden)]
+pub use selected_native_run::{
+    NativeCanonicalRunOutput, NativeCanonicalRunReceipt, NativeCanonicalRunScope,
+};
 
 mod selected_atomic_load;
 mod selected_atomic_load_input;
@@ -12341,7 +12343,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
 
     /// Record the exact original function-entry coverage marker.
     fn record_label_coverage(module: &ExecutionModuleDispatchBorrow, ip: usize) {
-        module.activated_module().record_function_coverage_at_entry_ip(ip);
+        module
+            .activated_module()
+            .record_function_coverage_at_entry_ip(ip);
     }
 
     /// Dispatch a single instruction, returning the step outcome.
@@ -15785,7 +15789,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 resume_ip: entry_ip,
             });
         }
-        if !nominate_native { return Ok(DispatchStep::Continue); }
+        if !nominate_native {
+            return Ok(DispatchStep::Continue);
+        }
         match native {
             Some(kind) => self.selected_native_local_call_entry(argument_arity, entry_ip, kind),
             None => {
@@ -15833,7 +15839,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         has_trace_mark: bool,
     ) -> Result<NativeTermCallOnlyStep, InterpError> {
         self.finish_local_call_entry_with_nomination(
-            arity, label, target_ip, kind, native_entry, has_trace_mark, true,
+            arity,
+            label,
+            target_ip,
+            kind,
+            native_entry,
+            has_trace_mark,
+            true,
         )
     }
 
@@ -20455,7 +20467,14 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             Option<ReturnAttachmentBox>,
         )>,
     ) -> Result<DispatchStep, InterpError> {
-        self.commit_resolved_user_module_call_with_nomination(target_owner, entry_ip, arity, native, prepared, true)
+        self.commit_resolved_user_module_call_with_nomination(
+            target_owner,
+            entry_ip,
+            arity,
+            native,
+            prepared,
+            true,
+        )
     }
 
     fn commit_resolved_user_module_call_with_nomination(
@@ -20531,7 +20550,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             self.commit_native_local_call_entry(request, commit);
             Ok(DispatchStep::Continue)
         } else {
-            self.finish_resolved_beam_entry_with_nomination(arity, entry_ip, native, nominate_native)
+            self.finish_resolved_beam_entry_with_nomination(
+                arity,
+                entry_ip,
+                native,
+                nominate_native,
+            )
         }
     }
 
@@ -22830,7 +22854,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         dealloc: Option<u16>,
     ) -> Result<DispatchStep, InterpError> {
         let arity_usize = arity as usize;
-        let (fun_word, callable_arity, metadata) = self.read_selected_fun_metadata(fun_register, arity)?;
+        let (fun_word, callable_arity, metadata) =
+            self.read_selected_fun_metadata(fun_register, arity)?;
         let exception = match callable_arity {
             None => Some(ResidentCallFunExceptionKind::BadFun),
             Some(arity) if usize::try_from(arity).ok() != Some(arity_usize) => {
@@ -22864,8 +22889,17 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     }
 
     fn read_selected_fun_metadata(
-        &self, fun_register: Register, arity: u32,
-    ) -> Result<(ProcessWord, Option<u32>, Option<SelectedFunDispatchMetadata>), InterpError> {
+        &self,
+        fun_register: Register,
+        arity: u32,
+    ) -> Result<
+        (
+            ProcessWord,
+            Option<u32>,
+            Option<SelectedFunDispatchMetadata>,
+        ),
+        InterpError,
+    > {
         let arity_usize = arity as usize;
         let fun_word = match fun_register {
             Register::X(index) => {
@@ -22910,7 +22944,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .expect("one qualified fun source invokes its lexical reader")
             .map_err(|_| InterpError::MalformedLexicalOperand)?;
         Ok((fun_word, callable_arity, metadata.map(Into::into)))
-
     }
 
     /// Dispatch one callable from already qualified rootless metadata.
@@ -22970,7 +23003,14 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     arity,
                     DispatchOutcome::UserModule,
                 );
-                return self.commit_selected_external_fun(target_owner, entry_ip, arity, site, dealloc, true);
+                return self.commit_selected_external_fun(
+                    target_owner,
+                    entry_ip,
+                    arity,
+                    site,
+                    dealloc,
+                    true,
+                );
             }
 
             let already_failed = self.process.autoload_already_failed(&metadata.module);
@@ -23101,8 +23141,16 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         };
         let entry_ip = resolve_label(&target_owner.dispatch_borrow(), Label(metadata.fun_label))?;
         self.commit_prepared_local_fun(
-            PreparedLocalFunCall { owner: target_owner, entry_ip, environment_len: metadata.environment_len, argument_arity: arity },
-            fun_word, site, dealloc, true,
+            PreparedLocalFunCall {
+                owner: target_owner,
+                entry_ip,
+                environment_len: metadata.environment_len,
+                argument_arity: arity,
+            },
+            fun_word,
+            site,
+            dealloc,
+            true,
         )
     }
 
@@ -23114,27 +23162,41 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         dealloc: Option<u16>,
         nominate_native: bool,
     ) -> Result<DispatchStep, InterpError> {
-        let PreparedLocalFunCall { owner: target_owner, entry_ip, environment_len, argument_arity: arity } = target;
+        let PreparedLocalFunCall {
+            owner: target_owner,
+            entry_ip,
+            environment_len,
+            argument_arity: arity,
+        } = target;
         let arity_usize = arity as usize;
         let target_borrow = target_owner.dispatch_borrow();
-        let return_trace_mark = self.selected_call_trace_preflight(&target_borrow, entry_ip, site.is_tail())?;
-        let env_top = arity_usize.checked_add(environment_len).ok_or(InterpError::MalformedLexicalOperand)?;
+        let return_trace_mark =
+            self.selected_call_trace_preflight(&target_borrow, entry_ip, site.is_tail())?;
+        let env_top = arity_usize
+            .checked_add(environment_len)
+            .ok_or(InterpError::MalformedLexicalOperand)?;
         if env_top > 0 && !self.process.ensure_x(env_top - 1) {
             return Err(InterpError::RegisterOutOfBounds {
                 reg: Register::X(u16::try_from(env_top - 1).unwrap_or(u16::MAX)),
             });
         }
-        let terms = self.proc_ctx.as_ref().and_then(|context| context.term_context)
+        let terms = self
+            .proc_ctx
+            .as_ref()
+            .and_then(|context| context.term_context)
             .ok_or(InterpError::MissingLexicalTermLender)?;
-        if !terms.project_fun_environment_into(fun_word, &mut self.process.x_regs[arity_usize..env_top])
-            .map_err(|_| InterpError::MalformedLexicalOperand)? {
+        if !terms
+            .project_fun_environment_into(fun_word, &mut self.process.x_regs[arity_usize..env_top])
+            .map_err(|_| InterpError::MalformedLexicalOperand)?
+        {
             return Err(InterpError::MalformedLexicalOperand);
         }
         if site.is_tail() {
             if let Some(words) = dealloc {
                 self.process.retire_atomic_tail_y_slots(words as usize);
                 self.process.y_top = self.process.y_top.saturating_sub(words as usize);
-                self.process.shrink_stack_words((words as usize).saturating_add(1));
+                self.process
+                    .shrink_stack_words((words as usize).saturating_add(1));
             }
             self.enter_tail_module(target_owner);
             self.push_tail_trace_return_frame(return_trace_mark);
@@ -23169,21 +23231,32 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     ) -> Result<DispatchStep, InterpError> {
         #[cfg(feature = "scoped-term-control-jit")]
         let native_caller = if nominate_native {
-            self.process.commit_native_external_caller(self.cur_module.owner(), self.process.ip, site.is_tail())
-        } else { None };
+            self.process.commit_native_external_caller(
+                self.cur_module.owner(),
+                self.process.ip,
+                site.is_tail(),
+            )
+        } else {
+            None
+        };
         if site.is_tail() {
             if let Some(words) = dealloc {
                 self.process.retire_atomic_tail_y_slots(words as usize);
                 self.process.y_top = self.process.y_top.saturating_sub(words as usize);
-                self.process.shrink_stack_words((words as usize).saturating_add(1));
+                self.process
+                    .shrink_stack_words((words as usize).saturating_add(1));
             }
             self.enter_tail_module(target_owner);
         } else {
             let return_module = Some(self.cur_module.replace(target_owner));
             self.process.push_return_frame(ReturnFrame {
-                return_ip: self.process.ip + 1, return_module,
-                caller_y_top: self.process.y_top, caller_stack_words: self.process.stack_words,
-                return_attachment: None, resident_ets_fold: None, retained_y_ceiling: 0,
+                return_ip: self.process.ip + 1,
+                return_module,
+                caller_y_top: self.process.y_top,
+                caller_stack_words: self.process.stack_words,
+                return_attachment: None,
+                resident_ets_fold: None,
+                retained_y_ceiling: 0,
                 debugger_saved_x: None,
                 #[cfg(feature = "scoped-term-control-jit")]
                 native_caller,
@@ -23195,7 +23268,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
         self.process.ip = entry_ip;
         #[cfg(feature = "scoped-term-control-jit")]
-        let native = nominate_native.then_some(if site.is_tail() { NativeLocalCallKind::Only } else { NativeLocalCallKind::Call });
+        let native = nominate_native.then_some(if site.is_tail() {
+            NativeLocalCallKind::Only
+        } else {
+            NativeLocalCallKind::Call
+        });
         #[cfg(not(feature = "scoped-term-control-jit"))]
         let native = None;
         self.finish_resolved_beam_entry_with_nomination(arity, entry_ip, native, nominate_native)

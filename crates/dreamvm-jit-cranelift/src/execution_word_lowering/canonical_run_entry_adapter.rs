@@ -9,24 +9,31 @@ use dreamvm_native_code::AbiHeader;
 
 /// The source ordinal identifies the published instruction. Further arguments
 /// are bounded scalar operands sealed against the bound source by the verifier.
-pub(crate) type CanonicalRunHelper0 = unsafe extern "C" fn(
-    *mut CanonicalRunPrefix, *const CanonicalCodePrefix, u32,
-) -> u32;
-pub(crate) type CanonicalRunHelper1 = unsafe extern "C" fn(
-    *mut CanonicalRunPrefix, *const CanonicalCodePrefix, u32, u32,
-) -> u32;
-pub(crate) type CanonicalRunHelper2 = unsafe extern "C" fn(
-    *mut CanonicalRunPrefix, *const CanonicalCodePrefix, u32, u32, u32,
-) -> u32;
+pub(crate) type CanonicalRunHelper0 =
+    unsafe extern "C" fn(*mut CanonicalRunPrefix, *const CanonicalCodePrefix, u32) -> u32;
+pub(crate) type CanonicalRunHelper1 =
+    unsafe extern "C" fn(*mut CanonicalRunPrefix, *const CanonicalCodePrefix, u32, u32) -> u32;
+pub(crate) type CanonicalRunHelper2 =
+    unsafe extern "C" fn(*mut CanonicalRunPrefix, *const CanonicalCodePrefix, u32, u32, u32) -> u32;
 pub(crate) type CanonicalRunHelper3 = unsafe extern "C" fn(
-    *mut CanonicalRunPrefix, *const CanonicalCodePrefix, u32, u32, u32, u32,
+    *mut CanonicalRunPrefix,
+    *const CanonicalCodePrefix,
+    u32,
+    u32,
+    u32,
+    u32,
 ) -> u32;
 pub(crate) type CanonicalRunHelper4 = unsafe extern "C" fn(
-    *mut CanonicalRunPrefix, *const CanonicalCodePrefix, u32, u32, u32, u32, u32,
+    *mut CanonicalRunPrefix,
+    *const CanonicalCodePrefix,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
 ) -> u32;
-pub(crate) type CanonicalRunMaskHelper = unsafe extern "C" fn(
-    *mut CanonicalRunPrefix, *const CanonicalCodePrefix, u32, u64,
-) -> u32;
+pub(crate) type CanonicalRunMaskHelper =
+    unsafe extern "C" fn(*mut CanonicalRunPrefix, *const CanonicalCodePrefix, u32, u64) -> u32;
 
 /// Entry and code belong to the same qualified target and are consumed together.
 #[repr(C)]
@@ -118,45 +125,75 @@ pub(crate) fn canonical_run_provider_layout_fingerprint() -> dreamvm_native_code
     digest.update(b"DREAM.canonical-run.provider-layout.v1\0");
     digest.update(dreamvm_native_code::ABI_MAGIC);
     for value in [
-        AbiHeader::magic_offset(), AbiHeader::kind_offset(),
+        AbiHeader::magic_offset(),
+        AbiHeader::kind_offset(),
         AbiHeader::version_offset() + dreamvm_native_code::AbiVersion::major_offset(),
         AbiHeader::version_offset() + dreamvm_native_code::AbiVersion::minor_offset(),
         AbiHeader::layout_offset() + dreamvm_native_code::AbiLayout::size_offset(),
         AbiHeader::layout_offset() + dreamvm_native_code::AbiLayout::align_offset(),
-        size_of::<CanonicalRunPrefix>(), align_of::<CanonicalRunPrefix>(),
-        size_of::<CanonicalCodePrefix>(), align_of::<CanonicalCodePrefix>(),
-        size_of::<CanonicalRunHelpers>(), align_of::<CanonicalRunHelpers>(),
-        size_of::<CanonicalTargetView>(), align_of::<CanonicalTargetView>(),
-        offset_of!(CanonicalRunPrefix, header), offset_of!(CanonicalRunPrefix, scope),
+        size_of::<CanonicalRunPrefix>(),
+        align_of::<CanonicalRunPrefix>(),
+        size_of::<CanonicalCodePrefix>(),
+        align_of::<CanonicalCodePrefix>(),
+        size_of::<CanonicalRunHelpers>(),
+        align_of::<CanonicalRunHelpers>(),
+        size_of::<CanonicalTargetView>(),
+        align_of::<CanonicalTargetView>(),
+        offset_of!(CanonicalRunPrefix, header),
+        offset_of!(CanonicalRunPrefix, scope),
         offset_of!(CanonicalRunPrefix, active_code),
-        offset_of!(CanonicalRunPrefix, helpers), offset_of!(CanonicalRunPrefix, code_epoch),
-        offset_of!(CanonicalRunPrefix, trace_generation), offset_of!(CanonicalRunPrefix, debugger_attached),
-        offset_of!(CanonicalRunPrefix, expected_epoch), offset_of!(CanonicalRunPrefix, expected_trace_generation),
-        offset_of!(CanonicalRunPrefix, scalar_inputs), offset_of!(CanonicalRunPrefix, scalar_result),
-        offset_of!(CanonicalRunPrefix, predicate), offset_of!(CanonicalRunPrefix, source_ordinal),
+        offset_of!(CanonicalRunPrefix, helpers),
+        offset_of!(CanonicalRunPrefix, code_epoch),
+        offset_of!(CanonicalRunPrefix, trace_generation),
+        offset_of!(CanonicalRunPrefix, debugger_attached),
+        offset_of!(CanonicalRunPrefix, expected_epoch),
+        offset_of!(CanonicalRunPrefix, expected_trace_generation),
+        offset_of!(CanonicalRunPrefix, scalar_inputs),
+        offset_of!(CanonicalRunPrefix, scalar_result),
+        offset_of!(CanonicalRunPrefix, predicate),
+        offset_of!(CanonicalRunPrefix, source_ordinal),
         offset_of!(CanonicalRunPrefix, source_ip),
-        offset_of!(CanonicalRunPrefix, paid_phase), offset_of!(CanonicalRunPrefix, reductions),
-        offset_of!(CanonicalRunPrefix, instruction_steps), offset_of!(CanonicalRunPrefix, preemptible),
-        offset_of!(CanonicalRunPrefix, allocation_pressure), offset_of!(CanonicalRunPrefix, step_cap),
-        offset_of!(CanonicalRunPrefix, target), offset_of!(CanonicalCodePrefix, header),
-        offset_of!(CanonicalCodePrefix, view), offset_of!(CanonicalTargetView, entry),
-        offset_of!(CanonicalTargetView, code), offset_of!(CanonicalTargetView, ordinal),
-        offset_of!(CanonicalRunHelpers, label), offset_of!(CanonicalRunHelpers, line),
-        offset_of!(CanonicalRunHelpers, tagged_tuple), offset_of!(CanonicalRunHelpers, is_eq_exact),
-        offset_of!(CanonicalRunHelpers, is_integer), offset_of!(CanonicalRunHelpers, is_nil),
-        offset_of!(CanonicalRunHelpers, is_ge), offset_of!(CanonicalRunHelpers, move_literal),
-        offset_of!(CanonicalRunHelpers, loop_rec), offset_of!(CanonicalRunHelpers, loop_rec_end),
-        offset_of!(CanonicalRunHelpers, remove_message), offset_of!(CanonicalRunHelpers, wait),
+        offset_of!(CanonicalRunPrefix, paid_phase),
+        offset_of!(CanonicalRunPrefix, reductions),
+        offset_of!(CanonicalRunPrefix, instruction_steps),
+        offset_of!(CanonicalRunPrefix, preemptible),
+        offset_of!(CanonicalRunPrefix, allocation_pressure),
+        offset_of!(CanonicalRunPrefix, step_cap),
+        offset_of!(CanonicalRunPrefix, target),
+        offset_of!(CanonicalCodePrefix, header),
+        offset_of!(CanonicalCodePrefix, view),
+        offset_of!(CanonicalTargetView, entry),
+        offset_of!(CanonicalTargetView, code),
+        offset_of!(CanonicalTargetView, ordinal),
+        offset_of!(CanonicalRunHelpers, label),
+        offset_of!(CanonicalRunHelpers, line),
+        offset_of!(CanonicalRunHelpers, tagged_tuple),
+        offset_of!(CanonicalRunHelpers, is_eq_exact),
+        offset_of!(CanonicalRunHelpers, is_integer),
+        offset_of!(CanonicalRunHelpers, is_nil),
+        offset_of!(CanonicalRunHelpers, is_ge),
+        offset_of!(CanonicalRunHelpers, move_literal),
+        offset_of!(CanonicalRunHelpers, loop_rec),
+        offset_of!(CanonicalRunHelpers, loop_rec_end),
+        offset_of!(CanonicalRunHelpers, remove_message),
+        offset_of!(CanonicalRunHelpers, wait),
         offset_of!(CanonicalRunHelpers, send),
         offset_of!(CanonicalRunHelpers, allocate),
-        offset_of!(CanonicalRunHelpers, allocate_heap), offset_of!(CanonicalRunHelpers, deallocate),
-        offset_of!(CanonicalRunHelpers, init_yregs), offset_of!(CanonicalRunHelpers, move_value),
-        offset_of!(CanonicalRunHelpers, swap), offset_of!(CanonicalRunHelpers, get_tuple_element),
-        offset_of!(CanonicalRunHelpers, get_list), offset_of!(CanonicalRunHelpers, put_list),
+        offset_of!(CanonicalRunHelpers, allocate_heap),
+        offset_of!(CanonicalRunHelpers, deallocate),
+        offset_of!(CanonicalRunHelpers, init_yregs),
+        offset_of!(CanonicalRunHelpers, move_value),
+        offset_of!(CanonicalRunHelpers, swap),
+        offset_of!(CanonicalRunHelpers, get_tuple_element),
+        offset_of!(CanonicalRunHelpers, get_list),
+        offset_of!(CanonicalRunHelpers, put_list),
         offset_of!(CanonicalRunHelpers, select_val),
-        offset_of!(CanonicalRunHelpers, try_begin), offset_of!(CanonicalRunHelpers, try_end),
-        offset_of!(CanonicalRunHelpers, test_heap), offset_of!(CanonicalRunHelpers, put_tuple),
-        offset_of!(CanonicalRunHelpers, scalar_prepare), offset_of!(CanonicalRunHelpers, scalar_publish),
+        offset_of!(CanonicalRunHelpers, try_begin),
+        offset_of!(CanonicalRunHelpers, try_end),
+        offset_of!(CanonicalRunHelpers, test_heap),
+        offset_of!(CanonicalRunHelpers, put_tuple),
+        offset_of!(CanonicalRunHelpers, scalar_prepare),
+        offset_of!(CanonicalRunHelpers, scalar_publish),
         offset_of!(CanonicalRunHelpers, local_call_prepare),
         offset_of!(CanonicalRunHelpers, local_tail_prepare),
         offset_of!(CanonicalRunHelpers, external_call_prepare),
@@ -173,8 +210,11 @@ pub(crate) fn canonical_run_provider_layout_fingerprint() -> dreamvm_native_code
 
 /// Exact physical requirements; the header-only frame slot carries no frame
 /// state. Canonical return frames remain process-owned.
-pub(crate) fn canonical_run_provider_requirements() -> dreamvm_native_code::ArtifactAbiRequirements {
-    use dreamvm_native_code::{AbiKind, AbiLayout, AbiRequirement, AbiVersion, HELPER_CATALOG_VERSION, NativeHelper};
+pub(crate) fn canonical_run_provider_requirements() -> dreamvm_native_code::ArtifactAbiRequirements
+{
+    use dreamvm_native_code::{
+        AbiKind, AbiLayout, AbiRequirement, AbiVersion, HELPER_CATALOG_VERSION, NativeHelper,
+    };
     let requirement = |kind, minimum_layout| AbiRequirement {
         kind,
         minimum_version: AbiVersion::new(3, 6),

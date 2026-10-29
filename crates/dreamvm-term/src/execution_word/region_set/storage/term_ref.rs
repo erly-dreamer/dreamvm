@@ -6339,7 +6339,10 @@ impl RegionSetTupleRef<'_> {
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]
     pub fn test_is_young_direct(&self) -> bool {
-        matches!(self.coordinate, Some(RegionSetTupleCoordinate::Direct(DirectSpace::Young, _)))
+        matches!(
+            self.coordinate,
+            Some(RegionSetTupleCoordinate::Direct(DirectSpace::Young, _))
+        )
     }
 
     /// Arity proven by this exact tuple coordinate.

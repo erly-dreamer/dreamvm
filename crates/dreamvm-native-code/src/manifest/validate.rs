@@ -306,7 +306,8 @@ impl ArtifactManifest {
                     )
                 }
                 crate::NativeExecutionProduct::CanonicalRunAbi36 => {
-                    self.key.canonical_run_fingerprints()
+                    self.key
+                        .canonical_run_fingerprints()
                         .map_err(|_| ArtifactManifestError::CanonicalRunProductGraph)?;
                     if self.definitions.len() != 1 || !self.relocations.is_empty() {
                         return Err(ArtifactManifestError::CanonicalRunProductGraph);
@@ -316,7 +317,8 @@ impl ArtifactManifest {
                         || definition.linkage != ArtifactDefinitionLinkage::CatalogEntry
                         || definition.calling_convention != ArtifactCallConvention::SystemV
                         || !definition.local_contexts.is_empty()
-                        || !definition.materials.is_empty() {
+                        || !definition.materials.is_empty()
+                    {
                         return Err(ArtifactManifestError::CanonicalRunProductGraph);
                     }
                     return Ok(());
