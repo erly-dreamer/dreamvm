@@ -10577,19 +10577,19 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             ) && self
                 .process
                 .native_instruction_already_paid(ip, self.cur_module.owner());
-            // The retirement record is a large by-value struct. With no native
-            // call state published there is nothing to retire, so skip building
-            // and moving it on every instruction.
-            let consumed_native_debit = (self.process.gates.bits() & dispatch_gates::NATIVE_STATE
-                != 0
-                && self.process.has_native_call_state())
-            .then(|| {
-                self.process.consume_native_instruction_debit(
-                    ip,
-                    self.cur_module.owner(),
-                    deferred_saved_call_refresh || native_trace_prebody,
-                )
-            });
+            // With no native call state published there is nothing to retire.
+            // Keep the large record local and lend it to settlement so the
+            // empty case does not require moving it through the hot path.
+            let mut consumed_native_debit =
+                (self.process.gates.bits() & dispatch_gates::NATIVE_STATE != 0
+                    && self.process.has_native_call_state())
+                .then(|| {
+                    self.process.consume_native_instruction_debit(
+                        ip,
+                        self.cur_module.owner(),
+                        deferred_saved_call_refresh || native_trace_prebody,
+                    )
+                });
             // The stopped view expires before the original register bank can
             // change. A later park must publish its own exact context.
             self.process.gates.expire_debugger_x_context();
@@ -10617,8 +10617,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 semantic_continuation,
                 deferred_saved_call_refresh,
                 native_trace_prebody,
-                consumed_native_debit,
+                &mut consumed_native_debit,
             );
+            // Retire the record after settlement, before processing its result.
+            drop(consumed_native_debit);
             #[cfg(feature = "scoped-transaction-jit")]
             if settled.is_err() {
                 self.transaction_entry_hint = None;
@@ -10703,7 +10705,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         semantic_continuation: bool,
         deferred_saved_call_refresh: bool,
         native_trace_prebody: bool,
-        consumed_native_debit: Option<selected_native_entry::ConsumedNativeInstructionDebit>,
+        consumed_native_debit: &mut Option<selected_native_entry::ConsumedNativeInstructionDebit>,
     ) -> Result<DispatchInstructionOutcome, InterpError> {
         match outcome {
             Ok(()) => {
@@ -10731,7 +10733,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 // This original call/receive checkpoint has not executed
                 // its body or admitted history/trace work. Its replay pays
                 // the sole opcode charge, as with other pre-body service.
-                let restored = consumed_native_debit.is_none_or(|consumed| {
+                let restored = consumed_native_debit.take().is_none_or(|consumed| {
                     consumed.restore(self.process, ip, self.cur_module.owner())
                 });
                 assert!(
@@ -10769,7 +10771,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 // precedes the local call effect and preserves its native
                 // debit. Later source settlement keeps its ordinary costs.
                 assert!(
-                    consumed_native_debit.is_none_or(|consumed| {
+                    consumed_native_debit.take().is_none_or(|consumed| {
                         consumed.restore(self.process, ip, self.cur_module.owner())
                     }),
                     "frame capture retains its original native debit"
