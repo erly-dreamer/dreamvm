@@ -11685,6 +11685,32 @@ pub(crate) struct ActiveBeamResidentMetadata<'scope> {
 }
 
 impl<'scope> ActiveBeamResidentScope<'scope> {
+    /// Split a short loan without moving the outer active lease.
+    pub(crate) fn split_borrow(&mut self) -> (&mut Process, ActiveBeamResidentMetadata<'_>) {
+        ActiveBeamResidentScope {
+            runtime_owner: self.runtime_owner,
+            #[cfg(feature = "beam")]
+            startup_child_kind: self.startup_child_kind,
+            #[cfg(feature = "beam")]
+            terminal_attachment: self.terminal_attachment,
+            #[cfg(feature = "beam")]
+            startup_cleanup: self.startup_cleanup,
+            slot_requests: self.slot_requests,
+            required_inbox_prefix: self.required_inbox_prefix,
+            pending_service: self.pending_service,
+            #[cfg(feature = "beam")]
+            pending_gc: self.pending_gc,
+            process: self.process,
+            store: self.store,
+            address: self.address,
+            lease_generation: self.lease_generation,
+            origin: self.origin,
+            closing: self.closing,
+            _thread_bound: PhantomData,
+        }
+        .split()
+    }
+
     pub(crate) fn split(self) -> (&'scope mut Process, ActiveBeamResidentMetadata<'scope>) {
         let Self {
             runtime_owner,
