@@ -198,7 +198,8 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
             if dispatcher.process.gates.bits() != 0
                 || resolve_label(&dispatcher.cur_module, Label(label)).ok() != Some(target_ip)
                 || dispatcher.local_public_bif(arity, Label(label), target_ip).is_some()
-                || Dispatcher::module_may_intercept(dispatcher.cur_module.module_name().as_str())
+                || (arity == 1 && dispatcher.cur_module.module_name().as_str() == "code")
+                || (arity == 3 && dispatcher.cur_module.module_name().as_str() == "erts_internal")
                 || dispatcher.process.try_reserve_return_frames(1).is_err()
             { return (Outcome::BeforeSource, None); }
             let steps = receipt.instruction_steps.saturating_add(1);
