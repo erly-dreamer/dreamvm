@@ -193,6 +193,9 @@ pub(super) fn walk(
                     return ProjectionWalk::Continue { ip: next, steps };
                 }
                 if *next_root != root
+                    // Projection has no dynamic cost override. If its authored
+                    // cost changes, let the original preflight charge it.
+                    || LatencyPolicy::cost(&module.instructions[next]) != 0
                     || process.gates.bits() != 0
                     || !qualify_next(process, next)
                     || (preemptible
