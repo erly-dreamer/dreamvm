@@ -336,31 +336,36 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .process
                 .next_get_map_elements_generation
                 .ok_or(GetMapElementsSettlementFailure::Allocation)?;
-            let holder_storage = try_map_holder_storage().map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
-            self.process.resident_get_map_elements = Some(ResidentGetMapElementsOwner::from_reserved(holder_storage, ResidentGetMapElementsHolder {
-                generation,
-                resume_ip: ip,
-                owner: owner.shared_dispatch_borrow(),
-                kind: ResidentMapQueryKind::HasMapFields,
-                fail,
-                fail_ip,
-                source,
-                keys: key_loci.into_boxed_slice(),
-                default: None,
-                resident_coordinates: resident_coordinates.into_boxed_slice(),
-                activated_values: activated_values.into_boxed_slice(),
-                roots: roots.into_boxed_slice(),
-                semantic_roots: Vec::new(),
-                semantic_root_admission: None,
-                candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
-                destinations: Vec::new().into_boxed_slice(),
-                next_pair: 0,
-                selection: None,
-                missing: false,
-                result: self.process.nil_word,
-                result_initialized: false,
-                result_complete: false,
-            }));
+            let holder_storage = try_map_holder_storage()
+                .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
+            self.process.resident_get_map_elements =
+                Some(ResidentGetMapElementsOwner::from_reserved(
+                    holder_storage,
+                    ResidentGetMapElementsHolder {
+                        generation,
+                        resume_ip: ip,
+                        owner: owner.shared_dispatch_borrow(),
+                        kind: ResidentMapQueryKind::HasMapFields,
+                        fail,
+                        fail_ip,
+                        source,
+                        keys: key_loci.into_boxed_slice(),
+                        default: None,
+                        resident_coordinates: resident_coordinates.into_boxed_slice(),
+                        activated_values: activated_values.into_boxed_slice(),
+                        roots: roots.into_boxed_slice(),
+                        semantic_roots: Vec::new(),
+                        semantic_root_admission: None,
+                        candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
+                        destinations: Vec::new().into_boxed_slice(),
+                        next_pair: 0,
+                        selection: None,
+                        missing: false,
+                        result: self.process.nil_word,
+                        result_initialized: false,
+                        result_complete: false,
+                    },
+                ));
             self.process.next_get_map_elements_generation = generation
                 .get()
                 .checked_add(1)
@@ -636,31 +641,51 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .process
                 .next_get_map_elements_generation
                 .ok_or(GetMapElementsSettlementFailure::Allocation)?;
-            let holder_storage = try_map_holder_storage().map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
-            self.process.resident_get_map_elements = Some(ResidentGetMapElementsOwner::from_reserved(holder_storage, ResidentGetMapElementsHolder {
-                generation,
-                resume_ip: ip,
-                owner: owner.shared_dispatch_borrow(),
-                kind: ResidentMapQueryKind::Bif { operation, site },
-                fail,
-                fail_ip,
-                source,
-                keys: vec![key].into_boxed_slice(),
-                default,
-                resident_coordinates: resident_coordinates.into_boxed_slice(),
-                activated_values: activated_values.into_boxed_slice(),
-                roots: roots.into_boxed_slice(),
-                semantic_roots: Vec::new(),
-                semantic_root_admission: None,
-                candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
-                destinations: vec![(destination, prepared_destination)].into_boxed_slice(),
-                next_pair: 0,
-                selection: None,
-                missing: false,
-                result: self.process.nil_word,
-                result_initialized: false,
-                result_complete: false,
-            }));
+            let mut keys = Vec::new();
+            keys.try_reserve_exact(1)
+                .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
+            if keys.capacity() != 1 {
+                return Err(GetMapElementsSettlementFailure::Allocation.into());
+            }
+            keys.push(key);
+            let mut destinations = Vec::new();
+            destinations
+                .try_reserve_exact(1)
+                .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
+            if destinations.capacity() != 1 {
+                return Err(GetMapElementsSettlementFailure::Allocation.into());
+            }
+            destinations.push((destination, prepared_destination));
+            let holder_storage = try_map_holder_storage()
+                .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
+            self.process.resident_get_map_elements =
+                Some(ResidentGetMapElementsOwner::from_reserved(
+                    holder_storage,
+                    ResidentGetMapElementsHolder {
+                        generation,
+                        resume_ip: ip,
+                        owner: owner.shared_dispatch_borrow(),
+                        kind: ResidentMapQueryKind::Bif { operation, site },
+                        fail,
+                        fail_ip,
+                        source,
+                        keys: keys.into_boxed_slice(),
+                        default,
+                        resident_coordinates: resident_coordinates.into_boxed_slice(),
+                        activated_values: activated_values.into_boxed_slice(),
+                        roots: roots.into_boxed_slice(),
+                        semantic_roots: Vec::new(),
+                        semantic_root_admission: None,
+                        candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
+                        destinations: destinations.into_boxed_slice(),
+                        next_pair: 0,
+                        selection: None,
+                        missing: false,
+                        result: self.process.nil_word,
+                        result_initialized: false,
+                        result_complete: false,
+                    },
+                ));
             self.process.next_get_map_elements_generation = generation
                 .get()
                 .checked_add(1)

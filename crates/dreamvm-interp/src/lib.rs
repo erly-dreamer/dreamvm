@@ -260,10 +260,11 @@ pub use resident::map::{
     MapUpdateSettlementRequest, ResidentMapUpdateOperation,
 };
 use resident::map::{
-    try_map_holder_storage, GetMapElementsOpcodeProgress, MapUpdateSemanticRootFulfillmentState,
-    ResidentGetMapElementsHolder, ResidentGetMapElementsOwner, ResidentMapQueryBifOperation, ResidentMapQueryKind,
-    ResidentMapUpdateCompletion, ResidentMapUpdateExceptionKind, ResidentMapUpdateHolder, ResidentMapUpdateOwner,
-    ResidentMapUpdateOperandLocus, ResidentMapUpdateSelection, ResidentMapUpdateStage,
+    GetMapElementsOpcodeProgress, MapUpdateSemanticRootFulfillmentState,
+    ResidentGetMapElementsHolder, ResidentGetMapElementsOwner, ResidentMapQueryBifOperation,
+    ResidentMapQueryKind, ResidentMapUpdateCompletion, ResidentMapUpdateExceptionKind,
+    ResidentMapUpdateHolder, ResidentMapUpdateOperandLocus, ResidentMapUpdateOwner,
+    ResidentMapUpdateSelection, ResidentMapUpdateStage, try_map_holder_storage,
 };
 pub use resident::nif_init::{
     ResidentCodeMutationRetirement, ResidentNifInitCallback, ResidentNifInitEffect,
@@ -7730,14 +7731,16 @@ impl ProcessImpl {
                         .as_ref()
                         .map_or(0, |holder| holder.values.len());
                     counts[InterpreterExecutionRootRole::ResidentGetMapElementsSource as usize] =
-                        self.resident_get_map_elements.as_deref().map_or(0, |holder| {
-                            holder
-                                .roots
-                                .len()
-                                .checked_add(holder.semantic_roots.len())
-                                .and_then(|count| count.checked_add(1))
-                                .expect("resident GetMapElements root count fits usize")
-                        });
+                        self.resident_get_map_elements
+                            .as_deref()
+                            .map_or(0, |holder| {
+                                holder
+                                    .roots
+                                    .len()
+                                    .checked_add(holder.semantic_roots.len())
+                                    .and_then(|count| count.checked_add(1))
+                                    .expect("resident GetMapElements root count fits usize")
+                            });
                     counts[InterpreterExecutionRootRole::ResidentMapUpdate as usize] =
                         self.resident_map_update.as_deref().map_or(0, |holder| {
                             holder

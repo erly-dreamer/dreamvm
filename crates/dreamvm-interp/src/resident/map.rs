@@ -30,11 +30,17 @@ pub(crate) fn try_map_holder_storage<T>() -> Result<Vec<T>, ()> {
 pub(crate) struct ResidentGetMapElementsOwner(pub(crate) Box<[ResidentGetMapElementsHolder; 1]>);
 
 impl ResidentGetMapElementsOwner {
-    pub(crate) fn from_reserved(mut storage: Vec<ResidentGetMapElementsHolder>, holder: ResidentGetMapElementsHolder) -> Self {
+    pub(crate) fn from_reserved(
+        mut storage: Vec<ResidentGetMapElementsHolder>,
+        holder: ResidentGetMapElementsHolder,
+    ) -> Self {
         storage.push(holder);
-        Self(storage.into_boxed_slice().try_into().unwrap_or_else(|_| {
-            unreachable!("one reserved map holder")
-        }))
+        Self(
+            storage
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("one reserved map holder")),
+        )
     }
 }
 
@@ -54,11 +60,17 @@ impl core::ops::DerefMut for ResidentGetMapElementsOwner {
 pub(crate) struct ResidentMapUpdateOwner(pub(crate) Box<[ResidentMapUpdateHolder; 1]>);
 
 impl ResidentMapUpdateOwner {
-    pub(crate) fn from_reserved(mut storage: Vec<ResidentMapUpdateHolder>, holder: ResidentMapUpdateHolder) -> Self {
+    pub(crate) fn from_reserved(
+        mut storage: Vec<ResidentMapUpdateHolder>,
+        holder: ResidentMapUpdateHolder,
+    ) -> Self {
         storage.push(holder);
-        Self(storage.into_boxed_slice().try_into().unwrap_or_else(|_| {
-            unreachable!("one reserved map holder")
-        }))
+        Self(
+            storage
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("one reserved map holder")),
+        )
     }
 }
 
@@ -2732,7 +2744,8 @@ impl ProcessImpl {
         pair_order.push(0);
         pair_scratch.push(0);
         resolved.resize(query.activated_values.len(), None);
-        let holder_storage = try_map_holder_storage().map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
+        let holder_storage =
+            try_map_holder_storage().map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
         // All storage is ready before moving the sole query authority. The
         // captured value becomes an ordinary inventoried semantic-prefix seat.
         let query = self
@@ -2740,58 +2753,61 @@ impl ProcessImpl {
             .take()
             .expect("validated take query");
         let [query] = *query.0;
-        self.resident_map_update = Some(ResidentMapUpdateOwner::from_reserved(holder_storage, ResidentMapUpdateHolder {
-            completion: ResidentMapUpdateCompletion::Take {
-                value_semantic_ordinal: 0,
-                wrapped: false,
-                site,
+        self.resident_map_update = Some(ResidentMapUpdateOwner::from_reserved(
+            holder_storage,
+            ResidentMapUpdateHolder {
+                completion: ResidentMapUpdateCompletion::Take {
+                    value_semantic_ordinal: 0,
+                    wrapped: false,
+                    site,
+                },
+                generation,
+                resume_ip: query.resume_ip,
+                next_ip,
+                bif_tail: matches!(
+                    site,
+                    ResidentStatelessBifSite::CallExtOnly | ResidentStatelessBifSite::TailApply
+                ),
+                owner: query.owner,
+                operation: ResidentMapUpdateOperation::Remove,
+                fail: query.fail,
+                fail_ip: query.fail_ip,
+                destination,
+                dst,
+                live: self.x_regs.len(),
+                y_extent: self.y_top,
+                source: query.source,
+                resolved_source_role: match query.source {
+                    ResidentMapUpdateOperandLocus::Resident(role) => Some(role),
+                    _ => None,
+                },
+                pairs: pairs.into_boxed_slice(),
+                resident_coordinates: coordinates.into_boxed_slice(),
+                activated_values: query.activated_values,
+                resolved_activated_roles: resolved.into_boxed_slice(),
+                destination_root_ordinal,
+                roots: roots.into_boxed_slice(),
+                semantic_roots: semantics,
+                semantic_root_prefix: 1,
+                semantic_root_admission: None,
+                result: self.nil_word,
+                result_initialized: false,
+                pair_order: pair_order.into_boxed_slice(),
+                pair_scratch: pair_scratch.into_boxed_slice(),
+                selections,
+                direct_hamt_candidates: None,
+                source_kind: None,
+                candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
+                resident_candidate_root: None,
+                flat_promotion_hashes: Vec::new(),
+                flat_promotion_roles: Vec::new(),
+                flat_promotion_order: Vec::new(),
+                current_result_semantic_ordinal: None,
+                pending_point: None,
+                prepared_action: None,
+                stage: ResidentMapUpdateStage::ClassifySource,
             },
-            generation,
-            resume_ip: query.resume_ip,
-            next_ip,
-            bif_tail: matches!(
-                site,
-                ResidentStatelessBifSite::CallExtOnly | ResidentStatelessBifSite::TailApply
-            ),
-            owner: query.owner,
-            operation: ResidentMapUpdateOperation::Remove,
-            fail: query.fail,
-            fail_ip: query.fail_ip,
-            destination,
-            dst,
-            live: self.x_regs.len(),
-            y_extent: self.y_top,
-            source: query.source,
-            resolved_source_role: match query.source {
-                ResidentMapUpdateOperandLocus::Resident(role) => Some(role),
-                _ => None,
-            },
-            pairs: pairs.into_boxed_slice(),
-            resident_coordinates: coordinates.into_boxed_slice(),
-            activated_values: query.activated_values,
-            resolved_activated_roles: resolved.into_boxed_slice(),
-            destination_root_ordinal,
-            roots: roots.into_boxed_slice(),
-            semantic_roots: semantics,
-            semantic_root_prefix: 1,
-            semantic_root_admission: None,
-            result: self.nil_word,
-            result_initialized: false,
-            pair_order: pair_order.into_boxed_slice(),
-            pair_scratch: pair_scratch.into_boxed_slice(),
-            selections,
-            direct_hamt_candidates: None,
-            source_kind: None,
-            candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
-            resident_candidate_root: None,
-            flat_promotion_hashes: Vec::new(),
-            flat_promotion_roles: Vec::new(),
-            flat_promotion_order: Vec::new(),
-            current_result_semantic_ordinal: None,
-            pending_point: None,
-            prepared_action: None,
-            stage: ResidentMapUpdateStage::ClassifySource,
-        }));
+        ));
         self.next_map_update_generation = generation
             .get()
             .checked_add(1)
@@ -8478,52 +8494,56 @@ impl ProcessImpl {
             let generation = self
                 .next_map_update_generation
                 .ok_or(MapUpdateSettlementFailure::InvalidInstruction)?;
-            let holder_storage = try_map_holder_storage().map_err(|_| MapUpdateSettlementFailure::Allocation)?;
-            self.resident_map_update = Some(ResidentMapUpdateOwner::from_reserved(holder_storage, ResidentMapUpdateHolder {
-                completion: ResidentMapUpdateCompletion::Opcode,
-                generation,
-                resume_ip,
-                next_ip,
-                bif_tail,
-                owner: owner.shared_dispatch_borrow(),
-                operation,
-                fail,
-                fail_ip,
-                destination,
-                dst: destination_slot,
-                live,
-                y_extent: self.y_top,
-                source: source_locus,
-                resolved_source_role: match source_locus {
-                    ResidentMapUpdateOperandLocus::Resident(role) => Some(role),
-                    ResidentMapUpdateOperandLocus::Activated(_) => None,
+            let holder_storage =
+                try_map_holder_storage().map_err(|_| MapUpdateSettlementFailure::Allocation)?;
+            self.resident_map_update = Some(ResidentMapUpdateOwner::from_reserved(
+                holder_storage,
+                ResidentMapUpdateHolder {
+                    completion: ResidentMapUpdateCompletion::Opcode,
+                    generation,
+                    resume_ip,
+                    next_ip,
+                    bif_tail,
+                    owner: owner.shared_dispatch_borrow(),
+                    operation,
+                    fail,
+                    fail_ip,
+                    destination,
+                    dst: destination_slot,
+                    live,
+                    y_extent: self.y_top,
+                    source: source_locus,
+                    resolved_source_role: match source_locus {
+                        ResidentMapUpdateOperandLocus::Resident(role) => Some(role),
+                        ResidentMapUpdateOperandLocus::Activated(_) => None,
+                    },
+                    pairs: pair_loci.into_boxed_slice(),
+                    resident_coordinates: retained_coordinates.into_boxed_slice(),
+                    activated_values: retained_values.into_boxed_slice(),
+                    resolved_activated_roles: resolved_activated_roles.into_boxed_slice(),
+                    destination_root_ordinal,
+                    roots: roots.into_boxed_slice(),
+                    semantic_roots: Vec::new(),
+                    semantic_root_prefix: 0,
+                    semantic_root_admission: None,
+                    result: self.nil_word,
+                    result_initialized: false,
+                    pair_order: pair_order.into_boxed_slice(),
+                    pair_scratch: pair_scratch.into_boxed_slice(),
+                    selections,
+                    direct_hamt_candidates: None,
+                    source_kind: None,
+                    candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
+                    resident_candidate_root: None,
+                    flat_promotion_hashes: Vec::new(),
+                    flat_promotion_roles: Vec::new(),
+                    flat_promotion_order: Vec::new(),
+                    current_result_semantic_ordinal: None,
+                    pending_point: None,
+                    prepared_action: None,
+                    stage: ResidentMapUpdateStage::ClassifySource,
                 },
-                pairs: pair_loci.into_boxed_slice(),
-                resident_coordinates: retained_coordinates.into_boxed_slice(),
-                activated_values: retained_values.into_boxed_slice(),
-                resolved_activated_roles: resolved_activated_roles.into_boxed_slice(),
-                destination_root_ordinal,
-                roots: roots.into_boxed_slice(),
-                semantic_roots: Vec::new(),
-                semantic_root_prefix: 0,
-                semantic_root_admission: None,
-                result: self.nil_word,
-                result_initialized: false,
-                pair_order: pair_order.into_boxed_slice(),
-                pair_scratch: pair_scratch.into_boxed_slice(),
-                selections,
-                direct_hamt_candidates: None,
-                source_kind: None,
-                candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
-                resident_candidate_root: None,
-                flat_promotion_hashes: Vec::new(),
-                flat_promotion_roles: Vec::new(),
-                flat_promotion_order: Vec::new(),
-                current_result_semantic_ordinal: None,
-                pending_point: None,
-                prepared_action: None,
-                stage: ResidentMapUpdateStage::ClassifySource,
-            }));
+            ));
             self.next_map_update_generation = generation
                 .get()
                 .checked_add(1)
@@ -8677,31 +8697,35 @@ impl ProcessImpl {
             let generation = self
                 .next_get_map_elements_generation
                 .ok_or(GetMapElementsSettlementFailure::Allocation)?;
-            let holder_storage = try_map_holder_storage().map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
-            self.resident_get_map_elements = Some(ResidentGetMapElementsOwner::from_reserved(holder_storage, ResidentGetMapElementsHolder {
-                generation,
-                resume_ip: ip,
-                owner: owner.shared_dispatch_borrow(),
-                kind: ResidentMapQueryKind::GetMapElements,
-                fail,
-                fail_ip,
-                source: source_locus,
-                keys: keys.into_boxed_slice(),
-                default: None,
-                resident_coordinates: resident_coordinates.into_boxed_slice(),
-                activated_values: activated_values.into_boxed_slice(),
-                roots: roots.into_boxed_slice(),
-                semantic_roots: Vec::new(),
-                semantic_root_admission: None,
-                candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
-                destinations: destinations.into_boxed_slice(),
-                next_pair: 0,
-                selection: None,
-                missing: false,
-                result: self.nil_word,
-                result_initialized: false,
-                result_complete: false,
-            }));
+            let holder_storage = try_map_holder_storage()
+                .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
+            self.resident_get_map_elements = Some(ResidentGetMapElementsOwner::from_reserved(
+                holder_storage,
+                ResidentGetMapElementsHolder {
+                    generation,
+                    resume_ip: ip,
+                    owner: owner.shared_dispatch_borrow(),
+                    kind: ResidentMapQueryKind::GetMapElements,
+                    fail,
+                    fail_ip,
+                    source: source_locus,
+                    keys: keys.into_boxed_slice(),
+                    default: None,
+                    resident_coordinates: resident_coordinates.into_boxed_slice(),
+                    activated_values: activated_values.into_boxed_slice(),
+                    roots: roots.into_boxed_slice(),
+                    semantic_roots: Vec::new(),
+                    semantic_root_admission: None,
+                    candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
+                    destinations: destinations.into_boxed_slice(),
+                    next_pair: 0,
+                    selection: None,
+                    missing: false,
+                    result: self.nil_word,
+                    result_initialized: false,
+                    result_complete: false,
+                },
+            ));
             self.next_get_map_elements_generation = generation
                 .get()
                 .checked_add(1)

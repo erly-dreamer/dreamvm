@@ -1958,13 +1958,30 @@ impl crate::resident_owner_transfer::Custody for ResidentGetMapElementsOwner {
     type Forward = crate::resident_owner_transfer::Forward<Box<[ResidentGetMapElementsHolder; 1]>>;
     type Inverse = crate::resident_owner_transfer::Inverse<Box<[ResidentGetMapElementsHolder; 1]>>;
 
-    fn prepare(&self, scope: &mut dreamvm_gc::ProcessTermScope<'_>, lease: &dreamvm_term::SchedulerTermLease) -> Result<(Self::Forward, Self::Inverse), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        <Box<[ResidentGetMapElementsHolder; 1]> as crate::resident_owner_transfer::Custody>::prepare(&self.0, scope, lease)
+    fn prepare(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (Self::Forward, Self::Inverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        <Box<[ResidentGetMapElementsHolder; 1]> as crate::resident_owner_transfer::Custody>::prepare(
+            &self.0, scope, lease,
+        )
     }
-    fn prepare_restore(source: &Self::Flight, scope: &mut dreamvm_gc::ProcessTermScope<'_>, lease: &dreamvm_term::SchedulerTermLease) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+    fn prepare_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
         <Box<[ResidentGetMapElementsHolder; 1]> as crate::resident_owner_transfer::Custody>::prepare_restore(source, scope, lease)
     }
-    fn validate_restore(source: &Self::Flight, scope: &mut dreamvm_gc::ProcessTermScope<'_>, lease: &dreamvm_term::SchedulerTermLease) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+    fn validate_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
         <Box<[ResidentGetMapElementsHolder; 1]> as crate::resident_owner_transfer::Custody>::validate_restore(source, scope, lease)
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
@@ -1980,20 +1997,43 @@ impl crate::resident_owner_transfer::Custody for ResidentMapUpdateOwner {
     type Forward = crate::resident_owner_transfer::Forward<Box<[ResidentMapUpdateHolder; 1]>>;
     type Inverse = crate::resident_owner_transfer::Inverse<Box<[ResidentMapUpdateHolder; 1]>>;
 
-    fn prepare(&self, scope: &mut dreamvm_gc::ProcessTermScope<'_>, lease: &dreamvm_term::SchedulerTermLease) -> Result<(Self::Forward, Self::Inverse), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        <Box<[ResidentMapUpdateHolder; 1]> as crate::resident_owner_transfer::Custody>::prepare(&self.0, scope, lease)
+    fn prepare(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (Self::Forward, Self::Inverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        <Box<[ResidentMapUpdateHolder; 1]> as crate::resident_owner_transfer::Custody>::prepare(
+            &self.0, scope, lease,
+        )
     }
-    fn prepare_restore(source: &Self::Flight, scope: &mut dreamvm_gc::ProcessTermScope<'_>, lease: &dreamvm_term::SchedulerTermLease) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+    fn prepare_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
         <Box<[ResidentMapUpdateHolder; 1]> as crate::resident_owner_transfer::Custody>::prepare_restore(source, scope, lease)
     }
-    fn validate_restore(source: &Self::Flight, scope: &mut dreamvm_gc::ProcessTermScope<'_>, lease: &dreamvm_term::SchedulerTermLease) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+    fn validate_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
         <Box<[ResidentMapUpdateHolder; 1]> as crate::resident_owner_transfer::Custody>::validate_restore(source, scope, lease)
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        <Box<[ResidentMapUpdateHolder; 1]> as crate::resident_owner_transfer::Custody>::withdraw(self.0, storage)
+        <Box<[ResidentMapUpdateHolder; 1]> as crate::resident_owner_transfer::Custody>::withdraw(
+            self.0, storage,
+        )
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        Self(<Box<[ResidentMapUpdateHolder; 1]> as crate::resident_owner_transfer::Custody>::restore(source, storage))
+        Self(
+            <Box<[ResidentMapUpdateHolder; 1]> as crate::resident_owner_transfer::Custody>::restore(
+                source, storage,
+            ),
+        )
     }
 }
 
