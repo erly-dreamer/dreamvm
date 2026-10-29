@@ -954,7 +954,7 @@ struct SelectedArtifactOwner {
     #[cfg(feature = "scoped-transaction-jit")]
     transaction_entry: Option<std::ops::Range<usize>>,
     #[cfg(feature = "canonical-run-jit")]
-    canonical_run_entry: Option<std::ops::Range<usize>>,
+    canonical_run_entry: Option<crate::safe_artifact_loader::QualifiedCanonicalRunExtent>,
     actual: BuildActual,
     accounting: BuildProductAccounting,
     retirement: Mutex<Option<Arc<ServiceInner>>>,
@@ -1012,7 +1012,7 @@ impl SelectedArtifactOwner {
 
     #[cfg(feature = "canonical-run-jit")]
     fn canonical_run_entry(&self) -> Option<crate::safe_artifact_loader::QualifiedCanonicalRunEntry<'_>> {
-        self.text.as_ref()?.canonical_run_entry(self.canonical_run_entry.clone()?)
+        self.text.as_ref()?.canonical_run_entry(self.canonical_run_entry.as_ref()?)
     }
 
     fn arm_retirement(&self, inner: Arc<ServiceInner>) {
