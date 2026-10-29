@@ -249,7 +249,7 @@ fn prepare_local_call(
     arity: u32,
     tail: bool,
 ) -> Outcome {
-    if !tail && (context.depth == context.waiting.len() || !context.slots.has_capacity()) {
+    if !tail && context.depth == context.waiting.len() {
         return Outcome::BeforeSource;
     }
     let continuation = if tail { None } else {
@@ -265,7 +265,7 @@ fn prepare_local_call(
         |callable, server, _bifs, ip, arity, frame_depth| {
             let frame_depth = if tail { frame_depth } else { frame_depth.checked_add(1)? };
             let target_ip = u32::try_from(ip).ok()?;
-            if tail && let Some((index, target)) = slots.find_entry(callable, ip) {
+            if let Some((index, target)) = slots.find_entry(callable, ip) {
                 return Some((target, index, target_ip, frame_depth));
             }
             if !slots.has_capacity() { return None; }
@@ -391,7 +391,7 @@ pub(super) unsafe extern "C" fn select_val(run: *mut CanonicalRunPrefix, code: *
 
 pub(super) unsafe extern "C" fn external_call_prepare(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, coordinate: u32, arity: u32) -> u32 {
     unsafe { with_leaf(run, code, source, |context, receipt, run| {
-        if context.depth == context.waiting.len() || !context.slots.has_capacity() { return Outcome::BeforeSource; }
+        if context.depth == context.waiting.len() { return Outcome::BeforeSource; }
         let Some((successor, ip)) = context.slots.continuation(context.active_slot, receipt.source_ordinal) else { return Outcome::BeforeSource; };
         let active_slot = context.active_slot;
         let service = context.service;
@@ -399,6 +399,10 @@ pub(super) unsafe extern "C" fn external_call_prepare(run: *mut CanonicalRunPref
         let (status, target) = context.scope.commit_external_call(receipt, coordinate, arity,
             || unsafe { observers_current(run) }, |callable, server, target_ip, arity, frame_depth| {
                 let frame_depth = frame_depth.checked_add(1)?;
+                if let Some((index, target)) = slots.find_entry(callable, target_ip) {
+                    return Some((target, index, frame_depth));
+                }
+                if !slots.has_capacity() { return None; }
                 let binding = service.bind_ready_canonical_run(server, callable, target_ip, arity)?;
                 let index = slots.used();
                 match slots.insert(binding, callable, target_ip) {
@@ -423,7 +427,7 @@ pub(super) unsafe extern "C" fn external_call_prepare(run: *mut CanonicalRunPref
 pub(super) unsafe extern "C" fn fun_call_prepare(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, fun: u32, arity: u32) -> u32 {
     let Some(fun) = register(fun) else { return Outcome::ProtocolError as u32 };
     unsafe { with_leaf(run, code, source, |context, receipt, run| {
-        if context.depth == context.waiting.len() || !context.slots.has_capacity() { return Outcome::BeforeSource; }
+        if context.depth == context.waiting.len() { return Outcome::BeforeSource; }
         let Some((successor, ip)) = context.slots.continuation(context.active_slot, receipt.source_ordinal) else { return Outcome::BeforeSource; };
         let active_slot = context.active_slot;
         let service = context.service;
@@ -431,6 +435,10 @@ pub(super) unsafe extern "C" fn fun_call_prepare(run: *mut CanonicalRunPrefix, c
         let (status, target) = context.scope.commit_local_fun(receipt, fun, arity,
             || unsafe { observers_current(run) }, |callable, server, target_ip, target_arity, frame_depth| {
                 let frame_depth = frame_depth.checked_add(1)?;
+                if let Some((index, target)) = slots.find_entry(callable, target_ip) {
+                    return Some((target, index, frame_depth));
+                }
+                if !slots.has_capacity() { return None; }
                 let binding = service.bind_ready_canonical_run(server, callable, target_ip, target_arity)?;
                 let index = slots.used();
                 match slots.insert(binding, callable, target_ip) {
