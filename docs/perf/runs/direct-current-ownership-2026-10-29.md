@@ -86,7 +86,14 @@ same-PID body and backend VM, snapshots, the authored BEAM receive handoff,
 current metadata and original unlink service. Native-only libraries and their
 available integration targets pass in both compositions.
 
-The integrated gate and workspace sweep remain pending. Broader resource,
+The integrated gate passes all seventeen stages. The workspace sweep runs
+10,989 tests: 10,988 pass, with one expected-diagnostic mismatch and 166 skipped.
+The callback escape fixture still fails compilation for both reference and
+facade-scope escape; its heap lifetime is now independent, so the old additional
+static-lifetime diagnostic no longer applies. Updating only that stderr snapshot
+and rerunning the complete focused UI target passes all three tests. The
+correction has independent source review and changes no production code.
+Broader resource,
 lifecycle, scaling, native density, full original benchmark recovery and final
 DREAM/erly preflights remain required. A local gain does not close those outcomes.
 

@@ -53,8 +53,10 @@ and its A/A drifts, so no CPU gain is qualified there.
 The pre-encoder ring control initially regresses, then overlaps in a larger
 repeat. Neither that repeat nor a gain over the encoder parent establishes
 pre-encoder or historical recovery. Source reviews, affected strict lint,
-focused semantic controls and native-only compositions pass. Integrated gate
-and workspace nextest remain pending.
+focused semantic controls and native-only compositions pass. The integrated
+gate passes. Workspace nextest finds only a callback-diagnostic snapshot mismatch;
+the reviewed snapshot correction passes the focused UI suite. The dated report
+keeps the full sweep result and correction distinct.
 
 ## Streaming non-string lists
 

@@ -14,17 +14,8 @@ error: lifetime may not live long enough
   |                                                          ---------- ^^^^^^^^^ returning this value requires that `'3` must outlive `'4`
   |                                                          |        |
   |                                                          |        return type of closure is &mut ResidentOps<'4, '_>
-  |                                                          has type `&mut ResidentOps<'3, '3>`
+  |                                                          has type `&mut ResidentOps<'3, '_>`
   |
   = note: requirement occurs because of a mutable reference to `ResidentOps<'_, '_>`
   = note: mutable references are invariant over their type parameter
   = help: see <https://doc.rust-lang.org/nomicon/subtyping.html> for more information about variance
-
-error: lifetime may not live long enough
- --> tests/ui/resident_ops/callback_scope_cannot_escape.rs:7:69
-  |
-3 | fn escape<'context>(
-  |           -------- lifetime `'context` defined here
-...
-7 |     ResidentOps::with_callbacks(table, callbacks, None, |residents| residents)
-  |                                                                     ^^^^^^^^^ returning this value requires that `'context` must outlive `'static`
