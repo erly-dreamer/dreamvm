@@ -1575,6 +1575,7 @@ shared_map_unread_probe(Shape, Mode, Limit) ->
     end, [monitor, {min_heap_size, 10000}, {message_queue_data, Mode}]),
     receive {shared_ready, Pid} -> ok
     after persistent_release_remaining(Deadline) -> error(shared_ready_timeout) end,
+    {0, {0, 0}} = persistent_release_info(Pid),
     true = persistent_term:erase(Key),
     _ = persistent_release_wait(Pid, Deadline),
     Pid ! {limit, Limit =:= kill},
