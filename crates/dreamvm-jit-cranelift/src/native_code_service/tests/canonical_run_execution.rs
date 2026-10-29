@@ -39,6 +39,8 @@ fn real_callback_enters_linked_child_and_restores_caller() {
     let child_plan = dreamvm_native_statepoint::prepare_transaction_plan(&module, find_function("child", 1))
         .expect("child source plan");
     let child_fingerprint = *child_plan.fingerprint();
+    let loop_fingerprint = *dreamvm_native_statepoint::prepare_transaction_plan(&module, find_function("child_loop", 2))
+        .expect("child loop source plan").fingerprint();
     let identity = RuntimeIdentity {
         otp_release: dreamvm_interp::pinned_otp_version().to_owned(),
         runtime_profile: "minimal".to_owned(), runtime_archives: BTreeMap::new(),
@@ -69,7 +71,7 @@ fn real_callback_enters_linked_child_and_restores_caller() {
     let run = scheduler.atom_table().intern("run").expect("run atom");
     let entry = scheduler.prepare_selected_direct_entry(run, &[Term::Integer(10), Term::Integer(7)]).expect("entry");
     let pid = scheduler.try_spawn_activated_boot_driver(owner, entry).expect("driver");
-    observation::begin(child_fingerprint);
+    observation::begin(child_fingerprint, loop_fingerprint);
     let result = (0..1_000_000).find_map(|_| match scheduler.run_one() {
         RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => Some(dreamvm_etf::owned_to_etf(value).expect("result")),
         RunResult::Exception(owner, error) => panic!("{owner:?}: {error:?}"),

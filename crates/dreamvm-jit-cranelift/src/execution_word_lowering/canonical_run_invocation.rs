@@ -43,10 +43,12 @@ pub(crate) mod observation {
     }
     thread_local! {
         static CHILD_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
+        static LOOP_PLAN: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
         static COUNTS: Cell<Counts> = const { Cell::new(Counts { linked_child_steps: 0, restored_calls: 0, tail_transfers: 0 }) };
     }
-    pub(crate) fn begin(child_plan: [u8; 32]) {
+    pub(crate) fn begin(child_plan: [u8; 32], loop_plan: [u8; 32]) {
         CHILD_PLAN.set(Some(child_plan));
+        LOOP_PLAN.set(Some(loop_plan));
         COUNTS.set(Counts::default());
     }
     pub(crate) fn snapshot() -> Counts { COUNTS.get() }
@@ -55,8 +57,12 @@ pub(crate) mod observation {
         if depth > 0 && plan == CHILD_PLAN.get() && status == super::Outcome::Continue {
             counts.linked_child_steps = counts.linked_child_steps.saturating_add(1);
         }
-        if status == super::Outcome::ReturnRestored { counts.restored_calls = counts.restored_calls.saturating_add(1); }
-        if status == super::Outcome::TailReady { counts.tail_transfers = counts.tail_transfers.saturating_add(1); }
+        if depth > 0 && plan == LOOP_PLAN.get() && status == super::Outcome::ReturnRestored {
+            counts.restored_calls = counts.restored_calls.saturating_add(1);
+        }
+        if depth > 0 && plan == CHILD_PLAN.get() && status == super::Outcome::TailReady {
+            counts.tail_transfers = counts.tail_transfers.saturating_add(1);
+        }
         COUNTS.set(counts);
     }
 }
