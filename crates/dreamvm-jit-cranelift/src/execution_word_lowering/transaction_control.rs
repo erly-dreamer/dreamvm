@@ -1003,23 +1003,35 @@ impl TransactionFrontierDraft {
             if receipt.source as usize != ordinal {
                 return Err(TransactionPlanRejection::Semantic);
             }
+            // Reconstruct the legal completion set from the original source,
+            // independently of the producer's emitted target list.
+            let verified_targets = |frontier| {
+                let mut targets: Vec<u32> = plan.successors(frontier)
+                    .filter_map(|edge| edge.ordinal).collect();
+                if dreamvm_interp::TRANSACTION_ADVANCES_ADJACENT_PROJECTIONS {
+                    if let Some(terminal) = plan.adjacent_tuple_projection_terminal(frontier) {
+                        if !targets.contains(&terminal) { targets.push(terminal); }
+                    }
+                }
+                targets
+            };
             let scalar = scalar_operator(plan, costs, receipt.source);
             let pure = pure_successor(plan, receipt.source);
             let (phase, targets): (Phase, Vec<u32>) = if let Some((interval, _)) = scalar {
                 let (_, end) = interval.successors();
                 match fused_frontier(plan, interval) {
-                    Some(frontier) => (Phase::ExecuteFrontier, frontier_targets(plan, frontier)),
+                    Some(frontier) => (Phase::ExecuteFrontier, verified_targets(frontier)),
                     None => (Phase::PublishPrefix, vec![end]),
                 }
             } else if let Some(end) = pure {
                 match frontier_at(plan, end) {
-                    Some(frontier) => (Phase::ExecuteFrontier, frontier_targets(plan, frontier)),
+                    Some(frontier) => (Phase::ExecuteFrontier, verified_targets(frontier)),
                     None => (Phase::PublishPrefix, vec![end]),
                 }
             } else {
                 (
                     Phase::ExecuteFrontier,
-                    frontier_targets(plan, receipt.source),
+                    verified_targets(receipt.source),
                 )
             };
             let expected_call = if let Some((interval, _)) = scalar {

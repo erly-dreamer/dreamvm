@@ -58,6 +58,8 @@ pub(super) fn walk(
     #[cfg(feature = "test-observability")]
     let watched =
         super::adjacent_projection_observation::matches(module.semantic_identity(), start);
+    #[cfg(feature = "test-observability")]
+    super::adjacent_projection_observation::begin(watched, native, steps, process.fcalls);
     let first_destination = match process.reserve_operand_destination(*dst) {
         Ok(destination) => destination,
         Err(error) => {
@@ -174,7 +176,14 @@ pub(super) fn walk(
                     return ProjectionWalk::Continue { ip: next, steps };
                 };
                 #[cfg(feature = "test-observability")]
-                if super::adjacent_projection_observation::stop_after_field(watched, native) {
+                if super::adjacent_projection_observation::stop_after_field(
+                    watched, native, next, steps, process.fcalls,
+                    match *dst {
+                        Register::X(index) => process.x_regs.get(usize::from(index)).copied() == Some(output),
+                        Register::Y(index) => process.y_top.checked_sub(1 + usize::from(index))
+                            .and_then(|slot| process.y_stack.get(slot)).copied() == Some(output),
+                    },
+                ) {
                     return ProjectionWalk::Continue { ip: next, steps };
                 }
                 #[cfg(feature = "test-observability")]

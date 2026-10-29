@@ -1265,6 +1265,8 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
                         .ok_or(NativeLocalCallEntryRefusal::Publication)?;
                     self.ordinal = next;
                     if next != terminal || !self.source_qualifies(next) {
+                        #[cfg(feature = "test-observability")]
+                        adjacent_projection_observation::handoff(next_ip, next_steps, fcalls);
                         return Ok((ResultCode::Handoff, next));
                     }
                     return Ok((ResultCode::Completed, next));

@@ -14,6 +14,11 @@ struct Observation {
     native_fields: u64,
     native_terminals: u64,
     native_stops: u64,
+    #[cfg(feature = "adjacent-tuple-projection")]
+    pending_handoff: Option<(usize, u32, i32, bool)>,
+    #[cfg(feature = "adjacent-tuple-projection")]
+    starting_receipt: Option<(u32, i32)>,
+    verified_handoffs: u64,
 }
 
 thread_local! {
@@ -38,13 +43,14 @@ pub fn observe_adjacent_projection(source: dreamvm_ir::InstructionSource, termin
 
 /// Return ordinary fields, native fields, full native terminals and forced stops.
 #[doc(hidden)]
-pub fn adjacent_projection_counts() -> (u64, u64, u64, u64) {
+pub fn adjacent_projection_counts() -> (u64, u64, u64, u64, u64) {
     let value = OBSERVATION.get();
     (
         value.ordinary_fields,
         value.native_fields,
         value.native_terminals,
         value.native_stops,
+        value.verified_handoffs,
     )
 }
 
@@ -54,6 +60,15 @@ pub(super) fn matches(module: dreamvm_ir::ModuleSemanticIdentity, start: usize) 
         .get()
         .source
         .is_some_and(|source| source.function.module == module && source.offset.index() == start)
+}
+
+#[cfg(feature = "adjacent-tuple-projection")]
+pub(super) fn begin(watched: bool, native: bool, steps: u32, reductions: i32) {
+    let mut value = OBSERVATION.get();
+    if watched && native && value.force_native_stop {
+        value.starting_receipt = Some((steps, reductions));
+        OBSERVATION.set(value);
+    }
 }
 
 #[cfg(feature = "adjacent-tuple-projection")]
@@ -70,11 +85,13 @@ pub(super) fn field(watched: bool, native: bool) {
 }
 
 #[cfg(feature = "adjacent-tuple-projection")]
-pub(super) fn stop_after_field(watched: bool, native: bool) -> bool {
+pub(super) fn stop_after_field(watched: bool, native: bool, next: usize, steps: u32, reductions: i32, published: bool) -> bool {
     let mut value = OBSERVATION.get();
     if watched && native && value.force_native_stop {
         value.force_native_stop = false;
         value.native_stops += 1;
+        value.pending_handoff = Some((next, steps, reductions,
+            published && value.starting_receipt == Some((steps, reductions))));
         OBSERVATION.set(value);
         true
     } else {
@@ -88,6 +105,20 @@ pub(super) fn terminal(watched: bool, native: bool, ip: usize) {
         let mut value = OBSERVATION.get();
         if ip == value.terminal {
             value.native_terminals += 1;
+        }
+        OBSERVATION.set(value);
+    }
+}
+
+#[cfg(feature = "adjacent-tuple-projection")]
+pub(super) fn handoff(ip: usize, steps: u32, reductions: i32) {
+    let mut value = OBSERVATION.get();
+    if let Some((next, expected_steps, expected_reductions, published)) = value.pending_handoff.take() {
+        if value.source.is_some_and(|source| source.offset.index().checked_add(1) == Some(ip))
+            && (ip, steps, reductions) == (next, expected_steps, expected_reductions)
+            && published
+        {
+            value.verified_handoffs += 1;
         }
         OBSERVATION.set(value);
     }
