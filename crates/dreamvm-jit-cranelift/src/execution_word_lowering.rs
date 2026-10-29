@@ -16,6 +16,8 @@ use dreamvm_ir::{
     InstructionReachability, Register,
 };
 
+#[cfg(feature = "canonical-run-jit")]
+pub(crate) mod canonical_run_entry_adapter;
 pub(crate) mod entry_adapter;
 mod integer_body;
 pub(crate) mod term_control;

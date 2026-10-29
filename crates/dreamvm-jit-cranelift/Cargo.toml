@@ -89,6 +89,8 @@ scoped-term-control-jit = [
     "dreamvm-interp/scoped-term-control-jit",
     "dreamvm-sched/scoped-term-control-jit",
 ]
+# Direct backend candidate for canonical-state native execution.
+canonical-run-jit = ["execution-word-jit"]
 # Direct backend candidate for the complete scoped transaction.
 scoped-transaction-jit = [
     "execution-word-jit",
