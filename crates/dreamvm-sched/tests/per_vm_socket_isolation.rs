@@ -1,5 +1,3 @@
-#![cfg(feature = "beam")]
-
 //! Per-VM isolation for the socket-delivery substrate (task #39e -- Phase 2).
 //!
 //! Two `Scheduler` instances in the same process must never share their
@@ -25,23 +23,34 @@
 //!    so one VM's `contains` matched the other's like-numbered completion).
 
 use std::sync::Arc;
+#[cfg(feature = "beam")]
 use std::sync::mpsc::channel;
 
+#[cfg(feature = "beam")]
 use dreamvm_atom_table::AtomTable;
+#[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_resources::async_bif::AsyncBifVmState;
+#[cfg(feature = "beam")]
 use dreamvm_resources::socket_delivery::{ActiveMode, SocketKind, SocketMessage};
+#[cfg(feature = "beam")]
 use dreamvm_resources::{
     OwnedMessageEnvelope, OwnedMessagePayload, SelectedMessageFrom, StagedToken,
 };
+#[cfg(feature = "beam")]
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{OwnedTerm, ResourceRef, VmIdentityDomain};
+#[cfg(feature = "beam")]
+use dreamvm_term::{OwnedTerm, ResourceRef};
+use dreamvm_term::VmIdentityDomain;
+#[cfg(feature = "beam")]
 use erly_etf::Term as EtfTerm;
 
+#[cfg(feature = "beam")]
 fn dummy_socket_term() -> ResourceRef {
     dreamvm_resources::Resource::new_unregistered(()).as_resource_ref()
 }
 
+#[cfg(feature = "beam")]
 fn message(name: &str) -> OwnedMessageEnvelope {
     OwnedMessageEnvelope::new(
         OwnedTerm::portable_atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("atom")),
@@ -51,6 +60,7 @@ fn message(name: &str) -> OwnedMessageEnvelope {
     )
 }
 
+#[cfg(feature = "beam")]
 fn projected_message(message: OwnedMessageEnvelope) -> EtfTerm {
     let (payload, _, _, _) = message.into_parts();
     let OwnedMessagePayload::Owned(payload) = payload else {
@@ -59,6 +69,7 @@ fn projected_message(message: OwnedMessageEnvelope) -> EtfTerm {
     dreamvm_etf::owned_to_etf(payload).expect("project completion payload")
 }
 
+#[cfg(feature = "beam")]
 #[test]
 fn two_schedulers_have_disjoint_socket_registries() {
     let sched_a =
@@ -131,6 +142,7 @@ fn two_schedulers_have_disjoint_socket_registries() {
     );
 }
 
+#[cfg(feature = "beam")]
 #[test]
 fn two_schedulers_have_disjoint_async_inboxes_even_with_colliding_pids() {
     // The bug this guards: two Schedulers in one OS process used to share a
