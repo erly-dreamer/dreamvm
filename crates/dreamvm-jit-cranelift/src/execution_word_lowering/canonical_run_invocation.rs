@@ -109,9 +109,24 @@ pub(super) extern "C" fn get_list(run: *mut CanonicalRunPrefix, code: *const Can
 }
 
 pub(super) extern "C" fn put_list(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, head: u32, tail: u32, destination: u32, kinds: u32) -> u32 {
-    if kinds != 0 { return with_leaf(run, code, source, |_scope, _receipt, _run| Outcome::BeforeSource); }
-    let (Some(head), Some(tail), Some(destination)) = (register(head), register(tail), register(destination)) else { return Outcome::ProtocolError as u32 };
-    with_leaf(run, code, source, |scope, receipt, _run| scope.put_list_registers(receipt, head, tail, destination))
+    if kinds & !3 != 0 { return Outcome::ProtocolError as u32; }
+    let decode = |value, bit| if kinds & bit == 0 { register(value).map(Some) } else { Some(None) };
+    let (Some(head_reg), Some(tail_reg), Some(destination)) = (decode(head, 1), decode(tail, 2), register(destination)) else { return Outcome::ProtocolError as u32 };
+    with_leaf(run, code, source, |scope, receipt, _run| {
+        if kinds == 0 {
+            scope.put_list_registers(receipt, head_reg.expect("register kind"), tail_reg.expect("register kind"), destination)
+        } else if (kinds & 1 != 0 && head != receipt.source_ip) || (kinds & 2 != 0 && tail != receipt.source_ip) {
+            Outcome::ProtocolError
+        } else {
+            let coordinate = receipt.source_ip;
+            scope.put_list_bound(receipt, head_reg, tail_reg, destination, coordinate)
+        }
+    })
+}
+
+pub(super) extern "C" fn put_tuple(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, destination: u32, coordinate: u32) -> u32 {
+    let Some(destination) = register(destination) else { return Outcome::ProtocolError as u32 };
+    with_leaf(run, code, source, |scope, receipt, _run| scope.put_tuple(receipt, destination, coordinate))
 }
 
 pub(super) extern "C" fn scalar_prepare(run: *mut CanonicalRunPrefix, code: *const CanonicalCodePrefix, source: u32, left: u32, right: u32, kinds: u32) -> u32 {

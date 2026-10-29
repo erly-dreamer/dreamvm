@@ -643,6 +643,44 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
         })
     }
 
+    /// Build a fitting tuple from the exact original source operand span.
+    #[doc(hidden)]
+    pub fn put_tuple(&mut self, receipt: &mut NativeCanonicalRunReceipt, destination: Register, coordinate: u32)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        if coordinate != receipt.source_ip { return dreamvm_native_code::CanonicalRunOutcome::ProtocolError; }
+        self.zero_cost_leaf(receipt, |dispatcher| {
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            let Some(Instruction::PutTuple { dst, elements }) = owner.module().instructions.get(coordinate as usize) else { return Ok(false) };
+            if *dst != destination { return Ok(false); }
+            let context = dispatcher.proc_ctx.as_deref().ok_or(InterpError::MissingLexicalTermLender)?;
+            let terms = context.term_context.ok_or(InterpError::MissingLexicalTermLender)?;
+            if !owner.activated_module().belongs_to_vm(context.services.identity_domain()) { return Ok(false); }
+            dispatcher.process.put_tuple_in_place(owner.activated_module(), terms, elements, destination)
+        })
+    }
+
+    /// Build a fitting cons using original literal operands at their source.
+    #[doc(hidden)]
+    pub fn put_list_bound(&mut self, receipt: &mut NativeCanonicalRunReceipt, head: Option<Register>, tail: Option<Register>, destination: Register, coordinate: u32)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        if coordinate != receipt.source_ip { return dreamvm_native_code::CanonicalRunOutcome::ProtocolError; }
+        self.zero_cost_leaf(receipt, |dispatcher| {
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            let Some(Instruction::PutList { head: original_head, tail: original_tail, dst }) = owner.module().instructions.get(coordinate as usize) else { return Ok(false) };
+            if *dst != destination { return Ok(false); }
+            let head_register = head.map(Operand::Register);
+            let tail_register = tail.map(Operand::Register);
+            let head = head_register.as_ref().unwrap_or(original_head);
+            let tail = tail_register.as_ref().unwrap_or(original_tail);
+            let context = dispatcher.proc_ctx.as_deref().ok_or(InterpError::MissingLexicalTermLender)?;
+            let terms = context.term_context.ok_or(InterpError::MissingLexicalTermLender)?;
+            if !owner.activated_module().belongs_to_vm(context.services.identity_domain()) { return Ok(false); }
+            dispatcher.process.put_list_in_place(owner.activated_module(), terms, head, tail, destination)
+        })
+    }
+
     /// Read verifier-qualified Small register inputs without paying the source.
     #[doc(hidden)]
     pub fn prepare_small_inputs(
