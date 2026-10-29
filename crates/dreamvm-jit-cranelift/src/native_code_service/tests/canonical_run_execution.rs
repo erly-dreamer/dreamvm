@@ -110,7 +110,7 @@ fn run_fixture(force_minor: bool) {
     if force_minor {
         assert!(counts.forced_minor, "the actual linked child reached the forced pressure boundary: {counts:?}");
         assert!(counts.fresh_parent_tuple, "the tuple was allocated in this uninterrupted parent-child run");
-        assert_eq!(counts.root_inventory, Some((0, 1, 0)), "the freshly built tuple has exactly one canonical Y root");
+        assert_eq!(counts.root_inventory, Some((0, 1, 0, false)), "the freshly built tuple has exactly one canonical Y root and no retained workspace");
         assert!(forced_slot_end, "the exact child pressure ended its scheduler slot");
         assert!(forced_minor_completed, "the actual child slot completed a Minor pass");
     }

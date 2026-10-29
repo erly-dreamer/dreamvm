@@ -49,7 +49,7 @@ pub(crate) mod observation {
         pub(crate) restored_calls: u32,
         pub(crate) tail_transfers: u32,
         pub(crate) forced_minor: bool,
-        pub(crate) root_inventory: Option<(usize, usize, usize)>,
+        pub(crate) root_inventory: Option<(usize, usize, usize, bool)>,
         pub(crate) fresh_parent_tuple: bool,
     }
     thread_local! {
@@ -105,7 +105,7 @@ pub(crate) mod observation {
             || context.slots.plan_fingerprint(context.active_slot) != CHILD_PLAN.get() { return false; }
         FORCE_MINOR.set(false);
         let inventory = context.scope.test_parent_y_root_inventory();
-        let (pid, x, y, other) = match inventory { Some(value) => value, None => return false };
+        let (pid, x, y, other, retained_workspace) = match inventory { Some(value) => value, None => return false };
         CHILD_PID.with_borrow_mut(|seat| *seat = Some(pid));
         dreamvm_gc::reset_gc_observation();
         let Some(capacity) = dreamvm_gc::snapshot_young_capacity(0) else { return false; };
@@ -113,7 +113,7 @@ pub(crate) mod observation {
         let forced = !dreamvm_gc::request_young_capacity(capacity.cap_words().saturating_add(1));
         let mut counts = COUNTS.get();
         counts.forced_minor = forced;
-        counts.root_inventory = Some((x, y, other));
+        counts.root_inventory = Some((x, y, other, retained_workspace));
         counts.fresh_parent_tuple = context.fresh_parent_tuple;
         COUNTS.set(counts);
         forced

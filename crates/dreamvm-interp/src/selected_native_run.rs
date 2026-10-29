@@ -672,7 +672,7 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
     /// Inspect the actual waiting caller Y0 through the complete root visitor.
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]
-    pub fn test_parent_y_root_inventory(&mut self) -> Option<(dreamvm_term::Pid, usize, usize, usize)> {
+    pub fn test_parent_y_root_inventory(&mut self) -> Option<(dreamvm_term::Pid, usize, usize, usize, bool)> {
         self.with_dispatcher(|dispatcher| {
             let frame = dispatcher.process.call_stack.last()?;
             let index = frame.caller_y_top.checked_sub(1)?;
@@ -688,6 +688,7 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
             let mut x = 0usize;
             let mut y = 0usize;
             let mut other = 0usize;
+            let retained_workspace = std::cell::Cell::new(false);
             dispatcher.process.visit_execution_roots_mut(
                 InterpreterExecutionRootLifecycle::Running { x_extent, y_extent },
                 |role, root| if *root == word {
@@ -697,10 +698,13 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
                         _ => other += 1,
                     }
                 },
-                |_, _, _, _, _| {}, |_, _, _, _| {}, |_, _, _, _| {},
-                |_, _, _, _, _| {}, |_, _, _, _, _, _| {},
+                |_, _, _, _, _| retained_workspace.set(true),
+                |_, _, _, _| retained_workspace.set(true),
+                |_, _, _, _| retained_workspace.set(true),
+                |_, _, _, _, _| retained_workspace.set(true),
+                |_, _, _, _, _, _| retained_workspace.set(true),
             );
-            Some((dispatcher.process.pid.clone(), x, y, other))
+            Some((dispatcher.process.pid.clone(), x, y, other, retained_workspace.get()))
         }).flatten()
     }
 
