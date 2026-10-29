@@ -722,27 +722,24 @@ impl VerifiedCanonicalRunClif {
     }
 }
 
-/// Rebuild source facts from the original bound module and audit the completed
-/// function independently of producer receipts. This grants no text or call
-/// authority and is meaningful only for the exact stencil and source digest.
+/// Audit the completed function against an independently reconstructed source
+/// snapshot. This grants no text or call authority and is meaningful only for
+/// the exact stencil and source digest.
 pub(crate) fn verify_completed_canonical_run(
     function: &Function,
-    module: &dreamvm_ir::DreamModule,
-    head: &dreamvm_ir::FunctionIr,
-    bif_table: &dreamvm_bif_erlang::BifTable,
+    plan: &dreamvm_native_statepoint::TransactionPlan,
+    sources: &[CanonicalRunSource],
     expected_source: dreamvm_native_code::Fingerprint,
 ) -> Option<VerifiedCanonicalRunClif> {
-    let plan = dreamvm_native_statepoint::prepare_transaction_plan(module, head).ok()?;
-    let sources = super::canonical_run_control::canonical_run_sources(module, &plan, bif_table).ok()?;
-    if super::canonical_run_control::source_fingerprint(&plan, &sources) != expected_source
-        || !audit_completed_calls(function, &sources)
+    if super::canonical_run_control::source_fingerprint(plan, sources) != expected_source
+        || !audit_completed_calls(function, sources)
         || !audit_completed_memory(function)
-        || !audit_source_receipts(function, &sources)
-        || !audit_scalar_inputs(function, &sources)
-        || !audit_scalar_flow(function, &sources)
-        || !audit_helper_outcomes(function, &sources)
-        || !audit_child_transfers(function, &sources)
-        || !audit_closed_control(function, &sources) {
+        || !audit_source_receipts(function, sources)
+        || !audit_scalar_inputs(function, sources)
+        || !audit_scalar_flow(function, sources)
+        || !audit_helper_outcomes(function, sources)
+        || !audit_child_transfers(function, sources)
+        || !audit_closed_control(function, sources) {
         return None;
     }
     Some(VerifiedCanonicalRunClif { stencil: stencil_digest(function), source: expected_source })

@@ -27,6 +27,8 @@ pub(crate) struct PreparedCanonicalRunTextArtifactBuild {
     key: PersistentArtifactKey,
     plan: TransactionPlan,
     sources: Box<[CanonicalRunSource]>,
+    verification_plan: TransactionPlan,
+    verification_sources: Box<[CanonicalRunSource]>,
     entry: NativeFunctionIdentity,
 }
 
@@ -42,10 +44,36 @@ impl PreparedCanonicalRunTextArtifactBuild {
         head: &FunctionIr,
         bif_table: &BifTable,
         mut runtime: RuntimeIdentity,
+        max_metadata_bytes: u64,
     ) -> Result<Self, CanonicalRunTextProviderError> {
         use CanonicalRunTextProviderError as Error;
         let plan = prepare_transaction_plan(module, head).map_err(|_| Error::Source)?;
+        // Bound both independently reconstructed snapshots before reserving
+        // their source and successor inventories.
+        let site_count = plan.sites().len();
+        let edge_count = plan.execution().actions().count();
+        let source_bytes = site_count.checked_mul(core::mem::size_of::<CanonicalRunSource>())
+            .and_then(|bytes| bytes.checked_add(edge_count.checked_mul(2)?.checked_add(site_count.checked_mul(4)?)?.checked_mul(core::mem::size_of::<(u32, u32)>())?))
+            .and_then(|bytes| u64::try_from(bytes).ok()).ok_or(Error::Source)?;
+        let prospective = plan.retained_heap_bytes().and_then(|bytes| bytes.checked_add(source_bytes))
+            .and_then(|bytes| bytes.checked_mul(2)).ok_or(Error::Source)?;
+        if prospective > max_metadata_bytes { return Err(Error::Source); }
         let sources = canonical_run_sources(module, &plan, bif_table).map_err(|_| Error::Source)?.into_boxed_slice();
+        // Reconstruct from the bound source a second time for the independent
+        // completed-function consumer; do not carry producer receipts as proof.
+        let verification_plan = prepare_transaction_plan(module, head).map_err(|_| Error::Source)?;
+        let verification_sources = canonical_run_sources(module, &verification_plan, bif_table).map_err(|_| Error::Source)?.into_boxed_slice();
+        let source_bytes = |sources: &[CanonicalRunSource]| -> Option<u64> {
+            let base = sources.len().checked_mul(core::mem::size_of::<CanonicalRunSource>())?;
+            let bytes = sources.iter().try_fold(base, |total, source| total.checked_add(
+                source.select_targets.capacity().checked_mul(core::mem::size_of::<(u32, u32)>())?
+            ))?;
+            u64::try_from(bytes).ok()
+        };
+        let retained = plan.retained_heap_bytes().and_then(|size| size.checked_add(verification_plan.retained_heap_bytes()?))
+            .and_then(|size| size.checked_add(source_bytes(&sources)?))
+            .and_then(|size| size.checked_add(source_bytes(&verification_sources)?)).ok_or(Error::Source)?;
+        if retained > max_metadata_bytes { return Err(Error::Source); }
         runtime.helper_abi = dreamvm_native_code::helper_abi_fingerprint();
         runtime.bif_abi = crate::static_catalog::static_bif_abi_fingerprint(bif_table).map_err(|_| Error::Key)?;
         let mut dimensions = current_static_artifact_dimensions(runtime);
@@ -70,7 +98,7 @@ impl PreparedCanonicalRunTextArtifactBuild {
         let prepared = PreparedTextArtifactBuild::try_new(ArtifactConsumerPlan {
             artifact_key: ArtifactPlanKey::Persistent(Box::new(key.clone())), definitions, rejected_entries,
         }).map_err(|_| Error::Key)?;
-        Ok(Self { prepared, key, plan, sources, entry })
+        Ok(Self { prepared, key, plan, sources, verification_plan, verification_sources, entry })
     }
 }
 
@@ -101,20 +129,17 @@ impl CanonicalRunObjectProof {
 impl PreparedCanonicalRunTextArtifactBuild {
     pub(crate) fn emit(
         self,
-        module: &DreamModule,
-        head: &FunctionIr,
-        bif_table: &BifTable,
         max_object_bytes: usize,
     ) -> Result<EmittedCanonicalRunTextArtifact, CanonicalRunTextProviderError> {
         use CanonicalRunTextProviderError as Error;
-        let Self { prepared, key, plan, sources, entry } = self;
+        let Self { prepared, key, plan, sources, verification_plan, verification_sources, entry } = self;
         let expected = (source_fingerprint(&plan, &sources), canonical_run_provider_layout_fingerprint());
         if key.canonical_run_fingerprints().map_err(|_| Error::Key)? != expected { return Err(Error::Key); }
         let consumer = prepared.into_consumer_for_key(&key).map_err(|_| Error::Key)?;
         let mut object = baseline_object_module(&key).map_err(|_| Error::Artifact)?;
         let arena = ArtifactModuleBindingArena::declare(&mut object, &consumer).map_err(|_| Error::Key)?;
         let mut draft = lower_canonical_run(&mut object, &sources);
-        let proof = verify_completed_canonical_run(&draft.context.func, module, head, bif_table, expected.0)
+        let proof = verify_completed_canonical_run(&draft.context.func, &verification_plan, &verification_sources, expected.0)
             .ok_or(Error::Verification)?;
         if !proof.matches(&draft.context.func, expected.0) { return Err(Error::Verification); }
         arena.validate_completed_clif(entry, &draft.context.func).map_err(|_| Error::Verification)?;
@@ -128,5 +153,59 @@ impl PreparedCanonicalRunTextArtifactBuild {
         let manifest = artifact_manifest_from_inspection(&key, &bytes, &consumer, &inspected).map_err(|_| Error::Artifact)?;
         let proof = CanonicalRunObjectProof { key: key.digest(), object: dreamvm_native_code::Fingerprint::new(Sha256::digest(&bytes).into()) };
         Ok(EmittedCanonicalRunTextArtifact { artifact: StaticModuleArtifact { object: bytes, manifest }, proof, plan, sources })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_counter_producer_rejects_changed_source_receipt() {
+        let _ = dreamvm_bif_erlang::process::selected_process_bif_link_anchor();
+        let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("g1_counter"))
+            .expect("committed pinned BEAM fixture");
+        let module = dreamvm_ir::lower(&beam, &bifs).expect("real source lowers");
+        let function = module.functions.iter().find(|function| function.arity == 3
+            && module.atom(function.name).is_some_and(|name| name.as_str() == "handle_call"))
+            .expect("real counter callback");
+        let runtime = RuntimeIdentity {
+            otp_release: "test".to_owned(), runtime_profile: "test".to_owned(),
+            runtime_archives: BTreeMap::new(), features: BTreeSet::new(), capabilities: BTreeSet::new(),
+            helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+            bif_abi: crate::static_catalog::static_bif_abi_fingerprint(&bifs).expect("real BIF ABI"),
+        };
+        let prepared = PreparedCanonicalRunTextArtifactBuild::prepare(&module, function, &bifs, runtime, u64::MAX)
+            .expect("bound source and provider");
+        let expected = source_fingerprint(&prepared.plan, &prepared.sources);
+        let mut object = baseline_object_module(prepared.key()).expect("baseline object");
+        let mut draft = lower_canonical_run(&mut object, &prepared.sources);
+        assert!(verify_completed_canonical_run(&draft.context.func, &prepared.verification_plan, &prepared.verification_sources, expected).is_some());
+        let receipt_offset = core::mem::offset_of!(crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalRunPrefix, source_ip) as i32;
+        let receipt = draft.context.func.layout.blocks().flat_map(|block| draft.context.func.layout.block_insts(block))
+            .find(|&inst| matches!(draft.context.func.dfg.insts[inst], cranelift_codegen::ir::InstructionData::Store { offset, .. } if i32::from(offset) == receipt_offset))
+            .expect("emitted source receipt");
+        let cranelift_codegen::ir::InstructionData::Store { offset, .. } = &mut draft.context.func.dfg.insts[receipt] else { unreachable!() };
+        *offset = (receipt_offset + 4).into();
+        assert!(verify_completed_canonical_run(&draft.context.func, &prepared.verification_plan, &prepared.verification_sources, expected).is_none());
+        let cranelift_codegen::ir::InstructionData::Store { offset, .. } = &mut draft.context.func.dfg.insts[receipt] else { unreachable!() };
+        *offset = receipt_offset.into();
+        let result_offset = core::mem::offset_of!(crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalRunPrefix, scalar_result) as i32;
+        let result_store = draft.context.func.layout.blocks().flat_map(|block| draft.context.func.layout.block_insts(block))
+            .find(|&inst| matches!(draft.context.func.dfg.insts[inst], cranelift_codegen::ir::InstructionData::Store { offset, .. } if i32::from(offset) == result_offset))
+            .expect("real callback emits Small arithmetic");
+        let cranelift_codegen::ir::InstructionData::Store { offset, .. } = &mut draft.context.func.dfg.insts[result_store] else { unreachable!() };
+        *offset = (result_offset + 8).into();
+        assert!(verify_completed_canonical_run(&draft.context.func, &prepared.verification_plan, &prepared.verification_sources, expected).is_none());
+        let emitted = prepared.emit(1024 * 1024).expect("inspected object");
+        assert_eq!(emitted.artifact.manifest().definitions().len(), 1);
+        emitted.artifact.manifest().validate_object(emitted.artifact.object()).expect("object matches manifest");
+        assert!(emitted.proof.matches(&emitted.artifact));
+        let mut tampered = emitted.artifact;
+        tampered.object[0] ^= 1;
+        assert!(!emitted.proof.matches(&tampered));
     }
 }
