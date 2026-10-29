@@ -1467,12 +1467,12 @@ pub(crate) enum OwnerLocalDirectMessageAttempt {
     Published(bool),
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "beam"))]
 thread_local! {
     static PANIC_AFTER_DIRECT_SEND_PUBLICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "beam"))]
 pub(super) fn panic_after_next_direct_send_publication() {
     PANIC_AFTER_DIRECT_SEND_PUBLICATION.with(|armed| armed.set(true));
 }
