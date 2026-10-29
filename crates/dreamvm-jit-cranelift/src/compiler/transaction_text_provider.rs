@@ -293,6 +293,43 @@ mod tests {
     }
 
     #[test]
+    fn real_server_projection_terminal_is_verified() {
+        if !dreamvm_interp::TRANSACTION_ADVANCES_ADJACENT_PROJECTIONS {
+            return;
+        }
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/gen_server"))
+            .expect("pinned server fixture");
+        let module = dreamvm_ir::lower(&beam, &bifs).expect("server source lowers");
+        let function = module.functions.iter().find(|function| {
+            function.arity == 6 && module.atom(function.name).is_some_and(|name| name.as_str() == "decode_msg")
+        }).expect("real decode_msg/6");
+        let runtime = RuntimeIdentity {
+            otp_release: "test".to_owned(), runtime_profile: "test".to_owned(),
+            runtime_archives: BTreeMap::new(), features: BTreeSet::new(), capabilities: BTreeSet::new(),
+            helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+            bif_abi: crate::static_catalog::static_bif_abi_fingerprint(&bifs).expect("BIF ABI"),
+        };
+        let prepared = PreparedTransactionTextArtifactBuild::prepare(
+            &module, function, &bifs, runtime, u64::MAX,
+        ).expect("source and provider preparation");
+        let source = prepared.plan.sites().iter().enumerate().find_map(|(ordinal, _)| {
+            let terminal = prepared.plan.adjacent_tuple_projection_terminal(ordinal as u32)?;
+            (terminal - ordinal as u32 == 3).then_some(ordinal as u32)
+        }).expect("real three-field projection");
+        let mut object = baseline_object_module(prepared.key()).expect("baseline object");
+        let thunk = emit_transaction_operation_thunk(&mut object, "transaction_projection_test_thunk")
+            .expect("closed operation thunk");
+        let mut draft = lower_transaction_frontiers(&mut object, &prepared.plan, &prepared.costs, thunk)
+            .expect("source-bound transaction body");
+        draft.verify_calls(&prepared.plan, &prepared.costs).expect("original terminal proof");
+        draft.test_corrupt_projection_terminal(source);
+        assert!(draft.verify_calls(&prepared.plan, &prepared.costs).is_err(),
+            "a changed complete projection target must fail closed");
+    }
+
+    #[test]
     fn real_counter_emits_closed_transaction_and_seals_bytes() {
         let _ = dreamvm_bif_erlang::process::selected_process_bif_link_anchor();
         let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();

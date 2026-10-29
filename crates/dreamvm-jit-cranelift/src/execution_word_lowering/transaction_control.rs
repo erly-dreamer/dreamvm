@@ -403,6 +403,28 @@ impl TransactionFrontierDraft {
         *offset = (i32::from(*offset) + 8).into();
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_corrupt_projection_terminal(&mut self, source: u32) {
+        use cranelift_codegen::ir::{InstructionData, ValueDef};
+        let receipt = self.outcomes.iter().find(|receipt| receipt.source == source)
+            .expect("the projection source has an outcome");
+        let branch = *receipt.target_branches.last().expect("projection terminal branch");
+        let InstructionData::Brif { arg, .. } = self.context.func.dfg.insts[branch] else {
+            panic!("projection terminal uses a branch")
+        };
+        let ValueDef::Result(compare, _) = self.context.func.dfg.value_def(arg) else {
+            panic!("projection terminal is compared")
+        };
+        let target = self.context.func.dfg.inst_args(compare)[1];
+        let ValueDef::Result(constant, _) = self.context.func.dfg.value_def(target) else {
+            panic!("projection terminal has a constant")
+        };
+        let InstructionData::UnaryImm { imm, .. } = &mut self.context.func.dfg.insts[constant] else {
+            panic!("projection terminal is an immediate")
+        };
+        *imm = (imm.bits() + 1).into();
+    }
+
     /// Verify every emitted call is the exact direct edge to the local thunk.
     pub(crate) fn verify_calls(
         &self,
