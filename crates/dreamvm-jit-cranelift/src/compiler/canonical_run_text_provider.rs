@@ -208,6 +208,29 @@ mod tests {
         let InstructionData::Brif { blocks, .. } = &mut draft.context.func.dfg.insts[branch] else { panic!("child call must branch on return") };
         blocks.swap(0, 1);
         assert!(verify_completed_canonical_run(&draft.context.func, &prepared.verification_plan, &prepared.verification_sources, expected).is_none());
+        // A guard predicate must be read after the helper produces it.
+        let mut stale = lower_canonical_run(&mut object, &prepared.sources);
+        let tagged_offset = (core::mem::offset_of!(crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalRunPrefix, helpers)
+            + core::mem::offset_of!(crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalRunHelpers, tagged_tuple)) as i32;
+        let guard = stale.context.func.layout.blocks().flat_map(|block| stale.context.func.layout.block_insts(block))
+            .find(|&inst| {
+                let function = &stale.context.func;
+                if function.dfg.insts[inst].opcode() != Opcode::CallIndirect { return false; }
+                let Some(&callee) = function.dfg.inst_args(inst).first() else { return false; };
+                let ValueDef::Result(load, _) = function.dfg.value_def(callee) else { return false; };
+                matches!(function.dfg.insts[load], InstructionData::Load { offset, .. } if i32::from(offset) == tagged_offset)
+            }).expect("real tagged guard");
+        let block = stale.context.func.layout.inst_block(guard).expect("guard block");
+        let branch = stale.context.func.layout.last_inst(block).expect("guard result branch");
+        let InstructionData::Brif { blocks, .. } = &stale.context.func.dfg.insts[branch] else { panic!("guard result branch") };
+        let success = blocks[0].block(&stale.context.func.dfg.value_lists);
+        let predicate_offset = core::mem::offset_of!(crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalRunPrefix, predicate) as i32;
+        let predicate = stale.context.func.layout.block_insts(success).find(|&inst|
+            matches!(stale.context.func.dfg.insts[inst], InstructionData::Load { offset, .. } if i32::from(offset) == predicate_offset))
+            .expect("tagged predicate load");
+        stale.context.func.layout.remove_inst(predicate);
+        stale.context.func.layout.insert_inst(predicate, guard);
+        assert!(verify_completed_canonical_run(&stale.context.func, &prepared.verification_plan, &prepared.verification_sources, expected).is_none(), "predicate cannot precede its helper");
         let emitted = prepared.emit(4 * 1024 * 1024).expect("inspected linked-call object");
         assert!(emitted.proof.matches(&emitted.artifact));
     }
@@ -379,6 +402,30 @@ mod tests {
         let cranelift_codegen::ir::InstructionData::Store { offset, .. } = &mut draft.context.func.dfg.insts[result_store] else { unreachable!() };
         *offset = (result_offset + 8).into();
         assert!(verify_completed_canonical_run(&draft.context.func, &prepared.verification_plan, &prepared.verification_sources, expected).is_none());
+        // A valid exchange address is insufficient if loaded before prepare.
+        let mut stale = lower_canonical_run(&mut object, &prepared.sources);
+        let helper_offset = (core::mem::offset_of!(crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalRunPrefix, helpers)
+            + core::mem::offset_of!(crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalRunHelpers, scalar_prepare)) as i32;
+        let prepare = stale.context.func.layout.blocks().flat_map(|block| stale.context.func.layout.block_insts(block))
+            .find(|&inst| {
+                use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
+                let function = &stale.context.func;
+                if function.dfg.insts[inst].opcode() != Opcode::CallIndirect { return false; }
+                let Some(&callee) = function.dfg.inst_args(inst).first() else { return false; };
+                let ValueDef::Result(load, _) = function.dfg.value_def(callee) else { return false; };
+                matches!(function.dfg.insts[load], InstructionData::Load { offset, .. } if i32::from(offset) == helper_offset)
+            }).expect("real scalar prepare");
+        let block = stale.context.func.layout.inst_block(prepare).expect("prepare block");
+        let branch = stale.context.func.layout.last_inst(block).expect("prepare branch");
+        let cranelift_codegen::ir::InstructionData::Brif { blocks, .. } = &stale.context.func.dfg.insts[branch] else { panic!("prepare guard") };
+        let calculate = blocks[0].block(&stale.context.func.dfg.value_lists);
+        let input_offset = core::mem::offset_of!(crate::execution_word_lowering::canonical_run_entry_adapter::CanonicalRunPrefix, scalar_inputs) as i32;
+        let input = stale.context.func.layout.block_insts(calculate).find(|&inst|
+            matches!(stale.context.func.dfg.insts[inst], cranelift_codegen::ir::InstructionData::Load { offset, .. } if i32::from(offset) == input_offset))
+            .expect("prepared scalar input");
+        stale.context.func.layout.remove_inst(input);
+        stale.context.func.layout.insert_inst(input, prepare);
+        assert!(verify_completed_canonical_run(&stale.context.func, &prepared.verification_plan, &prepared.verification_sources, expected).is_none(), "scalar input cannot precede preparation");
         let emitted = prepared.emit(1024 * 1024).expect("inspected object");
         assert_eq!(emitted.artifact.manifest().definitions().len(), 1);
         emitted.artifact.manifest().validate_object(emitted.artifact.object()).expect("object matches manifest");

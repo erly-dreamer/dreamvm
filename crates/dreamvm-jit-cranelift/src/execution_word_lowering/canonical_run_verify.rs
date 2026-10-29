@@ -335,6 +335,7 @@ pub(crate) fn audit_helper_outcomes(function: &Function, sources: &[CanonicalRun
             let InstructionData::IntCompare { opcode: Opcode::Icmp, cond: IntCC::NotEqual, args } = function.dfg.insts[compare_inst] else { return false; };
             if constant(function, args[1]) != Some(0)
                 || !load_from(function, args[0], run, offset_of!(CanonicalRunPrefix, predicate))
+                || definition(function, args[0]).and_then(|inst| function.layout.inst_block(inst)) != Some(success)
                 || !source.successor.is_some_and(|next| starts_source(function, blocks[0].block(&function.dfg.value_lists), run, next))
                 || !source.failure.is_some_and(|next| starts_source(function, blocks[1].block(&function.dfg.value_lists), run, next)) { return false; }
         } else if matches!(source.operation, CanonicalRunOperation::SelectVal { .. }) {
@@ -346,6 +347,7 @@ pub(crate) fn audit_helper_outcomes(function: &Function, sources: &[CanonicalRun
                 let InstructionData::IntCompare { opcode: Opcode::Icmp, cond: IntCC::Equal, args } = function.dfg.insts[cmp] else { return false; };
                 if constant(function, args[1]) != Some(u64::from(case))
                     || !load_from(function, args[0], run, offset_of!(CanonicalRunPrefix, predicate))
+                    || definition(function, args[0]).and_then(|inst| function.layout.inst_block(inst)) != Some(success)
                     || !starts_source(function, blocks[0].block(&function.dfg.value_lists), run, target) { return false; }
                 current = blocks[1].block(&function.dfg.value_lists);
                 let mut predecessors = cfg.pred_iter(current);
@@ -443,9 +445,15 @@ pub(crate) fn audit_scalar_flow(function: &Function, sources: &[CanonicalRunSour
             ScalarOp::Divide | ScalarOp::Remainder => return false,
         };
         let Some([left, right]) = binary(function, value, opcode) else { return false; };
+        let Some(arithmetic) = definition(function, value) else { return false; };
         if !load_from(function, left, run, offset_of!(CanonicalRunPrefix, scalar_inputs))
             || !load_from(function, right, run, offset_of!(CanonicalRunPrefix, scalar_inputs) + 8)
-            || definition(function, value).and_then(|inst| function.layout.inst_block(inst)) != Some(calculate) { return false; }
+            || function.layout.inst_block(arithmetic) != Some(calculate) { return false; }
+        for operand in [left, right] {
+            let Some(load) = definition(function, operand) else { return false; };
+            if function.layout.inst_block(load) != Some(calculate)
+                || !function.layout.block_insts(calculate).take_while(|&inst| inst != arithmetic).any(|inst| inst == load) { return false; }
+        }
         let (range, wide) = if operator == ScalarOp::Multiply {
             let Some([range, wide]) = binary(function, fits, Opcode::Band) else { return false; };
             (range, Some(wide))
