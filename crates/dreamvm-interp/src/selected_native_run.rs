@@ -604,6 +604,15 @@ impl<'scope, 'dispatch, 'ctx, 'heap> NativeCanonicalRunScope<'scope, 'dispatch, 
         }
     }
 
+    /// Check the actual current callable without retaining its owner.
+    #[doc(hidden)]
+    pub fn matches_current_callable(&mut self, predicate: impl FnOnce(&CallableGenerationLease) -> bool) -> bool {
+        self.with_dispatcher(|dispatcher| match &dispatcher.cur_module.owner().record.kind {
+            ExecutionModuleOwnerKind::Callable(callable) => predicate(callable),
+            _ => false,
+        }).unwrap_or(false)
+    }
+
     /// Retain an unwind until the original lender and run have ended.
     ///
     /// # Errors

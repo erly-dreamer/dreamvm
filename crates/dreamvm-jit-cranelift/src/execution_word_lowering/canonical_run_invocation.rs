@@ -368,3 +368,79 @@ pub(super) extern "C" fn fun_call_prepare(run: *mut CanonicalRunPrefix, code: *c
     let Some(fun) = register(fun) else { return Outcome::ProtocolError as u32 };
     with_leaf(run, code, source, |context, receipt, _run| context.scope.call_fun(receipt, fun, arity))
 }
+
+pub(crate) struct CanonicalRunInvocationResult {
+    pub(crate) status: u32,
+    pub(crate) output: Option<dreamvm_interp::NativeCanonicalRunOutput>,
+    pub(crate) panic: Option<Box<dyn core::any::Any + Send>>,
+}
+
+/// Invoke one closed object while the caller retains its finalized code slots.
+pub(crate) fn invoke_canonical_run<'invoke, 'scope, 'dispatch, 'ctx, 'heap>(
+    service: &'invoke crate::native_code_service::NativeCodeService,
+    slots: &'invoke mut crate::native_code_service::CanonicalCodeSlots,
+    scope: NativeCanonicalRunScope<'scope, 'dispatch, 'ctx, 'heap>,
+    initial: super::canonical_run_entry_adapter::CanonicalTargetView,
+    source_ip: u32,
+    expected_epoch: u64,
+) -> Option<CanonicalRunInvocationResult> {
+    use super::canonical_run_entry_adapter::CanonicalRunHelpers;
+    use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, AbiVersion};
+    let mut context = CanonicalRunContext {
+        scope, service, slots, active_slot: 0,
+        waiting: [None; crate::native_code_service::CanonicalCodeSlots::CAPACITY], depth: 0,
+    };
+    let (trace, expected_trace, debugger) = context.scope.trace_observations()?;
+    let (reductions, steps, preemptible, pressure, cap) = context.scope.slot_observations()?;
+    if trace.is_null() || debugger.is_null() || initial.entry.is_null() || initial.code.is_null() {
+        return None;
+    }
+    let epoch = context.scope.code_epoch() as *const _;
+    let expected_code = AbiHeader::new(AbiKind::CODE_CTX, AbiVersion::new(3, 6), AbiLayout::of::<CanonicalCodePrefix>());
+    // SAFETY: The slot box is finalized before entry and owns this exact code
+    // prefix and its bound text for the complete lexical invocation.
+    if unsafe { (*initial.code).header } != expected_code { return None; }
+    let mut run = CanonicalRunPrefix {
+        header: AbiHeader::new(AbiKind::RUNTIME_CTX, AbiVersion::new(3, 6), AbiLayout::of::<CanonicalRunPrefix>()),
+        scope: (&mut context as *mut CanonicalRunContext<'_, '_, '_, '_, '_>).cast(),
+        active_code: initial.code,
+        helpers: CanonicalRunHelpers {
+            label, line, tagged_tuple, is_eq_exact, loop_rec, loop_rec_end, remove_message, wait, send,
+            allocate, allocate_heap, deallocate, init_yregs, move_value, swap,
+            get_tuple_element: tuple_element, get_list, put_list, select_val,
+            try_begin, try_end, test_heap, put_tuple, scalar_prepare, scalar_publish,
+            local_call_prepare, local_tail_prepare, external_call_prepare, fun_call_prepare, return_restore,
+        },
+        code_epoch: epoch, trace_generation: trace, debugger_attached: debugger,
+        expected_epoch, expected_trace_generation: expected_trace,
+        scalar_inputs: [0; 2], scalar_result: 0, predicate: 0,
+        source_ordinal: initial.ordinal, source_ip, paid_phase: 0, reductions,
+        instruction_steps: steps, preemptible: u32::from(preemptible),
+        allocation_pressure: u32::from(pressure), step_cap: cap,
+        target: initial,
+    };
+    // SAFETY: The qualified entry and its code prefix come from one retained
+    // generation-bound inspected object. Its completed verifier establishes the
+    // entry signature and every helper/control transfer for this live prefix.
+    let mut status = unsafe {
+        let entry: unsafe extern "C" fn(*mut CanonicalRunPrefix, *const CanonicalCodePrefix, u32) -> u32 =
+            core::mem::transmute(initial.entry);
+        entry(&mut run, initial.code, initial.ordinal)
+    };
+    if matches!(Outcome::from_wire(status), Some(Outcome::BeforeSource | Outcome::Interrupt | Outcome::Yield)) {
+        let receipt = NativeCanonicalRunReceipt {
+            source_ordinal: run.source_ordinal, source_ip: run.source_ip,
+            paid_phase: run.paid_phase, reductions: run.reductions,
+            instruction_steps: run.instruction_steps,
+        };
+        let valid = context.slots.matches_source(context.active_slot, receipt.source_ordinal, receipt.source_ip)
+            && context.slots.target(context.active_slot, receipt.source_ordinal).is_some_and(|target| target.code == run.active_code)
+            && context.slots.binding(context.active_slot).is_some_and(|binding| {
+                context.scope.matches_current_callable(|callable| binding.matches_activation(callable))
+            })
+            && context.scope.publish_before_source(receipt);
+        if !valid { status = Outcome::ProtocolError as u32; }
+    }
+    let (output, panic) = context.scope.into_output();
+    Some(CanonicalRunInvocationResult { status, output, panic })
+}

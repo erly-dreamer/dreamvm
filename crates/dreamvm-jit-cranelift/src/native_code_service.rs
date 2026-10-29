@@ -818,6 +818,13 @@ impl CanonicalCodeSlots {
         self.slots.get(index)?.binding.as_ref()
     }
 
+    pub(crate) fn matches_source(&self, index: usize, ordinal: u32, ip: u32) -> bool {
+        self.binding(index).and_then(|binding| binding.binding.artifact.as_ref())
+            .and_then(|artifact| artifact.canonical_run_packet())
+            .and_then(|(plan, _)| plan.sites().get(ordinal as usize))
+            .is_some_and(|site| site.source.offset.index() == ip as usize)
+    }
+
     pub(crate) fn continuation(&self, index: usize, call_ordinal: u32) -> Option<(u32, usize)> {
         let artifact = self.binding(index)?.binding.artifact.as_ref()?;
         let (plan, sources) = artifact.canonical_run_packet()?;
