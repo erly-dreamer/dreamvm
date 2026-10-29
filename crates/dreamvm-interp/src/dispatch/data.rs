@@ -631,6 +631,18 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         Ok(DispatchStep::Continue)
     }
 
+    /// Clear original Y slots without changing the frame watermark.
+    pub(crate) fn clear_y_registers(&mut self, registers: impl IntoIterator<Item = u16>) {
+        let top = self.process.y_top;
+        let nil = self.process.nil_value();
+        for register in registers {
+            let index = usize::from(register);
+            if index < top {
+                self.process.y_stack[top - 1 - index] = nil;
+            }
+        }
+    }
+
     /// init_yregs {regs} -- zero the listed Y-register slots
     /// Opcode helper for [`Instruction::InitYregs`].
     pub(crate) fn op_init_yregs(
@@ -639,15 +651,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        let y_top = self.process.y_top;
-        let nil = self.process.nil_value();
-        for &idx in regs {
-            let idx = idx as usize;
-            if idx < y_top {
-                self.process.y_stack[y_top - 1 - idx] = nil;
-            }
-            // Out-of-range: ignore; the slot was never allocated.
-        }
+        self.clear_y_registers(regs.iter().copied());
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }

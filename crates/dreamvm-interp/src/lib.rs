@@ -12317,12 +12317,15 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         {
             self.with_canonical_dispatch(ip, fcalls, |s| s.op_marker(module))
         } else {
-            module
-                .activated_module()
-                .record_function_coverage_at_entry_ip(*ip);
+            Self::record_label_coverage(module, *ip);
             *ip += 1;
             Ok(())
         }
+    }
+
+    /// Record the exact original function-entry coverage marker.
+    fn record_label_coverage(module: &ExecutionModuleDispatchBorrow, ip: usize) {
+        module.activated_module().record_function_coverage_at_entry_ip(ip);
     }
 
     /// Dispatch a single instruction, returning the step outcome.

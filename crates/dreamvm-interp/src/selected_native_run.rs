@@ -290,15 +290,45 @@ impl NativeCanonicalRunScope<'_, '_, '_, '_> {
         -> dreamvm_native_code::CanonicalRunOutcome
     {
         self.zero_cost_leaf(receipt, |dispatcher| {
-            let top = dispatcher.process.y_top;
-            let nil = dispatcher.process.nil_value();
-            for index in 0..u64::BITS {
-                if mask & (1u64 << index) != 0 && (index as usize) < top {
-                    dispatcher.process.y_stack[top - 1 - index as usize] = nil;
-                }
-            }
+            let mut remaining = mask;
+            dispatcher.clear_y_registers(std::iter::from_fn(|| {
+                if remaining == 0 { return None; }
+                let index = remaining.trailing_zeros() as u16;
+                remaining &= remaining - 1;
+                Some(index)
+            }));
             dispatcher.process.ip += 1;
             Ok(())
         })
     }
+    /// Execute a coverage-qualified original label marker.
+    #[doc(hidden)]
+    pub fn label(&mut self, receipt: &mut NativeCanonicalRunReceipt)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        use dreamvm_native_code::CanonicalRunOutcome as Outcome;
+        if self.with_dispatcher(|dispatcher| dispatcher.debugger_entry_pending()).unwrap_or(true) {
+            return Outcome::BeforeSource;
+        }
+        self.zero_cost_leaf(receipt, |dispatcher| {
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            Dispatcher::record_label_coverage(&owner, dispatcher.process.ip);
+            dispatcher.process.ip += 1;
+            Ok(())
+        })
+    }
+
+    /// Execute a coverage-qualified original line marker.
+    #[doc(hidden)]
+    pub fn line(&mut self, receipt: &mut NativeCanonicalRunReceipt)
+        -> dreamvm_native_code::CanonicalRunOutcome
+    {
+        self.zero_cost_leaf(receipt, |dispatcher| {
+            let owner = dispatcher.cur_module.owner().dispatch_borrow();
+            Dispatcher::record_line_coverage(&owner, dispatcher.process.ip);
+            dispatcher.process.ip += 1;
+            Ok(())
+        })
+    }
+
 }

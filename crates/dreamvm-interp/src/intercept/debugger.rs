@@ -198,10 +198,15 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         module: &ExecutionModuleDispatchBorrow,
         ip: &mut usize,
     ) -> Result<(), DispatchStop> {
-        module.activated_module().record_line_coverage_at_ip(*ip);
+        Self::record_line_coverage(module, *ip);
 
         *ip += 1;
         Ok(())
+    }
+
+    /// Record the exact original line coverage marker.
+    pub(crate) fn record_line_coverage(module: &ExecutionModuleDispatchBorrow, ip: usize) {
+        module.activated_module().record_line_coverage_at_ip(ip);
     }
 
     /// Resolve a module atom to its currently-loaded code, for the debugger.
