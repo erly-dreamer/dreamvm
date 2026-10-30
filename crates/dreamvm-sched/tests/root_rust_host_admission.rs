@@ -308,6 +308,9 @@ fn rust_host_limits_follow_sibling_updates_and_local_constraint() {
     let sender = owner.vm_identity_domain().mint_pid(1000, 0).unwrap();
     sibling.set_max_signal_queue_len(2).unwrap();
     let host = admit(&mut owner, PendingWorkLimits::new());
+    owner
+        .test_with_resident_mut_preserving_membership(&host, |_| ())
+        .expect("claim the host's resident home");
     owner.drive_rust_hosts_for_bench();
     sibling.set_max_signal_queue_len(0).unwrap();
     owner

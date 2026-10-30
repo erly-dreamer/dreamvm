@@ -18688,9 +18688,25 @@ mod immediate_service_wake_tests {
                     on_init_ack: None,
                     on_pre_ack_fault: None,
                 },
-                |_fiber| dreamvm_fiber::selected_normal_completion(),
+                |fiber| {
+                    let _ = fiber.recv::<u64>();
+                    dreamvm_fiber::selected_normal_completion()
+                },
             )
             .expect("allocate the Fiber body")
+        }
+
+        fn park(scheduler: &mut Scheduler, pid: &DreamPid) {
+            for _ in 0..32 {
+                if scheduler.kernel.with_resident(pid, |process| {
+                    matches!(process.fiber_park(), Some(FiberPark::RecvAny { .. }))
+                }) == Some(true)
+                {
+                    return;
+                }
+                let _ = scheduler.run_one();
+            }
+            panic!("the Fiber body must park at its receive");
         }
 
         let mut scheduler = scheduler();
@@ -18699,9 +18715,11 @@ mod immediate_service_wake_tests {
         let sender = scheduler.kernel.resident_pid(&sender).unwrap();
         sibling.set_max_signal_queue_len(2).unwrap();
         let fiber = crate::fiber::spawn_fiber(&mut scheduler, body());
+        park(&mut scheduler, &fiber);
         scheduler
             .kernel
             .with_resident_mut(&fiber, |process| {
+                assert!(process.flags.is_fiber);
                 process.push_signal(dreamvm_process::Signal::link(sender.clone()));
             })
             .expect("fiber remains resident");
@@ -18730,6 +18748,7 @@ mod immediate_service_wake_tests {
                 ..SpawnOpts::default()
             },
         );
+        park(&mut scheduler, &local);
         scheduler
             .kernel
             .with_resident_mut(&local, |process| {
