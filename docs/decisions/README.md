@@ -73,6 +73,7 @@ keeps the current direction clear while preserving useful prior reasoning.
 - [0062: Run native code in the slot, on a process-owned stack, through link cells and helpers](0062-native-stack-links-and-helpers.md) (proposed; selects one native stack and in-slot link architecture for review)
 - [0063: Bound data operations the OTP way](0063-bounded-data-operations.md) (proposed; specifies the next bounded data-operation ownership cut)
 - [0064: Continue qualified pure BIF forwarding in the integer body](0064-repeated-pure-bif-forwarding.md) (accepted; one reader-bound continuation under the selected integer layout, with canonical host fallback)
+- [0065: Evaluate scalar binary matches within the integer body](0065-scoped-scalar-binary-match-helper.md) (accepted for a bounded default-off experiment only; amends 0009 and 0053, with no production selection)
 
 ## How to add an ADR
 
