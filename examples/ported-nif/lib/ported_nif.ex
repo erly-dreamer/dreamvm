@@ -630,7 +630,7 @@ defmodule PortedNif do
     report =
       {
         {source == :erlang.list_to_binary(Enum.to_list(0..191)), byte_size(source),
-         :binary.referenced_byte_size(source) > 0},
+         Enum.map([source, field, interior, static, empty], &:binary.referenced_byte_size/1)},
         {field, interior, static, empty},
         Enum.map([field, interior, static, empty], &Native.resource_read_owned/1),
         {
@@ -645,6 +645,10 @@ defmodule PortedNif do
           capture_error(fn -> Native.resource_read_owned(copied) end),
           capture_error(fn -> Native.resource_read_owned(etf) end)
         },
+        Enum.map(
+          [copied_bytes, retained_bytes, nested_large, nested_small, copied, etf],
+          &:binary.referenced_byte_size/1
+        ),
         {
           sent,
           Native.resource_read_owned(source),
@@ -662,11 +666,12 @@ defmodule PortedNif do
       }
 
     {
-      {true, 192, true},
+      {true, 192, [88, 88, 88, 88, 88]},
       {<<1, 2>>, ^expected_interior, "static", <<>>},
       [81, 81, 81, 81],
       {{:error, :badarg}, 81, {:error, :badarg}, 81, 81, {:error, :badarg}},
       {{:error, :badarg}, {:error, :badarg}},
+      [64, 88, 88, 64, 192, 192],
       {81, 81, 81, 82, 82},
       {true, true, true, true},
       {:error, :nif_panicked}
@@ -725,7 +730,8 @@ defmodule PortedNif do
         {true, true, true, true, true},
         {41, 41, 41, 41, 41},
         {true, true, true},
-        {true, 41}
+        {true, 41},
+        true
       },
       {true, true, false},
       {false, false, false},
@@ -770,7 +776,12 @@ defmodule PortedNif do
         Map.fetch!(keyed, textual) == 41
       }
 
-    {identity, recovery, hashing, resource_magic_env_send_report(resource)}
+    recovered_sizes =
+      Enum.all?([clone, ordinary, local, textual], fn recovered ->
+        recovered |> Native.resource_binary() |> :binary.referenced_byte_size() == 88
+      end)
+
+    {identity, recovery, hashing, resource_magic_env_send_report(resource), recovered_sizes}
   end
 
   defp resource_magic_env_send_report(resource) do
@@ -983,9 +994,9 @@ defmodule PortedNif do
     outcome = {initial, down, report, holder_down, closed}
 
     {
-      {{15, 0, true}, true, 120, true},
+      {{15, 0, true}, true, 120, true, true},
       {true, true, 15, 1, true, true},
-      {{15, 1, false}, {true, true, false}, {15, 1, false}},
+      {{15, 1, false}, {true, true, false}, {15, 1, false}, true},
       true,
       {15, 1, true}
     } = outcome
@@ -1002,6 +1013,7 @@ defmodule PortedNif do
       end)
 
     {binary, initial} = open_watched_buffer(caller, target)
+    original_size = :binary.referenced_byte_size(binary)
 
     send(caller, {:watched_buffer_ready, self(), target, initial})
 
@@ -1035,7 +1047,9 @@ defmodule PortedNif do
     report = {
       after_down,
       {watched, cancelled, cancelled_again},
-      Native.watched_buffer_snapshot(binary)
+      Native.watched_buffer_snapshot(binary),
+      watched_buffer_size_matches?(binary) and
+        :binary.referenced_byte_size(binary) == original_size
     }
 
     send(caller, {:watched_buffer_report, self(), report})
@@ -1043,7 +1057,11 @@ defmodule PortedNif do
 
   defp open_watched_buffer(receiver, target) do
     payload = :binary.copy("watched-buffer:", 8)
-    resource = Native.watched_buffer_open(receiver, target, 10, payload)
+    resource = Native.watched_buffer_unwatched(receiver, 10, payload)
+    {10, 0, false} = Native.watched_buffer_snapshot(resource)
+    unwatched_binary = Native.watched_buffer_bytes(resource)
+    unwatched_size_ok = watched_buffer_size_matches?(unwatched_binary)
+    true = Native.watched_buffer_watch(resource, target)
     15 = Native.watched_buffer_add(resource, 5)
     binary = Native.watched_buffer_bytes(resource)
 
@@ -1053,9 +1071,23 @@ defmodule PortedNif do
         Native.watched_buffer_snapshot(binary),
         binary == payload,
         byte_size(binary),
-        :binary.referenced_byte_size(binary) > 0
+        watched_buffer_size_matches?(binary),
+        unwatched_size_ok and
+          :binary.referenced_byte_size(unwatched_binary) == :binary.referenced_byte_size(binary)
       }
     }
+  end
+
+  defp watched_buffer_size_matches?(binary) do
+    {userdata, alignment, trailer} = Native.watched_buffer_allocation_geometry()
+    size = :binary.referenced_byte_size(binary)
+
+    if alignment == 0 do
+      size > 40 + userdata
+    else
+      rounded = div(userdata + alignment - 1, alignment) * alignment
+      size == 40 + rounded + trailer
+    end
   end
 
   @doc false

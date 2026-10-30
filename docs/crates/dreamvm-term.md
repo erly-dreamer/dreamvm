@@ -383,7 +383,10 @@ Unaligned windows and partial-byte padding normalize correctly. Borrowed and
 owned projections preserve the exact bit extent and backing lifetime. A
 retained range reports its complete original allocation charge, including
 bytes outside the visible slice; inline bitstrings report complete bytes.
-Imported backing retains the producer's allocation origin.
+Imported backing retains the producer's allocation origin. Native resource
+leases use their allocation's original semantic size for referenced size,
+binary observations, and policy credit. Their selected window remains the
+physical storage accounting input.
 
 Fresh host windows through 64 bytes follow the existing inline copy rule;
 larger windows retain their full backing extent. Captured source values may

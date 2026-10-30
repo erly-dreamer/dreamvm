@@ -2319,12 +2319,14 @@ dependencies = [
  "dreamvm-trace",
  "erly-symbols",
  "inventory",
+ "libc",
  "loom",
  "num-bigint",
  "rustix",
  "smallvec",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

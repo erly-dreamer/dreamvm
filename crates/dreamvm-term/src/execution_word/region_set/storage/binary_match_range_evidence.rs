@@ -31,6 +31,10 @@ struct TestNativeAllocation {
 }
 
 impl crate::NativeResourceAllocationManifest for TestNativeAllocation {
+    fn orig_size_bytes(&self) -> usize {
+        88
+    }
+
     fn reference(&self) -> &Ref {
         &self.reference
     }
@@ -345,6 +349,29 @@ fn nested_unaligned_match_ranges_keep_one_existing_native_root_until_final_drop(
             .unwrap()
             .bytes
     });
+    let binary_owner =
+        BinaryOwnerLease::try_from_storage(BinaryStorage::native_resource(lease.clone()))
+            .ok()
+            .unwrap();
+    assert_eq!(binary_owner.retained_byte_charge(), 1_024);
+    assert_eq!(binary_owner.referenced_byte_size(), 88);
+    assert_eq!(binary_owner.refc_info().size, 88);
+    let repacked = binary_owner
+        .try_repacked_retaining_root(vec![0xa5; 65])
+        .ok()
+        .unwrap();
+    assert_eq!(repacked.retained_byte_charge(), 1_024);
+    assert_eq!(repacked.referenced_byte_size(), 88);
+    assert_eq!(repacked.refc_info().size, 88);
+    drop(repacked);
+    let descriptor = ResidentBinaryLeaseDescriptor::from_validated_owner(
+        BinaryLeaseGeneration::Young,
+        binary_owner,
+    );
+    assert_eq!(descriptor.retained_words(), 128);
+    assert_eq!(descriptor.policy_charge_words(), 11);
+    assert_eq!(descriptor.policy_credited_words, 11);
+    drop(descriptor);
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let source = install_native_binary(&domain, &mut owner, lease);
     let original = binary_snapshot(&owner, source.exported_root);
@@ -373,7 +400,7 @@ fn nested_unaligned_match_ranges_keep_one_existing_native_root_until_final_drop(
     let first_root = collected.roots[0];
     assert_eq!(binary_snapshot(&owner, first_root), first_snapshot);
 
-    let second = install_range(&domain, &mut owner, first_root, 128, 3, 520);
+    let second = install_range(&domain, &mut owner, first_root, 11, 3, 520);
     let second_snapshot = binary_snapshot(&owner, second.exported_root);
     assert_eq!(second_snapshot.backing_bit_start, Some(8));
     assert_eq!(second_snapshot.accessible_bytes, Some(1_024));

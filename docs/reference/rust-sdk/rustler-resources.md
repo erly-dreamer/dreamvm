@@ -163,12 +163,13 @@ bytes and releases the owner deliberately. Portable ETF encoding,
 distribution, and decoding also preserve the byte value but not the local Rust
 resource identity.
 
-`binary:referenced_byte_size/1` reveals retained storage, not a portable
-resource-allocation size. ERTS reports its internal resource allocation, which
-can be smaller than the selected window when that window points to separate
-storage. DREAM reports the selected resource-owned window. Use the value only
-to decide whether to copy a long-lived view, not to compare allocator layouts
-between runtimes.
+`binary:referenced_byte_size/1` reports the original resource allocation size
+for every retained window, including static and empty selectors. The value
+includes the typed resource request and the runtime's resource overhead.
+Separately allocated contents, such as a `Vec` buffer, are not included.
+Rust userdata layout can differ between DREAM and stock Rustler, so the result
+is not a portable allocator-layout comparison between runtimes. Use it to
+decide whether to copy a long-lived view.
 
 ## Move long work to a dirty scheduler
 

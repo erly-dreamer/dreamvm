@@ -84,6 +84,10 @@ impl NativeResourceAllocationManifest for ArrivalRetirementAllocation {
         &self.reference
     }
 
+    fn orig_size_bytes(&self) -> usize {
+        self.bytes.len()
+    }
+
     fn value_type_id(&self) -> TypeId {
         TypeId::of::<Self>()
     }

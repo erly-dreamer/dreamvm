@@ -511,6 +511,10 @@ struct PanickingNativeAllocation {
 }
 
 impl crate::NativeResourceAllocationManifest for PanickingNativeAllocation {
+    fn orig_size_bytes(&self) -> usize {
+        self.bytes.len()
+    }
+
     fn reference(&self) -> &Ref {
         &self.reference
     }
@@ -532,6 +536,10 @@ impl Drop for PanickingNativeAllocation {
 }
 
 impl crate::NativeResourceAllocationManifest for TestNativeAllocation {
+    fn orig_size_bytes(&self) -> usize {
+        self.bytes.len()
+    }
+
     fn reference(&self) -> &Ref {
         &self.reference
     }

@@ -300,7 +300,7 @@ impl RetainedBinaryRoot {
             },
             Self::NativeResource(lease) => BinaryRefcInfo {
                 id: lease.binary_lease_id(),
-                size: lease.retained_byte_size(),
+                size: lease.allocation().orig_size_bytes(),
                 // `lease` owns one count on behalf of the retained storage.
                 // Account for every storage owner without double-counting it.
                 refcount: lease
@@ -420,7 +420,7 @@ impl RetainedBinaryStorage {
         match self {
             Self::NativeResource(lease) => BinaryRefcInfo {
                 id: lease.binary_lease_id(),
-                size: lease.retained_byte_size(),
+                size: lease.allocation().orig_size_bytes(),
                 // `lease` owns one count on behalf of retained storage. Add
                 // the storage's term owners without counting that edge twice.
                 refcount: lease
@@ -947,6 +947,14 @@ impl BinaryOwnerLease {
             BinaryOwnerLeaseStorage::Repacked(bytes) => bytes.header.header.native_resource_lease(),
             BinaryOwnerLeaseStorage::Prepared(_) | BinaryOwnerLeaseStorage::IovecCopied(_) => None,
         }
+    }
+
+    /// Semantic retained size, distinct from selected physical storage.
+    pub(crate) fn referenced_byte_size(&self) -> usize {
+        self.native_resource_lease()
+            .map_or(self.retained_byte_charge, |lease| {
+                lease.allocation().orig_size_bytes()
+            })
     }
 
     /// Observe the immutable allocation retained by this lease.

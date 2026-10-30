@@ -2426,12 +2426,7 @@ impl RegionSetOwner {
             let binary_generation_changed = match (record, binary_generation) {
                 (ColdRecord::BinaryLease(record), Some(generation)) => {
                     record.generation != generation
-                        || record.policy_credited_words
-                            != if record.borrowed_immutable {
-                                0
-                            } else {
-                                record.retained_words()
-                            }
+                        || record.policy_credited_words != record.policy_charge_words()
                 }
                 (_, None) => false,
                 _ => unreachable!("binary generation updates retain a binary-bearing record"),
@@ -6207,7 +6202,7 @@ impl B5CollectionPlan {
                 .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
             fold_binary_lease_charge(
                 BinaryLeaseGeneration::Old,
-                lease.retained_byte_charge() / BEAM_WORD_BYTES,
+                lease.referenced_byte_size() / BEAM_WORD_BYTES,
                 1,
                 &mut release.binary_vheap,
             )?;

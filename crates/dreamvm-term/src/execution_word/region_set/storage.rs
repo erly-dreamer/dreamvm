@@ -863,7 +863,7 @@ struct ResidentBinaryLeaseDescriptor {
 
 impl ResidentBinaryLeaseDescriptor {
     fn from_validated_owner(generation: BinaryLeaseGeneration, owner: BinaryOwnerLease) -> Self {
-        let policy_credited_words = owner.retained_byte_charge() / BEAM_WORD_BYTES;
+        let policy_credited_words = owner.referenced_byte_size() / BEAM_WORD_BYTES;
         Self {
             owner,
             policy_credited_words,
@@ -877,7 +877,7 @@ impl ResidentBinaryLeaseDescriptor {
 
     fn try_active_writable(capacity: usize) -> Result<Self, ()> {
         let owner = BinaryOwnerLease::try_active_writable(capacity)?;
-        let policy_credited_words = owner.retained_byte_charge() / BEAM_WORD_BYTES;
+        let policy_credited_words = owner.referenced_byte_size() / BEAM_WORD_BYTES;
         Ok(Self {
             owner,
             policy_credited_words,
@@ -891,7 +891,7 @@ impl ResidentBinaryLeaseDescriptor {
 
     fn from_seeded_active_writable(owner: BinaryOwnerLease) -> Result<Self, ()> {
         owner.validate_active_writable().map_err(|_| ())?;
-        let policy_credited_words = owner.retained_byte_charge() / BEAM_WORD_BYTES;
+        let policy_credited_words = owner.referenced_byte_size() / BEAM_WORD_BYTES;
         Ok(Self {
             owner,
             policy_credited_words,
@@ -916,7 +916,7 @@ impl ResidentBinaryLeaseDescriptor {
                 });
             }
         };
-        let policy_credited_words = owner.retained_byte_charge() / BEAM_WORD_BYTES;
+        let policy_credited_words = owner.referenced_byte_size() / BEAM_WORD_BYTES;
         Ok(Self {
             owner,
             policy_credited_words,
@@ -966,7 +966,7 @@ impl ResidentBinaryLeaseDescriptor {
         if self.borrowed_immutable || self.purpose == BinaryLeasePurpose::TemporaryInline {
             0
         } else {
-            self.retained_words()
+            self.owner.referenced_byte_size() / BEAM_WORD_BYTES
         }
     }
 

@@ -341,6 +341,29 @@ fn resource_destructor_new(receiver: LocalPid) -> rustler::ResourceArc<Destructo
 }
 
 #[rustler::nif]
+fn watched_buffer_unwatched<'a>(
+    receiver: LocalPid,
+    initial: i64,
+    bytes: Binary<'a>,
+) -> rustler::ResourceArc<WatchedBuffer> {
+    new_watched_buffer(receiver, initial, bytes)
+}
+
+fn new_watched_buffer(
+    receiver: LocalPid,
+    initial: i64,
+    bytes: Binary<'_>,
+) -> rustler::ResourceArc<WatchedBuffer> {
+    rustler::ResourceArc::new(WatchedBuffer {
+        value: AtomicI64::new(initial),
+        bytes: bytes.as_slice().into(),
+        receiver,
+        active: Mutex::new(None),
+        down_count: AtomicUsize::new(0),
+    })
+}
+
+#[rustler::nif]
 fn watched_buffer_open<'a>(
     env: rustler::Env<'a>,
     receiver: LocalPid,
@@ -348,13 +371,7 @@ fn watched_buffer_open<'a>(
     initial: i64,
     bytes: Binary<'a>,
 ) -> rustler::NifResult<rustler::ResourceArc<WatchedBuffer>> {
-    let resource = rustler::ResourceArc::new(WatchedBuffer {
-        value: AtomicI64::new(initial),
-        bytes: bytes.as_slice().into(),
-        receiver,
-        active: Mutex::new(None),
-        down_count: AtomicUsize::new(0),
-    });
+    let resource = new_watched_buffer(receiver, initial, bytes);
     let mut active = resource.active.lock().expect("watched-buffer monitor");
     let monitor = env
         .monitor(&resource, &target)
@@ -380,6 +397,25 @@ fn watched_buffer_snapshot(resource: &WatchedBuffer) -> (i64, usize, bool) {
             .expect("watched-buffer monitor")
             .is_some(),
     )
+}
+
+#[rustler::nif]
+fn watched_buffer_allocation_geometry() -> (usize, usize, usize) {
+    let userdata = std::mem::size_of::<WatchedBuffer>() + std::mem::align_of::<WatchedBuffer>();
+    // Qualify the normal OTP profile on targets whose monitor geometry is
+    // known here. Other targets still check that the size survives demonitor.
+    let (alignment, trailer) = if cfg!(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_arch = "x86_64"
+    )) {
+        (8, 64)
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        (16, 96)
+    } else {
+        (0, 0)
+    };
+    (userdata, alignment, trailer)
 }
 
 #[rustler::nif]

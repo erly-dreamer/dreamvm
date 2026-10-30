@@ -66,8 +66,9 @@ fn in_resource_callback_context() -> bool {
 /// module-load callback), or when `T` was not registered by that exact module
 /// generation. Callback-time construction also panics after that callback's
 /// generation is unlinked. It panics when the VM is stopping or its finalizer
-/// admission/storage bound is exhausted. Encoding panics outside such a scoped
-/// call or when the destination belongs to another DREAM VM.
+/// admission/storage bound is exhausted, or when the resource allocation size
+/// overflows or the target resource geometry is unavailable. Encoding panics
+/// outside such a scoped call or when the destination belongs to another DREAM VM.
 pub struct ResourceArc<T>
 where
     T: Resource,

@@ -616,6 +616,11 @@ compile-time rejection and migration recipe. This is the crate-level
 application of
 [`scope and completeness`](../stewardship/scope-and-completeness.md).
 
+Rustler resource references and retained binary windows carry the original
+typed allocation size through the resource lease. The source-compatible API
+does not promise identical userdata layout across backends; separately
+allocated buffers are outside that request.
+
 ## Non-goals
 
 The general C `erl_nif` ABI, raw `sys` surface, dynamic `.so` loading, and C

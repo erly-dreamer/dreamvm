@@ -136,6 +136,10 @@ impl dreamvm_term::NativeResourceAllocationManifest for RetainedBytes {
         &self.reference
     }
 
+    fn orig_size_bytes(&self) -> usize {
+        self.bytes.len()
+    }
+
     fn value_type_id(&self) -> std::any::TypeId {
         std::any::TypeId::of::<Self>()
     }

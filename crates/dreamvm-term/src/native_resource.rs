@@ -31,6 +31,9 @@ pub trait NativeResourceAllocationManifest: Any + Send + Sync {
     /// Canonical BEAM reference retained by every handle to this allocation.
     fn reference(&self) -> &Ref;
 
+    /// Original OTP resource allocation size in bytes.
+    fn orig_size_bytes(&self) -> usize;
+
     /// Concrete Rust payload type retained by this allocation.
     fn value_type_id(&self) -> TypeId;
 
@@ -65,6 +68,11 @@ impl NativeResourceAllocationLease {
     /// Canonical BEAM reference retained by this allocation.
     pub fn reference(&self) -> &Ref {
         self.manifest.reference()
+    }
+
+    /// Original OTP resource allocation size in bytes.
+    pub fn orig_size_bytes(&self) -> usize {
+        self.manifest.orig_size_bytes()
     }
 
     /// Concrete Rust payload type retained by this allocation.
@@ -141,7 +149,6 @@ impl WeakNativeResourceAllocationLease {
 
 struct NativeResourceBinaryLeaseInner {
     selected: Yoke<&'static [u8], Arc<dyn NativeResourceAllocationManifest>>,
-    retained_byte_size: usize,
 }
 
 /// One BinRef-equivalent byte window rooted in a native-resource allocation.
@@ -170,12 +177,8 @@ impl NativeResourceBinaryLease {
             Yoke::attach_to_cart(allocation.clone_manifest(), move |manifest| {
                 selector(manifest)
             });
-        let retained_byte_size = selected.get().len();
         Self {
-            inner: Arc::new(NativeResourceBinaryLeaseInner {
-                selected,
-                retained_byte_size,
-            }),
+            inner: Arc::new(NativeResourceBinaryLeaseInner { selected }),
         }
     }
 
@@ -184,9 +187,9 @@ impl NativeResourceBinaryLease {
         self.inner.selected.get()
     }
 
-    /// Byte size retained for `binary:referenced_byte_size/1` policy.
+    /// Selected byte length used for physical storage accounting.
     pub fn retained_byte_size(&self) -> usize {
-        self.inner.retained_byte_size
+        self.as_slice().len()
     }
 
     /// Exact allocation kept alive by this binary lease.

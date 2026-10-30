@@ -323,12 +323,10 @@ the type-erased handle stored in a BEAM term. Built-in OTP resource emulations
 `ResourceRef` in a `MagicPayload`-backed reference term (`is_reference/1 == true`,
 formatting as `#Ref<0.x.y.z>`), matching OTP's magic reference semantics and
 enabling same-VM ETF serialization and recovery while retaining the typed resource handle.
-The magic payload does not yet carry an authenticated OTP backing size. The
-native resource allocation contract must establish that quantity before
-construction and recovery can contribute compatible process backing credit.
-Native resource-binary referenced size has the same missing producer input;
-a selected byte window or an erased Rust value cannot supply it. Physical
-allocation diagnostics remain separate.
+These built-in resource producers do not yet carry authenticated OTP backing
+sizes; each needs its own concrete userdata contract. Rustler-compatible native
+allocations use the separate typed producer contract below. Physical allocation
+diagnostics remain separate.
 
 All typed and erased clones share one lifecycle:
 
@@ -467,11 +465,13 @@ one allocation remain separately accountable. Aligned derived windows and
 unaligned repacks share that binary lease, whose inner retains exactly one
 allocation-manifest edge; values through the 512-bit copy threshold release it.
 Selector panics are contained before any term is exposed and release the
-temporary lease. On the pinned toolchain, the cold path requests a 56-byte
-binary-lease allocation. Its retained wrapper requests 72 bytes ordinarily
-with the selected root metadata. The request includes the `Arc` header. The path leaves
-the ordinary 16-byte `BinaryStorage` and 32-byte binary, bit-binary, and
-match-context records unchanged and adds no `ProcessHeap` field.
+temporary lease. The allocation stores the original semantic size computed
+from `size_of::<T>() + align_of::<T>()` before erasure and the committed
+registration's DOWN presence. On the normal 64-bit OTP profile it adds 40
+bytes, plus aligned monitor storage when DOWN is present. Monitor geometry
+uses target ABI layouts; unavailable geometry rejects only DOWN allocations.
+Magic reference recovery and all binary selectors reuse that immutable size.
+The selected window remains the physical storage accounting input.
 
 This follows pinned OTP 29.0.5's lifecycle shape rather than its C layout.
 `erts/emulator/beam/erl_nif.c::enif_make_resource_binary` increments the exact

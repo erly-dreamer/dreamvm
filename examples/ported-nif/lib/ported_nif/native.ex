@@ -62,8 +62,12 @@ defmodule PortedNif.Native do
   def watched_buffer_open(_receiver, _target, _initial, _bytes),
     do: :erlang.nif_error(:nif_not_loaded)
 
+  def watched_buffer_unwatched(_receiver, _initial, _bytes),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   def watched_buffer_add(_resource, _amount), do: :erlang.nif_error(:nif_not_loaded)
   def watched_buffer_snapshot(_resource), do: :erlang.nif_error(:nif_not_loaded)
+  def watched_buffer_allocation_geometry(), do: :erlang.nif_error(:nif_not_loaded)
   def watched_buffer_bytes(_resource), do: :erlang.nif_error(:nif_not_loaded)
   def watched_buffer_watch(_resource, _target), do: :erlang.nif_error(:nif_not_loaded)
   def watched_buffer_cancel(_resource), do: :erlang.nif_error(:nif_not_loaded)

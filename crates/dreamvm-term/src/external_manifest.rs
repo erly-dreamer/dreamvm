@@ -950,6 +950,10 @@ mod tests {
     }
 
     impl crate::NativeResourceAllocationManifest for CountedBinary {
+        fn orig_size_bytes(&self) -> usize {
+            self.bytes.len()
+        }
+
         fn reference(&self) -> &Ref {
             &self.reference
         }

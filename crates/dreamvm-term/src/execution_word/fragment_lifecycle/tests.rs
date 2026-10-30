@@ -3563,6 +3563,10 @@ struct TestBinaryNativeAllocation {
 }
 
 impl crate::NativeResourceAllocationManifest for TestBinaryNativeAllocation {
+    fn orig_size_bytes(&self) -> usize {
+        self.bytes.len()
+    }
+
     fn reference(&self) -> &crate::Ref {
         &self.reference
     }

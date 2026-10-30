@@ -113,7 +113,7 @@ fn literal_area_binary_info(
     let (inline, retained_byte_charge) = match projection {
         JoinedFragmentBinaryProjection::Inline { .. } => (true, None),
         JoinedFragmentBinaryProjection::Leased { owner, .. } => {
-            (false, Some(owner.retained_byte_charge()))
+            (false, Some(owner.referenced_byte_size()))
         }
     };
     Ok(Some(LiteralAreaBinaryInfo {
@@ -4994,7 +4994,7 @@ impl<'owner> RegionSetTermRef<'owner> {
         {
             return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
         }
-        u64::try_from(descriptor.owner.retained_byte_charge())
+        u64::try_from(descriptor.owner.referenced_byte_size())
             .map(Some)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)
     }

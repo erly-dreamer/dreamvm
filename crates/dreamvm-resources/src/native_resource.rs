@@ -41,6 +41,7 @@ struct NativeResourceAllocation {
     // It is always `Some` while any handle can observe this allocation.
     value: Option<Box<dyn Any + Send + Sync>>,
     value_type_id: TypeId,
+    orig_size_bytes: usize,
     lease: NativeResourceTypeLease,
     reference: dreamvm_term::Ref,
     finalizer_permit: Option<NativeResourceFinalizerPermit>,
@@ -49,6 +50,10 @@ struct NativeResourceAllocation {
 impl dreamvm_term::NativeResourceAllocationManifest for NativeResourceAllocation {
     fn reference(&self) -> &dreamvm_term::Ref {
         &self.reference
+    }
+
+    fn orig_size_bytes(&self) -> usize {
+        self.orig_size_bytes
     }
 
     fn value_type_id(&self) -> TypeId {
@@ -84,6 +89,7 @@ fn native_allocation(
 fn publish_native_allocation(
     value: Box<dyn Any + Send + Sync>,
     value_type_id: TypeId,
+    orig_size_bytes: usize,
     lease: NativeResourceTypeLease,
     reference: dreamvm_term::Ref,
     finalizer_permit: Option<NativeResourceFinalizerPermit>,
@@ -91,10 +97,57 @@ fn publish_native_allocation(
     dreamvm_term::NativeResourceAllocationLease::from_manifest(Arc::new(NativeResourceAllocation {
         value: Some(value),
         value_type_id,
+        orig_size_bytes,
         lease,
         reference,
         finalizer_permit,
     }))
+}
+
+// Rustler requests size_of::<T>() + align_of::<T>() before type erasure.
+// The normal OTP 64-bit resource profile adds its magic and resource headers,
+// and reserves a monitor trailer whenever the registered type has DOWN.
+fn native_orig_size<T>(has_down: bool) -> Option<usize> {
+    if usize::BITS != 64 {
+        return None;
+    }
+    let request = std::mem::size_of::<T>().checked_add(std::mem::align_of::<T>())?;
+    if !has_down {
+        return 40_usize.checked_add(request);
+    }
+    let (alignment, monitor_size) = monitor_geometry()?;
+    let aligned = request.checked_add(alignment - 1)? & !(alignment - 1);
+    40_usize.checked_add(aligned)?.checked_add(monitor_size)
+}
+
+#[cfg(unix)]
+fn monitor_geometry() -> Option<(usize, usize)> {
+    use std::alloc::Layout;
+    let (monitor, _) = Layout::new::<libc::pthread_mutex_t>()
+        .extend(Layout::new::<[usize; 3]>())
+        .ok()?;
+    Some((8, monitor.pad_to_align().size()))
+}
+
+#[cfg(windows)]
+fn monitor_geometry() -> Option<(usize, usize)> {
+    use std::alloc::Layout;
+    use windows_sys::Win32::System::Threading::CRITICAL_SECTION;
+    let (mutex, _) = Layout::new::<i32>()
+        .extend(Layout::new::<CRITICAL_SECTION>())
+        .ok()?;
+    let (mutex, _) = mutex.extend(Layout::new::<usize>()).ok()?;
+    let (mutex, _) = mutex.extend(Layout::new::<[i32; 3]>()).ok()?;
+    let (monitor, _) = mutex
+        .pad_to_align()
+        .extend(Layout::new::<[usize; 3]>())
+        .ok()?;
+    Some((16, monitor.pad_to_align().size()))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn monitor_geometry() -> Option<(usize, usize)> {
+    None
 }
 
 impl Drop for NativeResourceAllocation {
@@ -185,6 +238,8 @@ impl NativeResourceDownJob {
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeResourceAllocationError {
+    /// The selected OTP resource geometry is unavailable or overflows.
+    UnsupportedGeometry,
     /// The requested Rust type does not match the exact registered lease.
     TypeMismatch(NativeResourceTypeMismatch),
     /// The VM is not accepting new finalizable allocations.
@@ -200,6 +255,8 @@ pub enum NativeResourceAllocationError {
 impl std::fmt::Display for NativeResourceAllocationError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::UnsupportedGeometry => formatter
+                .write_str("native resource allocation geometry is unavailable or overflows"),
             Self::TypeMismatch(mismatch) => mismatch.fmt(formatter),
             Self::FinalizerDomainNotRunning => {
                 formatter.write_str("native resource finalizer domain is not running")
@@ -300,6 +357,8 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
     ///
     /// # Errors
     ///
+    /// - `UnsupportedGeometry`: the target profile is unavailable or the
+    ///   allocation size overflows. The value follows the native drop path.
     /// - `TypeMismatch`: `T` is not the Rust type the lease was registered
     ///   for. `value` is dropped through the native drop path before the error
     ///   returns, so it is not leaked.
@@ -313,8 +372,7 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
     ///   storage, so the allocation is refused rather than exposed without a
     ///   guaranteed slot to be finalized in.
     ///
-    /// The last four apply only to a lease that requires finalization; a plain
-    /// value allocates unconditionally once its type matches.
+    /// Finalizer admission errors apply only when finalization is required.
     pub fn new(
         value: T,
         lease: NativeResourceTypeLease,
@@ -325,6 +383,10 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
             crate::native_domain::drop_native_value(Box::new(value));
             return Err(NativeResourceAllocationError::TypeMismatch(mismatch));
         }
+        let Some(orig_size_bytes) = native_orig_size::<T>(lease.down_callback().is_some()) else {
+            crate::native_domain::drop_native_value(Box::new(value));
+            return Err(NativeResourceAllocationError::UnsupportedGeometry);
+        };
         let finalizer_permit = if lease.requires_finalization() {
             match lease
                 .domain()
@@ -356,6 +418,7 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
             allocation: publish_native_allocation(
                 Box::new(value),
                 TypeId::of::<T>(),
+                orig_size_bytes,
                 lease,
                 reference,
                 finalizer_permit,
@@ -378,6 +441,10 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
             crate::native_domain::drop_native_value(Box::new(value));
             return Err(NativeResourceAllocationError::TypeMismatch(mismatch));
         }
+        let Some(orig_size_bytes) = native_orig_size::<T>(lease.down_callback().is_some()) else {
+            crate::native_domain::drop_native_value(Box::new(value));
+            return Err(NativeResourceAllocationError::UnsupportedGeometry);
+        };
         let finalizer_permit = match callback_gate
             .domain()
             .reserve_callback_finalizer(callback_gate, &lease)
@@ -405,6 +472,7 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
             allocation: publish_native_allocation(
                 Box::new(value),
                 TypeId::of::<T>(),
+                orig_size_bytes,
                 lease,
                 reference,
                 finalizer_permit,
@@ -596,9 +664,10 @@ impl ErasedNativeResource {
     /// Build the magic payload carried by this allocation's BEAM reference.
     #[doc(hidden)]
     pub fn magic_payload(&self) -> dreamvm_term::MagicPayload {
-        dreamvm_term::MagicPayload::with_save_hook(
+        dreamvm_term::MagicPayload::with_save_hook_and_orig_size(
             Arc::new(self.clone()),
             save_native_resource_reference,
+            self.allocation.orig_size_bytes(),
         )
     }
 
@@ -719,6 +788,47 @@ mod tests {
     fn allocation<T: Send + Sync + 'static>(value: T) -> NativeResourceArc<T> {
         let set = committed_set::<T>();
         NativeResourceArc::new(value, set.lease_for::<T>().unwrap(), reference(1)).unwrap()
+    }
+
+    #[test]
+    fn native_allocation_records_typed_request_and_reuses_it_for_views_and_magic() {
+        struct Value {
+            bytes: [u8; 128],
+        }
+        let resource = allocation(Value { bytes: [7; 128] });
+        let expected = 40 + std::mem::size_of::<Value>() + std::mem::align_of::<Value>();
+        assert_eq!(resource.allocation.orig_size_bytes(), expected);
+        for binary in [
+            resource
+                .compat_binary_lease_from_selector(|value| &value.bytes)
+                .unwrap(),
+            resource
+                .compat_binary_lease_from_selector(|value| &value.bytes[3..8])
+                .unwrap(),
+            resource.compat_binary_lease_from_selector(|_| &[]).unwrap(),
+        ] {
+            assert_eq!(binary.allocation().orig_size_bytes(), expected);
+        }
+        assert_eq!(resource.erase().magic_payload().orig_size_bytes(), expected);
+        assert_eq!(
+            resource
+                .allocation
+                .downgrade()
+                .upgrade()
+                .unwrap()
+                .orig_size_bytes(),
+            expected
+        );
+    }
+
+    #[test]
+    #[cfg(all(target_pointer_width = "64", any(unix, windows)))]
+    fn native_down_geometry_reserves_monitor_even_without_active_monitors() {
+        let (alignment, monitor) = monitor_geometry().unwrap();
+        let request = std::mem::size_of::<u64>() + std::mem::align_of::<u64>();
+        let aligned = (request + alignment - 1) & !(alignment - 1);
+        assert_eq!(native_orig_size::<u64>(false), Some(40 + request));
+        assert_eq!(native_orig_size::<u64>(true), Some(40 + aligned + monitor));
     }
 
     #[test]
