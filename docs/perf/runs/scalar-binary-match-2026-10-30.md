@@ -90,6 +90,36 @@ original-metric recovery and full release qualification remain open.
 [ADR 0065](../../decisions/0065-scoped-scalar-binary-match-helper.md) owns the
 bounded safety permission and selection.
 
+## Selected-product attribution
+
+A subsequent serialized profile uses the same frozen selected ordinary binary
+and the retained ring and request inputs above. Both complete outputs agree
+with their pinned-OTP controls. User cycles are sampled at 499 Hz with
+65,528-byte DWARF stacks. No lost samples are reported. The installed decoder
+cannot recover worker stacks correctly; an external corrected decoder repairs
+worker lookup and ELF load-base handling without changing the captured product.
+Source frames hidden by inlining remain unresolved.
+
+| Entry-thread observation | Ring | gen_server |
+| --- | ---: | ---: |
+| Samples, including short and unresolved stacks | 1,727 | 6,760 |
+| At most two stack frames, period weight | 10.90% | 4.73% |
+| Instruction dispatch, inclusive period weight | 43.99% | 58.84% |
+| Fitting local effect, inclusive period weight | 17.73% | 17.09% |
+
+Every entry-thread period remains in the denominator, including startup,
+shutdown and the request entry thread's return phase. Other threads are
+excluded. Ring has no empty entry stack; request has two. Inclusive paths
+overlap and include useful work; their shares are not potential speedups.
+
+Frozen assembly joins the dominant slot libc caller to the 184-byte native
+debit move already addressed by the rejected borrowed transport. Its negative
+comparison still governs. The next prominent return site copies the 472-byte
+canonical instruction result; sampled copies do not identify its variant.
+Pending-work policy loads split across concrete enforcement callers, some of
+which bypass the existing scheduler-owned defaults cache. These observations
+nominate complete consumer research, not a new transport or measured win.
+
 ## Replay
 
 Build each named source with `cargo build --release -p dreamvm-cli --bin dreamvm`

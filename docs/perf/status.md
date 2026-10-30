@@ -10,23 +10,28 @@ and settings. Current pinned OTP separately owns semantic correctness.
 
 ## Current execution attribution
 
-Fresh ordinary-release profiles after the canonical-result and magic-backing
-cuts cover the original ring, request and binary-parser commands. They precede
-the native-resource backing correction and ABI 2.2 selection. A fresh selected
-profile is needed before choosing another shared-execution cut. Complete
-outputs match pinned OTP. These are user-cycle profiles with DWARF callchains,
-not timing comparisons or new recovery claims.
+Fresh ordinary-release profiles of the selected ABI 2.2 product cover the
+original ring and request commands. Complete outputs match pinned OTP. The
+captures have no lost samples; corrected DWARF decoding supplies useful
+callchains, with some short or unresolved stacks. These are user-cycle
+profiles, not timing comparisons or new recovery claims.
 
-Ring and request still move canonical outcomes and prepared publication state.
-The dominant slot memcpy motivated the rejected borrowed native-debit
-transport; its negative workload comparison still governs. Source review finds no duplicate
-complete fitting-send phase to remove.
+Across all entry-thread sample periods, instruction dispatch is present in
+43.99% of ring and 58.84% of request work; fitting local effects in 17.73% and
+17.09%. These inclusive shares overlap and include necessary work. Frozen
+assembly identifies the largest slot copy as the already rejected 184-byte
+native-debit transport. A separate 472-byte copy returns the canonical
+instruction result, including real move-only custody; samples do not identify
+its outcome variant. Source review is examining that complete dispatch and
+settlement boundary, without a new allocating error holder.
 
-The parser instead repeatedly exits generated execution for scalar match
-setup and host reentry. Its leaf period weights include 27.49% in the native
-binary-operation reader, 12.88% in SmallVec push and 7.43% in the scoped match
-source reader. Inclusive paths overlap and these shares do not predict a
-speedup. Separate binary matches/split scanning is not part of that setup.
+Shared pending-work policy reads also appear through actual enforcement
+callers that bypass ProcessState's existing generation-validated defaults
+cache. That is a concrete consumer gap, not a reason to borrow identity or
+code-publication snapshots across their required visibility boundaries.
+The [dated report](runs/scalar-binary-match-2026-10-30.md#selected-product-attribution)
+records the profile limits. Earlier parser attribution nominated the scalar
+start/match boundary; its old shares no longer describe the selected parser.
 The [selected scalar callback](runs/scalar-binary-match-2026-10-30.md) removes
 the recurring start/match host boundary through the original evaluator.
 Final ordinary-default comparisons against the published parent lower

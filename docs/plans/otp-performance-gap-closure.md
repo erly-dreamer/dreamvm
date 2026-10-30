@@ -278,7 +278,7 @@ interpreter and reduction references describe the delivered behavior.
 
 ## Remaining native execution work
 
-[S4](../design/s4-native-frames-and-links.md) separates the bounded ABI 2.1
+[S4](../design/s4-native-frames-and-links.md) separates the bounded ABI 2.2
 production capability from the broader proposed
 [ADR 0062](../decisions/0062-native-stack-links-and-helpers.md).
 
