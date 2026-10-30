@@ -26,6 +26,10 @@ use erly_etf::Term as EtfTerm;
 /// drive to completion, and return the result term. `cap == 0` leaves the cap
 /// OFF (the default); `cap > 0` arms it.
 fn run_fixture_with_cap(fixture_name: &str, cap: u64) -> EtfTerm {
+    run_fixture_with_policy_change(fixture_name, cap, None)
+}
+
+fn run_fixture_with_policy_change(fixture_name: &str, cap: u64, next_cap: Option<u64>) -> EtfTerm {
     let bytes = dreamvm_test_fixtures::fixture_bytes(fixture_name);
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
 
@@ -65,9 +69,19 @@ fn run_fixture_with_cap(fixture_name: &str, cap: u64) -> EtfTerm {
         SpawnOpts::default(),
     );
 
+    let sibling = next_cap.map(|_| sched.new_sibling(dreamvm_sched::SchedulerId(2)));
+    let mut next_cap = next_cap;
     let mut consecutive_drains = 0;
     for _ in 0..10_000 {
-        match sched.run_one() {
+        let outcome = sched.run_one();
+        if let Some(cap) = next_cap.take() {
+            sibling
+                .as_ref()
+                .unwrap()
+                .set_max_message_queue_len(cap)
+                .unwrap();
+        }
+        match outcome {
             RunResult::Exited(pid, _, value) if pid == entry_pid => {
                 return dreamvm_etf::owned_to_etf(value).expect("project owned fixture result");
             }
@@ -152,4 +166,12 @@ fn mailbox_cap_below_threshold_preserves_fifo_and_selective_receive() {
         EtfTerm::Atom(a) if a.as_str() == "pass" => {}
         other => panic!("expected `pass` (FIFO + selective receive intact), got {other:?}"),
     }
+}
+
+#[test]
+fn sibling_mailbox_policy_changes_apply_after_a_running_slot() {
+    let tightened = run_fixture_with_policy_change("mailbox_cap_overflow", 0, Some(10));
+    assert_eq!(expect_tagged_int(&tightened), ("killed".to_owned(), 10));
+    let relaxed = run_fixture_with_policy_change("mailbox_cap_overflow", 10, Some(0));
+    assert_eq!(expect_tagged_int(&relaxed), ("survived".to_owned(), 40));
 }

@@ -865,7 +865,7 @@ impl Scheduler {
     /// slot epilogue or the Rust-host registry, so this is their corresponding
     /// scheduler boundary.
     pub(super) fn enforce_fiber_pending_work_limits(&mut self) {
-        let defaults = self.kernel.state().pending_work_defaults().get();
+        let defaults = self.kernel.state().cached_pending_work_defaults();
         if defaults.is_empty() && !self.kernel.has_pending_work_limited_residents() {
             return;
         }
@@ -18676,6 +18676,71 @@ mod immediate_service_wake_tests {
         if let Err(incident) = outcome {
             std::panic::resume_unwind(incident);
         }
+    }
+
+    #[test]
+    fn fiber_pending_limits_follow_sibling_updates_and_local_limits() {
+        fn body() -> dreamvm_fiber::FiberFuture {
+            dreamvm_fiber::FiberFuture::from_body(
+                dreamvm_fiber::FiberBuild {
+                    label: "pending-limit".to_owned(),
+                    stack_bytes: dreamvm_fiber::DEFAULT_STACK_BYTES,
+                    on_init_ack: None,
+                    on_pre_ack_fault: None,
+                },
+                |_fiber| dreamvm_fiber::selected_normal_completion(),
+            )
+            .expect("allocate the Fiber body")
+        }
+
+        let mut scheduler = scheduler();
+        let sibling = scheduler.new_sibling(crate::SchedulerId(2));
+        let sender = scheduler.kernel.spawn_resident(SpawnOpts::default());
+        let sender = scheduler.kernel.resident_pid(&sender).unwrap();
+        sibling.set_max_signal_queue_len(2).unwrap();
+        let fiber = crate::fiber::spawn_fiber(&mut scheduler, body());
+        scheduler
+            .kernel
+            .with_resident_mut(&fiber, |process| {
+                process.push_signal(dreamvm_process::Signal::link(sender.clone()));
+            })
+            .expect("fiber remains resident");
+        scheduler.enforce_fiber_pending_work_limits();
+        assert!(scheduler.is_alive(&fiber));
+        sibling.set_max_signal_queue_len(0).unwrap();
+        scheduler.enforce_fiber_pending_work_limits();
+        assert!(
+            scheduler.is_alive(&fiber),
+            "relaxed defaults keep the fiber alive"
+        );
+        sibling.set_max_signal_queue_len(1).unwrap();
+        scheduler.enforce_fiber_pending_work_limits();
+        assert!(
+            !scheduler.is_alive(&fiber),
+            "sibling tightening applies to fibers"
+        );
+
+        sibling.set_max_signal_queue_len(0).unwrap();
+        let local = crate::fiber::spawn_fiber_with_opts(
+            &mut scheduler,
+            body(),
+            SpawnOpts {
+                pending_work_limits: dreamvm_process::PendingWorkLimits::new()
+                    .with_pending_signals(dreamvm_process::PendingWorkLimit::new(1).unwrap()),
+                ..SpawnOpts::default()
+            },
+        );
+        scheduler
+            .kernel
+            .with_resident_mut(&local, |process| {
+                process.push_signal(dreamvm_process::Signal::link(sender));
+            })
+            .expect("fiber remains resident");
+        scheduler.enforce_fiber_pending_work_limits();
+        assert!(
+            !scheduler.is_alive(&local),
+            "fiber-local limit remains in force"
+        );
     }
 
     #[test]

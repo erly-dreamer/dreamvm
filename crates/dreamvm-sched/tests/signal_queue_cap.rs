@@ -58,6 +58,10 @@ fn make_scheduler() -> Scheduler {
 /// Spawn a parked receive-any process and return its pid. After this call the
 /// process status is `Waiting` (it ran one slot, found no message, parked).
 fn spawn_parked(sched: &mut Scheduler) -> DreamPid {
+    spawn_parked_with_opts(sched, SpawnOpts::default())
+}
+
+fn spawn_parked_with_opts(sched: &mut Scheduler, opts: SpawnOpts) -> DreamPid {
     let repr =
         dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("signal_drain_sites"))
             .expect("parse real parked receiver");
@@ -76,7 +80,7 @@ fn spawn_parked(sched: &mut Scheduler) -> DreamPid {
             function: func_idx,
             args: vec![],
         },
-        SpawnOpts::default(),
+        opts,
     );
     let slot1 = sched.run_one();
     assert!(
@@ -419,5 +423,60 @@ fn signal_queue_cap_one_under_boundary_survives() {
             .unwrap(),
         ProcessStatus::Waiting,
         "the survivor must have drained and re-parked"
+    );
+}
+
+#[test]
+fn sibling_policy_updates_and_local_signal_limit_apply_at_slot_entry() {
+    let mut sched = make_scheduler();
+    let sibling = sched.new_sibling(dreamvm_sched::SchedulerId(2));
+    sibling.set_max_signal_queue_len(5).unwrap();
+    let relaxed = spawn_parked(&mut sched);
+    sibling.set_max_signal_queue_len(0).unwrap();
+    flood_link_signals(&mut sched, &relaxed, 1);
+    sched.wake_for_signal(relaxed.clone());
+    assert!(matches!(sched.run_one(), RunResult::Waiting(ref pid) if pid == &relaxed));
+    assert!(sched.is_alive(&relaxed));
+
+    let mut sched = make_scheduler();
+    let sibling = sched.new_sibling(dreamvm_sched::SchedulerId(2));
+    let tightened = spawn_parked(&mut sched);
+    sibling.set_max_signal_queue_len(1).unwrap();
+    flood_link_signals(&mut sched, &tightened, 1);
+    sched.wake_for_signal(tightened.clone());
+    for _ in 0..64 {
+        let _ = sched.run_one();
+        if !sched.is_alive(&tightened) {
+            break;
+        }
+    }
+    assert!(
+        !sched.is_alive(&tightened),
+        "sibling tightening applies at the next slot"
+    );
+
+    let mut sched = make_scheduler();
+    let sibling = sched.new_sibling(dreamvm_sched::SchedulerId(2));
+    sibling.set_max_signal_queue_len(5).unwrap();
+    let local = spawn_parked_with_opts(
+        &mut sched,
+        SpawnOpts {
+            pending_work_limits: dreamvm_process::PendingWorkLimits::new()
+                .with_pending_signals(dreamvm_process::PendingWorkLimit::new(1).unwrap()),
+            ..SpawnOpts::default()
+        },
+    );
+    sibling.set_max_signal_queue_len(0).unwrap();
+    flood_link_signals(&mut sched, &local, 1);
+    sched.wake_for_signal(local.clone());
+    for _ in 0..64 {
+        let _ = sched.run_one();
+        if !sched.is_alive(&local) {
+            break;
+        }
+    }
+    assert!(
+        !sched.is_alive(&local),
+        "local limit survives relaxed VM defaults"
     );
 }

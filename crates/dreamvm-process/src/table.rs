@@ -10584,6 +10584,13 @@ impl ProcessState {
         &self.pending_work_defaults
     }
 
+    /// Read the current defaults through this scheduler's generation cache.
+    #[doc(hidden)]
+    pub fn cached_pending_work_defaults(&self) -> PendingWorkLimits {
+        self.pending_work_defaults
+            .get_cached(&self.pending_work_defaults_cache)
+    }
+
     #[doc(hidden)]
     pub fn pending_work_defaults_store(&self) -> Arc<PendingWorkDefaultsStore> {
         Arc::clone(&self.pending_work_defaults)
@@ -15984,9 +15991,7 @@ impl ProcessTable {
         pid: &Pid,
         kind: PendingWorkKind,
     ) -> Option<PendingWorkLimit> {
-        let defaults = self
-            .pending_work_defaults
-            .get_cached(&self.pending_work_defaults_cache);
+        let defaults = self.cached_pending_work_defaults();
         let inherited = match kind {
             PendingWorkKind::PendingMessages => defaults.pending_messages(),
             PendingWorkKind::PendingSignals => defaults.pending_signals(),

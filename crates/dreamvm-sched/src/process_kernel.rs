@@ -1845,21 +1845,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &self,
         kind: dreamvm_process::PendingWorkKind,
     ) -> Option<dreamvm_process::PendingWorkLimit> {
-        let defaults = self.context.state.pending_work_defaults().get();
-        let default = match kind {
-            dreamvm_process::PendingWorkKind::PendingMessages => defaults.pending_messages(),
-            dreamvm_process::PendingWorkKind::PendingSignals => defaults.pending_signals(),
-        };
-        let limits = self
-            .context
-            .state
-            .pending_work_defaults()
-            .effective(self.process().pending_work_limits());
+        // Each enforcement boundary reads one coherent VM policy snapshot.
+        // Entry and exit read independently so live changes remain visible.
+        let defaults = self.context.state.cached_pending_work_defaults();
+        let limits = defaults.tightened_with(self.process().pending_work_limits());
         match kind {
             dreamvm_process::PendingWorkKind::PendingMessages => limits.pending_messages(),
             dreamvm_process::PendingWorkKind::PendingSignals => limits.pending_signals(),
         }
-        .or(default)
     }
 
     pub(crate) fn with_process<R>(

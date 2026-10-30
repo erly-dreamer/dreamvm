@@ -648,6 +648,9 @@ already-clocked link labels without repeating the sequence increment.
 
 `PendingWorkLimit` accepts finite `1..=i64::MAX`; `None` means unbounded.
 Effective limits are the tighter of live VM defaults and process constraints.
+Scheduler-owned state caches the coherent defaults by publication generation.
+BEAM slot entry and exit and Fiber enforcement read independently at their
+respective boundaries; each combines one defaults snapshot with local limits.
 Tightening affects existing processes, while relaxation cannot erase their own
 stricter policy. Bytecode, Fiber, hosted and native-only consumers share this
 lookup. `ProcessSummary` reports effective limits and current counts.
