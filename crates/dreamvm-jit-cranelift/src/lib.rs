@@ -11,7 +11,7 @@
 //! invocation uses the direct default `execution-word-jit` feature and its
 //! original scheduler execution loan. Disable default features to retain
 //! interpreter execution without the generated tier.
-//! The default selects bounded ABI 2.1 integer execution, including one
+//! The default selects bounded ABI 2.2 integer execution, including one
 //! qualified closed user-module child. Broader native lifecycle, general
 //! same-pid reconstruction and workload recovery remain separate obligations.
 //! Retired integer ABI 2.0 artifacts are rejected. Other historical encodings

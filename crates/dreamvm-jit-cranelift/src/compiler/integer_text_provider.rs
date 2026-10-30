@@ -36,13 +36,11 @@ pub(crate) struct PreparedIntegerTextArtifactBuild {
     entry_identity: NativeFunctionIdentity,
     body_identity: NativeFunctionIdentity,
     body_proof: super::integer_machine_child_proof::VerifiedIntegerMachineChildClif,
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     scalar_binary_sites: Vec<dreamvm_interp::NativeScalarBinarySite>,
 }
 pub(crate) struct EmittedIntegerTextArtifact {
     pub(crate) artifact: StaticModuleArtifact,
     pub(crate) statepoints: OwnedIntegerRecursionStatepoints,
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     pub(crate) scalar_binary_sites: Vec<dreamvm_interp::NativeScalarBinarySite>,
     pub(crate) machine_child_proof:
         super::integer_machine_child_proof::IntegerMachineChildObjectProof,
@@ -84,17 +82,12 @@ impl PreparedIntegerTextArtifactBuild {
             )?;
         let body_identity =
             NativeFunctionIdentity::new(head.entry.0, NativeFunctionRole::ExecutionWordIntegerBody);
-        #[cfg(feature = "scalar-bs-match-helper-jit")]
         let body_proof = super::integer_machine_child_proof::verify_body_with_module(
             &draft,
             body_identity,
             module,
         )
         .ok_or(Error::Statepoints)?;
-        #[cfg(not(feature = "scalar-bs-match-helper-jit"))]
-        let body_proof = super::integer_machine_child_proof::verify_body(&draft, body_identity)
-            .ok_or(Error::Statepoints)?;
-        #[cfg(feature = "scalar-bs-match-helper-jit")]
         let scalar_binary_sites = draft
             .take_scalar_binary_sites()
             .map_err(|_| Error::Allocation)?;
@@ -182,7 +175,6 @@ impl PreparedIntegerTextArtifactBuild {
             entry_identity,
             body_identity,
             body_proof,
-            #[cfg(feature = "scalar-bs-match-helper-jit")]
             scalar_binary_sites,
         })
     }
@@ -199,7 +191,6 @@ impl PreparedIntegerTextArtifactBuild {
             entry_identity,
             body_identity,
             body_proof,
-            #[cfg(feature = "scalar-bs-match-helper-jit")]
             scalar_binary_sites,
         } = self;
         if key
@@ -288,7 +279,6 @@ impl PreparedIntegerTextArtifactBuild {
                 manifest,
             },
             statepoints,
-            #[cfg(feature = "scalar-bs-match-helper-jit")]
             scalar_binary_sites,
         })
     }
@@ -298,7 +288,6 @@ impl PreparedIntegerTextArtifactBuild {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     #[test]
     fn real_scalar_binary_body_seals_its_finished_object() {
         let bif_table = BifTable::new();

@@ -13,10 +13,10 @@ and tests.
 
 ## Selected product contracts
 
-The selected integer product is ABI 2.1, persistent discriminant 10. The
+The selected integer product is ABI 2.2, persistent discriminant 12. The
 existing `execution-word-jit` default includes one bounded already-loaded
-user-module CallExt child. Retired ABI 2.0 artifacts are rejected; its emission,
-layout and invocation alternatives are removed. Interpreter-only builds
+user-module CallExt child. Retired ABI 2.0 and 2.1 artifacts are rejected;
+their emission, layout and invocation alternatives are removed. Interpreter-only builds
 retain `--no-default-features`. Completed-CLIF qualification and the sealed
 finished-object proof remain mandatory before integer text can execute.
 Scoped term-control ABI 3.0 retains its separate contract. The ADR 0057
@@ -74,13 +74,12 @@ commands and non-scalar results retain ordinary bytecode. Zero-debit successor
 and failure-label reloads use the same source-bound mechanism as external
 projection. No generated binary pointer or independent parser is introduced.
 
-### Scoped scalar binary callback experiment
+### Scoped scalar binary callback
 
-[ADR 0065](../decisions/0065-scoped-scalar-binary-match-helper.md) permits a
-separate, private ABI 2.2 experiment through the direct default-off
-`scalar-bs-match-helper-jit` feature. The selected default remains ABI 2.1.
-The experiment seals bounded `BsStartMatch3`, `BsStartMatch4` and `BsMatch`
-rows from the actual instruction and requires local normal and failure blocks.
+[ADR 0065](../decisions/0065-scoped-scalar-binary-match-helper.md) selects
+ABI 2.2 under the existing execution-word default. The compiler seals bounded
+`BsStartMatch3`, `BsStartMatch4` and `BsMatch` rows from the actual instruction
+and requires local normal and failure blocks.
 It retains the original module commands and exact generation binding. A
 helper-bearing artifact is refused before machine-child admission; an ordinary
 external handoff may later enter it with its own reader. Nonhelper children
@@ -101,10 +100,8 @@ qualified FunctionBuilder register capture and Cranelift lowering, and joins the
 same emitted context to the finished-object hash and closed relocation
 inventory. The Rust FFI adapter holds only invocation-local loans. Its Miri
 and pointer property checks do not execute generated code; the scheduled fault
-controls exercise the callback. The experiment still requires complete lifecycle and pinned-OTP differential qualification, matched
-performance against the original workloads and a fresh review before any
-production selection. A rejected experiment deletes its feature, product,
-adapter and proof extension.
+controls exercise the callback. Lifecycle and pinned-OTP differential controls
+cover the selected path; the measured execution trade is documented in the ADR.
 
 The selected integer body admits a singleton self-tail call through its
 existing charged member boundary. It retains the ordinary initialized-word,
@@ -241,7 +238,7 @@ qualify the current default consumer path; they do not measure per-call BIF
 lookup cost or establish broader performance recovery.
 
 [ADR 0064](../decisions/0064-repeated-pure-bif-forwarding.md) selects the
-reader-scoped continuation as ordinary ABI 2.1 behavior. After the canonical
+reader-scoped continuation as ordinary ABI 2.2 behavior. After the canonical
 probe first admits a constant-cost forwarding case, an opaque reader binding
 qualifies the exact BIF, source, successor, original argument words and
 selected ordinal. Generated code checks the current tagged operands, callable
@@ -257,7 +254,7 @@ The target borrows the original reader and ends before refill, collection,
 suspension, publication or owner transfer. The existing entry adapter remains
 reusable; only replacement of a qualified target ends and rebuilds its borrow.
 The public three-context and private thirteen-argument body signatures stay
-unchanged. Admission schema 5 and the 40-byte code prefix identify the selected
+unchanged. Admission schema 5 and the 48-byte code prefix identify the selected
 layout; its fingerprint binds the prefix and guard/debit meaning. Older
 schema/layouts cannot bind to the product. The completed-object check verifies
 guarded memory, atomic observer loads, the single debit, current operands and
@@ -340,7 +337,7 @@ complete borrowed-loop candidate were rejected after their complete-row CPU
 gates failed. Their JIT features, providers, loaders, and invocation paths
 have been removed. The maintained source history and measurements remain in
 their ADRs and performance records. Neither candidate grants current product
-support or changes the ABI 2.1 integer and ABI 3.0 term-control products.
+support or changes the ABI 2.2 integer and ABI 3.0 term-control products.
 
 The [AOT design](../design/native/aot-compilation.md) records the private product
 boundary and the conditions for reopening public support. This scope remains
@@ -352,8 +349,8 @@ defines the closed-product and VM-generation binding contracts. The
 applies that contract and
 [ADR 0042](../decisions/0042-native-execution-products-and-generation-bindings.md)
 to the publication and binding routes. Artifact-key-v2 and typed candidate
-fallback are active. The existing execution-word default selects bounded ABI 2.1 integer
-recursion through `ExecutionWordIntegerMachineChildAbi21` under ADR 0053;
+fallback are active. The existing execution-word default selects bounded ABI 2.2 integer
+recursion through `ExecutionWordIntegerScalarBinaryAbi22` under ADR 0065;
 unsupported regions continue in the interpreter. `LegacyOwningAbi12` remains
 recognizable as historical artifact metadata and a typed unavailable execution
 product. It grants no runtime binding or invocation authority.
@@ -380,7 +377,7 @@ admission against the paired service and live route. Only active invocation
 retains an ordinary callable lease. `NativeCodeService` now stores one
 generation admission owner beneath distinct exact artifact views and
 revalidates the retained admission when adding a view. The direct
-`execution-word-jit` feature selects the bounded ABI 2.1 resident execution
+`execution-word-jit` feature selects the bounded ABI 2.2 resident execution
 bridge and fresh paired factory under ADR 0053. Broader native lifecycle,
 same-pid reconstruction and integrated performance qualification remain open.
 `LegacyOwningAbi12` is ineligible for runtime binding.
@@ -391,7 +388,7 @@ The scoped term-control runtime product remains ABI 3.0 and feature-gated.
 Counter-loop ABI 3.1 qualification was rejected after the complete realistic
 `counters_add` row failed to establish the required CPU improvement. Its
 product-specific producer and invocation route are removed. The ordinary
-default and integer ABI 2.1 product remain unchanged. The default scalar
+default and integer ABI 2.2 product remain unchanged. The default scalar
 external-caller park and re-entry path exists, but its qualification remains
 open under ADR 0053.
 
@@ -559,7 +556,7 @@ stale-product rejection; they provide no callable runtime entry.
 The direct exported compiler surface includes `JitError`, static artifact
 emission and projection, static keys, and opt-in `NativeDiagnosticBatch`.
 Runtime composition uses the native code-service factories. The default
-`execution-word-jit` feature selects bounded ABI 2.1 execution;
+`execution-word-jit` feature selects bounded ABI 2.2 execution;
 `--no-default-features` keeps interpreter execution. The default-off
 `scoped-term-control-jit` retains its independent default-off consumer.
 The direct, default-off `scoped-transaction-jit` feature selects the separate
@@ -602,7 +599,7 @@ Private integer object emission includes a three-context entry adapter
 and its closed local call with ten scalar arguments and three context
 pointers. Runtime, code and frame prefix headers are checked before body
 fields are loaded; incompatible or missing contexts refuse without
-reconstructing state. The selected ABI 2.1 layout uses fixed X/Y banks, a
+reconstructing state. The selected ABI 2.2 layout uses fixed X/Y banks, a
 bounded two-word parent bank and the four-word exit output. Exact product
 and provider fingerprints, generation binding and a consumed RunLease remain
 required before mapping can grant invocation.
@@ -707,7 +704,7 @@ transient allocation peak or authorize invocation.
 
 ### Private resident execution bridge
 
-The direct `execution-word-jit` feature selects the bounded ABI 2.1 capability
+The direct `execution-word-jit` feature selects the bounded ABI 2.2 capability
 under ADR 0053. Broader native lifecycle and performance acceptance remain
 open. Disabling default
 features retains the original lifecycle-only factory and interpreter. Its fresh
@@ -860,7 +857,7 @@ checks original weak generation only within its equal-key range. Admission
 misses check the rotating expiry slice; when it finds expiry, one pass compacts
 surviving rows in place before ordered insertion. Multiple live generations may
 retain the same key. Request outcomes use the same lookup. The source-wide
-cached `NoDefinitions` check applies only to Integer ABI 2.1; term observation
+cached `NoDefinitions` check applies only to Integer ABI 2.2; term observation
 checks its exact head range. No allocation, capacity, accounting or eligibility
 authority changes.
 
@@ -870,7 +867,7 @@ These small lower measurements show no material regression, but no meaningful
 speedup. They qualify only the bounded readiness change and do not qualify
 native execution or default promotion.
 
-The owning default selects the bounded ABI 2.1 execution bridge under
+The owning default selects the bounded ABI 2.2 execution bridge under
 ADR 0053; broad performance and lifecycle acceptance remain open. Its capability
 observation consults the original installed weak service, supported host target,
 reserved directories, construction pairing and worker sender. Failed, closed

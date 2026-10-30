@@ -471,7 +471,7 @@ partial record publishes on rejection.
 
 ## Native execution and same-pid callbacks
 
-The selected bounded ABI 2.1 integer provider executes admitted regions under
+The selected bounded ABI 2.2 integer provider executes admitted regions under
 the existing dispatcher lender and exact generation binding. Unsupported or
 refused admission keeps bytecode in charge. Offline object inspection grants
 neither invocation nor generation authority. Product, artifact and binding

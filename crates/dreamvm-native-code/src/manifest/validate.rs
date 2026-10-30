@@ -192,12 +192,6 @@ impl ArtifactManifest {
                 }
                 self.validate_integer_graph(AbiLayout::new(48, 8), AbiLayout::new(112, 8))?;
             }
-            NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
-                if self.key.dimensions().schemas.admission() != 5 {
-                    return Err(ArtifactManifestError::IntegerProductGraph);
-                }
-                self.validate_integer_graph(AbiLayout::new(40, 8), AbiLayout::new(112, 8))?;
-            }
         }
         Ok(())
     }
@@ -309,8 +303,7 @@ impl ArtifactManifest {
                         ]),
                     )
                 }
-                crate::NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21
-                | crate::NativeExecutionProduct::ExecutionWordIntegerScalarBinaryAbi22 => {
+                crate::NativeExecutionProduct::ExecutionWordIntegerScalarBinaryAbi22 => {
                     for definition in &self.definitions {
                         let role = definition.identity.role();
                         if scoped_role(role) {

@@ -11,7 +11,6 @@ use dreamvm_interp::NativeArgumentForwardingBinding;
 #[cfg(feature = "execution-word-jit")]
 use dreamvm_native_statepoint::NativeIntegerParentWord;
 use dreamvm_native_statepoint::{INTEGER_CURRENT_Y_WORDS, INTEGER_RUNNING_X_WORDS};
-#[cfg(feature = "execution-word-jit")]
 use dreamvm_term::ExecutionWord;
 
 use cranelift_codegen::Context;
@@ -23,10 +22,6 @@ use cranelift_module::{FuncId, Linkage, Module, ModuleError};
 use cranelift_object::ObjectModule;
 use dreamvm_native_code::{ABI_MAGIC, AbiHeader, AbiKind, AbiLayout, AbiVersion};
 
-#[cfg(not(feature = "scalar-bs-match-helper-jit"))]
-pub(crate) const INTEGER_EXECUTION_PRODUCT: dreamvm_native_code::NativeExecutionProduct =
-    dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21;
-#[cfg(feature = "scalar-bs-match-helper-jit")]
 pub(crate) const INTEGER_EXECUTION_PRODUCT: dreamvm_native_code::NativeExecutionProduct =
     dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerScalarBinaryAbi22;
 pub(crate) const INTEGER_BODY_ARGUMENTS: usize = 13;
@@ -42,12 +37,10 @@ pub(crate) struct CodePrefix {
     pub(crate) header: AbiHeader,
     pub(crate) target: *const MachineChildTarget<'static>,
     pub(crate) forwarding_target: *const ArgumentForwardingTarget<'static>,
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     pub(crate) scalar_binary_target: *const ScalarBinaryTarget,
 }
 
 /// Invocation-local callback and disjoint result scratch for the scalar cut.
-#[cfg(feature = "scalar-bs-match-helper-jit")]
 #[repr(C)]
 pub(crate) struct ScalarBinaryTarget {
     pub(crate) callback: *const (),
@@ -390,7 +383,6 @@ pub(crate) fn integer_provider_layout_fingerprint() -> dreamvm_native_code::Fing
     let mut digest = Sha256::new();
     digest.update(b"DREAM.execution-word-integer.provider-layout.direct-child-body-v1\0");
     digest.update(b"canonical-arguments.scalar-bank-deopt.v1\0");
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     {
         digest.update(b"scoped-scalar-binary-helper.v1\0");
         for value in [
@@ -526,7 +518,6 @@ pub(crate) struct IntegerEntryInputs<'borrow, 'reader> {
     metadata: &'borrow mut [u64; 4],
     machine_child: Option<MachineChildInputs<'borrow>>,
     _forwarding_target: core::marker::PhantomData<&'borrow ArgumentForwardingTarget<'reader>>,
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     _scalar_binary_target: core::marker::PhantomData<&'borrow ScalarBinaryTarget>,
 }
 #[cfg(feature = "execution-word-jit")]
@@ -560,7 +551,6 @@ impl<'borrow, 'reader> IntegerEntryInputs<'borrow, 'reader> {
         Some(Self {
             machine_child: None,
             _forwarding_target: core::marker::PhantomData,
-            #[cfg(feature = "scalar-bs-match-helper-jit")]
             _scalar_binary_target: core::marker::PhantomData,
             runtime: RuntimePrefix {
                 header: header::<RuntimePrefix>(AbiKind::RUNTIME_CTX),
@@ -569,7 +559,6 @@ impl<'borrow, 'reader> IntegerEntryInputs<'borrow, 'reader> {
             code: CodePrefix {
                 header: header::<CodePrefix>(AbiKind::CODE_CTX),
                 target: core::ptr::null(),
-                #[cfg(feature = "scalar-bs-match-helper-jit")]
                 scalar_binary_target: core::ptr::null(),
                 forwarding_target: forwarding_target.map_or(core::ptr::null(), |target| {
                     core::ptr::from_ref(target).cast::<ArgumentForwardingTarget<'static>>()
@@ -596,7 +585,6 @@ impl<'borrow, 'reader> IntegerEntryInputs<'borrow, 'reader> {
         })
     }
     /// Install the already-qualified target for this synchronous entry.
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     pub(crate) fn with_scalar_binary_target(mut self, target: &'borrow ScalarBinaryTarget) -> Self {
         self.code.scalar_binary_target = core::ptr::from_ref(target);
         self
@@ -683,30 +671,24 @@ impl<'borrow, 'reader> IntegerEntryInputs<'borrow, 'reader> {
     }
 }
 
-#[cfg(all(test, feature = "execution-word-jit"))]
-mod tests {
+#[cfg(test)]
+mod layout_tests {
     use super::*;
 
     #[test]
-    fn scalar_binary_product_does_not_change_the_default_prefix() {
-        #[cfg(not(feature = "scalar-bs-match-helper-jit"))]
-        {
-            assert_eq!(size_of::<CodePrefix>(), 40);
-            assert_eq!(
-                INTEGER_EXECUTION_PRODUCT.abi_version(),
-                AbiVersion::new(2, 1)
-            );
-        }
-        #[cfg(feature = "scalar-bs-match-helper-jit")]
-        {
-            assert_eq!(size_of::<CodePrefix>(), 48);
-            assert_eq!(
-                INTEGER_EXECUTION_PRODUCT.abi_version(),
-                AbiVersion::new(2, 2)
-            );
-            assert_eq!(offset_of!(CodePrefix, scalar_binary_target), 40);
-        }
+    fn selected_scalar_binary_product_has_abi_22_prefix() {
+        assert_eq!(size_of::<CodePrefix>(), 48);
+        assert_eq!(
+            INTEGER_EXECUTION_PRODUCT.abi_version(),
+            AbiVersion::new(2, 2)
+        );
+        assert_eq!(offset_of!(CodePrefix, scalar_binary_target), 40);
     }
+}
+
+#[cfg(all(test, feature = "execution-word-jit"))]
+mod tests {
+    use super::*;
 
     #[test]
     fn refresh_rederives_every_bank_pointer_after_a_safe_reborrow() {

@@ -6,9 +6,9 @@ Status: Selected by the
 [runtime delivery plan](../../plans/runtime-architecture-ceiling-removal.md).
 
 Current loader, sealed artifact, bounded VM-local store, generation binding,
-and scheduled integer invocation implement the selected bounded ABI 2.1
-capability under the existing execution-word default. Retired integer ABI 2.0
-discriminant 2 rejects; other historical product encodings remain unchanged.
+and scheduled integer invocation implement the selected bounded ABI 2.2
+capability under the existing execution-word default. Retired integer ABI 2.0 and 2.1
+discriminants 2 and 10 reject; other historical product encodings remain unchanged.
 Invocation consumes current C1/C3 owners. Final default performance
 qualification, broad S4 and native lifecycle acceptance remain separate open
 obligations. Scoped term-control and other product
@@ -226,7 +226,7 @@ version tests. The selected products are:
 | Product | Executable | Meaning |
 | --- | --- | --- |
 | `LegacyOwningAbi12` | No | Historical artifact rejection only |
-| `ExecutionWordIntegerMachineChildAbi21` | Selected bounded default | Integer execution and one closed user-module child under ADR 0053 |
+| `ExecutionWordIntegerScalarBinaryAbi22` | Selected bounded default | Integer execution, scalar binary callbacks and one closed user-module child under ADR 0065 |
 | `ScopedTermControlAbi30` | Invocation pending | Distinct scoped term product under ADR 0054, activation remains default-off |
 
 The product selector has no wildcard, range, inferred default, unknown-as-old,
@@ -433,7 +433,7 @@ dispatch authority.
 
 ## Documentation and activation boundary
 
-The selected bounded ABI 2.1 integer default implements actual P1 through P4
+The selected bounded ABI 2.2 integer default implements actual P1 through P4
 and scheduled invocation. Broader S4, native lifecycle, general same-pid
 reconstruction and original-basket recovery remain open. Final ordinary
 default qualification is separate from frozen prototype evidence. The term-control producer and scoped

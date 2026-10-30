@@ -6,12 +6,11 @@ Date: 2026-10-30
 
 ## Context
 
-The selected integer body exits before each scalar binary-match instruction.
-The original reader then reconstructs eligibility and destinations, evaluates
-the instruction, updates the bank and reenters. A recurring field walk pays
-that boundary for both start and match. ADR 0053 permits no helper callback,
-and ADR 0064 extends its code context with pure BIF forwarding. Neither
-authorizes a callback from generated integer code.
+Before this selection, the integer body exits before each scalar match.
+The original reader reconstructs eligibility and destinations, evaluates the
+instruction, updates the bank and reenters. A recurring field walk pays
+that boundary for both start and match. ADR 0053 previously permitted no helper callback, and ADR 0064 added pure
+BIF forwarding without authorizing a generated callback.
 
 ## Decision
 

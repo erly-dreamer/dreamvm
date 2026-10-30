@@ -4522,14 +4522,6 @@ fn load_parts_with_hooks(
     manifest.validate_object(&object)?;
     match manifest.key().dimensions().product {
         NativeExecutionProduct::LegacyOwningAbi12 => {}
-        #[cfg(feature = "scalar-bs-match-helper-jit")]
-        NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
-            return Err(SafeArtifactLoadError::IntegerProductCommitment);
-        }
-        #[cfg(not(feature = "scalar-bs-match-helper-jit"))]
-        NativeExecutionProduct::ExecutionWordIntegerScalarBinaryAbi22 => {
-            return Err(SafeArtifactLoadError::IntegerProductCommitment);
-        }
         crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT => {
             use crate::execution_word_lowering::entry_adapter::{
                 integer_provider_layout_fingerprint, integer_provider_requirements,
@@ -8198,16 +8190,24 @@ mod tests {
     }
 
     #[test]
-    fn manifest_decoder_rejects_the_previous_integer_layout() {
-        use dreamvm_native_code::{ArtifactManifestDecodeLimits, ArtifactManifestError};
+    fn manifest_decoder_rejects_the_retired_integer_product() {
+        use dreamvm_native_code::{
+            ArtifactKeyDecodeError, ArtifactManifestDecodeLimits, ArtifactManifestError,
+        };
 
-        // This small manifest records the previous integer layout.
-        // Its schema is rejected before the object bytes are needed.
+        // This manifest carries retired product tag 10 and its old layout.
+        // The key decoder rejects the product before validating that layout.
         let error = ArtifactManifest::decode(
             include_bytes!("../tests/fixtures/integer-v4-code-prefix32.manifest"),
             ArtifactManifestDecodeLimits::default(),
         )
-        .expect_err("the previous schema is not admitted by the current decoder");
-        assert!(matches!(error, ArtifactManifestError::IntegerProductGraph));
+        .expect_err("the retired product is not admitted by the current decoder");
+        assert!(matches!(
+            error,
+            ArtifactManifestError::ArtifactKey(ArtifactKeyDecodeError::UnknownTag {
+                kind: "native execution product",
+                tag: 10,
+            })
+        ));
     }
 }

@@ -180,7 +180,7 @@ mod tests {
         use crate::NativeExecutionProduct;
 
         let mut dimensions = key().dimensions().clone();
-        dimensions.product = NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21;
+        dimensions.product = NativeExecutionProduct::ExecutionWordIntegerScalarBinaryAbi22;
         dimensions.schemas = ArtifactSchemaVersions::new(
             ARTIFACT_MANIFEST_ENCODING_VERSION,
             7,
@@ -200,7 +200,7 @@ mod tests {
         .expect("selected integer product carries both commitments");
         let entry = NativeFunctionIdentity::new(2, NativeFunctionRole::ExecutionWordIntegerEntry);
         let body = NativeFunctionIdentity::new(2, NativeFunctionRole::ExecutionWordIntegerBody);
-        let version = NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21.abi_version();
+        let version = NativeExecutionProduct::ExecutionWordIntegerScalarBinaryAbi22.abi_version();
         let requirements = ArtifactAbiRequirements::new(
             AbiRequirement {
                 kind: AbiKind::RUNTIME_CTX,
@@ -478,13 +478,14 @@ mod tests {
 
     #[test]
     fn integer_manifest_admission_requires_the_selected_code_prefix_layout() {
-        selected_integer_manifest(5, AbiLayout::new(40, 8))
-            .expect("selected ABI 2.1 uses its exact 40-byte code prefix");
+        selected_integer_manifest(5, AbiLayout::new(48, 8))
+            .expect("selected ABI 2.2 uses its exact 48-byte code prefix");
 
         for (admission, layout) in [
             (4, AbiLayout::new(32, 8)),
             (4, AbiLayout::new(40, 8)),
             (5, AbiLayout::new(32, 8)),
+            (5, AbiLayout::new(40, 8)),
             (6, AbiLayout::new(40, 8)),
         ] {
             assert!(matches!(

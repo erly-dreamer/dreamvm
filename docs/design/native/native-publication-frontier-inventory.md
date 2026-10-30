@@ -8,8 +8,8 @@ deletion obligations; current activation is described by the
 
 The owning-term LegacyOwningAbi12 and per-hook publication authority are
 removed. The VM-local service, exact generation owner, artifact binding, and
-bounded integer invocation implement the selected ABI 2.1 capability under
-the existing execution-word default. Retired integer discriminator 2 and
+bounded integer invocation implement the selected ABI 2.2 capability under
+the existing execution-word default. Retired integer discriminators 2 and 10 and
 rejected prepared-effect discriminator 8 are unknown; role codes 21 through
 23 are unknown as well. Scoped term-control qualifies only its actual surface;
 the ADR 0057 prepared-effect candidate was rejected and deleted. General

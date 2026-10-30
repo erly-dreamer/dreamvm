@@ -129,8 +129,9 @@ representation tournament is currently open;
 a future one needs a fresh coordinated ADR, a default-off direct-crate feature
 with no facade forwarding or runtime consumer, one narrow audited module,
 Miri, property, and fault CI, and mandatory deletion after rejection. ADR 0046
-is superseded and grants no reusable exception. No fabrication: verify against
-OTP source.
+is superseded and grants no reusable exception. ADRs 0053 and 0065 separately
+permit the bounded selected native entry and scalar callback seams; that permission grants no general unsafe algorithm.
+No fabrication: verify against OTP source.
 
 Runtime convergence is production-first under ADR 0051. Once a safe selected
 authority can replace a complete producer and consumer boundary, prefer that

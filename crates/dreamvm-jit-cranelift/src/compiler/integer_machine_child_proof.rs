@@ -1,4 +1,4 @@
-//! Independent completed-CLIF qualification for the selected integer ABI 2.1.
+//! Independent completed-CLIF qualification for the selected integer ABI 2.2.
 //! Emitter labels or a declared import graph do not authorize a pointer call.
 use super::*;
 use crate::execution_word_lowering::{
@@ -293,7 +293,6 @@ struct ChildMemory {
     returned_reductions: Inst,
 }
 
-#[cfg(feature = "scalar-bs-match-helper-jit")]
 struct ScalarBinaryMemory {
     calls: BTreeSet<Inst>,
     reads: BTreeSet<Inst>,
@@ -917,7 +916,7 @@ fn verify_body_memory(
     child: Option<&ChildMemory>,
     bounded_pops: &BTreeSet<Inst>,
     forwarding: &BTreeSet<Inst>,
-    #[cfg(feature = "scalar-bs-match-helper-jit")] scalar_binary: Option<&ScalarBinaryMemory>,
+    scalar_binary: Option<&ScalarBinaryMemory>,
 ) -> Option<()> {
     let function = &draft.context.func;
     let cfg = ControlFlowGraph::with_function(function);
@@ -956,7 +955,6 @@ fn verify_body_memory(
         if forwarding.contains(&inst) {
             continue;
         }
-        #[cfg(feature = "scalar-bs-match-helper-jit")]
         if scalar_binary.is_some_and(|binary| binary.reads.contains(&inst)) {
             continue;
         }
@@ -1406,7 +1404,6 @@ fn small_word_branch(function: &Function, branch: Inst, word: Value) -> Option<[
 
 /// A successor poll may split the source block before callback emission. Close
 /// that exact interrupt and reduction chain, including its only accepted edge.
-#[cfg(feature = "scalar-bs-match-helper-jit")]
 fn scalar_source_poll(
     draft: &IntegerBodyDraft,
     module: &DreamModule,
@@ -1531,7 +1528,6 @@ fn scalar_source_poll(
 /// Qualify the source-bound callback shape. The returned instruction sets are
 /// consumed by the body's complete call and memory inventories; this check
 /// alone grants no execution authority.
-#[cfg(feature = "scalar-bs-match-helper-jit")]
 fn scalar_binary_calls(
     draft: &IntegerBodyDraft,
     module: &DreamModule,
@@ -2018,22 +2014,14 @@ fn scalar_binary_calls(
     Some(ScalarBinaryMemory { calls, reads })
 }
 
-#[cfg(any(test, not(feature = "scalar-bs-match-helper-jit")))]
+#[cfg(test)]
 pub(crate) fn verify_body(
     draft: &IntegerBodyDraft,
     identity: NativeFunctionIdentity,
 ) -> Option<VerifiedIntegerMachineChildClif> {
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
-    {
-        verify_body_inner(draft, identity, None)
-    }
-    #[cfg(not(feature = "scalar-bs-match-helper-jit"))]
-    {
-        verify_body_inner(draft, identity)
-    }
+    verify_body_inner(draft, identity, None)
 }
 
-#[cfg(feature = "scalar-bs-match-helper-jit")]
 pub(crate) fn verify_body_with_module(
     draft: &IntegerBodyDraft,
     identity: NativeFunctionIdentity,
@@ -2045,7 +2033,7 @@ pub(crate) fn verify_body_with_module(
 fn verify_body_inner(
     draft: &IntegerBodyDraft,
     identity: NativeFunctionIdentity,
-    #[cfg(feature = "scalar-bs-match-helper-jit")] module: Option<&DreamModule>,
+    module: Option<&DreamModule>,
 ) -> Option<VerifiedIntegerMachineChildClif> {
     // GlobalValueData::Load and stack-limit lowering can introduce implicit
     // backend memory operations outside the instruction memory inventory.
@@ -2059,7 +2047,6 @@ fn verify_body_inner(
     }
     verify_effect_inventory(&draft.context.func)?;
     draft.before_instruction_schema().ok()?;
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     let scalar_binary = match (module, draft.scalar_binary.is_empty()) {
         (Some(module), _) => Some(scalar_binary_calls(draft, module)?),
         (None, true) => None,
@@ -2127,7 +2114,6 @@ fn verify_body_inner(
         _ => None,
     };
     let mut calls = inventory(function).filter(|(inst, _)| {
-        #[cfg(feature = "scalar-bs-match-helper-jit")]
         if scalar_binary
             .as_ref()
             .is_some_and(|binary| binary.calls.contains(inst))
@@ -2226,7 +2212,6 @@ fn verify_body_inner(
         child_memory.as_ref(),
         &bounded_pops,
         &forwarding,
-        #[cfg(feature = "scalar-bs-match-helper-jit")]
         scalar_binary.as_ref(),
     )?;
     for index in 0..function.dfg.num_insts() {
@@ -2918,7 +2903,6 @@ fn compared_constant(
 
 /// A committed callback outcome and a poll's yield condition must use their
 /// comparison directly. A conjunction can suppress a true status or budget.
-#[cfg(feature = "scalar-bs-match-helper-jit")]
 fn exact_compared_constant(
     function: &Function,
     condition: Value,
@@ -3259,7 +3243,6 @@ mod tests {
         (draft, identity)
     }
 
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     fn scalar_binary_draft() -> (DreamModule, IntegerBodyDraft) {
         let bifs = BifTable::new();
         let beam = dreamvm_loader::parse_beam(include_bytes!(
@@ -3285,7 +3268,6 @@ mod tests {
         (module, draft)
     }
 
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     fn scalar_binary_identity(module: &DreamModule) -> NativeFunctionIdentity {
         let head = module
             .functions
@@ -3299,7 +3281,6 @@ mod tests {
         NativeFunctionIdentity::new(head.entry.0, NativeFunctionRole::ExecutionWordIntegerBody)
     }
 
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     #[test]
     fn scalar_binary_calls_enter_the_complete_body_inventory() {
         let (module, draft) = scalar_binary_draft();
@@ -3315,7 +3296,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     #[test]
     fn scalar_binary_full_proof_rejects_unreachable_foreign_calls() {
         let (module, mut draft) = scalar_binary_draft();
@@ -3345,7 +3325,6 @@ mod tests {
         assert!(verify_body_with_module(&draft, identity, &module).is_none());
     }
 
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     #[test]
     fn scalar_binary_full_proof_rejects_source_and_success_alias_mutations() {
         let (mut module, draft) = scalar_binary_draft();
@@ -3384,7 +3363,6 @@ mod tests {
         assert!(verify_body_with_module(&draft, identity, &module).is_none());
     }
 
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     #[test]
     fn scalar_binary_call_and_receipt_cannot_swap_the_source_register() {
         let (module, mut draft) = scalar_binary_draft();
@@ -3409,7 +3387,6 @@ mod tests {
         assert!(verify_body_with_module(&draft, identity, &module).is_none());
     }
 
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     #[test]
     fn scalar_binary_full_proof_rejects_exit_bank_and_guard_bypass() {
         let (module, mut draft) = scalar_binary_draft();
@@ -3455,7 +3432,6 @@ mod tests {
         assert!(verify_body_with_module(&draft, identity, &module).is_none());
     }
 
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     #[test]
     fn scalar_binary_source_poll_keeps_its_interrupt_and_budget_guards() {
         for mutation in 0..5 {
@@ -3546,7 +3522,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     #[test]
     fn scalar_binary_shape_rejects_target_and_scratch_mutations() {
         let (module, draft) = scalar_binary_draft();
@@ -3574,7 +3549,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     #[test]
     fn scalar_binary_shape_rejects_result_load_mutation() {
         let (module, mut draft) = scalar_binary_draft();
@@ -3592,7 +3566,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     #[test]
     fn scalar_binary_shape_rejects_signature_and_status_mutations() {
         let (module, mut draft) = scalar_binary_draft();
@@ -5151,7 +5124,7 @@ mod tests {
         use cranelift_codegen::settings;
         use cranelift_module::{Linkage, Module, default_libcall_names};
         use cranelift_object::{ObjectBuilder, ObjectModule};
-        for mutation in 0..(12 + usize::from(cfg!(feature = "scalar-bs-match-helper-jit"))) {
+        for mutation in 0..13 {
             let (body, identity) = draft("fib", "fib");
             let isa = cranelift_native::builder()
                 .unwrap()
@@ -5218,7 +5191,6 @@ mod tests {
                     assert_eq!(function.dfg.insts[branch].opcode(), Opcode::Brif);
                     function.layout.remove_inst(branch);
                 }
-                #[cfg(feature = "scalar-bs-match-helper-jit")]
                 12 => {
                     use dreamvm_native_code::{AbiHeader, AbiVersion};
                     let headers = function.layout.blocks().nth(1).unwrap();

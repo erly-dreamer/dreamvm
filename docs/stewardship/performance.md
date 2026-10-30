@@ -133,6 +133,12 @@ runtime consumer, one default-off direct-crate feature, one audited module,
 Miri, property, and injected-fault CI, plus mandatory deletion after
 rejection.
 
+The selected bounded integer JIT has an explicit default invocation exception
+in ADRs 0053 and 0065 for its audited entry and scalar callback seams. The
+callback retains the safe host projection as its measured peer. This is a
+complete-consumer performance decision with its own qualification and CI,
+not representation necessity or permission for other unsafe helpers.
+
 Necessary FFI and selected canonical foundation representations follow their
 own ADRs. ADR 0049 historically selected coallocated B5 under its then-mandatory
 physical contract. The [safe RegionSet owner](../perf/runs/safe-region-owner-2026-10-21.md)

@@ -6,15 +6,12 @@ use crate::AbiVersion;
 ///
 /// Artifact inspection preserves exact product and ABI identity. Integer
 /// invocation requires the selected service binding, completed machine-code
-/// proof and original runtime loan. Retired integer ABI 2.0 is rejected.
+/// proof and original runtime loan. Retired integer ABI 2.0 and 2.1 products are rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NativeExecutionProduct {
     /// Retired owning-term product with historical native ABI 1.2 metadata.
     LegacyOwningAbi12,
-    /// Selected execution-word integer product with bounded machine-child ABI 2.1.
-    /// Invocation remains gated independently from artifact inspection.
-    ExecutionWordIntegerMachineChildAbi21,
-    /// Experimental integer product with a scoped scalar binary callback.
+    /// Selected integer product with a scoped scalar binary callback.
     ExecutionWordIntegerScalarBinaryAbi22,
     /// Scoped canonical term-control product with native ABI 3.0.
     /// Invocation remains gated independently from artifact inspection.
@@ -30,7 +27,6 @@ impl NativeExecutionProduct {
     pub const fn abi_version(self) -> AbiVersion {
         match self {
             Self::LegacyOwningAbi12 => AbiVersion::new(1, 2),
-            Self::ExecutionWordIntegerMachineChildAbi21 => AbiVersion::new(2, 1),
             Self::ExecutionWordIntegerScalarBinaryAbi22 => AbiVersion::new(2, 2),
             Self::ScopedTermControlAbi30 => AbiVersion::new(3, 0),
             Self::ScopedTransactionAbi35 => AbiVersion::new(3, 5),
@@ -38,17 +34,12 @@ impl NativeExecutionProduct {
     }
 
     pub(crate) const fn is_execution_word_integer(self) -> bool {
-        matches!(
-            self,
-            Self::ExecutionWordIntegerMachineChildAbi21
-                | Self::ExecutionWordIntegerScalarBinaryAbi22
-        )
+        matches!(self, Self::ExecutionWordIntegerScalarBinaryAbi22)
     }
 
     pub(crate) const fn artifact_discriminant(self) -> u8 {
         match self {
             Self::LegacyOwningAbi12 => Self::LEGACY_OWNING_ABI12_DISCRIMINANT,
-            Self::ExecutionWordIntegerMachineChildAbi21 => 10,
             Self::ExecutionWordIntegerScalarBinaryAbi22 => 12,
             Self::ScopedTermControlAbi30 => 3,
             Self::ScopedTransactionAbi35 => 11,
@@ -58,7 +49,6 @@ impl NativeExecutionProduct {
     pub(crate) const fn from_artifact_discriminant(discriminant: u8) -> Option<Self> {
         match discriminant {
             Self::LEGACY_OWNING_ABI12_DISCRIMINANT => Some(Self::LegacyOwningAbi12),
-            10 => Some(Self::ExecutionWordIntegerMachineChildAbi21),
             12 => Some(Self::ExecutionWordIntegerScalarBinaryAbi22),
             3 => Some(Self::ScopedTermControlAbi30),
             11 => Some(Self::ScopedTransactionAbi35),
@@ -76,9 +66,6 @@ mod tests {
         let product = NativeExecutionProduct::LegacyOwningAbi12;
         match product {
             NativeExecutionProduct::LegacyOwningAbi12 => {}
-            NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
-                panic!("the historical product must remain selected")
-            }
             NativeExecutionProduct::ScopedTermControlAbi30
             | NativeExecutionProduct::ScopedTransactionAbi35
             | NativeExecutionProduct::ExecutionWordIntegerScalarBinaryAbi22 => {
@@ -98,11 +85,8 @@ mod tests {
         );
         assert_eq!(
             NativeExecutionProduct::from_artifact_discriminant(10),
-            Some(NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21)
-        );
-        assert_eq!(
-            NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21.abi_version(),
-            AbiVersion::new(2, 1)
+            None,
+            "the retired ABI 2.1 identity remains unrecognized"
         );
         assert_eq!(
             NativeExecutionProduct::from_artifact_discriminant(12),

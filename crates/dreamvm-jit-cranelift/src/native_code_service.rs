@@ -774,7 +774,7 @@ impl CodeBindingLease {
     }
 
     /// Join this exact artifact's site table to the reader's callable owner.
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    #[cfg(feature = "execution-word-jit")]
     pub(crate) fn scalar_binary_sites_for_reader(
         &self,
         reader: &dreamvm_interp::NativeLocalCallReader<'_, '_, '_>,
@@ -782,7 +782,6 @@ impl CodeBindingLease {
         self.scalar_binary_sites_for_callable(reader.callable())
     }
 
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     fn scalar_binary_sites_for_callable(
         &self,
         callable: &dreamvm_code_server::CallableGenerationLease,
@@ -840,7 +839,6 @@ impl Drop for BindingOpen {
 enum SelectedPacket {
     Integer {
         packet: OwnedIntegerRecursionStatepoints,
-        #[cfg(feature = "scalar-bs-match-helper-jit")]
         scalar_binary_sites: Vec<dreamvm_interp::NativeScalarBinarySite>,
     },
     #[cfg(feature = "scoped-term-control-jit")]
@@ -856,11 +854,9 @@ impl SelectedPacket {
         match self {
             Self::Integer {
                 packet,
-                #[cfg(feature = "scalar-bs-match-helper-jit")]
                 scalar_binary_sites,
             } => {
                 let bytes = packet.retained_heap_bytes()?;
-                #[cfg(feature = "scalar-bs-match-helper-jit")]
                 let bytes = {
                     let inline =
                         scalar_binary_sites
@@ -887,10 +883,8 @@ impl SelectedPacket {
         match self {
             Self::Integer {
                 packet,
-                #[cfg(feature = "scalar-bs-match-helper-jit")]
                 scalar_binary_sites,
             } => {
-                #[cfg(feature = "scalar-bs-match-helper-jit")]
                 if scalar_binary_sites
                     .iter()
                     .any(|site| !site.matches_module(module))
@@ -947,7 +941,6 @@ impl SelectedArtifactOwner {
             SelectedPacket::Transaction { .. } => None,
         }
     }
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     fn scalar_binary_sites(&self) -> Option<&[dreamvm_interp::NativeScalarBinarySite]> {
         match self.packet.as_ref()? {
             SelectedPacket::Integer {
@@ -2796,10 +2789,6 @@ impl NativeCodeService {
                         state.find_product_head(source, entry_ip, arity, product)
                     }
                     dreamvm_native_code::NativeExecutionProduct::LegacyOwningAbi12 => None,
-                    #[cfg(feature = "scalar-bs-match-helper-jit")]
-                    dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => None,
-                    #[cfg(not(feature = "scalar-bs-match-helper-jit"))]
-                    dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerScalarBinaryAbi22 => None,
                 };
                 #[cfg(not(any(
                     feature = "scoped-term-control-jit",
@@ -3635,7 +3624,6 @@ fn build_product(
                 artifact,
                 SelectedPacket::Integer {
                     packet: statepoints,
-                    #[cfg(feature = "scalar-bs-match-helper-jit")]
                     scalar_binary_sites: emitted.scalar_binary_sites,
                 },
                 0,
@@ -4009,7 +3997,7 @@ fn bind_transaction_operations(
 #[cfg(test)]
 mod tests {
     #[cfg(all(
-        feature = "scalar-bs-match-helper-jit",
+        feature = "execution-word-jit",
         target_arch = "x86_64",
         target_os = "linux",
         not(miri)
@@ -12969,7 +12957,6 @@ mod tests {
         assert!(first.matches_activation(&first_callable));
         assert!(!first.matches_activation(&second_callable));
         assert!(second.matches_activation(&second_callable));
-        #[cfg(feature = "scalar-bs-match-helper-jit")]
         {
             // Both generations use the same artifact and original source.
             // Its helper table can only be borrowed by its own callable.
@@ -13671,7 +13658,7 @@ mod tests {
         target_arch = "x86_64",
         target_os = "linux",
         not(miri),
-        feature = "scalar-bs-match-helper-jit",
+        feature = "execution-word-jit",
         feature = "test-observability"
     ))]
     #[test]

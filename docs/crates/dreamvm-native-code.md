@@ -41,12 +41,12 @@ the backend owns the object seal, generation binding, and lexical invocation.
 Return-proof preparation is bounded by the artifact metadata envelope and a
 shared source-analysis work limit.
 
-[ADR 0053](../decisions/0053-execution-word-integer-native-product.md)
-selects `ExecutionWordIntegerMachineChildAbi21` with a distinct persistent-key
+[ADR 0065](../decisions/0065-scoped-scalar-binary-match-helper.md)
+selects `ExecutionWordIntegerScalarBinaryAbi22` with a distinct persistent-key
 branch that requires actual reconstruction and provider-layout fingerprints. The legacy
 constructor cannot create that branch, and strict decoding rejects truncated
 or retagged legacy inputs. This crate does not invoke native code. The JIT
-backend selects bounded ABI 2.1 through its existing execution-word default, retaining
+backend selects bounded ABI 2.2 through its existing execution-word default, retaining
 the complete service binding and original production RunLease authority.
 Canonical key and manifest inspection remain passive validation surfaces.
 
@@ -499,9 +499,9 @@ binding directory or artifact owner.
 
 ### Selected integer product identity
 
-ADR 0053 selects `ExecutionWordIntegerMachineChildAbi21`, product discriminant 10 and ABI
-2.1, independently from invocation authority. Retired integer discriminant 2
-is rejected; no ABI 2.0 variant or layout remains selected. Artifact-key v2
+ADR 0065 selects `ExecutionWordIntegerScalarBinaryAbi22`, product discriminant
+12 and ABI 2.2, independently from invocation authority. Retired integer
+discriminants 2 and 10 are rejected. Artifact-key v2
 keeps other historical product encodings unchanged. Its selected integer branch requires reconstruction
 and provider-layout fingerprints immediately after the product tag, before the
 existing schema inputs. A private closed input enum distinguishes this branch
@@ -518,11 +518,11 @@ exact selected prefixes and one entry-to-body local 32-bit x86 relocation.
 Historical manifests refuse these new roles. The concrete producer recomputes
 layout identity from the actual prefix types and emitted signature/exit
 contract; manifest declarations remain subject to the safe physical loader.
-The selected product uses admission schema 5 with the exact 40-byte code
+The selected product uses admission schema 5 with the exact 48-byte code
 context. Other admission schemas and any code-layout mismatch are rejected.
 The provider fingerprint binds the code-prefix fields and their guard and
-debit meaning. The previous schema 4 and 32-byte integer context are no longer
-admitted.
+debit meaning. The previous schema 4 and the 32-byte and 40-byte integer
+contexts are no longer admitted.
 
 
 The sealed text descriptor admits the selected integer manifest with its

@@ -72,10 +72,10 @@ of the rest). Section 10 derives them.
 
 ## Current-ABI production boundary
 
-The selected bounded integer product is ABI 2.1, discriminant 10, under the
+The selected bounded integer product is ABI 2.2, discriminant 12, under the
 existing `execution-word-jit` default. One qualified already-loaded user-module
 CallExt source can call one closed integer child without the host dispatch
-loop. Retired integer ABI 2.0 and its temporary selector are removed. The
+loop. Retired integer ABI 2.0 and 2.1 products and temporary selectors are removed. The
 completed-CLIF and sealed-object proofs remain required. Scoped term-control
 ABI 3.0 keeps its separate contract. The prepared-effect product in ADR 0057
 was rejected and deleted.
@@ -377,7 +377,7 @@ every assumption.
 
 ### 2.1 Current-ABI frame consumer: retain the integer bank across real yields
 
-The bounded cut keeps the current `ExecutionWordIntegerMachineChildAbi21` product
+The bounded cut keeps the current `ExecutionWordIntegerScalarBinaryAbi22` product
 and its admitted operations and bounded parent capacity. Its X, current Y and
 parent banks become process-owned storage that survives a real budget yield.
 GC visits that storage directly. Before ordinary bytecode, an interpreted
@@ -1127,7 +1127,7 @@ per pass is under 2 percent of its 262,144 field steps), try and catch
 ### 2.7 The product
 
 `ExecutionWordNativeAbi40`, artifact discriminant 9, ABI 4.0, replacing
-`ExecutionWordIntegerMachineChildAbi21` (discriminant 10) and deleting discriminants 1, 3
+`ExecutionWordIntegerScalarBinaryAbi22` (discriminant 12) and deleting discriminants 1, 3
 and 8. Target unchanged: little-endian x86-64 Linux, System V. Entry
 `entry(runtime*, code*, frame*) -> u32` as today
 (`crates/dreamvm-jit-cranelift/src/execution_word_lowering/entry_adapter.rs:19-41`).
@@ -1288,7 +1288,7 @@ boundaries change.
 | Host emulation | `ScalarCalls`, `prepare_scalar_calls`, `scalar_leaf`, Forward and FixedCounter projections (`execution_word_invocation.rs:465-622`, `:966-1058`); the host use of `try_binary_operation` |
 | Per-call facts | `external_call_entry_cost` per call (`selected_native_entry.rs:3434-3491`), native `site_facts` packing (`activated_module.rs:98`, `:305-320`) |
 | ADR 0054 product | feature `scoped-term-control-jit`; `term_invocation.rs` (346), `term_control.rs` lowering (1,095), `term_entry_adapter.rs` (344), the term text provider, interp `selected_native_term_control.rs` (2,284), statepoint `term_control.rs` (704), `run_dispatcher_with_native_term_entry`'s term arm |
-| Residual features and products | `nested-native-callers-consumer` and its bin; `unsafe-jit` legacy inspection forwarding through sched, facade and CLI; `LegacyOwningAbi12`, `ScopedTermControlAbi30`, `ExecutionWordIntegerMachineChildAbi21`; helper catalog v1 (`helper.rs`, replaced by v2) |
+| Residual features and products | `nested-native-callers-consumer` and its bin; `unsafe-jit` legacy inspection forwarding through sched, facade and CLI; `LegacyOwningAbi12`, `ScopedTermControlAbi30`, `ExecutionWordIntegerScalarBinaryAbi22`; helper catalog v1 (`helper.rs`, replaced by v2) |
 | Per-call probing | the native-service cold-entry probe under the VM-wide mutex for sites that have a native state (`native_code_service.rs:2646`); the trace `RwLock` read per nomination |
 
 ## 8. Test plan
@@ -1393,7 +1393,7 @@ design will cure the measured loss. Any future native experiment needs a new
 measured cause and a complete consumer. The original pre-C1/C3 recovery target
 is unchanged; beating a regressed native checkpoint is insufficient.
 
-The supported integer ABI 2.1 and ABI 3.0 consumers remain. ABI 3.5 remains
+The supported integer ABI 2.2 and ABI 3.0 consumers remain. ABI 3.5 remains
 unpromoted and is not a faster execution claim. Later authority cuts delete
 only the actual paths they replace and preserve exact callable/text lifetime,
 complete roots, observer behavior and paid effect settlement. The broader

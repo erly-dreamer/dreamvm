@@ -38,7 +38,6 @@ use super::{InitializedWords, RecursiveCallPublicationError, initialized_functio
 
 #[path = "integer_machine_child.rs"]
 mod machine_child;
-#[cfg(feature = "scalar-bs-match-helper-jit")]
 #[path = "integer_scalar_binary.rs"]
 pub(crate) mod scalar_binary;
 
@@ -57,7 +56,6 @@ pub(crate) enum IntegerBodyExit {
     Interrupt = 2,
     Deopt = 3,
     Refused = 4,
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     Incident = 5,
 }
 
@@ -192,7 +190,6 @@ pub(crate) struct IntegerBodyDraft {
     pub(crate) initialization: Vec<IntegerRecursionInitialization>,
     pub(crate) debits: Vec<IntegerBodyDebit>,
     pub(crate) forwardings: Vec<IntegerBodyForwarding>,
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     pub(crate) scalar_binary: Vec<scalar_binary::Emission>,
     pub(crate) refusal: IntegerBodyRefusal,
     pub(crate) defensive_refusal: IntegerBodyRefusal,
@@ -204,13 +201,11 @@ pub(crate) struct IntegerBodyDraft {
     /// the finite debit, parent and canonical reload transitions.
     pub(crate) scalar_entries: BTreeMap<Block, [Value; 2]>,
     pub(crate) source_blocks: BTreeMap<usize, Block>,
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     pub(crate) source_x_entries: BTreeMap<usize, [Value; INTEGER_RUNNING_X_WORDS]>,
     pub(crate) canonical_inputs: Vec<IntegerBodyCanonicalInput>,
 }
 
 impl IntegerBodyDraft {
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     pub(crate) fn take_scalar_binary_sites(
         &mut self,
     ) -> Result<Vec<dreamvm_interp::NativeScalarBinarySite>, RecursiveCallPublicationError> {
@@ -852,10 +847,6 @@ pub(crate) fn lower_integer_body(
                 .map(|(bif, successor)| (node.source.offset.index(), (bif, successor)))
         })
         .collect();
-    let forwarding_successors: BTreeSet<usize> = forwarding_sites
-        .values()
-        .map(|(_, successor)| *successor)
-        .collect();
     let mut publication_sources = BTreeSet::new();
     let mut external_successors = BTreeSet::new();
     for (instruction, &ip) in instructions.iter().zip(source_ips) {
@@ -988,7 +979,6 @@ pub(crate) fn lower_integer_body(
     let mut builder = FunctionBuilder::new(&mut context.func, &mut frontend);
     let mut pending_exits = Vec::new();
     let mut forwardings = Vec::new();
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     let mut scalar_binary = Vec::new();
     let mut source_x_entries = BTreeMap::new();
     let entry = builder.create_block();
@@ -1273,15 +1263,13 @@ pub(crate) fn lower_integer_body(
     };
     for (&ip, &block) in &blocks {
         switch_to_block(&mut builder, block, &variables);
-        if forwarding_successors.contains(&ip) || cfg!(feature = "scalar-bs-match-helper-jit") {
-            // Capture the source block's SSA entry before this instruction
-            // writes any register. Every X variable has a canonical entry
-            // definition, including slots unused by the source IR.
-            source_x_entries.insert(
-                ip,
-                std::array::from_fn(|index| builder.use_var(variables.x[index])),
-            );
-        }
+        // Capture the source block's SSA entry before this instruction
+        // writes any register. Every X variable has a canonical entry
+        // definition, including slots unused by the source IR.
+        source_x_entries.insert(
+            ip,
+            std::array::from_fn(|index| builder.use_var(variables.x[index])),
+        );
         let local = local_by_ip[&ip];
         let instruction = &instructions[local];
         let site = sites[&ip];
@@ -1495,7 +1483,6 @@ pub(crate) fn lower_integer_body(
             Instruction::BsStartMatch3 { .. }
             | Instruction::BsStartMatch4 { .. }
             | Instruction::BsMatch { .. } => {
-                #[cfg(feature = "scalar-bs-match-helper-jit")]
                 if let Some(row) =
                     dreamvm_interp::NativeScalarBinarySite::from_module(module, site.source)
                     && let Some(success) = blocks.get(&row.successor()).copied()
@@ -1781,7 +1768,6 @@ pub(crate) fn lower_integer_body(
             .get(&forwarding.successor.offset.index())
             .ok_or(RecursiveCallPublicationError::Semantic)?;
     }
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
     for emission in &mut scalar_binary {
         emission.successor_x = source_x_entries.get(&emission.row.successor()).copied();
         emission.failure_x = emission
@@ -1930,7 +1916,6 @@ pub(crate) fn lower_integer_body(
         initialization: initializations,
         debits,
         forwardings,
-        #[cfg(feature = "scalar-bs-match-helper-jit")]
         scalar_binary,
         defensive_refusal,
         refusal: IntegerBodyRefusal {
@@ -1943,7 +1928,6 @@ pub(crate) fn lower_integer_body(
         current_y_words: INTEGER_CURRENT_Y_WORDS as u32,
         scalar_entries: variables.scalar_entries.into_inner(),
         source_blocks: blocks,
-        #[cfg(feature = "scalar-bs-match-helper-jit")]
         source_x_entries,
         canonical_inputs,
     };
