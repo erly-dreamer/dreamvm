@@ -11838,6 +11838,26 @@ fn native_signal_limit_uses_typed_overflow_reason() {
 
 #[cfg(not(feature = "beam"))]
 #[test]
+fn native_pending_scan_observes_live_default_changes() {
+    let mut kernel = claimed_kernel();
+    let target = kernel.spawn_resident(SpawnOpts::default());
+    let sender = kernel.spawn_resident(SpawnOpts::default());
+    let sender = kernel.resident_pid(&sender).expect("sender remains resident");
+    kernel.set_max_signal_queue_len(2).unwrap();
+    kernel
+        .with_resident_mut(&target, |process| process.push_signal(Signal::link(sender)))
+        .expect("target remains resident");
+    assert!(!kernel.enforce_pending_limits());
+    kernel.set_max_signal_queue_len(0).unwrap();
+    assert!(!kernel.enforce_pending_limits());
+    assert!(kernel.resident_is_alive(&target));
+    kernel.set_max_signal_queue_len(1).unwrap();
+    assert!(kernel.enforce_pending_limits());
+    assert!(!kernel.resident_is_alive(&target));
+}
+
+#[cfg(not(feature = "beam"))]
+#[test]
 fn unbounded_queue_policy_keeps_native_scan_fast_path_disarmed() {
     let mut kernel = claimed_kernel();
     assert!(kernel.state().pending_work_defaults().get().is_empty());

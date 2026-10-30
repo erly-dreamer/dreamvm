@@ -1266,7 +1266,7 @@ impl ProcessKernel {
         for pid in &pids {
             progressed |= self.drain_native_process_signals(pid);
         }
-        let defaults = self.state().pending_work_defaults().get();
+        let defaults = self.state().cached_pending_work_defaults();
         let candidates: Vec<_> = if defaults.pending_messages().is_some() {
             pids.into_iter().chain(self.rust_host_pids()).collect()
         } else if !self.has_pending_work_limited_residents() {

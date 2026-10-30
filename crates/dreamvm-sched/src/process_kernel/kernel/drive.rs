@@ -1025,7 +1025,7 @@ impl ProcessKernel {
 
     #[cfg(not(feature = "beam"))]
     pub(in crate::process_kernel) fn enforce_pending_limits(&mut self) -> bool {
-        let defaults = self.state().pending_work_defaults().get();
+        let defaults = self.state().cached_pending_work_defaults();
         if defaults.is_empty() && !self.has_pending_work_limited_residents() {
             return false;
         }
@@ -1057,7 +1057,6 @@ impl ProcessKernel {
         dreamvm_process::PendingWorkKind,
         dreamvm_process::PendingWorkLimit,
     )> {
-        let defaults = kernel.state().pending_work_defaults();
         pids.filter_map(|pid| {
             kernel
                 .with_resident(&pid, |process| {
@@ -1067,7 +1066,10 @@ impl ProcessKernel {
                     ) {
                         return None;
                     }
-                    let limits = defaults.effective(process.pending_work_limits());
+                    let limits = kernel
+                        .state()
+                        .cached_pending_work_defaults()
+                        .tightened_with(process.pending_work_limits());
                     limits
                         .pending_signals()
                         .filter(|limit| process.pending_signal_len() as u64 >= limit.get())
@@ -1220,7 +1222,7 @@ impl ProcessKernel {
         pid: &DreamPid,
         kind: dreamvm_process::PendingWorkKind,
     ) -> Option<dreamvm_process::PendingWorkLimit> {
-        let defaults = self.state.pending_work_defaults().get();
+        let defaults = self.state.cached_pending_work_defaults();
         let default = match kind {
             dreamvm_process::PendingWorkKind::PendingMessages => defaults.pending_messages(),
             dreamvm_process::PendingWorkKind::PendingSignals => defaults.pending_signals(),
@@ -1232,8 +1234,8 @@ impl ProcessKernel {
             .with_resident(pid, |process| {
                 let limits = self
                     .state
-                    .pending_work_defaults()
-                    .effective(process.pending_work_limits());
+                    .cached_pending_work_defaults()
+                    .tightened_with(process.pending_work_limits());
                 match kind {
                     dreamvm_process::PendingWorkKind::PendingMessages => limits.pending_messages(),
                     dreamvm_process::PendingWorkKind::PendingSignals => limits.pending_signals(),
