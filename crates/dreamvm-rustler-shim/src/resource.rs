@@ -101,8 +101,9 @@ where
     /// registered as a resource type by the current module generation; when
     /// minting the magic reference fails; or when the underlying allocation
     /// fails because the VM is stopping or its finalizer admission bound
-    /// (1,048,576 permits) is exhausted. See the type-level `# Panics`
-    /// section above for the full scoping contract.
+    /// (1,048,576 permits) is exhausted, or because the resource size
+    /// overflows or the target geometry is unavailable. See the type-level
+    /// `# Panics` section above for the full scoping contract.
     pub fn new(data: T) -> Self {
         if crate::init_resource_allocation::mark_attempt() {
             panic!("rustler::ResourceArc::new is not allowed during a NIF load callback");

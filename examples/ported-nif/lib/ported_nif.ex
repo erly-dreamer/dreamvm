@@ -649,6 +649,7 @@ defmodule PortedNif do
           [copied_bytes, retained_bytes, nested_large, nested_small, copied, etf],
           &:binary.referenced_byte_size/1
         ),
+        resource_heap_probe(),
         {
           sent,
           Native.resource_read_owned(source),
@@ -672,12 +673,80 @@ defmodule PortedNif do
       {{:error, :badarg}, 81, {:error, :badarg}, 81, 81, {:error, :badarg}},
       {{:error, :badarg}, {:error, :badarg}},
       [64, 88, 88, 64, 192, 192],
+      {
+        {true, {:survived, 2_000, 2_000}, :normal},
+        {true, :killed},
+        {true, {:survived, 1_000, 1_000}, :normal},
+        {true, :killed}
+      },
       {81, 81, 81, 82, 82},
       {true, true, true, true},
       {:error, :nif_panicked}
     } = report
 
     report
+  end
+
+  defp resource_heap_probe do
+    {
+      resource_heap_worker(2_000, false, false),
+      resource_heap_worker(2_000, true, false),
+      resource_heap_worker(1_000, false, true),
+      resource_heap_worker(1_000, true, true)
+    }
+  end
+
+  defp resource_heap_worker(count, include_shared, recover) do
+    parent = self()
+
+    {pid, monitor} =
+      spawn_monitor(fn ->
+        originals = Enum.map(1..count, &Native.resource_new/1)
+
+        references =
+          if recover do
+            Enum.map(originals, fn resource ->
+              resource |> :erlang.term_to_binary() |> :erlang.binary_to_term()
+            end)
+          else
+            originals
+          end
+
+        :erlang.process_flag(:max_heap_size, %{
+          size: 45_000,
+          kill: true,
+          error_logger: false,
+          include_shared_binaries: include_shared
+        })
+
+        send(parent, {self(), :collecting})
+        true = :erlang.garbage_collect()
+        live = Enum.count(references, &(Native.resource_read_owned(&1) > 0))
+        original_live = Enum.count(originals, &(Native.resource_read_owned(&1) > 0))
+        send(parent, {self(), {:survived, live, original_live}})
+      end)
+
+    receive do
+      {^pid, :collecting} ->
+        receive do
+          {^pid, {:survived, _, _} = result} ->
+            receive do
+              {:DOWN, ^monitor, :process, ^pid, reason} -> {true, result, reason}
+            after
+              15_000 -> raise "resource heap worker did not exit"
+            end
+
+          {:DOWN, ^monitor, :process, ^pid, reason} ->
+            {true, reason}
+        after
+          15_000 -> raise "resource heap worker did not finish"
+        end
+
+      {:DOWN, ^monitor, :process, ^pid, reason} ->
+        {false, reason}
+    after
+      15_000 -> raise "resource heap worker did not start collection"
+    end
   end
 
   @doc false
