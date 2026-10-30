@@ -1243,8 +1243,9 @@ impl ProcessKernel {
             })
             .ok()
             .flatten()
-            .flatten()
-            .or(default)
+            // A live resident can legitimately have an unbounded result after
+            // defaults relax. Only a missing or unreadable resident falls back.
+            .unwrap_or(default)
     }
 
     #[cfg(all(test, not(feature = "beam")))]

@@ -548,6 +548,47 @@ fn selected_taskless_pending_limit_counts_owner_local_claim() {
         .expect("the cap observation does not fold or retire the claim");
 }
 
+#[test]
+fn taskless_message_limit_tracks_sibling_relaxation_with_local_signal_limit() {
+    let set = SchedulerSet::build(
+        Scheduler::new(AtomTable::default(), fixture_bif_table()).expect("qualified test VM clock"),
+        1,
+    );
+    let mut scheduler = set.into_schedulers().remove(0);
+    let sibling = scheduler.new_sibling(dreamvm_sched::SchedulerId(2));
+    let target = scheduler
+        .try_test_admit_resident(SpawnOpts {
+            pending_work_limits: dreamvm_process::PendingWorkLimits::new().with_pending_signals(
+                dreamvm_process::PendingWorkLimit::new(1).unwrap(),
+            ),
+            ..SpawnOpts::default()
+        })
+        .expect("taskless target is admitted");
+    let message = Arc::new(NifCallTermDocument::Atom(Atom::known("policy_change")));
+    assert!(ProcessKernel::test_selected_nif_callback_send(
+        &mut scheduler,
+        &target,
+        message,
+    ));
+    sibling.set_max_message_queue_len(1).unwrap();
+    assert_eq!(
+        scheduler.test_taskless_pending_limit_reached(
+            &target,
+            dreamvm_process::PendingWorkKind::PendingMessages,
+        ),
+        Some(dreamvm_process::PendingWorkLimit::new(1).unwrap()),
+    );
+    sibling.set_max_message_queue_len(0).unwrap();
+    assert_eq!(
+        scheduler.test_taskless_pending_limit_reached(
+            &target,
+            dreamvm_process::PendingWorkKind::PendingMessages,
+        ),
+        None,
+        "relaxed VM policy leaves messages unbounded despite the local signal limit",
+    );
+}
+
 /// An actual sibling route must interrupt the owning scheduler's idle park.
 ///
 /// The launcher boot process currently owns every BEAM child it admits, so a
