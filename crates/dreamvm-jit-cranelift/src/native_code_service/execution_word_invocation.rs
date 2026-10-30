@@ -1399,7 +1399,7 @@ impl SelectedNativeContinuation for Continuation {
                         // canonical X/Y and return records. A post-entry protocol
                         // error cannot replay the older frozen receipt.
                         let result = if loan.frozen_integer_bank_resume().is_some() {
-                            match result {
+                            match &result {
                                 Ok(NativeExit::Bytecode | NativeExit::Declined) => {
                                     if materialize_frozen_integer_bank(binding, &mut loan).is_err()
                                     {
@@ -1479,7 +1479,7 @@ impl SelectedNativeContinuation for Continuation {
                     .artifact
                     .as_ref()
                     .and_then(|artifact| artifact.integer_packet());
-                let committed = matches!(result, Ok(Ok(NativeExit::External)))
+                let committed = matches!(&result, Ok(Ok(NativeExit::External)))
                     && match (stopped, packet) {
                         (Ok(stopped), Some(packet)) => scope
                             .commit_entered_native_machine_child(
@@ -1525,7 +1525,7 @@ impl SelectedNativeContinuation for Continuation {
             // No unused exact child callable survives a Dispatcher operation,
             // quiet refill or the scope's original retirement boundary.
             drop(machine_child.take());
-            if let Ok(Ok(NativeExit::Quiet(quiet))) = result {
+            if let Ok(Ok(NativeExit::Quiet(quiet))) = &result {
                 let refill =
                     scope.with_native_local_call_entry(&self.request, |mut loan, poll, _| {
                         poll(
@@ -1558,7 +1558,7 @@ impl SelectedNativeContinuation for Continuation {
             }
             let frozen_loan_refusal = result.is_err() && scope.frozen_native_integer_bank_pending();
             #[cfg(test)]
-            if matches!(result, Ok(Ok(_))) {
+            if matches!(&result, Ok(Ok(_))) {
                 observation::record_scoped_entry(
                     self.request
                         .callable()
@@ -1568,7 +1568,7 @@ impl SelectedNativeContinuation for Continuation {
                         .source_identity,
                 );
             }
-            if matches!(result, Ok(Ok(NativeExit::External)))
+            if matches!(&result, Ok(Ok(NativeExit::External)))
                 && self.external.is_some()
                 && let Some((request, mut permit)) =
                     scope.prepare_ready_native_external_call(&self.request, retirement_pending)
@@ -1647,7 +1647,7 @@ impl SelectedNativeContinuation for Continuation {
                     return SelectedNativeScopedRunResult::new(outcome, Some(candidate));
                 }
             }
-            return if matches!(result, Ok(Ok(NativeExit::Yield | NativeExit::External))) {
+            return if matches!(&result, Ok(Ok(NativeExit::Yield | NativeExit::External))) {
                 SelectedNativeScopedRunResult::new(finish_invocation(self, result), None)
             } else {
                 let outcome = match result {
@@ -1662,6 +1662,13 @@ impl SelectedNativeContinuation for Continuation {
                         }
                     }
                     Ok(Err(())) => SelectedNativeOutcome::ProtocolFailure { displaced: None },
+                    #[cfg(feature = "scalar-bs-match-helper-jit")]
+                    Ok(Ok(NativeExit::CallbackPanic(payload))) => {
+                        SelectedNativeOutcome::FrameworkPanic {
+                            payload,
+                            displaced: None,
+                        }
+                    }
                     _ => SelectedNativeOutcome::ContinueBytecode,
                 };
                 SelectedNativeScopedRunResult::new(outcome, Some(self))
@@ -1699,6 +1706,11 @@ fn finish_invocation(
             unreachable!("private quiet frames never leave the scoped dispatcher")
         }
         Ok(Err(())) => SelectedNativeOutcome::ProtocolFailure { displaced: None },
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        Ok(Ok(NativeExit::CallbackPanic(payload))) => SelectedNativeOutcome::FrameworkPanic {
+            payload,
+            displaced: None,
+        },
     }
 }
 
@@ -1760,7 +1772,7 @@ fn decode(word: ExecutionWord) -> Result<NativeIntegerSlot, ()> {
         | DecodedExecutionWord::External(_) => Ok(NativeIntegerSlot::Resident(word)),
     }
 }
-#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "scalar-bs-match-helper-jit"), derive(Clone, Copy))]
 enum NativeExit {
     Bytecode,
     Declined,
@@ -1769,6 +1781,49 @@ enum NativeExit {
     Quiet(QuietIntegerFrame),
     PrivateDeopt(QuietIntegerFrame),
     PrivateInvariant,
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    #[allow(
+        dead_code,
+        reason = "callback installation awaits the completed proof review"
+    )]
+    CallbackPanic(Box<dyn std::any::Any + Send>),
+}
+
+#[cfg(feature = "scalar-bs-match-helper-jit")]
+#[allow(
+    dead_code,
+    reason = "callback installation awaits the completed proof review"
+)]
+fn settle_scalar_binary_incident(
+    incident: Option<crate::execution_word_lowering::scalar_binary_adapter::ScalarBinaryIncident>,
+) -> Result<NativeExit, ()> {
+    use crate::execution_word_lowering::scalar_binary_adapter::ScalarBinaryIncident;
+    match incident {
+        Some(ScalarBinaryIncident::Protocol) => Err(()),
+        Some(ScalarBinaryIncident::Panic(payload)) => Ok(NativeExit::CallbackPanic(payload)),
+        None => Ok(NativeExit::PrivateInvariant),
+    }
+}
+
+#[cfg(all(test, feature = "scalar-bs-match-helper-jit"))]
+mod scalar_binary_incident_tests {
+    use super::*;
+    use crate::execution_word_lowering::scalar_binary_adapter::ScalarBinaryIncident;
+
+    #[test]
+    fn protocol_panic_and_missing_reason_stay_distinct() {
+        assert!(settle_scalar_binary_incident(Some(ScalarBinaryIncident::Protocol)).is_err());
+        let result =
+            settle_scalar_binary_incident(Some(ScalarBinaryIncident::Panic(Box::new(23_u32))));
+        let Ok(NativeExit::CallbackPanic(payload)) = result else {
+            panic!("panic incident lost");
+        };
+        assert_eq!(payload.downcast_ref::<u32>(), Some(&23));
+        assert!(matches!(
+            settle_scalar_binary_incident(None),
+            Ok(NativeExit::PrivateInvariant)
+        ));
+    }
 }
 
 #[derive(Clone, Copy)]

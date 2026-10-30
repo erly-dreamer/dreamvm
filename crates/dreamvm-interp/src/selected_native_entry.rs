@@ -4497,6 +4497,12 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         .min(i32::MAX as u32) as i32)
     }
 
+    /// Borrow the exact callable generation that created this reader.
+    #[doc(hidden)]
+    pub fn callable(&self) -> &CallableGenerationLease {
+        self.request.callable()
+    }
+
     /// Borrow the original VM epoch while this reader is live.
     ///
     /// # Panics

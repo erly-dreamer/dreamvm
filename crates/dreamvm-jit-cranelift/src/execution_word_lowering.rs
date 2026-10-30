@@ -18,6 +18,8 @@ use dreamvm_ir::{
 
 pub(crate) mod entry_adapter;
 mod integer_body;
+#[cfg(feature = "scalar-bs-match-helper-jit")]
+pub(crate) mod scalar_binary_adapter;
 pub(crate) mod term_control;
 pub(crate) mod term_entry_adapter;
 #[cfg(feature = "scoped-transaction-jit")]

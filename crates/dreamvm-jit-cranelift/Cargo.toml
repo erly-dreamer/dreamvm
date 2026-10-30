@@ -47,6 +47,7 @@ sha2 = { workspace = true }
 loom = { workspace = true, optional = true }
 
 [dev-dependencies]
+proptest = { workspace = true }
 # The real transaction consumer links an application-style process callback.
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }

@@ -387,7 +387,29 @@ pub(crate) fn integer_provider_layout_fingerprint() -> dreamvm_native_code::Fing
     #[cfg(feature = "scalar-bs-match-helper-jit")]
     {
         digest.update(b"scoped-scalar-binary-helper.v1\0");
-        digest.update((offset_of!(CodePrefix, scalar_binary_target) as u64).to_le_bytes());
+        for value in [
+            offset_of!(CodePrefix, scalar_binary_target),
+            offset_of!(ScalarBinaryTarget, callback),
+            offset_of!(ScalarBinaryTarget, context),
+            offset_of!(ScalarBinaryTarget, scratch),
+            size_of::<ScalarBinaryTarget>(),
+            core::mem::align_of::<ScalarBinaryTarget>(),
+            size_of::<[ExecutionWord; INTEGER_RUNNING_X_WORDS]>(),
+            // SystemV, four I64 arguments and one I32 result. Callback statuses
+            // are success, mismatch, before-instruction and incident. The
+            // generated body reports an incident with its distinct status 5.
+            1,
+            4,
+            64,
+            32,
+            0,
+            1,
+            2,
+            3,
+            5,
+        ] {
+            digest.update((value as u64).to_le_bytes());
+        }
     }
     digest.update(ABI_MAGIC);
     for requirement in [
@@ -498,6 +520,8 @@ pub(crate) struct IntegerEntryInputs<'borrow, 'reader> {
     metadata: &'borrow mut [u64; 4],
     machine_child: Option<MachineChildInputs<'borrow>>,
     _forwarding_target: core::marker::PhantomData<&'borrow ArgumentForwardingTarget<'reader>>,
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    _scalar_binary_target: core::marker::PhantomData<&'borrow ScalarBinaryTarget>,
 }
 #[cfg(feature = "execution-word-jit")]
 impl<'borrow, 'reader> IntegerEntryInputs<'borrow, 'reader> {
@@ -530,6 +554,8 @@ impl<'borrow, 'reader> IntegerEntryInputs<'borrow, 'reader> {
         Some(Self {
             machine_child: None,
             _forwarding_target: core::marker::PhantomData,
+            #[cfg(feature = "scalar-bs-match-helper-jit")]
+            _scalar_binary_target: core::marker::PhantomData,
             runtime: RuntimePrefix {
                 header: header::<RuntimePrefix>(AbiKind::RUNTIME_CTX),
                 interrupt: epoch,
@@ -563,6 +589,17 @@ impl<'borrow, 'reader> IntegerEntryInputs<'borrow, 'reader> {
             metadata,
         })
     }
+    /// Install the already-qualified target for this synchronous entry.
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    #[allow(
+        dead_code,
+        reason = "the callback target remains disconnected pending proof review"
+    )]
+    pub(crate) fn with_scalar_binary_target(mut self, target: &'borrow ScalarBinaryTarget) -> Self {
+        self.code.scalar_binary_target = core::ptr::from_ref(target);
+        self
+    }
+
     pub(crate) fn banks_mut(
         &mut self,
     ) -> (
@@ -647,6 +684,27 @@ impl<'borrow, 'reader> IntegerEntryInputs<'borrow, 'reader> {
 #[cfg(all(test, feature = "execution-word-jit"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scalar_binary_product_does_not_change_the_default_prefix() {
+        #[cfg(not(feature = "scalar-bs-match-helper-jit"))]
+        {
+            assert_eq!(size_of::<CodePrefix>(), 40);
+            assert_eq!(
+                INTEGER_EXECUTION_PRODUCT.abi_version(),
+                AbiVersion::new(2, 1)
+            );
+        }
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        {
+            assert_eq!(size_of::<CodePrefix>(), 48);
+            assert_eq!(
+                INTEGER_EXECUTION_PRODUCT.abi_version(),
+                AbiVersion::new(2, 2)
+            );
+            assert_eq!(offset_of!(CodePrefix, scalar_binary_target), 40);
+        }
+    }
 
     #[test]
     fn refresh_rederives_every_bank_pointer_after_a_safe_reborrow() {

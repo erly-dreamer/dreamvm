@@ -82,14 +82,18 @@ impl PreparedIntegerTextArtifactBuild {
                     | Lowering::Semantic => Error::Lowering,
                 },
             )?;
+        let body_identity =
+            NativeFunctionIdentity::new(head.entry.0, NativeFunctionRole::ExecutionWordIntegerBody);
         #[cfg(feature = "scalar-bs-match-helper-jit")]
-        super::integer_machine_child_proof::precheck_scalar_binary_calls(&draft, module)
-            .ok_or(Error::Statepoints)?;
-        let body_proof = super::integer_machine_child_proof::verify_body(
+        let body_proof = super::integer_machine_child_proof::verify_body_with_module(
             &draft,
-            NativeFunctionIdentity::new(head.entry.0, NativeFunctionRole::ExecutionWordIntegerBody),
+            body_identity,
+            module,
         )
         .ok_or(Error::Statepoints)?;
+        #[cfg(not(feature = "scalar-bs-match-helper-jit"))]
+        let body_proof = super::integer_machine_child_proof::verify_body(&draft, body_identity)
+            .ok_or(Error::Statepoints)?;
         #[cfg(feature = "scalar-bs-match-helper-jit")]
         let scalar_binary_sites = draft
             .take_scalar_binary_sites()

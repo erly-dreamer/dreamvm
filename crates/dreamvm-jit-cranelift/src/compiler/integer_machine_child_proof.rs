@@ -289,6 +289,12 @@ struct ChildMemory {
     returned_reductions: Inst,
 }
 
+#[cfg(feature = "scalar-bs-match-helper-jit")]
+struct ScalarBinaryMemory {
+    calls: BTreeSet<Inst>,
+    reads: BTreeSet<Inst>,
+}
+
 fn word_offset(offset: i32, words: usize) -> bool {
     offset >= 0 && offset % 8 == 0 && (offset as usize) / 8 < words
 }
@@ -907,6 +913,7 @@ fn verify_body_memory(
     child: Option<&ChildMemory>,
     bounded_pops: &BTreeSet<Inst>,
     forwarding: &BTreeSet<Inst>,
+    #[cfg(feature = "scalar-bs-match-helper-jit")] scalar_binary: Option<&ScalarBinaryMemory>,
 ) -> Option<()> {
     let function = &draft.context.func;
     let cfg = ControlFlowGraph::with_function(function);
@@ -943,6 +950,10 @@ fn verify_body_memory(
         }
         function.layout.inst_block(inst)?;
         if forwarding.contains(&inst) {
+            continue;
+        }
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        if scalar_binary.is_some_and(|binary| binary.reads.contains(&inst)) {
             continue;
         }
         let (base, offset, write) = match function.dfg.insts[inst] {
@@ -1389,15 +1400,14 @@ fn small_word_branch(function: &Function, branch: Inst, word: Value) -> Option<[
     Some(blocks.map(|edge| edge.block(&function.dfg.value_lists)))
 }
 
-/// Check the source and indirect-call shape before the full body audit.
-/// This preliminary check grants no execution authority: the existing body
-/// verifier still rejects helper calls until its complete memory and edge
-/// inventories qualify them.
+/// Qualify the source-bound callback shape. The returned instruction sets are
+/// consumed by the body's complete call and memory inventories; this check
+/// alone grants no execution authority.
 #[cfg(feature = "scalar-bs-match-helper-jit")]
-pub(crate) fn precheck_scalar_binary_calls(
+fn scalar_binary_calls(
     draft: &IntegerBodyDraft,
     module: &DreamModule,
-) -> Option<()> {
+) -> Option<ScalarBinaryMemory> {
     use crate::execution_word_lowering::entry_adapter::ScalarBinaryTarget;
     let function = &draft.context.func;
     let entry = function.layout.blocks().next()?;
@@ -1407,20 +1417,41 @@ pub(crate) fn precheck_scalar_binary_calls(
     }
     let cfg = ControlFlowGraph::with_function(function);
     let dom = DominatorTree::with_function(function, &cfg);
+    let mut reachable = BTreeSet::new();
+    let mut pending = vec![entry];
+    while let Some(block) = pending.pop() {
+        if reachable.insert(block) {
+            pending.extend(cfg.succ_iter(block));
+        }
+    }
     let mut sources = BTreeSet::new();
+    let mut calls = BTreeSet::new();
+    let mut reads = BTreeSet::new();
     for (ordinal, emission) in draft.scalar_binary.iter().enumerate() {
         let row = &emission.row;
         let source = row.source();
+        let original = dreamvm_interp::NativeScalarBinarySite::from_module(module, source)?;
+        let source_block = *draft.source_blocks.get(&source.offset.index())?;
         if !sources.insert(source.offset.index())
-            || !row.matches_module(module)
+            || original.source_x() != row.source_x()
+            || original.destinations() != row.destinations()
+            || original.command_count() != row.command_count()
+            || original.successor() != row.successor()
+            || original.failure() != row.failure()
             || dreamvm_interp::StandardCost::cost(module.instructions.get(source.offset.index())?)
                 != 0
-            || draft.semantic_site(source).is_none()
-            || !dom.dominates(
-                *draft.source_blocks.get(&source.offset.index())?,
-                emission.target_load,
-                &function.layout,
+            || !matches!(
+                draft.semantic_site(source)?.reachability,
+                InstructionReachability::Reachable(_)
             )
+            || !reachable.contains(&source_block)
+            || function.layout.inst_block(emission.target_load) != Some(source_block)
+            || draft.debits.iter().any(|debit| debit.source == source)
+            || draft
+                .forwardings
+                .iter()
+                .any(|forwarding| forwarding.source == source)
+            || !calls.insert(emission.call)
         {
             return None;
         }
@@ -1436,15 +1467,24 @@ pub(crate) fn precheck_scalar_binary_calls(
         ) {
             return None;
         }
+        if !reads.insert(emission.target_load) {
+            return None;
+        }
         let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[emission.target_guard]
         else {
             return None;
         };
         if !compared_constant(function, arg, IntCC::NotEqual, target, 0)
+            || function.layout.inst_block(emission.target_guard) != Some(source_block)
+            || function
+                .layout
+                .last_inst(function.layout.inst_block(emission.target_guard)?)
+                != Some(emission.target_guard)
             || blocks[1].block(&function.dfg.value_lists) != emission.fallback
         {
             return None;
         }
+        let target_block = blocks[0].block(&function.dfg.value_lists);
         let mut fields = Vec::new();
         for (inst, offset) in [
             (
@@ -1463,6 +1503,7 @@ pub(crate) fn precheck_scalar_binary_calls(
             let value = *function.dfg.inst_results(inst).first()?;
             if !same(function, loaded(function, value, offset)?, target)
                 || !parent_guard(function, &cfg, &dom, emission.target_guard, inst)
+                || !reads.insert(inst)
             {
                 return None;
             }
@@ -1473,12 +1514,43 @@ pub(crate) fn precheck_scalar_binary_calls(
             return None;
         };
         if blocks[1].block(&function.dfg.value_lists) != emission.incident
+            || function.layout.inst_block(emission.valid_guard) != Some(target_block)
+            || function
+                .layout
+                .last_inst(function.layout.inst_block(emission.valid_guard)?)
+                != Some(emission.valid_guard)
             || fields
                 .iter()
                 .any(|value| !compared_constant(function, arg, IntCC::NotEqual, *value, 0))
             || !parent_guard(function, &cfg, &dom, emission.valid_guard, emission.call)
         {
             return None;
+        }
+        let call_block = blocks[0].block(&function.dfg.value_lists);
+        for value in emission.source_x {
+            if function.dfg.value_type(value) != I64 {
+                return None;
+            }
+            let in_target = scalar_flow::edge_value(function, value, call_block, &blocks[0])?;
+            let InstructionData::Brif {
+                blocks: source_edges,
+                ..
+            } = function.dfg.insts[emission.target_guard]
+            else {
+                return None;
+            };
+            let in_source =
+                scalar_flow::edge_value(function, in_target, target_block, &source_edges[0])?;
+            match function
+                .dfg
+                .value_def(function.dfg.resolve_aliases(in_source))
+            {
+                ValueDef::Result(inst, _)
+                    if dom.dominates(inst, emission.target_load, &function.layout) => {}
+                ValueDef::Param(block, _)
+                    if dom.dominates(block, emission.target_load, &function.layout) => {}
+                _ => return None,
+            }
         }
         let InstructionData::CallIndirect {
             opcode: Opcode::CallIndirect,
@@ -1525,6 +1597,10 @@ pub(crate) fn precheck_scalar_binary_calls(
                 emission.incident
             };
             if !compared_constant(function, arg, IntCC::Equal, status, index as u64)
+                || function
+                    .layout
+                    .last_inst(function.layout.inst_block(*branch)?)
+                    != Some(*branch)
                 || blocks[0].block(&function.dfg.value_lists) != target
                 || blocks[1].block(&function.dfg.value_lists) != other
                 || (index == 0
@@ -1533,6 +1609,71 @@ pub(crate) fn precheck_scalar_binary_calls(
             {
                 return None;
             }
+        }
+        let call_block = function.layout.inst_block(emission.call)?;
+        if function.layout.last_inst(call_block) != Some(emission.status_branches[0])
+            || function
+                .layout
+                .block_insts(call_block)
+                .skip_while(|inst| *inst != emission.call)
+                .skip(1)
+                .any(|inst| {
+                    inst != emission.status_branches[0]
+                        && (function.dfg.insts[inst].opcode().is_call()
+                            || function.dfg.insts[inst].opcode().can_load()
+                            || function.dfg.insts[inst].opcode().can_store()
+                            || function.dfg.insts[inst].opcode().is_branch())
+                })
+        {
+            return None;
+        }
+        for pair in emission.status_branches.windows(2) {
+            let block = function.layout.inst_block(pair[1])?;
+            if cfg
+                .pred_iter(block)
+                .map(|pred| pred.inst)
+                .collect::<BTreeSet<_>>()
+                != BTreeSet::from([pair[0]])
+                || function.layout.block_insts(block).any(|inst| {
+                    let opcode = function.dfg.insts[inst].opcode();
+                    opcode.is_call() || opcode.can_load() || opcode.can_store()
+                })
+            {
+                return None;
+            }
+        }
+        for (block, branch) in [
+            (emission.success, emission.status_branches[0]),
+            (emission.mismatch, emission.status_branches[1]),
+        ] {
+            if cfg.pred_iter(block).any(|pred| pred.inst != branch) {
+                return None;
+            }
+        }
+        let fallback_edges: BTreeSet<_> = cfg
+            .pred_iter(emission.fallback)
+            .map(|pred| pred.inst)
+            .collect();
+        if fallback_edges
+            != [emission.target_guard, emission.status_branches[2]]
+                .into_iter()
+                .collect()
+        {
+            return None;
+        }
+        let mut incident_edges: BTreeSet<_> = [emission.valid_guard, emission.status_branches[2]]
+            .into_iter()
+            .collect();
+        if row.failure().is_none() {
+            incident_edges.insert(emission.mismatch_jump);
+        }
+        if cfg
+            .pred_iter(emission.incident)
+            .map(|pred| pred.inst)
+            .collect::<BTreeSet<_>>()
+            != incident_edges
+        {
+            return None;
         }
         if emission.results.len() != row.destinations().len().checked_sub(1)? {
             return None;
@@ -1547,14 +1688,50 @@ pub(crate) fn precheck_scalar_binary_calls(
                 || definition(function, *value) != Some(*inst)
                 || !same(function, loaded(function, *value, index * 8)?, fields[2])
                 || function.layout.inst_block(*inst) != Some(emission.success)
+                || !parent_guard(function, &cfg, &dom, emission.status_branches[0], *inst)
+                || !reads.insert(*inst)
             {
                 return None;
             }
         }
-        if function.layout.last_inst(emission.success) != Some(emission.success_jump)
-            || function.layout.last_inst(emission.mismatch) != Some(emission.mismatch_jump)
+        if !function
+            .layout
+            .block_insts(emission.success)
+            .filter(|inst| function.dfg.insts[*inst].opcode().can_load())
+            .eq(emission.results.iter().map(|(_, inst, _)| *inst))
         {
             return None;
+        }
+        if function.layout.last_inst(emission.success) != Some(emission.success_jump)
+            || function.layout.last_inst(emission.mismatch) != Some(emission.mismatch_jump)
+            || function.layout.block_insts(emission.mismatch).any(|inst| {
+                inst != emission.mismatch_jump && {
+                    let opcode = function.dfg.insts[inst].opcode();
+                    opcode.is_call()
+                        || opcode.can_load()
+                        || opcode.can_store()
+                        || opcode.is_branch()
+                }
+            })
+        {
+            return None;
+        }
+        let normal = draft
+            .execution
+            .iter()
+            .flat_map(|ir| ir.instructions())
+            .find(|node| {
+                node.source.function == source.function
+                    && node.source.offset.index() == row.successor()
+            })?;
+        for exit in [1, 2] {
+            if !draft
+                .exits
+                .iter()
+                .any(|record| record.source == normal.source && record.exit as u32 == exit)
+            {
+                return None;
+            }
         }
         let InstructionData::Jump { destination, .. } = &function.dfg.insts[emission.success_jump]
         else {
@@ -1605,12 +1782,23 @@ pub(crate) fn precheck_scalar_binary_calls(
             let exit = draft.exits.iter().find(|exit| {
                 exit.block == block && exit.source == source && exit.exit as u32 == kind
             })?;
-            for (location, _, word) in &exit.term_stores {
+            for (location, store, word) in &exit.term_stores {
                 let dreamvm_native_statepoint::StatepointLocation::RunningXBank { index } =
                     location.location
                 else {
                     continue;
                 };
+                let InstructionData::Store {
+                    opcode: Opcode::Store,
+                    args,
+                    ..
+                } = function.dfg.insts[*store]
+                else {
+                    return None;
+                };
+                if !same(function, args[0], *word) {
+                    return None;
+                }
                 let original = emission.source_x[usize::from(index)];
                 for pred in cfg.pred_iter(block) {
                     let actual = match &function.dfg.insts[pred.inst] {
@@ -1646,12 +1834,36 @@ pub(crate) fn precheck_scalar_binary_calls(
             return None;
         }
     }
-    Some(())
+    Some(ScalarBinaryMemory { calls, reads })
 }
 
 pub(crate) fn verify_body(
     draft: &IntegerBodyDraft,
     identity: NativeFunctionIdentity,
+) -> Option<VerifiedIntegerMachineChildClif> {
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    {
+        verify_body_inner(draft, identity, None)
+    }
+    #[cfg(not(feature = "scalar-bs-match-helper-jit"))]
+    {
+        verify_body_inner(draft, identity)
+    }
+}
+
+#[cfg(feature = "scalar-bs-match-helper-jit")]
+pub(crate) fn verify_body_with_module(
+    draft: &IntegerBodyDraft,
+    identity: NativeFunctionIdentity,
+    module: &DreamModule,
+) -> Option<VerifiedIntegerMachineChildClif> {
+    verify_body_inner(draft, identity, Some(module))
+}
+
+fn verify_body_inner(
+    draft: &IntegerBodyDraft,
+    identity: NativeFunctionIdentity,
+    #[cfg(feature = "scalar-bs-match-helper-jit")] module: Option<&DreamModule>,
 ) -> Option<VerifiedIntegerMachineChildClif> {
     // GlobalValueData::Load and stack-limit lowering can introduce implicit
     // backend memory operations outside the instruction memory inventory.
@@ -1665,6 +1877,12 @@ pub(crate) fn verify_body(
     }
     verify_effect_inventory(&draft.context.func)?;
     draft.before_instruction_schema().ok()?;
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    let scalar_binary = match (module, draft.scalar_binary.is_empty()) {
+        (Some(module), _) => Some(scalar_binary_calls(draft, module)?),
+        (None, true) => None,
+        (None, false) => return None,
+    };
     let function = &draft.context.func;
     let entry_block = function.layout.blocks().next()?;
     let params = function.dfg.block_params(entry_block);
@@ -1726,7 +1944,17 @@ pub(crate) fn verify_body(
         (Some((source, arity, false)), None) if (1..=2).contains(&arity) => Some((source, arity)),
         _ => None,
     };
-    let mut calls = inventory(function);
+    let mut calls = inventory(function).filter(|(inst, _)| {
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        if scalar_binary
+            .as_ref()
+            .is_some_and(|binary| binary.calls.contains(inst))
+        {
+            return false;
+        }
+        let _ = inst;
+        true
+    });
     let call = calls.next();
     if calls.next().is_some() {
         return None;
@@ -1816,6 +2044,8 @@ pub(crate) fn verify_body(
         child_memory.as_ref(),
         &bounded_pops,
         &forwarding,
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        scalar_binary.as_ref(),
     )?;
     for index in 0..function.dfg.num_insts() {
         let inst = Inst::from_u32(u32::try_from(index).ok()?);
@@ -2825,6 +3055,250 @@ mod tests {
         let draft =
             lower_execution_word_integer_body(&module, head, &bifs, CallConv::SystemV).unwrap();
         (draft, identity)
+    }
+
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    fn scalar_binary_draft() -> (DreamModule, IntegerBodyDraft) {
+        let bifs = BifTable::new();
+        let beam = dreamvm_loader::parse_beam(include_bytes!(
+            "../../../dreamvm-test-fixtures/fixtures/subsys_binparse.beam"
+        ))
+        .unwrap();
+        let module = dreamvm_ir::lower(&beam, &bifs).unwrap();
+        let head = module
+            .functions
+            .iter()
+            .find(|function| {
+                module
+                    .atom(function.name)
+                    .is_some_and(|name| name.as_str() == "walk")
+            })
+            .unwrap();
+        let draft =
+            lower_execution_word_integer_body(&module, head, &bifs, CallConv::SystemV).unwrap();
+        assert!(
+            !draft.scalar_binary.is_empty(),
+            "fixture must reach an admitted helper site"
+        );
+        (module, draft)
+    }
+
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    fn scalar_binary_identity(module: &DreamModule) -> NativeFunctionIdentity {
+        let head = module
+            .functions
+            .iter()
+            .find(|function| {
+                module
+                    .atom(function.name)
+                    .is_some_and(|name| name.as_str() == "walk")
+            })
+            .unwrap();
+        NativeFunctionIdentity::new(head.entry.0, NativeFunctionRole::ExecutionWordIntegerBody)
+    }
+
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    #[test]
+    fn scalar_binary_calls_enter_the_complete_body_inventory() {
+        let (module, draft) = scalar_binary_draft();
+        let identity = scalar_binary_identity(&module);
+        assert!(verify_body(&draft, identity).is_none());
+        assert!(verify_body_with_module(&draft, identity, &module).is_some());
+        let actual_calls: BTreeSet<_> = inventory(&draft.context.func)
+            .map(|(inst, _)| inst)
+            .collect();
+        assert_eq!(
+            scalar_binary_calls(&draft, &module).unwrap().calls,
+            actual_calls
+        );
+    }
+
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    #[test]
+    fn scalar_binary_full_proof_rejects_unreachable_foreign_calls() {
+        let (module, mut draft) = scalar_binary_draft();
+        let identity = scalar_binary_identity(&module);
+        assert!(verify_body_with_module(&draft, identity, &module).is_some());
+        let function = &mut draft.context.func;
+        let block = function.dfg.make_block();
+        function.layout.append_block(block);
+        let call = draft.scalar_binary[0].call;
+        let InstructionData::CallIndirect { sig_ref, .. } = function.dfg.insts[call] else {
+            unreachable!()
+        };
+        let mut cursor = FuncCursor::new(function).at_bottom(block);
+        let pointer = cursor.ins().iconst(I64, 1);
+        let values = [cursor.ins().iconst(I64, 0); 4];
+        cursor.ins().call_indirect(sig_ref, pointer, &values);
+        let status = cursor.ins().iconst(I32, 5);
+        cursor.ins().return_(&[status]);
+        drop(cursor);
+        assert!(verify_body_with_module(&draft, identity, &module).is_none());
+
+        let (module, mut draft) = scalar_binary_draft();
+        let identity = scalar_binary_identity(&module);
+        let call = draft.scalar_binary[0].call;
+        draft.context.func.layout.remove_inst(call);
+        assert!(verify_body_with_module(&draft, identity, &module).is_none());
+    }
+
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    #[test]
+    fn scalar_binary_full_proof_rejects_source_and_success_alias_mutations() {
+        let (mut module, draft) = scalar_binary_draft();
+        let identity = scalar_binary_identity(&module);
+        let source = draft.scalar_binary[0].row.source();
+        module.instructions[source.offset.index()] = dreamvm_ir::Instruction::Return;
+        assert!(verify_body_with_module(&draft, identity, &module).is_none());
+
+        let (module, mut draft) = scalar_binary_draft();
+        let identity = scalar_binary_identity(&module);
+        let emission = draft
+            .scalar_binary
+            .iter()
+            .find(|emission| !emission.results.is_empty())
+            .unwrap();
+        let result = emission.results[0].2;
+        let destination = emission.results[0].0;
+        let original = emission.source_x[usize::from(emission.row.source_x())];
+        let jump = emission.success_jump;
+        let args = draft.context.func.dfg.inst_args_mut(jump);
+        if let Some(transmitted) = args.iter_mut().find(|arg| **arg == result) {
+            *transmitted = original;
+        } else {
+            draft
+                .scalar_binary
+                .iter_mut()
+                .find(|site| site.success_jump == jump)
+                .unwrap()
+                .successor_x
+                .as_mut()
+                .unwrap()[match destination {
+                Register::X(index) => usize::from(index),
+                _ => unreachable!(),
+            }] = original;
+        }
+        assert!(verify_body_with_module(&draft, identity, &module).is_none());
+    }
+
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    #[test]
+    fn scalar_binary_full_proof_rejects_exit_bank_and_guard_bypass() {
+        let (module, mut draft) = scalar_binary_draft();
+        let identity = scalar_binary_identity(&module);
+        let exit = draft
+            .exits
+            .iter()
+            .find(|exit| exit.block == draft.scalar_binary[0].incident)
+            .unwrap();
+        let store = exit
+            .term_stores
+            .iter()
+            .find_map(|(location, store, _)| {
+                matches!(
+                    location.location,
+                    dreamvm_native_statepoint::StatepointLocation::RunningXBank { .. }
+                )
+                .then_some(*store)
+            })
+            .unwrap();
+        let wrong = FuncCursor::new(&mut draft.context.func)
+            .at_inst(store)
+            .ins()
+            .iconst(I64, 0x1234);
+        draft.context.func.dfg.inst_args_mut(store)[0] = wrong;
+        assert!(verify_body_with_module(&draft, identity, &module).is_none());
+
+        let (module, mut draft) = scalar_binary_draft();
+        let identity = scalar_binary_identity(&module);
+        let emission = &draft.scalar_binary[0];
+        let accepted = draft.context.func.layout.inst_block(emission.call).unwrap();
+        let edge = cranelift_codegen::ir::BlockCall::new(
+            accepted,
+            [],
+            &mut draft.context.func.dfg.value_lists,
+        );
+        let InstructionData::Brif { blocks, .. } =
+            &mut draft.context.func.dfg.insts[emission.target_guard]
+        else {
+            unreachable!()
+        };
+        blocks[0] = edge;
+        assert!(verify_body_with_module(&draft, identity, &module).is_none());
+    }
+
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    #[test]
+    fn scalar_binary_shape_rejects_target_and_scratch_mutations() {
+        let (module, draft) = scalar_binary_draft();
+        assert!(scalar_binary_calls(&draft, &module).is_some());
+        for field in 0..4 {
+            let (module, mut draft) = scalar_binary_draft();
+            let emission = &draft.scalar_binary[0];
+            let inst = [
+                emission.target_load,
+                emission.callback_load,
+                emission.context_load,
+                emission.scratch_load,
+            ][field];
+            let InstructionData::Load { offset, .. } = &mut draft.context.func.dfg.insts[inst]
+            else {
+                panic!("recorded target field is an actual load");
+            };
+            *offset = (i32::from(*offset) + 8).into();
+            assert!(
+                scalar_binary_calls(&draft, &module).is_none(),
+                "field {field}"
+            );
+        }
+    }
+
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    #[test]
+    fn scalar_binary_shape_rejects_result_load_mutation() {
+        let (module, mut draft) = scalar_binary_draft();
+        let load = draft
+            .scalar_binary
+            .iter()
+            .find_map(|emission| emission.results.first().map(|(_, inst, _)| *inst))
+            .expect("fixture extracts a scalar field");
+        let InstructionData::Load { offset, .. } = &mut draft.context.func.dfg.insts[load] else {
+            panic!("result is loaded from scratch");
+        };
+        *offset = (i32::from(*offset) + 8).into();
+        assert!(scalar_binary_calls(&draft, &module).is_none());
+    }
+
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    #[test]
+    fn scalar_binary_shape_rejects_signature_and_status_mutations() {
+        let (module, mut draft) = scalar_binary_draft();
+        let call = draft.scalar_binary[0].call;
+        let InstructionData::CallIndirect { sig_ref, .. } = draft.context.func.dfg.insts[call]
+        else {
+            panic!("recorded callback is indirect");
+        };
+        draft.context.func.dfg.signatures[sig_ref].returns.clear();
+        assert!(scalar_binary_calls(&draft, &module).is_none());
+
+        for index in 0..3 {
+            let (module, mut draft) = scalar_binary_draft();
+            let branch = draft.scalar_binary[0].status_branches[index];
+            let InstructionData::Brif { arg, .. } = draft.context.func.dfg.insts[branch] else {
+                panic!("status dispatch is conditional");
+            };
+            let compare = definition(&draft.context.func, arg).unwrap();
+            let InstructionData::IntCompare { cond, .. } =
+                &mut draft.context.func.dfg.insts[compare]
+            else {
+                panic!("status branch tests the callback result");
+            };
+            *cond = IntCC::NotEqual;
+            assert!(
+                scalar_binary_calls(&draft, &module).is_none(),
+                "status {index}"
+            );
+        }
     }
 
     fn machine_call(function: &Function) -> Inst {

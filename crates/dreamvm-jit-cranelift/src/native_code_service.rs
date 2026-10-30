@@ -773,6 +773,26 @@ impl CodeBindingLease {
         (operations.len() == plan.sites().len()).then_some((plan, costs, operations))
     }
 
+    /// Join this exact artifact's site table to the reader's callable owner.
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    pub(crate) fn scalar_binary_sites_for_reader(
+        &self,
+        reader: &dreamvm_interp::NativeLocalCallReader<'_, '_, '_>,
+    ) -> Option<&[dreamvm_interp::NativeScalarBinarySite]> {
+        self.scalar_binary_sites_for_callable(reader.callable())
+    }
+
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    fn scalar_binary_sites_for_callable(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+    ) -> Option<&[dreamvm_interp::NativeScalarBinarySite]> {
+        if !self.matches_activation(callable) {
+            return None;
+        }
+        self.binding.artifact.as_ref()?.scalar_binary_sites()
+    }
+
     pub(crate) fn matches_activation(
         &self,
         callable: &dreamvm_code_server::CallableGenerationLease,
@@ -12921,6 +12941,31 @@ mod tests {
         assert!(first.matches_activation(&first_callable));
         assert!(!first.matches_activation(&second_callable));
         assert!(second.matches_activation(&second_callable));
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        {
+            // Both generations use the same artifact and original source.
+            // Its helper table can only be borrowed by its own callable.
+            assert!(
+                first
+                    .scalar_binary_sites_for_callable(&first_callable)
+                    .is_some()
+            );
+            assert!(
+                first
+                    .scalar_binary_sites_for_callable(&second_callable)
+                    .is_none()
+            );
+            assert!(
+                second
+                    .scalar_binary_sites_for_callable(&second_callable)
+                    .is_some()
+            );
+            assert!(
+                second
+                    .scalar_binary_sites_for_callable(&first_callable)
+                    .is_none()
+            );
+        }
         drop(first_callable);
         drop(second_callable);
         assert_eq!(
