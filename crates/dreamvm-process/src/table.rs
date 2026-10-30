@@ -10586,7 +10586,7 @@ impl ProcessState {
 
     /// Read the current defaults through this scheduler's generation cache.
     #[doc(hidden)]
-    pub fn cached_pending_work_defaults(&self) -> PendingWorkLimits {
+    pub fn cached_pending_work_defaults(&self) -> crate::PendingWorkLimits {
         self.pending_work_defaults
             .get_cached(&self.pending_work_defaults_cache)
     }

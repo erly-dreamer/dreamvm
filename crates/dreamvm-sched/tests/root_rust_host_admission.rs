@@ -281,3 +281,65 @@ fn sibling_root_name_race_keeps_one_exact_live_host() {
         "the rejected and admitted hosts each drop exactly once"
     );
 }
+
+#[test]
+fn rust_host_limits_follow_sibling_updates_and_local_constraint() {
+    let mut owner =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
+    let sibling = owner.new_sibling(dreamvm_sched::SchedulerId(2));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let admit = |owner: &mut Scheduler, limits| {
+        owner
+            .admit_root_rust_host(
+                RootProbe {
+                    tracker: PendingMessageTracker::new(),
+                    drops: Arc::clone(&drops),
+                },
+                RootRustHostConfig::new(
+                    SpawnOpts {
+                        pending_work_limits: limits,
+                        ..SpawnOpts::default()
+                    },
+                    "policy_probe",
+                ),
+            )
+            .expect("root host admission")
+    };
+    let sender = owner.vm_identity_domain().mint_pid(1000, 0).unwrap();
+    sibling.set_max_signal_queue_len(2).unwrap();
+    let host = admit(&mut owner, PendingWorkLimits::new());
+    owner.drive_rust_hosts_for_bench();
+    sibling.set_max_signal_queue_len(0).unwrap();
+    owner
+        .test_with_resident_mut_preserving_membership(&host, |process| {
+            process.push_signal(dreamvm_process::Signal::link(sender.clone()));
+        })
+        .expect("host remains resident");
+    owner.drive_rust_hosts_for_bench();
+    assert!(owner.is_alive(&host), "relaxed defaults preserve the host");
+
+    sibling.set_max_signal_queue_len(1).unwrap();
+    owner
+        .test_with_resident_mut_preserving_membership(&host, |process| {
+            process.push_signal(dreamvm_process::Signal::link(sender.clone()));
+        })
+        .expect("host remains resident");
+    owner.drive_rust_hosts_for_bench();
+    assert!(
+        !owner.is_alive(&host),
+        "sibling tightening terminates the host"
+    );
+
+    sibling.set_max_signal_queue_len(0).unwrap();
+    let local = admit(
+        &mut owner,
+        PendingWorkLimits::new().with_pending_signals(PendingWorkLimit::new(1).unwrap()),
+    );
+    owner
+        .test_with_resident_mut_preserving_membership(&local, |process| {
+            process.push_signal(dreamvm_process::Signal::link(sender));
+        })
+        .expect("host remains resident");
+    owner.drive_rust_hosts_for_bench();
+    assert!(!owner.is_alive(&local), "host-local limit remains in force");
+}

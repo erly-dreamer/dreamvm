@@ -4345,7 +4345,7 @@ impl Scheduler {
         if self.kernel.native_drivers_are_empty() {
             return;
         }
-        let pending_work_defaults = self.kernel.state().pending_work_defaults().get();
+        let pending_work_defaults = self.kernel.state().cached_pending_work_defaults();
         let queue_checks_armed =
             !pending_work_defaults.is_empty() || self.kernel.has_pending_work_limited_residents();
 
@@ -4364,11 +4364,11 @@ impl Scheduler {
         let overloaded: Vec<_> = signal_candidates
             .into_iter()
             .filter_map(|pid| {
-                let defaults = self.kernel.state().pending_work_defaults();
+                let defaults = self.kernel.state().cached_pending_work_defaults();
                 self.kernel
                     .with_resident(&pid, |process| {
                         let limit = defaults
-                            .effective(process.pending_work_limits())
+                            .tightened_with(process.pending_work_limits())
                             .pending_signals()?;
                         (process.pending_signal_len() as u64 >= limit.get()).then_some(limit)
                     })
@@ -4397,11 +4397,11 @@ impl Scheduler {
         let overloaded: Vec<_> = message_candidates
             .into_iter()
             .filter_map(|pid| {
-                let defaults = self.kernel.state().pending_work_defaults();
+                let defaults = self.kernel.state().cached_pending_work_defaults();
                 self.kernel
                     .with_resident(&pid, |process| {
                         let limit = defaults
-                            .effective(process.pending_work_limits())
+                            .tightened_with(process.pending_work_limits())
                             .pending_messages()?;
                         (process.pending_message_len() as u64 >= limit.get()).then_some(limit)
                     })
