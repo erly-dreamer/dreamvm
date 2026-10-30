@@ -26,6 +26,7 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Live pending-work policy, 2026-10-30](live-pending-policy-2026-10-30.md)
 - [Scoped scalar binary matching, 2026-10-30](scalar-binary-match-2026-10-30.md)
 
 - [Canonical instruction results, 2026-10-29](canonical-results-2026-10-29.md)

@@ -1,5 +1,45 @@
 # dreamvm-interp rejected performance changes
 
+## Same-frame instruction settlement
+
+The shared opcode producer was fused with its existing settlement consumer,
+then changed to lend its local canonical result. Native dispatch retained its
+raw owner and separate postlude. No new holder, unsafe code or allocation was
+introduced. The final source is `dcf6f89bf74fc8ef9818cf0e715dc529ae5cc94d`,
+measured against the selected ABI 2.2 source named in the
+[cached-policy comparison](../runs/live-pending-policy-2026-10-30.md).
+The combined candidate also contains that policy change; these results do not
+isolate a causal cost for the dispatch edit alone.
+
+The final ordinary release still copies 472 bytes after canonical cleanup
+before inspecting success. Earlier generic completion variants relocate the
+payload into additional large copies; source fusion does not prove placement.
+Final combined dispatch text grows about 12.1%, while nested stack reservations
+fall about 2.5 KiB. These static properties do not establish density or speed.
+
+Three interleaved ordinary-product pairs with A/A controls give:
+
+| Workload | CPU change | Instruction change |
+| --- | ---: | ---: |
+| Ring, 1,000 processes and 750K hops | -0.916% | +0.560% |
+| Gen_server, 300K requests | +0.144% | +1.004% |
+| ETF, 500 | +0.756% | -0.028% |
+| Parser, 1 MiB and 200 iterations | -1.246% | +0.344% |
+
+ETF is slower in every initial pair with separated ranges. An independent
+five-pair repeat costs 0.824% CPU: parent 4,224.180 ms
+(4,219.127-4,252.840), candidate 4,259.003 ms (4,255.787-4,263.965).
+All five pairs are slower; A/A CPU changes +0.204%, and sibling activity stays
+below 0.5%. Complete stdout agrees with pinned OTP 29.0.5 and counters have
+full coverage. Request ranges overlap. Ring's A/A drift is comparable to its
+small improvement. These are whole-command measurements, not original recovery.
+
+The recurring copy remains, and the small mixed gains do not repay the added
+handoff complexity and repeated ETF cost. The experiment is removed; original
+dispatch and settlement are restored. Cached enforcement is qualified
+separately. Reopen this shape only with new executed attribution or a materially
+different complete consumer design and ordinary workload evidence.
+
 ## Borrowed native-debit retirement transport
 
 - **Idea:** Keep the optional consumed native debit local to `run_slot`,

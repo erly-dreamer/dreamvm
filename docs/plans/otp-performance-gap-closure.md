@@ -89,6 +89,10 @@ remaining boundary. Large work is not a reason to substitute an easier task.
    workloads. Immutable BIF row facts, current-process target selection and
    scoped tuple coordinate reuse are integrated. Preserve dynamic costs, panic
    containment, reductions and trace boundaries while finishing real consumers.
+   Live pending-work enforcement now uses the existing scheduler defaults cache
+   through its actual homes; the [comparison](../perf/runs/live-pending-policy-2026-10-30.md)
+   qualifies local gains. Same-frame settlement is rejected and removed; the
+   canonical result copy still needs a justified complete consumer cut.
    The [extended Process BIF read loan](../perf/runs/process-bif-loan-2026-10-28.md)
    is rejected after mixed workload results and an adverse ETF comparison.
 2. Complete young-data collection on the existing physical Old-preserving

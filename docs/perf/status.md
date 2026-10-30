@@ -8,11 +8,28 @@ per-row minima from incompatible products. The
 [historical baseline](runs/pre-c1-c3-baseline-summary.md) preserves its workloads
 and settings. Current pinned OTP separately owns semantic correctness.
 
+## Live pending-work enforcement
+
+The [cached-policy consumer cut](runs/live-pending-policy-2026-10-30.md) reuses
+ProcessState's existing generation cache at actual BEAM, taskless, Fiber,
+RustHost and native-only enforcement boundaries. Local constraints and live
+updates retain their original owners. Taskless relaxation preserves a valid
+unbounded resident result instead of restoring an older finite fallback.
+Affected tests, strict lint and independent reviews pass.
+
+Three ordinary-product pairs lower ring CPU 3.095% and instructions 0.506%,
+with separated CPU ranges and every pair faster. Requests improve in all
+three pairs, but overlapping ranges limit their precise CPU claim. ETF is
+unchanged within noise. Parser CPU falls 1.075% with separated ranges and
+nearly unchanged instructions; its precise CPU cause is not isolated. These
+are local comparisons against the selected ABI 2.2 parent, not original
+recovery, startup or density results.
+
 ## Current execution attribution
 
-Fresh ordinary-release profiles of the selected ABI 2.2 product cover the
-original ring and request commands. Complete outputs match pinned OTP. The
-captures have no lost samples; corrected DWARF decoding supplies useful
+Ordinary-release profiles of the selected ABI 2.2 parent, before the cache
+consumer cut, cover the original ring and request commands. Complete outputs
+match pinned OTP. The captures have no lost samples; corrected DWARF decoding supplies useful
 callchains, with some short or unresolved stacks. These are user-cycle
 profiles, not timing comparisons or new recovery claims.
 
@@ -22,19 +39,20 @@ Across all entry-thread sample periods, instruction dispatch is present in
 assembly identifies the largest slot copy as the already rejected 184-byte
 native-debit transport. A separate 472-byte copy returns the canonical
 instruction result, including real move-only custody; samples do not identify
-its outcome variant. Source review is examining that complete dispatch and
-settlement boundary, without a new allocating error holder.
+its outcome variant. The [same-frame settlement experiment](rejected/dreamvm-interp.md#same-frame-instruction-settlement)
+retains a full copy and is removed after repeated ETF CPU loss. The original
+dispatch and settlement remain; no new allocating error holder is selected.
 
-Shared pending-work policy reads also appear through actual enforcement
-callers that bypass ProcessState's existing generation-validated defaults
-cache. That is a concrete consumer gap, not a reason to borrow identity or
-code-publication snapshots across their required visibility boundaries.
+Shared pending-work policy reads also appeared through enforcement
+callers that bypassed ProcessState's existing generation-validated defaults
+cache. The cut above closes those consumers. Identity and code-publication
+snapshots retain their distinct required visibility boundaries.
 The [dated report](runs/scalar-binary-match-2026-10-30.md#selected-product-attribution)
 records the profile limits. Earlier parser attribution nominated the scalar
 start/match boundary; its old shares no longer describe the selected parser.
 The [selected scalar callback](runs/scalar-binary-match-2026-10-30.md) removes
 the recurring start/match host boundary through the original evaluator.
-Final ordinary-default comparisons against the published parent lower
+Its frozen ordinary-default comparisons against the published parent lower
 whole-command CPU by 43.08% on the retained parser workload and 52.74% on the
 scalar field walk, with 36.10% and 44.54% fewer instructions. Their CPU ranges
 are separated. Ring costs about 1.7% CPU; startup costs about 0.9% (4.5 ms).
