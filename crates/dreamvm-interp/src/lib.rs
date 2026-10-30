@@ -10597,25 +10597,27 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 Instruction::Timeout => Some((ip, false)),
                 _ => None,
             };
-            let outcome = self.dispatch_instr(
+            let settled = self.with_dispatch_instruction_outcome(
                 instr,
                 &module_arc,
                 fcalls_before_instruction,
                 &mut ip,
                 &mut fcalls,
-            );
-            let settled = self.finish_original_instruction(
-                outcome,
-                &module_arc,
-                ip,
-                fcalls,
-                fcalls_before_instruction,
-                cost,
-                steps,
-                semantic_continuation,
-                deferred_saved_call_refresh,
-                native_trace_prebody,
-                consumed_native_debit,
+                |this, outcome, ip, fcalls| {
+                    this.finish_original_instruction(
+                        outcome,
+                        &module_arc,
+                        ip,
+                        fcalls,
+                        fcalls_before_instruction,
+                        cost,
+                        steps,
+                        semantic_continuation,
+                        deferred_saved_call_refresh,
+                        native_trace_prebody,
+                        consumed_native_debit,
+                    )
+                },
             );
             #[cfg(feature = "scoped-transaction-jit")]
             if settled.is_err() {
@@ -12327,6 +12329,28 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         ip: &mut usize,
         fcalls: &mut i32,
     ) -> Result<DispatchStep, InterpError> {
+        self.with_dispatch_instruction_outcome(
+            instr,
+            module,
+            fcalls_before_instruction,
+            ip,
+            fcalls,
+            |_, outcome, _, _| outcome,
+        )
+    }
+
+    /// Complete the original outcome while its dispatch frame is still live.
+    /// Native term dispatch retains the raw result through the identity consumer.
+    #[inline(always)]
+    fn with_dispatch_instruction_outcome<R>(
+        &mut self,
+        instr: &Instruction,
+        module: &ExecutionModuleDispatchBorrow,
+        fcalls_before_instruction: i32,
+        ip: &mut usize,
+        fcalls: &mut i32,
+        finish: impl FnOnce(&mut Self, Result<DispatchStep, InterpError>, usize, i32) -> R,
+    ) -> R {
         // The opcode arms access self.process / self.proc_ctx / self.bif_table /
         // self.cur_module directly. Rust's disjoint-field-borrow rule keeps the
         // simultaneous &mut self.process + &self.cur_module patterns working in
@@ -12353,8 +12377,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // than the trivial/guard path, so the flush/reload they pay is off the
         // hottest path.
 
-        if self.process.gates.admitted_beam_call_entry().is_some() {
-            return self.with_canonical_state(ip, fcalls, |s| {
+        let outcome = if self.process.gates.admitted_beam_call_entry().is_some() {
+            self.with_canonical_state(ip, fcalls, |s| {
                 let entry = s
                     .process
                     .gates
@@ -12374,111 +12398,112 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     } => s.selected_native_local_call_entry(argument_arity, entry.ip, kind),
                     AdmittedBeamEntryHooks::None => Ok(DispatchStep::Continue),
                 }
-            });
-        }
+            })
+        } else {
+            // HOT opcode set. The dynamic profile of the v0.6 compute-bound bar
+            // workloads (fib: Label/Line/Move/GcBif2/SelectVal/Return/Call/IsInteger/
+            // IsGe/Allocate/Deallocate; sieve adds IsNonemptyList/GetList/IsNeExact/
+            // TestHeap/PutList/CallOnly/CallExt/IsNil) -- the union covers ~100% of
+            // both workloads' dispatches. Keep these inline in `run`; route the rest
+            // to `dispatch_cold`.
+            match instr {
+                // --- trivial straight-line handlers: pure local `*ip += 1` ---
+                Instruction::Label { .. } => self.op_label_local(module, ip, fcalls),
 
-        // HOT opcode set. The dynamic profile of the v0.6 compute-bound bar
-        // workloads (fib: Label/Line/Move/GcBif2/SelectVal/Return/Call/IsInteger/
-        // IsGe/Allocate/Deallocate; sieve adds IsNonemptyList/GetList/IsNeExact/
-        // TestHeap/PutList/CallOnly/CallExt/IsNil) -- the union covers ~100% of
-        // both workloads' dispatches. Keep these inline in `run`; route the rest
-        // to `dispatch_cold`.
-        match instr {
-            // --- trivial straight-line handlers: pure local `*ip += 1` ---
-            Instruction::Label { .. } => self.op_label_local(module, ip, fcalls),
+                // Source and coverage markers only advance. Instrumented body
+                // markers enter the loaded debugger helper.
+                Instruction::Line { .. } => self.op_line_marker(module, ip),
+                Instruction::DebugLine { live, .. } => {
+                    self.with_canonical_state(ip, fcalls, |this| this.op_debug_line(module, *live))
+                }
 
-            // Source and coverage markers only advance. Instrumented body
-            // markers enter the loaded debugger helper.
-            Instruction::Line { .. } => self.op_line_marker(module, ip),
-            Instruction::DebugLine { live, .. } => {
-                self.with_canonical_state(ip, fcalls, |this| this.op_debug_line(module, *live))
+                Instruction::Move { src, dst } => self.op_move_local(src, dst, module, ip),
+
+                Instruction::Allocate { stack_need, live } => {
+                    self.op_allocate_local(stack_need, live, ip)
+                }
+
+                Instruction::AllocateHeap {
+                    stack_need,
+                    heap_need,
+                    live,
+                } => self.op_allocate_heap_local(stack_need, heap_need, live, ip),
+
+                Instruction::Deallocate { n } => self.op_deallocate_local(n, module, ip),
+
+                Instruction::TestHeap { heap_need, live } => {
+                    self.op_test_heap_local(heap_need, live, ip)
+                }
+
+                // --- handlers that touch canonical `self.process.ip` ---
+                Instruction::Return => self.with_canonical_state(ip, fcalls, |s| s.op_return()),
+
+                Instruction::Call { arity, label } => {
+                    self.with_canonical_state(ip, fcalls, |s| s.op_call(arity, label, module))
+                }
+
+                Instruction::CallOnly { arity, label } => {
+                    self.with_canonical_state(ip, fcalls, |s| s.op_call_only(arity, label, module))
+                }
+
+                Instruction::CallExt { arity, dest } => {
+                    self.op_call_ext_local(arity, dest, module, ip, fcalls)
+                }
+
+                // --- guard handlers: branch by updating loop-local `ip` ---
+                Instruction::IsEqExact { fail, a, b } => {
+                    self.op_is_eq_exact_local(fail, a, b, module, ip, fcalls)
+                }
+
+                Instruction::IsGe { fail, a, b } => self.op_is_ge_local(fail, a, b, module, ip, fcalls),
+
+                Instruction::IsLt { fail, a, b } => self.op_is_lt_local(fail, a, b, module, ip, fcalls),
+
+                Instruction::IsInteger { fail, src } => self.op_is_integer_local(fail, src, module, ip),
+
+                Instruction::IsNil { fail, src } => self.op_is_nil_local(fail, src, module, ip),
+
+                Instruction::IsNonemptyList { fail, src } => {
+                    self.op_is_nonempty_list_local(fail, src, module, ip)
+                }
+
+                Instruction::IsNeExact { fail, a, b } => {
+                    self.op_is_ne_exact_local(fail, a, b, module, ip, fcalls)
+                }
+
+                Instruction::GcBif2 {
+                    fail,
+                    live,
+                    bif,
+                    a,
+                    b,
+                    dst,
+                } => self.with_canonical_state(ip, fcalls, |s| {
+                    s.op_gc_bif2(fail, live, bif, a, b, dst, module)
+                }),
+
+                Instruction::SelectVal { src, fail, cases } => {
+                    self.with_canonical_state(ip, fcalls, |s| s.op_select_val(src, fail, cases, module))
+                }
+
+                Instruction::GetList { src, hd, tl } => {
+                    self.with_canonical_state(ip, fcalls, |s| s.op_get_list(src, hd, tl, module))
+                }
+
+                Instruction::PutList { head, tail, dst } => {
+                    self.with_canonical_state(ip, fcalls, |s| {
+                        s.op_put_list(head, tail, dst, module, fcalls_before_instruction)
+                    })
+                }
+
+                Instruction::PutTuple { dst, elements } => self.with_canonical_state(ip, fcalls, |s| {
+                    s.op_put_tuple(dst, elements, module, fcalls_before_instruction)
+                }),
+
+                _ => self.with_canonical_state(ip, fcalls, |s| s.dispatch_cold(instr, module)),
             }
-
-            Instruction::Move { src, dst } => self.op_move_local(src, dst, module, ip),
-
-            Instruction::Allocate { stack_need, live } => {
-                self.op_allocate_local(stack_need, live, ip)
-            }
-
-            Instruction::AllocateHeap {
-                stack_need,
-                heap_need,
-                live,
-            } => self.op_allocate_heap_local(stack_need, heap_need, live, ip),
-
-            Instruction::Deallocate { n } => self.op_deallocate_local(n, module, ip),
-
-            Instruction::TestHeap { heap_need, live } => {
-                self.op_test_heap_local(heap_need, live, ip)
-            }
-
-            // --- handlers that touch canonical `self.process.ip` ---
-            Instruction::Return => self.with_canonical_state(ip, fcalls, |s| s.op_return()),
-
-            Instruction::Call { arity, label } => {
-                self.with_canonical_state(ip, fcalls, |s| s.op_call(arity, label, module))
-            }
-
-            Instruction::CallOnly { arity, label } => {
-                self.with_canonical_state(ip, fcalls, |s| s.op_call_only(arity, label, module))
-            }
-
-            Instruction::CallExt { arity, dest } => {
-                self.op_call_ext_local(arity, dest, module, ip, fcalls)
-            }
-
-            // --- guard handlers: branch by updating loop-local `ip` ---
-            Instruction::IsEqExact { fail, a, b } => {
-                self.op_is_eq_exact_local(fail, a, b, module, ip, fcalls)
-            }
-
-            Instruction::IsGe { fail, a, b } => self.op_is_ge_local(fail, a, b, module, ip, fcalls),
-
-            Instruction::IsLt { fail, a, b } => self.op_is_lt_local(fail, a, b, module, ip, fcalls),
-
-            Instruction::IsInteger { fail, src } => self.op_is_integer_local(fail, src, module, ip),
-
-            Instruction::IsNil { fail, src } => self.op_is_nil_local(fail, src, module, ip),
-
-            Instruction::IsNonemptyList { fail, src } => {
-                self.op_is_nonempty_list_local(fail, src, module, ip)
-            }
-
-            Instruction::IsNeExact { fail, a, b } => {
-                self.op_is_ne_exact_local(fail, a, b, module, ip, fcalls)
-            }
-
-            Instruction::GcBif2 {
-                fail,
-                live,
-                bif,
-                a,
-                b,
-                dst,
-            } => self.with_canonical_state(ip, fcalls, |s| {
-                s.op_gc_bif2(fail, live, bif, a, b, dst, module)
-            }),
-
-            Instruction::SelectVal { src, fail, cases } => {
-                self.with_canonical_state(ip, fcalls, |s| s.op_select_val(src, fail, cases, module))
-            }
-
-            Instruction::GetList { src, hd, tl } => {
-                self.with_canonical_state(ip, fcalls, |s| s.op_get_list(src, hd, tl, module))
-            }
-
-            Instruction::PutList { head, tail, dst } => {
-                self.with_canonical_state(ip, fcalls, |s| {
-                    s.op_put_list(head, tail, dst, module, fcalls_before_instruction)
-                })
-            }
-
-            Instruction::PutTuple { dst, elements } => self.with_canonical_state(ip, fcalls, |s| {
-                s.op_put_tuple(dst, elements, module, fcalls_before_instruction)
-            }),
-
-            _ => self.with_canonical_state(ip, fcalls, |s| s.dispatch_cold(instr, module)),
-        }
+        };
+        finish(self, outcome, *ip, *fcalls)
     }
 
     /// Run a handler that operates on the canonical `self.process.ip` /
