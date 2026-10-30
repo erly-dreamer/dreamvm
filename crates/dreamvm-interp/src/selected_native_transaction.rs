@@ -1162,7 +1162,7 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         let mut fcalls = after;
         let caller_depth = self.dispatcher.process.call_stack.len();
         self.dispatcher.process.gates.expire_debugger_x_context();
-        let result = operation.invoke(
+        let mut result = operation.invoke(
             self.dispatcher,
             instruction,
             owner,
@@ -1185,7 +1185,17 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
         }
         self.dispatcher.slot_steps = steps;
         let outcome = self.dispatcher.finish_original_instruction(
-            result, owner, ip, fcalls, before, cost, steps, false, false, false, None,
+            &mut result,
+            owner,
+            ip,
+            fcalls,
+            before,
+            cost,
+            steps,
+            false,
+            false,
+            false,
+            None,
         );
         match outcome {
             Ok(DispatchInstructionOutcome::Continue {

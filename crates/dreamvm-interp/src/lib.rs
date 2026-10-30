@@ -10693,7 +10693,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     #[inline(always)]
     fn finish_original_instruction(
         &mut self,
-        outcome: Result<DispatchStep, InterpError>,
+        outcome: &mut Result<DispatchStep, InterpError>,
         module_arc: &ExecutionModuleDispatchBorrow,
         mut ip: usize,
         mut fcalls: i32,
@@ -10705,21 +10705,25 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         native_trace_prebody: bool,
         consumed_native_debit: Option<selected_native_entry::ConsumedNativeInstructionDebit>,
     ) -> Result<DispatchInstructionOutcome, InterpError> {
-        match outcome {
-            Ok(DispatchStep::Continue) => {
-                self.finish_successful_instruction_postlude(&mut ip, &mut fcalls)?;
-                Ok(DispatchInstructionOutcome::Continue { ip, fcalls })
-            }
-            Ok(step) => {
-                // Boundary: a terminal step leaves the loop. The handler set
-                // any `resume_ip` it needs inside `step`; flush the locals so
-                // the canonical fields match before `finalize_step`.
-                self.process.ip = ip;
-                self.process.fcalls = fcalls;
-                self.finalize_step(step)
-                    .map(DispatchInstructionOutcome::Finished)
-            }
+        if let Ok(step) = outcome {
+            return match *step {
+                DispatchStep::Continue => {
+                    self.finish_successful_instruction_postlude(&mut ip, &mut fcalls)?;
+                    Ok(DispatchInstructionOutcome::Continue { ip, fcalls })
+                }
+                step => {
+                    // A terminal step leaves the loop. Flush the locals before
+                    // mapping its resume coordinates to the scheduler result.
+                    self.process.ip = ip;
+                    self.process.fcalls = fcalls;
+                    self.finalize_step(step)
+                        .map(DispatchInstructionOutcome::Finished)
+                }
+            };
+        }
 
+        match std::mem::replace(outcome, Ok(DispatchStep::Continue)) {
+            Ok(_) => unreachable!("the successful outcome already returned"),
             Err(
                 e @ (InterpError::Yielded { resume_ip }
                 | InterpError::InstructionService { resume_ip }),
@@ -12335,7 +12339,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             fcalls_before_instruction,
             ip,
             fcalls,
-            |_, outcome, _, _| outcome,
+            |_, outcome, _, _| std::mem::replace(outcome, Ok(DispatchStep::Continue)),
         )
     }
 
@@ -12349,7 +12353,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         fcalls_before_instruction: i32,
         ip: &mut usize,
         fcalls: &mut i32,
-        finish: impl FnOnce(&mut Self, Result<DispatchStep, InterpError>, usize, i32) -> R,
+        finish: impl FnOnce(&mut Self, &mut Result<DispatchStep, InterpError>, usize, i32) -> R,
     ) -> R {
         // The opcode arms access self.process / self.proc_ctx / self.bif_table /
         // self.cur_module directly. Rust's disjoint-field-borrow rule keeps the
@@ -12377,7 +12381,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // than the trivial/guard path, so the flush/reload they pay is off the
         // hottest path.
 
-        let outcome = if self.process.gates.admitted_beam_call_entry().is_some() {
+        let mut outcome = if self.process.gates.admitted_beam_call_entry().is_some() {
             self.with_canonical_state(ip, fcalls, |s| {
                 let entry = s
                     .process
@@ -12513,10 +12517,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 _ => self.with_canonical_state(ip, fcalls, |s| s.dispatch_cold(instr, module)),
             }
         };
-        match outcome {
-            Ok(step) => finish(self, Ok(step), *ip, *fcalls),
-            Err(error) => finish(self, Err(error), *ip, *fcalls),
-        }
+        finish(self, &mut outcome, *ip, *fcalls)
     }
 
     /// Run a handler that operates on the canonical `self.process.ip` /
