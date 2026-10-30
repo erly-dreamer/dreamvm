@@ -23,8 +23,12 @@ use cranelift_module::{FuncId, Linkage, Module, ModuleError};
 use cranelift_object::ObjectModule;
 use dreamvm_native_code::{ABI_MAGIC, AbiHeader, AbiKind, AbiLayout, AbiVersion};
 
+#[cfg(not(feature = "scalar-bs-match-helper-jit"))]
 pub(crate) const INTEGER_EXECUTION_PRODUCT: dreamvm_native_code::NativeExecutionProduct =
     dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21;
+#[cfg(feature = "scalar-bs-match-helper-jit")]
+pub(crate) const INTEGER_EXECUTION_PRODUCT: dreamvm_native_code::NativeExecutionProduct =
+    dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerScalarBinaryAbi22;
 pub(crate) const INTEGER_BODY_ARGUMENTS: usize = 13;
 
 #[repr(C)]
@@ -38,6 +42,17 @@ pub(crate) struct CodePrefix {
     pub(crate) header: AbiHeader,
     pub(crate) target: *const MachineChildTarget<'static>,
     pub(crate) forwarding_target: *const ArgumentForwardingTarget<'static>,
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    pub(crate) scalar_binary_target: *const ScalarBinaryTarget,
+}
+
+/// Invocation-local callback and disjoint result scratch for the scalar cut.
+#[cfg(feature = "scalar-bs-match-helper-jit")]
+#[repr(C)]
+pub(crate) struct ScalarBinaryTarget {
+    pub(crate) callback: *const (),
+    pub(crate) context: *const (),
+    pub(crate) scratch: *mut u64,
 }
 
 /// Private source-bound data read by one qualified generated body.
@@ -369,6 +384,11 @@ pub(crate) fn integer_provider_layout_fingerprint() -> dreamvm_native_code::Fing
     let mut digest = Sha256::new();
     digest.update(b"DREAM.execution-word-integer.provider-layout.direct-child-body-v1\0");
     digest.update(b"canonical-arguments.scalar-bank-deopt.v1\0");
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    {
+        digest.update(b"scoped-scalar-binary-helper.v1\0");
+        digest.update((offset_of!(CodePrefix, scalar_binary_target) as u64).to_le_bytes());
+    }
     digest.update(ABI_MAGIC);
     for requirement in [
         integer_provider_requirements().runtime_ctx(),
@@ -517,6 +537,8 @@ impl<'borrow, 'reader> IntegerEntryInputs<'borrow, 'reader> {
             code: CodePrefix {
                 header: header::<CodePrefix>(AbiKind::CODE_CTX),
                 target: core::ptr::null(),
+                #[cfg(feature = "scalar-bs-match-helper-jit")]
+                scalar_binary_target: core::ptr::null(),
                 forwarding_target: forwarding_target.map_or(core::ptr::null(), |target| {
                     core::ptr::from_ref(target).cast::<ArgumentForwardingTarget<'static>>()
                 }),

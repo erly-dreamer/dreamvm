@@ -818,7 +818,11 @@ impl Drop for BindingOpen {
     reason = "the generation-owned packet retains its source plan without an extra allocation"
 )]
 enum SelectedPacket {
-    Integer(OwnedIntegerRecursionStatepoints),
+    Integer {
+        packet: OwnedIntegerRecursionStatepoints,
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        scalar_binary_sites: Vec<dreamvm_interp::NativeScalarBinarySite>,
+    },
     #[cfg(feature = "scoped-term-control-jit")]
     Term(dreamvm_native_statepoint::TermControlPlan),
     #[cfg(feature = "scoped-transaction-jit")]
@@ -830,7 +834,27 @@ enum SelectedPacket {
 impl SelectedPacket {
     fn retained_heap_bytes(&self) -> Option<u64> {
         match self {
-            Self::Integer(packet) => packet.retained_heap_bytes(),
+            Self::Integer {
+                packet,
+                #[cfg(feature = "scalar-bs-match-helper-jit")]
+                scalar_binary_sites,
+            } => {
+                let bytes = packet.retained_heap_bytes()?;
+                #[cfg(feature = "scalar-bs-match-helper-jit")]
+                let bytes = {
+                    let inline =
+                        scalar_binary_sites
+                            .capacity()
+                            .checked_mul(std::mem::size_of::<
+                                dreamvm_interp::NativeScalarBinarySite,
+                            >())?;
+                    let retained = scalar_binary_sites.iter().try_fold(inline, |total, site| {
+                        total.checked_add(site.retained_heap_bytes()?)
+                    })?;
+                    bytes.checked_add(u64::try_from(retained).ok()?)?
+                };
+                Some(bytes)
+            }
             #[cfg(feature = "scoped-term-control-jit")]
             Self::Term(packet) => packet.retained_heap_bytes(),
             #[cfg(feature = "scoped-transaction-jit")]
@@ -841,7 +865,18 @@ impl SelectedPacket {
     }
     fn bind(&self, module: &DreamModule) -> Result<(), SelectedBindingError> {
         match self {
-            Self::Integer(packet) => {
+            Self::Integer {
+                packet,
+                #[cfg(feature = "scalar-bs-match-helper-jit")]
+                scalar_binary_sites,
+            } => {
+                #[cfg(feature = "scalar-bs-match-helper-jit")]
+                if scalar_binary_sites
+                    .iter()
+                    .any(|site| !site.matches_module(module))
+                {
+                    return Err(SelectedBindingError::Source);
+                }
                 for member in packet.execution() {
                     member
                         .bind(module)
@@ -885,7 +920,20 @@ impl SelectedArtifactOwner {
     }
     fn integer_packet(&self) -> Option<&OwnedIntegerRecursionStatepoints> {
         match self.packet.as_ref()? {
-            SelectedPacket::Integer(packet) => Some(packet),
+            SelectedPacket::Integer { packet, .. } => Some(packet),
+            #[cfg(feature = "scoped-term-control-jit")]
+            SelectedPacket::Term(_) => None,
+            #[cfg(feature = "scoped-transaction-jit")]
+            SelectedPacket::Transaction { .. } => None,
+        }
+    }
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    fn scalar_binary_sites(&self) -> Option<&[dreamvm_interp::NativeScalarBinarySite]> {
+        match self.packet.as_ref()? {
+            SelectedPacket::Integer {
+                scalar_binary_sites,
+                ..
+            } => Some(scalar_binary_sites),
             #[cfg(feature = "scoped-term-control-jit")]
             SelectedPacket::Term(_) => None,
             #[cfg(feature = "scoped-transaction-jit")]
@@ -896,7 +944,7 @@ impl SelectedArtifactOwner {
     fn term_packet(&self) -> Option<&dreamvm_native_statepoint::TermControlPlan> {
         match self.packet.as_ref()? {
             SelectedPacket::Term(packet) => Some(packet),
-            SelectedPacket::Integer(_) => None,
+            SelectedPacket::Integer { .. } => None,
             #[cfg(feature = "scoped-transaction-jit")]
             SelectedPacket::Transaction { .. } => None,
         }
@@ -2728,6 +2776,10 @@ impl NativeCodeService {
                         state.find_product_head(source, entry_ip, arity, product)
                     }
                     dreamvm_native_code::NativeExecutionProduct::LegacyOwningAbi12 => None,
+                    #[cfg(feature = "scalar-bs-match-helper-jit")]
+                    dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => None,
+                    #[cfg(not(feature = "scalar-bs-match-helper-jit"))]
+                    dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerScalarBinaryAbi22 => None,
                 };
                 #[cfg(not(any(
                     feature = "scoped-term-control-jit",
@@ -3561,7 +3613,11 @@ fn build_product(
                 request.source,
                 &key,
                 artifact,
-                SelectedPacket::Integer(statepoints),
+                SelectedPacket::Integer {
+                    packet: statepoints,
+                    #[cfg(feature = "scalar-bs-match-helper-jit")]
+                    scalar_binary_sites: emitted.scalar_binary_sites,
+                },
                 0,
                 SelectedProductProof::Integer(emitted.machine_child_proof),
             )

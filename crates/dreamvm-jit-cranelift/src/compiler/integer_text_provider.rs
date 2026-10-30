@@ -36,10 +36,14 @@ pub(crate) struct PreparedIntegerTextArtifactBuild {
     entry_identity: NativeFunctionIdentity,
     body_identity: NativeFunctionIdentity,
     body_proof: super::integer_machine_child_proof::VerifiedIntegerMachineChildClif,
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    scalar_binary_sites: Vec<dreamvm_interp::NativeScalarBinarySite>,
 }
 pub(crate) struct EmittedIntegerTextArtifact {
     pub(crate) artifact: StaticModuleArtifact,
     pub(crate) statepoints: OwnedIntegerRecursionStatepoints,
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    pub(crate) scalar_binary_sites: Vec<dreamvm_interp::NativeScalarBinarySite>,
     pub(crate) machine_child_proof:
         super::integer_machine_child_proof::IntegerMachineChildObjectProof,
 }
@@ -58,28 +62,38 @@ impl PreparedIntegerTextArtifactBuild {
     ) -> Result<Self, IntegerTextProviderError> {
         use crate::execution_word_lowering::RecursiveCallPublicationError as Lowering;
         use IntegerTextProviderError as Error;
-        let draft = lower_execution_word_integer_body(module, head, bif_table, CallConv::SystemV)
-            .map_err(|error| match error {
-            // These are immutable closed-product admission restrictions,
-            // not construction failures that a resource retry can repair.
-            Lowering::NotRecursion
-            | Lowering::UnsupportedIntegerBody
-            | Lowering::UnsupportedInitialization
-            | Lowering::UninitializedWord
-            | Lowering::ProofLimit
-            | Lowering::TailFrame => Error::Unsupported,
-            Lowering::Storage => Error::Allocation,
-            Lowering::NotLocalCall
-            | Lowering::NonmemberCall
-            | Lowering::RegisterExtent
-            | Lowering::Offset
-            | Lowering::Semantic => Error::Lowering,
-        })?;
+        #[allow(unused_mut)]
+        let mut draft =
+            lower_execution_word_integer_body(module, head, bif_table, CallConv::SystemV).map_err(
+                |error| match error {
+                    // These are immutable closed-product admission restrictions,
+                    // not construction failures that a resource retry can repair.
+                    Lowering::NotRecursion
+                    | Lowering::UnsupportedIntegerBody
+                    | Lowering::UnsupportedInitialization
+                    | Lowering::UninitializedWord
+                    | Lowering::ProofLimit
+                    | Lowering::TailFrame => Error::Unsupported,
+                    Lowering::Storage => Error::Allocation,
+                    Lowering::NotLocalCall
+                    | Lowering::NonmemberCall
+                    | Lowering::RegisterExtent
+                    | Lowering::Offset
+                    | Lowering::Semantic => Error::Lowering,
+                },
+            )?;
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        super::integer_machine_child_proof::precheck_scalar_binary_calls(&draft, module)
+            .ok_or(Error::Statepoints)?;
         let body_proof = super::integer_machine_child_proof::verify_body(
             &draft,
             NativeFunctionIdentity::new(head.entry.0, NativeFunctionRole::ExecutionWordIntegerBody),
         )
         .ok_or(Error::Statepoints)?;
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        let scalar_binary_sites = draft
+            .take_scalar_binary_sites()
+            .map_err(|_| Error::Allocation)?;
         let (body, statepoints) = draft
             .into_context_and_statepoints()
             .map_err(|error| match error {
@@ -164,6 +178,8 @@ impl PreparedIntegerTextArtifactBuild {
             entry_identity,
             body_identity,
             body_proof,
+            #[cfg(feature = "scalar-bs-match-helper-jit")]
+            scalar_binary_sites,
         })
     }
     pub(crate) fn emit(
@@ -179,6 +195,8 @@ impl PreparedIntegerTextArtifactBuild {
             entry_identity,
             body_identity,
             body_proof,
+            #[cfg(feature = "scalar-bs-match-helper-jit")]
+            scalar_binary_sites,
         } = self;
         if key
             .execution_word_integer_fingerprints()
@@ -266,6 +284,8 @@ impl PreparedIntegerTextArtifactBuild {
                 manifest,
             },
             statepoints,
+            #[cfg(feature = "scalar-bs-match-helper-jit")]
+            scalar_binary_sites,
         })
     }
 }

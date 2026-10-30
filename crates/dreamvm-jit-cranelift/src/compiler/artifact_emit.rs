@@ -1614,6 +1614,14 @@ fn artifact_abi_requirements(
     key: &PersistentArtifactKey,
 ) -> Result<ArtifactAbiRequirements, ArtifactObjectError> {
     Ok(match key.dimensions().product {
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
+            return Err(ArtifactObjectError::NonPersistentPlan);
+        }
+        #[cfg(not(feature = "scalar-bs-match-helper-jit"))]
+        NativeExecutionProduct::ExecutionWordIntegerScalarBinaryAbi22 => {
+            return Err(ArtifactObjectError::NonPersistentPlan);
+        }
         NativeExecutionProduct::LegacyOwningAbi12 => {
             current_static_artifact_provider(key.dimensions().runtime.clone()).requirements()
         }

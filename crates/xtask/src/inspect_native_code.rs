@@ -688,6 +688,9 @@ fn render_dimensions(output: &mut String, prefix: &str, dimensions: &ArtifactDim
             NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
                 "ExecutionWordIntegerMachineChildAbi21"
             }
+            NativeExecutionProduct::ExecutionWordIntegerScalarBinaryAbi22 => {
+                "ExecutionWordIntegerScalarBinaryAbi22"
+            }
             NativeExecutionProduct::ScopedTermControlAbi30 => "ScopedTermControlAbi30",
             NativeExecutionProduct::ScopedTransactionAbi35 => "ScopedTransactionAbi35",
         },

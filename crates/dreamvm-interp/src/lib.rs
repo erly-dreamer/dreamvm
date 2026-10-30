@@ -388,8 +388,9 @@ pub use selected_native_entry::{
     NativeIntegerParent, NativeIntegerSlot, NativeLocalCallContextLoan, NativeLocalCallEntryMode,
     NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal, NativeLocalCallEntryRequest,
     NativeLocalCallKind, NativeLocalCallLoan, NativeLocalCallReader, NativeReadyExternalCall,
-    NativeTermControlInvocationEscape, NativeTermControlInvocationScope, NativeTermControlLoan,
-    NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
+    NativeScalarBinaryOutcome, NativeScalarBinarySite, NativeTermControlInvocationEscape,
+    NativeTermControlInvocationScope, NativeTermControlLoan, NativeTermControlResult,
+    NativeTermControlStep, NativeTermReturnRequest,
 };
 #[cfg(feature = "test-observability")]
 #[doc(hidden)]

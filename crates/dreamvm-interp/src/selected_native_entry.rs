@@ -4032,7 +4032,242 @@ pub struct NativeBinaryStep {
     /// Prepared prefix of the fixed write bank.
     pub write_count: usize,
 }
+/// Immutable scalar binary instruction metadata derived from its original module.
+/// The row carries no cursor, term, or generation ownership.
+#[doc(hidden)]
+pub struct NativeScalarBinarySite {
+    source: InstructionSource,
+    source_x: u16,
+    command_count: usize,
+    successor: usize,
+    failure: Option<usize>,
+    operation: NativeScalarBinaryOperation,
+}
+
+enum NativeScalarBinaryOperation {
+    Start(Register),
+    Match(ResidentBinaryMatchAnswer),
+}
+
+impl NativeScalarBinarySite {
+    /// Admit only the scalar forms handled by the original reader.
+    pub fn from_module(
+        module: &dreamvm_ir::DreamModule,
+        source: InstructionSource,
+    ) -> Option<Self> {
+        let ip = source.offset.index();
+        if source.function.module != module.semantic_identity()
+            || module.function_at_ip(ip)?.entry != source.function.entry
+        {
+            return None;
+        }
+        let x = |register: Register| match register {
+            Register::X(index) if usize::from(index) < INTEGER_RUNNING_X_WORDS => Some(index),
+            _ => None,
+        };
+        match module.instructions.get(ip)? {
+            Instruction::BsStartMatch3 {
+                src: Operand::Register(src),
+                dst,
+                ..
+            }
+            | Instruction::BsStartMatch4 {
+                src: Operand::Register(src),
+                dst,
+                ..
+            } => {
+                let source_x = x(*src)?;
+                x(*dst)?;
+                Some(Self {
+                    source,
+                    source_x,
+                    command_count: 0,
+                    successor: ip.checked_add(1)?,
+                    failure: None,
+                    operation: NativeScalarBinaryOperation::Start(*dst),
+                })
+            }
+            Instruction::BsMatch {
+                fail,
+                ctx: Operand::Register(ctx),
+                commands,
+            } => {
+                let source_x = x(*ctx)?;
+                let mut destinations = smallvec::smallvec![*ctx];
+                for command in commands {
+                    match command {
+                        BsMatchCommand::Integer {
+                            dst,
+                            flags,
+                            size,
+                            unit,
+                            ..
+                        } if x(*dst).is_some()
+                            && !flags.signed
+                            && !flags.little
+                            && !flags.native
+                            && size
+                                .checked_mul(u64::from(*unit))
+                                .is_some_and(|bits| bits <= 60) =>
+                        {
+                            if destinations.len() == INTEGER_RUNNING_X_WORDS {
+                                return None;
+                            }
+                            destinations.try_reserve(1).ok()?;
+                            destinations.push(*dst);
+                        }
+                        BsMatchCommand::NeverMatches
+                        | BsMatchCommand::EnsureAtLeast { .. }
+                        | BsMatchCommand::EnsureExactly { .. }
+                        | BsMatchCommand::Eq { .. }
+                        | BsMatchCommand::Skip { .. } => {}
+                        _ => return None,
+                    }
+                }
+                let answer = ResidentBinaryMatchAnswer {
+                    operation: ResidentBinaryMatchOperation::Match {
+                        instruction_ip: ip,
+                        opcode_debit: Some(0),
+                    },
+                    input_count: 1,
+                    destinations,
+                    cursor_update: None,
+                };
+                Some(Self {
+                    source,
+                    source_x,
+                    command_count: commands.len(),
+                    successor: ip.checked_add(1)?,
+                    failure: Some(*module.label_offsets.get(fail)?),
+                    operation: NativeScalarBinaryOperation::Match(answer),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Heap storage retained by this row, excluding its inline representation.
+    pub fn retained_heap_bytes(&self) -> Option<usize> {
+        match &self.operation {
+            NativeScalarBinaryOperation::Start(_) => Some(0),
+            NativeScalarBinaryOperation::Match(answer) if answer.destinations.spilled() => answer
+                .destinations
+                .capacity()
+                .checked_mul(std::mem::size_of::<Register>()),
+            NativeScalarBinaryOperation::Match(_) => Some(0),
+        }
+    }
+
+    /// Rebind the sealed metadata to the exact immutable module before entry.
+    pub fn matches_module(&self, module: &dreamvm_ir::DreamModule) -> bool {
+        Self::from_module(module, self.source).is_some_and(|other| {
+            self.source_x == other.source_x
+                && self.destinations() == other.destinations()
+                && self.command_count == other.command_count
+                && self.successor == other.successor
+                && self.failure == other.failure
+        })
+    }
+
+    /// Original source of this instruction.
+    pub fn source(&self) -> InstructionSource {
+        self.source
+    }
+    /// X register holding the input context.
+    pub fn source_x(&self) -> u16 {
+        self.source_x
+    }
+    /// Ordered writes, with the context first for a match.
+    pub fn destinations(&self) -> &[Register] {
+        match &self.operation {
+            NativeScalarBinaryOperation::Start(dst) => std::slice::from_ref(dst),
+            NativeScalarBinaryOperation::Match(answer) => &answer.destinations,
+        }
+    }
+    /// Number of original commands, zero for a start.
+    pub fn command_count(&self) -> usize {
+        self.command_count
+    }
+    /// Success successor in the original module.
+    pub fn successor(&self) -> usize {
+        self.successor
+    }
+    /// Match failure successor, absent for a start.
+    pub fn failure(&self) -> Option<usize> {
+        self.failure
+    }
+}
+
+/// Outcome of an admitted scalar binary instruction.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeScalarBinaryOutcome {
+    /// The instruction completed and its prepared scalar results are in scratch.
+    Success,
+    /// The original match failed without changing its cursor.
+    Mismatch,
+    /// Execute the original instruction in the interpreter.
+    BeforeInstruction,
+}
+
 impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
+    /// Evaluate one sealed scalar site under this reader's original term loan.
+    /// Scratch is disjoint from the register banks and is meaningful only on
+    /// success. The caller writes the context and scalar results in row order.
+    ///
+    /// # Errors
+    /// Rejects a foreign source or a malformed owner word.
+    #[doc(hidden)]
+    pub fn evaluate_scalar_binary_site(
+        &self,
+        site: &NativeScalarBinarySite,
+        word: ProcessWord,
+        scratch: &mut [ProcessWord; INTEGER_RUNNING_X_WORDS],
+    ) -> Result<NativeScalarBinaryOutcome, NativeLocalCallEntryRefusal> {
+        let owner = &self.request.owner;
+        if site.source.function.module != owner.module().semantic_identity() {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let mut cached = self.binary_context(word)?;
+        let Some(context) = cached.as_mut() else {
+            return Ok(NativeScalarBinaryOutcome::BeforeInstruction);
+        };
+        let NativeScalarBinaryOperation::Match(answer) = &site.operation else {
+            return Ok(NativeScalarBinaryOutcome::Success);
+        };
+        let arguments = [word; INTEGER_RUNNING_X_WORDS + 1];
+        context
+            .with_source(|source| {
+                let evaluated = answer
+                    .evaluate_from_source_ref(
+                        &arguments[..1 + answer.destinations.len()],
+                        owner,
+                        site.source.offset.index(),
+                        None,
+                        source,
+                    )
+                    .map_err(|_| {
+                        dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed
+                    })?;
+                let Some((values, include_context)) = evaluated else {
+                    return Ok((NativeScalarBinaryOutcome::Mismatch, false));
+                };
+                if !include_context {
+                    return Ok((NativeScalarBinaryOutcome::BeforeInstruction, false));
+                }
+                for (index, value) in values.iter().enumerate() {
+                    let dreamvm_term::PreparedResidentBinaryMatchValue::Small(value) = value else {
+                        return Ok((NativeScalarBinaryOutcome::BeforeInstruction, false));
+                    };
+                    scratch[index] = dreamvm_term::execution_word_proof().small(*value).map_err(
+                        |_| dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                    )?;
+                }
+                Ok((NativeScalarBinaryOutcome::Success, true))
+            })
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)
+    }
+
     fn binary_context(
         &self,
         word: ProcessWord,
@@ -6304,4 +6539,53 @@ pub fn with_native_transaction_fallback_observation<R>(
             .get()
             .and_then(|(_, receipt)| receipt),
     )
+}
+
+#[cfg(test)]
+mod scalar_binary_site_tests {
+    use super::*;
+
+    #[test]
+    fn real_match_row_rejects_changed_source_and_unsupported_flags() {
+        let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("bin_match"))
+            .expect("committed fixture parses");
+        let mut module =
+            dreamvm_ir::lower(&beam, &dreamvm_bif_erlang::BifTable::new()).expect("fixture lowers");
+        let (ip, mut row) = module
+            .instructions
+            .iter()
+            .enumerate()
+            .find_map(|(ip, instruction)| {
+                if !matches!(instruction, Instruction::BsMatch { .. }) {
+                    return None;
+                }
+                let function = module.function_at_ip(ip)?;
+                let source = InstructionSource {
+                    function: FunctionSourceIdentity {
+                        module: module.semantic_identity(),
+                        entry: function.entry,
+                    },
+                    offset: InstructionOffset::new(ip),
+                };
+                let row = NativeScalarBinarySite::from_module(&module, source)?;
+                (row.destinations().len() > 1).then_some((ip, row))
+            })
+            .expect("fixture contains an admitted scalar integer match");
+        assert!(row.matches_module(&module));
+        row.source_x ^= 1;
+        assert!(!row.matches_module(&module));
+        row.source_x ^= 1;
+        let Instruction::BsMatch { commands, .. } = &mut module.instructions[ip] else {
+            unreachable!();
+        };
+        let flags = commands
+            .iter_mut()
+            .find_map(|command| match command {
+                BsMatchCommand::Integer { flags, .. } => Some(flags),
+                _ => None,
+            })
+            .expect("admitted row contains an integer result");
+        flags.signed = true;
+        assert!(!row.matches_module(&module));
+    }
 }

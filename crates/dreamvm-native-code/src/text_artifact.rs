@@ -906,7 +906,8 @@ impl TextArtifactDescriptor {
                     .map_err(|_| TextArtifactDescriptorError::UnsupportedProduct(product))?;
             }
             NativeExecutionProduct::LegacyOwningAbi12 => {}
-            NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
+            NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21
+            | NativeExecutionProduct::ExecutionWordIntegerScalarBinaryAbi22 => {
                 manifest
                     .key()
                     .execution_word_integer_fingerprints()

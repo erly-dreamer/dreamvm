@@ -14,6 +14,8 @@ pub enum NativeExecutionProduct {
     /// Selected execution-word integer product with bounded machine-child ABI 2.1.
     /// Invocation remains gated independently from artifact inspection.
     ExecutionWordIntegerMachineChildAbi21,
+    /// Experimental integer product with a scoped scalar binary callback.
+    ExecutionWordIntegerScalarBinaryAbi22,
     /// Scoped canonical term-control product with native ABI 3.0.
     /// Invocation remains gated independently from artifact inspection.
     ScopedTermControlAbi30,
@@ -29,19 +31,25 @@ impl NativeExecutionProduct {
         match self {
             Self::LegacyOwningAbi12 => AbiVersion::new(1, 2),
             Self::ExecutionWordIntegerMachineChildAbi21 => AbiVersion::new(2, 1),
+            Self::ExecutionWordIntegerScalarBinaryAbi22 => AbiVersion::new(2, 2),
             Self::ScopedTermControlAbi30 => AbiVersion::new(3, 0),
             Self::ScopedTransactionAbi35 => AbiVersion::new(3, 5),
         }
     }
 
     pub(crate) const fn is_execution_word_integer(self) -> bool {
-        matches!(self, Self::ExecutionWordIntegerMachineChildAbi21)
+        matches!(
+            self,
+            Self::ExecutionWordIntegerMachineChildAbi21
+                | Self::ExecutionWordIntegerScalarBinaryAbi22
+        )
     }
 
     pub(crate) const fn artifact_discriminant(self) -> u8 {
         match self {
             Self::LegacyOwningAbi12 => Self::LEGACY_OWNING_ABI12_DISCRIMINANT,
             Self::ExecutionWordIntegerMachineChildAbi21 => 10,
+            Self::ExecutionWordIntegerScalarBinaryAbi22 => 12,
             Self::ScopedTermControlAbi30 => 3,
             Self::ScopedTransactionAbi35 => 11,
         }
@@ -51,6 +59,7 @@ impl NativeExecutionProduct {
         match discriminant {
             Self::LEGACY_OWNING_ABI12_DISCRIMINANT => Some(Self::LegacyOwningAbi12),
             10 => Some(Self::ExecutionWordIntegerMachineChildAbi21),
+            12 => Some(Self::ExecutionWordIntegerScalarBinaryAbi22),
             3 => Some(Self::ScopedTermControlAbi30),
             11 => Some(Self::ScopedTransactionAbi35),
             _ => None,
@@ -71,7 +80,8 @@ mod tests {
                 panic!("the historical product must remain selected")
             }
             NativeExecutionProduct::ScopedTermControlAbi30
-            | NativeExecutionProduct::ScopedTransactionAbi35 => {
+            | NativeExecutionProduct::ScopedTransactionAbi35
+            | NativeExecutionProduct::ExecutionWordIntegerScalarBinaryAbi22 => {
                 panic!("historical identity changed")
             }
         }
@@ -93,6 +103,14 @@ mod tests {
         assert_eq!(
             NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21.abi_version(),
             AbiVersion::new(2, 1)
+        );
+        assert_eq!(
+            NativeExecutionProduct::from_artifact_discriminant(12),
+            Some(NativeExecutionProduct::ExecutionWordIntegerScalarBinaryAbi22)
+        );
+        assert_eq!(
+            NativeExecutionProduct::ExecutionWordIntegerScalarBinaryAbi22.abi_version(),
+            AbiVersion::new(2, 2)
         );
         assert_eq!(
             NativeExecutionProduct::ScopedTermControlAbi30.artifact_discriminant(),

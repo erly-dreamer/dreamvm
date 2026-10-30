@@ -844,7 +844,8 @@ impl PersistentArtifactKey {
                 }
             }
             NativeExecutionProduct::LegacyOwningAbi12 => PersistentProductInputs::Legacy,
-            NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
+            NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21
+            | NativeExecutionProduct::ExecutionWordIntegerScalarBinaryAbi22 => {
                 PersistentProductInputs::ExecutionWordInteger {
                     reconstruction: Fingerprint::new(decoder.array()?),
                     layout: Fingerprint::new(decoder.array()?),

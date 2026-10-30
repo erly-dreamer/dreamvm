@@ -4522,6 +4522,14 @@ fn load_parts_with_hooks(
     manifest.validate_object(&object)?;
     match manifest.key().dimensions().product {
         NativeExecutionProduct::LegacyOwningAbi12 => {}
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
+            return Err(SafeArtifactLoadError::IntegerProductCommitment);
+        }
+        #[cfg(not(feature = "scalar-bs-match-helper-jit"))]
+        NativeExecutionProduct::ExecutionWordIntegerScalarBinaryAbi22 => {
+            return Err(SafeArtifactLoadError::IntegerProductCommitment);
+        }
         crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT => {
             use crate::execution_word_lowering::entry_adapter::{
                 integer_provider_layout_fingerprint, integer_provider_requirements,

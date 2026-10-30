@@ -1389,6 +1389,266 @@ fn small_word_branch(function: &Function, branch: Inst, word: Value) -> Option<[
     Some(blocks.map(|edge| edge.block(&function.dfg.value_lists)))
 }
 
+/// Check the source and indirect-call shape before the full body audit.
+/// This preliminary check grants no execution authority: the existing body
+/// verifier still rejects helper calls until its complete memory and edge
+/// inventories qualify them.
+#[cfg(feature = "scalar-bs-match-helper-jit")]
+pub(crate) fn precheck_scalar_binary_calls(
+    draft: &IntegerBodyDraft,
+    module: &DreamModule,
+) -> Option<()> {
+    use crate::execution_word_lowering::entry_adapter::ScalarBinaryTarget;
+    let function = &draft.context.func;
+    let entry = function.layout.blocks().next()?;
+    let params = function.dfg.block_params(entry);
+    if params.len() != 13 {
+        return None;
+    }
+    let cfg = ControlFlowGraph::with_function(function);
+    let dom = DominatorTree::with_function(function, &cfg);
+    let mut sources = BTreeSet::new();
+    for (ordinal, emission) in draft.scalar_binary.iter().enumerate() {
+        let row = &emission.row;
+        let source = row.source();
+        if !sources.insert(source.offset.index())
+            || !row.matches_module(module)
+            || dreamvm_interp::StandardCost::cost(module.instructions.get(source.offset.index())?)
+                != 0
+            || draft.semantic_site(source).is_none()
+            || !dom.dominates(
+                *draft.source_blocks.get(&source.offset.index())?,
+                emission.target_load,
+                &function.layout,
+            )
+        {
+            return None;
+        }
+        let target = *function.dfg.inst_results(emission.target_load).first()?;
+        if !same(
+            function,
+            loaded(
+                function,
+                target,
+                offset_of!(CodePrefix, scalar_binary_target),
+            )?,
+            params[11],
+        ) {
+            return None;
+        }
+        let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[emission.target_guard]
+        else {
+            return None;
+        };
+        if !compared_constant(function, arg, IntCC::NotEqual, target, 0)
+            || blocks[1].block(&function.dfg.value_lists) != emission.fallback
+        {
+            return None;
+        }
+        let mut fields = Vec::new();
+        for (inst, offset) in [
+            (
+                emission.callback_load,
+                offset_of!(ScalarBinaryTarget, callback),
+            ),
+            (
+                emission.context_load,
+                offset_of!(ScalarBinaryTarget, context),
+            ),
+            (
+                emission.scratch_load,
+                offset_of!(ScalarBinaryTarget, scratch),
+            ),
+        ] {
+            let value = *function.dfg.inst_results(inst).first()?;
+            if !same(function, loaded(function, value, offset)?, target)
+                || !parent_guard(function, &cfg, &dom, emission.target_guard, inst)
+            {
+                return None;
+            }
+            fields.push(value);
+        }
+        let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[emission.valid_guard]
+        else {
+            return None;
+        };
+        if blocks[1].block(&function.dfg.value_lists) != emission.incident
+            || fields
+                .iter()
+                .any(|value| !compared_constant(function, arg, IntCC::NotEqual, *value, 0))
+            || !parent_guard(function, &cfg, &dom, emission.valid_guard, emission.call)
+        {
+            return None;
+        }
+        let InstructionData::CallIndirect {
+            opcode: Opcode::CallIndirect,
+            sig_ref,
+            ..
+        } = function.dfg.insts[emission.call]
+        else {
+            return None;
+        };
+        let sig = &function.dfg.signatures[sig_ref];
+        let args = function.dfg.inst_args(emission.call);
+        if sig.params != [AbiParam::new(I64); 4]
+            || sig.returns != [AbiParam::new(I32)]
+            || sig.call_conv != CallConv::SystemV
+            || args.len() != 5
+            || !same(function, args[0], fields[0])
+            || !same(function, args[1], fields[1])
+            || constant(function, args[2]) != Some(ordinal as u64)
+            || !same(function, args[3], emission.input)
+            || !same(function, args[4], fields[2])
+            || !same(
+                function,
+                emission.input,
+                emission.source_x[usize::from(row.source_x())],
+            )
+        {
+            return None;
+        }
+        let status = *function.dfg.inst_results(emission.call).first()?;
+        for (index, branch) in emission.status_branches.iter().enumerate() {
+            let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[*branch] else {
+                return None;
+            };
+            let target = match index {
+                0 => emission.success,
+                1 => emission.mismatch,
+                _ => emission.fallback,
+            };
+            let other = if index < 2 {
+                function
+                    .layout
+                    .inst_block(emission.status_branches[index + 1])?
+            } else {
+                emission.incident
+            };
+            if !compared_constant(function, arg, IntCC::Equal, status, index as u64)
+                || blocks[0].block(&function.dfg.value_lists) != target
+                || blocks[1].block(&function.dfg.value_lists) != other
+                || (index == 0
+                    && function.layout.inst_block(*branch)
+                        != function.layout.inst_block(emission.call))
+            {
+                return None;
+            }
+        }
+        if emission.results.len() != row.destinations().len().checked_sub(1)? {
+            return None;
+        }
+        for (index, ((destination, inst, value), expected)) in emission
+            .results
+            .iter()
+            .zip(row.destinations().iter().skip(1))
+            .enumerate()
+        {
+            if destination != expected
+                || definition(function, *value) != Some(*inst)
+                || !same(function, loaded(function, *value, index * 8)?, fields[2])
+                || function.layout.inst_block(*inst) != Some(emission.success)
+            {
+                return None;
+            }
+        }
+        if function.layout.last_inst(emission.success) != Some(emission.success_jump)
+            || function.layout.last_inst(emission.mismatch) != Some(emission.mismatch_jump)
+        {
+            return None;
+        }
+        let InstructionData::Jump { destination, .. } = &function.dfg.insts[emission.success_jump]
+        else {
+            return None;
+        };
+        let successor = *draft.source_blocks.get(&row.successor())?;
+        if destination.block(&function.dfg.value_lists) != successor {
+            return None;
+        }
+        let successor_x = emission.successor_x?;
+        for (index, value) in successor_x.iter().enumerate() {
+            let mut expected = emission.source_x[index];
+            for (output, register) in row.destinations().iter().enumerate() {
+                if *register == Register::X(index as u16) {
+                    expected = if output == 0 {
+                        emission.input
+                    } else {
+                        emission.results[output - 1].2
+                    };
+                }
+            }
+            let actual = scalar_flow::edge_value(function, *value, successor, destination)?;
+            if !same(function, actual, expected) {
+                return None;
+            }
+        }
+        let InstructionData::Jump { destination, .. } = &function.dfg.insts[emission.mismatch_jump]
+        else {
+            return None;
+        };
+        if let Some(failure) = row.failure() {
+            let block = *draft.source_blocks.get(&failure)?;
+            if destination.block(&function.dfg.value_lists) != block {
+                return None;
+            }
+            for (index, value) in emission.failure_x?.iter().enumerate() {
+                let actual = scalar_flow::edge_value(function, *value, block, destination)?;
+                if !same(function, actual, emission.source_x[index]) {
+                    return None;
+                }
+            }
+        } else if destination.block(&function.dfg.value_lists) != emission.incident {
+            return None;
+        }
+        // The cold exits publish the original X values on every incoming
+        // edge, including the post-callback incident edge.
+        for (block, kind) in [(emission.fallback, 3), (emission.incident, 5)] {
+            let exit = draft.exits.iter().find(|exit| {
+                exit.block == block && exit.source == source && exit.exit as u32 == kind
+            })?;
+            for (location, _, word) in &exit.term_stores {
+                let dreamvm_native_statepoint::StatepointLocation::RunningXBank { index } =
+                    location.location
+                else {
+                    continue;
+                };
+                let original = emission.source_x[usize::from(index)];
+                for pred in cfg.pred_iter(block) {
+                    let actual = match &function.dfg.insts[pred.inst] {
+                        InstructionData::Brif { blocks, .. } => {
+                            let edge = blocks
+                                .iter()
+                                .find(|edge| edge.block(&function.dfg.value_lists) == block)?;
+                            scalar_flow::edge_value(function, *word, block, edge)?
+                        }
+                        InstructionData::Jump { destination, .. }
+                            if destination.block(&function.dfg.value_lists) == block =>
+                        {
+                            scalar_flow::edge_value(function, *word, block, destination)?
+                        }
+                        _ => return None,
+                    };
+                    if !same(function, actual, original) {
+                        return None;
+                    }
+                }
+            }
+        }
+        // No call, store, poll or second branch can intervene between a
+        // committed result and its register transfer.
+        if function.layout.block_insts(emission.success).any(|inst| {
+            inst != emission.success_jump
+                && !emission.results.iter().any(|(_, load, _)| *load == inst)
+                && (function.dfg.insts[inst].opcode().is_call()
+                    || function.dfg.insts[inst].opcode().can_store()
+                    || function.dfg.insts[inst].opcode().can_load()
+                    || function.dfg.insts[inst].opcode().is_branch())
+        }) {
+            return None;
+        }
+    }
+    Some(())
+}
+
 pub(crate) fn verify_body(
     draft: &IntegerBodyDraft,
     identity: NativeFunctionIdentity,

@@ -837,7 +837,12 @@ impl PreparedMachineChild {
         if !binding.matches_activation(request.callable()) {
             return None;
         }
-        let child_packet = binding.binding.artifact.as_ref()?.integer_packet()?;
+        let child_artifact = binding.binding.artifact.as_ref()?;
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        if !child_artifact.scalar_binary_sites()?.is_empty() {
+            return None;
+        }
+        let child_packet = child_artifact.integer_packet()?;
         if child_packet.has_external_calls() {
             return None;
         }

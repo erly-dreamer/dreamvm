@@ -59,6 +59,7 @@ use support::{otp_root, tempdir};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 /// The probe. Every line prints one verdict; nothing else is compared.
 const PROBE_SRC: &str = r#"-module(dream_trace_ctx_probe).
@@ -212,4 +213,56 @@ fn dream_traced_match_context_argument_matches_otp() {
          abort the VM.\n\
          DREAM raw output:\n{dream}"
     );
+}
+
+#[test]
+fn scalar_match_consumers_match_pinned_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let dir = tempdir("scalar-match-consumer");
+    std::fs::write(
+        dir.join("binary_match_admission.beam"),
+        dreamvm_test_fixtures::fixture_bytes("binary_match_admission"),
+    )
+    .expect("stage pinned binary-match fixture");
+
+    let run = |dream: bool| {
+        let binary = if dream {
+            support::dream_bin()
+        } else {
+            support::tool_bin(&otp_root, "erl")
+        };
+        let mut command = Command::new(binary);
+        if dream {
+            command.arg("erl");
+        }
+        command
+            .args(["+S", "1", "-noshell", "-pa"])
+            .arg(&dir)
+            .args([
+                "-eval",
+                "io:format(\"~0p~n\", [binary_match_admission:scalar_match_probe()]), halt(0).",
+            ])
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("RUST_LOG", "off");
+        let output = support::run_bounded(command, Duration::from_secs(45));
+        assert!(
+            output.status.success() && !output.timed_out,
+            "scalar match probe failed: status {}, timeout {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            output.timed_out,
+            output.stdout,
+            output.stderr,
+        );
+        output.stdout
+    };
+
+    let otp = run(false);
+    assert!(
+        otp.contains("{3,<<3:2>>}") && otp.contains("{6000,<<>>}"),
+        "pinned OTP did not execute the expected scalar match paths: {otp}"
+    );
+    let dream = run(true);
+    assert_eq!(dream, otp, "scalar match output differs from pinned OTP");
 }
