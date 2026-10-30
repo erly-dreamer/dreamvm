@@ -558,9 +558,8 @@ fn taskless_message_limit_tracks_sibling_relaxation_with_local_signal_limit() {
     let sibling = scheduler.new_sibling(dreamvm_sched::SchedulerId(2));
     let target = scheduler
         .try_test_admit_resident(SpawnOpts {
-            pending_work_limits: dreamvm_process::PendingWorkLimits::new().with_pending_signals(
-                dreamvm_process::PendingWorkLimit::new(1).unwrap(),
-            ),
+            pending_work_limits: dreamvm_process::PendingWorkLimits::new()
+                .with_pending_signals(dreamvm_process::PendingWorkLimit::new(1).unwrap()),
             ..SpawnOpts::default()
         })
         .expect("taskless target is admitted");

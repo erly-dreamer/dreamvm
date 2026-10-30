@@ -12455,11 +12455,17 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     self.op_is_eq_exact_local(fail, a, b, module, ip, fcalls)
                 }
 
-                Instruction::IsGe { fail, a, b } => self.op_is_ge_local(fail, a, b, module, ip, fcalls),
+                Instruction::IsGe { fail, a, b } => {
+                    self.op_is_ge_local(fail, a, b, module, ip, fcalls)
+                }
 
-                Instruction::IsLt { fail, a, b } => self.op_is_lt_local(fail, a, b, module, ip, fcalls),
+                Instruction::IsLt { fail, a, b } => {
+                    self.op_is_lt_local(fail, a, b, module, ip, fcalls)
+                }
 
-                Instruction::IsInteger { fail, src } => self.op_is_integer_local(fail, src, module, ip),
+                Instruction::IsInteger { fail, src } => {
+                    self.op_is_integer_local(fail, src, module, ip)
+                }
 
                 Instruction::IsNil { fail, src } => self.op_is_nil_local(fail, src, module, ip),
 
@@ -12483,7 +12489,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 }),
 
                 Instruction::SelectVal { src, fail, cases } => {
-                    self.with_canonical_state(ip, fcalls, |s| s.op_select_val(src, fail, cases, module))
+                    self.with_canonical_state(ip, fcalls, |s| {
+                        s.op_select_val(src, fail, cases, module)
+                    })
                 }
 
                 Instruction::GetList { src, hd, tl } => {
@@ -12496,9 +12504,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     })
                 }
 
-                Instruction::PutTuple { dst, elements } => self.with_canonical_state(ip, fcalls, |s| {
-                    s.op_put_tuple(dst, elements, module, fcalls_before_instruction)
-                }),
+                Instruction::PutTuple { dst, elements } => {
+                    self.with_canonical_state(ip, fcalls, |s| {
+                        s.op_put_tuple(dst, elements, module, fcalls_before_instruction)
+                    })
+                }
 
                 _ => self.with_canonical_state(ip, fcalls, |s| s.dispatch_cold(instr, module)),
             }
