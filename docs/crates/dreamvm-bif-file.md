@@ -120,8 +120,10 @@ The scheduler-facing `duplicate_selected_sendfile_resource` operation locks
 the existing file resource and duplicates its live descriptor only after
 socket writer admission. A closed resource returns the host `EINVAL` error.
 This operation does not install a second file resource or retain a callback
-adapter. The socket sendfile consumer must own and retire the returned
-descriptor through its selected writer lifecycle.
+adapter. The socket sendfile consumer owns and retires the returned
+`std::fs::File` through its selected writer lifecycle. Classic transfer uses
+that file directly; the modern Unix socket converts it to its descriptor type
+at consumption.
 `prim_file:list_dir/1` has one canonical lexical ProcessBIF registration in
 the ordinary authority. Its process-owned continuation retains the caller
 identity and projects the path before dirty-I/O admission;

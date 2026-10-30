@@ -101,7 +101,11 @@ remaining boundary. Large work is not a reason to substitute an easier task.
    receiver alias folding, ordered publication and real native wake paths.
 5. Extend useful native coverage where profiles show host projection, including
    binary matching and collecting helpers before general term-bearing calls.
-   Measure same-module lease traffic across schedulers.
+   Fresh current-parser attribution identifies repeated scalar start/match host
+   exits and metadata preparation. Evaluate that complete scoped consumer
+   through the canonical evaluator, preserving the ordinary default ABI while
+   the candidate is unqualified. Separate binary matches/split scans are not
+   removable match setup. Measure same-module lease traffic across schedulers.
 6. Remove attributed startup preparation and construction through current
    loader and persistent-value owners.
 7. Finish the selected map/literal ownership boundary through remaining
@@ -342,11 +346,14 @@ admission through the existing receiver before claiming metadata fairness.
   qualification. Retained Flat/HAMT sibling controls exercise the existing
   allocation-owned stock through collection, literal release and unread
   placement; they do not prove every map topology.
-- Qualify remaining unpriced magic producers and native resource backing
-  through their actual allocation and recovery contracts. The owning BIF, ETS
-  and resource scopes identify these gaps. Atomics and both counters backends
-  carry immutable producer cost through birth, recovery, semantic copies and
-  collection. Retained unread Fragments preserve their prior credit until
+- Qualify remaining unpriced magic producers through their actual allocation
+  and recovery contracts. The owning BIF, ETS and resource scopes identify
+  these gaps. Atomics, both counters backends and typed Rustler-compatible
+  native resources carry immutable producer cost through birth, recovery,
+  semantic copies and collection. Native resource selectors share allocation
+  size for semantic policy while physical storage reporting stays separate.
+  Their existing stock-BEAM oracle covers windows, recovery, monitoring and
+  shared-backing heap limits; broader target qualification remains open. Retained unread Fragments preserve their prior credit until
   collecting movement. Shell words and physical backing remain separate.
 - Qualify the selected Young-only Minor across real Old-to-Young writers,
   literal release, binary-vheap escalation and runtime consumer boundaries.

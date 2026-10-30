@@ -1,6 +1,6 @@
 //! Transport for an admitted socket writer's file-resource duplication.
 
-use std::os::fd::OwnedFd;
+use std::fs::File;
 
 use dreamvm_term::{Pid, ResourceRef};
 use tokio::sync::oneshot;
@@ -22,7 +22,7 @@ pub enum SelectedSendfileDuplicationFailure {
 }
 
 /// Plain worker result, without a resident word or socket authority.
-pub type SelectedSendfileDuplicationResult = Result<OwnedFd, SelectedSendfileDuplicationFailure>;
+pub type SelectedSendfileDuplicationResult = Result<File, SelectedSendfileDuplicationFailure>;
 
 type Submission = Result<BlockingTask<SelectedSendfileDuplicationResult>, BlockingSubmitError>;
 
@@ -95,7 +95,7 @@ impl SelectedSendfileDuplicationWait {
     /// Await admission and the actual worker result.
     ///
     /// `Ok(None)` means the producer retired without a result. Rejected or
-    /// abandoned results retain their descriptor until ordinary Rust drop.
+    /// abandoned results retain their file until ordinary Rust drop.
     ///
     /// # Errors
     ///

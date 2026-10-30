@@ -354,7 +354,7 @@ pub enum SelectedSendfileSourceFailure {
 /// Panics if the retained source file mutex is poisoned.
 pub fn duplicate_selected_sendfile_resource(
     reference: &ResourceRef,
-) -> Result<std::os::fd::OwnedFd, SelectedSendfileSourceFailure> {
+) -> Result<File, SelectedSendfileSourceFailure> {
     let handle = selected_handle_from_resource(reference)
         .map_err(|_| SelectedSendfileSourceFailure::InvalidResource)?;
     let file = handle
@@ -368,7 +368,6 @@ pub fn duplicate_selected_sendfile_resource(
     };
     file.host()
         .and_then(File::try_clone)
-        .map(std::os::fd::OwnedFd::from)
         .map_err(SelectedSendfileSourceFailure::Host)
 }
 

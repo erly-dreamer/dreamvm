@@ -542,7 +542,13 @@ fn start<'call>(
     };
     dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
         let terminal = match wait.wait().await {
-            Ok(Some(Ok(file))) => attempt(&reservation, Arc::new(file), offset, count, true),
+            Ok(Some(Ok(file))) => attempt(
+                &reservation,
+                Arc::new(OwnedFd::from(file)),
+                offset,
+                count,
+                true,
+            ),
             Ok(Some(Err(SelectedSendfileDuplicationFailure::InvalidResource))) => {
                 failed_duplication(&reservation, Terminal::InvalidFile)
             }

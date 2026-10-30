@@ -8,6 +8,28 @@ per-row minima from incompatible products. The
 [historical baseline](runs/pre-c1-c3-baseline-summary.md) preserves its workloads
 and settings. Current pinned OTP separately owns semantic correctness.
 
+## Current execution attribution
+
+Fresh ordinary-release profiles after the canonical-result and magic-backing
+cuts cover the original ring, request and binary-parser commands. They precede
+the native-resource backing correction. Complete outputs match pinned OTP. These are user-cycle profiles with DWARF callchains,
+not timing comparisons or new recovery claims.
+
+Ring and request still move canonical outcomes and prepared publication state.
+The dominant slot memcpy motivated the rejected borrowed native-debit
+transport; its negative workload comparison still governs. Source review finds no duplicate
+complete fitting-send phase to remove.
+
+The parser instead repeatedly exits generated execution for scalar match
+setup and host reentry. Its leaf period weights include 27.49% in the native
+binary-operation reader, 12.88% in SmallVec push and 7.43% in the scoped match
+source reader. Inclusive paths overlap and these shares do not predict a
+speedup. Separate binary matches/split scanning is not part of that setup.
+The next candidate targets the complete recurring start/match boundary through
+the existing evaluator, with exact fallback, cursor, code-generation and panic
+contracts. It does not reopen the rejected canonical-state helper graph.
+Matched ordinary-release performance remains required before selection.
+
 ## Canonical instruction results
 
 The [canonical-result comparison](runs/canonical-results-2026-10-29.md) removes

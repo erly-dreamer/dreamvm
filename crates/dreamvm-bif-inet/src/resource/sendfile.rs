@@ -34,7 +34,7 @@ pub(crate) async fn socket_sendfile_selected<F>(
     ),
 ) -> Result<u64, std::io::Error>
 where
-    F: FnOnce() -> Result<std::os::fd::OwnedFd, std::io::Error> + Send + 'static,
+    F: FnOnce() -> Result<std::fs::File, std::io::Error> + Send + 'static,
 {
     use dreamvm_resources::native_trap::submit_pre_admitted_blocking_with;
     use std::os::unix::fs::FileExt;
@@ -69,7 +69,7 @@ where
             let result = if cancel.is_cancelled() {
                 Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
             } else {
-                duplicate().map(std::fs::File::from)
+                duplicate()
             };
             (result, admission)
         },

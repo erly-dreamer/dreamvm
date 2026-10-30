@@ -523,7 +523,7 @@ impl SelectedClassicSendfileSocket {
         ),
     ) -> Result<u64, erly_symbols::Atom>
     where
-        F: FnOnce() -> Result<std::os::fd::OwnedFd, std::io::Error> + Send + 'static,
+        F: FnOnce() -> Result<std::fs::File, std::io::Error> + Send + 'static,
     {
         let (offset, count) = range;
         self.check_owner(&caller)?;
