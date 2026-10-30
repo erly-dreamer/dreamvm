@@ -12513,7 +12513,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 _ => self.with_canonical_state(ip, fcalls, |s| s.dispatch_cold(instr, module)),
             }
         };
-        finish(self, outcome, *ip, *fcalls)
+        match outcome {
+            Ok(step) => finish(self, Ok(step), *ip, *fcalls),
+            Err(error) => finish(self, Err(error), *ip, *fcalls),
+        }
     }
 
     /// Run a handler that operates on the canonical `self.process.ip` /
