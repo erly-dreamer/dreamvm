@@ -23,11 +23,12 @@ Scoped term-control ABI 3.0 retains its separate contract. The ADR 0057
 prepared-effect candidate was rejected and deleted; its product and role
 identities are unrecognized.
 
-This selects bounded capability with an explicit gain/cost tradeoff. Frozen
-prototype measurements do not qualify the final ordinary default composition;
-exact products, phase qualifications and figures belong in the dated run
-evidence. Broad S4, native lifecycle, general same-pid reconstruction and
-original-basket recovery remain open under their owning contracts.
+This selects bounded capability with an explicit gain/cost tradeoff. The
+[ordinary callback comparison](../perf/runs/scalar-binary-match-2026-10-30.md)
+qualifies large parser gains with measured ring and startup costs and unresolved
+small server cost. Exact products, settings and figures belong in that report.
+Broad S4, native lifecycle, general same-pid reconstruction and original-basket
+recovery remain open under their owning contracts.
 
 Machine-child admission requires one qualified external source, a closed
 integer child, current policy/epoch, an already-loaded target and both bank

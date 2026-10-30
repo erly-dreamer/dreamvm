@@ -12,7 +12,9 @@ and settings. Current pinned OTP separately owns semantic correctness.
 
 Fresh ordinary-release profiles after the canonical-result and magic-backing
 cuts cover the original ring, request and binary-parser commands. They precede
-the native-resource backing correction. Complete outputs match pinned OTP. These are user-cycle profiles with DWARF callchains,
+the native-resource backing correction and ABI 2.2 selection. A fresh selected
+profile is needed before choosing another shared-execution cut. Complete
+outputs match pinned OTP. These are user-cycle profiles with DWARF callchains,
 not timing comparisons or new recovery claims.
 
 Ring and request still move canonical outcomes and prepared publication state.
@@ -25,19 +27,24 @@ setup and host reentry. Its leaf period weights include 27.49% in the native
 binary-operation reader, 12.88% in SmallVec push and 7.43% in the scoped match
 source reader. Inclusive paths overlap and these shares do not predict a
 speedup. Separate binary matches/split scanning is not part of that setup.
-The [scoped scalar callback comparison](runs/scalar-binary-match-2026-10-30.md)
-removes the recurring start/match host boundary through the existing evaluator.
-Matched same-source release experiments lower whole-command CPU by 43.08% on
-the retained parser workload and 52.87% on the scalar field walk, with 36.10%
-and 44.54% fewer instructions. Parser and field-walk ranges are separated.
-Startup is unchanged within its noise control. Messaging instructions remain
-effectively unchanged, while five-pair screens and nine-pair repeats leave a
-small CPU cost unresolved. This is an explicit selection trade, not a
-neutrality claim.
+The [selected scalar callback](runs/scalar-binary-match-2026-10-30.md) removes
+the recurring start/match host boundary through the original evaluator.
+Final ordinary-default comparisons against the published parent lower
+whole-command CPU by 43.08% on the retained parser workload and 52.74% on the
+scalar field walk, with 36.10% and 44.54% fewer instructions. Their CPU ranges
+are separated. Ring costs about 1.7% CPU; startup costs about 0.9% (4.5 ms).
+Server screens and repeats both have medians near +0.7%, but mixed directions
+and overlap leave its precise cost unresolved. This is an explicit selection
+trade, not neutrality or a general application speedup.
 
-ADR 0065 selects bounded ABI 2.2; its source cutover and final ordinary-default
-qualification are in progress. The experiment does not reopen the rejected
-canonical-state helper graph or establish original startup-subtracted recovery.
+ABI 2.2 is the sole selected integer product; the experiment feature and ABI
+2.1 executable alternatives are deleted. Independent reviews, selected and
+compiler-only checks, Miri, the pinned-OTP CLI differential and all seventeen
+integration-gate stages pass. Workspace nextest reports 11,019 passes and one
+stale fixture projection; canonical pinned-OTP regeneration and its focused
+rerun pass without changing assertions. No runtime failure is found. This does
+not reopen the rejected canonical-state helper graph, establish density gains
+or close original startup-subtracted benchmark recovery.
 
 ## Canonical instruction results
 

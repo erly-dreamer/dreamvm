@@ -9,9 +9,9 @@ Current loader, sealed artifact, bounded VM-local store, generation binding,
 and scheduled integer invocation implement the selected bounded ABI 2.2
 capability under the existing execution-word default. Retired integer ABI 2.0 and 2.1
 discriminants 2 and 10 reject; other historical product encodings remain unchanged.
-Invocation consumes current C1/C3 owners. Final default performance
-qualification, broad S4 and native lifecycle acceptance remain separate open
-obligations. Scoped term-control and other product
+Invocation consumes current C1/C3 owners. Matched ordinary-default callback
+controls qualify its bounded trade under ADR 0065. Original performance recovery,
+broad S4 and native lifecycle acceptance remain separate open obligations. Scoped term-control and other product
 experiments qualify only their measured surface and do not establish general
 same-pid parent reconstruction.
 

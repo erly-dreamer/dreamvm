@@ -36,8 +36,9 @@ The initial target is little-endian x86-64 Linux with System V calling
 convention. The public entry accepts runtime, code and frame context pointers
 and returns a `u32` exit. Its entry reaches a local integer body with the existing ten scalar arguments
 and three context pointers. One qualified source may call one closed integer
-child through the same original binding owners. There are no external imports or helper relocations. ADR 0065 adds one
-qualified invocation-local scalar binary callback through the code context.
+child through the same original binding owners. There are no external imports
+or helper relocations. ADR 0065 adds one qualified invocation-local scalar
+binary callback through the code context.
 Other targets and unsupported source regions retain interpreter execution.
 
 Select these context prefixes, all beginning with the existing `AbiHeader`:
@@ -149,8 +150,9 @@ permission.
 
 Select the bounded capability with an explicit tradeoff. The
 [callback comparison](../perf/runs/scalar-binary-match-2026-10-30.md) supports
-substantial parser and field-walk gains while leaving small messaging CPU
-costs unresolved. Final ordinary-composition qualification remains required.
+substantial parser and field-walk gains with measured ring and startup CPU
+costs and unresolved small server cost. Those ordinary-default controls qualify
+the bounded selection, not broader recovery.
 The earlier [machine-child comparison](../perf/runs/native-machine-child-default-2026-10-22.md)
 records that product's historical qualification, not current numerical standing.
 Full S4, ABI 4.0 and original-basket recovery remain open; broader ADR 0062 is

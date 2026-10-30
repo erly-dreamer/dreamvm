@@ -79,11 +79,12 @@ strict-provenance Miri, generated controls and pinned-OTP differential checks
 after deleting the experimental feature. The canonical evaluator may allocate
 a temporary BigInt even though the helper does not collect.
 
-The [matched experiment](../perf/runs/scalar-binary-match-2026-10-30.md) lowers
-whole-command CPU about 43% on the retained parser workload and about 53% on
-the scalar field walk. Messaging instructions remain effectively unchanged;
-noisy paired CPU controls leave a small cost unresolved. Startup is unchanged
-within its noise control. Those complete-consumer gains justify this bounded
-callback and its proof cost with that explicit uncertainty. Final ordinary
-composition still requires qualification before publication. Original
-pre-C1/C3 recovery remains open on its original workloads and metrics.
+The [final ordinary comparison](../perf/runs/scalar-binary-match-2026-10-30.md)
+lowers whole-command CPU about 43% on the retained parser workload and about
+53% on the scalar field walk. Ring CPU costs about 1.7% and startup about 0.9%
+(roughly 4.5 ms); a precise small server CPU cost remains unresolved. These
+complete-consumer gains justify the bounded callback and its proof cost with
+those explicit tradeoffs. The ordinary composition passes its integrated gate;
+the workspace sweep finds only a stale fixture projection, whose independent
+pinned-OTP regeneration and focused rerun pass. Original pre-C1/C3 recovery
+remains open on its original workloads and metrics.

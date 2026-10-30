@@ -1,110 +1,112 @@
 # Scoped scalar binary matching
 
-Status: ABI 2.2 selection is accepted under ADR 0065; the source cutover and
-final ordinary-composition qualification are in progress. This report first
-records the matched experiment. These comparisons do not establish original
-pre-C1/C3 benchmark recovery.
+ABI 2.2 is selected under ADR 0065 with an explicit workload trade. The final
+ordinary default substantially improves scalar parsing, costs more CPU on
+ring and startup, and leaves a small server CPU cost unresolved. This does not
+establish original pre-C1/C3 benchmark recovery.
 
-## Matched products and method
+## Products and method
 
-Both frozen release executables use source
-`e4478797abf49ce0bfe4bc813dfe871e6ea81b70`, the pinned Rust toolchain and
-ordinary release settings. The candidate adds only the backend's direct
-`scalar-bs-match-helper-jit` feature. Neither executable enables
-`test-observability`; RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS are unset.
-The default uses integer ABI 2.1; the experiment uses ABI 2.2.
+The published parent is source
+`255cb65f5ff3728d437d137094c72f408f6f77c6`; the selected source is
+`a3075b75d90a3d91d3c675b4990f190c751fc875`.
+Both are frozen ordinary release builds from clean trees with the pinned Rust
+toolchain, RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS unset, and no
+`test-observability`. The parent uses integer ABI 2.1; selected uses ABI 2.2
+without the experimental feature, which is deleted.
 
-Timing is serialized on one verified logical CPU with its sibling idle and
-the same powersave governor. No builds, tests or other workloads run alongside
-it. The fixed comparator records A/A noise controls and interleaved A/B pairs,
-wait4 child user-plus-system CPU, user instructions and cycles, and peak RSS.
-Every invocation must match the complete output from pinned OTP 29.0.5.
-Raw captures remain outside the repositories.
+Timing is serialized on one verified logical CPU, with negligible sibling
+activity and the same powersave governor. Builds and tests are stopped. The
+fixed comparator records A/A noise controls and interleaved A/B pairs, wait4
+child user-plus-system CPU, user instructions/cycles, and peak RSS. Every run
+must match complete pinned OTP 29.0.5 output. Raw captures remain outside Git.
 
-The parser uses the retained `subsys_binparse:run(1048576,200)` input through
-`dreamvm run`. Ring uses `ring:run(1000,750000)`; requests use
-`ping_pong_bench:run(300000)`. These whole-command CPU comparisons differ from
-the preserved subsystem baseline's startup-subtracted counters and cannot
-close that original row.
+The parser uses `subsys_binparse:run(1048576,200)` through `dreamvm run`.
+Ring uses `ring:run(1000,750000)` and requests use
+`ping_pong_bench:run(300000)`. The ordinary `erl` field walk traverses
+16,777,216 32-bit words of value one with the committed
+`binary_match_admission:scalar_words/2`. Its input construction and startup
+are included. Startup runs a no-op `erl` command with one scheduler. These
+whole-command CPU measurements differ from the preserved subsystem baseline's
+startup-subtracted counters and cannot close that original row.
 
-## Initial comparisons
+## Final ordinary-default comparison
 
-| Workload | Pairs | Default CPU | Candidate CPU | CPU change | User instruction change | Limit |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| Original parser workload | 5 | 10.4409 s | 5.9432 s | -43.078% | -36.100% | Every candidate pair is faster; ranges are separated. |
-| Ring | 5 | 3.2759 s | 3.2987 s | +0.694% | +0.0027% | Mixed pairs and overlapping ranges; larger repeat required. |
-| gen_server | 5 | 13.2993 s | 13.4097 s | +0.830% | +0.0018% | A/A CPU drift is +0.946%; larger repeat required. |
+| Workload | Pairs | Parent CPU median | Selected CPU median | CPU change | User instruction change | A/A CPU change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Parser | 3 | 10.5499 s | 6.0055 s | -43.076% | -36.1003% | +0.141% |
+| Scalar field walk | 3 | 2.7619 s | 1.3054 s | -52.736% | -44.5438% | -0.158% |
+| Ring | 5 | 3.2356 s | 3.2916 s | +1.730% | -0.0002% | -0.700% |
+| gen_server | 5 | 13.3313 s | 13.4230 s | +0.688% | -0.0219% | -0.264% |
+| Startup | 9 | 0.4928 s | 0.4972 s | +0.908% | -0.0247% | +0.088% |
 
-Parser A/A CPU changes -0.113%. Its candidate CPU range is 5.9383 to 5.9646 s,
-against 10.4339 to 10.4695 s for default. All five paired CPU improvements lie
-between 42.834% and 43.234%. The whole-command instruction medians are
-177.891 billion and 113.673 billion. Peak RSS ranges overlap; this comparison
-does not establish a footprint improvement.
+Parser and field-walk CPU ranges are separated, with every selected pair
+faster. Parser ranges are 10.5271 to 10.6568 s for parent and 6.0004 to
+6.0728 s for selected. The field walk ranges are 2.7585 to 2.7724 s and
+1.3048 to 1.3279 s. Peak RSS observations do not establish a density gain.
 
-A nine-pair ring repeat changes CPU +0.604% and instructions +0.0003%, with
-six slower pairs and three faster pairs, overlapping ranges and +0.381% A/A
-CPU drift. This does not establish neutrality; a small cost remains possible.
-The nine-pair server repeat changes CPU +1.189% and instructions +0.0019%,
-with five slower and four faster pairs, overlapping ranges and -0.464% A/A
-CPU drift. Pairwise CPU changes span -2.615% to +3.047%. The messaging controls
-leave a small CPU cost unresolved; their essentially unchanged instruction
-counts do not prove CPU neutrality. The ordinary `erl` field walk traverses 16,777,216 32-bit words of value one
-through the committed `binary_match_admission:scalar_words/2`. Five-pair CPU
-medians are 2.7723 s default and 1.3067 s candidate (-52.867%); instructions
-fall 44.544%. CPU ranges are separated, and A/A CPU changes +0.014%.
-Input construction and command startup are included.
+A separate three-pair ring screen costs 1.726% CPU with separated ranges and
+all pairs slower. The larger repeat above has four slower pairs and one faster
+pair; across both windows seven of eight are slower. Treat approximately 1.7%
+as a measured ring cost, despite overlapping extreme ranges in the repeat.
+Instructions remain effectively unchanged.
 
-A fifteen-pair `erl` no-op startup comparison changes CPU +0.098% and
-instructions +0.0063%, with overlapping ranges and +0.338% A/A CPU drift.
-Peak RSS ranges also overlap. It does not establish a startup or density gain.
+The server's three-pair screen costs 0.681% CPU with all pairs slower. Its
+larger repeat has three slower and two faster pairs, broad overlap and A/A
+variation. Both medians are about +0.7%, but a precise server cost remains
+unresolved; this is not a neutrality claim. Startup has all nine pairs slower,
+with an approximately 4.5 ms median CPU cost. It is not a startup improvement.
 
-The large complete-loop gains justify selection with the explicitly unresolved
-small messaging CPU cost. They do not establish neutral behavior on every
-control. A separate uninstrumented release profile of the actual parser
-observes the scalar callback and original evaluator; its complete output
-still matches pinned OTP. Sampling is route evidence, not another speedup
-measurement. The final ordinary-default source still requires its own
-qualification before publication.
+Before selection, a same-source direct-feature experiment also improves parser
+CPU 43.08% and field-walk CPU 52.87%, with 36.10% and 44.54% fewer instructions.
+That isolated comparison supports the callback mechanism; the final ordinary
+products above own current standing. The complete-loop gains justify this
+bounded selection with the messaging and startup costs reported separately.
+No percentages are added and no best-row basket is assembled.
 
-## Mechanism and safety boundary
+## Mechanism and qualification
 
-The candidate evaluates admitted `BsStartMatch3`, `BsStartMatch4` and `BsMatch`
-inside generated execution through the original reader and canonical evaluator.
-It removes recurring host exits and site reconstruction, retaining the original
-cursor, register bank, code generation and reduction rules. Context creation,
-unsupported values and missing local successors retain their actual fallbacks.
-Helper-bearing children refuse before machine admission and may use ordinary
-external handoff to their own qualified reader.
+Admitted `BsStartMatch3`, `BsStartMatch4` and `BsMatch` continue in generated
+execution through the original reader, evaluator, cursor and register owners.
+Context creation, unsupported values and missing local successors retain
+actual fallbacks. Helper-bearing children refuse before machine admission and
+may use ordinary external handoff to their own qualified reader. An
+uninstrumented parser profile observes the callback and original evaluator
+while preserving the complete pinned-OTP result.
 
-Independent design and code reviews are clean. Strict feature-on lint, adapter
-Miri, completed-body mutations, original-cursor rollback, non-Small fallback,
-protocol/panic containment, scheduled GC, trace, reload, purge, close and exact
-child-refusal controls pass. The feature-on CLI differential agrees with pinned
-OTP. The default backend suite passes. Two feature-on artifact golden selection
-failures pass their focused rerun after selecting only between existing complete
-inventory-bound keys; no expected digest is changed.
+Independent design and code reviews are clean. Selected and compiler-only
+checks, strict lint, adapter Miri, mutation/property/fault controls, scheduled
+GC, trace, reload, purge, close and exact child-refusal tests pass. The selected
+CLI differential agrees with pinned OTP. All seventeen integration-gate stages
+pass. Workspace nextest runs 11,020 tests: 11,019 pass, one stale loader-fixture
+projection fails, and 166 are skipped. Pinned-OTP regeneration changes only that
+fixture's projection; independent review and its focused rerun pass. The oracle
+implementation and assertions are unchanged. No runtime failure is found.
 
-The object qualification trusts FunctionBuilder register capture and Cranelift
-lowering; it is not independent machine-code disassembly. Miri qualifies the
-Rust adapter seam, while scheduled controls execute generated callbacks.
+The qualification trusts FunctionBuilder register capture and Cranelift
+lowering; it does not independently disassemble machine code. Miri protects the
+Rust adapter seam; scheduled controls execute generated callbacks. Further
+original-metric recovery and full release qualification remain open.
 [ADR 0065](../../decisions/0065-scoped-scalar-binary-match-helper.md) owns the
-bounded permission and selection conditions.
+bounded safety permission and selection.
 
 ## Replay
 
-Build and freeze the ordinary default and direct-feature candidate separately.
-Stage only the required committed fixtures in an external working directory;
-put the pinned OTP's required modules on the request fixture path. Capture the
-complete expected output from pinned OTP before comparing. For the parser:
+Build each named source with `cargo build --release -p dreamvm-cli --bin dreamvm`
+and freeze its executable outside the repository. Stage the required committed
+fixtures in an external working directory, with the pinned OTP modules needed
+by the request fixture. Capture complete expected output from pinned OTP first.
+For the parser:
 
 ```sh
 python3 scripts/perf-fixed-compare.py \
-  --baseline "$DEFAULT" --candidate "$CANDIDATE" --cpu "$CPU" \
-  --reps 5 --task-cpu wait4-total --peak-rss \
+  --baseline "$PARENT" --candidate "$SELECTED" --cpu "$CPU" \
+  --reps 3 --task-cpu wait4-total --peak-rss \
   --expected-stdout "$WORK/parser.stdout" --output "$WORK/parser.json" \
   -- run "$EBIN/subsys_binparse.beam" subsys_binparse:run/2 \
   1048576 200 --pa "$EBIN"
 ```
 
-`WORK` must be outside DREAM and erly. The run needs usable perf counters;
-retain the same affinity, toolchain and workload settings on both sides.
+`WORK` must be outside DREAM and erly. Retain matched affinity, toolchain,
+perf-counter access and workload settings; increase pairs when uncertainty
+obscures the decision rather than selecting a favorable run.

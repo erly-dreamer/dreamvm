@@ -9,13 +9,6 @@ Rust interop and performance are equal shipping requirements under
 
 ## Outcome and current boundary
 
-The [scalar binary callback](../decisions/0065-scoped-scalar-binary-match-helper.md)
-cutover is the active native consumer. Its matched experiment has large parser
-and field-walk gains with unresolved small messaging CPU costs; final ordinary
-composition and integrated validation remain required. Preserve the existing
-host projections for declined sites and helper-bearing child handoff. Complete
-this selection and publication before opening another native helper family.
-
 Recover every row of the coherent pre-C1/C3
 [historical default](../perf/runs/v0.8-full-baseline-2026-08-02.md) on its
 retained workload, input, features and recorded metric. Pinned OTP remains the
@@ -106,13 +99,12 @@ remaining boundary. Large work is not a reason to substitute an easier task.
    allocation, cancellation and retained peak as well as idle type size.
 4. Finish local message and request transactions through existing S3 effects,
    receiver alias folding, ordered publication and real native wake paths.
-5. Extend useful native coverage where profiles show host projection, including
-   binary matching and collecting helpers before general term-bearing calls.
-   Fresh current-parser attribution identifies repeated scalar start/match host
-   exits and metadata preparation. Evaluate that complete scoped consumer
-   through the canonical evaluator, preserving the ordinary default ABI while
-   the candidate is unqualified. Separate binary matches/split scans are not
-   removable match setup. Measure same-module lease traffic across schedulers.
+5. Extend useful native coverage where current profiles show remaining host
+   projection or collecting work before general term-bearing calls. The bounded
+   scalar start/match consumer is selected under ADR 0065; profile that ordinary
+   product before choosing another helper family. Separate binary matches/split
+   scans are actual work, not removable match setup. Measure same-module lease
+   traffic across schedulers.
 6. Remove attributed startup preparation and construction through current
    loader and persistent-value owners.
 7. Finish the selected map/literal ownership boundary through remaining
