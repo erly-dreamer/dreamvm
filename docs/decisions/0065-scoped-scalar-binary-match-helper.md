@@ -50,9 +50,9 @@ is trusted; this is not independent machine-code disassembly. No unqualified
 foreign call path or mutation between qualification and emission is admitted.
 A source coordinate alone is not authority. The only new unsafe is pointer reconstruction at one
 audited FFI adapter after exact binding and completed-object qualification.
-Its loans end before settlement. Focused property, fault and Miri coverage
-qualifies the Rust adapter in CI; generated execution also requires the
-completed-object audit and real scheduled controls.
+Its loans end before settlement. CI runs focused property and fault tests and
+strict-provenance Miri on the Rust adapter. Generated execution also requires
+the completed-object audit and real scheduled controls.
 
 An artifact with helper sites cannot enter as a machine child. Determine this
 from its sealed sites before child admission and use the ordinary external

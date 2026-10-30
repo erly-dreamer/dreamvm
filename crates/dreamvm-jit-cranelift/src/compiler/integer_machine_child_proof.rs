@@ -3328,13 +3328,14 @@ mod tests {
         let InstructionData::CallIndirect { sig_ref, .. } = function.dfg.insts[call] else {
             unreachable!()
         };
-        let mut cursor = FuncCursor::new(function).at_bottom(block);
-        let pointer = cursor.ins().iconst(I64, 1);
-        let values = [cursor.ins().iconst(I64, 0); 4];
-        cursor.ins().call_indirect(sig_ref, pointer, &values);
-        let status = cursor.ins().iconst(I32, 5);
-        cursor.ins().return_(&[status]);
-        drop(cursor);
+        {
+            let mut cursor = FuncCursor::new(function).at_bottom(block);
+            let pointer = cursor.ins().iconst(I64, 1);
+            let values = [cursor.ins().iconst(I64, 0); 4];
+            cursor.ins().call_indirect(sig_ref, pointer, &values);
+            let status = cursor.ins().iconst(I32, 5);
+            cursor.ins().return_(&[status]);
+        }
         assert!(verify_body_with_module(&draft, identity, &module).is_none());
 
         let (module, mut draft) = scalar_binary_draft();

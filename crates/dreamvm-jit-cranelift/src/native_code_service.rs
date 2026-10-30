@@ -13677,13 +13677,14 @@ mod tests {
     #[test]
     fn real_scalar_binary_helper_continues_and_refuses_nonsmall_before_match() {
         use crate::execution_word_lowering::scalar_binary_adapter::test_fault::{self, Fault};
+        use dreamvm_ir::Instruction;
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
         use erly_etf::Term;
 
         enum Outcome {
             Returned(Term),
             Protocol,
-            Panic(Box<dyn std::any::Any + Send>),
+            ContainedPanic,
         }
 
         fn run(
@@ -13788,13 +13789,31 @@ mod tests {
             let (construction, provider) =
                 execution_word_invocation::build_selected_integer((*plan).clone());
             let service = provider.upgrade().expect("native service");
-            let waiter = pending(service.request_integer_head(
+            let request = service.request_integer_head(
                 &module,
                 entry_ip,
                 head.arity,
                 &bifs,
                 declaration(plan.limits()),
-            ));
+            );
+            let waiter = match request {
+                NativeTextRequest::Pending(waiter) => waiter,
+                NativeTextRequest::Owned => {
+                    panic!("{head_name}: unexpectedly owned before submission")
+                }
+                NativeTextRequest::Bypass(reason) => {
+                    let preparation = PreparedIntegerTextArtifactBuild::prepare(
+                        &module,
+                        head,
+                        &bifs,
+                        plan.runtime().clone(),
+                    )
+                    .err();
+                    panic!(
+                        "{head_name}: admission bypassed: {reason:?}, preparation: {preparation:?}"
+                    );
+                }
+            };
             assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
             drop(waiter);
             let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
@@ -13825,17 +13844,18 @@ mod tests {
             execution_word_invocation::observation::begin(source, 256);
             let _fault_guard = fault.map(|fault| test_fault::arm(match_source, fault));
             for _ in 0..10000 {
-                let step =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scheduler.run_one()));
-                let step = match step {
-                    Ok(step) => step,
-                    Err(payload) => {
-                        return (
-                            Outcome::Panic(payload),
-                            execution_word_invocation::observation::snapshot(),
-                        );
-                    }
-                };
+                let step = scheduler.run_one();
+                let observed = execution_word_invocation::observation::snapshot();
+                if matches!(fault, Some(Fault::Panic))
+                    && observed.scalar_panic_incidents != 0
+                    && !scheduler.test_contains_resident(&pid)
+                {
+                    assert!(
+                        !matches!(&step, RunResult::Exited(owner, SchedulerExitReason::Normal, _) if owner == &pid),
+                        "a contained callback panic cannot complete normally"
+                    );
+                    return (Outcome::ContainedPanic, observed);
+                }
                 match step {
                     RunResult::Exited(owner, SchedulerExitReason::Normal, value)
                         if owner == pid =>
@@ -14013,12 +14033,9 @@ mod tests {
         assert_eq!(observed.scalar_panic_incidents, 0, "{observed:?}");
 
         let (panic, observed) = run("scalar_words", Term::Binary(words), Some(Fault::Panic));
-        let Outcome::Panic(payload) = panic else {
-            panic!("callback panic did not escape the scheduler incident boundary")
-        };
-        assert_eq!(
-            payload.downcast_ref::<&'static str>(),
-            Some(&"scalar binary injected panic")
+        assert!(
+            matches!(panic, Outcome::ContainedPanic),
+            "the scheduler must contain the panic and retire the original resident"
         );
         assert_eq!(observed.scalar_protocol_incidents, 0, "{observed:?}");
         assert_eq!(observed.scalar_panic_incidents, 1, "{observed:?}");

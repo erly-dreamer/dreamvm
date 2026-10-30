@@ -77,7 +77,7 @@ fn suspended_scalar() -> (
         .expect("scalar atom");
     let words = [0, 0, 0, 1].repeat(32768);
     let entry = scheduler
-        .prepare_selected_direct_entry(function, &[Term::Binary(words), Term::Integer(0)])
+        .prepare_selected_direct_entry(function.clone(), &[Term::Binary(words), Term::Integer(0)])
         .expect("scalar entry");
     let pid = scheduler
         .try_spawn_activated_boot_driver(activated, entry)
@@ -198,7 +198,10 @@ fn scalar_helper_rebinds_after_collection_and_survives_reload_until_soft_purge()
         .expect("purge driver");
     let check = scheduler.atom_table().intern("check").expect("check atom");
     let entry = scheduler
-        .prepare_selected_direct_entry(check, &[Term::Atom(Atom::known("binary_match_admission"))])
+        .prepare_selected_direct_entry(
+            check.clone(),
+            &[Term::Atom(Atom::known("binary_match_admission"))],
+        )
         .expect("soft purge argument");
     let driver =
         scheduler.spawn_activated_module(Arc::clone(&purge_owner), entry, Default::default());
@@ -401,6 +404,9 @@ fn helper_child_refuses_before_admission_then_runs_after_external_handoff() {
     let BeamSourceIdentity::RawBeam(source) = child.metadata.source_identity else {
         panic!("fixture must have a BEAM source");
     };
+    let BeamSourceIdentity::RawBeam(caller_source) = caller.metadata.source_identity else {
+        panic!("caller must have a BEAM source");
+    };
     let caller_entry = caller
         .resolve_exported_function(&Atom::known("scalar_external"), 2)
         .expect("external caller");
@@ -410,18 +416,43 @@ fn helper_child_refuses_before_admission_then_runs_after_external_handoff() {
     let (construction, provider) =
         execution_word_invocation::build_selected_integer((*plan).clone());
     let service = provider.upgrade().expect("original native service");
-    for (module, entry, purpose) in [
-        (&caller, caller_entry, IntegerEntryPurpose::Nomination),
-        (&child, child_entry, IntegerEntryPurpose::MachineChild),
+    for (name, module, entry, purpose) in [
+        (
+            "bin_match:scalar_external/2",
+            &caller,
+            caller_entry,
+            IntegerEntryPurpose::Nomination,
+        ),
+        (
+            "binary_match_admission:scalar_words/2",
+            &child,
+            child_entry,
+            IntegerEntryPurpose::MachineChild,
+        ),
     ] {
-        let waiter = pending(service.request_integer_head_for(
+        let request = service.request_integer_head_for(
             module,
             entry,
             2,
             &bifs,
             declaration(plan.limits()),
             purpose,
-        ));
+        );
+        let waiter = match request {
+            NativeTextRequest::Pending(waiter) => waiter,
+            NativeTextRequest::Owned => panic!("{name}: unexpectedly owned before submission"),
+            NativeTextRequest::Bypass(reason) => {
+                let head = module.function_at_ip(entry).expect("fixture head");
+                let preparation = PreparedIntegerTextArtifactBuild::prepare(
+                    module,
+                    head,
+                    &bifs,
+                    plan.runtime().clone(),
+                )
+                .err();
+                panic!("{name}: admission bypassed: {reason:?}, preparation: {preparation:?}");
+            }
+        };
         assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
         drop(waiter);
     }
@@ -441,6 +472,15 @@ fn helper_child_refuses_before_admission_then_runs_after_external_handoff() {
     let activated = scheduler
         .activate_portable_module(caller)
         .expect("activate caller");
+    let caller_callable = scheduler
+        .code_server()
+        .admit_current_module(&Atom::known("bin_match"))
+        .expect("caller callable");
+    assert!(
+        service.integer_entry_ready(&caller_callable, caller_entry, 2),
+        "caller artifact is ready"
+    );
+    drop(caller_callable);
     let callable = scheduler
         .code_server()
         .admit_current_module(&Atom::known("binary_match_admission"))
@@ -452,8 +492,8 @@ fn helper_child_refuses_before_admission_then_runs_after_external_handoff() {
     drop(callable);
     let function = scheduler
         .atom_table()
-        .intern("scalar_external")
-        .expect("caller atom");
+        .intern("scalar_external_entry")
+        .expect("caller wrapper atom");
     let entry = scheduler
         .prepare_selected_direct_entry(
             function,
@@ -464,9 +504,15 @@ fn helper_child_refuses_before_admission_then_runs_after_external_handoff() {
         .try_spawn_activated_boot_driver(activated, entry)
         .expect("caller process");
     execution_word_invocation::observation::begin(source, 256);
+    execution_word_invocation::deep_external_observation::begin([caller_source, caller_source]);
     for _ in 0..10000 {
         match scheduler.run_one() {
             RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
+                let caller_counts = execution_word_invocation::deep_external_observation::finish();
+                assert!(
+                    caller_counts.fresh > 0,
+                    "caller enters native control: {caller_counts:?}"
+                );
                 assert!(matches!(
                     dreamvm_etf::owned_to_etf(value).expect("caller result"),
                     Term::Integer(12) | Term::SmallInteger(12)
@@ -526,7 +572,7 @@ fn scalar_helper_stops_for_trace_publication_and_reenters_after_removal() {
     };
     let entry = scheduler
         .prepare_selected_direct_entry(
-            pattern,
+            pattern.clone(),
             &[
                 mfa.clone(),
                 Term::Atom(Atom::known("true")),
@@ -535,23 +581,28 @@ fn scalar_helper_stops_for_trace_publication_and_reenters_after_removal() {
         )
         .expect("trace pattern arguments");
     let driver = scheduler.spawn_activated_module(Arc::clone(&erlang), entry, Default::default());
-    let mut at_publication = None;
+    let mut before_publication = None;
+    let mut installed = false;
     let mut finished = false;
     for _ in 0..10000 {
-        match scheduler.run_one() {
+        let epoch_at_turn_start = environment.code_load_epoch.load();
+        let counts_at_turn_start = execution_word_invocation::observation::snapshot();
+        let step = scheduler.run_one();
+        if epoch_at_turn_start == epoch_before && environment.code_load_epoch.load() > epoch_before
+        {
+            assert!(before_publication.replace(counts_at_turn_start).is_none());
+        }
+        match step {
             RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == driver => {
                 assert!(matches!(
                     dreamvm_etf::owned_to_etf(value).expect("trace result"),
                     Term::SmallInteger(1) | Term::Integer(1)
                 ));
                 assert!(environment.code_load_epoch.load() > epoch_before);
-                at_publication = Some(execution_word_invocation::observation::snapshot());
+                installed = true;
             }
             RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
-                assert!(
-                    at_publication.is_some(),
-                    "scalar survives until trace publication"
-                );
+                assert!(installed, "scalar survives until trace driver finishes");
                 assert_eq!(
                     dreamvm_etf::owned_to_etf(value).expect("scalar result"),
                     Term::Integer(32768)
@@ -563,17 +614,19 @@ fn scalar_helper_stops_for_trace_publication_and_reenters_after_removal() {
             }
             _ => {}
         }
-        if at_publication.is_some() && finished {
+        if installed && finished {
             break;
         }
     }
     assert!(finished, "scalar completes after trace publication");
-    let at_publication = at_publication.expect("trace publication completes");
+    assert!(installed, "trace driver completes");
+    let before_publication =
+        before_publication.expect("trace publication advances the shared epoch");
     let interrupted = execution_word_invocation::observation::snapshot();
     assert!(
-        interrupted.exits[2] > at_publication.exits[2]
-            && interrupted.resumes > at_publication.resumes,
-        "trace publication interrupts the suspended native invocation: publication={at_publication:?}, after={interrupted:?}"
+        interrupted.exits[2] > before_publication.exits[2]
+            && interrupted.resumes > before_publication.resumes,
+        "trace publication interrupts the suspended native invocation: before={before_publication:?}, after={interrupted:?}"
     );
     let epoch_before_removal = environment.code_load_epoch.load();
     let entry = scheduler

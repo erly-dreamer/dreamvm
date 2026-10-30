@@ -74,6 +74,38 @@ commands and non-scalar results retain ordinary bytecode. Zero-debit successor
 and failure-label reloads use the same source-bound mechanism as external
 projection. No generated binary pointer or independent parser is introduced.
 
+### Scoped scalar binary callback experiment
+
+[ADR 0065](../decisions/0065-scoped-scalar-binary-match-helper.md) permits a
+separate, private ABI 2.2 experiment through the direct default-off
+`scalar-bs-match-helper-jit` feature. The selected default remains ABI 2.1.
+The experiment seals bounded `BsStartMatch3`, `BsStartMatch4` and `BsMatch`
+rows from the actual instruction and requires local normal and failure blocks.
+It retains the original module commands and exact generation binding. A
+helper-bearing artifact is refused before machine-child admission; an ordinary
+external handoff may later enter it with its own reader. Nonhelper children
+retain their existing path.
+
+One synchronous callback borrows the original reader and disjoint fixed scalar
+scratch. It qualifies the current owner and epoch and uses the canonical match
+evaluator and cursor lease. The callback prepares all Small results before the
+cursor commits; generated code assigns the proven outputs before any call,
+poll or exit. Mismatch and before-instruction fallback preserve the original
+cursor and bank. A protocol refusal and a contained panic settle separately;
+no panic crosses generated frames. Noncollecting does not mean allocation-free:
+the evaluator may create a temporary BigInt before declining a non-Small result.
+
+The independent completed-CLIF check closes the exact call, source, bank,
+status and poll shapes, including unreachable instructions. It trusts the
+qualified FunctionBuilder register capture and Cranelift lowering, and joins the
+same emitted context to the finished-object hash and closed relocation
+inventory. The Rust FFI adapter holds only invocation-local loans. Its Miri
+and pointer property checks do not execute generated code; the scheduled fault
+controls exercise the callback. The experiment still requires complete lifecycle and pinned-OTP differential qualification, matched
+performance against the original workloads and a fresh review before any
+production selection. A rejected experiment deletes its feature, product,
+adapter and proof extension.
+
 The selected integer body admits a singleton self-tail call through its
 existing charged member boundary. It retains the ordinary initialized-word,
 register, frame, debit, poll and publication checks; other local calls still

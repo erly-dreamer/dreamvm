@@ -23,6 +23,7 @@
     signed_byte/1,
     little_word/1,
     scalar_external/2,
+    scalar_external_entry/2,
     %% v0.5 Z3 oracle-coverage pass: sub-byte field extraction + a skip command.
     %% (utf8/float SEGMENT MATCHING is deliberately NOT covered here: OTP emits
     %% those as standalone bs_get_utf8 / bs_get_float2 opcodes, which A1 did not
@@ -61,11 +62,12 @@ sum_words(_) ->
 call_sum_words(Binary) ->
     sum_words(Binary).
 
-%% A non-tail external call with the binary still live in the caller.
-scalar_external(Binary, N) when N > 0 ->
-    binary_match_admission:scalar_words(Binary, 0) + scalar_external(Binary, N - 1);
-scalar_external(_Binary, 0) ->
-    0.
+%% A non-tail external call whose scalar result is used by the caller.
+scalar_external(Binary, N) ->
+    binary_match_admission:scalar_words(Binary, 0) * N.
+
+scalar_external_entry(Binary, N) ->
+    scalar_external(Binary, N).
 
 %% Extract a single signed 8-bit value. Drives the signed flag.
 signed_byte(<<V:8/signed>>) ->

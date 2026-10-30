@@ -302,6 +302,26 @@ jobs:
           cargo build -p dreamvm-cli
         working-directory: ${{ github.workspace }}
 
+      - name: Install pinned Rust nightly and Miri
+        uses: dtolnay/rust-toolchain@nightly-2026-01-19
+        with:
+          components: miri
+
+      - name: Check scoped scalar binary experiment
+        run: |
+          cargo +stable clippy -p dreamvm-jit-cranelift --all-targets --features scalar-bs-match-helper-jit,test-observability -- -D warnings
+          cargo +stable test -p dreamvm-interp --lib --no-fail-fast scalar_binary_site_tests
+          cargo +stable test -p dreamvm-jit-cranelift --lib --no-fail-fast --features scalar-bs-match-helper-jit,test-observability
+          cargo +stable test -p dreamvm-cli --test dream_trace_match_context_arg_diff --no-fail-fast --features dreamvm-jit-cranelift/scalar-bs-match-helper-jit scalar_match_consumers_match_pinned_otp
+        working-directory: ${{ github.workspace }}
+
+      - name: Check scalar callback loans under Miri
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+        run: |
+          cargo +nightly-2026-01-19 miri test -p dreamvm-jit-cranelift --lib --features scalar-bs-match-helper-jit execution_word_lowering::scalar_binary_adapter::tests
+        working-directory: ${{ github.workspace }}
+
   # v0.5 G1 acceptance: spawn a 3-node DREAM cluster (real OS processes) over
   # TLS dist and assert cluster-formation + crash-handling. GATED: runs on the
   # nightly schedule and on manual dispatch only -- it spawns OS-process daemons

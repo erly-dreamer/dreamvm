@@ -418,26 +418,29 @@ fn generic_artifact_module_seam_preserves_existing_mixed_material_product() {
     let manifest = product.manifest().canonical_bytes();
     assert_eq!(manifest.len(), 1_109);
     // The complete key binds the sorted BIF ABI inventory supplied by this
-    // test binary. The default and scoped test compositions have different
-    // key, object, and manifest digests, so pin both while keeping the
-    // structural and material assertions shared. Object symbols also use
-    // the complete key digest.
-    let (expected_graph, expected_plan, expected_object, expected_manifest) =
-        if cfg!(feature = "scoped-term-control-jit") {
-            (
-                "2007e095f9a2fc9a25a5c14c8dbf09553122c2626d5e8225d6ff7c8c3feb497f",
-                "ae7086e9c276fedf00b2d26824b7c75c58ab2244259b584246d2ec052176884b",
-                "fd7b90c692ff3d95478867dc2e8ca39c0d6b84362df394baf12cbc7486e13f01",
-                "d045ca38712641a15031da8727c32d0908c1fbd37160eb0021e4760e292f7709",
-            )
-        } else {
-            (
-                "fc74b8575ba2b097c43410455309648547b39eddfdf0fb2d4b7a115e46acf1b4",
-                "02ecc057e7c0457d21c5ac4f5ab471f024941cd66f255bd3e616fe06b2dd3a21",
-                "22eda42634f9288059e9d2bafeb62a7e9ff4235725624bf475dce4c20019cb38",
-                "0219d6473a88c290e1fdada0d60bef242c1679610ec3b5924457c9b369813eae",
-            )
-        };
+    // test binary. Select only an existing pinned identity: feature names
+    // alone do not determine which registrations the linker retains.
+    let golden = PREPARED_BUILD_BASE_GOLDENS
+        .iter()
+        .find(|golden| golden.fixture == "jit_shared_callout_literals")
+        .expect("mixed fixture golden");
+    let scoped_inventory =
+        golden.uses_scoped_inventory(&digest(&key.canonical_bytes()).to_string());
+    let (expected_graph, expected_plan, expected_object, expected_manifest) = if scoped_inventory {
+        (
+            "2007e095f9a2fc9a25a5c14c8dbf09553122c2626d5e8225d6ff7c8c3feb497f",
+            "ae7086e9c276fedf00b2d26824b7c75c58ab2244259b584246d2ec052176884b",
+            "fd7b90c692ff3d95478867dc2e8ca39c0d6b84362df394baf12cbc7486e13f01",
+            "d045ca38712641a15031da8727c32d0908c1fbd37160eb0021e4760e292f7709",
+        )
+    } else {
+        (
+            "fc74b8575ba2b097c43410455309648547b39eddfdf0fb2d4b7a115e46acf1b4",
+            "02ecc057e7c0457d21c5ac4f5ab471f024941cd66f255bd3e616fe06b2dd3a21",
+            "22eda42634f9288059e9d2bafeb62a7e9ff4235725624bf475dce4c20019cb38",
+            "0219d6473a88c290e1fdada0d60bef242c1679610ec3b5924457c9b369813eae",
+        )
+    };
     let digest_mismatches = [
         (
             "graph",
@@ -1126,6 +1129,18 @@ struct BaseArtifactGolden {
     rejected_entries: &'static [u32],
 }
 
+impl BaseArtifactGolden {
+    fn uses_scoped_inventory(&self, key_digest: &str) -> bool {
+        if key_digest == self.key_sha256 {
+            false
+        } else if key_digest == self.scoped_key_sha256 {
+            true
+        } else {
+            panic!("{} has unpinned artifact key {key_digest}", self.fixture);
+        }
+    }
+}
+
 // BifTable fingerprints this executable's actual sorted linker inventory,
 // including unused rows and lookup metadata. Provider linkage and feature
 // composition can change that inventory, so these pins require the
@@ -1324,7 +1339,7 @@ fn prepared_artifact_build_matches_independent_base_goldens() {
         let definition_descriptors = format!("{:#?}", product.manifest().definitions());
         let relocations = format!("{:#?}", product.manifest().relocations());
         let (key_sha256, object_sha256, manifest_sha256) =
-            if cfg!(feature = "scoped-term-control-jit") {
+            if golden.uses_scoped_inventory(&digest(&key_bytes).to_string()) {
                 (
                     golden.scoped_key_sha256,
                     golden.scoped_object_sha256,

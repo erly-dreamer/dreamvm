@@ -2009,10 +2009,6 @@ fn execute(
         ),
         None => (None, None),
     };
-    // The complete call boundary is compiled for review but cannot install a
-    // target until the independent safety qualification has been accepted.
-    #[cfg(feature = "scalar-bs-match-helper-jit")]
-    const SCALAR_BINARY_HELPER_ACTIVATION: bool = false;
     let mut run_bank =
         |bank: &mut dreamvm_interp::NativeIntegerBank,
          reader: dreamvm_interp::NativeLocalCallReader<'_, '_, '_>,
@@ -2113,9 +2109,7 @@ fn execute(
             #[cfg(feature = "scalar-bs-match-helper-jit")]
             let mut helper_scratch = [execution_word_proof().nil(); INTEGER_RUNNING_X_WORDS];
             #[cfg(feature = "scalar-bs-match-helper-jit")]
-            let mut helper_invocation = if SCALAR_BINARY_HELPER_ACTIVATION
-                && !artifact.scalar_binary_sites().ok_or(())?.is_empty()
-            {
+            let mut helper_invocation = if !artifact.scalar_binary_sites().ok_or(())?.is_empty() {
                 Some(crate::execution_word_lowering::scalar_binary_adapter::ScalarBinaryInvocation::new(
                     binding, &reader, observed_epoch,
                 ).ok_or(())?)

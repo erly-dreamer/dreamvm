@@ -88,8 +88,9 @@ scalar_fields(<<A:3, B:5, Rest/binary>>, Acc) ->
 scalar_fields(_Tail, Acc) ->
     Acc.
 
-scalar_wide(<<Word:60, Rest/bitstring>>, _Acc) ->
-    scalar_wide(Rest, Word);
+%% Weight bits shared with the previous result twice.
+scalar_wide(<<Word:60, Rest/bitstring>>, Acc) ->
+    scalar_wide(Rest, Word + (Acc band Word));
 scalar_wide(_Tail, Acc) ->
     Acc.
 
