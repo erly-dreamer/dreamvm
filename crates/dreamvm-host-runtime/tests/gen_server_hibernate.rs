@@ -339,7 +339,9 @@ impl TypedHibernate for TypedCached {
     }
 }
 
-struct FailingResume;
+struct FailingResume {
+    hibernated: std::sync::mpsc::Sender<()>,
+}
 
 impl TypedGenServer for FailingResume {
     type Calls = BumpAndHibernate;
@@ -360,7 +362,11 @@ impl HandleCall<BumpAndHibernate> for FailingResume {
 impl TypedHibernate for FailingResume {
     type Dormant = ();
 
-    fn hibernate(self) -> Self::Dormant {}
+    fn hibernate(self) -> Self::Dormant {
+        self.hibernated
+            .send(())
+            .expect("hibernation receiver lives");
+    }
 
     fn resume(_dormant: Self::Dormant) -> Result<Self, OwnedTerm> {
         Err(OwnedTerm::portable_atom(atom("resume_failed")))
@@ -611,13 +617,16 @@ fn raw_hibernating_services_start_through_node() {
 
 #[test]
 fn typed_resume_failure_preserves_its_owned_exit_reason() {
+    let (hibernated, hibernation) = std::sync::mpsc::channel();
     let sched =
         Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
     let server = vm
         .node()
         .spawn_service_blocking(ServiceSpec::hibernating_typed(
-            || FailingResume,
+            move || FailingResume {
+                hibernated: hibernated.clone(),
+            },
             HibernateAfter::Never,
         ))
         .expect("the failing-resume service must start");
@@ -628,10 +637,18 @@ fn typed_resume_failure_preserves_its_owned_exit_reason() {
             .expect("the first call replies before hibernating"),
         7
     );
+    // A queued request can be served before hibernation, so wait for the
+    // hibernation callback before sending the wakeup request.
+    hibernation
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the service must hibernate after its first reply");
     let result = server.call_blocking(BumpAndHibernate { amount: 1 }, Duration::from_secs(2));
-    assert!(matches!(
-        result,
-        Err(CallError::ServerDown(reason))
-            if reason.as_portable_atom().is_some_and(|reason| reason.as_str() == "resume_failed")
-    ));
+    assert!(
+        matches!(
+            &result,
+            Err(CallError::ServerDown(reason))
+                if reason.as_portable_atom().is_some_and(|reason| reason.as_str() == "resume_failed")
+        ),
+        "expected resume_failed, got {result:?}"
+    );
 }
