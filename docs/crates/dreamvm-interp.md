@@ -290,11 +290,9 @@ retry ownership until that admission succeeds.
 
 Local and canonical opcode producers share the existing
 `Result<DispatchStep, InterpError>` through ordinary and native consumers.
-Ordinary dispatch completes that outcome in the instruction frame: Continue
-uses the successful-instruction postlude, while other steps and owned errors
-retain their source-specific settlement. Native term dispatch consumes the
-raw outcome under its own postlude. Canonical IP, reduction reconciliation
-and source retirement precede either consumer in their existing order.
+Ordinary Continue uses the successful-instruction postlude; other steps and
+owned errors retain their original source-specific settlement. Canonical IP,
+reduction reconciliation and source retirement keep their existing order.
 
 A local message copy settles its selected copy receipt once before the
 successful send's virtual scheduling debit. A copied extent greater than 64
