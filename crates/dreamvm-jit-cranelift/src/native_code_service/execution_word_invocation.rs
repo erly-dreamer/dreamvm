@@ -840,6 +840,15 @@ impl PreparedMachineChild {
         let child_artifact = binding.binding.artifact.as_ref()?;
         #[cfg(feature = "scalar-bs-match-helper-jit")]
         if !child_artifact.scalar_binary_sites()?.is_empty() {
+            #[cfg(test)]
+            observation::record_scalar_child_refusal(
+                request
+                    .callable()
+                    .module()
+                    .module()
+                    .metadata
+                    .source_identity,
+            );
             return None;
         }
         let child_packet = child_artifact.integer_packet()?;
@@ -1663,6 +1672,10 @@ impl SelectedNativeContinuation for Continuation {
                     }
                     Ok(Err(())) => SelectedNativeOutcome::ProtocolFailure { displaced: None },
                     #[cfg(feature = "scalar-bs-match-helper-jit")]
+                    Ok(Ok(NativeExit::CallbackProtocol)) => {
+                        SelectedNativeOutcome::ProtocolFailure { displaced: None }
+                    }
+                    #[cfg(feature = "scalar-bs-match-helper-jit")]
                     Ok(Ok(NativeExit::CallbackPanic(payload))) => {
                         SelectedNativeOutcome::FrameworkPanic {
                             payload,
@@ -1706,6 +1719,10 @@ fn finish_invocation(
             unreachable!("private quiet frames never leave the scoped dispatcher")
         }
         Ok(Err(())) => SelectedNativeOutcome::ProtocolFailure { displaced: None },
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        Ok(Ok(NativeExit::CallbackProtocol)) => {
+            SelectedNativeOutcome::ProtocolFailure { displaced: None }
+        }
         #[cfg(feature = "scalar-bs-match-helper-jit")]
         Ok(Ok(NativeExit::CallbackPanic(payload))) => SelectedNativeOutcome::FrameworkPanic {
             payload,
@@ -1782,26 +1799,20 @@ enum NativeExit {
     PrivateDeopt(QuietIntegerFrame),
     PrivateInvariant,
     #[cfg(feature = "scalar-bs-match-helper-jit")]
-    #[allow(
-        dead_code,
-        reason = "callback installation awaits the completed proof review"
-    )]
+    CallbackProtocol,
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
     CallbackPanic(Box<dyn std::any::Any + Send>),
 }
 
 #[cfg(feature = "scalar-bs-match-helper-jit")]
-#[allow(
-    dead_code,
-    reason = "callback installation awaits the completed proof review"
-)]
 fn settle_scalar_binary_incident(
     incident: Option<crate::execution_word_lowering::scalar_binary_adapter::ScalarBinaryIncident>,
-) -> Result<NativeExit, ()> {
+) -> NativeExit {
     use crate::execution_word_lowering::scalar_binary_adapter::ScalarBinaryIncident;
     match incident {
-        Some(ScalarBinaryIncident::Protocol) => Err(()),
-        Some(ScalarBinaryIncident::Panic(payload)) => Ok(NativeExit::CallbackPanic(payload)),
-        None => Ok(NativeExit::PrivateInvariant),
+        Some(ScalarBinaryIncident::Protocol) => NativeExit::CallbackProtocol,
+        Some(ScalarBinaryIncident::Panic(payload)) => NativeExit::CallbackPanic(payload),
+        None => NativeExit::PrivateInvariant,
     }
 }
 
@@ -1812,16 +1823,19 @@ mod scalar_binary_incident_tests {
 
     #[test]
     fn protocol_panic_and_missing_reason_stay_distinct() {
-        assert!(settle_scalar_binary_incident(Some(ScalarBinaryIncident::Protocol)).is_err());
+        assert!(matches!(
+            settle_scalar_binary_incident(Some(ScalarBinaryIncident::Protocol)),
+            NativeExit::CallbackProtocol
+        ));
         let result =
             settle_scalar_binary_incident(Some(ScalarBinaryIncident::Panic(Box::new(23_u32))));
-        let Ok(NativeExit::CallbackPanic(payload)) = result else {
+        let NativeExit::CallbackPanic(payload) = result else {
             panic!("panic incident lost");
         };
         assert_eq!(payload.downcast_ref::<u32>(), Some(&23));
         assert!(matches!(
             settle_scalar_binary_incident(None),
-            Ok(NativeExit::PrivateInvariant)
+            NativeExit::PrivateInvariant
         ));
     }
 }
@@ -1995,6 +2009,10 @@ fn execute(
         ),
         None => (None, None),
     };
+    // The complete call boundary is compiled for review but cannot install a
+    // target until the independent safety qualification has been accepted.
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    const SCALAR_BINARY_HELPER_ACTIVATION: bool = false;
     let mut run_bank =
         |bank: &mut dreamvm_interp::NativeIntegerBank,
          reader: dreamvm_interp::NativeLocalCallReader<'_, '_, '_>,
@@ -2092,6 +2110,24 @@ fn execute(
                 _ => return Err(()),
             };
             let mut child_receipt = child_receipt;
+            #[cfg(feature = "scalar-bs-match-helper-jit")]
+            let mut helper_scratch = [execution_word_proof().nil(); INTEGER_RUNNING_X_WORDS];
+            #[cfg(feature = "scalar-bs-match-helper-jit")]
+            let mut helper_invocation = if SCALAR_BINARY_HELPER_ACTIVATION
+                && !artifact.scalar_binary_sites().ok_or(())?.is_empty()
+            {
+                Some(crate::execution_word_lowering::scalar_binary_adapter::ScalarBinaryInvocation::new(
+                    binding, &reader, observed_epoch,
+                ).ok_or(())?)
+            } else {
+                None
+            };
+            #[cfg(feature = "scalar-bs-match-helper-jit")]
+            let helper_target = helper_invocation.as_mut().map(|invocation| {
+                crate::execution_word_lowering::scalar_binary_adapter::ScalarBinaryHelperTarget::new(
+                    invocation, &mut helper_scratch,
+                )
+            });
             let mut forwarding_target = None;
             let mut inputs = IntegerEntryInputs::new(
                 reader.code_epoch(),
@@ -2106,6 +2142,10 @@ fn execute(
                 forwarding_target.as_ref(),
             )
             .ok_or(())?;
+            #[cfg(feature = "scalar-bs-match-helper-jit")]
+            if let Some(helper) = helper_target.as_ref() {
+                inputs = inputs.with_scalar_binary_target(helper.abi());
+            }
             if target.is_some() && !inputs.private_body_geometry() {
                 return Err(());
             }
@@ -2165,6 +2205,16 @@ fn execute(
                     .verify_parent_records(parents, active, capacity)
                     .map_err(|_| ())?;
                 let source_selector = metadata[2];
+                #[cfg(all(test, feature = "scalar-bs-match-helper-jit"))]
+                if status == 3
+                    && artifact.scalar_binary_sites().is_some_and(|sites| {
+                        sites
+                            .iter()
+                            .any(|site| site.source().offset.index() as u64 + 1 == source_selector)
+                    })
+                {
+                    observation::record_scalar_host_exit(module.metadata.source_identity);
+                }
                 if status == 3
                     && let Some(calls) = scalar_calls
                     && calls.epoch == observed_epoch
@@ -2324,6 +2374,10 @@ fn execute(
                                 forwarding_target.as_ref(),
                             )
                             .ok_or(())?;
+                            #[cfg(feature = "scalar-bs-match-helper-jit")]
+                            if let Some(helper) = helper_target.as_ref() {
+                                inputs = inputs.with_scalar_binary_target(helper.abi());
+                            }
                             if let (Some(target), Some((_, frame)), Some(receipt)) = (
                                 target.as_ref(),
                                 child_contexts.as_mut(),
@@ -2368,6 +2422,19 @@ fn execute(
                 }
                 *metadata = [0; 4];
             }
+            #[cfg(feature = "scalar-bs-match-helper-jit")]
+            {
+                #[allow(
+                    clippy::drop_non_drop,
+                    reason = "end the target loans before consuming the incident"
+                )]
+                drop(helper_target);
+                let incident = helper_invocation
+                    .as_mut()
+                    .and_then(|helper| helper.take_incident());
+                result.map(|(status, x, y, metadata)| (status, x, y, metadata, incident))
+            }
+            #[cfg(not(feature = "scalar-bs-match-helper-jit"))]
             result
         };
     let result = if let Some(site) = machine_site {
@@ -2377,7 +2444,15 @@ fn execute(
     } else {
         loan.with_integer_bank_read_scope(|bank, reader| run_bank(bank, reader, None))
     };
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    let (status, original_x, original_y, original_metadata, helper_incident) =
+        result.map_err(|_| ())??;
+    #[cfg(not(feature = "scalar-bs-match-helper-jit"))]
     let (status, original_x, original_y, original_metadata) = result.map_err(|_| ())??;
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    if status != 5 && helper_incident.is_some() {
+        return Ok(NativeExit::PrivateInvariant);
+    }
     if machine_run
         .as_ref()
         .is_some_and(|(_, receipt)| receipt.entered == 1)
@@ -2437,7 +2512,11 @@ fn execute(
         loan.publish_return(result, reductions).map_err(|_| ())?;
         return Ok(NativeExit::Bytecode);
     }
-    if !matches!(status, 1..=3) && !private_deopt {
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    let helper_incident_exit = status == 5;
+    #[cfg(not(feature = "scalar-bs-match-helper-jit"))]
+    let helper_incident_exit = false;
+    if !matches!(status, 1..=3) && !private_deopt && !helper_incident_exit {
         return Err(());
     }
     let source_selector = scratch.metadata[2];
@@ -2511,6 +2590,24 @@ fn execute(
     #[cfg(test)]
     if status == 3 && packet.external_call(site.source()).is_some() {
         deep_external_observation::record_external_publication(request, frame.parent_count);
+    }
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    if helper_incident_exit {
+        #[cfg(test)]
+        observation::record_scalar_incident(
+            module.metadata.source_identity,
+            helper_incident.as_ref(),
+        );
+        let outcome = settle_scalar_binary_incident(helper_incident);
+        let published = loan.publish_integer_bank_before_instruction(packet, frame, site);
+        // Preserve the first panic even if publishing the already-terminal
+        // frame encounters another framework error.
+        return match (published, outcome) {
+            (_, NativeExit::CallbackPanic(payload)) => Ok(NativeExit::CallbackPanic(payload)),
+            (_, NativeExit::CallbackProtocol) => Ok(NativeExit::CallbackProtocol),
+            (Ok(()), outcome) => Ok(outcome),
+            (Err(_), _) => Err(()),
+        };
     }
     loan.publish_integer_bank_before_instruction(packet, frame, site)
         .map_err(|_| ())?;
@@ -2733,7 +2830,7 @@ fn finish_term_invocation(
 }
 
 #[cfg(test)]
-pub(super) mod observation {
+pub(crate) mod observation {
     use super::*;
     #[derive(Clone, Copy, Debug)]
     pub(in crate::native_code_service) struct Counts {
@@ -2756,6 +2853,30 @@ pub(super) mod observation {
         pub forward_equal_budget_refusals: u64,
         pub forward_misses: u64,
         pub forward_fallbacks: u64,
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        pub scalar_start_success: u64,
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        pub scalar_match_success: u64,
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        pub scalar_match_mismatch: u64,
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        pub scalar_match_before: u64,
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        pub scalar_host_exits: u64,
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        pub scalar_child_refusals: u64,
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        pub scalar_before_cursor_preserved: u64,
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        pub scalar_before_cursor_failed: u64,
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        pub scalar_mismatch_cursor_preserved: u64,
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        pub scalar_mismatch_cursor_failed: u64,
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        pub scalar_protocol_incidents: u64,
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        pub scalar_panic_incidents: u64,
         pub exits: [u64; 5],
     }
     #[derive(Clone, Copy)]
@@ -2769,7 +2890,7 @@ pub(super) mod observation {
     }
     std::thread_local! {
         static WATCH: std::cell::Cell<Watch> = const { std::cell::Cell::new(Watch {
-            source:None,capacity:256,term_head:None,forward_source_offset:None,opaque_identity:None,counts:Counts{entered_child_stop:None,calls:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_entries:0,quiet_refills:0,quiet_refill_parent_records:0,opaque_alias_observations:0,opaque_aliases_valid:true,opaque_root_relocated:false,opaque_return_alias:None,forward_projections:0,forward_source_debits:0,forward_bif_debits:0,forward_equal_budget_refusals:0,forward_misses:0,forward_fallbacks:0,exits:[0;5],}
+            source:None,capacity:256,term_head:None,forward_source_offset:None,opaque_identity:None,counts:Counts{entered_child_stop:None,calls:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_entries:0,quiet_refills:0,quiet_refill_parent_records:0,opaque_alias_observations:0,opaque_aliases_valid:true,opaque_root_relocated:false,opaque_return_alias:None,forward_projections:0,forward_source_debits:0,forward_bif_debits:0,forward_equal_budget_refusals:0,forward_misses:0,forward_fallbacks:0,#[cfg(feature = "scalar-bs-match-helper-jit")] scalar_start_success:0,#[cfg(feature = "scalar-bs-match-helper-jit")] scalar_match_success:0,#[cfg(feature = "scalar-bs-match-helper-jit")] scalar_match_mismatch:0,#[cfg(feature = "scalar-bs-match-helper-jit")] scalar_match_before:0,#[cfg(feature = "scalar-bs-match-helper-jit")] scalar_host_exits:0,#[cfg(feature = "scalar-bs-match-helper-jit")] scalar_child_refusals:0,#[cfg(feature = "scalar-bs-match-helper-jit")] scalar_before_cursor_preserved:0,#[cfg(feature = "scalar-bs-match-helper-jit")] scalar_before_cursor_failed:0,#[cfg(feature = "scalar-bs-match-helper-jit")] scalar_mismatch_cursor_preserved:0,#[cfg(feature = "scalar-bs-match-helper-jit")] scalar_mismatch_cursor_failed:0,#[cfg(feature = "scalar-bs-match-helper-jit")] scalar_protocol_incidents:0,#[cfg(feature = "scalar-bs-match-helper-jit")] scalar_panic_incidents:0,exits:[0;5],}
         }) };
     }
     std::thread_local! {
@@ -2806,6 +2927,30 @@ pub(super) mod observation {
                 forward_equal_budget_refusals: 0,
                 forward_misses: 0,
                 forward_fallbacks: 0,
+                #[cfg(feature = "scalar-bs-match-helper-jit")]
+                scalar_start_success: 0,
+                #[cfg(feature = "scalar-bs-match-helper-jit")]
+                scalar_match_success: 0,
+                #[cfg(feature = "scalar-bs-match-helper-jit")]
+                scalar_match_mismatch: 0,
+                #[cfg(feature = "scalar-bs-match-helper-jit")]
+                scalar_match_before: 0,
+                #[cfg(feature = "scalar-bs-match-helper-jit")]
+                scalar_host_exits: 0,
+                #[cfg(feature = "scalar-bs-match-helper-jit")]
+                scalar_child_refusals: 0,
+                #[cfg(feature = "scalar-bs-match-helper-jit")]
+                scalar_before_cursor_preserved: 0,
+                #[cfg(feature = "scalar-bs-match-helper-jit")]
+                scalar_before_cursor_failed: 0,
+                #[cfg(feature = "scalar-bs-match-helper-jit")]
+                scalar_mismatch_cursor_preserved: 0,
+                #[cfg(feature = "scalar-bs-match-helper-jit")]
+                scalar_mismatch_cursor_failed: 0,
+                #[cfg(feature = "scalar-bs-match-helper-jit")]
+                scalar_protocol_incidents: 0,
+                #[cfg(feature = "scalar-bs-match-helper-jit")]
+                scalar_panic_incidents: 0,
                 exits: [0; 5],
             },
         });
@@ -2987,6 +3132,98 @@ pub(super) mod observation {
             WATCH.set(watch);
         }
     }
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    pub(crate) fn record_scalar_binary(site: &dreamvm_interp::NativeScalarBinarySite, status: u32) {
+        let _ = WATCH.try_with(|watch| {
+            let mut current = watch.get();
+            if !matches!(site.source().function.module.source(), BeamSourceIdentity::RawBeam(source) if Some(source) == current.source) {
+                return;
+            }
+            let counter = match (site.failure().is_some(), status) {
+                (false, 0) => &mut current.counts.scalar_start_success,
+                (true, 0) => &mut current.counts.scalar_match_success,
+                (true, 1) => &mut current.counts.scalar_match_mismatch,
+                (true, 2) => &mut current.counts.scalar_match_before,
+                _ => return,
+            };
+            *counter = counter.saturating_add(1);
+            watch.set(current);
+        });
+    }
+
+    #[cfg(all(feature = "scalar-bs-match-helper-jit", feature = "test-observability"))]
+    pub(crate) fn record_scalar_rollback(
+        site: &dreamvm_interp::NativeScalarBinarySite,
+        outcome: dreamvm_interp::NativeScalarBinaryOutcome,
+        before: Option<u64>,
+        after: Option<u64>,
+    ) {
+        use dreamvm_interp::NativeScalarBinaryOutcome;
+        let _ = WATCH.try_with(|watch| {
+            let mut current = watch.get();
+            if !matches!(site.source().function.module.source(), BeamSourceIdentity::RawBeam(source) if Some(source) == current.source) {
+                return;
+            }
+            if let Some(before) = before {
+                let preserved = after == Some(before);
+                let counter = match (outcome, preserved) {
+                    (NativeScalarBinaryOutcome::BeforeInstruction, true) => &mut current.counts.scalar_before_cursor_preserved,
+                    (NativeScalarBinaryOutcome::BeforeInstruction, false) => &mut current.counts.scalar_before_cursor_failed,
+                    (NativeScalarBinaryOutcome::Mismatch, true) => &mut current.counts.scalar_mismatch_cursor_preserved,
+                    (NativeScalarBinaryOutcome::Mismatch, false) => &mut current.counts.scalar_mismatch_cursor_failed,
+                    (NativeScalarBinaryOutcome::Success, _) => return,
+                };
+                *counter = counter.saturating_add(1);
+                watch.set(current);
+            }
+        });
+    }
+
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    pub(super) fn record_scalar_incident(
+        source: BeamSourceIdentity,
+        incident: Option<
+            &crate::execution_word_lowering::scalar_binary_adapter::ScalarBinaryIncident,
+        >,
+    ) {
+        use crate::execution_word_lowering::scalar_binary_adapter::ScalarBinaryIncident;
+        let _ = WATCH.try_with(|watch| {
+            let mut current = watch.get();
+            if !matches!(source, BeamSourceIdentity::RawBeam(source) if Some(source) == current.source) {
+                return;
+            }
+            let counter = match incident {
+                Some(ScalarBinaryIncident::Protocol) => &mut current.counts.scalar_protocol_incidents,
+                Some(ScalarBinaryIncident::Panic(_)) => &mut current.counts.scalar_panic_incidents,
+                None => return,
+            };
+            *counter = counter.saturating_add(1);
+            watch.set(current);
+        });
+    }
+
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    pub(super) fn record_scalar_child_refusal(source: BeamSourceIdentity) {
+        let _ = WATCH.try_with(|watch| {
+            let mut current = watch.get();
+            if matches!(source, BeamSourceIdentity::RawBeam(source) if Some(source) == current.source) {
+                current.counts.scalar_child_refusals = current.counts.scalar_child_refusals.saturating_add(1);
+                watch.set(current);
+            }
+        });
+    }
+
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    pub(super) fn record_scalar_host_exit(source: BeamSourceIdentity) {
+        let _ = WATCH.try_with(|watch| {
+            let mut current = watch.get();
+            if matches!(source, BeamSourceIdentity::RawBeam(source) if Some(source) == current.source) {
+                current.counts.scalar_host_exits = current.counts.scalar_host_exits.saturating_add(1);
+                watch.set(current);
+            }
+        });
+    }
+
     pub(super) fn record(source: BeamSourceIdentity, resumed: bool, status: u32) {
         let mut watch = WATCH.get();
         if !matches!(source,BeamSourceIdentity::RawBeam(source) if Some(source)==watch.source) {

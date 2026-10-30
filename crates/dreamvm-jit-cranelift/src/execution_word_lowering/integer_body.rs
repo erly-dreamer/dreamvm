@@ -204,6 +204,8 @@ pub(crate) struct IntegerBodyDraft {
     /// the finite debit, parent and canonical reload transitions.
     pub(crate) scalar_entries: BTreeMap<Block, [Value; 2]>,
     pub(crate) source_blocks: BTreeMap<usize, Block>,
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    pub(crate) source_x_entries: BTreeMap<usize, [Value; INTEGER_RUNNING_X_WORDS]>,
     pub(crate) canonical_inputs: Vec<IntegerBodyCanonicalInput>,
 }
 
@@ -1941,6 +1943,8 @@ pub(crate) fn lower_integer_body(
         current_y_words: INTEGER_CURRENT_Y_WORDS as u32,
         scalar_entries: variables.scalar_entries.into_inner(),
         source_blocks: blocks,
+        #[cfg(feature = "scalar-bs-match-helper-jit")]
+        source_x_entries,
         canonical_inputs,
     };
     draft

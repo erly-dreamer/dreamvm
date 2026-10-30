@@ -317,7 +317,10 @@ fn check_header<T>(builder: &mut FunctionBuilder<'_>, address: Value, kind: AbiK
         address,
         (AbiHeader::version_offset() + AbiVersion::major_offset()) as i32,
     );
-    let version = builder.ins().icmp_imm(IntCC::Equal, major, 2);
+    let selected_version = INTEGER_EXECUTION_PRODUCT.abi_version();
+    let version = builder
+        .ins()
+        .icmp_imm(IntCC::Equal, major, i64::from(selected_version.major()));
     let version = {
         let minor = builder.ins().load(
             cranelift_codegen::ir::types::I16,
@@ -325,7 +328,10 @@ fn check_header<T>(builder: &mut FunctionBuilder<'_>, address: Value, kind: AbiK
             address,
             (AbiHeader::version_offset() + AbiVersion::minor_offset()) as i32,
         );
-        let minor = builder.ins().icmp_imm(IntCC::Equal, minor, 1);
+        let minor =
+            builder
+                .ins()
+                .icmp_imm(IntCC::Equal, minor, i64::from(selected_version.minor()));
         builder.ins().band(version, minor)
     };
     let size = builder.ins().load(
@@ -591,10 +597,6 @@ impl<'borrow, 'reader> IntegerEntryInputs<'borrow, 'reader> {
     }
     /// Install the already-qualified target for this synchronous entry.
     #[cfg(feature = "scalar-bs-match-helper-jit")]
-    #[allow(
-        dead_code,
-        reason = "the callback target remains disconnected pending proof review"
-    )]
     pub(crate) fn with_scalar_binary_target(mut self, target: &'borrow ScalarBinaryTarget) -> Self {
         self.code.scalar_binary_target = core::ptr::from_ref(target);
         self

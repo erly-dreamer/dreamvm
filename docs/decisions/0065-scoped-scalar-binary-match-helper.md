@@ -43,9 +43,12 @@ exit. No panic crosses generated code.
 Preserve zero instruction debit and the existing successor and call polls.
 The completed-body verifier authenticates every callback, including unreachable
 calls, against the sealed row, signature, target provenance, stores, reloads,
-successors and all exits. The completed-object consumer verifies the exact
-qualified call shape and rejects any other foreign path. A source coordinate
-alone is not authority. The only new unsafe is pointer reconstruction at one
+successors and all exits. The existing compiler transaction emits from that qualified CLIF and seals
+the exact finished object and its closed relocation inventory. The loader
+joins those bytes to the selected product before mapping. Cranelift lowering
+is trusted; this is not independent machine-code disassembly. No unqualified
+foreign call path or mutation between qualification and emission is admitted.
+A source coordinate alone is not authority. The only new unsafe is pointer reconstruction at one
 audited FFI adapter after exact binding and completed-object qualification.
 Its loans end before settlement. Focused property, fault and Miri coverage
 qualifies the Rust adapter in CI; generated execution also requires the

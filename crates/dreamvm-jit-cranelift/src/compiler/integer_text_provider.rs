@@ -298,6 +298,55 @@ impl PreparedIntegerTextArtifactBuild {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    #[test]
+    fn real_scalar_binary_body_seals_its_finished_object() {
+        let bif_table = BifTable::new();
+        let beam = dreamvm_loader::parse_beam(include_bytes!(
+            "../../../dreamvm-test-fixtures/fixtures/subsys_binparse.beam"
+        ))
+        .expect("committed parser fixture parses");
+        let module = dreamvm_ir::lower(&beam, &bif_table).expect("parser fixture lowers");
+        let head = module
+            .functions
+            .iter()
+            .find(|function| {
+                module
+                    .atom(function.name)
+                    .is_some_and(|atom| atom.as_str() == "walk")
+            })
+            .expect("parser field walk exists");
+        let runtime = RuntimeIdentity {
+            otp_release: "test".to_owned(),
+            runtime_profile: "test".to_owned(),
+            runtime_archives: BTreeMap::new(),
+            features: BTreeSet::new(),
+            capabilities: BTreeSet::new(),
+            helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+            bif_abi: crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
+                .expect("actual dense BIF catalog"),
+        };
+        let prepared =
+            PreparedIntegerTextArtifactBuild::prepare(&module, head, &bif_table, runtime)
+                .expect("source-bound scalar body prepares");
+        assert!(!prepared.scalar_binary_sites.is_empty());
+        assert_eq!(
+            prepared.key().dimensions().product,
+            crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT
+        );
+        let emitted = prepared.emit(1024 * 1024).expect("closed object emits");
+        assert!(!emitted.scalar_binary_sites.is_empty());
+        emitted
+            .artifact
+            .manifest
+            .validate_object(&emitted.artifact.object)
+            .expect("the finished object matches its manifest");
+        assert!(emitted.machine_child_proof.matches(&emitted.artifact));
+        let mut changed = emitted.artifact;
+        changed.object[0] ^= 1;
+        assert!(!emitted.machine_child_proof.matches(&changed));
+    }
+
     #[test]
     fn real_fib_prepared_integer_product_emits_exact_owned_packet_and_closed_object() {
         let bif_table = BifTable::new();

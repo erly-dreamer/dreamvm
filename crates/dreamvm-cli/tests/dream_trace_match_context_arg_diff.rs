@@ -226,6 +226,11 @@ fn scalar_match_consumers_match_pinned_otp() {
         dreamvm_test_fixtures::fixture_bytes("binary_match_admission"),
     )
     .expect("stage pinned binary-match fixture");
+    std::fs::write(
+        dir.join("bin_match.beam"),
+        dreamvm_test_fixtures::fixture_bytes("bin_match"),
+    )
+    .expect("stage pinned binary-match caller");
 
     let run = |dream: bool| {
         let binary = if dream {
@@ -242,7 +247,7 @@ fn scalar_match_consumers_match_pinned_otp() {
             .arg(&dir)
             .args([
                 "-eval",
-                "io:format(\"~0p~n\", [binary_match_admission:scalar_match_probe()]), halt(0).",
+                "io:format(\"~0p~n\", [{binary_match_admission:scalar_match_probe(), bin_match:scalar_external(<<1:32,2:32>>, 4)}]), halt(0).",
             ])
             .env("DREAM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off");
@@ -260,7 +265,10 @@ fn scalar_match_consumers_match_pinned_otp() {
 
     let otp = run(false);
     assert!(
-        otp.contains("{3,<<3:2>>}") && otp.contains("{6000,<<>>}"),
+        otp.contains("{3,<<3:2>>}")
+            && otp.contains(",3000,1119000,")
+            && otp.contains(",20000,1,{6000,<<>>}")
+            && otp.ends_with("},12}\n"),
         "pinned OTP did not execute the expected scalar match paths: {otp}"
     );
     let dream = run(true);

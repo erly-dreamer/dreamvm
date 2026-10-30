@@ -1,9 +1,9 @@
 %% Fixed real-BEAM consumer loops for the private binary-match qualification.
-%% Each exported entry makes exactly 65,536 calls to an existing leaf fixture,
-%% checks every result in BEAM, and returns {call_count, result-derived digest}.
+%% The admission runs call existing leaf fixtures and check their results.
+%% The scalar probe exercises recursive match contexts and fallback cases.
 -module(binary_match_admission).
 -export([run_arith/0, run_bin_match/0, run_utf16/0, run_ws_header/0,
-         scalar_match_probe/0]).
+         scalar_match_probe/0, scalar_words/2]).
 
 -define(CALLS, 65536).
 
@@ -58,6 +58,10 @@ scalar_match_probe() ->
     Aligned = <<1:32, 2:32, 3:2>>,
     <<_:3, Unaligned:34/bitstring, _:3>> =
         <<7:3, 16#11223344:32, 2:2, 0:3>>,
+    FieldBytes = binary:copy(<<16#a1, 16#b2, 16#c3, 16#d4>>, 1500),
+    FieldBits = bit_size(FieldBytes),
+    <<_:3, UnalignedBytes:FieldBits/bitstring, _:5>> =
+        <<7:3, FieldBytes/binary, 0:5>>,
     Long = binary:copy(<<1>>, 6000),
     {walk32(<<>>, 0), walk32(<<1:31>>, 0),
      walk32(Aligned, 0), walk32(Unaligned, 0),
@@ -65,7 +69,41 @@ scalar_match_probe() ->
      late_failure(<<1, 16#e2, 3>>),
      fallback(<<255, 1, 2, 255, 255, 255, 255, 255, 255, 255, 255>>),
      unsigned60(<<17:60>>), unsigned60(<<16#800000000000000:60>>),
+     scalar_words(binary:copy(<<0, 0, 0, 1>>, 3000), 0),
+     scalar_fields(UnalignedBytes, 0),
+     scalar_wide(binary:copy(<<17:60, 16#800000000000000:60>>, 1000), 0),
+     scalar_pair(binary:copy(<<1:8, 17:60, 2:8, 16#800000000000000:60>>, 1000), 0),
+     scalar_tag(<<1:8, 7:3, 2:8, 3:3>>, 0),
      walk_bytes(Long, 0), gc_walk(8, Aligned, [])}.
+
+%% The parser-shaped loops return only a scalar. Their fallback ignores the
+%% remaining binary, permitting the compiler to reuse the match context.
+scalar_words(<<Word:32, Rest/binary>>, Acc) ->
+    scalar_words(Rest, (Acc + Word) band 16#FFFFFFFF);
+scalar_words(_Tail, Acc) ->
+    Acc.
+
+scalar_fields(<<A:3, B:5, Rest/binary>>, Acc) ->
+    scalar_fields(Rest, Acc + A * 32 + B);
+scalar_fields(_Tail, Acc) ->
+    Acc.
+
+scalar_wide(<<Word:60, Rest/bitstring>>, _Acc) ->
+    scalar_wide(Rest, Word);
+scalar_wide(_Tail, Acc) ->
+    Acc.
+
+%% A Small output precedes a possible non-Small output in the same match.
+scalar_pair(<<A:8, B:60, Rest/bitstring>>, Acc) ->
+    scalar_pair(Rest, (Acc + A + B) band 16#FFFFFFFF);
+scalar_pair(_Tail, Acc) ->
+    Acc.
+
+%% The second iteration fails after the first field has been extracted.
+scalar_tag(<<A:8, 7:3, Rest/bitstring>>, Acc) ->
+    scalar_tag(Rest, Acc + A);
+scalar_tag(_Tail, Acc) ->
+    Acc.
 
 walk32(<<Word:32, Rest/bitstring>>, Acc) ->
     walk32(Rest, Acc + Word);

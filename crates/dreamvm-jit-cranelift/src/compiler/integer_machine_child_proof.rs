@@ -57,6 +57,10 @@ impl VerifiedIntegerMachineChildClif {
     pub(crate) fn matches(&self, identity: NativeFunctionIdentity, function: &Function) -> bool {
         self.identity == identity && self.stencil == stencil_digest(function)
     }
+    /// Seal the finished bytes after the caller compiles these exact checked
+    /// contexts and the closed-object inspector accepts their relocations.
+    /// This boundary trusts Cranelift code generation; it does not decode
+    /// machine instructions or accept an object supplied outside that path.
     pub(crate) fn seal_object(
         self,
         entry: Self,
@@ -1400,6 +1404,130 @@ fn small_word_branch(function: &Function, branch: Inst, word: Value) -> Option<[
     Some(blocks.map(|edge| edge.block(&function.dfg.value_lists)))
 }
 
+/// A successor poll may split the source block before callback emission. Close
+/// that exact interrupt and reduction chain, including its only accepted edge.
+#[cfg(feature = "scalar-bs-match-helper-jit")]
+fn scalar_source_poll(
+    draft: &IntegerBodyDraft,
+    module: &DreamModule,
+    params: &[Value],
+    source: InstructionSource,
+    target_load: Inst,
+    cfg: &ControlFlowGraph,
+    dom: &DominatorTree,
+) -> Option<Option<Block>> {
+    let function = &draft.context.func;
+    let source_block = *draft.source_blocks.get(&source.offset.index())?;
+    let emission_block = function.layout.inst_block(target_load)?;
+    let requires_poll = draft
+        .execution
+        .iter()
+        .flat_map(|ir| ir.instructions())
+        .any(|node| {
+            node.source.function == source.function
+                && node.source.offset.index().checked_add(1) == Some(source.offset.index())
+                && matches!(
+                    module.instructions.get(node.source.offset.index()),
+                    Some(
+                        dreamvm_ir::Instruction::CallExt { .. }
+                            | dreamvm_ir::Instruction::BsStartMatch3 { .. }
+                            | dreamvm_ir::Instruction::BsStartMatch4 { .. }
+                            | dreamvm_ir::Instruction::BsMatch { .. }
+                    )
+                )
+        });
+    if !dom.dominates(source_block, target_load, &function.layout) {
+        return None;
+    }
+    if emission_block == source_block {
+        return (!requires_poll).then_some(None);
+    }
+    if !requires_poll {
+        return None;
+    }
+    let poll_exit = |kind| {
+        let mut exits = draft
+            .exits
+            .iter()
+            .filter(|exit| exit.source == source && exit.exit as u32 == kind);
+        let block = exits.next()?.block;
+        exits.next().is_none().then_some(block)
+    };
+    let interrupt = poll_exit(2)?;
+    let yield_block = poll_exit(1)?;
+    let first = function.layout.last_inst(source_block)?;
+    let InstructionData::Brif {
+        arg: interrupted,
+        blocks: first_edges,
+        ..
+    } = function.dfg.insts[first]
+    else {
+        return None;
+    };
+    let after_interrupt = first_edges[1].block(&function.dfg.value_lists);
+    if first_edges[0].block(&function.dfg.value_lists) != interrupt
+        || cfg
+            .pred_iter(after_interrupt)
+            .map(|pred| pred.inst)
+            .collect::<BTreeSet<_>>()
+            != BTreeSet::from([first])
+    {
+        return None;
+    }
+    let InstructionData::IntCompare {
+        opcode: Opcode::Icmp,
+        cond: IntCC::NotEqual,
+        args,
+    } = function.dfg.insts[definition(function, interrupted)?]
+    else {
+        return None;
+    };
+    let atomic = definition(function, args[0])?;
+    if !same(function, args[1], params[6])
+        || !matches!(function.dfg.insts[atomic], InstructionData::LoadNoOffset {
+            opcode: Opcode::AtomicLoad, arg, ..
+        } if same(function, arg, params[7]))
+        || function.layout.inst_block(atomic) != Some(source_block)
+        || !dom.dominates(atomic, first, &function.layout)
+    {
+        return None;
+    }
+    let second = function.layout.last_inst(after_interrupt)?;
+    let InstructionData::Brif {
+        arg: exhausted,
+        blocks: second_edges,
+        ..
+    } = function.dfg.insts[second]
+    else {
+        return None;
+    };
+    if !exact_compared_constant(
+        function,
+        exhausted,
+        IntCC::SignedLessThanOrEqual,
+        draft.scalar_entries.get(&source_block)?[0],
+        0,
+    ) || second_edges[0].block(&function.dfg.value_lists) != yield_block
+        || second_edges[1].block(&function.dfg.value_lists) != emission_block
+        || cfg
+            .pred_iter(emission_block)
+            .map(|pred| pred.inst)
+            .collect::<BTreeSet<_>>()
+            != BTreeSet::from([second])
+        || function.layout.block_insts(source_block).any(|inst| {
+            let opcode = function.dfg.insts[inst].opcode();
+            inst != atomic && (opcode.is_call() || opcode.can_load() || opcode.can_store())
+        })
+        || function.layout.block_insts(after_interrupt).any(|inst| {
+            let opcode = function.dfg.insts[inst].opcode();
+            opcode.is_call() || opcode.can_load() || opcode.can_store()
+        })
+    {
+        return None;
+    }
+    Some(Some(after_interrupt))
+}
+
 /// Qualify the source-bound callback shape. The returned instruction sets are
 /// consumed by the body's complete call and memory inventories; this check
 /// alone grants no execution authority.
@@ -1427,11 +1555,29 @@ fn scalar_binary_calls(
     let mut sources = BTreeSet::new();
     let mut calls = BTreeSet::new();
     let mut reads = BTreeSet::new();
+    // FunctionBuilder's pre-instruction X capture is the existing lowering
+    // authority for register identity. Audit the actual guard-edge SSA
+    // transport against it, without treating the callback's own receipt as
+    // that authority or claiming to reprove ordinary integer lowering.
+    if !draft.source_x_entries.keys().eq(draft.source_blocks.keys()) {
+        return None;
+    }
     for (ordinal, emission) in draft.scalar_binary.iter().enumerate() {
         let row = &emission.row;
         let source = row.source();
         let original = dreamvm_interp::NativeScalarBinarySite::from_module(module, source)?;
         let source_block = *draft.source_blocks.get(&source.offset.index())?;
+        let source_x = draft.source_x_entries.get(&source.offset.index())?;
+        let after_interrupt = scalar_source_poll(
+            draft,
+            module,
+            params,
+            source,
+            emission.target_load,
+            &cfg,
+            &dom,
+        )?;
+        let emission_block = function.layout.inst_block(emission.target_load)?;
         if !sources.insert(source.offset.index())
             || original.source_x() != row.source_x()
             || original.destinations() != row.destinations()
@@ -1445,7 +1591,6 @@ fn scalar_binary_calls(
                 InstructionReachability::Reachable(_)
             )
             || !reachable.contains(&source_block)
-            || function.layout.inst_block(emission.target_load) != Some(source_block)
             || draft.debits.iter().any(|debit| debit.source == source)
             || draft
                 .forwardings
@@ -1475,7 +1620,7 @@ fn scalar_binary_calls(
             return None;
         };
         if !compared_constant(function, arg, IntCC::NotEqual, target, 0)
-            || function.layout.inst_block(emission.target_guard) != Some(source_block)
+            || function.layout.inst_block(emission.target_guard) != Some(emission_block)
             || function
                 .layout
                 .last_inst(function.layout.inst_block(emission.target_guard)?)
@@ -1527,20 +1672,48 @@ fn scalar_binary_calls(
             return None;
         }
         let call_block = blocks[0].block(&function.dfg.value_lists);
-        for value in emission.source_x {
+        let InstructionData::Brif {
+            blocks: source_edges,
+            ..
+        } = function.dfg.insts[emission.target_guard]
+        else {
+            return None;
+        };
+        for (index, value) in emission.source_x.into_iter().enumerate() {
             if function.dfg.value_type(value) != I64 {
                 return None;
             }
             let in_target = scalar_flow::edge_value(function, value, call_block, &blocks[0])?;
-            let InstructionData::Brif {
-                blocks: source_edges,
-                ..
-            } = function.dfg.insts[emission.target_guard]
-            else {
-                return None;
-            };
-            let in_source =
+            let in_emission =
                 scalar_flow::edge_value(function, in_target, target_block, &source_edges[0])?;
+            let in_source = if let Some(after_interrupt) = after_interrupt {
+                let InstructionData::Brif {
+                    blocks: second_edges,
+                    ..
+                } = function.dfg.insts[function.layout.last_inst(after_interrupt)?]
+                else {
+                    return None;
+                };
+                let before_yield = scalar_flow::edge_value(
+                    function,
+                    in_emission,
+                    emission_block,
+                    &second_edges[1],
+                )?;
+                let InstructionData::Brif {
+                    blocks: first_edges,
+                    ..
+                } = function.dfg.insts[function.layout.last_inst(source_block)?]
+                else {
+                    return None;
+                };
+                scalar_flow::edge_value(function, before_yield, after_interrupt, &first_edges[1])?
+            } else {
+                in_emission
+            };
+            if !same(function, in_source, source_x[index]) {
+                return None;
+            }
             match function
                 .dfg
                 .value_def(function.dfg.resolve_aliases(in_source))
@@ -1596,7 +1769,7 @@ fn scalar_binary_calls(
             } else {
                 emission.incident
             };
-            if !compared_constant(function, arg, IntCC::Equal, status, index as u64)
+            if !exact_compared_constant(function, arg, IntCC::Equal, status, index as u64)
                 || function
                     .layout
                     .last_inst(function.layout.inst_block(*branch)?)
@@ -1742,7 +1915,11 @@ fn scalar_binary_calls(
             return None;
         }
         let successor_x = emission.successor_x?;
+        let canonical_successor = draft.source_x_entries.get(&row.successor())?;
         for (index, value) in successor_x.iter().enumerate() {
+            if !same(function, *value, canonical_successor[index]) {
+                return None;
+            }
             let mut expected = emission.source_x[index];
             for (output, register) in row.destinations().iter().enumerate() {
                 if *register == Register::X(index as u16) {
@@ -1767,7 +1944,11 @@ fn scalar_binary_calls(
             if destination.block(&function.dfg.value_lists) != block {
                 return None;
             }
+            let canonical_failure = draft.source_x_entries.get(&failure)?;
             for (index, value) in emission.failure_x?.iter().enumerate() {
+                if !same(function, *value, canonical_failure[index]) {
+                    return None;
+                }
                 let actual = scalar_flow::edge_value(function, *value, block, destination)?;
                 if !same(function, actual, emission.source_x[index]) {
                     return None;
@@ -1837,6 +2018,7 @@ fn scalar_binary_calls(
     Some(ScalarBinaryMemory { calls, reads })
 }
 
+#[cfg(any(test, not(feature = "scalar-bs-match-helper-jit")))]
 pub(crate) fn verify_body(
     draft: &IntegerBodyDraft,
     identity: NativeFunctionIdentity,
@@ -2734,6 +2916,24 @@ fn compared_constant(
     })
 }
 
+/// A committed callback outcome and a poll's yield condition must use their
+/// comparison directly. A conjunction can suppress a true status or budget.
+#[cfg(feature = "scalar-bs-match-helper-jit")]
+fn exact_compared_constant(
+    function: &Function,
+    condition: Value,
+    kind: IntCC,
+    left: Value,
+    expected: u64,
+) -> bool {
+    definition(function, condition).is_some_and(|inst| {
+        matches!(function.dfg.insts[inst], InstructionData::IntCompare {
+            opcode: Opcode::Icmp, cond, args,
+        } if cond == kind && same(function, args[0], left)
+            && constant(function, args[1]) == Some(expected))
+    })
+}
+
 fn verify_entry_memory(
     function: &Function,
     params: &[Value],
@@ -2742,6 +2942,8 @@ fn verify_entry_memory(
 ) -> Option<()> {
     use cranelift_codegen::ir::types::I16;
     use dreamvm_native_code::{ABI_MAGIC, AbiHeader, AbiKind, AbiLayout, AbiVersion};
+    let version =
+        crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT.abi_version();
     let entry = function.layout.blocks().next()?;
     let InstructionData::Brif {
         arg: present,
@@ -2827,13 +3029,13 @@ fn verify_entry_memory(
                 AbiHeader::version_offset() + AbiVersion::major_offset(),
                 I16,
                 IntCC::Equal,
-                2,
+                u64::from(version.major()),
             ),
             (
                 AbiHeader::version_offset() + AbiVersion::minor_offset(),
                 I16,
                 IntCC::Equal,
-                1,
+                u64::from(version.minor()),
             ),
             (
                 AbiHeader::layout_offset() + AbiLayout::size_offset(),
@@ -3183,6 +3385,31 @@ mod tests {
 
     #[cfg(feature = "scalar-bs-match-helper-jit")]
     #[test]
+    fn scalar_binary_call_and_receipt_cannot_swap_the_source_register() {
+        let (module, mut draft) = scalar_binary_draft();
+        let identity = scalar_binary_identity(&module);
+        assert!(verify_body_with_module(&draft, identity, &module).is_some());
+        let emission = &draft.scalar_binary[0];
+        let source = usize::from(emission.row.source_x());
+        let wrong = emission
+            .source_x
+            .iter()
+            .enumerate()
+            .find(|(index, value)| {
+                *index != source && !same(&draft.context.func, **value, emission.source_x[source])
+            })
+            .map(|(_, value)| *value)
+            .expect("field walk has distinct X values");
+        let call = emission.call;
+        draft.scalar_binary[0].source_x[source] = wrong;
+        draft.scalar_binary[0].input = wrong;
+        draft.context.func.dfg.inst_args_mut(call)[3] = wrong;
+        assert!(scalar_binary_calls(&draft, &module).is_none());
+        assert!(verify_body_with_module(&draft, identity, &module).is_none());
+    }
+
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    #[test]
     fn scalar_binary_full_proof_rejects_exit_bank_and_guard_bypass() {
         let (module, mut draft) = scalar_binary_draft();
         let identity = scalar_binary_identity(&module);
@@ -3229,9 +3456,102 @@ mod tests {
 
     #[cfg(feature = "scalar-bs-match-helper-jit")]
     #[test]
+    fn scalar_binary_source_poll_keeps_its_interrupt_and_budget_guards() {
+        for mutation in 0..5 {
+            let (module, mut draft) = scalar_binary_draft();
+            let identity = scalar_binary_identity(&module);
+            assert!(verify_body_with_module(&draft, identity, &module).is_some());
+            let emission = draft
+                .scalar_binary
+                .iter()
+                .find(|emission| {
+                    let source = draft.source_blocks[&emission.row.source().offset.index()];
+                    draft.context.func.layout.inst_block(emission.target_load) != Some(source)
+                })
+                .expect("field walk polls before a match");
+            let source = draft.source_blocks[&emission.row.source().offset.index()];
+            let first = draft.context.func.layout.last_inst(source).unwrap();
+            let InstructionData::Brif { blocks, .. } = draft.context.func.dfg.insts[first] else {
+                unreachable!()
+            };
+            let after_interrupt = blocks[1].block(&draft.context.func.dfg.value_lists);
+            let second = draft
+                .context
+                .func
+                .layout
+                .last_inst(after_interrupt)
+                .unwrap();
+            match mutation {
+                0 | 1 => {
+                    let branch = if mutation == 0 { first } else { second };
+                    let InstructionData::Brif { arg, .. } = draft.context.func.dfg.insts[branch]
+                    else {
+                        unreachable!()
+                    };
+                    let compare = definition(&draft.context.func, arg).unwrap();
+                    let InstructionData::IntCompare { cond, .. } =
+                        &mut draft.context.func.dfg.insts[compare]
+                    else {
+                        unreachable!()
+                    };
+                    *cond = if mutation == 0 {
+                        IntCC::Equal
+                    } else {
+                        IntCC::UnsignedLessThanOrEqual
+                    };
+                }
+                2 => {
+                    let InstructionData::Brif { arg, .. } = draft.context.func.dfg.insts[second]
+                    else {
+                        unreachable!()
+                    };
+                    let mut cursor = FuncCursor::new(&mut draft.context.func).at_inst(second);
+                    let never = cursor.ins().iconst(I8, 0);
+                    let masked = cursor.ins().band(arg, never);
+                    draft.context.func.dfg.inst_args_mut(second)[0] = masked;
+                }
+                3 => {
+                    let emission_block = draft
+                        .context
+                        .func
+                        .layout
+                        .inst_block(emission.target_load)
+                        .unwrap();
+                    let bypass = cranelift_codegen::ir::BlockCall::new(
+                        emission_block,
+                        [],
+                        &mut draft.context.func.dfg.value_lists,
+                    );
+                    let InstructionData::Brif { blocks, .. } =
+                        &mut draft.context.func.dfg.insts[first]
+                    else {
+                        unreachable!()
+                    };
+                    blocks[1] = bypass;
+                }
+                _ => {
+                    let emission_block = draft
+                        .context
+                        .func
+                        .layout
+                        .inst_block(emission.target_load)
+                        .unwrap();
+                    draft
+                        .source_blocks
+                        .insert(emission.row.source().offset.index(), emission_block);
+                }
+            }
+            assert!(verify_body_with_module(&draft, identity, &module).is_none());
+        }
+    }
+
+    #[cfg(feature = "scalar-bs-match-helper-jit")]
+    #[test]
     fn scalar_binary_shape_rejects_target_and_scratch_mutations() {
         let (module, draft) = scalar_binary_draft();
-        assert!(scalar_binary_calls(&draft, &module).is_some());
+        assert!(
+            verify_body_with_module(&draft, scalar_binary_identity(&module), &module).is_some()
+        );
         for field in 0..4 {
             let (module, mut draft) = scalar_binary_draft();
             let emission = &draft.scalar_binary[0];
@@ -3247,7 +3567,7 @@ mod tests {
             };
             *offset = (i32::from(*offset) + 8).into();
             assert!(
-                scalar_binary_calls(&draft, &module).is_none(),
+                verify_body_with_module(&draft, scalar_binary_identity(&module), &module).is_none(),
                 "field {field}"
             );
         }
@@ -3266,7 +3586,9 @@ mod tests {
             panic!("result is loaded from scratch");
         };
         *offset = (i32::from(*offset) + 8).into();
-        assert!(scalar_binary_calls(&draft, &module).is_none());
+        assert!(
+            verify_body_with_module(&draft, scalar_binary_identity(&module), &module).is_none()
+        );
     }
 
     #[cfg(feature = "scalar-bs-match-helper-jit")]
@@ -3279,7 +3601,9 @@ mod tests {
             panic!("recorded callback is indirect");
         };
         draft.context.func.dfg.signatures[sig_ref].returns.clear();
-        assert!(scalar_binary_calls(&draft, &module).is_none());
+        assert!(
+            verify_body_with_module(&draft, scalar_binary_identity(&module), &module).is_none()
+        );
 
         for index in 0..3 {
             let (module, mut draft) = scalar_binary_draft();
@@ -3295,8 +3619,23 @@ mod tests {
             };
             *cond = IntCC::NotEqual;
             assert!(
-                scalar_binary_calls(&draft, &module).is_none(),
+                verify_body_with_module(&draft, scalar_binary_identity(&module), &module).is_none(),
                 "status {index}"
+            );
+        }
+        for index in 0..3 {
+            let (module, mut draft) = scalar_binary_draft();
+            let branch = draft.scalar_binary[0].status_branches[index];
+            let InstructionData::Brif { arg, .. } = draft.context.func.dfg.insts[branch] else {
+                unreachable!()
+            };
+            let mut cursor = FuncCursor::new(&mut draft.context.func).at_inst(branch);
+            let never = cursor.ins().iconst(I8, 0);
+            let masked = cursor.ins().band(arg, never);
+            draft.context.func.dfg.inst_args_mut(branch)[0] = masked;
+            assert!(
+                verify_body_with_module(&draft, scalar_binary_identity(&module), &module).is_none(),
+                "suppressed status {index}"
             );
         }
     }
@@ -4811,7 +5150,7 @@ mod tests {
         use cranelift_codegen::settings;
         use cranelift_module::{Linkage, Module, default_libcall_names};
         use cranelift_object::{ObjectBuilder, ObjectModule};
-        for mutation in 0..12 {
+        for mutation in 0..(12 + usize::from(cfg!(feature = "scalar-bs-match-helper-jit"))) {
             let (body, identity) = draft("fib", "fib");
             let isa = cranelift_native::builder()
                 .unwrap()
@@ -4877,6 +5216,47 @@ mod tests {
                     let branch = function.layout.last_inst(entry).unwrap();
                     assert_eq!(function.dfg.insts[branch].opcode(), Opcode::Brif);
                     function.layout.remove_inst(branch);
+                }
+                #[cfg(feature = "scalar-bs-match-helper-jit")]
+                12 => {
+                    use dreamvm_native_code::{AbiHeader, AbiVersion};
+                    let headers = function.layout.blocks().nth(1).unwrap();
+                    let minor = function
+                        .layout
+                        .block_insts(headers)
+                        .find_map(|inst| match function.dfg.insts[inst] {
+                            InstructionData::Load { offset, .. }
+                                if i32::from(offset)
+                                    == (AbiHeader::version_offset() + AbiVersion::minor_offset())
+                                        as i32 =>
+                            {
+                                function.dfg.inst_results(inst).first().copied()
+                            }
+                            _ => None,
+                        })
+                        .unwrap();
+                    let compare = function
+                        .layout
+                        .block_insts(headers)
+                        .find(|inst| {
+                            matches!(function.dfg.insts[*inst], InstructionData::IntCompare {
+                                opcode: Opcode::Icmp,
+                                cond: IntCC::Equal,
+                                args,
+                            } if same(function, args[0], minor)
+                                && constant(function, args[1]) == Some(2))
+                        })
+                        .unwrap();
+                    let immediate =
+                        definition(function, function.dfg.inst_args(compare)[1]).unwrap();
+                    let InstructionData::UnaryImm {
+                        opcode: Opcode::Iconst,
+                        imm,
+                    } = &mut function.dfg.insts[immediate]
+                    else {
+                        unreachable!()
+                    };
+                    *imm = 1_i64.into();
                 }
                 10 => {
                     function.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(

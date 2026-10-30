@@ -9,19 +9,11 @@ use dreamvm_term::{ExecutionWord, execution_word_proof};
 use std::any::Any;
 use std::sync::atomic::Ordering;
 
-#[allow(
-    dead_code,
-    reason = "the callback target remains disconnected pending proof review"
-)]
 pub(crate) enum ScalarBinaryIncident {
     Protocol,
     Panic(Box<dyn Any + Send>),
 }
 
-#[allow(
-    dead_code,
-    reason = "the callback target remains disconnected pending proof review"
-)]
 pub(crate) struct ScalarBinaryInvocation<'loan, 'reader, 'owner, 'effect> {
     reader: &'loan NativeLocalCallReader<'reader, 'owner, 'effect>,
     sites: &'loan [NativeScalarBinarySite],
@@ -29,10 +21,6 @@ pub(crate) struct ScalarBinaryInvocation<'loan, 'reader, 'owner, 'effect> {
     incident: Option<ScalarBinaryIncident>,
 }
 
-#[allow(
-    dead_code,
-    reason = "the callback target remains disconnected pending proof review"
-)]
 impl<'loan, 'reader, 'owner, 'effect> ScalarBinaryInvocation<'loan, 'reader, 'owner, 'effect> {
     pub(crate) fn new(
         binding: &'loan crate::native_code_service::CodeBindingLease,
@@ -59,7 +47,7 @@ impl<'loan, 'reader, 'owner, 'effect> ScalarBinaryInvocation<'loan, 'reader, 'ow
         let reader = self.reader;
         let sites = self.sites;
         let epoch = self.epoch;
-        contain(&mut self.incident, || {
+        let status = contain(&mut self.incident, || {
             if reader.code_epoch().load(Ordering::SeqCst) != epoch
                 || !reader.argument_forwarding_observers_current()
             {
@@ -67,14 +55,35 @@ impl<'loan, 'reader, 'owner, 'effect> ScalarBinaryInvocation<'loan, 'reader, 'ow
             }
             let index = usize::try_from(ordinal).map_err(|_| ())?;
             let site = sites.get(index).ok_or(())?;
+            #[cfg(test)]
+            test_fault::inject(site.source())?;
             let proof = execution_word_proof();
             let word = proof
                 .classify_execution_storage(proof.object_word(input))
                 .map_err(|_| ())?;
-            reader
+            #[cfg(all(test, feature = "test-observability"))]
+            let before = reader.observe_scalar_binary_position(word).ok().flatten();
+            let outcome = reader
                 .evaluate_scalar_binary_site(site, word, scratch)
-                .map_err(|_| ())
-        })
+                .map_err(|_| ())?;
+            #[cfg(all(test, feature = "test-observability"))]
+            if matches!(
+                outcome,
+                NativeScalarBinaryOutcome::Mismatch | NativeScalarBinaryOutcome::BeforeInstruction
+            ) {
+                let after = reader.observe_scalar_binary_position(word).ok().flatten();
+                crate::native_code_service::execution_word_invocation::observation::record_scalar_rollback(site, outcome, before, after);
+            }
+            Ok(outcome)
+        });
+        #[cfg(test)]
+        if let Some(site) = usize::try_from(ordinal)
+            .ok()
+            .and_then(|index| sites.get(index))
+        {
+            crate::native_code_service::execution_word_invocation::observation::record_scalar_binary(site, status);
+        }
+        status
     }
 
     pub(crate) fn take_incident(&mut self) -> Option<ScalarBinaryIncident> {
@@ -106,10 +115,6 @@ fn contain(
 
 /// Borrowed target for one synchronous, qualified integer entry. The ABI value
 /// is never retained in process state or a suspended continuation.
-#[allow(
-    dead_code,
-    reason = "the callback target remains disconnected pending proof review"
-)]
 pub(crate) struct ScalarBinaryHelperTarget<'target, 'loan, 'reader, 'owner, 'effect> {
     abi: super::entry_adapter::ScalarBinaryTarget,
     _loans: core::marker::PhantomData<(
@@ -118,10 +123,6 @@ pub(crate) struct ScalarBinaryHelperTarget<'target, 'loan, 'reader, 'owner, 'eff
     )>,
 }
 
-#[allow(
-    dead_code,
-    reason = "the callback target remains disconnected pending proof review"
-)]
 impl<'target, 'loan, 'reader, 'owner, 'effect>
     ScalarBinaryHelperTarget<'target, 'loan, 'reader, 'owner, 'effect>
 {
@@ -191,6 +192,48 @@ unsafe fn with_borrowed_target<C>(
         )
     };
     call(context, scratch)
+}
+
+/// One-shot failure at the real pre-commit reader boundary.
+#[cfg(test)]
+pub(crate) mod test_fault {
+    use dreamvm_ir::InstructionSource;
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum Fault {
+        Protocol,
+        Panic,
+    }
+
+    std::thread_local! {
+        static ARMED: Cell<Option<(InstructionSource, Fault)>> = const { Cell::new(None) };
+    }
+
+    pub(crate) struct FaultGuard;
+
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            ARMED.set(None);
+        }
+    }
+
+    pub(crate) fn arm(source: InstructionSource, fault: Fault) -> FaultGuard {
+        ARMED.set(Some((source, fault)));
+        FaultGuard
+    }
+
+    pub(super) fn inject(source: InstructionSource) -> Result<(), ()> {
+        let fault = ARMED.get().filter(|(selected, _)| *selected == source);
+        if let Some((_, fault)) = fault {
+            ARMED.set(None);
+            match fault {
+                Fault::Protocol => return Err(()),
+                Fault::Panic => std::panic::panic_any("scalar binary injected panic"),
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

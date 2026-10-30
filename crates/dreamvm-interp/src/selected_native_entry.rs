@@ -4161,7 +4161,16 @@ impl NativeScalarBinarySite {
     /// Rebind the sealed metadata to the exact immutable module before entry.
     pub fn matches_module(&self, module: &dreamvm_ir::DreamModule) -> bool {
         Self::from_module(module, self.source).is_some_and(|other| {
-            self.source_x == other.source_x
+            matches!(
+                (&self.operation, &other.operation),
+                (
+                    NativeScalarBinaryOperation::Start(_),
+                    NativeScalarBinaryOperation::Start(_)
+                ) | (
+                    NativeScalarBinaryOperation::Match(_),
+                    NativeScalarBinaryOperation::Match(_)
+                )
+            ) && self.source_x == other.source_x
                 && self.destinations() == other.destinations()
                 && self.command_count == other.command_count
                 && self.successor == other.successor
@@ -4265,6 +4274,25 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
                 }
                 Ok((NativeScalarBinaryOutcome::Success, true))
             })
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)
+    }
+
+    /// Observe the original match-context cursor during focused diagnostics.
+    ///
+    /// # Errors
+    /// Rejects a malformed owner or cursor.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn observe_scalar_binary_position(
+        &self,
+        word: ProcessWord,
+    ) -> Result<Option<u64>, NativeLocalCallEntryRefusal> {
+        let mut cached = self.binary_context(word)?;
+        let Some(context) = cached.as_mut() else {
+            return Ok(None);
+        };
+        context
+            .with_source(|source| Ok((Some(source.bit_position()), false)))
             .map_err(|_| NativeLocalCallEntryRefusal::Publication)
     }
 
@@ -6550,6 +6578,48 @@ pub fn with_native_transaction_fallback_observation<R>(
 #[cfg(test)]
 mod scalar_binary_site_tests {
     use super::*;
+
+    #[test]
+    fn same_shape_start_cannot_replace_a_match_row() {
+        let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("bin_match"))
+            .expect("committed fixture parses");
+        let mut module =
+            dreamvm_ir::lower(&beam, &dreamvm_bif_erlang::BifTable::new()).expect("fixture lowers");
+        let ip = module
+            .instructions
+            .iter()
+            .position(|instruction| {
+                matches!(instruction,
+                    Instruction::BsMatch { ctx: Operand::Register(Register::X(index)), .. }
+                        if usize::from(*index) < INTEGER_RUNNING_X_WORDS
+                )
+            })
+            .expect("fixture has an X-context match");
+        let Instruction::BsMatch { commands, .. } = &mut module.instructions[ip] else {
+            unreachable!()
+        };
+        commands.clear();
+        let function = module
+            .function_at_ip(ip)
+            .expect("match belongs to a function");
+        let source = InstructionSource {
+            function: FunctionSourceIdentity {
+                module: module.semantic_identity(),
+                entry: function.entry,
+            },
+            offset: InstructionOffset::new(ip),
+        };
+        let mut row = NativeScalarBinarySite::from_module(&module, source)
+            .expect("empty match is admissible");
+        assert_eq!(row.destinations().len(), 1);
+        assert!(row.matches_module(&module));
+        let destination = row.destinations()[0];
+        row.operation = NativeScalarBinaryOperation::Start(destination);
+        assert!(
+            !row.matches_module(&module),
+            "the operation kind remains bound even with the same X shape"
+        );
+    }
 
     #[test]
     fn real_match_row_rejects_changed_source_and_unsupported_flags() {

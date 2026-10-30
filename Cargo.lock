@@ -1993,6 +1993,7 @@ dependencies = [
  "memmap2",
  "object",
  "page_size",
+ "proptest",
  "sha2",
  "smallvec",
  "tempfile",

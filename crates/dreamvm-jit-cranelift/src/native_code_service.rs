@@ -7,7 +7,7 @@
 //! Close retires directories while active owners retain their exact products.
 
 #[cfg(feature = "execution-word-jit")]
-mod execution_word_invocation;
+pub(crate) mod execution_word_invocation;
 #[cfg(feature = "nested-native-callers-consumer")]
 pub use execution_word_invocation::nested_native_callers_benchmark;
 #[cfg(feature = "execution-word-jit")]
@@ -4008,6 +4008,14 @@ fn bind_transaction_operations(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(
+        feature = "scalar-bs-match-helper-jit",
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri)
+    ))]
+    mod scalar_binary_lifecycle;
+
     #[cfg(all(
         feature = "execution-word-jit",
         feature = "test-observability",
@@ -12188,7 +12196,12 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "execution-word-jit")]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
     #[test]
     fn cold_integer_observations_are_exact_weak_and_budgeted() {
         let bifs = BifTable::new();
@@ -12386,7 +12399,12 @@ mod tests {
     /// asking: a head still being observed keeps asking, a source with no
     /// definitions is final for its exact generation, and a replacement
     /// generation starts over.
-    #[cfg(feature = "execution-word-jit")]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
     #[test]
     fn integer_probe_reports_only_settled_refusals_as_final() {
         let bifs = BifTable::new();
@@ -12432,7 +12450,12 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "execution-word-jit")]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
     #[test]
     fn cold_no_definitions_reuses_exact_generation_across_heads() {
         let bifs = BifTable::new();
@@ -12626,7 +12649,12 @@ mod tests {
         await_closed(&service);
     }
 
-    #[cfg(feature = "execution-word-jit")]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
     #[test]
     fn cold_unsupported_heads_stop_preparation_but_transient_refusals_retry() {
         let bifs = BifTable::new();
@@ -13638,5 +13666,361 @@ mod tests {
             released.outcome_slot_payload_bytes_created,
             released.outcome_slot_payload_bytes_released
         );
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "scalar-bs-match-helper-jit",
+        feature = "test-observability"
+    ))]
+    #[test]
+    fn real_scalar_binary_helper_continues_and_refuses_nonsmall_before_match() {
+        use crate::execution_word_lowering::scalar_binary_adapter::test_fault::{self, Fault};
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+        use erly_etf::Term;
+
+        enum Outcome {
+            Returned(Term),
+            Protocol,
+            Panic(Box<dyn std::any::Any + Send>),
+        }
+
+        fn run(
+            head_name: &str,
+            binary: Term,
+            fault: Option<Fault>,
+        ) -> (Outcome, execution_word_invocation::observation::Counts) {
+            let mut bifs = BifTable::new();
+            bifs.extend_process_bif_resolver();
+            let plan = production_plan(&bifs);
+            let module = lowered_fixture_module("binary_match_admission", &bifs);
+            let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+                panic!("real fixture must have a BEAM source");
+            };
+            let head = module
+                .functions
+                .iter()
+                .find(|head| {
+                    head.arity == 2
+                        && module
+                            .atom_image
+                            .get(head.name)
+                            .is_some_and(|name| name.as_str() == head_name)
+                })
+                .expect("fixture has the selected recursive head");
+            let entry_ip = *module.label_offsets.get(&head.entry).expect("head entry");
+            let (start, end) = crate::compiler::function_instruction_range(&module, head);
+            let starts: Vec<_> = (start..end)
+                .filter_map(|ip| match &module.instructions[ip] {
+                    Instruction::BsStartMatch3 { .. } => Some(3),
+                    Instruction::BsStartMatch4 { .. } => Some(4),
+                    _ => None,
+                })
+                .collect();
+            let expected_start = if matches!(head_name, "scalar_fields" | "scalar_tag") {
+                4
+            } else {
+                3
+            };
+            assert_eq!(
+                starts,
+                [expected_start],
+                "fixture must retain the intended start opcode"
+            );
+            let match_ip = (start..end)
+                .find(|&ip| matches!(module.instructions[ip], Instruction::BsMatch { .. }))
+                .expect("fixture head contains its original match");
+            if head_name == "scalar_pair" {
+                let Instruction::BsMatch { commands, .. } = &module.instructions[match_ip] else {
+                    unreachable!()
+                };
+                let widths: Vec<_> = commands
+                    .iter()
+                    .filter_map(|command| match command {
+                        dreamvm_ir::BsMatchCommand::Integer { size, unit, .. } => {
+                            Some(*size * u64::from(*unit))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    widths,
+                    [8, 60],
+                    "Small scratch must precede non-Small fallback"
+                );
+            }
+            if head_name == "scalar_tag" {
+                let Instruction::BsMatch { commands, .. } = &module.instructions[match_ip] else {
+                    unreachable!()
+                };
+                let integer = commands
+                    .iter()
+                    .position(|command| {
+                        matches!(
+                            command,
+                            dreamvm_ir::BsMatchCommand::Integer {
+                                size: 8,
+                                unit: 1,
+                                ..
+                            }
+                        )
+                    })
+                    .expect("match extracts its first field");
+                let equal = commands
+                    .iter()
+                    .position(|command| {
+                        matches!(
+                            command,
+                            dreamvm_ir::BsMatchCommand::Eq { bits: 3, value: 7 }
+                        )
+                    })
+                    .expect("match has its later literal comparison");
+                assert!(integer < equal, "mismatch must follow an extraction");
+            }
+            let match_source = dreamvm_ir::InstructionSource {
+                function: dreamvm_ir::FunctionSourceIdentity {
+                    module: module.semantic_identity(),
+                    entry: head.entry,
+                },
+                offset: dreamvm_ir::InstructionOffset::new(match_ip),
+            };
+            let (construction, provider) =
+                execution_word_invocation::build_selected_integer((*plan).clone());
+            let service = provider.upgrade().expect("native service");
+            let waiter = pending(service.request_integer_head(
+                &module,
+                entry_ip,
+                head.arity,
+                &bifs,
+                declaration(plan.limits()),
+            ));
+            assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+            drop(waiter);
+            let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+                std::iter::empty::<(String, String)>(),
+            ));
+            let mut scheduler = Scheduler::with_environment_and_native_code_service(
+                dreamvm_atom_table::AtomTable::default(),
+                bifs,
+                environment,
+                construction,
+            )
+            .expect("native scheduler");
+            let activated = scheduler
+                .activate_portable_module(module)
+                .expect("fixture activation");
+            let callable = scheduler
+                .code_server()
+                .admit_current_module(&Atom::known("binary_match_admission"))
+                .expect("exact fixture generation");
+            assert!(service.integer_entry_ready(&callable, entry_ip, 2));
+            let function = scheduler.atom_table().intern(head_name).expect("head atom");
+            let entry = scheduler
+                .prepare_selected_direct_entry(function, &[binary, Term::Integer(0)])
+                .expect("direct fixture entry");
+            let pid = scheduler
+                .try_spawn_activated_boot_driver(activated, entry)
+                .expect("fixture process");
+            execution_word_invocation::observation::begin(source, 256);
+            let _fault_guard = fault.map(|fault| test_fault::arm(match_source, fault));
+            for _ in 0..10000 {
+                let step =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scheduler.run_one()));
+                let step = match step {
+                    Ok(step) => step,
+                    Err(payload) => {
+                        return (
+                            Outcome::Panic(payload),
+                            execution_word_invocation::observation::snapshot(),
+                        );
+                    }
+                };
+                match step {
+                    RunResult::Exited(owner, SchedulerExitReason::Normal, value)
+                        if owner == pid =>
+                    {
+                        let result = dreamvm_etf::owned_to_etf(value).expect("portable result");
+                        return (
+                            Outcome::Returned(result),
+                            execution_word_invocation::observation::snapshot(),
+                        );
+                    }
+                    RunResult::Exited(owner, SchedulerExitReason::Abnormal(_), _)
+                        if owner == pid =>
+                    {
+                        return (
+                            Outcome::Protocol,
+                            execution_word_invocation::observation::snapshot(),
+                        );
+                    }
+                    RunResult::Exception(owner, _) if owner == pid => {
+                        return (
+                            Outcome::Protocol,
+                            execution_word_invocation::observation::snapshot(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            panic!("bounded scalar fixture did not finish");
+        }
+
+        let mut words = Vec::new();
+        for _ in 0..1024 {
+            words.extend_from_slice(&[0, 0, 0, 1]);
+        }
+        let (value, observed) = run("scalar_words", Term::Binary(words.clone()), None);
+        assert!(matches!(value, Outcome::Returned(Term::Integer(1024))));
+        assert!(observed.scalar_start_success > 0, "{observed:?}");
+        assert!(observed.scalar_match_success > 0, "{observed:?}");
+        assert!(observed.scalar_match_mismatch > 0, "{observed:?}");
+        assert_eq!(observed.scalar_match_before, 0, "{observed:?}");
+        assert!(
+            observed.scalar_host_exits <= 1,
+            "only initial context creation may exit: {observed:?}"
+        );
+
+        let (value, observed) = run("scalar_fields", Term::Binary(vec![0b1011_0111; 512]), None);
+        assert!(matches!(value, Outcome::Returned(Term::Integer(93_696))));
+        assert!(
+            observed.scalar_start_success > 0,
+            "StartMatch4 must continue: {observed:?}"
+        );
+        assert!(
+            observed.scalar_match_success > 0,
+            "both extracted fields must continue: {observed:?}"
+        );
+        assert!(observed.scalar_match_mismatch > 0, "{observed:?}");
+        assert_eq!(observed.scalar_match_before, 0, "{observed:?}");
+        assert!(observed.scalar_host_exits <= 1, "{observed:?}");
+
+        let mut wide = vec![0_u8; 15 * 64];
+        for pair in 0..64 {
+            for (field, value) in [17_u64, 1_u64 << 59].into_iter().enumerate() {
+                for bit in 0..60 {
+                    if value & (1 << (59 - bit)) != 0 {
+                        let index = pair * 120 + field * 60 + bit;
+                        wide[index / 8] |= 1 << (7 - index % 8);
+                    }
+                }
+            }
+        }
+        let (value, observed) = run("scalar_wide", Term::Binary(wide), None);
+        let Outcome::Returned(value) = value else {
+            panic!("wide match did not return")
+        };
+        assert_eq!(
+            value,
+            Term::BigInt(erly_etf::BigInt {
+                sign: erly_etf::Sign::Positive,
+                digits: (1_u64 << 59).to_le_bytes().to_vec(),
+            })
+        );
+        assert!(
+            observed.scalar_match_success > 0,
+            "Small extraction must enter: {observed:?}"
+        );
+        assert!(
+            observed.scalar_match_before > 0,
+            "non-Small extraction must fall back: {observed:?}"
+        );
+        assert!(
+            observed.scalar_host_exits > 0,
+            "fallback must reach the original instruction: {observed:?}"
+        );
+
+        let mut pairs = vec![0_u8; 17 * 64];
+        for pair in 0..64 {
+            let mut cursor = pair * 136;
+            for (value, width) in [(1_u64, 8), (17, 60), (2, 8), (1_u64 << 59, 60)] {
+                for bit in 0..width {
+                    if value & (1 << (width - 1 - bit)) != 0 {
+                        let index = cursor + bit;
+                        pairs[index / 8] |= 1 << (7 - index % 8);
+                    }
+                }
+                cursor += width;
+            }
+        }
+        let (value, observed) = run("scalar_pair", Term::Binary(pairs), None);
+        assert!(matches!(value, Outcome::Returned(Term::Integer(1280))));
+        assert!(observed.scalar_match_success > 0, "{observed:?}");
+        assert!(
+            observed.scalar_match_before > 0,
+            "partial scratch must fall back: {observed:?}"
+        );
+        assert!(
+            observed.scalar_before_cursor_preserved > 0,
+            "original cursor must survive fallback: {observed:?}"
+        );
+        assert_eq!(
+            observed.scalar_before_cursor_preserved, observed.scalar_match_before,
+            "every observed fallback preserves its original cursor: {observed:?}"
+        );
+        assert_eq!(observed.scalar_before_cursor_failed, 0, "{observed:?}");
+        assert!(observed.scalar_host_exits > 0, "{observed:?}");
+
+        let mut tag = vec![0_u8; 46];
+        let mut cursor = 0;
+        let fields = std::iter::repeat_n((1_u64, 7_u64), 32).chain([(2, 3)]);
+        for (first, suffix) in fields {
+            for (value, width) in [(first, 8), (suffix, 3)] {
+                for bit in 0..width {
+                    if value & (1 << (width - 1 - bit)) != 0 {
+                        let index = cursor + bit;
+                        tag[index / 8] |= 1 << (7 - index % 8);
+                    }
+                }
+                cursor += width;
+            }
+        }
+        let tag = Term::BitBinary(erly_etf::BitBinary::new(tag, 3).expect("363-bit source"));
+        let (value, observed) = run("scalar_tag", tag, None);
+        assert!(matches!(
+            value,
+            Outcome::Returned(Term::SmallInteger(32) | Term::Integer(32))
+        ));
+        assert!(observed.scalar_match_success > 0, "{observed:?}");
+        assert!(
+            observed.scalar_match_mismatch > 0,
+            "late comparison must mismatch: {observed:?}"
+        );
+        assert!(
+            observed.scalar_mismatch_cursor_preserved > 0,
+            "original cursor must survive mismatch: {observed:?}"
+        );
+        assert_eq!(
+            observed.scalar_mismatch_cursor_preserved, observed.scalar_match_mismatch,
+            "every observed mismatch preserves its original cursor: {observed:?}"
+        );
+        assert_eq!(observed.scalar_mismatch_cursor_failed, 0, "{observed:?}");
+        assert!(
+            observed.scalar_host_exits <= 1,
+            "mismatch must branch in the body: {observed:?}"
+        );
+
+        let (protocol, observed) = run(
+            "scalar_words",
+            Term::Binary(words.clone()),
+            Some(Fault::Protocol),
+        );
+        assert!(
+            matches!(protocol, Outcome::Protocol),
+            "a protocol fault cannot retry bytecode"
+        );
+        assert_eq!(observed.scalar_protocol_incidents, 1, "{observed:?}");
+        assert_eq!(observed.scalar_panic_incidents, 0, "{observed:?}");
+
+        let (panic, observed) = run("scalar_words", Term::Binary(words), Some(Fault::Panic));
+        let Outcome::Panic(payload) = panic else {
+            panic!("callback panic did not escape the scheduler incident boundary")
+        };
+        assert_eq!(
+            payload.downcast_ref::<&'static str>(),
+            Some(&"scalar binary injected panic")
+        );
+        assert_eq!(observed.scalar_protocol_incidents, 0, "{observed:?}");
+        assert_eq!(observed.scalar_panic_incidents, 1, "{observed:?}");
     }
 }
