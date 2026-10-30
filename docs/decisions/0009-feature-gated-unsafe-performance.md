@@ -1,6 +1,6 @@
 # 0009: Feature-gated unsafe performance paths
 
-Status: Accepted (amended by ADRs 0013, 0024, 0046, 0049, 0052, 0053 and 0054,
+Status: Accepted (amended by ADRs 0013, 0024, 0046, 0049, 0052, 0053, 0054 and 0065,
 and by the measured-gain amendment below)
 Date: 2026-05-26
 
@@ -13,6 +13,19 @@ and maintenance cost. A small, contained kernel can justify itself with a
 small gain; a large or intricate one needs a correspondingly larger gain.
 Missing a fixed percentage is not a reason to reject; the comparison and the
 cost of the code decide.
+
+## ADR 0065 amendment
+
+ADR 0065 extends ADR 0053's bounded selected JIT invocation exception to one
+private callback adapter for scalar binary matching. The existing host
+projection remains a safe peer; this is a measured complete-consumer execution
+trade, not canonical representation necessity. The selected `execution-word-jit`
+product may use that small audited pointer reconstruction seam by default,
+with its completed-body/object qualification, exact reader binding, property,
+fault, Miri and pinned-OTP coverage. Compiler-only builds grant no invocation.
+This does not authorize another helper family, collecting callback, native
+stack, or unsafe algorithm. Other paths retain the ordinary per-crate opt-in
+and measured-gain rules below.
 
 ## ADR 0054 amendment
 

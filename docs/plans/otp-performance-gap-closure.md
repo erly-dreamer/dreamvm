@@ -9,6 +9,13 @@ Rust interop and performance are equal shipping requirements under
 
 ## Outcome and current boundary
 
+The [scalar binary callback](../decisions/0065-scoped-scalar-binary-match-helper.md)
+cutover is the active native consumer. Its matched experiment has large parser
+and field-walk gains with unresolved small messaging CPU costs; final ordinary
+composition and integrated validation remain required. Preserve the existing
+host projections for declined sites and helper-bearing child handoff. Complete
+this selection and publication before opening another native helper family.
+
 Recover every row of the coherent pre-C1/C3
 [historical default](../perf/runs/v0.8-full-baseline-2026-08-02.md) on its
 retained workload, input, features and recorded metric. Pinned OTP remains the

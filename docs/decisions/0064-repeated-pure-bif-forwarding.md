@@ -1,6 +1,6 @@
 # 0064: Continue qualified pure BIF forwarding in the integer body
 
-Status: Accepted
+Status: Accepted (code context extended by ADR 0065)
 Date: 2026-10-24
 
 ## Context
@@ -37,7 +37,8 @@ CallReturn edge defines X0 and invalidates higher X words. The generated edge
 therefore writes the selected current operand to X0 and canonical nil to X1
 through X3 before entering its sealed successor.
 
-The selected code context is 40 bytes under integer admission schema 5. The
+ADR 0065 extends the selected code context to 48 bytes under integer
+admission schema 5, adding its bounded scalar callback beside forwarding. The
 provider fingerprint binds that prefix and its guard/debit meaning. Other
 integer admission schemas and code layouts are rejected. Completed-object
 qualification checks the observer loads, debit, operand selection and

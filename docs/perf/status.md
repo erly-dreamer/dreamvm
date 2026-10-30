@@ -25,10 +25,19 @@ setup and host reentry. Its leaf period weights include 27.49% in the native
 binary-operation reader, 12.88% in SmallVec push and 7.43% in the scoped match
 source reader. Inclusive paths overlap and these shares do not predict a
 speedup. Separate binary matches/split scanning is not part of that setup.
-The next candidate targets the complete recurring start/match boundary through
-the existing evaluator, with exact fallback, cursor, code-generation and panic
-contracts. It does not reopen the rejected canonical-state helper graph.
-Matched ordinary-release performance remains required before selection.
+The [scoped scalar callback comparison](runs/scalar-binary-match-2026-10-30.md)
+removes the recurring start/match host boundary through the existing evaluator.
+Matched same-source release experiments lower whole-command CPU by 43.08% on
+the retained parser workload and 52.87% on the scalar field walk, with 36.10%
+and 44.54% fewer instructions. Parser and field-walk ranges are separated.
+Startup is unchanged within its noise control. Messaging instructions remain
+effectively unchanged, while five-pair screens and nine-pair repeats leave a
+small CPU cost unresolved. This is an explicit selection trade, not a
+neutrality claim.
+
+ADR 0065 selects bounded ABI 2.2; its source cutover and final ordinary-default
+qualification are in progress. The experiment does not reopen the rejected
+canonical-state helper graph or establish original startup-subtracted recovery.
 
 ## Canonical instruction results
 

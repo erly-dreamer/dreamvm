@@ -26,6 +26,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Scoped scalar binary matching, 2026-10-30](scalar-binary-match-2026-10-30.md)
+
 - [Canonical instruction results, 2026-10-29](canonical-results-2026-10-29.md)
 
 - [Direct current-process ownership, 2026-10-29](direct-current-ownership-2026-10-29.md)

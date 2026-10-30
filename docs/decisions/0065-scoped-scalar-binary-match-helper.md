@@ -1,8 +1,7 @@
-# 0065: Evaluate scalar binary matches within the integer body
+# 0065: Select scoped scalar binary matches within the integer body
 
-Status: Accepted (bounded default-off experiment only)
-Amends: 0009, 0053
-Related: 0064
+Status: Accepted (bounded ABI 2.2 production selection)
+Amends: 0009, 0053, 0064
 Date: 2026-10-30
 
 ## Context
@@ -16,16 +15,28 @@ authorizes a callback from generated integer code.
 
 ## Decision
 
-Evaluate one default-off backend experiment with a distinct product, ABI and
-layout fingerprint. Default builds retain ABI 2.1 and its entry work. The
-experiment has no facade feature forwarding or ordinary runtime consumer.
-Invocation requires completed safety checks and review; it is not a production
-selection. The experiment admits bounded scalar `BsStartMatch3`, `BsStartMatch4` and
-`BsMatch` together. It seals each site's source, operation, X registers,
-command count and local successors from the original instruction and verified
-body. Integer extraction remains unsigned, big-endian, at most 60 bits, and
-the fixed result bank must fit. A missing local successor declines the site.
-The original module retains the command list.
+Select `ExecutionWordIntegerScalarBinaryAbi22`, persistent tag 12 and ABI 2.2,
+as the sole integer product under the existing `execution-word-jit` default.
+Delete the experiment feature and executable ABI 2.1 alternatives; reject
+retired tag 10. Interpreter-only builds remain available. Compiler-only builds
+use the same product, site metadata and completed-body qualification without
+gaining runtime invocation authority.
+
+This explicitly extends ADR 0053's bounded default JIT exception to ADR 0009
+with the callback adapter in `scalar_binary_adapter.rs`. The existing host
+projection is a safe alternative. Selection is a measured execution trade,
+not a foundation representation necessity or general unsafe permission.
+The entry transmute and callback pointer reconstruction are separate audited
+seams. Actual invocation and the adapter remain behind `execution-word-jit`.
+
+The 48-byte code context extends ADR 0064's forwarding context with the scoped
+callback target. Exact product, ABI and layout fingerprints refuse older
+contexts. Admit bounded scalar `BsStartMatch3`, `BsStartMatch4` and `BsMatch`
+together. Seal each site's source, operation, X registers, command count and
+local successors from the original instruction and verified body. Integer
+extraction remains unsigned, big-endian, at most 60 bits, and the fixed result
+bank must fit. A missing local successor retains the host projection. The
+original module retains the command list.
 
 One invocation-local target borrows the existing qualified reader. Generated
 code passes its site ordinal and context word, plus disjoint fixed scalar
@@ -61,16 +72,19 @@ native stack, child reader, helper catalog, or another cursor owner.
 
 ## Consequences
 
-The experiment must match pinned OTP and interpretation for results, cursor,
-failure, reductions, lifecycle and exception behavior. Qualification covers
-slot ends, moving collection, tracing, reload, purge, stale bindings, panic and
-close, as well as independent mutation of call and bank evidence. Observe
-actual helper entry and the absence of host exits on admitted operations.
-Commit the experiment source before decision-bearing measurement. Compare the
-original parser and a field walk with matched builds, and measure
-unrelated ring and server workloads and startup separately. Judge recovery on
-the original workloads and metrics in the preserved pre-C1/C3 baseline. The canonical
-evaluator may allocate a temporary BigInt even though the helper does not
-collect. If the complete loop does not repay its proof and maintenance cost,
-delete the feature, product, adapter and proof extension, and retain concise
-findings in its owning record.
+The selected path must match pinned OTP and interpretation for results, cursor,
+failure, reductions, lifecycle and exceptions. Qualification covers slot ends,
+moving collection, tracing, reload, purge, stale bindings, panic and close,
+as well as mutation of call and bank evidence. CI retains property, fault,
+strict-provenance Miri, generated controls and pinned-OTP differential checks
+after deleting the experimental feature. The canonical evaluator may allocate
+a temporary BigInt even though the helper does not collect.
+
+The [matched experiment](../perf/runs/scalar-binary-match-2026-10-30.md) lowers
+whole-command CPU about 43% on the retained parser workload and about 53% on
+the scalar field walk. Messaging instructions remain effectively unchanged;
+noisy paired CPU controls leave a small cost unresolved. Startup is unchanged
+within its noise control. Those complete-consumer gains justify this bounded
+callback and its proof cost with that explicit uncertainty. Final ordinary
+composition still requires qualification before publication. Original
+pre-C1/C3 recovery remains open on its original workloads and metrics.

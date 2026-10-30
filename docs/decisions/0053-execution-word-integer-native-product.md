@@ -1,6 +1,6 @@
 # 0053: Select the execution-word integer native product
 
-Status: Accepted (bounded integer ABI 2.1 capability; broader recovery open)
+Status: Accepted (bounded integer ABI 2.2 capability; broader recovery open)
 Date: 2026-10-10
 
 Amends: ADRs 0009, 0042 and 0050.
@@ -25,10 +25,10 @@ they do not prove safe runtime invocation or acceptable workload performance.
 
 ### Exact product and encoding
 
-Select `ExecutionWordIntegerMachineChildAbi21`, persistent product
-discriminant `10`, ABI `2.1`, as the sole integer product. Equality is exact.
-Retired integer discriminant `2` is rejected during artifact decoding; its
-emission, layout and invocation alternatives are removed. Historical
+ADR 0065 selects `ExecutionWordIntegerScalarBinaryAbi22`, persistent product
+discriminant `12`, ABI `2.2`, as the sole integer product. Equality is exact.
+Retired integer discriminants `2` and `10` are rejected during artifact
+decoding; their emission, layout and invocation alternatives are removed. Historical
 discriminant `1` remains passive rejection-only metadata. Unknown
 discriminants refuse.
 
@@ -36,8 +36,8 @@ The initial target is little-endian x86-64 Linux with System V calling
 convention. The public entry accepts runtime, code and frame context pointers
 and returns a `u32` exit. Its entry reaches a local integer body with the existing ten scalar arguments
 and three context pointers. One qualified source may call one closed integer
-child through the same original binding owners. There are no external imports
-or helper relocations.
+child through the same original binding owners. There are no external imports or helper relocations. ADR 0065 adds one
+qualified invocation-local scalar binary callback through the code context.
 Other targets and unsupported source regions retain interpreter execution.
 
 Select these context prefixes, all beginning with the existing `AbiHeader`:
@@ -45,7 +45,7 @@ Select these context prefixes, all beginning with the existing `AbiHeader`:
 | Context | Bytes | Alignment | Fields after the header |
 | --- | ---: | ---: | --- |
 | Runtime | 32 | 8 | Pointer to the original atomic interrupt word |
-| Code | 32 | 8 | Optional immutable child target |
+| Code | 48 | 8 | Optional child, forwarding and scoped scalar callback targets |
 | Frame | 112 | 8 | X, Y, parent bank, parent capacity, metadata, reductions, observed interrupt, resume selector, active parent count, child frame, entered receipt |
 
 The frame fields start at byte 24 and occupy successive eight-byte slots.
@@ -69,11 +69,12 @@ mixed-product execution fallback.
 
 The public entry remains three System V context pointers returning `u32`.
 The private body receives its existing ten scalar arguments followed by
-runtime, code and frame contexts. Runtime remains 32 bytes. Code is 32
-bytes and adds one optional immutable target pointer. Frame is 112 bytes
-and adds a separate child frame and entered-receipt pointer. A closed
-child has no target. One caller source may bind one closed child; no
-second outstanding cross-binding call or helper callback is permitted.
+runtime, code and frame contexts. Runtime remains 32 bytes. Code is 48
+bytes with the bounded child, forwarding and scalar callback targets. Frame
+is 112 bytes with a separate child frame and entered-receipt pointer. A closed
+child has no callback target. One caller source may bind one closed child;
+no second outstanding cross-binding call is permitted. A helper-bearing
+artifact refuses machine-child admission and retains ordinary external handoff.
 
 Preparation owns the exact callable request and native binding while the
 service is Open and admits both disjoint banks and all eventual escape
@@ -102,7 +103,7 @@ already paid. Invalid entered state is an incident, never ordinary replay.
 Synchronous return consumes actual tagged child X0 and remaining budget
 and reuses the admitted child bank without allocating another call seat.
 
-ABI 2.1 keeps one canonical-word bank contract for every integer body.
+ABI 2.2 keeps one canonical-word bank contract for every integer body.
 The existing body selection retains payload SSA for pure scalar groups;
 bodies requiring opaque term transport retain tagged SSA. A payload body's
 fresh or reload input guard deopts before its actual instruction on a
@@ -139,24 +140,27 @@ all stopped-state stores; and seal the exact finished object. Execution
 requires separate review of that proof and its operand, offset, width,
 guard, signature and publication mutation regressions. This amendment
 records the bounded selected contract. Completed qualification remains
-mandatory for every emitted integer artifact. The existing Rust entry transmute remains the
-sole audited seam and receives no new general unsafe permission.
+mandatory for every emitted integer artifact. The Rust entry transmute and
+ADR 0065 callback pointer reconstruction are separate audited seams. The latter
+has its own property, fault and Miri coverage; neither grants general unsafe
+permission.
 
 ### Measured boundary and remaining host consumers
 
-Select the bounded capability with an explicit tradeoff: the frozen prototype
-improves its cross-module target while controls retain costs and uncertainty.
-This is not a neutral-cost or noninferiority decision. Prototype feature
-measurements do not qualify the final ordinary default composition. The dated
-run evidence owns exact source/product identities, initial and confirmation
-phases, and numerical results; [ordinary-release qualification](../perf/runs/native-machine-child-default-2026-10-22.md) owns
-current qualification. Full S4, ABI 4.0 and original-basket recovery remain
-open, and broader ADR 0062 remains proposed.
+Select the bounded capability with an explicit tradeoff. The
+[callback comparison](../perf/runs/scalar-binary-match-2026-10-30.md) supports
+substantial parser and field-walk gains while leaving small messaging CPU
+costs unresolved. Final ordinary-composition qualification remains required.
+The earlier [machine-child comparison](../perf/runs/native-machine-child-default-2026-10-22.md)
+records that product's historical qualification, not current numerical standing.
+Full S4, ABI 4.0 and original-basket recovery remain open; broader ADR 0062 is
+still proposed.
 
 Only already-loaded, eligible user-module CallExt targets with one closed
 child enter the linked machine path. Unsupported source, nested external
-children, cold or refused admission, binary operations and BIF projections
-retain their original host-loop consumers. Arithmetic projection also serves
+children, cold or refused admission, unsupported binary sites and BIF projections
+retain their original host-loop consumers. Admitted scalar start/match sites
+use ADR 0065's original reader and canonical evaluator inside generated code. Arithmetic projection also serves
 multiple-source callers and cold or refused child preparation. Post-exit
 ready transfer can still enter a ready callee with external calls, or a
 callee whose earlier preparation refused. These routes retain the original
@@ -190,7 +194,9 @@ exact loaded IR; a new persistent packet decoder is unnecessary.
 
 ### Execution and lifetime
 
-Exit codes are Return `0`, Yield `1`, Interrupt `2`, Deopt `3` and Refused `4`.
+Exit codes are Return `0`, Yield `1`, Interrupt `2`, Deopt `3`, Refused `4`
+and CallbackIncident `5`. The callback incident consumes its one-use protocol
+or panic reason after the machine loan ends; it never retries bytecode.
 Guard failure and overflow deopt before their bytecode operation. No completed
 result or exception is fabricated. The interpreter then applies the original
 operation's exception semantics. Return and interruption publish their actual
@@ -284,37 +290,27 @@ bridge; the existing safe-loader mapping exception does not authorize that
 bridge. Required fault, ownership, root, purge, real-BEAM differential and
 benchmark evidence remain mandatory.
 
-#### Bounded default candidate
+#### Bounded production selection
 
-Select the feature as the owning crate's default candidate for its existing
-nonmoving production runtime. This changes no root, loader, generation,
-reduction, refusal or invocation authority. Unsupported regions retain the
-canonical interpreter, and `--no-default-features` retains the original
-lifecycle-only service API and interpreter composition.
+The existing `execution-word-jit` default selects the sole integer product.
+Unsupported regions retain canonical interpretation; `--no-default-features`
+retains compiler inspection and the lifecycle-only interpreter composition.
+Compiler-only emission and completed-body qualification use the same ABI and
+metadata without runtime invocation permission.
 
-The owning source default enables the bounded candidate. Acceptance
-remains pending. It requires same-current-source selected versus
-interpreter measurements and green integrated gate and workspace nextest.
-Measure the existing maintained scheduled CLI Fibonacci workload on the same
-host with the feature enabled and disabled. Preserve exact results and the
-existing workload protocol. This realistic end-to-end benchmark qualifies the
-ADR 0009 measurement requirement instead of introducing a separate Criterion
-process; the comparison must show a gain that pays for the native product. Historical
-interpreter timings and integrated speedups alone do not qualify the paired
-comparison. The qualified comparison records 0.245 seconds selected versus 15.059
-seconds for the same-source interpreter, a 98.37 percent reduction with exact
-Fibonacci results. These are the historical bounded-product measurements,
-not current-tip or complete-basket standing.
-This closes only the bounded algorithm measurement requirement; integrated
-acceptance and overall recovery remain pending.
+ADRs 0053 and 0065 explicitly permit their audited integer entry and scalar
+callback seams as a bounded default exception to ADR 0009. The existing safe
+host projection remains the callback's performance peer. Both invocation and
+opt-out compositions remain checked. Machine execution is outside Miri's
+supported model; completed-body and object qualification, mutation tests,
+loader faults and real scheduled execution protect that boundary. Adapter
+Miri independently protects the Rust pointer-loan seam.
 
-After these gates close, this bounded selection explicitly permits the audited
-integer invocation bridge as the default exception to ADR 0009's safe-default
-posture. Both selected and opt-out compositions must remain checked. Machine
-execution is outside Miri's supported execution model; the concrete ABI,
-independent publication verification, compiler receipt mutation rejection,
-loader fault tests and actual scheduled execution laws qualify this boundary.
-This grants no exception to other unsafe algorithms or later live movement.
+Current selection requires the affected semantic, resource and feature checks,
+green integrated gate and workspace nextest, and matched qualification of the
+final ordinary composition. Experimental feature timings alone do not satisfy
+that acceptance. This permission grants no other helper family, collecting
+callback, native stack or general unsafe algorithm.
 
 The C1/C3 recovery goal additionally requires every maintained metric to meet
 its qualified pre-arc or pinned-OTP threshold. Integer lowering laws, artifact

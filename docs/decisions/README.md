@@ -60,7 +60,7 @@ keeps the current direction clear while preserving useful prior reasoning.
 - [0051: Put production authority before reversible policy](0051-production-before-reversible-policy.md) (accepted; amends 0048, makes safe production cuts precede reversible policy, and constrains new tournaments to decision-changing direct-crate evidence)
 - [0052: Observe VM allocation origins without replacing value owners](0052-observe-vm-allocation-origins.md) (accepted for safe runtime integration of the qualified provider; complete accounting and global activation remain open)
 
-- [0053: Select the execution-word integer native product](0053-execution-word-integer-native-product.md) (accepted; selects bounded ABI 2.1 as the sole integer product under the existing execution-word default, with completed artifact proof and explicit workload tradeoffs; broad S4, lifecycle and original-basket recovery remain open)
+- [0053: Select the execution-word integer native product](0053-execution-word-integer-native-product.md) (accepted; selects bounded ABI 2.2 as the sole integer product under the existing execution-word default, with completed artifact proof and explicit workload tradeoffs; broad S4, lifecycle and original-basket recovery remain open)
 - [0054: Select the scoped term-control native product](0054-scoped-term-control-native-product.md) (accepted contract; selects distinct ABI 3.0, source plan, original helper lender and closed entry/body/thunk graph; invocation and performance acceptance remain pending)
 - [0055: Select mixed scalar and canonical CallExt regions](0055-mixed-scalar-canonical-callext-regions.md) (rejected: slower on the complete counter row; implementation deleted)
 - [0056: Execute complete borrowed native loop regions](0056-complete-borrowed-native-loops.md) (rejected under a since-removed 20 percent rule; open for re-evaluation)
@@ -73,7 +73,7 @@ keeps the current direction clear while preserving useful prior reasoning.
 - [0062: Run native code in the slot, on a process-owned stack, through link cells and helpers](0062-native-stack-links-and-helpers.md) (proposed; selects one native stack and in-slot link architecture for review)
 - [0063: Bound data operations the OTP way](0063-bounded-data-operations.md) (proposed; specifies the next bounded data-operation ownership cut)
 - [0064: Continue qualified pure BIF forwarding in the integer body](0064-repeated-pure-bif-forwarding.md) (accepted; one reader-bound continuation under the selected integer layout, with canonical host fallback)
-- [0065: Evaluate scalar binary matches within the integer body](0065-scoped-scalar-binary-match-helper.md) (accepted for a bounded default-off experiment only; amends 0009 and 0053, with no production selection)
+- [0065: Select scoped scalar binary matches within the integer body](0065-scoped-scalar-binary-match-helper.md) (accepted; selects the bounded scalar callback in ABI 2.2, amending 0009, 0053 and 0064 with explicit safety and workload tradeoffs)
 
 ## How to add an ADR
 
