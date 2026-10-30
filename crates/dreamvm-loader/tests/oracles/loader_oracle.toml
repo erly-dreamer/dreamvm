@@ -71,7 +71,7 @@ instruction_count = 7
 [[fixtures]]
 fixture = "bin_match"
 module = "bin_match"
-attributes = "l(t(a(vsn),l(i(9C773D1A225A3BF28D16AD5917DC7035))))"
+attributes = "l(t(a(vsn),l(i(3CCEBE6DDE72D476AABDA08104CCBD8F))))"
 compile_info = "l(t(a(version),l(i(31),i(30),i(2E),i(30),i(2E),i(33))))"
 literals = [
   "l(a(signed))",
@@ -81,6 +81,16 @@ literals = [
 [[fixtures.imports]]
 module = "erlang"
 name = "+"
+arity = 2
+
+[[fixtures.imports]]
+module = "binary_match_admission"
+name = "scalar_words"
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "*"
 arity = 2
 
 [[fixtures.imports]]
@@ -106,17 +116,17 @@ entry = 5
 [[fixtures.exports]]
 name = "little_word"
 arity = 1
-entry = 18
+entry = 22
 
 [[fixtures.exports]]
 name = "module_info"
 arity = 0
-entry = 27
+entry = 31
 
 [[fixtures.exports]]
 name = "module_info"
 arity = 1
-entry = 29
+entry = 33
 
 [[fixtures.exports]]
 name = "parse_header"
@@ -124,14 +134,24 @@ arity = 1
 entry = 2
 
 [[fixtures.exports]]
+name = "scalar_external"
+arity = 2
+entry = 15
+
+[[fixtures.exports]]
+name = "scalar_external_entry"
+arity = 2
+entry = 17
+
+[[fixtures.exports]]
 name = "signed_byte"
 arity = 1
-entry = 15
+entry = 19
 
 [[fixtures.exports]]
 name = "skip_first"
 arity = 1
-entry = 24
+entry = 28
 
 [[fixtures.exports]]
 name = "sum_words"
@@ -141,7 +161,7 @@ entry = 10
 [[fixtures.exports]]
 name = "ws_header"
 arity = 1
-entry = 21
+entry = 25
 
 [[fixtures.functions]]
 name = "parse_header"
@@ -168,39 +188,51 @@ entry = 13
 instruction_count = 5
 
 [[fixtures.functions]]
+name = "scalar_external"
+arity = 2
+entry = 15
+instruction_count = 12
+
+[[fixtures.functions]]
+name = "scalar_external_entry"
+arity = 2
+entry = 17
+instruction_count = 5
+
+[[fixtures.functions]]
 name = "signed_byte"
 arity = 1
-entry = 15
+entry = 19
 instruction_count = 11
 
 [[fixtures.functions]]
 name = "little_word"
 arity = 1
-entry = 18
+entry = 22
 instruction_count = 11
 
 [[fixtures.functions]]
 name = "ws_header"
 arity = 1
-entry = 21
+entry = 25
 instruction_count = 12
 
 [[fixtures.functions]]
 name = "skip_first"
 arity = 1
-entry = 24
+entry = 28
 instruction_count = 10
 
 [[fixtures.functions]]
 name = "module_info"
 arity = 0
-entry = 27
+entry = 31
 instruction_count = 6
 
 [[fixtures.functions]]
 name = "module_info"
 arity = 1
-entry = 29
+entry = 33
 instruction_count = 7
 
 # Exception paths and imported error BIF calls.
