@@ -10605,6 +10605,7 @@ fn module_literal_large_flat_route_counts_live_compaction_payload() {
     let schedule_without_routes = schedule.report.retained_map_locus_bytes
         + schedule.report.retained_order_range_bytes
         + schedule.report.retained_pair_index_bytes
+        + schedule.report.retained_hamt_leaf_bytes
         + schedule.report.retained_postorder_bytes
         + schedule.report.retained_map_index_entry_payload_bytes;
     let route_payload_floor = schedule.route_layouts.capacity()

@@ -561,6 +561,36 @@ impl FragmentStructuralMapCursor {
         backing: &FragmentBackingV1,
     ) -> Result<Option<(FragmentStorageWord, FragmentStorageWord)>, FragmentProjectionRejection>
     {
+        Ok(self.next_entry(backing)?.map(|(_, pair)| pair))
+    }
+
+    pub(super) fn next_hamt_leaf_and_pair(
+        &mut self,
+        backing: &FragmentBackingV1,
+    ) -> Result<
+        Option<(
+            FragmentRootLocation,
+            (FragmentStorageWord, FragmentStorageWord),
+        )>,
+        FragmentProjectionRejection,
+    > {
+        match self.next_entry(backing)? {
+            Some((Some(leaf), pair)) => Ok(Some((leaf, pair))),
+            Some((None, _)) => Err(FragmentProjectionRejection::MalformedObject),
+            None => Ok(None),
+        }
+    }
+
+    fn next_entry(
+        &mut self,
+        backing: &FragmentBackingV1,
+    ) -> Result<
+        Option<(
+            Option<FragmentRootLocation>,
+            (FragmentStorageWord, FragmentStorageWord),
+        )>,
+        FragmentProjectionRejection,
+    > {
         match &mut self.fields {
             FragmentStructuralMapCursorFields::Flat { root } => {
                 if self.emitted == self.pair_count {
@@ -587,7 +617,7 @@ impl FragmentStructuralMapCursor {
                     .emitted
                     .checked_add(1)
                     .ok_or(FragmentProjectionRejection::MalformedObject)?;
-                Ok(Some(pair))
+                Ok(Some((None, pair)))
             }
             FragmentStructuralMapCursorFields::Hamt { frames, depth } => loop {
                 if *depth == 0 {
@@ -642,7 +672,7 @@ impl FragmentStructuralMapCursor {
                             .emitted
                             .checked_add(1)
                             .ok_or(FragmentProjectionRejection::MalformedObject)?;
-                        return Ok(Some(pair));
+                        return Ok(Some((Some(child.root_location()), pair)));
                     }
                     FragmentMapAllocationRole::Bitmap => {
                         if matches!(parent_kind, FragmentStructuralHamtFrameKind::Collision) {
@@ -2708,6 +2738,23 @@ impl FragmentBackingV1 {
                 pair_count,
             },
         })
+    }
+
+    pub(super) fn hamt_leaf_pair(
+        &self,
+        leaf: FragmentRootLocation,
+    ) -> Result<(FragmentStorageWord, FragmentStorageWord), FragmentProjectionRejection> {
+        let child = self
+            .resolve_location(leaf)
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
+        if self.fragment_map_allocation_role(child)? != FragmentMapAllocationRole::Leaf {
+            return Err(FragmentProjectionRejection::MalformedObject);
+        }
+        let fields = self.object_fields(child)?;
+        let [key, value] = fields else {
+            return Err(FragmentProjectionRejection::MalformedObject);
+        };
+        Ok((*key, *value))
     }
 
     fn structural_hamt_children(

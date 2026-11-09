@@ -72,8 +72,8 @@ use super::persistent_map::{
 use super::region_set::{RegionSetFragmentDetachRejection, seal_nested_store_owned_fragment};
 use super::structural_fragment::{
     FragmentBackingV1, FragmentBigIntLimbs, FragmentBigIntSign, FragmentNumericProjection,
-    FragmentProjectionRejection, FragmentStructuralHamtNodeKind, FragmentStructuralMapCursor,
-    ResolvedFragmentRoot,
+    FragmentProjectionRejection, FragmentRootLocation, FragmentStructuralHamtNodeKind,
+    FragmentStructuralMapCursor, ResolvedFragmentRoot,
 };
 use super::term_domain::SchedulerTermLease;
 use super::{
@@ -2858,6 +2858,7 @@ struct PersistentRootSemanticSource<'root> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CanonicalFragmentMapOrder {
     order_start: usize,
+    hamt_leaf_start: usize,
     pair_count: usize,
     field_count: usize,
 }
@@ -2872,6 +2873,7 @@ pub(super) struct CanonicalFragmentMapScheduleReport {
     retained_map_locus_bytes: u64,
     retained_order_range_bytes: u64,
     retained_pair_index_bytes: u64,
+    retained_hamt_leaf_bytes: u64,
     retained_postorder_bytes: u64,
     retained_map_index_entry_capacity: usize,
     retained_map_index_entry_payload_bytes: u64,
@@ -2880,6 +2882,7 @@ pub(super) struct CanonicalFragmentMapScheduleReport {
     builder_map_capacity: usize,
     builder_order_capacity: usize,
     builder_pair_index_capacity: usize,
+    builder_hamt_leaf_capacity: usize,
     transient_discovery_visit_capacity: usize,
     transient_discovery_stack_capacity: usize,
     transient_postorder_capacity: usize,
@@ -2917,6 +2920,7 @@ pub(super) struct CanonicalFragmentMapSchedule {
     /// `pair_indices`. Physical Flat descriptor copies use this sibling order,
     /// as do the virtual arrays observed by `beam_load_map_key_sort` fallback.
     loader_pair_indices: ScheduleBox<usize>,
+    hamt_leaves: ScheduleBox<FragmentRootLocation>,
     postorder: ScheduleBox<usize>,
     /// Actual unpublished HAMT routes for oversized raw Flat maps. The copy
     /// and module-literal writers consume these same immutable layouts.
@@ -3860,12 +3864,39 @@ impl CanonicalFragmentMapSchedule {
                     .ok_or(PersistentMapRejection::CounterOverflow)?,
             )
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-        owner
-            .fragment_backing()?
-            .structural_map_projection(object)?
-            .pair(physical)
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+        fragment_schedule_physical_pair(
+            owner.fragment_backing()?,
+            object,
+            order,
+            &self.hamt_leaves,
+            physical,
+        )
     }
+}
+
+fn fragment_schedule_physical_pair(
+    backing: &FragmentBackingV1,
+    object: ResolvedFragmentRoot,
+    order: CanonicalFragmentMapOrder,
+    hamt_leaves: &[FragmentRootLocation],
+    physical: usize,
+) -> Result<(FragmentStorageWord, FragmentStorageWord), PersistentMapRejection> {
+    if object.shape() == FragmentObjectShape::HamtMap {
+        let leaf_index = order
+            .hamt_leaf_start
+            .checked_add(physical)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        let &leaf = hamt_leaves
+            .get(leaf_index)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        return backing
+            .hamt_leaf_pair(leaf)
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection);
+    }
+    backing
+        .structural_map_projection(object)?
+        .pair(physical)
+        .ok_or(PersistentMapRejection::InvalidFragmentProjection)
 }
 
 impl CanonicalFragmentMapScheduleReport {
@@ -3920,6 +3951,7 @@ struct FragmentMapScheduleView<'plan> {
     orders: &'plan [CanonicalFragmentMapOrder],
     pair_indices: &'plan [usize],
     loader_pair_indices: &'plan [usize],
+    hamt_leaves: &'plan [FragmentRootLocation],
     route_layouts: Option<&'plan [Option<Arc<PreparedFragmentMapRoute>>]>,
 }
 
@@ -3938,6 +3970,7 @@ impl<'plan> FragmentMapScheduleView<'plan> {
             orders: &plan.orders,
             pair_indices: &plan.pair_indices,
             loader_pair_indices: &plan.loader_pair_indices,
+            hamt_leaves: &plan.hamt_leaves,
             route_layouts: Some(&plan.route_layouts),
         }
     }
@@ -3984,11 +4017,13 @@ impl<'plan> FragmentMapScheduleView<'plan> {
                     .ok_or(PersistentMapRejection::CounterOverflow)?,
             )
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-        owner
-            .fragment_backing()?
-            .structural_map_projection(object)?
-            .pair(physical)
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+        fragment_schedule_physical_pair(
+            owner.fragment_backing()?,
+            object,
+            order,
+            self.hamt_leaves,
+            physical,
+        )
     }
 }
 
@@ -4207,12 +4242,13 @@ where
                     .ok_or(PersistentMapRejection::CounterOverflow)?,
             )
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-        let pair = self
-            .owner
-            .fragment_backing()?
-            .structural_map_projection(object)?
-            .pair(physical_pair)
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let pair = fragment_schedule_physical_pair(
+            self.owner.fragment_backing()?,
+            object,
+            order,
+            self.plan.hamt_leaves,
+            physical_pair,
+        )?;
         self.word_value(if side == 0 { pair.0 } else { pair.1 })
     }
 }
@@ -4438,12 +4474,17 @@ where
                         .maps
                         .get(map)
                         .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                    let (key, value) = self
-                        .owner
-                        .fragment_backing()?
-                        .structural_map_projection(object)?
-                        .pair(physical)
+                    let order = self
+                        .plan
+                        .order(map)
                         .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                    let (key, value) = fragment_schedule_physical_pair(
+                        self.owner.fragment_backing()?,
+                        object,
+                        order,
+                        self.plan.hamt_leaves,
+                        physical,
+                    )?;
                     Ok(ResidentMapHashChild::Entry {
                         key: self.word_value(key)?,
                         value: self.word_value(value)?,
@@ -5365,12 +5406,13 @@ impl<'source> PreparedSemanticSource<'source> {
                     .ok_or(PersistentMapRejection::CounterOverflow)?,
             )
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-        let (key, value) = self
-            .fragment_edge(owner)?
-            .fragment_backing()?
-            .structural_map_projection(map_object)?
-            .pair(physical)
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let (key, value) = fragment_schedule_physical_pair(
+            self.fragment_edge(owner)?.fragment_backing()?,
+            map_object,
+            order,
+            plan.hamt_leaves,
+            physical,
+        )?;
         self.fragment_word_value(owner, if side == 0 { key } else { value })
     }
 
@@ -8253,10 +8295,7 @@ impl PersistentSemanticPlan {
         let PersistentRootProjection::Fragment { backing, .. } = root.project()? else {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         };
-        backing
-            .structural_map_projection(object)?
-            .pair(physical)
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+        fragment_schedule_physical_pair(backing, object, order, view.hamt_leaves, physical)
     }
 
     fn prepared_source<'source>(
@@ -12667,6 +12706,7 @@ pub(super) struct OwnedSemanticMapOrderCapacity {
     orders: usize,
     pair_indices: usize,
     loader_pair_indices: usize,
+    hamt_leaves: usize,
 }
 
 pub(super) enum OwnedSemanticMapOrderProgress {
@@ -12690,6 +12730,8 @@ pub(super) struct OwnedSemanticMapOrderBuilder {
     orders: Vec<CanonicalFragmentMapOrder>,
     pair_indices: Vec<usize>,
     loader_pair_indices: Vec<usize>,
+    hamt_leaves: Vec<FragmentRootLocation>,
+    hamt_cursor: Option<FragmentStructuralMapCursor>,
     map: usize,
     pair: usize,
     maximum_pair_count: usize,
@@ -12710,6 +12752,8 @@ impl OwnedSemanticMapOrderBuilder {
             orders: Vec::new(),
             pair_indices: Vec::new(),
             loader_pair_indices: Vec::new(),
+            hamt_leaves: Vec::new(),
+            hamt_cursor: None,
             map: 0,
             pair: 0,
             maximum_pair_count: 0,
@@ -12735,6 +12779,7 @@ impl OwnedSemanticMapOrderBuilder {
             orders: &self.orders,
             pair_indices: &self.pair_indices,
             loader_pair_indices: &self.loader_pair_indices,
+            hamt_leaves: &self.hamt_leaves,
             route_layouts: None,
         })
     }
@@ -12770,6 +12815,15 @@ impl OwnedSemanticMapOrderBuilder {
                 "owned semantic loader pair indices",
             )?;
         }
+        if required.hamt_leaves > self.hamt_leaves.len() {
+            let additional = required.hamt_leaves - self.hamt_leaves.len();
+            reserve_semantic_vec(
+                &mut self.hamt_leaves,
+                additional,
+                false,
+                "owned semantic map HAMT leaves",
+            )?;
+        }
         Ok(())
     }
 
@@ -12777,6 +12831,7 @@ impl OwnedSemanticMapOrderBuilder {
         self.orders.capacity() >= required.orders
             && self.pair_indices.capacity() >= required.pair_indices
             && self.loader_pair_indices.capacity() >= required.loader_pair_indices
+            && self.hamt_leaves.capacity() >= required.hamt_leaves
     }
 
     pub(super) fn resume(
@@ -12801,10 +12856,10 @@ impl OwnedSemanticMapOrderBuilder {
                 .edge
                 .as_ref()
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-            let pair_count = edge
-                .fragment_backing()?
-                .structural_map_projection(object)?
-                .pair_count();
+            let backing = edge.fragment_backing()?;
+            let projection = backing.structural_map_projection(object)?;
+            let pair_count = projection.pair_count();
+            let is_hamt = object.shape() == FragmentObjectShape::HamtMap;
             if self.orders.len() == self.map {
                 let required = OwnedSemanticMapOrderCapacity {
                     orders: self
@@ -12823,8 +12878,18 @@ impl OwnedSemanticMapOrderBuilder {
                 let field_count = pair_count
                     .checked_mul(2)
                     .ok_or(PersistentMapRejection::CounterOverflow)?;
+                self.hamt_cursor = if is_hamt {
+                    Some(projection.cursor()?)
+                } else {
+                    None
+                };
                 self.orders.push(CanonicalFragmentMapOrder {
                     order_start: self.pair_indices.len(),
+                    hamt_leaf_start: if is_hamt {
+                        self.hamt_leaves.len()
+                    } else {
+                        usize::MAX
+                    },
                     pair_count,
                     field_count,
                 });
@@ -12844,6 +12909,14 @@ impl OwnedSemanticMapOrderBuilder {
                         .len()
                         .checked_add(1)
                         .ok_or(PersistentMapRejection::CounterOverflow)?,
+                    hamt_leaves: if is_hamt {
+                        self.hamt_leaves
+                            .len()
+                            .checked_add(1)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?
+                    } else {
+                        0
+                    },
                     ..OwnedSemanticMapOrderCapacity::default()
                 };
                 if !self.has_capacity(required) {
@@ -12852,11 +12925,26 @@ impl OwnedSemanticMapOrderBuilder {
                         required,
                     });
                 }
+                if is_hamt {
+                    let cursor = self
+                        .hamt_cursor
+                        .as_mut()
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                    let (leaf, _) = cursor
+                        .next_hamt_leaf_and_pair(backing)?
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                    self.hamt_leaves.push(leaf);
+                }
                 self.pair_indices.push(self.pair);
                 self.loader_pair_indices.push(self.pair);
                 self.pair += 1;
                 charged += 1;
                 continue;
+            }
+            if let Some(mut cursor) = self.hamt_cursor.take()
+                && cursor.next_pair(backing)?.is_some()
+            {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
             }
             self.map += 1;
             self.pair = 0;
@@ -13356,15 +13444,27 @@ impl OwnedSemanticMapSortComparator {
                 .maps
                 .get(request.map)
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-            let projection = edge.fragment_backing()?.structural_map_projection(object)?;
-            let left = projection
-                .pair(request.left_pair)
-                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
-                .0;
-            let right = projection
-                .pair(request.right_pair)
-                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
-                .0;
+            let order = *builder
+                .orders
+                .get(request.map)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let backing = edge.fragment_backing()?;
+            let left = fragment_schedule_physical_pair(
+                backing,
+                object,
+                order,
+                &builder.hamt_leaves,
+                request.left_pair,
+            )?
+            .0;
+            let right = fragment_schedule_physical_pair(
+                backing,
+                object,
+                order,
+                &builder.hamt_leaves,
+                request.right_pair,
+            )?
+            .0;
             if request.loader_order && self.active.is_none() {
                 if let (
                     DecodedFragmentStorageWord::Atom(left),
@@ -16598,10 +16698,12 @@ struct FragmentMapScheduleReportInputs {
     builder_order_capacity: usize,
     builder_pair_index_capacity: usize,
     builder_loader_pair_index_capacity: usize,
+    builder_hamt_leaf_capacity: usize,
     map_box_replaced: bool,
     order_box_replaced: bool,
     pair_index_box_replaced: bool,
     loader_pair_index_box_replaced: bool,
+    hamt_leaf_box_replaced: bool,
     discovery_visit_capacity: usize,
     discovery_stack_capacity: usize,
     opaque_map_capacity: usize,
@@ -16636,6 +16738,8 @@ fn fragment_map_schedule_report(
     let retained_pair_index_bytes = retained_canonical_pair_index_bytes
         .checked_add(retained_loader_pair_index_bytes)
         .ok_or(PersistentMapRejection::CounterOverflow)?;
+    let retained_hamt_leaf_bytes =
+        payload_bytes(plan.hamt_leaves.len(), size_of::<FragmentRootLocation>())?;
     let retained_postorder_bytes = payload_bytes(plan.postorder.len(), size_of::<usize>())?;
     let retained_map_index_entry_payload_bytes = payload_bytes(
         plan.map_indices.capacity(),
@@ -16644,6 +16748,7 @@ fn fragment_map_schedule_report(
     let retained_known_payload_bytes = retained_map_locus_bytes
         .checked_add(retained_order_range_bytes)
         .and_then(|bytes| bytes.checked_add(retained_pair_index_bytes))
+        .and_then(|bytes| bytes.checked_add(retained_hamt_leaf_bytes))
         .and_then(|bytes| bytes.checked_add(retained_postorder_bytes))
         .and_then(|bytes| bytes.checked_add(retained_map_index_entry_payload_bytes))
         .ok_or(PersistentMapRejection::CounterOverflow)?;
@@ -16702,6 +16807,15 @@ fn fragment_map_schedule_report(
         )
     })
     .and_then(|bytes| {
+        bytes.checked_add(
+            payload_bytes(
+                inputs.builder_hamt_leaf_capacity,
+                size_of::<FragmentRootLocation>(),
+            )
+            .ok()?,
+        )
+    })
+    .and_then(|bytes| {
         bytes.checked_add(payload_bytes(inputs.postorder_capacity, size_of::<usize>()).ok()?)
     })
     .ok_or(PersistentMapRejection::CounterOverflow)?;
@@ -16718,6 +16832,10 @@ fn fragment_map_schedule_report(
     let builder_loader_pair_index_bytes = payload_bytes(
         inputs.builder_loader_pair_index_capacity,
         size_of::<usize>(),
+    )?;
+    let builder_hamt_leaf_bytes = payload_bytes(
+        inputs.builder_hamt_leaf_capacity,
+        size_of::<FragmentRootLocation>(),
     )?;
     let builder_postorder_bytes = payload_bytes(inputs.postorder_capacity, size_of::<usize>())?;
     let mut boxing_live_bytes = builder_vector_bytes;
@@ -16766,6 +16884,17 @@ fn fragment_map_schedule_report(
             .and_then(|bytes| bytes.checked_add(retained_loader_pair_index_bytes))
             .ok_or(PersistentMapRejection::CounterOverflow)?;
     }
+    if inputs.hamt_leaf_box_replaced {
+        boxing_peak_bytes = boxing_peak_bytes.max(
+            boxing_live_bytes
+                .checked_add(retained_hamt_leaf_bytes)
+                .ok_or(PersistentMapRejection::CounterOverflow)?,
+        );
+        boxing_live_bytes = boxing_live_bytes
+            .checked_sub(builder_hamt_leaf_bytes)
+            .and_then(|bytes| bytes.checked_add(retained_hamt_leaf_bytes))
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+    }
     if inputs.postorder_capacity != plan.postorder.len() {
         boxing_peak_bytes = boxing_peak_bytes.max(
             boxing_live_bytes
@@ -16800,6 +16929,7 @@ fn fragment_map_schedule_report(
         + size_of::<ScheduleVec<usize>>()
         + size_of::<ScheduleVec<CanonicalFragmentMapOrder>>()
         + size_of::<ScheduleVec<usize>>()
+        + size_of::<ScheduleVec<FragmentRootLocation>>()
         + size_of::<ScheduleVec<FragmentStorageWord>>()
         + size_of::<ScheduleVec<usize>>()
         + size_of::<ScheduleVec<FragmentOpaquePersistentMap>>();
@@ -16819,6 +16949,7 @@ fn fragment_map_schedule_report(
         retained_map_locus_bytes,
         retained_order_range_bytes,
         retained_pair_index_bytes,
+        retained_hamt_leaf_bytes,
         retained_postorder_bytes,
         retained_map_index_entry_capacity: plan.map_indices.capacity(),
         retained_map_index_entry_payload_bytes,
@@ -16827,11 +16958,13 @@ fn fragment_map_schedule_report(
             + u64::from(!plan.orders.is_empty())
             + u64::from(!plan.pair_indices.is_empty())
             + u64::from(!plan.loader_pair_indices.is_empty())
+            + u64::from(!plan.hamt_leaves.is_empty())
             + u64::from(!plan.postorder.is_empty())
             + u64::from(plan.map_indices.capacity() != 0),
         builder_map_capacity: inputs.builder_map_capacity,
         builder_order_capacity: inputs.builder_order_capacity,
         builder_pair_index_capacity: inputs.builder_pair_index_capacity,
+        builder_hamt_leaf_capacity: inputs.builder_hamt_leaf_capacity,
         transient_discovery_visit_capacity: inputs.discovery_visit_capacity,
         transient_discovery_stack_capacity: inputs.discovery_stack_capacity,
         transient_postorder_capacity: inputs.postorder_capacity,
@@ -17124,14 +17257,25 @@ fn build_unreported_canonical_fragment_map_schedule(
         planner_budget,
     )?;
     let mut pair_total = 0_usize;
+    let mut hamt_pair_total = 0_usize;
     let mut maximum_pair_count = 0_usize;
     for &object in &maps {
         let pair_count = backing.structural_map_projection(object)?.pair_count();
         let field_count = pair_count
             .checked_mul(2)
             .ok_or(PersistentMapRejection::CounterOverflow)?;
+        let hamt_leaf_start = if object.shape() == FragmentObjectShape::HamtMap {
+            let start = hamt_pair_total;
+            hamt_pair_total = hamt_pair_total
+                .checked_add(pair_count)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            start
+        } else {
+            usize::MAX
+        };
         orders.push(CanonicalFragmentMapOrder {
             order_start: pair_total,
+            hamt_leaf_start,
             pair_count,
             field_count,
         });
@@ -17139,6 +17283,29 @@ fn build_unreported_canonical_fragment_map_schedule(
             .checked_add(pair_count)
             .ok_or(PersistentMapRejection::CounterOverflow)?;
         maximum_pair_count = maximum_pair_count.max(pair_count);
+    }
+    let mut hamt_leaves = ScheduleVec::new_in(allocator.clone());
+    reserve_schedule_vec_with_budget(
+        &mut hamt_leaves,
+        hamt_pair_total,
+        true,
+        "Fragment map HAMT leaf locations",
+        planner_budget,
+    )?;
+    for (&object, order) in maps.iter().zip(orders.iter()) {
+        if object.shape() == FragmentObjectShape::HamtMap {
+            let projection = backing.structural_map_projection(object)?;
+            let mut cursor = projection.cursor()?;
+            for _ in 0..order.pair_count {
+                let (leaf, _) = cursor
+                    .next_hamt_leaf_and_pair(backing)?
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                hamt_leaves.push(leaf);
+            }
+            if cursor.next_pair(backing)?.is_some() {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            }
+        }
     }
     let mut pair_indices = ScheduleVec::new_in(allocator.clone());
     reserve_schedule_vec_with_budget(
@@ -17163,12 +17330,14 @@ fn build_unreported_canonical_fragment_map_schedule(
     let builder_order_capacity = orders.capacity();
     let builder_pair_index_capacity = pair_indices.capacity();
     let builder_loader_pair_index_capacity = loader_pair_indices.capacity();
+    let builder_hamt_leaf_capacity = hamt_leaves.capacity();
     let postorder_capacity = postorder.capacity();
     let map_box_replaced = builder_map_capacity != maps.len();
     let order_box_replaced = builder_order_capacity != orders.len();
     let pair_index_box_replaced = builder_pair_index_capacity != pair_indices.len();
     let loader_pair_index_box_replaced =
         builder_loader_pair_index_capacity != loader_pair_indices.len();
+    let hamt_leaf_box_replaced = builder_hamt_leaf_capacity != hamt_leaves.len();
 
     let mut plan = CanonicalFragmentMapSchedule {
         identity: owner.fragment_identity(),
@@ -17183,6 +17352,11 @@ fn build_unreported_canonical_fragment_map_schedule(
         loader_pair_indices: finish_schedule_exact_box(
             loader_pair_indices,
             "Fragment loader map pair indices box",
+            planner_budget,
+        )?,
+        hamt_leaves: finish_schedule_exact_box(
+            hamt_leaves,
+            "Fragment map HAMT leaf locations box",
             planner_budget,
         )?,
         postorder: finish_schedule_exact_box(
@@ -17384,10 +17558,12 @@ fn build_unreported_canonical_fragment_map_schedule(
         builder_order_capacity,
         builder_pair_index_capacity,
         builder_loader_pair_index_capacity,
+        builder_hamt_leaf_capacity,
         map_box_replaced,
         order_box_replaced,
         pair_index_box_replaced,
         loader_pair_index_box_replaced,
+        hamt_leaf_box_replaced,
         discovery_visit_capacity: visit_states.capacity(),
         discovery_stack_capacity: dfs.capacity(),
         opaque_map_capacity: opaque_maps.capacity(),
@@ -17502,9 +17678,13 @@ impl PreparedFragmentCopyMapRoutes {
                     .get(order.order_start + ordinal)
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
             };
-            let (key, value) = projection
-                .pair(physical)
-                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let (key, value) = fragment_schedule_physical_pair(
+                backing,
+                map,
+                order,
+                &schedule.hamt_leaves,
+                physical,
+            )?;
             let hash = if let Some(route) = route {
                 *route
                     .pair_hashes

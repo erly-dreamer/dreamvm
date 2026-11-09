@@ -347,13 +347,16 @@ fn prepare_module_literal_hamt_stores(
         }
         largest_pair_capacity = largest_pair_capacity.max(pairs.capacity());
         let internal_root_clones_before = internal_root_clone_operations;
-        for pair in 0..pair_count {
-            let (key, value) =
-                projection
-                    .pair(pair)
-                    .ok_or(FragmentHeapCopyRejection::MapSemantics(
-                        PersistentMapRejection::InvalidFragmentProjection,
-                    ))?;
+        let mut cursor = projection
+            .cursor()
+            .map_err(FragmentHeapCopyRejection::Projection)?;
+        for _ in 0..pair_count {
+            let (key, value) = cursor
+                .next_pair(source.storage())
+                .map_err(FragmentHeapCopyRejection::Projection)?
+                .ok_or(FragmentHeapCopyRejection::MapSemantics(
+                    PersistentMapRejection::InvalidFragmentProjection,
+                ))?;
             pairs.push((
                 module_literal_persistent_root(
                     source,
@@ -371,6 +374,15 @@ fn prepare_module_literal_hamt_stores(
                     &mut internal_root_clone_operations,
                     &mut nested_store_clone_operations,
                 )?,
+            ));
+        }
+        if cursor
+            .next_pair(source.storage())
+            .map_err(FragmentHeapCopyRejection::Projection)?
+            .is_some()
+        {
+            return Err(FragmentHeapCopyRejection::MapSemantics(
+                PersistentMapRejection::InvalidFragmentProjection,
             ));
         }
         peak_temporary_internal_root_clones = peak_temporary_internal_root_clones.max(
@@ -712,10 +724,14 @@ fn flat_map_needs_rebuild(
         .storage()
         .structural_map_projection(root)
         .map_err(FragmentHeapCopyRejection::Projection)?;
+    let mut cursor = projection
+        .cursor()
+        .map_err(FragmentHeapCopyRejection::Projection)?;
     let mut previous = None;
-    for index in 0..projection.pair_count() {
-        let (key, _) = projection
-            .pair(index)
+    for _ in 0..projection.pair_count() {
+        let (key, _) = cursor
+            .next_pair(source.storage())
+            .map_err(FragmentHeapCopyRejection::Projection)?
             .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
         if let DecodedFragmentStorageWord::Atom(atom) =
             key.decode().map_err(FragmentHeapCopyRejection::Word)?
@@ -728,6 +744,13 @@ fn flat_map_needs_rebuild(
             }
             previous = Some(raw);
         }
+    }
+    if cursor
+        .next_pair(source.storage())
+        .map_err(FragmentHeapCopyRejection::Projection)?
+        .is_some()
+    {
+        return Err(FragmentHeapCopyRejection::InvalidReference);
     }
     Ok(false)
 }
@@ -2151,8 +2174,31 @@ impl FragmentCopyPlan {
                 if !has_exact_capacity(&rows, pair_count) {
                     return Err(FragmentHeapCopyRejection::Allocation);
                 }
+                let mut physical_pairs = [None; PERSISTENT_FLAT_MAP_LIMIT];
+                let mut cursor = projection
+                    .cursor()
+                    .map_err(FragmentHeapCopyRejection::Projection)?;
+                for slot in physical_pairs.iter_mut().take(pair_count) {
+                    *slot = Some(
+                        cursor
+                            .next_pair(source.storage())
+                            .map_err(FragmentHeapCopyRejection::Projection)?
+                            .ok_or(FragmentHeapCopyRejection::MapSemantics(
+                                PersistentMapRejection::InvalidFragmentProjection,
+                            ))?,
+                    );
+                }
+                if cursor
+                    .next_pair(source.storage())
+                    .map_err(FragmentHeapCopyRejection::Projection)?
+                    .is_some()
+                {
+                    return Err(FragmentHeapCopyRejection::MapSemantics(
+                        PersistentMapRejection::InvalidFragmentProjection,
+                    ));
+                }
                 for selected in order.iter().copied() {
-                    let (key, value) = projection.pair(selected).ok_or(
+                    let (key, value) = physical_pairs.get(selected).and_then(|pair| *pair).ok_or(
                         FragmentHeapCopyRejection::MapSemantics(
                             PersistentMapRejection::InvalidFragmentProjection,
                         ),
