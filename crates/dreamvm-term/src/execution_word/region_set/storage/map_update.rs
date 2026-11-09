@@ -1556,6 +1556,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 .as_ref()
                 .expect("captured wire identity")
                 .clone())),
+            flat_map_cache: std::cell::Cell::new(None),
         };
         let parent_value = reader.root_value().map_err(map_map_update_plan_rejection)?;
         let SemanticValue::Object(parent) = parent_value else {
@@ -2295,6 +2296,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                 source: LiveRegionSemanticStorage::Borrowed(opened),
                                 root: word,
                                 wire_identity: std::cell::OnceCell::new(),
+                                flat_map_cache: std::cell::Cell::new(None),
                             };
                             Ok(match reader.word_value(word).map_err(map_map_update_plan_rejection)? {
                                 SemanticValue::Scalar(_) => PreparedLexicalSemanticValueLocus::DirectHamtScalar {
@@ -2688,6 +2690,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     root: parent_word,
 
                     wire_identity: std::cell::OnceCell::from(Ok(identity.clone())),
+                    flat_map_cache: std::cell::Cell::new(None),
                 };
                 let SemanticValue::Object(parent) =
                     source.root_value().map_err(map_map_update_plan_rejection)?
@@ -2947,6 +2950,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                     root: sibling_parent_word,
 
                                     wire_identity: std::cell::OnceCell::from(Ok(identity.clone())),
+                                    flat_map_cache: std::cell::Cell::new(None),
                                 };
                                 let parent = sibling_source.root_value().ok()?;
                                 let SemanticValue::Object(parent) = parent else {

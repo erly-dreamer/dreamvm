@@ -150,6 +150,7 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
             root,
 
             wire_identity: std::cell::OnceCell::new(),
+            flat_map_cache: std::cell::Cell::new(None),
         })
     }
 
@@ -164,6 +165,7 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
             root,
 
             wire_identity: std::cell::OnceCell::new(),
+            flat_map_cache: std::cell::Cell::new(None),
         })
     }
 
@@ -1776,6 +1778,43 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
         if index >= field_count {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         }
+        if !loader_order && pair_count <= 32 {
+            let cached = match self.flat_map_cache.get() {
+                Some(cached)
+                    if cached.space == space
+                        && cached.start == start
+                        && usize::from(cached.pair_count) == pair_count =>
+                {
+                    cached
+                }
+                _ => {
+                    let built =
+                        self.build_cached_direct_flat_map_order(space, start, pair_count)?;
+                    self.flat_map_cache.set(Some(built));
+                    built
+                }
+            };
+            let is_value = index >= pair_count;
+            let canonical_pair = if is_value { index - pair_count } else { index };
+            let physical_pair = usize::from(cached.physical_by_canonical[canonical_pair]);
+            if is_value {
+                return self
+                    .source
+                    .word(space, start + 3 + physical_pair)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                    .decode_execution()
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentWord);
+            }
+            if let Some((keys_space, keys_start)) = cached.keys_direct {
+                return self
+                    .source
+                    .word(keys_space, keys_start + 1 + physical_pair)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                    .decode_execution()
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentWord);
+            }
+            return self.resident_field_word(cached.keys, physical_pair);
+        }
         let (pair, is_value) = if loader_order {
             if index < pair_count {
                 (index, false)
@@ -1812,6 +1851,130 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         };
         self.resident_field_word(keys, pair)
+    }
+
+    fn build_cached_direct_flat_map_order(
+        &self,
+        space: DirectSpace,
+        start: usize,
+        pair_count: usize,
+    ) -> Result<CachedDirectFlatMapOrder, PersistentMapRejection> {
+        let mut physical_by_canonical = [0_u8; 32];
+        for (i, slot) in physical_by_canonical
+            .iter_mut()
+            .enumerate()
+            .take(pair_count)
+        {
+            *slot = i as u8;
+        }
+        let keys_word = self
+            .source
+            .word(space, start + 2)
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+            .decode_execution()
+            .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?;
+        if pair_count == 0 {
+            if !matches!(keys_word.decode(), Ok(DecodedExecutionWord::EmptyTuple)) {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            }
+            return Ok(CachedDirectFlatMapOrder {
+                space,
+                start,
+                pair_count: 0,
+                keys: LiveResidentSemanticObject::Direct { space, start },
+                keys_direct: None,
+                physical_by_canonical,
+            });
+        }
+        let SemanticValue::Object(LiveSemanticObject::Resident(keys)) =
+            self.word_value(keys_word)?
+        else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        let keys_direct = match keys {
+            LiveResidentSemanticObject::Direct {
+                space: keys_space,
+                start: keys_start,
+            } => {
+                if self
+                    .source
+                    .start(keys_space, keys_start)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                    != DirectStartShape::Boxed
+                {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                let header = Self::direct_header(&self.source, keys_space, keys_start)?;
+                if header.kind() != ObjectKind::Tuple
+                    || usize::try_from(header.payload_words()).ok() != Some(pair_count)
+                {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                Some((keys_space, keys_start))
+            }
+            _ => None,
+        };
+        if pair_count > 1 {
+            let mut atom_start = None;
+            let mut atom_end = 0_usize;
+            let mut atoms = [None; 32];
+            let mut sorted = true;
+            let mut prev_atom: Option<&'static str> = None;
+            for pair in 0..pair_count {
+                let key_word = if let Some((keys_space, keys_start)) = keys_direct {
+                    self.source
+                        .word(keys_space, keys_start + 1 + pair)
+                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                        .decode_execution()
+                        .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
+                } else {
+                    self.resident_field_word(keys, pair)?
+                };
+                if let DecodedExecutionWord::Atom(index) = key_word
+                    .decode()
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
+                {
+                    let start_idx = *atom_start.get_or_insert(pair);
+                    atom_end = pair + 1;
+                    let entry = crate::atom_registry::resolve(index)
+                        .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index })?;
+                    if let Some(prev) = prev_atom
+                        && prev > entry.name()
+                    {
+                        sorted = false;
+                    }
+                    prev_atom = Some(entry.name());
+                    atoms[pair - start_idx] = Some((pair as u8, entry));
+                } else if atom_start.is_some() {
+                    break;
+                }
+            }
+            if let Some(start_idx) = atom_start {
+                let count = atom_end - start_idx;
+                if count > 1 && !sorted {
+                    let slice = &mut atoms[..count];
+                    slice.sort_unstable_by(|left, right| {
+                        left.as_ref()
+                            .expect("populated")
+                            .1
+                            .name()
+                            .cmp(right.as_ref().expect("populated").1.name())
+                    });
+                    for (offset, item) in slice.iter().enumerate() {
+                        physical_by_canonical[start_idx + offset] =
+                            item.as_ref().expect("populated").0;
+                    }
+                }
+            }
+        }
+        Ok(CachedDirectFlatMapOrder {
+            space,
+            start,
+            pair_count: pair_count as u8,
+            keys,
+            keys_direct,
+            physical_by_canonical,
+        })
     }
 
     fn object_loader_field_value(
@@ -2409,6 +2572,7 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                 root: word,
 
                 wire_identity: std::cell::OnceCell::from(Ok(wire_identity.clone())),
+                flat_map_cache: std::cell::Cell::new(None),
             },
             roots,
             root_role,

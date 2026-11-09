@@ -964,6 +964,7 @@ pub(super) fn compare_flat_lookup_immediate_word(
         root: map_word,
 
         wire_identity: std::cell::OnceCell::from(Ok(wire_identity.clone())),
+        flat_map_cache: std::cell::Cell::new(None),
     };
     let Ok(DecodedExecutionWord::External(reference)) = map_word.decode() else {
         return Ok(None);

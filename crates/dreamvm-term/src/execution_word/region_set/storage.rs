@@ -15262,6 +15262,16 @@ thread_local! {
 ///
 /// The source retains no execution word beyond the lexical owner borrow and
 /// projects typed resident and literal values on demand.
+#[derive(Clone, Copy)]
+struct CachedDirectFlatMapOrder {
+    space: DirectSpace,
+    start: usize,
+    pair_count: u8,
+    keys: LiveResidentSemanticObject,
+    keys_direct: Option<(DirectSpace, usize)>,
+    physical_by_canonical: [u8; 32],
+}
+
 struct LiveRegionSemanticSource<'owner> {
     owner: &'owner RegionSetOwner,
     source: LiveRegionSemanticStorage<'owner>,
@@ -15270,6 +15280,7 @@ struct LiveRegionSemanticSource<'owner> {
     // needs it. Class, shape and element reads never do (the identity is a
     // dynamic observation, not part of the heap).
     wire_identity: std::cell::OnceCell<Result<(Atom, u32), ()>>,
+    flat_map_cache: std::cell::Cell<Option<CachedDirectFlatMapOrder>>,
 }
 
 enum LiveRegionSemanticStorage<'owner> {
