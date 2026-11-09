@@ -1967,21 +1967,102 @@ pub const TAIL_TRACE_RETURN_SENTINEL: usize = usize::MAX - 1;
 /// resolution can turn a code-server lease into an execution owner, and a raw
 /// module Arc cannot be attached to a lease later.
 struct ExecutionModuleOwner {
-    record: Arc<ExecutionModuleOwnerRecord>,
+    record: SharedOwnerRecord,
 }
 
 struct ExecutionModuleOwnerRecord {
-    kind: ExecutionModuleOwnerKind,
+    kind: Option<ExecutionModuleOwnerKind>,
 }
 
 impl ExecutionModuleOwnerRecord {
+    #[inline]
+    fn kind(&self) -> &ExecutionModuleOwnerKind {
+        self.kind
+            .as_ref()
+            .expect("live execution module owner record retains its kind")
+    }
+
     fn matches_old_code(&self, old: &dreamvm_code_server::OldCodeScanIdentity) -> bool {
-        match &self.kind {
+        match self.kind() {
             ExecutionModuleOwnerKind::Activated(module) => old.matches_direct_module(module),
             ExecutionModuleOwnerKind::Callable(lease) => old.matches_callable_lease(lease),
             ExecutionModuleOwnerKind::PendingOnLoad(lease) => {
                 old.matches_pending_on_load_lease(lease)
             }
+        }
+    }
+}
+
+const RECYCLED_MODULE_OWNER_RECORDS_CAP: usize = 16;
+
+std::thread_local! {
+    static RECYCLED_MODULE_OWNER_RECORDS: std::cell::RefCell<Vec<Arc<ExecutionModuleOwnerRecord>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct SharedOwnerRecord(Option<Arc<ExecutionModuleOwnerRecord>>);
+
+impl SharedOwnerRecord {
+    fn new(kind: ExecutionModuleOwnerKind) -> Self {
+        let reused = RECYCLED_MODULE_OWNER_RECORDS.with(|pool| pool.borrow_mut().pop());
+        if let Some(mut arc) = reused {
+            if let Some(record) = Arc::get_mut(&mut arc) {
+                record.kind = Some(kind);
+                return Self(Some(arc));
+            }
+        }
+        let arc = Arc::new(ExecutionModuleOwnerRecord { kind: Some(kind) });
+        Self(Some(arc))
+    }
+
+    #[inline]
+    fn as_arc(&self) -> &Arc<ExecutionModuleOwnerRecord> {
+        self.0
+            .as_ref()
+            .expect("live shared owner record retains its Arc")
+    }
+
+    #[inline]
+    fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(self.as_arc(), other.as_arc())
+    }
+}
+
+impl Clone for SharedOwnerRecord {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(Some(Arc::clone(self.as_arc())))
+    }
+}
+
+impl std::ops::Deref for SharedOwnerRecord {
+    type Target = Arc<ExecutionModuleOwnerRecord>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_arc()
+    }
+}
+
+impl Drop for SharedOwnerRecord {
+    fn drop(&mut self) {
+        let Some(mut arc) = self.0.take() else {
+            return;
+        };
+        if Arc::strong_count(&arc) != 1 {
+            return;
+        }
+        if let Some(record) = Arc::get_mut(&mut arc) {
+            record.kind = None;
+            let _ = RECYCLED_MODULE_OWNER_RECORDS.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < RECYCLED_MODULE_OWNER_RECORDS_CAP {
+                    if pool.capacity() == 0 {
+                        pool.reserve(RECYCLED_MODULE_OWNER_RECORDS_CAP);
+                    }
+                    pool.push(arc);
+                }
+            });
         }
     }
 }
@@ -1992,16 +2073,16 @@ impl ExecutionModuleOwnerRecord {
 /// alive without cloning the lease or exposing a raw module owner. The handle
 /// can mint only the move-only execution owner used when unwind enters this
 /// exact handler generation.
-struct ExecutionModuleCatchOwner(Arc<ExecutionModuleOwnerRecord>);
+struct ExecutionModuleCatchOwner(SharedOwnerRecord);
 
 impl ExecutionModuleCatchOwner {
     fn same_owner(&self, owner: &ExecutionModuleOwner) -> bool {
-        Arc::ptr_eq(&self.0, &owner.record)
+        self.0.ptr_eq(&owner.record)
     }
 
     fn execution_owner(&self) -> ExecutionModuleOwner {
         ExecutionModuleOwner {
-            record: Arc::clone(&self.0),
+            record: self.0.clone(),
         }
     }
 
@@ -2032,15 +2113,15 @@ impl ExecutionModuleCatchContinuation {
     }
 }
 
-struct ExecutionModuleDispatchBorrow(Arc<ExecutionModuleOwnerRecord>);
+struct ExecutionModuleDispatchBorrow(SharedOwnerRecord);
 
 impl ExecutionModuleDispatchBorrow {
     fn shared_dispatch_borrow(&self) -> Self {
-        Self(Arc::clone(&self.0))
+        Self(self.0.clone())
     }
 
     fn module(&self) -> &DreamModule {
-        match &self.0.kind {
+        match self.0.kind() {
             ExecutionModuleOwnerKind::Activated(module) => module.module(),
             ExecutionModuleOwnerKind::Callable(lease) => lease.module().module(),
             ExecutionModuleOwnerKind::PendingOnLoad(lease) => lease.module().module(),
@@ -2048,7 +2129,7 @@ impl ExecutionModuleDispatchBorrow {
     }
 
     fn activated_module(&self) -> &ActivatedExecutionModule {
-        match &self.0.kind {
+        match self.0.kind() {
             ExecutionModuleOwnerKind::Activated(module) => module,
             ExecutionModuleOwnerKind::Callable(lease) => lease.module(),
             ExecutionModuleOwnerKind::PendingOnLoad(lease) => lease.module(),
@@ -2062,11 +2143,11 @@ impl ExecutionModuleDispatchBorrow {
     }
 
     fn same_owner(&self, owner: &ExecutionModuleOwner) -> bool {
-        Arc::ptr_eq(&self.0, &owner.record)
+        self.0.ptr_eq(&owner.record)
     }
 
     fn same_dispatch_owner(&self, owner: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &owner.0)
+        self.0.ptr_eq(&owner.0)
     }
 
     fn same_activated_generation(&self, owner: &Self) -> bool {
@@ -2074,12 +2155,17 @@ impl ExecutionModuleDispatchBorrow {
     }
 
     fn shared(&self) -> Self {
-        Self(Arc::clone(&self.0))
+        Self(self.0.clone())
     }
 
     fn line_breakpoint_instrumented(&self) -> bool {
         self.activated_module().line_breakpoint_instrumented()
     }
+}
+
+enum CurrentDispatchLiteralOwner {
+    Dispatch(ExecutionModuleDispatchBorrow),
+    Module(Arc<ActivatedExecutionModule>),
 }
 
 /// Move-only authority for one current selected dispatch's lexical semantics.
@@ -2091,7 +2177,7 @@ impl ExecutionModuleDispatchBorrow {
 #[doc(hidden)]
 #[must_use = "the current dispatch authority must be consumed by one stopped transaction"]
 pub struct CurrentDispatchLiteralSemanticAuthority {
-    owner: ExecutionModuleDispatchBorrow,
+    owner: CurrentDispatchLiteralOwner,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -2101,7 +2187,14 @@ impl CurrentDispatchLiteralSemanticAuthority {
         self,
         run: impl for<'owner> FnOnce(ActivatedModuleLiteralSemanticCapability<'owner>) -> R,
     ) -> R {
-        run(self.owner.activated_module().lexical_semantic_capability())
+        match &self.owner {
+            CurrentDispatchLiteralOwner::Dispatch(owner) => {
+                run(owner.activated_module().lexical_semantic_capability())
+            }
+            CurrentDispatchLiteralOwner::Module(module) => {
+                run(module.lexical_semantic_capability())
+            }
+        }
     }
 }
 
@@ -2164,31 +2257,25 @@ enum ExecutionModuleOwnerKind {
 impl ExecutionModuleOwner {
     fn activated(module: Arc<ActivatedExecutionModule>) -> Self {
         Self {
-            record: Arc::new(ExecutionModuleOwnerRecord {
-                kind: ExecutionModuleOwnerKind::Activated(module),
-            }),
+            record: SharedOwnerRecord::new(ExecutionModuleOwnerKind::Activated(module)),
         }
     }
 
     fn callable(lease: CallableGenerationLease) -> Self {
         Self {
-            record: Arc::new(ExecutionModuleOwnerRecord {
-                kind: ExecutionModuleOwnerKind::Callable(lease),
-            }),
+            record: SharedOwnerRecord::new(ExecutionModuleOwnerKind::Callable(lease)),
         }
     }
 
     fn pending_on_load(lease: PendingOnLoadExecutionLease) -> Self {
         Self {
-            record: Arc::new(ExecutionModuleOwnerRecord {
-                kind: ExecutionModuleOwnerKind::PendingOnLoad(lease),
-            }),
+            record: SharedOwnerRecord::new(ExecutionModuleOwnerKind::PendingOnLoad(lease)),
         }
     }
 
     /// Borrow the executing module without exposing an owner clone.
     fn module(&self) -> &DreamModule {
-        match &self.record.kind {
+        match self.record.kind() {
             ExecutionModuleOwnerKind::Activated(module) => module.module(),
             ExecutionModuleOwnerKind::Callable(lease) => lease.module().module(),
             ExecutionModuleOwnerKind::PendingOnLoad(lease) => lease.module().module(),
@@ -2197,13 +2284,13 @@ impl ExecutionModuleOwner {
 
     fn is_callable(&self) -> bool {
         matches!(
-            self.record.kind,
+            self.record.kind(),
             ExecutionModuleOwnerKind::Callable(_) | ExecutionModuleOwnerKind::PendingOnLoad(_)
         )
     }
 
     fn pending_on_load_lease(&self) -> Option<&PendingOnLoadExecutionLease> {
-        match &self.record.kind {
+        match self.record.kind() {
             ExecutionModuleOwnerKind::PendingOnLoad(lease) => Some(lease),
             ExecutionModuleOwnerKind::Activated(_) | ExecutionModuleOwnerKind::Callable(_) => None,
         }
@@ -2214,7 +2301,7 @@ impl ExecutionModuleOwner {
     }
 
     fn activated_module(&self) -> &ActivatedExecutionModule {
-        match &self.record.kind {
+        match self.record.kind() {
             ExecutionModuleOwnerKind::Activated(module) => module,
             ExecutionModuleOwnerKind::Callable(lease) => lease.module(),
             ExecutionModuleOwnerKind::PendingOnLoad(lease) => lease.module(),
@@ -2228,16 +2315,16 @@ impl ExecutionModuleOwner {
     }
 
     fn dispatch_borrow(&self) -> ExecutionModuleDispatchBorrow {
-        ExecutionModuleDispatchBorrow(Arc::clone(&self.record))
+        ExecutionModuleDispatchBorrow(self.record.clone())
     }
 
     fn catch_owner(&self) -> ExecutionModuleCatchOwner {
-        ExecutionModuleCatchOwner(Arc::clone(&self.record))
+        ExecutionModuleCatchOwner(self.record.clone())
     }
 
     fn shared_execution_handle(&self) -> Self {
         Self {
-            record: Arc::clone(&self.record),
+            record: self.record.clone(),
         }
     }
 }
@@ -17295,7 +17382,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .pending_dynamic_apply_outer
             .push(SelectedDynamicApplyOuter {
                 resume_ip: self.process.ip,
-                owner: ExecutionModuleCatchOwner(Arc::clone(&self.cur_module.owner().record)),
+                owner: self.cur_module.owner().catch_owner(),
                 roots,
                 arity,
             });

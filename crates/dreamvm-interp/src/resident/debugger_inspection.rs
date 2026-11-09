@@ -573,7 +573,7 @@ impl ProcessImpl {
                 },
             );
             let slot = if let Some((frame, continuation)) = handler {
-                let owner = ExecutionModuleDispatchBorrow(Arc::clone(&continuation.owner.0));
+                let owner = ExecutionModuleDispatchBorrow(continuation.owner.0.clone());
                 let handler_ip = resolve_label(owner.module(), Label(frame.label))
                     .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
                 Slot::Catch(function_at(&owner, handler_ip, false)?)

@@ -337,6 +337,12 @@ pub struct AtomTable {
     cap: u32,
     /// Live atom count across all shards (approximate; updated atomically).
     total_count: AtomicU32,
+    /// Lock-free fast-path slots populated once this VM admits common keyword atoms.
+    cached_false: std::sync::OnceLock<AtomIndex>,
+    cached_true: std::sync::OnceLock<AtomIndex>,
+    cached_ok: std::sync::OnceLock<AtomIndex>,
+    cached_error: std::sync::OnceLock<AtomIndex>,
+    cached_undefined: std::sync::OnceLock<AtomIndex>,
 }
 
 impl AtomTable {
@@ -349,13 +355,46 @@ impl AtomTable {
             admission_order,
             cap,
             total_count,
+            cached_false,
+            cached_true,
+            cached_ok,
+            cached_error,
+            cached_undefined,
         } = self;
         let _: *const Box<[Shard]> = shards;
         let _: &Option<AccountingContext> = accounting;
         let _: &RwLock<Vec<Arc<str>>> = admission_order;
         let _: &u32 = cap;
         let _: &AtomicU32 = total_count;
+        let _: &std::sync::OnceLock<AtomIndex> = cached_false;
+        let _: &std::sync::OnceLock<AtomIndex> = cached_true;
+        let _: &std::sync::OnceLock<AtomIndex> = cached_ok;
+        let _: &std::sync::OnceLock<AtomIndex> = cached_error;
+        let _: &std::sync::OnceLock<AtomIndex> = cached_undefined;
         let _: fn(&Shard) = Shard::assert_gc_field_contract;
+    }
+
+    #[inline]
+    fn fast_cached_slot(&self, name: &str) -> Option<&std::sync::OnceLock<AtomIndex>> {
+        match name {
+            "false" => Some(&self.cached_false),
+            "true" => Some(&self.cached_true),
+            "ok" => Some(&self.cached_ok),
+            "error" => Some(&self.cached_error),
+            "undefined" => Some(&self.cached_undefined),
+            _ => None,
+        }
+    }
+
+    /// Borrow the admitted [`AtomIndex`] for `true` or `false` without locking
+    /// or cloning when already interned in this VM.
+    #[inline]
+    pub fn existing_bool(&self, value: bool) -> Option<&AtomIndex> {
+        if value {
+            self.cached_true.get()
+        } else {
+            self.cached_false.get()
+        }
     }
 
     /// Construct an atom table from a checked VM-level limit.
@@ -402,6 +441,11 @@ impl AtomTable {
                 admission_order: RwLock::new(Vec::new()),
                 cap: capacity,
                 total_count: AtomicU32::new(0),
+                cached_false: std::sync::OnceLock::new(),
+                cached_true: std::sync::OnceLock::new(),
+                cached_ok: std::sync::OnceLock::new(),
+                cached_error: std::sync::OnceLock::new(),
+                cached_undefined: std::sync::OnceLock::new(),
             })
         })
     }
@@ -427,6 +471,12 @@ impl AtomTable {
     /// Panics if another thread panicked while publishing a first admission
     /// and poisoned the table's internal ordered-inventory lock.
     pub fn intern(&self, name: &str) -> Result<AtomIndex, AtomTableError> {
+        let fast_slot = self.fast_cached_slot(name);
+        if let Some(slot) = fast_slot
+            && let Some(index) = slot.get()
+        {
+            return Ok(index.clone());
+        }
         // Length guard before any table mutation. OTP caps atom names at 255
         // characters (MAX_ATOM_CHARACTERS in erts/emulator/beam/atom.h:29);
         // names beyond that are rejected with a typed error, never a panic.
@@ -447,6 +497,9 @@ impl AtomTable {
         {
             let state = shard.read();
             if let Some(index) = state.by_name.get(name) {
+                if let Some(slot) = fast_slot {
+                    let _ = slot.set(index.clone());
+                }
                 return Ok(index.clone());
             }
         }
@@ -459,6 +512,9 @@ impl AtomTable {
         // for the winner instead of observing its in-flight slot as a full
         // table.
         if let Some(index) = state.by_name.get(name) {
+            if let Some(slot) = fast_slot {
+                let _ = slot.set(index.clone());
+            }
             return Ok(index.clone());
         }
 
@@ -514,6 +570,9 @@ impl AtomTable {
                 .expect("atom-table admission-order lock poisoned");
             admission_order.push(Arc::clone(&admitted_name));
             state.by_name.insert(admitted_name, index.clone());
+            if let Some(slot) = fast_slot {
+                let _ = slot.set(index.clone());
+            }
             Ok(index)
         })
     }
@@ -530,6 +589,11 @@ impl AtomTable {
     /// it returns `None` without hashing the string, matching OTP's early-out
     /// in `list_to_existing_atom/1`.
     pub fn existing(&self, name: &str) -> Option<AtomIndex> {
+        if let Some(slot) = self.fast_cached_slot(name)
+            && let Some(index) = slot.get()
+        {
+            return Some(index.clone());
+        }
         // An over-length name cannot have been interned (intern rejects it),
         // so skip the hash and report absent directly. Matches OTP's order:
         // the length is implied by the buffer the BIF built before calling
@@ -547,6 +611,11 @@ impl AtomTable {
     /// same 255-codepoint early return and VM-local shard lookup, and never
     /// inserts a missing name.
     pub fn contains_existing(&self, name: &str) -> bool {
+        if let Some(slot) = self.fast_cached_slot(name)
+            && slot.get().is_some()
+        {
+            return true;
+        }
         if name.chars().count() > 255 {
             return false;
         }
@@ -574,6 +643,11 @@ impl AtomTable {
     ///
     /// Returns `None` if the atom has not been interned.
     pub fn by_name(&self, name: &str) -> Option<AtomIndex> {
+        if let Some(slot) = self.fast_cached_slot(name)
+            && let Some(index) = slot.get()
+        {
+            return Some(index.clone());
+        }
         let shard_id = shard_id_for(name);
         let state = self.shards[shard_id].read();
         state.by_name.get(name).cloned()

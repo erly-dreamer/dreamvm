@@ -879,7 +879,12 @@ impl ProcessKernel {
             PreparedLiteralReleaseRoute, RuntimeLiteralReleaseAttempt as Attempt,
             RuntimeLiteralReleaseFanout as Step,
         };
-        let Some(queue) = self.literal_release_queue.clone() else {
+        let Some(queue) = self
+            .literal_release_queue
+            .as_ref()
+            .filter(|queue| queue.has_releases())
+            .cloned()
+        else {
             return false;
         };
         let owner = std::cell::RefCell::new(self);

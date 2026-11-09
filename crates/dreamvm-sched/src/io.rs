@@ -694,6 +694,7 @@ pub struct SchedulerIo {
     /// `sched_inbox_tx` signals this `Notify` so an idle target scheduler
     /// unblocks and drains. At N=1 nothing signals it.
     pub sched_inbox_notify: Arc<tokio::sync::Notify>,
+    last_timer_wake_target_ms: std::sync::atomic::AtomicU64,
 
     /// Allocation-complete selected trace-barrier starts committed only after
     /// the lexical BIF return becomes visible.
@@ -1285,6 +1286,7 @@ impl SchedulerIo {
 
             arrival_inbox_rx,
             sched_inbox_notify,
+            last_timer_wake_target_ms: std::sync::atomic::AtomicU64::new(0),
 
             trace_delivered_start_tx,
 
@@ -1368,6 +1370,32 @@ impl SchedulerIo {
     pub(crate) fn commit_trace_delivered_start(&self, batch: SelectedTraceDeliveredStartBatch) {
         let _ = self.trace_delivered_start_tx.commit_prepared(batch);
         self.sched_inbox_notify.notify_one();
+    }
+
+    pub(crate) fn schedule_timer_wake(&self, timeout_ms: u64) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if timeout_ms == 0 {
+            self.sched_inbox_notify.notify_one();
+            return;
+        }
+        static WAKE_BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let base = *WAKE_BASE.get_or_init(std::time::Instant::now);
+        let now_ms = u64::try_from(base.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let target_ms = now_ms.saturating_add(timeout_ms).max(1);
+        if self
+            .last_timer_wake_target_ms
+            .swap(target_ms, Ordering::Relaxed)
+            == target_ms
+        {
+            return;
+        }
+        let notify = Arc::clone(&self.sched_inbox_notify);
+        handle.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)).await;
+            notify.notify_one();
+        });
     }
 
     /// Observe the canonical local barrier queues and retained marker stage.

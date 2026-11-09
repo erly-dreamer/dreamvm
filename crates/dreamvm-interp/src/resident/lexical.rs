@@ -432,9 +432,9 @@ impl ProcessImpl {
         &self,
     ) -> Option<CurrentDispatchLiteralSemanticAuthority> {
         let owner = if let Some(owner) = self.dispatch_module.as_ref() {
-            owner.dispatch_borrow()
+            crate::CurrentDispatchLiteralOwner::Dispatch(owner.dispatch_borrow())
         } else {
-            ExecutionModuleOwner::activated(Arc::clone(self.module.as_ref()?)).dispatch_borrow()
+            crate::CurrentDispatchLiteralOwner::Module(Arc::clone(self.module.as_ref()?))
         };
         Some(CurrentDispatchLiteralSemanticAuthority {
             owner,

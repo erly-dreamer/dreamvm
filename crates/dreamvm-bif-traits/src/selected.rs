@@ -2617,7 +2617,11 @@ impl<'call> NativeCall<'call> {
         args: BifArgs<'call>,
         value: bool,
     ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
-        self.return_atom(args, Atom::known(if value { "true" } else { "false" }))
+        std::thread_local! {
+            static BOOL_ATOMS: (Atom, Atom) = (Atom::known("false"), Atom::known("true"));
+        }
+        let atom = BOOL_ATOMS.with(|(f, t)| if value { t.clone() } else { f.clone() });
+        self.return_atom(args, atom)
     }
 
     /// Install one signed small integer as the synchronous result.

@@ -5527,9 +5527,12 @@ impl<'owner> RegionSetTermRef<'owner> {
         element_limit: usize,
         mut visit: impl for<'child> FnMut(RegionSetListItem<'child>) -> bool,
     ) -> Result<RegionSetListVisit, RegionSetTermProjectionRejection> {
+        const INLINE_VISITED_CAP: usize = 16;
         let mut word = self.word;
         let mut elements = 0usize;
-        let mut visited = HashSet::new();
+        let mut inline_visited = [None; INLINE_VISITED_CAP];
+        let mut inline_len = 0usize;
+        let mut spilled_visited: Option<HashSet<_>> = None;
         let mut opened = None;
 
         loop {
@@ -5586,11 +5589,31 @@ impl<'owner> RegionSetTermRef<'owner> {
                 .cons_words()?
                 .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             let identity = cell.walk_compound_identity(DirectKind::Cons)?;
-            visited
-                .try_reserve(1)
-                .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
-            if !visited.insert(identity) {
-                return Ok(RegionSetListVisit::Cycle { elements });
+            if let Some(visited) = spilled_visited.as_mut() {
+                visited
+                    .try_reserve(1)
+                    .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                if !visited.insert(identity) {
+                    return Ok(RegionSetListVisit::Cycle { elements });
+                }
+            } else {
+                if inline_visited[..inline_len].contains(&Some(identity)) {
+                    return Ok(RegionSetListVisit::Cycle { elements });
+                }
+                if inline_len < INLINE_VISITED_CAP {
+                    inline_visited[inline_len] = Some(identity);
+                    inline_len += 1;
+                } else {
+                    let mut visited = HashSet::new();
+                    visited
+                        .try_reserve(INLINE_VISITED_CAP + 16)
+                        .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                    for slot in inline_visited.into_iter().flatten() {
+                        visited.insert(slot);
+                    }
+                    visited.insert(identity);
+                    spilled_visited = Some(visited);
+                }
             }
             elements += 1;
             if !visit(RegionSetListItem::Element(RegionSetTermRef {

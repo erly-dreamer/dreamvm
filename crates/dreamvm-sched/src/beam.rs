@@ -1346,6 +1346,8 @@ struct SlotContextCache {
     init_args: Arc<dreamvm_interp::InitArgs>,
     #[cfg(feature = "beam")]
     cleanup_spare: Option<crate::process_kernel::PreparedResidentTerminalCleanupOwner>,
+    #[cfg(feature = "beam")]
+    materialization_spare: crate::task::ResidentMaterializationSeat,
 }
 
 impl SlotContextCache {
@@ -1364,7 +1366,16 @@ impl SlotContextCache {
             init_args,
             #[cfg(feature = "beam")]
             cleanup_spare: None,
+            #[cfg(feature = "beam")]
+            materialization_spare: crate::task::ResidentMaterializationSeat::default(),
         }
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn materialization_spare(
+        &mut self,
+    ) -> &mut crate::task::ResidentMaterializationSeat {
+        &mut self.materialization_spare
     }
 
     #[cfg(feature = "beam")]

@@ -52,6 +52,10 @@ pub(crate) fn reject_next_materialization_seat_allocation_for_test() {
 }
 
 impl ResidentMaterializationSeat {
+    pub(crate) fn has_admitted_empty_storage(&self) -> bool {
+        self.0.len() == 1 && self.0[0].is_none()
+    }
+
     pub(crate) fn try_admit(&mut self) -> Result<(), std::collections::TryReserveError> {
         if self.0.is_empty() {
             #[cfg(all(test, feature = "beam"))]
@@ -61,6 +65,31 @@ impl ResidentMaterializationSeat {
             }
             self.0.try_reserve_exact(1)?;
             self.0.push(None);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn try_admit_from_spare(
+        &mut self,
+        spare: &mut Self,
+    ) -> Result<(), std::collections::TryReserveError> {
+        if self.0.is_empty() {
+            #[cfg(all(test, feature = "beam"))]
+            if REJECT_NEXT_MATERIALIZATION_SEAT_ALLOCATION.with(|reject| reject.replace(false)) {
+                self.0.try_reserve_exact(usize::MAX)?;
+            }
+            if spare.has_admitted_empty_storage() {
+                std::mem::swap(self, spare);
+                return Ok(());
+            }
+            return dreamvm_alloc::with_current_category(
+                dreamvm_alloc::AllocationCategory::Other,
+                || {
+                    self.0.try_reserve_exact(1)?;
+                    self.0.push(None);
+                    Ok(())
+                },
+            );
         }
         Ok(())
     }
@@ -103,12 +132,16 @@ impl ResidentMaterializationSeat {
     pub(crate) fn withdraw(&mut self) -> Self {
         std::mem::take(self)
     }
-    pub(crate) fn release_empty(&mut self) {
+    pub(crate) fn release_empty_to_spare(&mut self, spare: &mut Self) {
         assert!(
             self.is_none(),
             "only an empty materialization seat can be released"
         );
-        self.0 = Vec::new();
+        if self.has_admitted_empty_storage() && spare.0.is_empty() {
+            std::mem::swap(self, spare);
+        } else {
+            self.0 = Vec::new();
+        }
     }
 }
 

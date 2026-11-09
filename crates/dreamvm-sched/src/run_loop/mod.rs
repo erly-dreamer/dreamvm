@@ -4368,14 +4368,7 @@ impl BeamSlotDriver<'_> {
     }
 
     fn schedule_timer_wake(&self, timeout_ms: u64) {
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let notify = Arc::clone(&self.io.sched_inbox_notify);
-        handle.spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)).await;
-            notify.notify_one();
-        });
+        self.io.schedule_timer_wake(timeout_ms);
     }
 
     fn finish_pending_fiber_bootstrap(
@@ -7145,7 +7138,11 @@ impl Scheduler {
                 // slot service can construct an escaping completion. Refusal leaves
                 // the producer-entry IP and all sources intact. Scalar wake/autoload
                 // resume folds already committed above remain committed.
-                if task.pending_resident_materialization.try_admit().is_err() {
+                if task
+                    .pending_resident_materialization
+                    .try_admit_from_spare(slot.slot_context_cache.materialization_spare())
+                    .is_err()
+                {
                     active_kernel.process_mut().status = ProcessStatus::Runnable;
                     finish_slot!(RunResult::Yielded(erl_pid));
                 }
@@ -12546,7 +12543,9 @@ impl Scheduler {
                             && selected_name_trace_callback.borrow().is_none()
                             && selected_rootless_trace_callback.borrow().is_none()
                         {
-                            task.pending_resident_materialization.release_empty();
+                            task.pending_resident_materialization.release_empty_to_spare(
+                                slot.slot_context_cache.materialization_spare(),
+                            );
                         }
                         RunResult::Waiting(erl_pid)
                     }
@@ -12609,7 +12608,9 @@ impl Scheduler {
                             && selected_name_trace_callback.borrow().is_none()
                             && selected_rootless_trace_callback.borrow().is_none()
                         {
-                            task.pending_resident_materialization.release_empty();
+                            task.pending_resident_materialization.release_empty_to_spare(
+                                slot.slot_context_cache.materialization_spare(),
+                            );
                         }
                         RunResult::Waiting(erl_pid)
                     }
@@ -13622,18 +13623,7 @@ impl Scheduler {
     /// are harmless. Cancellation is unnecessary -- a spurious wake just costs
     /// one idle `run_one` trip that finds nothing due and re-parks.
     pub(crate) fn schedule_timer_wake(&self, timeout_ms: u64) {
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        if timeout_ms == 0 {
-            self.io.sched_inbox_notify.notify_one();
-            return;
-        }
-        let notify = Arc::clone(&self.io.sched_inbox_notify);
-        handle.spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)).await;
-            notify.notify_one();
-        });
+        self.io.schedule_timer_wake(timeout_ms);
     }
 
     /// The actual park body for [`park_until_next_timer`]: sleep until

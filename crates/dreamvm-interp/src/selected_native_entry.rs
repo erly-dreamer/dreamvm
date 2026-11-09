@@ -409,7 +409,7 @@ impl NativeLocalCallEntryRequest {
     }
     /// Borrow the actual admitted callable generation, never a rebuilt owner.
     pub fn callable(&self) -> &CallableGenerationLease {
-        match &self.owner.0.kind {
+        match self.owner.0.kind() {
             ExecutionModuleOwnerKind::Callable(lease) => lease,
             _ => unreachable!("native request retains callable owner"),
         }
@@ -1782,7 +1782,7 @@ impl Dispatcher<'_, '_, '_> {
         self.process.y_top = top;
         self.process.native_local_call.retained_call_frames += parent_count;
         let target = ExecutionModuleOwner {
-            record: Arc::clone(&child.owner.0),
+            record: child.owner.0.clone(),
         };
         let caller_owner = self.cur_module.replace(target);
         // Use the ordinary push helper so frame-derived purge and trace counters
@@ -2067,7 +2067,7 @@ impl Dispatcher<'_, '_, '_> {
         dispatch_observation::note_instruction();
         self.process.gates.expire_debugger_x_context();
         let target = ExecutionModuleOwner {
-            record: Arc::clone(&request.owner.0),
+            record: request.owner.0.clone(),
         };
         let result = self.commit_resolved_user_module_call(
             target,
@@ -2354,7 +2354,7 @@ impl Dispatcher<'_, '_, '_> {
         target_ip: usize,
         kind: NativeLocalCallKind,
     ) -> Option<PreparedNativeLocalCallEntry> {
-        let ExecutionModuleOwnerKind::Callable(callable) = &target.record.kind else {
+        let ExecutionModuleOwnerKind::Callable(callable) = target.record.kind() else {
             return None;
         };
         let (entry_mode, commit) = self.qualify_native_local_call_entry(

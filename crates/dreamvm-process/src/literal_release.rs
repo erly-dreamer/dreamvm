@@ -15,6 +15,7 @@ pub type LiteralReleaseTarget = crate::CapturedPidTarget;
 /// closes admission and transfers the source into that reserved slot on drop.
 /// The scheduler owns target fanout and final source retirement.
 pub struct RuntimeLiteralReleaseQueue {
+    has_pending_releases: AtomicBool,
     state: Mutex<RuntimeLiteralReleaseQueueState>,
 }
 
@@ -148,6 +149,7 @@ impl RuntimeLiteralReleaseQueue {
     #[must_use]
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            has_pending_releases: AtomicBool::new(false),
             state: Mutex::new(RuntimeLiteralReleaseQueueState {
                 pending: VecDeque::new(),
                 reserved: 0,
@@ -213,7 +215,7 @@ impl RuntimeLiteralReleaseQueue {
     /// Whether a retired source needs scheduler fanout or target completion.
     #[must_use]
     pub fn has_releases(&self) -> bool {
-        !self.lock().pending.is_empty()
+        self.has_pending_releases.load(Ordering::Acquire)
     }
 
     /// Attempt one target in the oldest retired area's original snapshot.
@@ -271,6 +273,8 @@ impl RuntimeLiteralReleaseQueue {
                     .pending
                     .pop_front()
                     .expect("the completed source remains at the queue front");
+                self.has_pending_releases
+                    .store(!state.pending.is_empty(), Ordering::Release);
                 return Ok(RuntimeLiteralReleaseFanout::Complete(release.area));
             }
             return Ok(RuntimeLiteralReleaseFanout::Waiting);
@@ -366,7 +370,9 @@ impl RuntimeLiteralReleaseQueue {
                     "literal release still has admissions or a live target after runtime close",
                 ));
             }
-            std::mem::take(&mut state.pending)
+            let drained = std::mem::take(&mut state.pending);
+            self.has_pending_releases.store(false, Ordering::Release);
+            drained
         };
         let mut first = None;
         for release in releases {
@@ -417,6 +423,9 @@ impl RuntimeLiteralReleaseReservation {
             targets: None,
             next_target: 0,
         });
+        self.queue
+            .has_pending_releases
+            .store(true, Ordering::Release);
         self.active = false;
     }
 }

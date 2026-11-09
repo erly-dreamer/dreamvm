@@ -1183,8 +1183,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             }
             return Err(self.selected_module_info_badarg(arity));
         };
-        let owner =
-            ExecutionModuleDispatchBorrow(ExecutionModuleOwner::activated(activated).record);
+        let owner = ExecutionModuleOwner::activated(activated).dispatch_borrow();
         if !ready_replay {
             trace_call_ext_intercept(site.is_tail(), "erlang", "get_module_info", dest_arity);
         }
@@ -1247,8 +1246,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let Some(activated) = activated else {
             return Err(self.selected_code_get_debug_info_badarg());
         };
-        let owner =
-            ExecutionModuleDispatchBorrow(ExecutionModuleOwner::activated(activated).record);
+        let owner = ExecutionModuleOwner::activated(activated).dispatch_borrow();
         if !ready_replay {
             trace_call_ext_intercept(site.is_tail(), "code", "get_debug_info", dest_arity);
         }
@@ -1317,8 +1315,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let Some(activated) = activated else {
             return Err(self.selected_record_definition_badarg());
         };
-        let owner =
-            ExecutionModuleDispatchBorrow(ExecutionModuleOwner::activated(activated).record);
+        let owner = ExecutionModuleOwner::activated(activated).dispatch_borrow();
         let Some(record_index) = owner.module().records.iter().position(|def| {
             owner
                 .activated_module()
