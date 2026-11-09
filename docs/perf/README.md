@@ -89,7 +89,8 @@ when they add a current design lesson or explain an unresolved comparison.
 Correct or remove superseded notes rather than moving them to another archive.
 [Unmeasured leads](investigate-later.md) do not substitute for the project backlog.
 
-More focused methods live in [subsystem measurements](subsystem-measurements.md),
+More focused methods live in [forensic playbook](forensic-playbook.md),
+[subsystem measurements](subsystem-measurements.md),
 [AOT measurement](aot-generated-measurement.md),
 [multi-VM AOT measurement](aot-multivm-measurement.md), and the
 [Rust SDK performance guide](../reference/rust-sdk/performance.md).

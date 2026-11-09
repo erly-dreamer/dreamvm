@@ -24,6 +24,10 @@ in [`../experiments/`](../experiments/README.md).
 - [Pre-C1/C3 benchmark baseline summary](pre-c1-c3-baseline-summary.md)
 - [Boundary-operation fast paths: compound map queries and remote calls](boundary-op-fast-paths-design.md)
 
+### 2026-11
+
+- [Three-way structural forensic attribution, 2026-11-09](three-way-forensic-attribution-2026-11-09.md)
+
 ### 2026-10
 
 - [Live pending-work policy, 2026-10-30](live-pending-policy-2026-10-30.md)
