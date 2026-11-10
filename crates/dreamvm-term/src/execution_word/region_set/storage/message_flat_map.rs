@@ -10,8 +10,8 @@ pub(super) fn expand_flat_map(
     reader: &RegionSetTermReadLoan<'_>,
     word: ExecutionWord,
     allocator: &OriginAllocator,
-    values: &mut BuildVec<PreparedTermBuildValue>,
-    work: &mut BuildVec<(ExecutionWord, usize, bool)>,
+    values: &mut super::direct_copy::MessageValuesScratch,
+    work: &mut super::direct_copy::MessageWorkScratch,
     reuse_literal: bool,
 ) -> Result<Option<TermBuildNode>, RegionSetTermBuildRejection> {
     let invalid = || RegionSetTermBuildRejection::InvalidBuiltTerm;

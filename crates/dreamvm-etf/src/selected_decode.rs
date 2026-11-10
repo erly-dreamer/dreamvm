@@ -521,9 +521,14 @@ impl DirectRecipeDecoder {
     }
 
     fn push_op(&mut self, op: BuildOp) -> Result<(), SelectedEtfDecodeFailure> {
-        self.ops
-            .try_reserve(1)
-            .map_err(|_| SelectedEtfDecodeFailure::Capacity)?;
+        if self.ops.len() == self.ops.capacity() {
+            let reserve = (self.bytes.len() / 8).clamp(16, 4096);
+            if self.ops.try_reserve(reserve).is_err() {
+                self.ops
+                    .try_reserve(1)
+                    .map_err(|_| SelectedEtfDecodeFailure::Capacity)?;
+            }
+        }
         self.ops.push(op);
         Ok(())
     }
@@ -1443,69 +1448,43 @@ impl DirectRecipeDecoder {
     }
 
     fn unwind_one(&mut self) -> Result<Option<DirectDecodePhase>, SelectedEtfDecodeFailure> {
-        let Some((frame, child_depth)) = self.frames.pop() else {
+        if let Some((frame, child_depth)) = self.frames.last_mut() {
+            match frame {
+                DirectDecodeFrame::Tuple { remaining, .. }
+                | DirectDecodeFrame::List { remaining, .. }
+                | DirectDecodeFrame::Map { remaining, .. }
+                | DirectDecodeFrame::NativeRecord { remaining, .. }
+                | DirectDecodeFrame::NewFun { remaining, .. }
+                    if *remaining > 1 =>
+                {
+                    *remaining -= 1;
+                    return Ok(Some(DirectDecodePhase::Read {
+                        depth: *child_depth,
+                    }));
+                }
+                _ => {}
+            }
+        }
+        let Some((frame, _child_depth)) = self.frames.pop() else {
             return Ok(Some(DirectDecodePhase::Complete));
         };
         match frame {
-            DirectDecodeFrame::Tuple { remaining, arity } => {
-                if remaining > 1 {
-                    self.frames.push((
-                        DirectDecodeFrame::Tuple {
-                            remaining: remaining - 1,
-                            arity,
-                        },
-                        child_depth,
-                    ));
-                    return Ok(Some(DirectDecodePhase::Read { depth: child_depth }));
-                }
+            DirectDecodeFrame::Tuple { arity, .. } => {
                 self.push_op(BuildOp::Tuple(arity))?;
             }
-            DirectDecodeFrame::List { remaining, length } => {
-                if remaining > 1 {
-                    self.frames.push((
-                        DirectDecodeFrame::List {
-                            remaining: remaining - 1,
-                            length,
-                        },
-                        child_depth,
-                    ));
-                    return Ok(Some(DirectDecodePhase::Read { depth: child_depth }));
-                }
+            DirectDecodeFrame::List { length, .. } => {
                 self.push_op(BuildOp::List(length))?;
             }
-            DirectDecodeFrame::Map { remaining, pairs } => {
-                if remaining > 1 {
-                    self.frames.push((
-                        DirectDecodeFrame::Map {
-                            remaining: remaining - 1,
-                            pairs,
-                        },
-                        child_depth,
-                    ));
-                    return Ok(Some(DirectDecodePhase::Read { depth: child_depth }));
-                }
+            DirectDecodeFrame::Map { pairs, .. } => {
                 self.push_op(BuildOp::Map(pairs))?;
             }
             DirectDecodeFrame::NativeRecord {
-                remaining,
                 module,
                 name,
                 is_exported,
                 field_names,
+                ..
             } => {
-                if remaining > 1 {
-                    self.frames.push((
-                        DirectDecodeFrame::NativeRecord {
-                            remaining: remaining - 1,
-                            module,
-                            name,
-                            is_exported,
-                            field_names,
-                        },
-                        child_depth,
-                    ));
-                    return Ok(Some(DirectDecodePhase::Read { depth: child_depth }));
-                }
                 self.push_op(BuildOp::NativeRecord {
                     module,
                     name,
@@ -1528,7 +1507,6 @@ impl DirectRecipeDecoder {
                 })));
             }
             DirectDecodeFrame::NewFun {
-                remaining,
                 environment_count,
                 module,
                 creator,
@@ -1537,24 +1515,8 @@ impl DirectRecipeDecoder {
                 old_index,
                 old_uniq,
                 new_uniq,
+                ..
             } => {
-                if remaining > 1 {
-                    self.frames.push((
-                        DirectDecodeFrame::NewFun {
-                            remaining: remaining - 1,
-                            environment_count,
-                            module,
-                            creator,
-                            arity,
-                            index,
-                            old_index,
-                            old_uniq,
-                            new_uniq,
-                        },
-                        child_depth,
-                    ));
-                    return Ok(Some(DirectDecodePhase::Read { depth: child_depth }));
-                }
                 self.push_op(BuildOp::LocalFun {
                     module,
                     creator,
@@ -1876,14 +1838,15 @@ impl SelectedEtfTermBuildRecipe {
                     BuildOp::Nil => SelectedTermBuildStep::Nil,
                     BuildOp::Small(value) => SelectedTermBuildStep::Small(*value),
                     BuildOp::BigInt(sign, digits) => {
-                        let limbs = build_magnitude_limbs(digits)?;
-                        let progress = term.apply_bounded(
-                            SelectedTermBuildStep::IntegerMagnitude {
-                                negative: *sign == Sign::Negative,
-                                limbs: &limbs,
-                            },
-                            budget - work,
-                        )?;
+                        let progress = with_magnitude_limbs(digits, |limbs| {
+                            term.apply_bounded(
+                                SelectedTermBuildStep::IntegerMagnitude {
+                                    negative: *sign == Sign::Negative,
+                                    limbs,
+                                },
+                                budget - work,
+                            )
+                        })?;
                         let SelectedTermBuildProgress::Complete { work: charged } = progress else {
                             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                         };
@@ -2368,6 +2331,9 @@ impl SelectedEtfTermBuildRecipe {
         &self,
         builder: &mut TermBuilder<'build>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        if self.ops.len() > 1 {
+            builder.reserve_graph(self.ops.len(), self.ops.len() / 2)?;
+        }
         let mut values: Vec<BuiltTerm<'build>> = Vec::new();
         values
             .try_reserve(self.semantic_work)
@@ -2376,10 +2342,9 @@ impl SelectedEtfTermBuildRecipe {
             let value = match op {
                 BuildOp::Nil => builder.nil()?,
                 BuildOp::Small(value) => builder.small(*value)?,
-                BuildOp::BigInt(sign, digits) => {
-                    let limbs = build_magnitude_limbs(digits)?;
-                    builder.integer_from_magnitude(*sign == Sign::Negative, &limbs)?
-                }
+                BuildOp::BigInt(sign, digits) => with_magnitude_limbs(digits, |limbs| {
+                    builder.integer_from_magnitude(*sign == Sign::Negative, limbs)
+                })?,
                 BuildOp::Float(value) => builder.float(*value)?,
                 BuildOp::Atom(atom) => builder.atom(atom.clone())?,
                 BuildOp::Binary(bytes) => {
@@ -2481,9 +2446,11 @@ impl SelectedEtfTermBuildRecipe {
                     fun
                 }
             };
-            values
-                .try_reserve(1)
-                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            if values.len() == values.capacity() {
+                values
+                    .try_reserve(1)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            }
             values.push(value);
         }
         if values.len() != 1 {
@@ -2513,21 +2480,34 @@ fn clone_build_bytes(bytes: &[u8]) -> Result<Vec<u8>, RegionSetTermBuildRejectio
     Ok(copy)
 }
 
-fn build_magnitude_limbs(digits: &[u8]) -> Result<Vec<u64>, RegionSetTermBuildRejection> {
+fn with_magnitude_limbs<R>(
+    digits: &[u8],
+    f: impl FnOnce(&[u64]) -> Result<R, RegionSetTermBuildRejection>,
+) -> Result<R, RegionSetTermBuildRejection> {
     let mut len = digits.len();
     while len != 0 && digits[len - 1] == 0 {
         len -= 1;
     }
+    let limb_count = len.div_ceil(8);
+    if limb_count <= 4 {
+        let mut stack_limbs = [0_u64; 4];
+        for (idx, bytes) in digits[..len].chunks(8).enumerate() {
+            let mut limb = [0_u8; 8];
+            limb[..bytes.len()].copy_from_slice(bytes);
+            stack_limbs[idx] = u64::from_le_bytes(limb);
+        }
+        return f(&stack_limbs[..limb_count]);
+    }
     let mut limbs = Vec::new();
     limbs
-        .try_reserve_exact(len.div_ceil(8))
+        .try_reserve_exact(limb_count)
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
     for bytes in digits[..len].chunks(8) {
         let mut limb = [0_u8; 8];
         limb[..bytes.len()].copy_from_slice(bytes);
         limbs.push(u64::from_le_bytes(limb));
     }
-    Ok(limbs)
+    f(&limbs)
 }
 
 #[derive(Clone)]

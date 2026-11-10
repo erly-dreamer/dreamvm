@@ -339,6 +339,9 @@ impl RegionSetTermReadLoan<'_> {
         &self,
         value: &RegionSetEtfEncodeValue,
     ) -> Result<Option<i64>, RegionSetTermProjectionRejection> {
+        if let Ok(DecodedExecutionWord::Small(small)) = value.word.decode() {
+            return Ok(Some(small));
+        }
         self.with_encode_read(value, |source| {
             source.with_scalar(|scalar| {
                 Ok(match scalar {
@@ -358,14 +361,7 @@ impl RegionSetTermReadLoan<'_> {
         &self,
         value: &RegionSetEtfEncodeValue,
     ) -> Result<Option<f64>, RegionSetTermProjectionRejection> {
-        self.with_encode_read(value, |source| {
-            source.with_scalar(|scalar| {
-                Ok(match scalar {
-                    SemanticScalar::Float(value) => Some(f64::from_bits(value.0)),
-                    _ => None,
-                })
-            })
-        })
+        self.with_encode_read(value, |EncodeRead::Resident(term)| term.exact_f64())
     }
 
     /// Clone only an atom identity, retaining no graph owner.
@@ -377,6 +373,12 @@ impl RegionSetTermReadLoan<'_> {
         &self,
         value: &RegionSetEtfEncodeValue,
     ) -> Result<Option<Atom>, RegionSetTermProjectionRejection> {
+        if let Ok(DecodedExecutionWord::Atom(index)) = value.word.decode() {
+            let entry = crate::atom_registry::resolve(index).ok_or_else(invalid)?;
+            return Atom::from_utf8(entry.name().as_bytes())
+                .map(Some)
+                .map_err(|_| invalid());
+        }
         self.with_encode_read(value, |source| {
             source.with_scalar(|scalar| match scalar {
                 SemanticScalar::Atom(name) => Atom::from_utf8(name.as_bytes())
@@ -550,8 +552,13 @@ impl RegionSetTermReadLoan<'_> {
         self.with_encode_read(value, |read| match read {
             EncodeRead::Resident(term) => term
                 .with_cons(|head, tail| {
-                    let byte = if check_byte && head.class()? == LexicalTermClass::Integer {
-                        head.as_small().and_then(|value| u8::try_from(value).ok())
+                    let byte = if check_byte {
+                        if let Some(small) = head.as_small() {
+                            u8::try_from(small).ok()
+                        } else {
+                            let _ = head.class()?;
+                            None
+                        }
                     } else {
                         None
                     };
@@ -580,10 +587,10 @@ impl RegionSetTermReadLoan<'_> {
     ) -> Result<RegionSetEtfEncodeValue, RegionSetTermProjectionRejection> {
         self.with_encode_read(value, |read| match read {
             EncodeRead::Resident(term) => {
+                if let Some(word) = term.with_tuple_element(index, |child| child.word)? {
+                    return Ok(RegionSetEtfEncodeValue::resident(word));
+                }
                 let word = match term.class()? {
-                    LexicalTermClass::Tuple { .. } => {
-                        self.etf_encode_tuple_child(term.word, index)?
-                    }
                     LexicalTermClass::Function => self.etf_encode_fun_child(term.word, index)?,
                     LexicalTermClass::NativeRecord { .. } => {
                         self.etf_encode_record_child(term.word, index)?

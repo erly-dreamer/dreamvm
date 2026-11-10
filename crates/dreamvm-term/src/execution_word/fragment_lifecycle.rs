@@ -2379,6 +2379,7 @@ pub struct FragmentLifecycleSnapshot {
 struct FragmentDomainState {
     vm: VmIdentityDomain,
     manifest: ExternalManifestDomain,
+    admission_open_atomic: std::sync::atomic::AtomicBool,
     admission_open: Mutex<bool>,
     counters: FragmentDomainCounters,
 }
@@ -2450,13 +2451,9 @@ impl FragmentVmDomain {
         self.0.vm.clone()
     }
 
+    #[inline]
     pub(super) fn validate_detach_publication(&self) -> Result<(), FragmentBuildRejection> {
-        let admission_open = self
-            .0
-            .admission_open
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !*admission_open {
+        if !self.0.admission_open_atomic.load(Ordering::Acquire) {
             return Err(FragmentBuildRejection::DomainClosed);
         }
         if !self.0.vm.accepts_fragment_publication() {
@@ -3106,6 +3103,7 @@ impl FragmentVmOwner {
         let domain = FragmentVmDomain(Arc::new(FragmentDomainState {
             vm,
             manifest,
+            admission_open_atomic: std::sync::atomic::AtomicBool::new(true),
             admission_open: Mutex::new(true),
             counters: FragmentDomainCounters::default(),
         }));
@@ -3127,12 +3125,18 @@ impl FragmentVmOwner {
         if self.closed {
             return;
         }
-        *self
+        let mut open = self
             .domain
             .0
             .admission_open
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *open = false;
+        self.domain
+            .0
+            .admission_open_atomic
+            .store(false, Ordering::Release);
+        drop(open);
         self.closed = true;
     }
 }

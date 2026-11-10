@@ -321,6 +321,26 @@ impl<'build> TermBuilder<'build> {
         matches!(&self.state, TermBuilderState::Graph(graph) if graph.cohort_outputs.is_some())
     }
 
+    /// Pre-reserve graph value and node capacity when a caller knows the
+    /// multi-node recipe size upfront.
+    #[doc(hidden)]
+    pub fn reserve_graph(
+        &mut self,
+        values: usize,
+        nodes: usize,
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        let graph = self.ensure_graph()?;
+        graph
+            .values
+            .try_reserve(values)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        graph
+            .nodes
+            .try_reserve(nodes)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        Ok(())
+    }
+
     /// Admit one context-supplied resident root as a child of this build.
     ///
     /// The opaque handle names only the exact continuation-local cohort. The
@@ -1152,12 +1172,16 @@ impl<'build> GraphTermBuilder<'build> {
             TermBuildLeaf::Nil => TermBuildValue::Nil,
             TermBuildLeaf::EmptyTuple => TermBuildValue::EmptyTuple,
             TermBuildLeaf::Cold(leaf) => {
-                self.nodes
-                    .try_reserve(1)
-                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                self.values
-                    .try_reserve(1)
-                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                if self.nodes.len() == self.nodes.capacity() {
+                    self.nodes
+                        .try_reserve(1)
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                }
+                if self.values.len() == self.values.capacity() {
+                    self.values
+                        .try_reserve(1)
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                }
                 let node = self.nodes.len();
                 self.nodes.push(leaf.into_node());
                 TermBuildValue::Node(node)
@@ -1204,9 +1228,11 @@ impl<'build> GraphTermBuilder<'build> {
         &mut self,
         value: TermBuildValue,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        self.values
-            .try_reserve(1)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        if self.values.len() == self.values.capacity() {
+            self.values
+                .try_reserve(1)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        }
         let index = self.values.len();
         self.values.push(value);
         Ok(BuiltTerm {

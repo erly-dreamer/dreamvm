@@ -9485,24 +9485,6 @@ impl PreparedTermTailStarts<'_> {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    fn metadata_at(&self, index: usize, placement: HeapObjectPlacement) -> DirectStartMetadata {
-        match self {
-            Self::Borrowed(starts) => DirectStartMetadata::allocated(starts[index], placement),
-            Self::Planned(starts) => starts[index].metadata(placement),
-            Self::Fragment {
-                shapes,
-                private_map_starts,
-            } => {
-                let shape = shapes[index];
-                if private_map_starts.binary_search(&index).is_ok() {
-                    DirectStartMetadata::private_map_allocation(shape, placement)
-                } else {
-                    DirectStartMetadata::allocated(shape, placement)
-                }
-            }
-            Self::Owned(starts) => starts[index],
-        }
-    }
 }
 
 struct PreparedSingleTupleTail {
@@ -12549,13 +12531,46 @@ impl RegionSetOwner {
                 );
             }
             core.young.words[descriptor.young_len..young_end].copy_from_slice(words.as_ref());
-            for offset in 0..starts.len() {
-                core.young
-                    .set_start(
-                        descriptor.young_len + offset,
-                        starts.metadata_at(offset, placement),
-                    )
-                    .expect("the prepared tail retains its admitted start range");
+            match &starts {
+                PreparedTermTailStarts::Borrowed(starts) => {
+                    for (offset, &shape) in starts.iter().enumerate() {
+                        core.young
+                            .set_start(
+                                descriptor.young_len + offset,
+                                DirectStartMetadata::allocated(shape, placement),
+                            )
+                            .expect("the prepared tail retains its admitted start range");
+                    }
+                }
+                PreparedTermTailStarts::Planned(starts) => {
+                    for (offset, start) in starts.iter().enumerate() {
+                        core.young
+                            .set_start(descriptor.young_len + offset, start.metadata(placement))
+                            .expect("the prepared tail retains its admitted start range");
+                    }
+                }
+                PreparedTermTailStarts::Fragment {
+                    shapes,
+                    private_map_starts,
+                } => {
+                    for (offset, &shape) in shapes.iter().enumerate() {
+                        let metadata = if private_map_starts.binary_search(&offset).is_ok() {
+                            DirectStartMetadata::private_map_allocation(shape, placement)
+                        } else {
+                            DirectStartMetadata::allocated(shape, placement)
+                        };
+                        core.young
+                            .set_start(descriptor.young_len + offset, metadata)
+                            .expect("the prepared tail retains its admitted start range");
+                    }
+                }
+                PreparedTermTailStarts::Owned(starts) => {
+                    for (offset, &metadata) in starts.iter().enumerate() {
+                        core.young
+                            .set_start(descriptor.young_len + offset, metadata)
+                            .expect("the prepared tail retains its admitted start range");
+                    }
+                }
             }
             core.descriptor = CanonicalDescriptor {
                 young_len: young_end,

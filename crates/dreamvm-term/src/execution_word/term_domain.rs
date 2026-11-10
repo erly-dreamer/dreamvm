@@ -457,8 +457,21 @@ impl TermDomainControl {
     }
 }
 
+const PHASE_OPEN: u8 = 0;
+const PHASE_CLOSING: u8 = 1;
+const PHASE_TERMINAL: u8 = 2;
+
+const fn encode_phase(phase: TermPublicationPhase) -> u8 {
+    match phase {
+        TermPublicationPhase::Open => PHASE_OPEN,
+        TermPublicationPhase::Closing => PHASE_CLOSING,
+        TermPublicationPhase::Terminal => PHASE_TERMINAL,
+    }
+}
+
 struct TermDomainState {
     vm: VmIdentityDomain,
+    phase_atomic: std::sync::atomic::AtomicU8,
     control: Mutex<TermDomainControl>,
     fragment_protocol: Mutex<FragmentProtocolVmOwner>,
     fragment_domain: FragmentVmDomain,
@@ -498,6 +511,10 @@ impl TermDomainState {
     fn begin_close(&self) {
         let mut control = self.lock_control();
         control.begin_close();
+        self.phase_atomic.store(
+            encode_phase(control.phase),
+            std::sync::atomic::Ordering::Release,
+        );
         self.fragment_protocol
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -552,8 +569,10 @@ impl TermDomainOwner {
             .unwrap_or_else(|rejection| {
                 panic!("a live one-shot term-domain claim must join Fragment protocol: {rejection}")
             });
+        let initial_phase = encode_phase(control.phase);
         let state = Arc::new(TermDomainState {
             vm,
+            phase_atomic: std::sync::atomic::AtomicU8::new(initial_phase),
             control: Mutex::new(control),
             fragment_protocol: Mutex::new(fragment_protocol),
             fragment_domain,
@@ -627,12 +646,16 @@ impl SchedulerTermLease {
         Arc::weak_count(&self.state)
     }
 
+    #[inline]
     fn validate_fragment_heap_copy_open(&self) -> Result<(), TermDomainClockRejection> {
-        let control = self.state.lock_control();
-        match control.phase {
-            TermPublicationPhase::Open => {}
-            TermPublicationPhase::Closing => return Err(TermDomainClockRejection::Closing),
-            TermPublicationPhase::Terminal => return Err(TermDomainClockRejection::Terminal),
+        match self
+            .state
+            .phase_atomic
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            PHASE_OPEN => {}
+            PHASE_CLOSING => return Err(TermDomainClockRejection::Closing),
+            PHASE_TERMINAL | _ => return Err(TermDomainClockRejection::Terminal),
         }
         if !self.state.vm.accepts_fragment_publication() {
             return Err(TermDomainClockRejection::VmIdentityTerminal);
@@ -1040,11 +1063,13 @@ impl SchedulerTermLease {
         proof: ValidatedFragmentStorageProof,
         entries: impl Into<super::structural_fragment::FragmentBox<RegionSetDetachBinaryManifestEntry>>,
     ) -> Result<SealedUniqueFragment, FragmentBuildRejection> {
+        if self
+            .state
+            .phase_atomic
+            .load(std::sync::atomic::Ordering::Acquire)
+            != PHASE_OPEN
         {
-            let control = self.state.lock_control();
-            if control.phase != TermPublicationPhase::Open {
-                return Err(FragmentBuildRejection::DomainClosed);
-            }
+            return Err(FragmentBuildRejection::DomainClosed);
         }
         self.state
             .fragment_domain
@@ -1056,11 +1081,13 @@ impl SchedulerTermLease {
         proof: ValidatedFragmentStorageProof,
         entries: Box<[ModuleLiteralManifestEntry]>,
     ) -> Result<LocalFragmentBuilding, FragmentBuildRejection> {
+        if self
+            .state
+            .phase_atomic
+            .load(std::sync::atomic::Ordering::Acquire)
+            != PHASE_OPEN
         {
-            let control = self.state.lock_control();
-            if control.phase != TermPublicationPhase::Open {
-                return Err(FragmentBuildRejection::DomainClosed);
-            }
+            return Err(FragmentBuildRejection::DomainClosed);
         }
         let manifest = self
             .state
@@ -1188,11 +1215,17 @@ impl Drop for SchedulerTermLease {
         if control.active_leases == 0 {
             control.begin_close();
             self.state
+                .phase_atomic
+                .store(PHASE_CLOSING, std::sync::atomic::Ordering::Release);
+            self.state
                 .fragment_protocol
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .begin_close();
             control.terminalize_once();
+            self.state
+                .phase_atomic
+                .store(PHASE_TERMINAL, std::sync::atomic::Ordering::Release);
         }
     }
 }

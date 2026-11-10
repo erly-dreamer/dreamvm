@@ -1574,20 +1574,23 @@ struct BuiltinResourceMagicTable {
 struct VmIdentityState {
     boot_init_pid: OnceLock<(u32, u32)>,
     lifecycle: ArcSwap<VmIdentityLifecycle>,
+    is_terminal: std::sync::atomic::AtomicBool,
     transition: Mutex<()>,
     runtime_owner: Arc<VmIdentityRuntimeOwnerGroup>,
     magic_reference_recovery: Mutex<Vec<Weak<dyn MagicReferenceRecovery>>>,
     builtin_resource_magic: Mutex<BuiltinResourceMagicTable>,
     local_ext_seed: u32,
-    fragment_generation: Mutex<FragmentGenerationCursor>,
+    fragment_generation: std::sync::atomic::AtomicU64,
     node_entries: Arc<VmNodeEntryDirectory>,
 }
 
+#[cfg(test)]
 enum FragmentGenerationCursor {
     Running(std::num::NonZeroU64),
     Exhausted,
 }
 
+#[cfg(test)]
 impl FragmentGenerationCursor {
     fn mint(&mut self) -> Result<std::num::NonZeroU64, FragmentGenerationMintError> {
         match *self {
@@ -1680,6 +1683,7 @@ impl VmIdentityDomain {
         Self(Arc::new(VmIdentityState {
             boot_init_pid: OnceLock::new(),
             lifecycle: ArcSwap::from_pointee(VmIdentityLifecycle::NonDistributed { membership }),
+            is_terminal: std::sync::atomic::AtomicBool::new(false),
             transition: Mutex::new(()),
             runtime_owner: Arc::new(VmIdentityRuntimeOwnerGroup {
                 state: Mutex::new(VmIdentityRuntimeOwnerGroupState {
@@ -1691,9 +1695,7 @@ impl VmIdentityDomain {
             magic_reference_recovery: Mutex::new(Vec::new()),
             builtin_resource_magic: Mutex::new(BuiltinResourceMagicTable::default()),
             local_ext_seed: next_local_ext_seed(),
-            fragment_generation: Mutex::new(FragmentGenerationCursor::Running(
-                std::num::NonZeroU64::MIN,
-            )),
+            fragment_generation: std::sync::atomic::AtomicU64::new(1),
             node_entries,
         }))
     }
@@ -1707,24 +1709,29 @@ impl VmIdentityDomain {
     pub(crate) fn mint_fragment_generation(
         &self,
     ) -> Result<std::num::NonZeroU64, FragmentGenerationMintError> {
-        let _transition = self
-            .0
-            .transition
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(
-            self.0.lifecycle.load().as_ref(),
-            VmIdentityLifecycle::Terminal { .. }
-        ) {
-            return Err(FragmentGenerationMintError::Terminal);
+        loop {
+            if self.0.is_terminal.load(AtomicOrdering::Acquire) {
+                return Err(FragmentGenerationMintError::Terminal);
+            }
+            let current = self.0.fragment_generation.load(AtomicOrdering::Relaxed);
+            let Some(value) = std::num::NonZeroU64::new(current) else {
+                return Err(FragmentGenerationMintError::Exhausted);
+            };
+            let next = current.checked_add(1).unwrap_or(0);
+            if self
+                .0
+                .fragment_generation
+                .compare_exchange_weak(
+                    current,
+                    next,
+                    AtomicOrdering::Relaxed,
+                    AtomicOrdering::Relaxed,
+                )
+                .is_ok()
+            {
+                return Ok(value);
+            }
         }
-
-        let mut cursor = self
-            .0
-            .fragment_generation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cursor.mint()
     }
 
     #[cfg(test)]
@@ -1737,24 +1744,12 @@ impl VmIdentityDomain {
 
     #[cfg(test)]
     pub(crate) fn exhaust_fragment_generation_for_test(&self) {
-        *self
-            .0
-            .fragment_generation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            FragmentGenerationCursor::Exhausted;
+        self.0.fragment_generation.store(0, AtomicOrdering::Relaxed);
     }
 
+    #[inline]
     pub(crate) fn accepts_fragment_publication(&self) -> bool {
-        let _transition = self
-            .0
-            .transition
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        !matches!(
-            self.0.lifecycle.load().as_ref(),
-            VmIdentityLifecycle::Terminal { .. }
-        )
+        !self.0.is_terminal.load(AtomicOrdering::Acquire)
     }
 
     /// Bind this VM identity to its weak magic-reference recovery service.
@@ -2627,14 +2622,12 @@ impl VmIdentityDomain {
                 _lease: lease,
                 _membership: membership,
             }));
+        self.0.is_terminal.store(true, AtomicOrdering::Release);
     }
 
     #[cfg(test)]
     fn is_terminal(&self) -> bool {
-        matches!(
-            self.0.lifecycle.load().as_ref(),
-            VmIdentityLifecycle::Terminal { .. }
-        )
+        self.0.is_terminal.load(AtomicOrdering::Acquire)
     }
 
     pub(crate) fn identity(&self) -> usize {
@@ -2644,11 +2637,9 @@ impl VmIdentityDomain {
     /// Whether the VM is still able to mint and classify local identities.
     #[doc(hidden)]
     #[must_use]
+    #[inline]
     pub fn accepts_local_identity(&self) -> bool {
-        !matches!(
-            self.0.lifecycle.load().as_ref(),
-            VmIdentityLifecycle::Terminal { .. }
-        )
+        !self.0.is_terminal.load(AtomicOrdering::Acquire)
     }
 
     /// Atomically snapshot a portable distributed identity and its collision

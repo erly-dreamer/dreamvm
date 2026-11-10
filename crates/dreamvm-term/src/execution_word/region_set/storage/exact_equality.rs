@@ -232,6 +232,48 @@ impl<'a> ExactSource<'a> {
             _ => false,
         }
     }
+
+    #[inline]
+    fn resolve_resident_word(
+        &self,
+        node: &mut ExactNode<'a>,
+    ) -> Result<Option<ExecutionWord>, PersistentMapRejection> {
+        let Self::Resident(source) = self else {
+            return Ok(None);
+        };
+        match *node {
+            ExactNode::ResidentWord(word) => Ok(Some(word)),
+            ExactNode::Field(
+                ExactObject::Live(SocketMessageObject::Live(LiveSemanticObject::Resident(object))),
+                index,
+            ) => {
+                let word = source.live.resident_field_word(object, index)?;
+                *node = ExactNode::ResidentWord(word);
+                Ok(Some(word))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+#[inline]
+fn is_validated_same_source_immediate(word: ExecutionWord) -> Result<bool, PersistentMapRejection> {
+    match word
+        .decode()
+        .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
+    {
+        DecodedExecutionWord::Small(_)
+        | DecodedExecutionWord::Nil
+        | DecodedExecutionWord::EmptyTuple => Ok(true),
+        DecodedExecutionWord::Atom(index) => {
+            if crate::atom_registry::resolve(index).is_none() {
+                return Err(PersistentMapRejection::UnknownCanonicalAtom { index });
+            }
+            Ok(true)
+        }
+        DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => Ok(false),
+        DecodedExecutionWord::NonValue => Err(PersistentMapRejection::InvalidFragmentWord),
+    }
 }
 
 impl<'a> ExactMapKeySemanticSource for ExactSource<'a> {
@@ -862,6 +904,7 @@ fn equal<'a>(
 ) -> Result<bool, PersistentMapRejection> {
     #[cfg(feature = "test-observability")]
     crate::storage_access_observation::note_exact_comparison();
+    let same_source = left.same_source(right);
     let mut stack: Vec<EqualityFrame<'a>> = Vec::new();
     // Each Map marker owns the top iterator. Nested maps push and retire
     // their own iterators before the containing marker resumes.
@@ -870,122 +913,145 @@ fn equal<'a>(
     let mut next = Some((ExactNode::Root, ExactNode::Root, relation));
     let mut equal = true;
     loop {
-        if let Some((left_node, right_node, relation)) = next.take() {
+        if let Some((mut left_node, mut right_node, relation)) = next.take() {
             #[cfg(feature = "test-observability")]
             crate::storage_access_observation::note_exact_pair();
-            equal = match (left.value(left_node)?, right.value(right_node)?) {
-                (SemanticValue::Scalar(a), SemanticValue::Scalar(b)) => {
-                    scalar_equal_with(&a, &b, relation)
-                }
-                (SemanticValue::Object(a), SemanticValue::Object(b)) => {
-                    if left.same_source(right) && a == b {
-                        true
-                    } else {
-                        let a_header = left.object_header(a)?;
-                        let b_header = right.object_header(b)?;
-                        if compare_object_headers(left, a, a_header, right, b, b_header)?
-                            != Ordering::Equal
-                        {
-                            false
-                        } else {
-                            let count = a_header.value_count();
-                            if count != b_header.value_count() {
-                                return Err(PersistentMapRejection::InvalidFragmentProjection);
-                            }
-                            match a_header {
-                                SemanticObjectHeader::Map { pair_count, .. } => {
-                                    let a_map = left.map(a, pair_count)?;
-                                    let b_map = right.map(b, pair_count)?;
-                                    let (source, target, from_left) =
-                                        if b_map.is_indexed() && !a_map.is_indexed() {
-                                            (b_map, a_map, false)
-                                        } else {
-                                            (a_map, b_map, true)
-                                        };
-                                    let indexed_target = if target.is_indexed() {
-                                        Some(target.indexed_entries()?)
-                                    } else {
-                                        None
-                                    };
-                                    push(
-                                        &mut maps,
-                                        EqualityMapFrame {
-                                            entries: source.entries()?,
-                                            target,
-                                            indexed_target,
-                                            values: None,
-                                            from_left,
-                                            relation,
-                                        },
-                                    )?;
-                                    push(&mut stack, EqualityFrame::Map)?;
-                                }
-                                _ => push(
-                                    &mut stack,
-                                    EqualityFrame::Fields {
-                                        left: a,
-                                        right: b,
-                                        next: 0,
-                                        count,
-                                        relation,
-                                    },
-                                )?,
-                            }
+            if same_source
+                && let Some(left_word) = left.resolve_resident_word(&mut left_node)?
+                && let Some(right_word) = right.resolve_resident_word(&mut right_node)?
+                && left_word == right_word
+                && is_validated_same_source_immediate(left_word)?
+            {
+                equal = true;
+            } else {
+                equal = match (left.value(left_node)?, right.value(right_node)?) {
+                    (SemanticValue::Scalar(a), SemanticValue::Scalar(b)) => {
+                        scalar_equal_with(&a, &b, relation)
+                    }
+                    (SemanticValue::Object(a), SemanticValue::Object(b)) => {
+                        if same_source && a == b {
                             true
+                        } else {
+                            let a_header = left.object_header(a)?;
+                            let b_header = right.object_header(b)?;
+                            if compare_object_headers(left, a, a_header, right, b, b_header)?
+                                != Ordering::Equal
+                            {
+                                false
+                            } else {
+                                let count = a_header.value_count();
+                                if count != b_header.value_count() {
+                                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                                }
+                                match a_header {
+                                    SemanticObjectHeader::Map { pair_count, .. } => {
+                                        let a_map = left.map(a, pair_count)?;
+                                        let b_map = right.map(b, pair_count)?;
+                                        let (source, target, from_left) =
+                                            if b_map.is_indexed() && !a_map.is_indexed() {
+                                                (b_map, a_map, false)
+                                            } else {
+                                                (a_map, b_map, true)
+                                            };
+                                        let indexed_target = if target.is_indexed() {
+                                            Some(target.indexed_entries()?)
+                                        } else {
+                                            None
+                                        };
+                                        push(
+                                            &mut maps,
+                                            EqualityMapFrame {
+                                                entries: source.entries()?,
+                                                target,
+                                                indexed_target,
+                                                values: None,
+                                                from_left,
+                                                relation,
+                                            },
+                                        )?;
+                                        push(&mut stack, EqualityFrame::Map)?;
+                                    }
+                                    _ if count == 0 => {}
+                                    _ => {
+                                        if count > 1 {
+                                            push(
+                                                &mut stack,
+                                                EqualityFrame::Fields {
+                                                    left: a,
+                                                    right: b,
+                                                    next: 1,
+                                                    count,
+                                                    relation,
+                                                },
+                                            )?;
+                                        }
+                                        next = Some((
+                                            ExactNode::Field(a, 0),
+                                            ExactNode::Field(b, 0),
+                                            relation,
+                                        ));
+                                    }
+                                }
+                                true
+                            }
                         }
                     }
-                }
-                (
-                    SemanticValue::Scalar(SemanticScalar::EmptyTuple),
-                    SemanticValue::Object(object),
-                ) => matches!(
-                    right.object_header(object)?,
-                    SemanticObjectHeader::Tuple { arity: 0 }
-                ),
-                (
-                    SemanticValue::Object(object),
-                    SemanticValue::Scalar(SemanticScalar::EmptyTuple),
-                ) => matches!(
-                    left.object_header(object)?,
-                    SemanticObjectHeader::Tuple { arity: 0 }
-                ),
-                _ => false,
-            };
+                    (
+                        SemanticValue::Scalar(SemanticScalar::EmptyTuple),
+                        SemanticValue::Object(object),
+                    ) => matches!(
+                        right.object_header(object)?,
+                        SemanticObjectHeader::Tuple { arity: 0 }
+                    ),
+                    (
+                        SemanticValue::Object(object),
+                        SemanticValue::Scalar(SemanticScalar::EmptyTuple),
+                    ) => matches!(
+                        left.object_header(object)?,
+                        SemanticObjectHeader::Tuple { arity: 0 }
+                    ),
+                    _ => false,
+                };
+            }
+        }
+        if next.is_some() {
+            continue;
         }
         loop {
+            if let Some(EqualityFrame::Fields {
+                left,
+                right,
+                next: index,
+                count,
+                relation,
+            }) = stack.last_mut()
+            {
+                let left_obj = *left;
+                let right_obj = *right;
+                let current_index = *index;
+                let field_count = *count;
+                let field_relation = *relation;
+                if !equal || current_index == field_count {
+                    stack.pop();
+                    continue;
+                }
+                if current_index + 1 < field_count {
+                    *index = current_index + 1;
+                } else {
+                    stack.pop();
+                }
+                next = Some((
+                    ExactNode::Field(left_obj, current_index),
+                    ExactNode::Field(right_obj, current_index),
+                    field_relation,
+                ));
+                break;
+            }
             let Some(frame) = stack.pop() else {
                 return Ok(equal);
             };
             match frame {
-                EqualityFrame::Fields {
-                    left,
-                    right,
-                    next: index,
-                    count,
-                    relation,
-                } => {
-                    if !equal || index == count {
-                        continue;
-                    }
-                    if index + 1 < count {
-                        push(
-                            &mut stack,
-                            EqualityFrame::Fields {
-                                left,
-                                right,
-                                next: index + 1,
-                                count,
-                                relation,
-                            },
-                        )?;
-                    }
-                    next = Some((
-                        ExactNode::Field(left, index),
-                        ExactNode::Field(right, index),
-                        relation,
-                    ));
-                    break;
-                }
+                EqualityFrame::Fields { .. } => unreachable!("handled by last_mut fast path"),
                 EqualityFrame::Map => {
                     let mut map = maps.pop().expect("the map marker retains its iterator");
                     if !equal {

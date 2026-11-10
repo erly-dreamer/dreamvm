@@ -8,14 +8,45 @@ use std::{collections::HashMap, sync::Arc};
 
 use allocator_api2::{boxed::Box as AllocBox, vec::Vec as AllocVec};
 use dreamvm_alloc::{OriginAllocator, capture_allocator};
-use std::hash::RandomState;
+#[derive(Default)]
+struct FastPlanHasher(u64);
 
+impl core::hash::Hasher for FastPlanHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(byte)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(value)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+}
+
+type FastPlanBuildHasher = core::hash::BuildHasherDefault<FastPlanHasher>;
 type PlanVec<T> = AllocVec<T, OriginAllocator>;
 type PlanBox<T> = AllocBox<[T], OriginAllocator>;
-type PlanMap<K, V> = hashbrown::HashMap<K, V, RandomState, OriginAllocator>;
+type PlanMap<K, V> = hashbrown::HashMap<K, V, FastPlanBuildHasher, OriginAllocator>;
 
 fn plan_map<K, V>(allocator: &OriginAllocator) -> PlanMap<K, V> {
-    hashbrown::HashMap::with_hasher_in(RandomState::new(), allocator.clone())
+    hashbrown::HashMap::with_hasher_in(FastPlanBuildHasher::default(), allocator.clone())
 }
 
 fn has_exact_plan_capacity<T>(values: &PlanVec<T>, expected: usize) -> bool {

@@ -326,6 +326,59 @@ impl DirectBuffer {
         DirectStartMetadata::from_bits((packed >> shift) & 0b1111)
     }
 
+    #[inline]
+    pub(super) fn validate_interior_range(
+        &self,
+        space: DirectSpace,
+        start: usize,
+        end: usize,
+    ) -> Result<(), B5RelocationRejection> {
+        if start >= end {
+            return Ok(());
+        }
+        if end > self.words.len() {
+            return Err(B5RelocationRejection::from(
+                B5ProjectionRejection::IndexOutOfBounds,
+            ));
+        }
+        let mut cursor = start;
+        if cursor % STARTS_PER_BYTE == 1 {
+            if (self.starts[cursor / STARTS_PER_BYTE] >> START_BITS) & 0b1111 != 0x01 {
+                let observed = self.start(cursor)?.shape;
+                return Err(B5RelocationRejection::InvalidDirectStart {
+                    space,
+                    index: cursor,
+                    observed,
+                });
+            }
+            cursor += 1;
+        }
+        while cursor + 1 < end {
+            if self.starts[cursor / STARTS_PER_BYTE] != 0x11 {
+                for interior in cursor..=cursor + 1 {
+                    let observed = self.start(interior)?.shape;
+                    if observed != DirectStartShape::Interior {
+                        return Err(B5RelocationRejection::InvalidDirectStart {
+                            space,
+                            index: interior,
+                            observed,
+                        });
+                    }
+                }
+            }
+            cursor += 2;
+        }
+        if cursor < end && (self.starts[cursor / STARTS_PER_BYTE] & 0b1111) != 0x01 {
+            let observed = self.start(cursor)?.shape;
+            return Err(B5RelocationRejection::InvalidDirectStart {
+                space,
+                index: cursor,
+                observed,
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn set_start(
         &mut self,
         index: usize,

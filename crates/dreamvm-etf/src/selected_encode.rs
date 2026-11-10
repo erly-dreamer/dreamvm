@@ -363,13 +363,6 @@ impl SelectedEtfSegment {
             Self::Size(len) => *len += source.count(),
         }
     }
-
-    fn resize(&mut self, new_len: usize, byte: u8) {
-        match self {
-            Self::Bytes(bytes) => bytes.resize(new_len, byte),
-            Self::Size(len) => *len = new_len,
-        }
-    }
 }
 
 fn atom_wire_len(atom: &Atom) -> Result<usize, EtfError> {
@@ -441,6 +434,42 @@ fn write_atom_for_minor(
     write_atom(atom, out)
 }
 
+fn write_atom_vec(atom: &Atom, out: &mut Vec<u8>) -> Result<(), EtfError> {
+    let bytes = atom.as_bytes();
+    if let Ok(len) = u8::try_from(bytes.len()) {
+        out.extend_from_slice(&[TAG_SMALL_ATOM_UTF8_EXT, len]);
+    } else {
+        let len = u16::try_from(bytes.len()).map_err(|_| EtfError::UnsupportedTermShape {
+            reason: "atom exceeds the ETF u16 byte width",
+        })?;
+        out.push(TAG_ATOM_UTF8_EXT);
+        out.extend_from_slice(&len.to_be_bytes());
+    }
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn write_atom_for_minor_vec(
+    atom: &Atom,
+    minor_version: SelectedEtfMinorVersion,
+    out: &mut Vec<u8>,
+) -> Result<(), EtfError> {
+    if minor_version == SelectedEtfMinorVersion::V2 {
+        return write_atom_vec(atom, out);
+    }
+    let text = atom.as_str();
+    if text.chars().all(|character| u32::from(character) <= 0xff) {
+        let latin1_len = text.chars().count();
+        if latin1_len <= u8::MAX as usize {
+            out.push(TAG_ATOM_EXT);
+            out.extend_from_slice(&(latin1_len as u16).to_be_bytes());
+            out.extend(text.chars().map(|character| character as u8));
+            return Ok(());
+        }
+    }
+    write_atom_vec(atom, out)
+}
+
 fn format_c_double_e20(value: f64) -> String {
     let rust = format!("{value:.20e}");
     let (mantissa, exponent) = rust
@@ -510,6 +539,7 @@ enum SelectedEtfScalar {
     Binary {
         bit_len: u64,
         next_bit: u64,
+        inline_scalar: bool,
         payload: SelectedEtfSegment,
     },
     String {
@@ -591,15 +621,6 @@ impl SelectedEtfChunkVisitor {
         Ok(SelectedEtfSegment::Bytes(bytes))
     }
 
-    fn admitted_vec(
-        &mut self,
-        capacity: usize,
-        reason: &'static str,
-    ) -> Result<SelectedEtfSegment, EtfError> {
-        self.admit_segment(capacity)?;
-        self.allocate_segment(capacity, reason)
-    }
-
     fn admit_container(&mut self, segment_len: usize) -> Result<(), EtfError> {
         self.admit_segment(segment_len)?;
         self.frames
@@ -641,17 +662,41 @@ impl SelectedEtfChunkVisitor {
     fn scalar_leaf(&mut self, bytes: &[u8]) -> Result<(), EtfError> {
         self.admit_segment(bytes.len())?;
         if !self.size_only {
-            if self.scalar_bytes.len() + bytes.len() > 8192 {
+            if self.scalar_bytes.len() + bytes.len() > 262_144 {
                 self.flush_scalar_bytes()?;
             }
             if self.scalar_bytes.capacity() < self.scalar_bytes.len() + bytes.len() {
                 self.scalar_bytes
-                    .try_reserve(128.max(bytes.len()))
+                    .try_reserve(1024.max(bytes.len()))
                     .map_err(|_| projection("ETF scalar buffer allocation rejected"))?;
             }
             self.scalar_bytes.extend_from_slice(bytes);
         }
         self.total_len += bytes.len();
+        Ok(())
+    }
+
+    fn write_scalar_with(
+        &mut self,
+        len: usize,
+        reason: &'static str,
+        write: impl FnOnce(&mut Vec<u8>) -> Result<(), EtfError>,
+    ) -> Result<(), EtfError> {
+        self.admit_segment(len)?;
+        if !self.size_only {
+            if self.scalar_bytes.len() + len > 262_144 {
+                self.flush_scalar_bytes()?;
+            }
+            if self.scalar_bytes.capacity() < self.scalar_bytes.len() + len {
+                self.scalar_bytes
+                    .try_reserve(1024.max(len))
+                    .map_err(|_| projection(reason))?;
+            }
+            let before = self.scalar_bytes.len();
+            write(&mut self.scalar_bytes)?;
+            debug_assert_eq!(self.scalar_bytes.len() - before, len);
+        }
+        self.total_len += len;
         Ok(())
     }
 
@@ -697,83 +742,81 @@ impl SelectedEtfChunkVisitor {
         }
         if self.minor_version == SelectedEtfMinorVersion::V0 {
             if self.size_only {
-                // Finite f64 in e20 notation fits in at most 28 characters;
-                // the legacy field always occupies its tag plus 31 bytes.
-                let mut out = self.admitted_vec(32, "ETF float allocation rejected")?;
-                out.resize(32, 0);
-                return self.append(out);
+                return self.scalar_leaf(&[0; 32]);
             }
             let formatted = format_c_double_e20(value);
             if formatted.len() > 31 {
                 return Err(projection("legacy FLOAT_EXT field overflowed"));
             }
-            let mut out = self.admitted_vec(32, "ETF float allocation rejected")?;
-            out.push(TAG_FLOAT_EXT);
-            out.extend_from_slice(formatted.as_bytes());
-            out.resize(32, 0);
-            return self.append(out);
+            let mut bytes = [0u8; 32];
+            bytes[0] = TAG_FLOAT_EXT;
+            bytes[1..1 + formatted.len()].copy_from_slice(formatted.as_bytes());
+            return self.scalar_leaf(&bytes);
         }
-        let mut out = self.admitted_vec(9, "ETF float allocation rejected")?;
-        out.push(TAG_NEW_FLOAT_EXT);
-        out.extend_from_slice(&value.to_bits().to_be_bytes());
-        self.append(out)
+        let mut bytes = [0u8; 9];
+        bytes[0] = TAG_NEW_FLOAT_EXT;
+        bytes[1..].copy_from_slice(&value.to_bits().to_be_bytes());
+        self.scalar_leaf(&bytes)
     }
 
     fn atom(&mut self, atom: Atom) -> Result<(), EtfError> {
-        let mut out = self.admitted_vec(
-            atom_wire_len_for_minor(&atom, self.minor_version)?,
-            "ETF atom allocation rejected",
-        )?;
-        write_atom_for_minor(&atom, self.minor_version, &mut out)?;
-        self.append(out)
+        let minor = self.minor_version;
+        let len = atom_wire_len_for_minor(&atom, minor)?;
+        self.write_scalar_with(len, "ETF atom allocation rejected", |out| {
+            write_atom_for_minor_vec(&atom, minor, out)
+        })
     }
 
     fn pid(&mut self, pid: dreamvm_term::Pid) -> Result<(), EtfError> {
         if let Some(domain) = self.local_domain.as_ref() {
             if let Some((id, serial)) = pid.local_parts(domain) {
-                let mut out = self.admitted_vec(14, "ETF local pid allocation rejected")?;
-                out.extend_from_slice(&[TAG_NEW_PID_EXT, TAG_NIL_EXT]);
-                out.extend_from_slice(&id.to_be_bytes());
-                out.extend_from_slice(&serial.to_be_bytes());
-                out.extend_from_slice(&0_u32.to_be_bytes());
-                return self.append(out);
+                let mut bytes = [0u8; 14];
+                bytes[0] = TAG_NEW_PID_EXT;
+                bytes[1] = TAG_NIL_EXT;
+                bytes[2..6].copy_from_slice(&id.to_be_bytes());
+                bytes[6..10].copy_from_slice(&serial.to_be_bytes());
+                return self.scalar_leaf(&bytes);
             }
             if pid.is_internal() {
                 return Err(EtfError::ForeignVmLocalIdentity);
             }
         }
         let pid = pid.to_erly();
+        let minor = self.minor_version;
         let capacity = self.identity_pid_wire_len(&pid)?;
-        let mut out = self.admitted_vec(capacity, "ETF pid allocation rejected")?;
-        out.push(TAG_NEW_PID_EXT);
-        write_atom_for_minor(pid.node(), self.minor_version, &mut out)?;
-        out.extend_from_slice(&pid.id().to_be_bytes());
-        out.extend_from_slice(&pid.serial().to_be_bytes());
-        out.extend_from_slice(&pid.creation().to_be_bytes());
-        self.append(out)
+        self.write_scalar_with(capacity, "ETF pid allocation rejected", |out| {
+            out.push(TAG_NEW_PID_EXT);
+            write_atom_for_minor_vec(pid.node(), minor, out)?;
+            out.extend_from_slice(&pid.id().to_be_bytes());
+            out.extend_from_slice(&pid.serial().to_be_bytes());
+            out.extend_from_slice(&pid.creation().to_be_bytes());
+            Ok(())
+        })
     }
 
     fn port(&mut self, port: dreamvm_term::Port) -> Result<(), EtfError> {
         if let Some(domain) = self.local_domain.as_ref() {
             if let Some(id) = port.local_parts(domain) {
-                let mut out = self.admitted_vec(14, "ETF local port allocation rejected")?;
-                out.extend_from_slice(&[TAG_V4_PORT_EXT, TAG_NIL_EXT]);
-                out.extend_from_slice(&id.to_be_bytes());
-                out.extend_from_slice(&0_u32.to_be_bytes());
-                return self.append(out);
+                let mut bytes = [0u8; 14];
+                bytes[0] = TAG_V4_PORT_EXT;
+                bytes[1] = TAG_NIL_EXT;
+                bytes[2..10].copy_from_slice(&id.to_be_bytes());
+                return self.scalar_leaf(&bytes);
             }
             if port.is_internal() {
                 return Err(EtfError::ForeignVmLocalIdentity);
             }
         }
         let port = port.to_erly();
+        let minor = self.minor_version;
         let capacity = self.identity_port_wire_len(&port)?;
-        let mut out = self.admitted_vec(capacity, "ETF port allocation rejected")?;
-        out.push(TAG_V4_PORT_EXT);
-        write_atom_for_minor(port.node(), self.minor_version, &mut out)?;
-        out.extend_from_slice(&port.id().to_be_bytes());
-        out.extend_from_slice(&port.creation().to_be_bytes());
-        self.append(out)
+        self.write_scalar_with(capacity, "ETF port allocation rejected", |out| {
+            out.push(TAG_V4_PORT_EXT);
+            write_atom_for_minor_vec(port.node(), minor, out)?;
+            out.extend_from_slice(&port.id().to_be_bytes());
+            out.extend_from_slice(&port.creation().to_be_bytes());
+            Ok(())
+        })
     }
 
     fn reference(&mut self, reference: dreamvm_term::Ref) -> Result<(), EtfError> {
@@ -788,16 +831,20 @@ impl SelectedEtfChunkVisitor {
                     u16::try_from(ids.len()).map_err(|_| EtfError::UnsupportedTermShape {
                         reason: "reference id count exceeds the ETF u16 width",
                     })?;
-                let mut out =
-                    self.admitted_vec(capacity, "ETF local reference allocation rejected")?;
-                out.push(TAG_NEWER_REFERENCE_EXT);
-                out.extend_from_slice(&count.to_be_bytes());
-                out.push(TAG_NIL_EXT);
-                out.extend_from_slice(&0_u32.to_be_bytes());
-                for word in ids {
-                    out.extend_from_slice(&word.to_be_bytes());
-                }
-                return self.append(out);
+                return self.write_scalar_with(
+                    capacity,
+                    "ETF local reference allocation rejected",
+                    |out| {
+                        out.push(TAG_NEWER_REFERENCE_EXT);
+                        out.extend_from_slice(&count.to_be_bytes());
+                        out.push(TAG_NIL_EXT);
+                        out.extend_from_slice(&0_u32.to_be_bytes());
+                        for word in ids {
+                            out.extend_from_slice(&word.to_be_bytes());
+                        }
+                        Ok(())
+                    },
+                );
             }
             if reference.is_internal() {
                 return Err(EtfError::ForeignVmLocalIdentity);
@@ -808,16 +855,18 @@ impl SelectedEtfChunkVisitor {
             u16::try_from(reference.ids().len()).map_err(|_| EtfError::UnsupportedTermShape {
                 reason: "reference id count exceeds the ETF u16 width",
             })?;
+        let minor = self.minor_version;
         let capacity = self.identity_ref_wire_len(&reference)?;
-        let mut out = self.admitted_vec(capacity, "ETF reference allocation rejected")?;
-        out.push(TAG_NEWER_REFERENCE_EXT);
-        out.extend_from_slice(&count.to_be_bytes());
-        write_atom_for_minor(reference.node(), self.minor_version, &mut out)?;
-        out.extend_from_slice(&reference.creation().to_be_bytes());
-        for word in reference.ids() {
-            out.extend_from_slice(&word.to_be_bytes());
-        }
-        self.append(out)
+        self.write_scalar_with(capacity, "ETF reference allocation rejected", |out| {
+            out.push(TAG_NEWER_REFERENCE_EXT);
+            out.extend_from_slice(&count.to_be_bytes());
+            write_atom_for_minor_vec(reference.node(), minor, out)?;
+            out.extend_from_slice(&reference.creation().to_be_bytes());
+            for word in reference.ids() {
+                out.extend_from_slice(&word.to_be_bytes());
+            }
+            Ok(())
+        })
     }
 
     fn identity_pid_wire_len(&self, pid: &ErlPid) -> Result<usize, EtfError> {
@@ -1017,19 +1066,21 @@ impl SelectedEtfChunkVisitor {
         bytes[1..5].copy_from_slice(&byte_len.to_be_bytes());
         bytes[5] = tail_bits;
         self.scalar_leaf(&bytes[..header_len])?;
-        self.flush_scalar_bytes()?;
-        // Keep one payload buffer while the producer advances in bounded
-        // chunks. Reserve only the bytes still permitted by the wire budget;
-        // each chunk must pass admission before changing its cursor or count.
         let capacity = (byte_len as usize).min(self.max_len - self.total_len);
+        let inline_scalar = !retained && !self.size_only && (byte_len as usize) <= 4096;
         let payload = if retained {
+            self.flush_scalar_bytes()?;
+            SelectedEtfSegment::Size(0)
+        } else if inline_scalar {
             SelectedEtfSegment::Size(0)
         } else {
+            self.flush_scalar_bytes()?;
             self.allocate_segment(capacity, "ETF binary payload allocation rejected")?
         };
         self.scalar = Some(SelectedEtfScalar::Binary {
             bit_len,
             next_bit: 0,
+            inline_scalar,
             payload,
         });
         Ok(())
@@ -1064,6 +1115,14 @@ impl SelectedEtfChunkVisitor {
             .checked_add(bytes.len())
             .filter(|next| *next <= *byte_len)
             .ok_or_else(|| projection("string chunk exceeded its declared byte count"))?;
+        if bytes.len() <= 4096 {
+            self.scalar_leaf(&bytes)?;
+            let Some(SelectedEtfScalar::String { next_byte, .. }) = self.scalar.as_mut() else {
+                unreachable!("string scalar was retained during segment admission")
+            };
+            *next_byte = next;
+            return Ok(());
+        }
         self.admit_segment(bytes.len())?;
         let Some(SelectedEtfScalar::String { next_byte, .. }) = self.scalar.as_mut() else {
             unreachable!("string scalar was retained during segment admission")
@@ -1092,7 +1151,10 @@ impl SelectedEtfChunkVisitor {
 
     fn binary_chunk(&mut self, bits: u64, width: u8) -> Result<(), EtfError> {
         let Some(SelectedEtfScalar::Binary {
-            bit_len, next_bit, ..
+            bit_len,
+            next_bit,
+            inline_scalar,
+            ..
         }) = self.scalar.as_ref()
         else {
             return Err(projection("binary chunk arrived outside a binary"));
@@ -1105,6 +1167,15 @@ impl SelectedEtfChunkVisitor {
             .filter(|next| *next <= *bit_len)
             .ok_or_else(|| projection("binary chunk exceeded its declared bit count"))?;
         let count = usize::from(width).div_ceil(8);
+        let inline_scalar = *inline_scalar;
+        if inline_scalar {
+            self.scalar_leaf(&bits.to_be_bytes()[..count])?;
+            let Some(SelectedEtfScalar::Binary { next_bit, .. }) = self.scalar.as_mut() else {
+                unreachable!("binary scalar was retained during segment admission")
+            };
+            *next_bit = next;
+            return Ok(());
+        }
         self.admit_segment(count)?;
         let Some(SelectedEtfScalar::Binary {
             next_bit, payload, ..
@@ -1123,6 +1194,7 @@ impl SelectedEtfChunkVisitor {
             bit_len,
             next_bit,
             payload,
+            ..
         }) = self.scalar.take()
         else {
             return Err(projection("binary ended outside a binary"));

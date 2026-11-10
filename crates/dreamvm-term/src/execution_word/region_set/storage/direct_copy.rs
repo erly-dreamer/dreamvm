@@ -306,11 +306,14 @@ enum MessageExpansion {
     },
 }
 
+pub(super) type MessageValuesScratch = smallvec::SmallVec<[PreparedTermBuildValue; 16]>;
+pub(super) type MessageWorkScratch = smallvec::SmallVec<[(ExecutionWord, usize, bool); 16]>;
+
 pub(super) fn push_message_copy_child(
     word: ExecutionWord,
     reuse_literal: bool,
-    values: &mut BuildVec<PreparedTermBuildValue>,
-    work: &mut BuildVec<(ExecutionWord, usize, bool)>,
+    values: &mut MessageValuesScratch,
+    work: &mut MessageWorkScratch,
 ) -> Result<usize, RegionSetTermBuildRejection> {
     reserve_one(values)?;
     reserve_one(work)?;
@@ -326,8 +329,8 @@ fn expand_direct_map(
     start: usize,
     reuse_literal: bool,
     allocator: &OriginAllocator,
-    values: &mut BuildVec<PreparedTermBuildValue>,
-    work: &mut BuildVec<(ExecutionWord, usize, bool)>,
+    values: &mut MessageValuesScratch,
+    work: &mut MessageWorkScratch,
 ) -> Result<Option<TermBuildNode>, RegionSetTermBuildRejection> {
     let invalid = || RegionSetTermBuildRejection::InvalidBuiltTerm;
     let Some(view) = DirectMapAllocationView::at(source, space, start).map_err(|_| invalid())?
@@ -445,8 +448,8 @@ fn expand_message_fun(
     reader: &RegionSetTermReadLoan<'_>,
     word: ExecutionWord,
     allocator: &OriginAllocator,
-    values: &mut BuildVec<PreparedTermBuildValue>,
-    work: &mut BuildVec<(ExecutionWord, usize, bool)>,
+    values: &mut MessageValuesScratch,
+    work: &mut MessageWorkScratch,
     reuse_literal: bool,
     carrier: FunCarrier,
 ) -> Result<Option<TermBuildNode>, RegionSetTermBuildRejection> {
@@ -502,7 +505,7 @@ fn push_message_definition_atom(
     reader: &RegionSetTermReadLoan<'_>,
     definition: ExecutionWord,
     field: usize,
-    values: &mut BuildVec<PreparedTermBuildValue>,
+    values: &mut MessageValuesScratch,
 ) -> Result<usize, RegionSetTermBuildRejection> {
     let invalid = || RegionSetTermBuildRejection::InvalidBuiltTerm;
     let word = reader
@@ -525,8 +528,8 @@ fn expand_message_native_record(
     reader: &RegionSetTermReadLoan<'_>,
     word: ExecutionWord,
     allocator: &OriginAllocator,
-    values: &mut BuildVec<PreparedTermBuildValue>,
-    work: &mut BuildVec<(ExecutionWord, usize, bool)>,
+    values: &mut MessageValuesScratch,
+    work: &mut MessageWorkScratch,
     reuse_literal: bool,
 ) -> Result<Option<TermBuildNode>, RegionSetTermBuildRejection> {
     let invalid = || RegionSetTermBuildRejection::InvalidBuiltTerm;
@@ -612,8 +615,8 @@ fn expand_literal_area_message_node(
     reference: ExternalReference,
     word: ExecutionWord,
     allocator: &OriginAllocator,
-    values: &mut BuildVec<PreparedTermBuildValue>,
-    work: &mut BuildVec<(ExecutionWord, usize, bool)>,
+    values: &mut MessageValuesScratch,
+    work: &mut MessageWorkScratch,
     reuse_literal: bool,
     semantic_shell: &mut Option<usize>,
 ) -> Result<TermBuildNode, RegionSetTermBuildRejection> {
@@ -897,7 +900,7 @@ fn expand_literal_area_message_node(
 
 fn push_message_copy_atom(
     atom: &AtomIndex,
-    values: &mut BuildVec<PreparedTermBuildValue>,
+    values: &mut MessageValuesScratch,
 ) -> Result<usize, RegionSetTermBuildRejection> {
     reserve_one(values)?;
     let index = values.len();
@@ -909,10 +912,35 @@ fn push_message_copy_atom(
 }
 
 // Reserve room for one more element so the following push cannot allocate.
-fn reserve_one<T>(vector: &mut BuildVec<T>) -> Result<(), RegionSetTermBuildRejection> {
-    vector
-        .try_reserve(1)
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)
+#[inline]
+fn reserve_one<A: smallvec::Array>(
+    vector: &mut smallvec::SmallVec<A>,
+) -> Result<(), RegionSetTermBuildRejection> {
+    if vector.len() == vector.capacity() {
+        vector
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    }
+    Ok(())
+}
+
+fn finish_message_slice<T: Copy>(
+    values: &[T],
+    allocator: &OriginAllocator,
+) -> Result<BuildBox<T>, RegionSetTermBuildRejection> {
+    let count = values.len();
+    let mut exact = BuildVec::new_in(allocator.clone());
+    if count == 0 {
+        return Ok(exact.into_boxed_slice());
+    }
+    exact
+        .try_reserve_exact(count)
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    if !has_exact_build_capacity(&exact, count) {
+        return Err(RegionSetTermBuildRejection::Allocation);
+    }
+    exact.extend_from_slice(values);
+    finish_exact_build_box(exact, count).map_err(|_| RegionSetTermBuildRejection::Allocation)
 }
 
 fn finish_message_array<T: Copy>(
@@ -923,17 +951,7 @@ fn finish_message_array<T: Copy>(
         return finish_exact_build_box(values, count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation);
     }
-    // Expansion uses ordinary geometric scratch growth. Seal once through
-    // the original allocator instead of permitting an infallible box shrink.
-    let mut exact = BuildVec::new_in(values.allocator().clone());
-    exact
-        .try_reserve_exact(count)
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    if !has_exact_build_capacity(&exact, count) {
-        return Err(RegionSetTermBuildRejection::Allocation);
-    }
-    exact.extend_from_slice(&values);
-    finish_exact_build_box(exact, count).map_err(|_| RegionSetTermBuildRejection::Allocation)
+    finish_message_slice(&values, values.allocator())
 }
 
 fn unchanged_message_outputs(
@@ -1002,12 +1020,12 @@ fn expand_message_graph(
     }
     let invalid = || RegionSetTermBuildRejection::InvalidBuiltTerm;
     let allocator = capture_allocator();
-    let mut values: BuildVec<PreparedTermBuildValue> = BuildVec::new_in(allocator.clone());
-    let mut nodes: BuildVec<TermBuildNode> = BuildVec::new_in(allocator.clone());
-    let mut placements = BuildVec::new_in(allocator.clone());
-    let mut starts = BuildVec::new_in(allocator.clone());
+    let mut values = MessageValuesScratch::new();
+    let mut nodes: smallvec::SmallVec<[TermBuildNode; 8]> = smallvec::SmallVec::new();
+    let mut placements: smallvec::SmallVec<[TermBuildNodePlacement; 8]> = smallvec::SmallVec::new();
+    let mut starts: smallvec::SmallVec<[PlannedDirectStart; 16]> = smallvec::SmallVec::new();
     let mut outputs = BuildVec::new_in(allocator.clone());
-    let mut work: BuildVec<(ExecutionWord, usize, bool)> = BuildVec::new_in(allocator.clone());
+    let mut work = MessageWorkScratch::new();
     outputs
         .try_reserve_exact(roots.len())
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -1023,10 +1041,12 @@ fn expand_message_graph(
     let mut cold_descriptors = 0usize;
     let mut young_binary_words = 0usize;
     let mut allocation_words = 0usize;
-    let mut copy_words = Vec::new();
-    copy_words
-        .try_reserve_exact(roots.len())
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    let mut copy_words: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::new();
+    if roots.len() > copy_words.capacity() {
+        copy_words
+            .try_reserve_exact(roots.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    }
     copy_words.resize(roots.len(), 0usize);
     let mut signal_shapes = true;
     let mut pending_roots = roots.len();
@@ -1160,7 +1180,10 @@ fn expand_message_graph(
                     );
                     match plan.shape {
                         FragmentObjectShape::Cons => {
-                            let child = |offset: usize, values: &mut BuildVec<_>, work: &mut BuildVec<_>| -> Result<usize, RegionSetTermBuildRejection> {
+                            let child = |offset: usize,
+                                         values: &mut MessageValuesScratch,
+                                         work: &mut MessageWorkScratch|
+                             -> Result<usize, RegionSetTermBuildRejection> {
                             let field = source
                                 .word(space, index + offset)
                                 .map_err(|_| invalid())?
@@ -1514,6 +1537,26 @@ fn expand_message_graph(
         .try_reserve_exact(roots.len())
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
     output_words.resize(roots.len(), ExecutionWord::non_value());
+    let mut exact_nodes = BuildVec::new_in(allocator.clone());
+    if !nodes.is_empty() {
+        exact_nodes
+            .try_reserve_exact(nodes.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        exact_nodes.extend(nodes);
+    }
+    let sealed_copy_words = if signal_shapes {
+        let mut exact = Vec::new();
+        exact
+            .try_reserve_exact(roots.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        exact.extend_from_slice(&copy_words);
+        Some(
+            finish_exact_box(exact, roots.len())
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+        )
+    } else {
+        None
+    };
     Ok(MessageExpansion::Ready {
         plan: PreparedGraphTermBuild {
             cohort_outputs: Some(PreparedTermBuildCohortOutputScratch {
@@ -1521,11 +1564,11 @@ fn expand_message_graph(
                     .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
                 words: Some(output_words.into_boxed_slice()),
             }),
-            values: finish_message_array(values)?,
-            nodes,
+            values: finish_message_slice(&values, &allocator)?,
+            nodes: exact_nodes,
             root,
-            node_placements: finish_message_array(placements)?,
-            direct_starts: finish_message_array(starts)?,
+            node_placements: finish_message_slice(&placements, &allocator)?,
+            direct_starts: finish_message_slice(&starts, &allocator)?,
             direct_words,
             allocation_words,
             cold_descriptors,
@@ -1533,14 +1576,7 @@ fn expand_message_graph(
             message_purpose: TermBuildMessagePurpose::Ordinary,
             active_writable_alias: None,
         },
-        copy_words: if signal_shapes {
-            Some(
-                finish_exact_box(copy_words, roots.len())
-                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
-            )
-        } else {
-            None
-        },
+        copy_words: sealed_copy_words,
     })
 }
 

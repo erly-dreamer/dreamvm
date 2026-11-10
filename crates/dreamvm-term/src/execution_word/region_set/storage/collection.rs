@@ -4538,17 +4538,33 @@ fn direct_object_heap_words_with_purpose(
     end: usize,
     young_only: bool,
 ) -> Result<usize, B5RelocationRejection> {
-    if let Some(map) = DirectMapAllocationView::at(source, space, index)? {
-        return usize::try_from(map.semantic_words())
-            .map_err(|_| B5RelocationRejection::TraversalBoundExceeded);
+    let metadata = source.start_metadata(space, index)?;
+    if metadata.shape == DirectStartShape::Cons {
+        if !metadata.private_map_allocation {
+            return Ok(end - index);
+        }
+        if let Some(map) = DirectMapAllocationView::at(source, space, index)? {
+            return usize::try_from(map.semantic_words())
+                .map_err(|_| B5RelocationRejection::TraversalBoundExceeded);
+        }
+        return Ok(end - index);
     }
     let mut words = end - index;
-    if source.start(space, index)? == DirectStartShape::Boxed {
+    if metadata.shape == DirectStartShape::Boxed {
         let header = match source.word(space, index)?.decode_control() {
             Ok(ObjectStorageControl::Header(header)) => header,
             _ => return Err(B5RelocationRejection::CandidateReachabilityMismatch),
         };
-        if matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) {
+        let kind = header.kind();
+        if metadata.private_map_allocation
+            || matches!(kind, ObjectKind::FlatMap | ObjectKind::HamtMap)
+        {
+            if let Some(map) = DirectMapAllocationView::at(source, space, index)? {
+                return usize::try_from(map.semantic_words())
+                    .map_err(|_| B5RelocationRejection::TraversalBoundExceeded);
+            }
+        }
+        if matches!(kind, ObjectKind::Binary | ObjectKind::BitBinary) {
             source.validate_collection_binary_window(space, index, header, young_only)?;
             let mode = source.word(space, index + 1)?.raw();
             if mode == BINARY_WINDOW_MATCH_BACKING {
@@ -6858,23 +6874,18 @@ pub(super) fn direct_object_end(
     index: usize,
 ) -> Result<usize, B5RelocationRejection> {
     let live_len = direct_live_len(source, space);
-    match source.start(space, index)? {
+    let direct = source.core.direct(space);
+    match direct.start(index)?.shape {
         DirectStartShape::Cons => {
             let end = index
                 .checked_add(2)
                 .filter(|end| *end <= live_len)
                 .ok_or(B5RelocationRejection::DirectObjectOutsideLiveExtent { space, index })?;
-            if source.start(space, index + 1)? != DirectStartShape::Interior {
-                return Err(B5RelocationRejection::InvalidDirectStart {
-                    space,
-                    index: index + 1,
-                    observed: source.start(space, index + 1)?,
-                });
-            }
+            direct.validate_interior_range(space, index + 1, end)?;
             Ok(end)
         }
         DirectStartShape::Boxed => {
-            let header = match source.word(space, index)?.decode_control() {
+            let header = match direct.word(index)?.decode_control() {
                 Ok(ObjectStorageControl::Header(header)) => header,
                 Err(error) => {
                     return Err(B5RelocationRejection::InvalidObjectStorage {
@@ -6900,16 +6911,7 @@ pub(super) fn direct_object_end(
                     })?,
             )
             .map_err(|_| B5RelocationRejection::DirectObjectOutsideLiveExtent { space, index })?;
-            for interior in index + 1..end {
-                let observed = source.start(space, interior)?;
-                if observed != DirectStartShape::Interior {
-                    return Err(B5RelocationRejection::InvalidDirectStart {
-                        space,
-                        index: interior,
-                        observed,
-                    });
-                }
-            }
+            direct.validate_interior_range(space, index + 1, end)?;
             Ok(end)
         }
         observed @ (DirectStartShape::Vacant | DirectStartShape::Interior) => {
