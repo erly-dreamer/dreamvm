@@ -194,11 +194,11 @@ pub use persistent_term_store::{
     ResidentPersistentTermSnapshotStep, ResidentPersistentTermStoreVersion,
 };
 pub use region_set::{
-    BuiltTerm, CanonicalMapBuildBudget, ModuleLiteralTermBuildPreparationRejection,
-    OwnedBinaryBytes, OwnedBitstringBytes, OwnedTermTermBuildPreparationRejection,
-    PreparedDirectHamtInsertRoute, PreparedDirectHamtPointCandidates,
-    PreparedDirectHamtPointTerminal, PreparedGetMapElementsSelectionBatch,
-    PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
+    ActivatedInlineMapQuery, ActivatedInlineMapValue, BuiltTerm, CanonicalMapBuildBudget,
+    ModuleLiteralTermBuildPreparationRejection, OwnedBinaryBytes, OwnedBitstringBytes,
+    OwnedTermTermBuildPreparationRejection, PreparedDirectHamtInsertRoute,
+    PreparedDirectHamtPointCandidates, PreparedDirectHamtPointTerminal,
+    PreparedGetMapElementsSelectionBatch, PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
     PreparedGetMapElementsSelectionBatchOwnerTransferStorage,
     PreparedGetMapElementsSelectionBatchTransfer, PreparedLexicalSemanticOperandRef,
     PreparedLexicalSemanticPurpose, PreparedLexicalSemanticResult,

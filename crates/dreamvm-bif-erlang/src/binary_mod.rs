@@ -644,31 +644,11 @@ impl SplitContinuation {
         self.trim_trailing = self.options.trim && !self.options.trim_all;
     }
 
-    fn prepend_part(
-        &mut self,
-        context: &mut YieldingResumeContext<'_>,
-        start: usize,
-        len: usize,
-    ) -> Result<(), YieldingResumeFailure> {
-        if len == 0 && (self.options.trim_all || self.trim_trailing) {
-            return Ok(());
-        }
-        context.prepend_binary_part(
-            self.subject,
-            self.result,
-            u64::try_from(start).map_err(|_| YieldingResumeFailure::Projection)?,
-            u64::try_from(len).map_err(|_| YieldingResumeFailure::Projection)?,
-        )?;
-        self.trim_trailing = false;
-        Ok(())
-    }
-
     fn build_slice(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        // Each installed part joins the complete resident root inventory.
-        // Keep the count small until a purpose-bound batch owner is needed.
+        // Install up to 64 parts in one atomic list-extension transaction per slice.
         const PARTS_PER_BUILD_SLICE: usize = 64;
         if self.found.is_empty() {
             if !self.prefix_done {
@@ -688,20 +668,50 @@ impl SplitContinuation {
             return Ok(YieldingBifStep::Complete { reductions: 1 });
         }
 
+        let mut ranges = [(0_u64, 0_u64); PARTS_PER_BUILD_SLICE];
+        let mut range_count = 0_usize;
         let mut processed = 0_usize;
-        while self.remaining > 0 && processed < PARTS_PER_BUILD_SLICE {
-            let (position, length) = self.found[self.remaining - 1];
+        let mut next_remaining = self.remaining;
+        let mut next_end = self.end;
+        let mut next_trim_trailing = self.trim_trailing;
+        let mut next_prefix_done = self.prefix_done;
+
+        while next_remaining > 0 && processed < PARTS_PER_BUILD_SLICE {
+            let (position, length) = self.found[next_remaining - 1];
             let start = position + length;
-            self.prepend_part(context, start, self.end - start)?;
-            self.end = position;
-            self.remaining -= 1;
+            let len = next_end - start;
+            if !(len == 0 && (self.options.trim_all || next_trim_trailing)) {
+                ranges[range_count] = (
+                    u64::try_from(start).map_err(|_| YieldingResumeFailure::Projection)?,
+                    u64::try_from(len).map_err(|_| YieldingResumeFailure::Projection)?,
+                );
+                range_count += 1;
+                next_trim_trailing = false;
+            }
+            next_end = position;
+            next_remaining -= 1;
             processed += 1;
         }
-        if self.remaining == 0 && !self.prefix_done && processed < PARTS_PER_BUILD_SLICE {
-            self.prepend_part(context, 0, self.end)?;
-            self.prefix_done = true;
+        if next_remaining == 0 && !next_prefix_done && processed < PARTS_PER_BUILD_SLICE {
+            let len = next_end;
+            if !(len == 0 && (self.options.trim_all || next_trim_trailing)) {
+                ranges[range_count] = (
+                    0,
+                    u64::try_from(len).map_err(|_| YieldingResumeFailure::Projection)?,
+                );
+                range_count += 1;
+                next_trim_trailing = false;
+            }
+            next_prefix_done = true;
             processed += 1;
         }
+        if range_count > 0 {
+            context.prepend_binary_parts(self.subject, self.result, &ranges[..range_count])?;
+        }
+        self.remaining = next_remaining;
+        self.end = next_end;
+        self.trim_trailing = next_trim_trailing;
+        self.prefix_done = next_prefix_done;
         // OTP bills the parts it conses at one reduction per build slice.
         let reductions = u32::from(processed > 0);
         if self.prefix_done {

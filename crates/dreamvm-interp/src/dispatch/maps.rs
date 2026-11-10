@@ -3,6 +3,7 @@
 use crate::resident::lexical::resolve_lexical_semantic_operand;
 use crate::*;
 use dreamvm_term::{
+    ActivatedInlineMapQuery, ActivatedInlineMapValue,
     RegionSetInlineMapKey as ResidentInlineMapKey,
     RegionSetInlineMapQuery as ResidentInlineMapQuery,
 };
@@ -73,38 +74,88 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         map: &Operand,
         key: &Operand,
     ) -> Result<Option<ResidentInlineMapQuery>, InterpError> {
-        let Some(map) = resident_lexical_word(map, &*self.process)? else {
+        let Some(ctx) = self.proc_ctx.as_deref() else {
             return Ok(None);
         };
-        let Some(terms) = self.proc_ctx.as_deref().and_then(|ctx| ctx.term_context) else {
+        let Some(terms) = ctx.term_context else {
             return Ok(None);
         };
-        let key = resolve_lexical_semantic_operand(
-            key,
-            &*self.process,
-            self.cur_module.activated_module(),
-        )?;
-        Ok(terms.with_term_read_loan(|loan| match &key {
-            LexicalSemanticOperand::Resident(key) => loan
-                .with_term_ref_pair(map, *key, |map, key| {
-                    map.exact_map_query_bounded(ResidentInlineMapKey::Resident(&key))
-                })
-                .ok(),
-            LexicalSemanticOperand::Activated(literal) => loan
-                .with_term_ref(map, |map| {
-                    literal
-                        .with_term_ref(|literal| {
-                            map.exact_map_query_bounded(ResidentInlineMapKey::Activated(&literal))
+        let activated_module = self.cur_module.activated_module();
+        let map = resolve_lexical_semantic_operand(map, &*self.process, activated_module)?;
+        let key = resolve_lexical_semantic_operand(key, &*self.process, activated_module)?;
+        Ok(match &map {
+            LexicalSemanticOperand::Resident(map) => terms.with_term_read_loan(|loan| match &key {
+                LexicalSemanticOperand::Resident(key) => loan
+                    .with_term_ref_pair(*map, *key, |map, key| {
+                        map.exact_map_query_bounded(ResidentInlineMapKey::Resident(&key))
+                    })
+                    .ok(),
+                LexicalSemanticOperand::Activated(literal) => loan
+                    .with_term_ref(*map, |map| {
+                        literal
+                            .with_term_ref(|literal| {
+                                map.exact_map_query_bounded(ResidentInlineMapKey::Activated(
+                                    &literal,
+                                ))
+                            })
+                            .ok()
+                    })
+                    .ok()
+                    .flatten(),
+            }),
+            LexicalSemanticOperand::Activated(map_literal) => {
+                let project_value = |query: ActivatedInlineMapQuery<'_>| match query {
+                    ActivatedInlineMapQuery::Absent => ResidentInlineMapQuery::Absent,
+                    ActivatedInlineMapQuery::Undecided => ResidentInlineMapQuery::Undecided,
+                    ActivatedInlineMapQuery::Present(value) => {
+                        let word = match value {
+                            ActivatedInlineMapValue::Small(v) => terms.small_word(v).ok(),
+                            ActivatedInlineMapValue::Nil => Some(self.process.nil_word),
+                            ActivatedInlineMapValue::Atom(name) => ctx
+                                .atom_table
+                                .existing(name)
+                                .and_then(|idx| terms.atom_word(&idx).ok()),
+                            ActivatedInlineMapValue::Compound => None,
+                        };
+                        ResidentInlineMapQuery::Present(word)
+                    }
+                };
+                match &key {
+                    LexicalSemanticOperand::Resident(key) => terms.with_term_read_loan(|loan| {
+                        loan.with_term_ref(*key, |key| {
+                            map_literal
+                                .with_term_ref(|map| {
+                                    project_value(map.exact_map_query_bounded(
+                                        ResidentInlineMapKey::Resident(&key),
+                                    ))
+                                })
+                                .ok()
                         })
                         .ok()
-                })
-                .ok()
-                .flatten(),
-        }))
+                        .flatten()
+                    }),
+                    LexicalSemanticOperand::Activated(key_literal) => map_literal
+                        .with_term_ref(|map| {
+                            key_literal
+                                .with_term_ref(|key| {
+                                    project_value(map.exact_map_query_bounded(
+                                        ResidentInlineMapKey::Activated(&key),
+                                    ))
+                                })
+                                .ok()
+                        })
+                        .ok()
+                        .flatten(),
+                }
+            }
+        })
     }
 
     fn inline_bool_word(&self, value: bool) -> Option<ProcessWord> {
         let ctx = self.proc_ctx.as_deref()?;
+        if let Some(atom) = ctx.atom_table.existing_bool(value) {
+            return ctx.term_context?.atom_word(atom).ok();
+        }
         let atom = ctx
             .atom_table
             .existing(if value { "true" } else { "false" })?;

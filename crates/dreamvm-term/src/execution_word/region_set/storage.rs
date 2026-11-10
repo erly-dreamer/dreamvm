@@ -79,7 +79,10 @@ pub use etf_read::{
 };
 mod inline_exact;
 mod persistent_literal_copy;
-pub use inline_exact::{RegionSetInlineMapKey, RegionSetInlineMapQuery};
+pub use inline_exact::{
+    ActivatedInlineMapQuery, ActivatedInlineMapValue, RegionSetInlineMapKey,
+    RegionSetInlineMapQuery,
+};
 mod map_allocation;
 use map_allocation::{
     DirectHamtBuildEntry, DirectHamtLeafCheckpoint, DirectHamtNodeRef, DirectHamtPairCursor,

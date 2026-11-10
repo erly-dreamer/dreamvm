@@ -2509,6 +2509,54 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         )
     }
 
+    fn prepend_binary_parts(
+        &mut self,
+        subject: dreamvm_error::YieldingRootId,
+        parts: dreamvm_error::YieldingRootId,
+        ranges: &[(u64, u64)],
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        let mut resolved = Vec::new();
+        resolved
+            .try_reserve_exact(ranges.len())
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+        for &(byte_start, byte_len) in ranges {
+            let Some(pair) = self.task.interp.resident_yielding_binary_part_source(
+                self.heap_scope,
+                subject,
+                byte_start,
+                byte_len,
+            )?
+            else {
+                return Err(dreamvm_error::YieldingResumeFailure::Projection);
+            };
+            resolved.push(pair);
+        }
+        let plan = PreparedTermBuildPlan::build(2, move |builder, roots| {
+            let mut list = builder.existing(
+                roots
+                    .last()
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let source_root = roots
+                .first()
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            for (source, part) in &resolved {
+                let head = builder.binary_match_value_from_root(source_root, source, part)?;
+                list = builder.cons(head, list)?;
+            }
+            builder.select_result(list)
+        })
+        .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
+        self.install_term_plan(
+            plan,
+            &[subject, parts],
+            dreamvm_error::YieldingBuildTarget::Retained(parts),
+        )
+    }
+
     fn copy_binary_window(
         &mut self,
         root: dreamvm_error::YieldingRootId,

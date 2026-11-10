@@ -45,7 +45,7 @@ impl OtpMapHashPath {
         depth: 0,
     };
 
-    fn child(self, index: usize) -> Result<Self, PersistentMapRejection> {
+    pub(super) fn child(self, index: usize) -> Result<Self, PersistentMapRejection> {
         if index >= 16 || self.depth >= 16 {
             return Err(PersistentMapRejection::InvalidHamtInvariant {
                 message: "OTP hash child path exceeds a 64-bit HAMT",
@@ -341,7 +341,10 @@ impl<Task> OtpTaskBuffer<Task> for Vec<Task> {
     }
 }
 
-impl<Task> OtpTaskBuffer<Task> for SmallVec<[Task; 64]> {
+impl<Task, const N: usize> OtpTaskBuffer<Task> for SmallVec<[Task; N]>
+where
+    [Task; N]: smallvec::Array<Item = Task>,
+{
     fn len(&self) -> usize {
         SmallVec::len(self)
     }
@@ -414,7 +417,10 @@ impl<Object: Eq + Hash, S: core::hash::BuildHasher> OtpVisitBuffer<Object>
     }
 }
 
-impl<Object: Eq> OtpVisitBuffer<Object> for SmallVec<[(Object, OtpHashVisit); 64]> {
+impl<Object: Eq, const N: usize> OtpVisitBuffer<Object> for SmallVec<[(Object, OtpHashVisit); N]>
+where
+    [(Object, OtpHashVisit); N]: smallvec::Array<Item = (Object, OtpHashVisit)>,
+{
     fn len(&self) -> usize {
         SmallVec::len(self)
     }

@@ -77,6 +77,215 @@ impl<'key> ImmediateKey<'key> {
     }
 }
 
+/// Immediate scalar or compound marker returned by a bounded activated-literal map query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ActivatedInlineMapValue<'map> {
+    Small(i64),
+    Nil,
+    Atom(&'map str),
+    Compound,
+}
+
+/// The decision of one bounded activated-literal map query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ActivatedInlineMapQuery<'map> {
+    Present(ActivatedInlineMapValue<'map>),
+    Absent,
+    Undecided,
+}
+
+impl<'map> ActivatedModuleLiteralTermRef<'map> {
+    /// Decide whether this activated literal map holds `key`, and project an
+    /// immediate value when present, without allocating or yielding.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn exact_map_query_bounded(
+        &self,
+        key: RegionSetInlineMapKey<'_, '_>,
+    ) -> ActivatedInlineMapQuery<'_> {
+        match key {
+            RegionSetInlineMapKey::Resident(key) => key
+                .semantic_source()
+                .and_then(|key| self.activated_map_query_bounded(&key)),
+            RegionSetInlineMapKey::Activated(key) => self.activated_map_query_bounded(key),
+        }
+        .unwrap_or(ActivatedInlineMapQuery::Undecided)
+    }
+
+    fn classify_inline_value<'a>(
+        value: SemanticValue<'a, PreparedSemanticObject>,
+    ) -> ActivatedInlineMapValue<'a> {
+        match value {
+            SemanticValue::Scalar(SemanticScalar::Small(small)) => {
+                ActivatedInlineMapValue::Small(small.value())
+            }
+            SemanticValue::Scalar(SemanticScalar::Nil) => ActivatedInlineMapValue::Nil,
+            SemanticValue::Scalar(SemanticScalar::Atom(name)) => {
+                ActivatedInlineMapValue::Atom(name)
+            }
+            _ => ActivatedInlineMapValue::Compound,
+        }
+    }
+
+    fn activated_map_query_bounded<'a, Key>(
+        &'a self,
+        key: &Key,
+    ) -> Result<ActivatedInlineMapQuery<'a>, PersistentMapRejection>
+    where
+        Key: ExactMapKeySemanticSource,
+    {
+        let mut work = InlineWork::without_nested_maps(INLINE_EXACT_WORK);
+        let SemanticValue::Object(map_object) = self.root_value()? else {
+            return Ok(ActivatedInlineMapQuery::Undecided);
+        };
+        let SemanticObjectHeader::Map { pair_count, .. } = self.object_header(map_object)? else {
+            return Ok(ActivatedInlineMapQuery::Undecided);
+        };
+        if let Some(root_node) = self.map_hash_node(map_object)? {
+            let key_root = key.root_value()?;
+            let Some(hash) = semantic_hash_bounded(key, key_root, &mut work)? else {
+                return Ok(ActivatedInlineMapQuery::Undecided);
+            };
+            let mut node = root_node;
+            let mut path = crate::execution_word::otp_internal_hash::OtpMapHashPath::ROOT;
+            let mut depth = 0_usize;
+            loop {
+                if let Some(bitmap) = node.physical_bitmap() {
+                    if depth >= 16 || !work.charge(1) {
+                        return Ok(ActivatedInlineMapQuery::Undecided);
+                    }
+                    let route = ((hash >> (depth as u32 * 4)) & 0xf) as usize;
+                    let bit = 1_u16 << route;
+                    if bitmap & bit == 0 {
+                        return Ok(ActivatedInlineMapQuery::Absent);
+                    }
+                    let index = (bitmap & bit.wrapping_sub(1)).count_ones() as usize;
+                    match node.child(index) {
+                        Some(crate::otp_hamt::OtpHamtHashChild::Node(child)) => {
+                            path = path.child(index)?;
+                            node = child;
+                            depth += 1;
+                        }
+                        Some(crate::otp_hamt::OtpHamtHashChild::Entry(_)) => {
+                            if !work.charge(1) {
+                                return Ok(ActivatedInlineMapQuery::Undecided);
+                            }
+                            let stored = self.map_hash_entry_at(
+                                map_object,
+                                path,
+                                index,
+                                crate::execution_word::otp_internal_hash::OtpHashEntryRole::Key,
+                            )?;
+                            return match semantic_values_equal_bounded(
+                                self,
+                                stored,
+                                key,
+                                key.root_value()?,
+                                SemanticEquality::Exact,
+                                &mut work,
+                            )? {
+                                None => Ok(ActivatedInlineMapQuery::Undecided),
+                                Some(false) => Ok(ActivatedInlineMapQuery::Absent),
+                                Some(true) => {
+                                    let value = self.map_hash_entry_at(
+                                        map_object,
+                                        path,
+                                        index,
+                                        crate::execution_word::otp_internal_hash::OtpHashEntryRole::Value,
+                                    )?;
+                                    Ok(ActivatedInlineMapQuery::Present(
+                                        Self::classify_inline_value(value),
+                                    ))
+                                }
+                            };
+                        }
+                        None => return Ok(ActivatedInlineMapQuery::Undecided),
+                    }
+                } else {
+                    let count = node.child_count();
+                    for index in 0..count {
+                        if !work.charge(1) {
+                            return Ok(ActivatedInlineMapQuery::Undecided);
+                        }
+                        let stored = self.map_hash_entry_at(
+                            map_object,
+                            path,
+                            index,
+                            crate::execution_word::otp_internal_hash::OtpHashEntryRole::Key,
+                        )?;
+                        match semantic_values_equal_bounded(
+                            self,
+                            stored,
+                            key,
+                            key.root_value()?,
+                            SemanticEquality::Exact,
+                            &mut work,
+                        )? {
+                            None => return Ok(ActivatedInlineMapQuery::Undecided),
+                            Some(false) => {}
+                            Some(true) => {
+                                let value = self.map_hash_entry_at(
+                                    map_object,
+                                    path,
+                                    index,
+                                    crate::execution_word::otp_internal_hash::OtpHashEntryRole::Value,
+                                )?;
+                                return Ok(ActivatedInlineMapQuery::Present(
+                                    Self::classify_inline_value(value),
+                                ));
+                            }
+                        }
+                    }
+                    return Ok(ActivatedInlineMapQuery::Absent);
+                }
+            }
+        }
+        if pair_count > INLINE_EXACT_WORK {
+            return Ok(ActivatedInlineMapQuery::Undecided);
+        }
+        let immediate = ImmediateKey::of(&key.root_value()?);
+        for pair in 0..pair_count {
+            if !work.charge(1) {
+                return Ok(ActivatedInlineMapQuery::Undecided);
+            }
+            let stored = self.object_field_value(map_object, pair)?;
+            let equal = match (&immediate, &stored) {
+                (Some(ImmediateKey::Small(k)), SemanticValue::Scalar(SemanticScalar::Small(s))) => {
+                    *k == s.value()
+                }
+                (Some(ImmediateKey::Nil), SemanticValue::Scalar(SemanticScalar::Nil)) => true,
+                (Some(ImmediateKey::Atom(k)), SemanticValue::Scalar(SemanticScalar::Atom(s))) => {
+                    *k == *s
+                }
+                (Some(_), _) => false,
+                (None, _) => match semantic_values_equal_bounded(
+                    self,
+                    stored,
+                    key,
+                    key.root_value()?,
+                    SemanticEquality::Exact,
+                    &mut work,
+                )? {
+                    Some(equal) => equal,
+                    None => return Ok(ActivatedInlineMapQuery::Undecided),
+                },
+            };
+            if equal {
+                let value_index = pair_count
+                    .checked_add(pair)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                let value = self.object_field_value(map_object, value_index)?;
+                return Ok(ActivatedInlineMapQuery::Present(
+                    Self::classify_inline_value(value),
+                ));
+            }
+        }
+        Ok(ActivatedInlineMapQuery::Absent)
+    }
+}
+
 impl RegionSetTermRef<'_> {
     /// Decide whether this map holds `key`, and where its value is, without
     /// yielding.
@@ -116,79 +325,104 @@ impl RegionSetTermRef<'_> {
             live: self.semantic_source()?,
         };
         let mut work = InlineWork::without_nested_maps(INLINE_EXACT_WORK);
-        let map_value = socket.live.word_value(self.word)?;
-        if let SemanticValue::Object(LiveSemanticObject::Resident(object)) = map_value {
-            let kind = match object {
-                LiveResidentSemanticObject::Direct { space, start } => {
-                    let Some(view) = DirectMapAllocationView::at(&socket.live.source, space, start)
-                        .map_err(map_direct_hamt_semantic_rejection)?
-                    else {
-                        return Ok(RegionSetInlineMapQuery::Undecided);
-                    };
-                    if view.is_private() {
-                        return Err(PersistentMapRejection::InvalidFragmentProjection);
-                    }
-                    view.kind()
-                }
-                LiveResidentSemanticObject::LiteralArea {
-                    reference,
-                    generation,
-                } => {
-                    let location = RelocationWordLocation::Root(reference.word_offset() as usize);
-                    let (slot, _) = socket
-                        .live
-                        .source
-                        .literal_area_binding(reference, location)
-                        .map_err(map_direct_hamt_semantic_rejection)?;
-                    if slot.generation != generation {
-                        return Err(PersistentMapRejection::InvalidFragmentProjection);
-                    }
-                    let Some(kind) = LiteralAreaMapAllocationView::public_value_kind(
-                        &socket.live.source,
-                        reference,
-                        location,
-                    )
-                    .map_err(map_direct_hamt_semantic_rejection)?
-                    else {
-                        return Ok(RegionSetInlineMapQuery::Undecided);
-                    };
-                    kind
-                }
-                LiveResidentSemanticObject::Descriptor(_) => {
-                    // The retained descriptor path below handles the
-                    // Store-backed Flat and HAMT representations.
-                    DirectMapAllocationKind::Leaf
-                }
-            };
-            match kind {
-                DirectMapAllocationKind::FlatMap { pair_count } => {
-                    return self.resident_flat_map_query_bounded(
-                        &socket, object, pair_count, key, &mut work,
-                    );
-                }
-                DirectMapAllocationKind::HamtHead { .. } => {
-                    return self.resident_hamt_map_query_bounded(&socket, object, key, &mut work);
-                }
-                DirectMapAllocationKind::Bitmap { .. }
-                | DirectMapAllocationKind::Leaf
-                | DirectMapAllocationKind::Collision { .. } => {}
-            }
-        }
-        let DecodedExecutionWord::External(reference) = self
+        let decoded = self
             .word
             .decode()
-            .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
-        else {
-            return Ok(RegionSetInlineMapQuery::Undecided);
-        };
-        let qualified = LiveRegionSemanticSource::qualified_descriptor(
-            self.owner,
-            &socket.live.source,
-            reference,
-        )?;
-        match qualified.kind {
-            DescriptorRecordKind::ResidentFlatMap => {
-                self.flat_map_query_bounded(&socket, qualified, key, &mut work)
+            .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?;
+        match decoded {
+            DecodedExecutionWord::Direct(reference) => {
+                if reference.kind() != DirectKind::Boxed {
+                    return Ok(RegionSetInlineMapQuery::Undecided);
+                }
+                let (space, start, kind) = socket
+                    .live
+                    .source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                if kind != DirectKind::Boxed {
+                    return Ok(RegionSetInlineMapQuery::Undecided);
+                }
+                let Some(view) = DirectMapAllocationView::at(&socket.live.source, space, start)
+                    .map_err(map_direct_hamt_semantic_rejection)?
+                else {
+                    return Ok(RegionSetInlineMapQuery::Undecided);
+                };
+                if view.is_private() {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                let object = LiveResidentSemanticObject::Direct { space, start };
+                return match view.kind() {
+                    DirectMapAllocationKind::FlatMap { pair_count } => self
+                        .resident_flat_map_query_bounded(
+                            &socket, object, pair_count, key, &mut work,
+                        ),
+                    DirectMapAllocationKind::HamtHead { .. } => {
+                        self.resident_hamt_map_query_bounded(&socket, object, key, &mut work)
+                    }
+                    DirectMapAllocationKind::Bitmap { .. }
+                    | DirectMapAllocationKind::Leaf
+                    | DirectMapAllocationKind::Collision { .. } => {
+                        Ok(RegionSetInlineMapQuery::Undecided)
+                    }
+                };
+            }
+            DecodedExecutionWord::External(reference) => {
+                let location = RelocationWordLocation::Root(reference.word_offset() as usize);
+                if reference.kind() == ExternalKind::Boxed
+                    && let Ok((slot, area)) =
+                        socket.live.source.literal_area_binding(reference, location)
+                {
+                    let Some(root) = area.resolve_external_root(reference) else {
+                        return Err(PersistentMapRejection::InvalidFragmentProjection);
+                    };
+                    if area
+                        .fragment_storage()
+                        .is_private_map_allocation(root)
+                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                    {
+                        return Err(PersistentMapRejection::InvalidFragmentProjection);
+                    }
+                    match root.shape() {
+                        FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap => {
+                            let Some(kind) = LiteralAreaMapAllocationView::public_value_kind(
+                                &socket.live.source,
+                                reference,
+                                location,
+                            )
+                            .map_err(map_direct_hamt_semantic_rejection)?
+                            else {
+                                return Ok(RegionSetInlineMapQuery::Undecided);
+                            };
+                            let object = LiveResidentSemanticObject::LiteralArea {
+                                reference,
+                                generation: slot.generation,
+                            };
+                            return match kind {
+                                DirectMapAllocationKind::FlatMap { pair_count } => self
+                                    .resident_flat_map_query_bounded(
+                                        &socket, object, pair_count, key, &mut work,
+                                    ),
+                                DirectMapAllocationKind::HamtHead { .. } => self
+                                    .resident_hamt_map_query_bounded(
+                                        &socket, object, key, &mut work,
+                                    ),
+                                _ => Ok(RegionSetInlineMapQuery::Undecided),
+                            };
+                        }
+                        _ => return Ok(RegionSetInlineMapQuery::Undecided),
+                    }
+                }
+                let qualified = LiveRegionSemanticSource::qualified_descriptor(
+                    self.owner,
+                    &socket.live.source,
+                    reference,
+                )?;
+                return match qualified.kind {
+                    DescriptorRecordKind::ResidentFlatMap => {
+                        self.flat_map_query_bounded(&socket, qualified, key, &mut work)
+                    }
+                    _ => Ok(RegionSetInlineMapQuery::Undecided),
+                };
             }
             _ => Ok(RegionSetInlineMapQuery::Undecided),
         }
@@ -205,29 +439,161 @@ impl RegionSetTermRef<'_> {
     where
         Key: ExactMapKeySemanticSource,
     {
+        enum FlatMapBacking<'a> {
+            Direct {
+                space: DirectSpace,
+                start: usize,
+            },
+            Literal {
+                view: LiteralAreaObjectView<'a>,
+                location: RelocationWordLocation,
+            },
+        }
+
+        enum FlatMapKeys<'a> {
+            Direct {
+                space: DirectSpace,
+                start: usize,
+            },
+            Literal {
+                view: LiteralAreaObjectView<'a>,
+                location: RelocationWordLocation,
+            },
+        }
+
+        if pair_count == 0 {
+            return Ok(RegionSetInlineMapQuery::Absent);
+        }
+        let (map_backing, key_tuple) = match object {
+            LiveResidentSemanticObject::Direct { space, start } => {
+                let key_tuple = socket
+                    .live
+                    .source
+                    .word(space, start + 2)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                    .decode_execution()
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?;
+                (FlatMapBacking::Direct { space, start }, key_tuple)
+            }
+            LiveResidentSemanticObject::LiteralArea {
+                reference,
+                generation,
+            } => {
+                let location = RelocationWordLocation::Root(reference.word_offset() as usize);
+                let view = LiteralAreaObjectView::at(&socket.live.source, reference, location)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                if view.generation() != generation
+                    || view.shape() != FragmentObjectShape::FlatMap
+                    || view.physical_words() != 3 + pair_count
+                {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                let key_tuple = view
+                    .execution_value(view.words()[2], location)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                (FlatMapBacking::Literal { view, location }, key_tuple)
+            }
+            LiveResidentSemanticObject::Descriptor(_) => {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            }
+        };
+
+        let keys = match key_tuple
+            .decode()
+            .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
+        {
+            DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Boxed => {
+                let (space, start, kind) = socket
+                    .live
+                    .source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                if kind != DirectKind::Boxed {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                let ObjectStorageControl::Header(header) = socket
+                    .live
+                    .source
+                    .word(space, start)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                    .decode_control()
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                else {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                };
+                if header.kind() != ObjectKind::Tuple
+                    || usize::try_from(header.payload_words()).ok() != Some(pair_count)
+                {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                FlatMapKeys::Direct { space, start }
+            }
+            DecodedExecutionWord::External(reference)
+                if reference.kind() == ExternalKind::Boxed =>
+            {
+                let location = RelocationWordLocation::Root(reference.word_offset() as usize);
+                let view = LiteralAreaObjectView::at(&socket.live.source, reference, location)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                if view.shape() != FragmentObjectShape::Tuple
+                    || view.physical_words() != 1 + pair_count
+                {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                FlatMapKeys::Literal { view, location }
+            }
+            _ => return Err(PersistentMapRejection::InvalidFragmentProjection),
+        };
+
+        let key_root = key.root_value()?;
+        let immediate = ImmediateKey::of(&key_root);
         for pair in 0..pair_count {
             if !work.charge(1) {
                 return Ok(RegionSetInlineMapQuery::Undecided);
             }
-            let key_word = socket.live.resident_field_word(object, pair)?;
-            let stored = socket.word_value(key_word)?;
-            match semantic_values_equal_bounded(
-                socket,
-                stored,
-                key,
-                key.root_value()?,
-                SemanticEquality::Exact,
-                work,
-            )? {
-                None => return Ok(RegionSetInlineMapQuery::Undecided),
-                Some(false) => {}
-                Some(true) => {
-                    let value_index = pair_count
-                        .checked_add(pair)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    let value_word = socket.live.resident_field_word(object, value_index)?;
-                    return self.owner_value_word(socket, value_word);
+            let key_word = match &keys {
+                FlatMapKeys::Direct { space, start } => socket
+                    .live
+                    .source
+                    .word(*space, *start + 1 + pair)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                    .decode_execution()
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?,
+                FlatMapKeys::Literal { view, location } => view
+                    .public_value_at(1 + pair, *location)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
+            };
+            let equal = match &immediate {
+                Some(imm) => imm.matches(key_word)?,
+                None => {
+                    let stored = socket.word_value(key_word)?;
+                    match semantic_values_equal_bounded(
+                        socket,
+                        stored,
+                        key,
+                        key.root_value()?,
+                        SemanticEquality::Exact,
+                        work,
+                    )? {
+                        None => return Ok(RegionSetInlineMapQuery::Undecided),
+                        Some(equal) => equal,
+                    }
                 }
+            };
+            if equal {
+                let value_word = match &map_backing {
+                    FlatMapBacking::Direct { space, start } => socket
+                        .live
+                        .source
+                        .word(*space, *start + 3 + pair)
+                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                        .decode_execution()
+                        .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?,
+                    FlatMapBacking::Literal { view, location } => view
+                        .execution_value(view.words()[3 + pair], *location)
+                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?,
+                };
+                return self.owner_value_word(socket, value_word);
             }
         }
         Ok(RegionSetInlineMapQuery::Absent)

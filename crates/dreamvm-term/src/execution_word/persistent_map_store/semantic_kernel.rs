@@ -705,8 +705,8 @@ where
             Ok(None)
         };
     }
-    let mut tasks: SmallVec<[OtpHashTask<Source::Object>; 64]> = SmallVec::new();
-    let mut visited: SmallVec<[(Source::Object, OtpHashVisit); 64]> = SmallVec::new();
+    let mut tasks: SmallVec<[OtpHashTask<Source::Object>; 16]> = SmallVec::new();
+    let mut visited: SmallVec<[(Source::Object, OtpHashVisit); 16]> = SmallVec::new();
     tasks.push(OtpHashTask::RootValue(OtpHashValueLocation::BorrowedRoot));
     let mut stream = OtpHashStream::default();
     loop {

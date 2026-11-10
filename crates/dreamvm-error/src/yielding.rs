@@ -1164,6 +1164,20 @@ pub trait YieldingResumeDestination {
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
+    /// Atomically prepend an ordered batch of source-relative binary ranges to
+    /// a retained list, in the exact sequential order of `ranges`.
+    fn prepend_binary_parts(
+        &mut self,
+        subject: YieldingRootId,
+        parts: YieldingRootId,
+        ranges: &[(u64, u64)],
+    ) -> Result<(), YieldingResumeFailure> {
+        for &(byte_start, byte_len) in ranges {
+            self.prepend_binary_part(subject, parts, byte_start, byte_len)?;
+        }
+        Ok(())
+    }
+
     /// Copy one exact byte window without exposing resident backing.
     fn copy_binary_window(
         &mut self,
@@ -2214,6 +2228,24 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.require_active()?;
         self.destination
             .prepend_binary_part(subject, parts, byte_start, byte_len)
+    }
+
+    /// Prepend an ordered slice of subject byte ranges to a retained list root
+    /// in a single atomic transaction when supported by the destination.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] for an unavailable or invalid root,
+    /// range, build, or destination transaction, leaving `parts` unchanged.
+    pub fn prepend_binary_parts(
+        &mut self,
+        subject: YieldingRootId,
+        parts: YieldingRootId,
+        ranges: &[(u64, u64)],
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .prepend_binary_parts(subject, parts, ranges)
     }
 
     /// Copy one exact retained binary byte window into host-owned scratch.

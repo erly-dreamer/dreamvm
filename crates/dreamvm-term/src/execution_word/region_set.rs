@@ -23,11 +23,11 @@ pub(in crate::execution_word) use storage::{
 #[doc(hidden)]
 pub use storage::run_map_census_consumer;
 pub use storage::{
-    BuiltTerm, CanonicalMapBuildBudget, ModuleLiteralTermBuildPreparationRejection,
-    OwnedBinaryBytes, OwnedBitstringBytes, OwnedTermTermBuildPreparationRejection,
-    PreparedDirectHamtInsertRoute, PreparedDirectHamtPointCandidates,
-    PreparedDirectHamtPointTerminal, PreparedGetMapElementsSelectionBatch,
-    PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
+    ActivatedInlineMapQuery, ActivatedInlineMapValue, BuiltTerm, CanonicalMapBuildBudget,
+    ModuleLiteralTermBuildPreparationRejection, OwnedBinaryBytes, OwnedBitstringBytes,
+    OwnedTermTermBuildPreparationRejection, PreparedDirectHamtInsertRoute,
+    PreparedDirectHamtPointCandidates, PreparedDirectHamtPointTerminal,
+    PreparedGetMapElementsSelectionBatch, PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
     PreparedGetMapElementsSelectionBatchOwnerTransferStorage,
     PreparedGetMapElementsSelectionBatchTransfer, PreparedLexicalSemanticOperandRef,
     PreparedLexicalSemanticPurpose, PreparedLexicalSemanticResult,
