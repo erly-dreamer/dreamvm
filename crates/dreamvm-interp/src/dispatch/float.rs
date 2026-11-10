@@ -131,6 +131,19 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let _ = module;
         let d = read_freg(self.process, *src);
 
+        if self.process.gates.resident_stateless_bif().is_none()
+            && d.is_finite()
+            && let Some(context) = self.proc_ctx.as_deref()
+            && let Some(terms) = context.term_context
+            && self
+                .cur_module
+                .activated_module()
+                .belongs_to_vm(context.services.identity_domain())
+            && self.process.put_float_in_place(terms, d, *dst)?
+        {
+            return Ok(DispatchStep::Continue);
+        }
+
         {
             self.process.prepare_resident_data_construction(
                 *dst,

@@ -744,19 +744,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task.pending_resident_materialization
             .try_admit()
             .map_err(|_| Failure::HolderAllocation)?;
-        let (x, y) = task.interp.suspended_execution_root_extents();
-        let roots =
-            RootCountPlan::running(self.process(), &task.interp, x, y, task.parked_apply_task());
-        let arguments = self
-            .with_running_root_inventory(task, x, y, roots, |lease, inventory| {
-                inventory.detach_direct_process_bif_argument(
-                    heap_scope,
-                    lease,
-                    &call,
-                    request.arguments_argument,
-                )
-            })
-            .map_err(|_| Failure::RootInventory)??;
+        let term_lease = self.context.state.term_domain_lease();
+        let arguments = task.interp.detach_direct_process_bif_argument(
+            &call,
+            heap_scope,
+            term_lease,
+            request.arguments_argument,
+        )?;
         Ok(RunningSelectedProcessBifSettlement::NativeSpawn(
             crate::selected_native_spawn::PendingResidentNativeSpawn {
                 call: Some(call),
@@ -948,39 +942,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             None
         };
-        let (x, y) = task.interp.suspended_execution_root_extents();
-        let roots =
-            RootCountPlan::running(self.process(), &task.interp, x, y, task.parked_apply_task());
-        let arguments = self
-            .with_running_root_inventory(task, x, y, roots, |lease, inventory| {
-                inventory.detach_direct_process_bif_argument(
-                    heap_scope,
-                    lease,
-                    call,
-                    request.args_argument,
-                )
-            })
-            .map_err(|_| Failure::RootInventory)??;
+        let term_lease = self.context.state.term_domain_lease();
+        let arguments = task.interp.detach_direct_process_bif_argument(
+            call,
+            heap_scope,
+            term_lease,
+            request.args_argument,
+        )?;
         let arguments = selected_local_spawn_arguments(arguments, request.arity)?;
         let monitor_tag = if let Some(path) = request.monitor.and_then(|monitor| monitor.tag_path) {
             let options_argument = request.options_argument.ok_or(Failure::Dispatch)?;
-            let roots = RootCountPlan::running(
-                self.process(),
-                &task.interp,
-                x,
-                y,
-                task.parked_apply_task(),
-            );
-            let options = self
-                .with_running_root_inventory(task, x, y, roots, |lease, inventory| {
-                    inventory.detach_direct_process_bif_argument(
-                        heap_scope,
-                        lease,
-                        call,
-                        options_argument,
-                    )
-                })
-                .map_err(|_| Failure::RootInventory)??;
+            let options = task.interp.detach_direct_process_bif_argument(
+                call,
+                heap_scope,
+                term_lease,
+                options_argument,
+            )?;
             Some(selected_local_spawn_monitor_tag(options, path)?)
         } else {
             None
@@ -1512,31 +1489,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         let parent_event_count = routes.len() * if linked { 2 } else { 1 };
         let child_route_count = child_routes.len();
-        let source = {
-            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-            let root_plan = RootCountPlan::running(
-                self.process(),
-                &task.interp,
-                x_extent,
-                y_extent,
-                task.parked_apply_task(),
-            );
-            self.with_running_root_inventory(
-                task,
-                x_extent,
-                y_extent,
-                root_plan,
-                |term_lease, inventory| {
-                    inventory.detach_direct_process_bif_argument(
-                        heap_scope,
-                        term_lease,
-                        call,
-                        args_argument,
-                    )
-                },
-            )
-            .map_err(|_| ResidentStatelessBifFailure::RootInventory)??
-        };
+        let term_lease = self.context.state.term_domain_lease();
+        let source = task.interp.detach_direct_process_bif_argument(
+            call,
+            heap_scope,
+            term_lease,
+            args_argument,
+        )?;
         // A route owns the exact authored list, not reconstructed registers.
         // It shares the detached immutable backing retained by child arguments.
         let seq_active = if let Some(receipt) = remote.as_ref() {
@@ -1552,26 +1511,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let trace_arguments = (!ordinary_routes.is_empty() || seq_active).then(|| source.clone());
         let seq_options = if seq_active && let Some(argument) = options_argument {
-            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-            let root_plan = RootCountPlan::running(
-                self.process(),
-                &task.interp,
-                x_extent,
-                y_extent,
-                task.parked_apply_task(),
-            );
             Some(
-                self.with_running_root_inventory(
-                    task,
-                    x_extent,
-                    y_extent,
-                    root_plan,
-                    |lease, inventory| {
-                        inventory
-                            .detach_direct_process_bif_argument(heap_scope, lease, call, argument)
-                    },
-                )
-                .map_err(|_| ResidentStatelessBifFailure::RootInventory)??,
+                task.interp
+                    .detach_direct_process_bif_argument(call, heap_scope, term_lease, argument)?,
             )
         } else {
             None
@@ -1579,30 +1521,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let reply_tag = if seq_active
             && let Some(index) = asynchronous.and_then(|reply| reply.tag_option_index)
         {
-            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-            let root_plan = RootCountPlan::running(
-                self.process(),
-                &task.interp,
-                x_extent,
-                y_extent,
-                task.parked_apply_task(),
-            );
-            let options = self
-                .with_running_root_inventory(
-                    task,
-                    x_extent,
-                    y_extent,
-                    root_plan,
-                    |lease, inventory| {
-                        inventory.detach_direct_process_bif_argument(
-                            heap_scope,
-                            lease,
-                            call,
-                            options_argument.expect("async options"),
-                        )
-                    },
-                )
-                .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
+            let options = task.interp.detach_direct_process_bif_argument(
+                call,
+                heap_scope,
+                term_lease,
+                options_argument.expect("async options"),
+            )?;
             let mut path = dreamvm_term::OwnedTermRolePath::root();
             for _ in 0..index {
                 path = path
@@ -1635,26 +1559,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .monitor_tag
                 .clone()
         } else if let Some(path) = monitor.and_then(|monitor| monitor.tag_path) {
-            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-            let root_plan = RootCountPlan::running(
-                self.process(),
-                &task.interp,
-                x_extent,
-                y_extent,
-                task.parked_apply_task(),
-            );
-            let source = self
-                .with_running_root_inventory(
-                    task,
-                    x_extent,
-                    y_extent,
-                    root_plan,
-                    |term_lease, inventory| {
-                        inventory
-                            .detach_direct_process_bif_argument(heap_scope, term_lease, call, 3)
-                    },
-                )
-                .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
+            let source = task
+                .interp
+                .detach_direct_process_bif_argument(call, heap_scope, term_lease, 3)?;
             Some(selected_local_spawn_monitor_tag(source, path)?)
         } else {
             None

@@ -93,6 +93,100 @@ impl<'scope> ProcessTermContext<'scope> {
         self.borrow_mut().try_put_tuple(fields)
     }
 
+    /// Append one finite float through this exact current heap lender, if it fits.
+    ///
+    /// # Errors
+    /// Rejects encode-fenced heaps or non-finite floats before mutation.
+    #[doc(hidden)]
+    pub fn try_put_float(
+        &self,
+        value: f64,
+    ) -> Result<Option<ExecutionWord>, dreamvm_term::RegionSetTermBuildRejection> {
+        self.borrow_mut().try_put_float(value)
+    }
+
+    /// Check whether a rootless PID leaf fits in vacant cold capacity.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_vacant_rootless_pid_capacity(&self, lease: &SchedulerTermLease) -> bool {
+        self.borrow().has_vacant_rootless_pid_capacity(lease)
+    }
+
+    /// Check whether `direct_words` of bounded cons cells fit in vacant young capacity.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_vacant_bounded_cons_capacity(
+        &self,
+        lease: &SchedulerTermLease,
+        direct_words: usize,
+    ) -> bool {
+        self.borrow()
+            .has_vacant_bounded_cons_capacity(lease, direct_words)
+    }
+
+    /// Attempt a fitting rootless PID build inline inside the active slot.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains typed failure details"
+    )]
+    pub fn try_stateless_rootless_pid_build(
+        &self,
+        lease: &SchedulerTermLease,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        atoms: &dreamvm_atom_table::AtomTable,
+    ) -> Result<
+        dreamvm_gc::ProcessRegionRootlessPidBuildAttempt,
+        dreamvm_gc::ProcessRegionRootlessPidBuildFailure<
+            core::convert::Infallible,
+            dreamvm_atom_table::AtomTableError,
+        >,
+    > {
+        let mut scope = self.borrow_mut();
+        let attempt = scope.try_rootless_pid_build(lease, plan, |atom: erly_symbols::Atom| {
+            atoms.intern(atom.as_str())
+        })?;
+        if matches!(
+            &attempt,
+            dreamvm_gc::ProcessRegionRootlessPidBuildAttempt::Appended(_)
+        ) {
+            let (_, occupied) = scope.young_allocation_pressure_base();
+            dreamvm_term::refresh_young_alloc_occupancy(occupied);
+        }
+        Ok(attempt)
+    }
+
+    /// Attempt a fitting bounded cons build inline inside the active slot.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains typed failure details"
+    )]
+    pub fn try_stateless_bounded_cons_build(
+        &self,
+        lease: &SchedulerTermLease,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        pins: Vec<dreamvm_term::RegionSetPinnedTerm>,
+        atoms: &dreamvm_atom_table::AtomTable,
+    ) -> Result<
+        dreamvm_gc::ProcessRegionConsBuildAttempt,
+        dreamvm_gc::ProcessRegionConsBuildFailure<dreamvm_atom_table::AtomTableError>,
+    > {
+        let mut scope = self.borrow_mut();
+        let attempt =
+            scope.try_bounded_cons_build(lease, plan, pins, |atom: erly_symbols::Atom| {
+                atoms.intern(atom.as_str())
+            })?;
+        if matches!(
+            &attempt,
+            dreamvm_gc::ProcessRegionConsBuildAttempt::Appended(_)
+        ) {
+            let (_, occupied) = scope.young_allocation_pressure_base();
+            dreamvm_term::refresh_young_alloc_occupancy(occupied);
+        }
+        Ok(attempt)
+    }
+
     /// Attempt the canonical nonmoving stateless result transaction through this
     /// exact lender. A miss retains its original prepared plan and local roots.
     ///
@@ -113,10 +207,19 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_gc::ProcessRegionTermTailBuildAttempt,
         dreamvm_gc::ProcessRegionTermTailBuildFailure<dreamvm_atom_table::AtomTableError>,
     > {
-        self.borrow_mut()
-            .try_term_tail_build(lease, plan, pins, |atom: erly_symbols::Atom| {
+        let mut scope = self.borrow_mut();
+        let attempt =
+            scope.try_term_tail_build(lease, plan, pins, |atom: erly_symbols::Atom| {
                 atoms.intern(atom.as_str())
-            })
+            })?;
+        if matches!(
+            &attempt,
+            dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(_)
+        ) {
+            let (_, occupied) = scope.young_allocation_pressure_base();
+            dreamvm_term::refresh_young_alloc_occupancy(occupied);
+        }
+        Ok(attempt)
     }
 
     /// Resolve one original resident map selection without moving its source.

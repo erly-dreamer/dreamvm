@@ -39,6 +39,7 @@ c-pcre2 = ["dep:pcre2"]
 # Optional PCRE2 backend. Default builds do not link it.
 pcre2 = { version = "0.2", optional = true }
 aho-corasick = { workspace = true }
+memchr = { workspace = true }
 chrono = { workspace = true }
 crc32fast = { workspace = true }
 erly-beam-format = { workspace = true }

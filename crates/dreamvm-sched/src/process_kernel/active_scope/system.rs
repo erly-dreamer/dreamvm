@@ -669,30 +669,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .reserve_selected_timer_insertion()
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
         let timer_ref = self.context.state.reserve_selected_timer_ref();
-        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-        let root_plan = RootCountPlan::running(
-            self.process(),
-            &task.interp,
-            x_extent,
-            y_extent,
-            task.parked_apply_task(),
-        );
-        let payload = self
-            .with_running_root_inventory(
-                task,
-                x_extent,
-                y_extent,
-                root_plan,
-                |term_lease, inventory| {
-                    inventory.detach_direct_process_bif_argument(
-                        heap_scope,
-                        term_lease,
-                        &call,
-                        request.message_argument,
-                    )
-                },
-            )
-            .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
+        let term_lease = self.context.state.term_domain_lease();
+        let payload = task.interp.detach_direct_process_bif_argument(
+            &call,
+            heap_scope,
+            term_lease,
+            request.message_argument,
+        )?;
         let payload =
             build_selected_timer_payload(self.context.state, &timer_ref, payload, request.kind)?;
         let result_ref = timer_ref.clone();

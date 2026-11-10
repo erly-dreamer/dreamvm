@@ -538,6 +538,9 @@ pkcs8 = "0.10"
 # DREAM unifies on AC for both arms -- same observable semantics, simpler code.
 # OTP reference: erts/emulator/beam/erl_bif_binary.c do_binary_match_compile().
 aho-corasick = "1"
+# SIMD single-byte (memchr) and single-substring (memmem) search for binary:{match,matches,split}
+# single-pattern ("bm") compiled and ad-hoc patterns, matching OTP's memchr/BM path.
+memchr = "2.8"
 # Loom: model-checking concurrency harness. Explores all atomic / mutex
 # interleavings in annotated tests to surface data races and invariant
 # violations. Enabled by `RUSTFLAGS="--cfg loom" cargo test --test loom_*`.

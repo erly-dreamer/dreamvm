@@ -280,6 +280,26 @@ impl<'o> RegionSetSegment<'o> {
         Ok(Some(word))
     }
 
+    /// Append one finite float into a vacant cold descriptor slot, if it fits.
+    ///
+    /// # Errors
+    /// Rejects non-finite floats or owner storage mismatches before mutation.
+    #[doc(hidden)]
+    pub fn try_append_float(
+        &mut self,
+        value: f64,
+    ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
+        let Some(geometry) = self.geometry().copied() else {
+            return Ok(None);
+        };
+        let Some((word, descriptor)) = self.owner.append_float_in_geometry(&geometry, value)?
+        else {
+            return Ok(None);
+        };
+        self.published(descriptor);
+        Ok(Some(word))
+    }
+
     /// Record the descriptor an append published, so the next read need not
     /// qualify the owner again.
     fn published(&mut self, descriptor: CanonicalDescriptor) {

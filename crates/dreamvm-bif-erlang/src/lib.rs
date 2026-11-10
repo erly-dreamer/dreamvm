@@ -618,6 +618,8 @@ pub use stdlib::{SelectedRaise3Decision, selected_raise_3_decision};
 pub use dispatch::SavedCallDispatch;
 #[doc(hidden)]
 pub use dispatch::SelectedSmallArithmeticOperator;
+#[doc(hidden)]
+pub use dispatch::SelectedUnaryNumericOperator;
 pub use dispatch::StatelessDispatchFault;
 pub use dispatch::{
     BIF_REGISTRY, BifAbiFingerprint, BifAbiFingerprintError, BifEntry, BifEntryView, BifFn,

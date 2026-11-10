@@ -408,6 +408,39 @@ impl SelectedSmallArithmeticOperator {
     }
 }
 
+/// Selected unary numeric operation proved by one immutable stateless BIF row.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectedUnaryNumericOperator {
+    /// The canonical `erlang:'+'/1` provider.
+    UnaryPlus,
+    /// The canonical `erlang:'-'/1` provider.
+    Negate,
+    /// The canonical `erlang:bnot/1` provider.
+    BitNot,
+    /// The canonical `erlang:abs/1` provider.
+    Abs,
+    /// The canonical `erlang:trunc/1` provider.
+    Trunc,
+    /// The canonical `erlang:round/1` provider.
+    Round,
+    /// The canonical `erlang:floor/1` provider.
+    Floor,
+    /// The canonical `erlang:ceil/1` provider.
+    Ceil,
+    /// The canonical `erlang:float/1` provider.
+    Float,
+}
+
+impl SelectedUnaryNumericOperator {
+    const fn expected_cost(self) -> u32 {
+        match self {
+            Self::UnaryPlus | Self::BitNot | Self::Abs | Self::Float => 1,
+            Self::Negate | Self::Trunc | Self::Round | Self::Floor | Self::Ceil => 2,
+        }
+    }
+}
+
 /// Immutable call classifications shared by stateless and process BIF rows.
 #[derive(Clone, Copy)]
 pub(super) struct BifCallFacts {
@@ -438,6 +471,7 @@ impl BifCallFacts {
 struct BifRowFacts {
     call: BifCallFacts,
     small_arithmetic_operator: Option<SelectedSmallArithmeticOperator>,
+    unary_numeric_operator: Option<SelectedUnaryNumericOperator>,
     argument_forwarding: bool,
 }
 
@@ -451,16 +485,73 @@ impl BifRowFacts {
             entry.cost_model,
         );
         let small_arithmetic_operator = selected_small_arithmetic_operator(entry, cost_provenance);
+        let unary_numeric_operator = selected_unary_numeric_operator(entry, cost_provenance);
         let callback: dreamvm_bif_traits::BifFn = crate::stdlib::bif_append_op_selected_shim;
         Self {
             call,
             small_arithmetic_operator,
+            unary_numeric_operator,
             argument_forwarding: entry.module == "erlang"
                 && entry.function == "++"
                 && entry.arity == 2
                 && std::ptr::fn_addr_eq(entry.func, callback),
         }
     }
+}
+
+fn selected_unary_numeric_operator(
+    entry: &BifRegistration,
+    cost_provenance: ResolvedBifCostProvenance,
+) -> Option<SelectedUnaryNumericOperator> {
+    if entry.module != "erlang"
+        || entry.arity != 1
+        || cost_provenance != ResolvedBifCostProvenance::SourceExplicit
+    {
+        return None;
+    }
+    let (operator, callback): (SelectedUnaryNumericOperator, dreamvm_bif_traits::BifFn) =
+        match entry.function {
+            "+" => (
+                SelectedUnaryNumericOperator::UnaryPlus,
+                crate::arith::bif_unary_plus_selected_shim,
+            ),
+            "-" => (
+                SelectedUnaryNumericOperator::Negate,
+                crate::arith::bif_neg_selected_shim,
+            ),
+            "bnot" => (
+                SelectedUnaryNumericOperator::BitNot,
+                crate::bitwise::bif_bnot_selected_shim,
+            ),
+            "abs" => (
+                SelectedUnaryNumericOperator::Abs,
+                crate::arith::bif_abs_selected_shim,
+            ),
+            "trunc" => (
+                SelectedUnaryNumericOperator::Trunc,
+                crate::arith::bif_trunc_selected_shim,
+            ),
+            "round" => (
+                SelectedUnaryNumericOperator::Round,
+                crate::arith::bif_round_selected_shim,
+            ),
+            "floor" => (
+                SelectedUnaryNumericOperator::Floor,
+                crate::arith::bif_floor_selected_shim,
+            ),
+            "ceil" => (
+                SelectedUnaryNumericOperator::Ceil,
+                crate::arith::bif_ceil_selected_shim,
+            ),
+            "float" => (
+                SelectedUnaryNumericOperator::Float,
+                crate::arith::bif_float_selected_shim,
+            ),
+            _ => return None,
+        };
+    (entry.cost_model.constant() == Some(operator.expected_cost())
+        && std::ptr::fn_addr_eq(entry.func, callback))
+    .then_some(operator)
 }
 
 fn selected_small_arithmetic_operator(
@@ -1361,6 +1452,17 @@ impl BifTable {
         self.row_facts
             .get(bif.index() as usize)?
             .small_arithmetic_operator
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn selected_unary_numeric_operator(
+        &self,
+        bif: BifRef,
+    ) -> Option<SelectedUnaryNumericOperator> {
+        self.row_facts
+            .get(bif.index() as usize)?
+            .unary_numeric_operator
     }
 
     /// Check the source-selected `counters:add/3` implementation without

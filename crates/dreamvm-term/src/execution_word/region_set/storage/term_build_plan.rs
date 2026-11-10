@@ -1812,6 +1812,18 @@ impl PreparedTermBuildPlan {
         }
     }
 
+    /// Direct-word footprint of a bounded cons build, if eligible.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn bounded_cons_direct_words(&self) -> Option<usize> {
+        match &self.recipe {
+            TermBuildPlanRecipe::Graph(graph) if graph.is_bounded_cons_build() => {
+                Some(graph.direct_words)
+            }
+            _ => None,
+        }
+    }
+
     /// Whether the complete result is one PID with no source roots.
     #[doc(hidden)]
     #[must_use]

@@ -1879,16 +1879,18 @@ pub enum DispatchStep {
         /// IP to resume at when a message arrives (the `LoopRec` label).
         resume_ip: usize,
     },
-    /// The process parked on a receive with a finite timeout.
-    WaitTimeout {
-        /// IP to resume at when a message arrives (the `LoopRec` label).
-        resume_ip: usize,
-        /// IP to resume at when the timer fires (the `timeout` opcode).
-        timeout_ip: usize,
-        /// Relative timeout in monotonic milliseconds.
-        timeout_ms: u64,
-    },
 }
+
+/// Zero-sized marker signalling that [`Dispatcher::stop_error`] carries the
+/// active [`InterpError`] for the current stop, park, or fault transition.
+///
+/// Keeping `Result<DispatchStep, DispatchStop>` to 16 bytes (register-pair
+/// return) avoids 480-byte `sret` stack copies on every `Continue` step.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DispatchStop;
+
+const _: () = assert!(std::mem::size_of::<Result<DispatchStep, DispatchStop>>() == 16);
+const _: () = assert!(std::mem::size_of::<Result<ProcessWord, DispatchStop>>() == 16);
 
 /// Result of the shared local tail-call gates when a selected term loop may
 /// keep its original invocation at the exact same callable entry.
@@ -9469,6 +9471,12 @@ pub struct Dispatcher<'a, 'ctx, 'term_scope> {
     /// One exact persistent-term holder may finish before a retained literal
     /// release's signal prefix. This per-slot proof never outlives Dispatcher.
     persistent_term_release_dependency: Option<core::num::NonZeroU64>,
+    /// Cold out-slot holding the active stop/park/error payload when `run_slot`
+    /// returns `Err(DispatchStop)`. Populated at most once per slot exit.
+    stop_error: Option<InterpError>,
+    /// Cold scratch slot for `ConsumedNativeInstructionDebit`, avoiding two
+    /// 184-byte `Option` `memcpy`s per dispatched instruction in `run_slot`.
+    consumed_native_debit: Option<selected_native_entry::ConsumedNativeInstructionDebit>,
     #[cfg(test)]
     test_inline_stateless_bif_invocations: usize,
     #[cfg(test)]
@@ -9752,6 +9760,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             #[cfg(feature = "scoped-transaction-jit")]
             transaction_entry_enabled: false,
             persistent_term_release_dependency: None,
+            stop_error: None,
+            consumed_native_debit: None,
             #[cfg(test)]
             test_inline_stateless_bif_invocations: 0,
             #[cfg(test)]
@@ -9880,19 +9890,60 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         self.run_in_place()
     }
 
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn record_stop(&mut self, error: InterpError) -> DispatchStop {
+        self.stop_error = Some(error);
+        DispatchStop
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_stop_error(&mut self) -> InterpError {
+        self.stop_error
+            .take()
+            .expect("DispatchStop requires stop_error to be populated")
+    }
+
+    #[inline(always)]
+    pub(crate) fn map_step(
+        &mut self,
+        result: Result<DispatchStep, InterpError>,
+    ) -> Result<DispatchStep, DispatchStop> {
+        match result {
+            Ok(step) => Ok(step),
+            Err(error) => Err(self.record_stop(error)),
+        }
+    }
+
     /// Run the ordinary slot while retaining the dispatcher value for a
     /// scheduler-owned cold entry attempt.
     #[doc(hidden)]
     pub fn run_in_place(&mut self) -> Result<ProcessWord, InterpError> {
-        let result = self.run_slot(false);
-        if result.is_err() {
-            // Prologue signal drains can request resident service before the
-            // dispatch loop reaches its explicit park arms. Preserve the same
-            // active module owner for every error terminal, including those
-            // early boundaries, so a resumed module-local IP keeps its owner.
-            self.save_dispatch_module();
+        let mut out_error = None;
+        self.run_in_place_into(&mut out_error)
+            .map_err(|()| out_error.expect("run_in_place_into populates out_error on Err"))
+    }
+
+    /// Register-sized variant of [`Self::run_in_place`] writing any stop/fault
+    /// [`InterpError`] directly into `out_error`.
+    #[doc(hidden)]
+    pub fn run_in_place_into(
+        &mut self,
+        out_error: &mut Option<InterpError>,
+    ) -> Result<ProcessWord, ()> {
+        match self.run_slot(false) {
+            Ok(word) => Ok(word),
+            Err(DispatchStop) => {
+                // Prologue signal drains can request resident service before the
+                // dispatch loop reaches its explicit park arms. Preserve the same
+                // active module owner for every error terminal, including those
+                // early boundaries, so a resumed module-local IP keeps its owner.
+                self.save_dispatch_module();
+                *out_error = Some(self.take_stop_error());
+                Err(())
+            }
         }
-        result
     }
 
     /// Run the ordinary slot while retaining its original owner for one cold
@@ -9903,34 +9954,66 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     /// other exit follows the normal owner-save path.
     #[doc(hidden)]
     pub fn run_for_native_term_entry(&mut self) -> Result<ProcessWord, InterpError> {
-        let result = self.run_slot(true);
-        let retain_dispatch_owner = match &result {
-            Err(InterpError::NativeLocalCallEntryRequested(request)) => {
-                request.entry_mode().retains_dispatcher()
+        let mut out_error = None;
+        self.run_for_native_term_entry_into(&mut out_error)
+            .map_err(|()| {
+                out_error.expect("run_for_native_term_entry_into populates out_error on Err")
+            })
+    }
+
+    /// Register-sized variant of [`Self::run_for_native_term_entry`] writing any
+    /// stop/fault [`InterpError`] directly into `out_error`.
+    #[doc(hidden)]
+    pub fn run_for_native_term_entry_into(
+        &mut self,
+        out_error: &mut Option<InterpError>,
+    ) -> Result<ProcessWord, ()> {
+        match self.run_slot(true) {
+            Ok(word) => Ok(word),
+            Err(DispatchStop) => {
+                let err = self.take_stop_error();
+                let retain_dispatch_owner = match &err {
+                    InterpError::NativeLocalCallEntryRequested(request) => {
+                        request.entry_mode().retains_dispatcher()
+                    }
+                    #[cfg(feature = "scoped-transaction-jit")]
+                    InterpError::NativeTransactionEntryRequested(_) => true,
+                    _ => false,
+                };
+                if retain_dispatch_owner && self.cur_module.0.is_none() {
+                    // Ordinary Return can already park the actual restored caller
+                    // before requesting native reentry. Move that same owner back
+                    // into this Dispatcher for its lexical loan, without cloning it.
+                    self.cur_module = ActiveExecutionModule::new(
+                        self.process
+                            .dispatch_module
+                            .take()
+                            .expect("native return retains its original dispatch owner"),
+                    );
+                }
+                if !retain_dispatch_owner {
+                    self.save_dispatch_module();
+                }
+                *out_error = Some(err);
+                Err(())
             }
-            #[cfg(feature = "scoped-transaction-jit")]
-            Err(InterpError::NativeTransactionEntryRequested(_)) => true,
-            _ => false,
-        };
-        if retain_dispatch_owner && self.cur_module.0.is_none() {
-            // Ordinary Return can already park the actual restored caller
-            // before requesting native reentry. Move that same owner back
-            // into this Dispatcher for its lexical loan, without cloning it.
-            self.cur_module = ActiveExecutionModule::new(
-                self.process
-                    .dispatch_module
-                    .take()
-                    .expect("native return retains its original dispatch owner"),
-            );
         }
-        if !retain_dispatch_owner {
-            self.save_dispatch_module();
-        }
-        result
     }
 
     /// Dispatch one scheduler slot through the ordinary interpreter.
-    fn run_slot(&mut self, allow_transaction_entry: bool) -> Result<ProcessWord, InterpError> {
+    fn run_slot(&mut self, allow_transaction_entry: bool) -> Result<ProcessWord, DispatchStop> {
+        match self.run_slot_prologue(allow_transaction_entry) {
+            Ok(Some(word)) => return Ok(word),
+            Ok(None) => {}
+            Err(error) => return Err(self.record_stop(error)),
+        }
+        self.run_slot_loop(allow_transaction_entry)
+    }
+
+    fn run_slot_prologue(
+        &mut self,
+        allow_transaction_entry: bool,
+    ) -> Result<Option<ProcessWord>, InterpError> {
         let _ = allow_transaction_entry;
         #[cfg(feature = "scoped-transaction-jit")]
         {
@@ -9985,7 +10068,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
 
         if let Some(holder) = self.process.completed_return.as_ref() {
-            return Ok(holder.root);
+            return Ok(Some(holder.root));
         }
 
         if let Some(request) = self.process.parked_port_request.take() {
@@ -10163,7 +10246,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         {
             match self.enter_regex_global_trap() {
                 Ok(DispatchStep::Continue) => {}
-                Ok(step) => return self.finalize_step(step),
+                Ok(step) => return self.finalize_step(step).map(Some),
                 Err(error) => {
                     self.save_dispatch_module();
                     return Err(error);
@@ -10179,7 +10262,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // hot loop.
         if self.process.terminate_on_resume {
             self.process.terminate_on_resume = false;
-            return Ok(self.process.x_regs[0]);
+            return Ok(Some(self.process.x_regs[0]));
         }
         // A direct selected tail process BIF has already completed its body and
         // installed its private result/trap terminal. Consume only the scalar
@@ -10208,12 +10291,14 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             match step {
                 DispatchStep::Continue => {
                     if self.check_post_bif_gc_yield() {
-                        return self.finalize_step(DispatchStep::Service {
-                            resume_ip: self.process.ip,
-                        });
+                        return self
+                            .finalize_step(DispatchStep::Service {
+                                resume_ip: self.process.ip,
+                            })
+                            .map(Some);
                     }
                 }
-                other => return self.finalize_step(other),
+                other => return self.finalize_step(other).map(Some),
             }
         }
         // Sentinel / HO-continuation trapping-tail-call resume (one-shot). A
@@ -10252,7 +10337,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     // HO continuation resumed (next closure entry or outer
                     // resume_ip set): fall through into the dispatch loop.
                 }
-                other => return self.finalize_step(other),
+                other => return self.finalize_step(other).map(Some),
             }
         }
 
@@ -10284,9 +10369,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             && !holder.call.site.is_inline()
                     })
             {
-                return self.finalize_step(DispatchStep::Yield {
-                    resume_ip: self.process.ip,
-                });
+                return self
+                    .finalize_step(DispatchStep::Yield {
+                        resume_ip: self.process.ip,
+                    })
+                    .map(Some);
             }
             let step = match self.resume_process_bif_prebody() {
                 Ok(step) => step,
@@ -10297,7 +10384,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             };
             match step {
                 DispatchStep::Continue => {}
-                other => return self.finalize_step(other),
+                other => return self.finalize_step(other).map(Some),
             }
         }
 
@@ -10310,9 +10397,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .is_some_and(|holder| holder.prebody_request.is_some() && !holder.site.is_inline())
         {
             self.save_dispatch_module();
-            return self.finalize_step(DispatchStep::Yield {
-                resume_ip: self.process.ip,
-            });
+            return self
+                .finalize_step(DispatchStep::Yield {
+                    resume_ip: self.process.ip,
+                })
+                .map(Some);
         }
         if let Some(request) = self
             .process
@@ -10364,6 +10453,14 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             self.process.pending_dynamic_apply_outer.clear();
             self.process.pending_dynamic_apply_replay = false;
         }
+        Ok(None)
+    }
+
+    fn run_slot_loop(
+        &mut self,
+        allow_transaction_entry: bool,
+    ) -> Result<ProcessWord, DispatchStop> {
+        let _ = allow_transaction_entry;
 
         // Hold the active module's `Arc` in a loop-local, detached from the
         // `&mut self` borrow that `dispatch_instr` needs. This is the A1
@@ -10424,7 +10521,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     self.process.ip = ip;
                     self.process.fcalls = fcalls;
                     self.save_dispatch_module();
-                    return Err(InterpError::ResidentSourceRetirementRequired { resume_ip: ip });
+                    return Err(
+                        self.record_stop(InterpError::ResidentSourceRetirementRequired {
+                            resume_ip: ip,
+                        }),
+                    );
                 }
                 if self.selected_native_trace_completion_ready(ip) {
                     self.process.ip = ip;
@@ -10433,7 +10534,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         Ok(step) => step,
                         Err(error) => {
                             self.save_dispatch_module();
-                            return Err(error);
+                            return Err(self.record_stop(error));
                         }
                     };
                     #[cfg(feature = "scoped-transaction-jit")]
@@ -10446,7 +10547,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     fcalls = self.process.fcalls;
                     match step {
                         DispatchStep::Continue => continue,
-                        other => return self.finalize_step(other),
+                        other => {
+                            let res = self.finalize_step(other);
+                            return match res {
+                                Ok(w) => Ok(w),
+                                Err(e) => Err(self.record_stop(e)),
+                            };
+                        }
                     }
                 }
 
@@ -10476,17 +10583,17 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             if gated
                 && let Some(request) = self.selected_native_term_effect_resume(ip, fcalls, steps)
             {
-                return Err(InterpError::NativeLocalCallEntryRequested(request));
+                return Err(self.record_stop(InterpError::NativeLocalCallEntryRequested(request)));
             }
             let instr = match module_arc.instructions.get(ip) {
                 Some(i) => i,
                 None => {
                     self.process.ip = ip;
                     self.process.fcalls = fcalls;
-                    return Err(InterpError::InstructionPointerOutOfRange {
-                        ip,
-                        module: module_arc.module_name().as_str().to_owned(),
-                    });
+                    let module = module_arc.module_name().as_str().to_owned();
+                    return Err(
+                        self.record_stop(InterpError::InstructionPointerOutOfRange { ip, module })
+                    );
                 }
             };
             if matches!(instr, Instruction::NifStartBifIntercept { .. })
@@ -10498,10 +10605,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 self.process.ip = ip;
                 self.process.fcalls = fcalls;
                 self.save_dispatch_module();
-                return Err(InterpError::SelectedTraceSemanticService {
+                return Err(self.record_stop(InterpError::SelectedTraceSemanticService {
                     resume_ip: ip,
                     allocation_retry: false,
-                });
+                }));
             }
             let mut fcalls_before_instruction = fcalls;
             let lexical_continuation = matches!(
@@ -10637,7 +10744,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     self.slot_steps = steps;
                     self.offer_completed_transaction_source(ip, ready_only);
                     if let Some(request) = self.take_native_transaction_entry_request() {
-                        return Err(InterpError::NativeTransactionEntryRequested(request));
+                        return Err(
+                            self.record_stop(InterpError::NativeTransactionEntryRequested(request))
+                        );
                     }
                 }
             }
@@ -10734,16 +10843,18 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 if !receive_candidate_active
                     && !self.original_persistent_term_release_dependency()
                     && let Some(ctx) = self.proc_ctx.as_deref_mut()
+                    && let Err(err) = drain_signals(ctx)
                 {
-                    drain_signals(ctx)?;
+                    return Err(self.record_stop(err));
                 }
                 self.process.release_saved_call_refresh();
                 self.save_dispatch_module();
-                return Err(if quantum_exhausted {
+                let stop = if quantum_exhausted {
                     InterpError::Yielded { resume_ip: ip }
                 } else {
                     InterpError::InstructionService { resume_ip: ip }
-                });
+                };
+                return Err(self.record_stop(stop));
             }
 
             if !paid_stateless_source
@@ -10772,19 +10883,23 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             ) && self
                 .process
                 .native_instruction_already_paid(ip, self.cur_module.owner());
-            // The retirement record is a large by-value struct. With no native
-            // call state published there is nothing to retire, so skip building
-            // and moving it on every instruction.
-            let consumed_native_debit = (self.process.gates.bits() & dispatch_gates::NATIVE_STATE
+            // Store the retirement record in Dispatcher's cold scratch slot only
+            // when native call state is actually published, avoiding two 184-byte
+            // Option<ConsumedNativeInstructionDebit> stack memcpy calls per instruction.
+            let has_consumed_native_debit = if self.process.gates.bits()
+                & dispatch_gates::NATIVE_STATE
                 != 0
-                && self.process.has_native_call_state())
-            .then(|| {
-                self.process.consume_native_instruction_debit(
+                && self.process.has_native_call_state()
+            {
+                self.consumed_native_debit = Some(self.process.consume_native_instruction_debit(
                     ip,
                     self.cur_module.owner(),
                     deferred_saved_call_refresh || native_trace_prebody,
-                )
-            });
+                ));
+                true
+            } else {
+                false
+            };
             // The stopped view expires before the original register bank can
             // change. A later park must publish its own exact context.
             self.process.gates.expire_debugger_x_context();
@@ -10794,26 +10909,36 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 Instruction::Timeout => Some((ip, false)),
                 _ => None,
             };
-            let outcome = self.dispatch_instr(
+            let outcome = self.dispatch_instr_fast(
                 instr,
                 &module_arc,
                 fcalls_before_instruction,
                 &mut ip,
                 &mut fcalls,
             );
-            let settled = self.finish_original_instruction(
-                outcome,
-                &module_arc,
-                ip,
-                fcalls,
-                fcalls_before_instruction,
-                cost,
-                steps,
-                semantic_continuation,
-                deferred_saved_call_refresh,
-                native_trace_prebody,
-                consumed_native_debit,
-            );
+            let settled = if matches!(outcome, Ok(DispatchStep::Continue)) {
+                if has_consumed_native_debit {
+                    self.consumed_native_debit = None;
+                }
+                match self.finish_successful_instruction_postlude_fast(&mut ip, &mut fcalls) {
+                    Ok(()) => Ok(DispatchInstructionOutcome::Continue { ip, fcalls }),
+                    Err(stop) => Err(stop),
+                }
+            } else {
+                self.finish_original_instruction_slow(
+                    outcome,
+                    &module_arc,
+                    ip,
+                    fcalls,
+                    fcalls_before_instruction,
+                    cost,
+                    steps,
+                    semantic_continuation,
+                    deferred_saved_call_refresh,
+                    native_trace_prebody,
+                    has_consumed_native_debit,
+                )
+            };
             #[cfg(feature = "scoped-transaction-jit")]
             if settled.is_err() {
                 self.transaction_entry_hint = None;
@@ -10865,7 +10990,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             self.process.fcalls = fcalls;
                             self.slot_steps = steps;
                             if let Some(request) = self.take_native_transaction_entry_request() {
-                                return Err(InterpError::NativeTransactionEntryRequested(request));
+                                return Err(self.record_stop(
+                                    InterpError::NativeTransactionEntryRequested(request),
+                                ));
                             }
                         } else {
                             self.transaction_entry_hint = None;
@@ -10878,6 +11005,54 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         })();
         self.slot_steps = steps;
         result
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the original instruction and its independent accounting receipts stay explicit"
+    )]
+    fn finish_original_instruction_slow(
+        &mut self,
+        outcome: Result<DispatchStep, DispatchStop>,
+        module_arc: &ExecutionModuleDispatchBorrow,
+        ip: usize,
+        fcalls: i32,
+        fcalls_before_instruction: i32,
+        cost: u32,
+        steps: u32,
+        semantic_continuation: bool,
+        deferred_saved_call_refresh: bool,
+        native_trace_prebody: bool,
+        has_consumed_native_debit: bool,
+    ) -> Result<DispatchInstructionOutcome, DispatchStop> {
+        let outcome = match outcome {
+            Ok(step) => Ok(step),
+            Err(DispatchStop) => Err(self.take_stop_error()),
+        };
+        let consumed_native_debit = if has_consumed_native_debit {
+            self.consumed_native_debit.take()
+        } else {
+            None
+        };
+        let settled = self.finish_original_instruction(
+            outcome,
+            module_arc,
+            ip,
+            fcalls,
+            fcalls_before_instruction,
+            cost,
+            steps,
+            semantic_continuation,
+            deferred_saved_call_refresh,
+            native_trace_prebody,
+            consumed_native_debit,
+        );
+        match settled {
+            Ok(done) => Ok(done),
+            Err(err) => Err(self.record_stop(err)),
+        }
     }
 
     /// Settle the original dispatch outcome and its source-specific receipts.
@@ -11298,22 +11473,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 self.save_dispatch_module();
                 Err(InterpError::WaitingForMessage { resume_ip })
             }
-            DispatchStep::WaitTimeout {
-                resume_ip,
-                timeout_ip,
-                timeout_ms,
-            } => {
-                // The timeout operand is already classified into this scalar.
-                self.process.record_saved_otp_argument_register_count(0);
-                self.process.x_regs.fill(self.process.nil_word);
-                self.process.release_saved_call_refresh();
-                self.save_dispatch_module();
-                Err(InterpError::WaitingForTimeout {
-                    resume_ip,
-                    timeout_ip,
-                    timeout_ms,
-                })
-            }
         }
     }
 
@@ -11339,6 +11498,42 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 prefix,
                 additional_x_register: None,
             });
+    }
+
+    #[inline(always)]
+    fn finish_successful_instruction_postlude_fast(
+        &mut self,
+        ip: &mut usize,
+        fcalls: &mut i32,
+    ) -> Result<(), DispatchStop> {
+        let action = self.proc_ctx.as_deref_mut().map_or(
+            dreamvm_process::ResidentInstructionAction::Continue,
+            |ctx| ctx.resident_ops.take_instruction_action(self.preemptible),
+        );
+        if action == dreamvm_process::ResidentInstructionAction::Continue {
+            return Ok(());
+        }
+        Err(self.finish_successful_instruction_postlude_slow(*ip, *fcalls, action))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_successful_instruction_postlude_slow(
+        &mut self,
+        ip: usize,
+        fcalls: i32,
+        action: dreamvm_process::ResidentInstructionAction,
+    ) -> DispatchStop {
+        self.process.ip = ip;
+        self.process.fcalls = fcalls;
+        self.record_saved_otp_context_switch(ip);
+        let err = if action == dreamvm_process::ResidentInstructionAction::Yield {
+            self.save_dispatch_module();
+            InterpError::InstructionService { resume_ip: ip }
+        } else {
+            InterpError::ResidentSignalServiceBoundary
+        };
+        self.record_stop(err)
     }
 
     fn finish_successful_instruction_postlude(
@@ -12475,7 +12670,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         module: &ExecutionModuleDispatchBorrow,
         ip: &mut usize,
         fcalls: &mut i32,
-    ) -> Result<DispatchStep, InterpError> {
+    ) -> Result<DispatchStep, DispatchStop> {
         if self
             .process
             .gates
@@ -12508,14 +12703,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     /// without growing the dispatcher itself.
     /// Hot-path instruction dispatch.
     ///
-    /// This function handles only the small set of opcodes that dominate the
-    /// compute-bound fib and sieve profiles. Everything else falls
-    /// through the `_` arm to [`Self::dispatch_cold`], a `#[cold] #[inline(never)]`
-    /// sibling that holds the ~105 rare opcode arms.
-    ///
-    /// Hoisting cold arms into a separate function keeps the hot dispatcher
-    /// small and reduces sensitivity to code growth in uncommon opcodes. Both
-    /// arms call the same opcode methods.
+    /// This function handles the opcodes that dominate compute, messaging,
+    /// tuple/map/list manipulation, and float loops, returning a 16-byte
+    /// register-resident `Result<DispatchStep, DispatchStop>`. Everything else
+    /// falls through the `_` arm to [`Self::dispatch_cold`].
     fn dispatch_instr(
         &mut self,
         instr: &Instruction,
@@ -12524,32 +12715,18 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         ip: &mut usize,
         fcalls: &mut i32,
     ) -> Result<DispatchStep, InterpError> {
-        // The opcode arms access self.process / self.proc_ctx / self.bif_table /
-        // self.cur_module directly. Rust's disjoint-field-borrow rule keeps the
-        // simultaneous &mut self.process + &self.cur_module patterns working in
-        // the per-arm bodies. Helper-method calls (raise_exc-equivalent return,
-        // self.signal_autoload, self.tail_return_step, self.float_op_result) take
-        // &mut self, so the rebound-locals shape of the original dispatch_loop
-        // would have collided with them; this direct-self shape lets Stage 2
-        // hoist per-opcode arms into their own &mut self methods one at a time
-        // with no further textual churn.
-        //
-        // STATE-RESIDENCY EXPERIMENT (see `run`): `ip` / `fcalls` are the
-        // register-resident loop-locals. The trivial straight-line handlers
-        // (Label/Line/Move/Allocate/Deallocate/TestHeap) take `&mut *ip` and
-        // advance it WITHOUT touching `self.process.ip` or `self.process.fcalls`
-        // -- the whole point of the lift, and these are the hottest opcodes.
-        // Every other handler still addresses `self.process.ip` (branch targets,
-        // call/return frames, the cold-path fallthrough, the guard `branch_on`
-        // helper) and may charge BIF reductions into `self.process.fcalls`
-        // (`charge_reductions`), so for those we flush BOTH locals into the
-        // canonical fields, run the unchanged handler, and reload them via
-        // [`Self::with_canonical_state`]. The guard helpers now branch through the
-        // loop-local `ip` directly; they still borrow operands through the same
-        // term APIs as the canonical helpers. The complex handlers are colder
-        // than the trivial/guard path, so the flush/reload they pay is off the
-        // hottest path.
+        self.dispatch_instr_fast(instr, module, fcalls_before_instruction, ip, fcalls)
+            .map_err(|DispatchStop| self.take_stop_error())
+    }
 
+    fn dispatch_instr_fast(
+        &mut self,
+        instr: &Instruction,
+        module: &ExecutionModuleDispatchBorrow,
+        fcalls_before_instruction: i32,
+        ip: &mut usize,
+        fcalls: &mut i32,
+    ) -> Result<DispatchStep, DispatchStop> {
         if self.process.gates.admitted_beam_call_entry().is_some() {
             return self.with_canonical_state(ip, fcalls, |s| {
                 let entry = s
@@ -12574,39 +12751,47 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             });
         }
 
-        // HOT opcode set. The dynamic profile of the v0.6 compute-bound bar
-        // workloads (fib: Label/Line/Move/GcBif2/SelectVal/Return/Call/IsInteger/
-        // IsGe/Allocate/Deallocate; sieve adds IsNonemptyList/GetList/IsNeExact/
-        // TestHeap/PutList/CallOnly/CallExt/IsNil) -- the union covers ~100% of
-        // both workloads' dispatches. Keep these inline in `run`; route the rest
-        // to `dispatch_cold`.
         match instr {
             // --- trivial straight-line handlers: pure local `*ip += 1` ---
             Instruction::Label { .. } => self.op_label_local(module, ip, fcalls),
 
             // Source and coverage markers only advance. Instrumented body
             // markers enter the loaded debugger helper.
-            Instruction::Line { .. } => self.op_line_marker(module, ip),
+            Instruction::Line { .. } => {
+                let r = self.op_line_marker(module, ip);
+                self.map_step(r)
+            }
             Instruction::DebugLine { live, .. } => {
                 self.with_canonical_state(ip, fcalls, |this| this.op_debug_line(module, *live))
             }
 
-            Instruction::Move { src, dst } => self.op_move_local(src, dst, module, ip),
+            Instruction::Move { src, dst } => {
+                let r = self.op_move_local(src, dst, module, ip);
+                self.map_step(r)
+            }
 
             Instruction::Allocate { stack_need, live } => {
-                self.op_allocate_local(stack_need, live, ip)
+                let r = self.op_allocate_local(stack_need, live, ip);
+                self.map_step(r)
             }
 
             Instruction::AllocateHeap {
                 stack_need,
                 heap_need,
                 live,
-            } => self.op_allocate_heap_local(stack_need, heap_need, live, ip),
+            } => {
+                let r = self.op_allocate_heap_local(stack_need, heap_need, live, ip);
+                self.map_step(r)
+            }
 
-            Instruction::Deallocate { n } => self.op_deallocate_local(n, module, ip),
+            Instruction::Deallocate { n } => {
+                let r = self.op_deallocate_local(n, module, ip);
+                self.map_step(r)
+            }
 
             Instruction::TestHeap { heap_need, live } => {
-                self.op_test_heap_local(heap_need, live, ip)
+                let r = self.op_test_heap_local(heap_need, live, ip);
+                self.map_step(r)
             }
 
             // --- handlers that touch canonical `self.process.ip` ---
@@ -12624,26 +12809,121 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 self.op_call_ext_local(arity, dest, module, ip, fcalls)
             }
 
-            // --- guard handlers: branch by updating loop-local `ip` ---
-            Instruction::IsEqExact { fail, a, b } => {
-                self.op_is_eq_exact_local(fail, a, b, module, ip, fcalls)
+            Instruction::CallExtOnly { arity, dest } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_call_ext_only(arity, dest, module))
             }
 
-            Instruction::IsGe { fail, a, b } => self.op_is_ge_local(fail, a, b, module, ip, fcalls),
+            // --- hot messaging & receive handlers ---
+            Instruction::Send => self.with_canonical_state(ip, fcalls, |s| s.op_send(module)),
 
-            Instruction::IsLt { fail, a, b } => self.op_is_lt_local(fail, a, b, module, ip, fcalls),
+            Instruction::LoopRec { fail, dst } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_loop_rec(fail, dst, module))
+            }
 
-            Instruction::IsInteger { fail, src } => self.op_is_integer_local(fail, src, module, ip),
+            Instruction::LoopRecEnd { start } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_loop_rec_end(start, module))
+            }
 
-            Instruction::IsNil { fail, src } => self.op_is_nil_local(fail, src, module, ip),
+            Instruction::RemoveMessage => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_remove_message(module))
+            }
+
+            Instruction::Wait { start } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_wait(start, module))
+            }
+
+            Instruction::WaitTimeout { start, timeout } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_wait_timeout(start, timeout, module))
+            }
+
+            // --- guard handlers: branch by updating loop-local `ip` ---
+            Instruction::IsEqExact { fail, a, b } => {
+                let r = self.op_is_eq_exact_local(fail, a, b, module, ip, fcalls);
+                self.map_step(r)
+            }
+
+            Instruction::IsGe { fail, a, b } => {
+                let r = self.op_is_ge_local(fail, a, b, module, ip, fcalls);
+                self.map_step(r)
+            }
+
+            Instruction::IsLt { fail, a, b } => {
+                let r = self.op_is_lt_local(fail, a, b, module, ip, fcalls);
+                self.map_step(r)
+            }
+
+            Instruction::IsInteger { fail, src } => {
+                let r = self.op_is_integer_local(fail, src, module, ip);
+                self.map_step(r)
+            }
+
+            Instruction::IsNil { fail, src } => {
+                let r = self.op_is_nil_local(fail, src, module, ip);
+                self.map_step(r)
+            }
 
             Instruction::IsNonemptyList { fail, src } => {
-                self.op_is_nonempty_list_local(fail, src, module, ip)
+                let r = self.op_is_nonempty_list_local(fail, src, module, ip);
+                self.map_step(r)
             }
 
             Instruction::IsNeExact { fail, a, b } => {
-                self.op_is_ne_exact_local(fail, a, b, module, ip, fcalls)
+                let r = self.op_is_ne_exact_local(fail, a, b, module, ip, fcalls);
+                self.map_step(r)
             }
+
+            Instruction::IsAtom { fail, src } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_is_atom(fail, src, module))
+            }
+
+            Instruction::IsTuple { fail, src } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_is_tuple(fail, src, module))
+            }
+
+            Instruction::TestArity { fail, src, arity } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_test_arity(fail, src, arity, module))
+            }
+
+            Instruction::IsTaggedTuple {
+                fail,
+                src,
+                arity,
+                tag,
+            } => self.with_canonical_state(ip, fcalls, |s| {
+                s.op_is_tagged_tuple(fail, src, arity, tag, module)
+            }),
+
+            Instruction::GetTupleElement { src, index, dst } => {
+                self.with_canonical_state(ip, fcalls, |s| {
+                    s.op_get_tuple_element(src, index, dst, module)
+                })
+            }
+
+            Instruction::Bif0 { dest, dst } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_bif0(dest, dst, module))
+            }
+
+            Instruction::Bif1 { fail, bif, a, dst } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_bif1(fail, bif, a, dst, module))
+            }
+
+            Instruction::Bif2 {
+                fail,
+                bif,
+                a,
+                b,
+                dst,
+            } => self.with_canonical_state(ip, fcalls, |s| s.op_bif2(fail, bif, a, b, dst, module)),
+
+            Instruction::GcBif1 {
+                fail,
+                live,
+                bif,
+                a,
+                dst,
+            } => self.with_canonical_state(ip, fcalls, |s| {
+                s.op_gc_bif1(fail, live, bif, a, dst, module)
+            }),
 
             Instruction::GcBif2 {
                 fail,
@@ -12655,6 +12935,31 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             } => self.with_canonical_state(ip, fcalls, |s| {
                 s.op_gc_bif2(fail, live, bif, a, b, dst, module)
             }),
+
+            Instruction::Fconv { src, dst } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_fconv(src, dst, module))
+            }
+            Instruction::FmoveToFReg { src, dst } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_fmove_to_f_reg(src, dst, module))
+            }
+            Instruction::FmoveFromFReg { src, dst } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_fmove_from_f_reg(src, dst, module))
+            }
+            Instruction::Fadd { a, b, dst, .. } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_fadd(a, b, dst, module))
+            }
+            Instruction::Fsub { a, b, dst, .. } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_fsub(a, b, dst, module))
+            }
+            Instruction::Fmul { a, b, dst, .. } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_fmul(a, b, dst, module))
+            }
+            Instruction::Fdiv { a, b, dst, .. } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_fdiv(a, b, dst, module))
+            }
+            Instruction::Fnegate { src, dst, .. } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_fnegate(src, dst, module))
+            }
 
             Instruction::SelectVal { src, fail, cases } => {
                 self.with_canonical_state(ip, fcalls, |s| s.op_select_val(src, fail, cases, module))
@@ -12674,42 +12979,70 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 s.op_put_tuple(dst, elements, module, fcalls_before_instruction)
             }),
 
-            _ => self.with_canonical_state(ip, fcalls, |s| s.dispatch_cold(instr, module)),
+            _ => self.with_canonical_stop_state(ip, fcalls, |s| s.dispatch_cold(instr, module)),
         }
     }
 
-    /// Run a handler that operates on the canonical `self.process.ip` /
-    /// `self.process.fcalls`, bridging the loop-locals across it: flush both in,
-    /// run the handler, reload the (possibly handler-moved / reduction-charged)
-    /// values out. This is the residency-experiment adapter for the handlers that
-    /// still address `self.process.ip` directly (branch targets, call/return
-    /// frames, cold dispatch) and/or charge BIF reductions into
-    /// `self.process.fcalls`. `#[inline(always)]` so the flush/reload folds into
-    /// each call site with no extra frame.
     #[inline(always)]
     fn with_canonical_state(
         &mut self,
         ip: &mut usize,
         fcalls: &mut i32,
         f: impl FnOnce(&mut Self) -> Result<DispatchStep, InterpError>,
-    ) -> Result<DispatchStep, InterpError> {
+    ) -> Result<DispatchStep, DispatchStop> {
         self.process.ip = *ip;
         self.process.fcalls = *fcalls;
         let r = f(self);
         self.retire_paid_call_source_after_transition();
-        self.process.retire_uncommitted_native_external_caller(
-            self.cur_module.0.as_ref(),
-            matches!(
-                &r,
-                Err(
+        let out = match r {
+            Ok(step) => {
+                self.process
+                    .retire_uncommitted_native_external_caller(self.cur_module.0.as_ref(), false);
+                Ok(step)
+            }
+            Err(err) => {
+                let is_exc = matches!(
+                    &err,
                     InterpError::ResidentExceptionMaterializationRequested { .. }
                         | InterpError::ResidentExceptionUnwindRequested { .. }
-                )
-            ),
-        );
+                );
+                self.process
+                    .retire_uncommitted_native_external_caller(self.cur_module.0.as_ref(), is_exc);
+                Err(self.record_stop(err))
+            }
+        };
         *ip = self.process.ip;
         *fcalls = self.process.fcalls;
-        r
+        out
+    }
+
+    #[inline(always)]
+    fn with_canonical_stop_state(
+        &mut self,
+        ip: &mut usize,
+        fcalls: &mut i32,
+        f: impl FnOnce(&mut Self) -> Result<DispatchStep, DispatchStop>,
+    ) -> Result<DispatchStep, DispatchStop> {
+        self.process.ip = *ip;
+        self.process.fcalls = *fcalls;
+        let out = f(self);
+        self.retire_paid_call_source_after_transition();
+        let is_exc = matches!(
+            &out,
+            Err(DispatchStop)
+                if matches!(
+                    self.stop_error.as_ref(),
+                    Some(
+                        InterpError::ResidentExceptionMaterializationRequested { .. }
+                            | InterpError::ResidentExceptionUnwindRequested { .. }
+                    )
+                )
+        );
+        self.process
+            .retire_uncommitted_native_external_caller(self.cur_module.0.as_ref(), is_exc);
+        *ip = self.process.ip;
+        *fcalls = self.process.fcalls;
+        out
     }
 
     /// Route `call_ext` through the canonical resident dispatch path.
@@ -12724,7 +13057,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         module: &ExecutionModuleDispatchBorrow,
         ip: &mut usize,
         fcalls: &mut i32,
-    ) -> Result<DispatchStep, InterpError> {
+    ) -> Result<DispatchStep, DispatchStop> {
         self.with_canonical_state(ip, fcalls, |s| s.op_call_ext(arity, dest, module))
     }
 
@@ -12744,8 +13077,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         &mut self,
         instr: &Instruction,
         module: &ExecutionModuleDispatchBorrow,
-    ) -> Result<DispatchStep, InterpError> {
-        match instr {
+    ) -> Result<DispatchStep, DispatchStop> {
+        let result = match instr {
             Instruction::Label { .. }
             | Instruction::Line { .. }
             | Instruction::NifStart
@@ -13212,7 +13545,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             Instruction::TryCaseEnd { src } => self.op_try_case_end(src, module),
 
             Instruction::IfEnd => self.op_if_end(module),
-        }
+        };
+        self.map_step(result)
     }
 
     /// Advance a metadata marker, or settle the exact retained local provider
@@ -19558,7 +19892,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 terminal,
                 retained_pins,
             } if retained_pins.is_empty() => match terminal {
-                ResidentStatelessBifStagedTerminal::ReturnAtom(_) => true,
+                ResidentStatelessBifStagedTerminal::ReturnAtom(_)
+                | ResidentStatelessBifStagedTerminal::ReturnSmall(_)
+                | ResidentStatelessBifStagedTerminal::ReturnNil => true,
                 ResidentStatelessBifStagedTerminal::ReturnBuild {
                     arguments,
                     pins,
@@ -19610,6 +19946,38 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             retained_pins,
                         );
                     };
+                    let call = retained
+                        .take()
+                        .expect("the prevalidated call publishes once");
+                    process
+                        .publish_validated_direct_process_bif_word(&call, word)
+                        .expect("the original fitting destination is prevalidated");
+                    process
+                        .advance_validated_direct_process_bif_call(&call)
+                        .expect("the original non-tail continuation is prevalidated");
+                    true
+                }
+                ResidentStatelessBifStagedTerminal::ReturnSmall(value) => {
+                    let Ok(word) = scope.small(value) else {
+                        return restore(
+                            invocation,
+                            ResidentStatelessBifStagedTerminal::ReturnSmall(value),
+                            retained_pins,
+                        );
+                    };
+                    let call = retained
+                        .take()
+                        .expect("the prevalidated call publishes once");
+                    process
+                        .publish_validated_direct_process_bif_word(&call, word)
+                        .expect("the original fitting destination is prevalidated");
+                    process
+                        .advance_validated_direct_process_bif_call(&call)
+                        .expect("the original non-tail continuation is prevalidated");
+                    true
+                }
+                ResidentStatelessBifStagedTerminal::ReturnNil => {
+                    let word = scope.nil();
                     let call = retained
                         .take()
                         .expect("the prevalidated call publishes once");
@@ -21250,6 +21618,139 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         Ok(None)
     }
 
+    fn try_dispatch_unary_numeric_bif(
+        &mut self,
+        bif: BifRef,
+        operand: &Operand,
+        destination: Register,
+    ) -> Result<Option<DispatchStep>, InterpError> {
+        use dreamvm_bif_erlang::SelectedUnaryNumericOperator as Op;
+        const EXACT_F64_INTEGER_BOUND: f64 = 4_503_599_627_370_496.0;
+
+        let Some(operator) = self.bif_table.selected_unary_numeric_operator(bif) else {
+            return Ok(None);
+        };
+        if !self.selected_small_arithmetic_ready() {
+            return Ok(None);
+        }
+        let Some(terms) = self
+            .proc_ctx
+            .as_deref()
+            .and_then(|context| context.term_context)
+        else {
+            return Ok(None);
+        };
+        let module = self.cur_module.activated_module();
+        if let Some(small) = selected_operand_small(operand, self.process, module, terms)? {
+            match operator {
+                Op::UnaryPlus | Op::Trunc | Op::Round | Op::Floor | Op::Ceil => {
+                    if let Ok(word) = terms.small_word(small) {
+                        self.process.write_process_word(destination, word)?;
+                        self.process.ip += 1;
+                        return Ok(Some(DispatchStep::Continue));
+                    }
+                }
+                Op::Negate => {
+                    if let Some(value) = small.checked_neg()
+                        && let Ok(word) = terms.small_word(value)
+                    {
+                        self.process.write_process_word(destination, word)?;
+                        self.process.ip += 1;
+                        return Ok(Some(DispatchStep::Continue));
+                    }
+                }
+                Op::BitNot => {
+                    if let Ok(word) = terms.small_word(!small) {
+                        self.process.write_process_word(destination, word)?;
+                        self.process.ip += 1;
+                        return Ok(Some(DispatchStep::Continue));
+                    }
+                }
+                Op::Abs => {
+                    if let Some(value) = small.checked_abs()
+                        && let Ok(word) = terms.small_word(value)
+                    {
+                        self.process.write_process_word(destination, word)?;
+                        self.process.ip += 1;
+                        return Ok(Some(DispatchStep::Continue));
+                    }
+                }
+                Op::Float => {
+                    if self
+                        .process
+                        .put_float_in_place(terms, small as f64, destination)?
+                    {
+                        return Ok(Some(DispatchStep::Continue));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        if operator == Op::BitNot {
+            return Ok(None);
+        }
+        let float_value = with_lexical_operand(operand, self.process, module, terms, |term| {
+            term.exact_f64()
+                .map_err(|_| InterpError::MalformedLexicalOperand)
+        })?;
+        let Some(value) = float_value.filter(|value| value.is_finite()) else {
+            return Ok(None);
+        };
+        match operator {
+            Op::Trunc | Op::Round | Op::Floor | Op::Ceil => {
+                let rounded = match operator {
+                    Op::Trunc => value.trunc(),
+                    Op::Round => value.round(),
+                    Op::Floor => value.floor(),
+                    Op::Ceil => value.ceil(),
+                    _ => unreachable!(),
+                };
+                if (-EXACT_F64_INTEGER_BOUND..=EXACT_F64_INTEGER_BOUND).contains(&rounded)
+                    && let Ok(word) = terms.small_word(rounded as i64)
+                {
+                    self.process.write_process_word(destination, word)?;
+                    self.process.ip += 1;
+                    return Ok(Some(DispatchStep::Continue));
+                }
+            }
+            Op::UnaryPlus | Op::Float => {
+                if let Some(word) = resident_lexical_word(operand, self.process)? {
+                    self.process.write_process_word(destination, word)?;
+                    self.process.ip += 1;
+                    return Ok(Some(DispatchStep::Continue));
+                }
+                if self.process.put_float_in_place(terms, value, destination)? {
+                    return Ok(Some(DispatchStep::Continue));
+                }
+            }
+            Op::Abs => {
+                if value.is_sign_positive()
+                    && let Some(word) = resident_lexical_word(operand, self.process)?
+                {
+                    self.process.write_process_word(destination, word)?;
+                    self.process.ip += 1;
+                    return Ok(Some(DispatchStep::Continue));
+                }
+                if self
+                    .process
+                    .put_float_in_place(terms, value.abs(), destination)?
+                {
+                    return Ok(Some(DispatchStep::Continue));
+                }
+            }
+            Op::Negate => {
+                if self
+                    .process
+                    .put_float_in_place(terms, -value, destination)?
+                {
+                    return Ok(Some(DispatchStep::Continue));
+                }
+            }
+            Op::BitNot => unreachable!(),
+        }
+        Ok(None)
+    }
+
     fn dispatch_resident_stateless_opcode(
         &mut self,
         bif: BifRef,
@@ -21437,6 +21938,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         _module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         self.process.record_gc_live(*live);
+        if let Some(step) = self.try_dispatch_unary_numeric_bif(*bif, a, *dst)? {
+            return Ok(step);
+        }
         self.dispatch_resident_stateless_opcode(
             *bif,
             core::slice::from_ref(a),
@@ -21500,6 +22004,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         dst: &Register,
         _module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
+        if let Some(step) = self.try_dispatch_unary_numeric_bif(*bif, a, *dst)? {
+            return Ok(step);
+        }
         self.dispatch_resident_stateless_opcode(
             *bif,
             core::slice::from_ref(a),
@@ -21890,12 +22397,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             decode_selected_send_designator(terms, &ctx.services, target)
                 .map_err(|()| SelectedSendFailure::StaleRequest)?
         };
-        match designator {
-            SelectedSendDesignator::Process(target) => self.selected_process_send_opcode(
-                Some(target),
-                SelectedSendSite::Opcode,
-                Some(SelectedSendPolicy::default()),
-            ),
+        let target = match designator {
+            SelectedSendDesignator::Process(target) => target,
             SelectedSendDesignator::Port { target, authored } => {
                 let operation = {
                     let context = self
@@ -21915,15 +22418,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         InterpError::ResidentPortPrepublicationFailed { failure }
                     })?
                 };
-                self.selected_process_send_opcode(
-                    Some(SelectedSendTarget::Port {
-                        port: target,
-                        authored,
-                        operation,
-                    }),
-                    SelectedSendSite::Opcode,
-                    Some(SelectedSendPolicy::default()),
-                )
+                SelectedSendTarget::Port {
+                    port: target,
+                    authored,
+                    operation,
+                }
             }
             SelectedSendDesignator::MalformedTuple => {
                 // This terminal transfers directly into the existing exception
@@ -21941,19 +22440,20 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     );
                 }
                 self.trace_selected_send_roles("Send");
-                Err(self
+                return Err(self
                     .process
                     .request_bif_badarg_materialization("erlang", "send", 2)
-                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed))
+                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
             }
-            SelectedSendDesignator::InvalidTraceable => self.selected_process_send_opcode(
-                Some(SelectedSendTarget::InvalidTraceable {
-                    role: SelectedSendAuthoredTargetRole::TargetArgument,
-                }),
-                SelectedSendSite::Opcode,
-                Some(SelectedSendPolicy::default()),
-            ),
-        }
+            SelectedSendDesignator::InvalidTraceable => SelectedSendTarget::InvalidTraceable {
+                role: SelectedSendAuthoredTargetRole::TargetArgument,
+            },
+        };
+        self.selected_process_send_opcode(
+            Some(target),
+            SelectedSendSite::Opcode,
+            Some(SelectedSendPolicy::default()),
+        )
     }
 
     /// loop_rec {fail, dst} -- peek at the mailbox head
@@ -22365,10 +22865,14 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 // Positive: the scheduler arms the original finite timer.
                 // Further unmatched wakes use the accepted flag above.
                 Some(ms) => {
+                    let timeout_ip = self.process.ip + 1;
+                    self.process.record_saved_otp_argument_register_count(0);
+                    self.process.x_regs.fill(self.process.nil_word);
+                    self.process.release_saved_call_refresh();
                     self.save_dispatch_module();
-                    return Ok(DispatchStep::WaitTimeout {
+                    return Err(InterpError::WaitingForTimeout {
                         resume_ip,
-                        timeout_ip: self.process.ip + 1,
+                        timeout_ip,
                         timeout_ms: ms,
                     });
                 }

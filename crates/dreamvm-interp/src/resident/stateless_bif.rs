@@ -2210,18 +2210,88 @@ impl ProcessImpl {
         else {
             return Ok(Some(invocation));
         };
-        // These original builders have distinct growth and charging contracts.
-        if plan.is_bounded_cons_build()
-            || (arguments.is_empty() && pins.is_empty() && plan.is_rootless_pid_build())
-        {
-            return Ok(Some(ResidentStatelessBifInvocation::Synchronous {
-                terminal: ResidentStatelessBifStagedTerminal::ReturnBuild {
-                    arguments,
-                    pins,
-                    plan,
-                },
-                retained_pins,
-            }));
+        if arguments.is_empty() && pins.is_empty() && plan.is_rootless_pid_build() {
+            if !context.has_vacant_rootless_pid_capacity(lease) {
+                return Ok(Some(ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnBuild {
+                        arguments,
+                        pins,
+                        plan,
+                    },
+                    retained_pins,
+                }));
+            }
+            match context
+                .try_stateless_rootless_pid_build(lease, plan, atoms)
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+            {
+                dreamvm_gc::ProcessRegionRootlessPidBuildAttempt::Appended(built) => {
+                    self.finish_resident_stateless_bif_return_build(target, built)?;
+                    return Ok(None);
+                }
+                dreamvm_gc::ProcessRegionRootlessPidBuildAttempt::NeedsInventory(_pending) => {
+                    return Err(ResidentStatelessBifFailure::TerminalInstall);
+                }
+            }
+        }
+        if let Some(direct_words) = plan.bounded_cons_direct_words() {
+            if !context.has_vacant_bounded_cons_capacity(lease, direct_words) {
+                return Ok(Some(ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnBuild {
+                        arguments,
+                        pins,
+                        plan,
+                    },
+                    retained_pins,
+                }));
+            }
+            let mut selected = Vec::new();
+            selected
+                .try_reserve_exact(arguments.len().saturating_add(pins.len()))
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            for index in arguments.iter() {
+                let holder = self
+                    .gates
+                    .resident_stateless_bif()
+                    .as_ref()
+                    .filter(|holder| {
+                        holder.generation == target.generation && holder.terminal.is_none()
+                    })
+                    .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+                let word = self
+                    .resident_bif_argument_word(holder, index)
+                    .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+                let mut pin = None;
+                context
+                    .with_term_ref(word, &mut |value| {
+                        pin = Some(dreamvm_gc::ProcessTermScope::pin_term_ref(&value));
+                    })
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                selected.push(
+                    pin.ok_or(ResidentStatelessBifFailure::TerminalInstall)?
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+                );
+            }
+            for ordinal in pins {
+                selected.push(
+                    retained_pins
+                        .get_mut(ordinal)
+                        .and_then(Option::take)
+                        .ok_or(ResidentStatelessBifFailure::TerminalInstall)?,
+                );
+            }
+            match context
+                .try_stateless_bounded_cons_build(lease, plan, selected, atoms)
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+            {
+                dreamvm_gc::ProcessRegionConsBuildAttempt::Appended(built) => {
+                    self.finish_resident_stateless_bif_return_build(target, built)?;
+                    return Ok(None);
+                }
+                dreamvm_gc::ProcessRegionConsBuildAttempt::NeedsGrowth(_pending) => {
+                    return Err(ResidentStatelessBifFailure::TerminalInstall);
+                }
+            }
         }
         let mut selected = Vec::new();
         selected

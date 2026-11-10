@@ -27,7 +27,6 @@ use loom::sync::{Condvar, Mutex, MutexGuard};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
 use dreamvm_gc::{
-    ProcessRegionFragmentInstallPreparationFailure,
     ProcessRegionOwnedTermCohortInstallPreparationFailure,
     ProcessRegionOwnedTermImportBatchInstallPreparationFailure,
     ProcessRegionOwnedTermTermBuildPreparationFailure, ProcessRegionRootAdmission,

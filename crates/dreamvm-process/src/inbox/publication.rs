@@ -2456,25 +2456,9 @@ impl PrevalidatedResidentSignalPublication {
                 }
             }
         } else {
-            match heap.admit_guarded_resident_inbox_roots(lease, admit) {
-                Ok(roots) => drop(roots),
-                Err(ProcessRegionFragmentInstallPreparationFailure::Inventory(failure)) => {
-                    return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
-                        failure: ResidentInboxPublicationRetry::Inventory(failure),
-                        recipe: restore_prevalidated_signal(credit, None, target),
-                    });
-                }
-                Err(ProcessRegionFragmentInstallPreparationFailure::EncodeFenced) => {
-                    return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
-                        failure: ResidentInboxPublicationRetry::EncodeFenced,
-                        recipe: restore_prevalidated_signal(credit, None, target),
-                    });
-                }
-                Err(
-                    ProcessRegionFragmentInstallPreparationFailure::TermDomain(_)
-                    | ProcessRegionFragmentInstallPreparationFailure::RootScratchAllocationFailure,
-                ) => return Err(ResidentInboxPublicationInstallFailure::SignalPreparation),
-            }
+            let _ = admit;
+            heap.validate_guarded_resident_inbox_domain(lease)
+                .map_err(|_| ResidentInboxPublicationInstallFailure::SignalPreparation)?;
         }
         let mut signal = target.install(outputs);
         if let Some(mode) = credit.accepted_placement {

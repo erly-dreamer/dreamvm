@@ -1606,7 +1606,7 @@ fn settle_restored_native_outcome(
 }
 
 enum DispatcherSlotOutcome {
-    Interpreter(Result<dreamvm_interp::ProcessWord, InterpError>),
+    Interpreter(Result<dreamvm_interp::ProcessWord, ()>),
     Native(
         crate::SelectedNativeScopedRunResult,
         std::time::Duration,
@@ -1747,41 +1747,48 @@ fn run_dispatcher_with_native_term_entry(
     trace_generation: &AtomicU64,
     identity_runtime_owner: &dreamvm_term::VmIdentityRuntimeOwner,
     quiet_refill: &mut crate::selected_native_execution::NativeQuietRefill<'_>,
+    out_error: &mut Option<InterpError>,
 ) -> DispatcherSlotOutcome {
     let Some(executor) = executor else {
-        return DispatcherSlotOutcome::Interpreter(dispatcher.run_in_place());
+        return DispatcherSlotOutcome::Interpreter(dispatcher.run_in_place_into(out_error));
     };
 
     loop {
         let request = match initial_request.take() {
             Some(request) => request,
-            None => match dispatcher.run_for_native_term_entry() {
-                Err(InterpError::NativeLocalCallEntryRequested(request)) => request,
-                #[cfg(feature = "scoped-transaction-jit")]
-                Err(InterpError::NativeTransactionEntryRequested(request)) => {
-                    let native_started = std::time::Instant::now();
-                    let entered = dispatcher.with_native_term_entry(|dispatcher| {
-                        enter_transaction_offer_in_dispatcher(
-                            dispatcher,
-                            executor,
-                            request,
-                            parked_native_callers,
-                            epoch,
-                            trace_generation,
-                            identity_runtime_owner,
-                            quiet_refill,
-                        )
-                    });
-                    if let Some(entered) = entered {
-                        return DispatcherSlotOutcome::Native(
-                            entered,
-                            native_started.elapsed(),
-                            dispatcher.slot_steps(),
-                        );
+            None => match dispatcher.run_for_native_term_entry_into(out_error) {
+                Ok(word) => return DispatcherSlotOutcome::Interpreter(Ok(word)),
+                Err(()) => match out_error.take() {
+                    Some(InterpError::NativeLocalCallEntryRequested(request)) => request,
+                    #[cfg(feature = "scoped-transaction-jit")]
+                    Some(InterpError::NativeTransactionEntryRequested(request)) => {
+                        let native_started = std::time::Instant::now();
+                        let entered = dispatcher.with_native_term_entry(|dispatcher| {
+                            enter_transaction_offer_in_dispatcher(
+                                dispatcher,
+                                executor,
+                                request,
+                                parked_native_callers,
+                                epoch,
+                                trace_generation,
+                                identity_runtime_owner,
+                                quiet_refill,
+                            )
+                        });
+                        if let Some(entered) = entered {
+                            return DispatcherSlotOutcome::Native(
+                                entered,
+                                native_started.elapsed(),
+                                dispatcher.slot_steps(),
+                            );
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                result => return DispatcherSlotOutcome::Interpreter(result),
+                    other => {
+                        *out_error = other;
+                        return DispatcherSlotOutcome::Interpreter(Err(()));
+                    }
+                },
             },
         };
         if request.is_return_resume()
@@ -1791,9 +1798,8 @@ fn run_dispatcher_with_native_term_entry(
                     | dreamvm_interp::NativeLocalCallEntryMode::Direct
             )
         {
-            return DispatcherSlotOutcome::Interpreter(Err(
-                InterpError::NativeLocalCallEntryRequested(request),
-            ));
+            *out_error = Some(InterpError::NativeLocalCallEntryRequested(request));
+            return DispatcherSlotOutcome::Interpreter(Err(()));
         }
 
         let native_started = std::time::Instant::now();
@@ -1839,77 +1845,86 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
     zero_charge_lexical_root_admissions: &'ctx mut usize,
     identity_runtime_owner: &dreamvm_term::VmIdentityRuntimeOwner,
     quiet_refill: &mut crate::selected_native_execution::NativeQuietRefill<'_>,
+    out_error: &mut Option<InterpError>,
 ) -> DispatcherSlotOutcome {
     let Some(executor) = executor else {
-        return DispatcherSlotOutcome::Interpreter(dispatcher.run_in_place());
+        return DispatcherSlotOutcome::Interpreter(dispatcher.run_in_place_into(out_error));
     };
     let request = match initial_request {
         Some(request) => request,
-        None => match dispatcher.run_for_native_term_entry() {
-            Err(InterpError::NativeLocalCallEntryRequested(request)) => request,
-            #[cfg(feature = "scoped-transaction-jit")]
-            Err(InterpError::NativeTransactionEntryRequested(request)) => {
-                let native_started = std::time::Instant::now();
-                #[cfg(feature = "test-observability")]
-                let refuse_workspace = refuse_transaction_workspace(&request);
-                #[cfg(not(feature = "test-observability"))]
-                let refuse_workspace = false;
-                let workspace = match if refuse_workspace {
-                    Err(dreamvm_term::PreparedLexicalSemanticWorkspaceRejection::Allocation)
-                } else {
-                    Task::try_prepare_lexical_semantic_workspace_slot(workspace_slot)
-                } {
-                    Ok(workspace) => workspace,
-                    Err(_) => {
-                        let fallback = dispatcher.fallback_native_transaction_head(&request);
-                        return run_dispatcher_with_native_term_entry(
-                            dispatcher,
-                            Some(executor),
-                            fallback,
-                            parked_native_callers,
-                            epoch,
-                            trace_generation,
-                            identity_runtime_owner,
-                            quiet_refill,
-                        );
-                    }
-                };
-                return dispatcher.with_native_term_entry_lexical(
-                    workspace,
-                    read_used_this_lease,
-                    zero_charge_lexical_root_admissions,
-                    |dispatcher| {
-                        if let Some(entered) = enter_transaction_offer_in_dispatcher(
-                            dispatcher,
-                            executor,
-                            request,
-                            parked_native_callers,
-                            epoch,
-                            trace_generation,
-                            identity_runtime_owner,
-                            quiet_refill,
-                        ) {
-                            DispatcherSlotOutcome::Native(
-                                entered,
-                                native_started.elapsed(),
-                                dispatcher.slot_steps(),
-                            )
-                        } else {
-                            run_dispatcher_with_native_term_entry(
+        None => match dispatcher.run_for_native_term_entry_into(out_error) {
+            Ok(word) => return DispatcherSlotOutcome::Interpreter(Ok(word)),
+            Err(()) => match out_error.take() {
+                Some(InterpError::NativeLocalCallEntryRequested(request)) => request,
+                #[cfg(feature = "scoped-transaction-jit")]
+                Some(InterpError::NativeTransactionEntryRequested(request)) => {
+                    let native_started = std::time::Instant::now();
+                    #[cfg(feature = "test-observability")]
+                    let refuse_workspace = refuse_transaction_workspace(&request);
+                    #[cfg(not(feature = "test-observability"))]
+                    let refuse_workspace = false;
+                    let workspace = match if refuse_workspace {
+                        Err(dreamvm_term::PreparedLexicalSemanticWorkspaceRejection::Allocation)
+                    } else {
+                        Task::try_prepare_lexical_semantic_workspace_slot(workspace_slot)
+                    } {
+                        Ok(workspace) => workspace,
+                        Err(_) => {
+                            let fallback = dispatcher.fallback_native_transaction_head(&request);
+                            return run_dispatcher_with_native_term_entry(
                                 dispatcher,
                                 Some(executor),
-                                None,
+                                fallback,
                                 parked_native_callers,
                                 epoch,
                                 trace_generation,
                                 identity_runtime_owner,
                                 quiet_refill,
-                            )
+                                out_error,
+                            );
                         }
-                    },
-                );
-            }
-            result => return DispatcherSlotOutcome::Interpreter(result),
+                    };
+                    return dispatcher.with_native_term_entry_lexical(
+                        workspace,
+                        read_used_this_lease,
+                        zero_charge_lexical_root_admissions,
+                        |dispatcher| {
+                            if let Some(entered) = enter_transaction_offer_in_dispatcher(
+                                dispatcher,
+                                executor,
+                                request,
+                                parked_native_callers,
+                                epoch,
+                                trace_generation,
+                                identity_runtime_owner,
+                                quiet_refill,
+                            ) {
+                                DispatcherSlotOutcome::Native(
+                                    entered,
+                                    native_started.elapsed(),
+                                    dispatcher.slot_steps(),
+                                )
+                            } else {
+                                run_dispatcher_with_native_term_entry(
+                                    dispatcher,
+                                    Some(executor),
+                                    None,
+                                    parked_native_callers,
+                                    epoch,
+                                    trace_generation,
+                                    identity_runtime_owner,
+                                    quiet_refill,
+                                    out_error,
+                                )
+                            }
+                        },
+                    );
+                }
+                other => {
+                    *out_error = other;
+                    return DispatcherSlotOutcome::Interpreter(Err(()));
+                }
+            },
         },
     };
     if request.is_return_resume()
@@ -1919,9 +1934,8 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                 | dreamvm_interp::NativeLocalCallEntryMode::Direct
         )
     {
-        return DispatcherSlotOutcome::Interpreter(Err(
-            InterpError::NativeLocalCallEntryRequested(request),
-        ));
+        *out_error = Some(InterpError::NativeLocalCallEntryRequested(request));
+        return DispatcherSlotOutcome::Interpreter(Err(()));
     }
 
     if request.entry_mode() == dreamvm_interp::NativeLocalCallEntryMode::Direct {
@@ -1954,6 +1968,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                 trace_generation,
                 identity_runtime_owner,
                 quiet_refill,
+                out_error,
             ),
         };
     }
@@ -1973,6 +1988,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                 trace_generation,
                 identity_runtime_owner,
                 quiet_refill,
+                out_error,
             );
         }
     };
@@ -2011,6 +2027,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                 trace_generation,
                 identity_runtime_owner,
                 quiet_refill,
+                out_error,
             )
         },
     )
@@ -8751,7 +8768,9 @@ impl Scheduler {
                             let process_services = active_kernel.services();
 
                             {
-                                task.with_lexical_semantic_workspace_slot(
+                                let mut slot_stop_error: Option<InterpError> = None;
+                                let (outcome_word, wakeups, signal_wakeups, slot_elapsed) =
+                                    task.with_lexical_semantic_workspace_slot(
                                     |interp, workspace_slot, home_module, parked_native_callers, reduction_accounting| {
                                         // Every resident view is created below the Task's
                                         // higher-ranked loan. `ProcessBifCtx` is invariant
@@ -8979,10 +8998,11 @@ impl Scheduler {
                                                 native_started.elapsed(),
                                                 result.1,
                                             ));
-                                                            return (
-                                                Err(InterpError::Yielded {
-                                                    resume_ip: interp.ip,
-                                                }),
+                                            slot_stop_error = Some(InterpError::Yielded {
+                                                resume_ip: interp.ip,
+                                            });
+                                            return (
+                                                Err(()),
                                                 Vec::new(),
                                                 Vec::new(),
                                                 None,
@@ -9003,8 +9023,7 @@ impl Scheduler {
                                         }
                                         // Preserve the completed interpreter handoff without
                                         // allocating after an effect or refusal.
-                                        #[allow(clippy::result_large_err)]
-                                        let outcome = if workspace_slot.is_some() {
+                                        let outcome_word = if workspace_slot.is_some() {
                                             let workspace = &mut workspace_slot
                                                 .as_deref_mut()
                                                 .expect("the checked workspace slot remains present")[0];
@@ -9041,10 +9060,15 @@ impl Scheduler {
                                                             .selected_trace_pattern_generation,
                                                         slot.identity_runtime_owner,
                                                         &mut quiet_refill,
+                                                        &mut slot_stop_error,
                                                     );
                                                     slot_steps.set(dispatcher.slot_steps());
                                                     #[cfg(feature = "scoped-transaction-jit")]
-                                                    if matches!(&dispatch_result, DispatcherSlotOutcome::Interpreter(Err(InterpError::ResidentSourceRetirementRequired { .. })))
+                                                    if matches!(&dispatch_result, DispatcherSlotOutcome::Interpreter(Err(())))
+                                                        && matches!(
+                                                            slot_stop_error.as_ref(),
+                                                            Some(InterpError::ResidentSourceRetirementRequired { .. })
+                                                        )
                                                         && let Some(source) = dispatcher.take_retiring_completed_transaction_source()
                                                     {
                                                         completed_source.set(Some((source, false)));
@@ -9063,9 +9087,10 @@ impl Scheduler {
                                                                 native_elapsed,
                                                                 slot_steps,
                                                             ));
-                                                            Err(InterpError::Yielded {
+                                                            slot_stop_error = Some(InterpError::Yielded {
                                                                 resume_ip: interp.ip,
-                                                            })
+                                                            });
+                                                            Err(())
                                                         }
                                                     }
                                                 },
@@ -9102,10 +9127,15 @@ impl Scheduler {
                                                 &mut zero_charge_lexical_root_admissions,
                                                 slot.identity_runtime_owner,
                                                 &mut quiet_refill,
+                                                &mut slot_stop_error,
                                             );
                                             slot_steps.set(dispatcher.slot_steps());
                                             #[cfg(feature = "scoped-transaction-jit")]
-                                            if matches!(&dispatch_result, DispatcherSlotOutcome::Interpreter(Err(InterpError::ResidentSourceRetirementRequired { .. })))
+                                            if matches!(&dispatch_result, DispatcherSlotOutcome::Interpreter(Err(())))
+                                                && matches!(
+                                                    slot_stop_error.as_ref(),
+                                                    Some(InterpError::ResidentSourceRetirementRequired { .. })
+                                                )
                                                 && let Some(source) = dispatcher.take_retiring_completed_transaction_source()
                                             {
                                                 completed_source.set(Some((source, false)));
@@ -9124,9 +9154,10 @@ impl Scheduler {
                                                         native_elapsed,
                                                         slot_steps,
                                                     ));
-                                                    Err(InterpError::Yielded {
+                                                    slot_stop_error = Some(InterpError::Yielded {
                                                         resume_ip: interp.ip,
-                                                    })
+                                                    });
+                                                    Err(())
                                                 }
                                             }
                                         };
@@ -9137,13 +9168,19 @@ impl Scheduler {
                                         let signal_wakeups = Vec::new();
 
                                         (
-                                            outcome,
+                                            outcome_word,
                                             wakeups,
                                             signal_wakeups,
                                             slot_elapsed,
                                         )
                                     },
-                                )
+                                );
+                                let outcome = outcome_word.map_err(|()| {
+                                    slot_stop_error
+                                        .take()
+                                        .expect("dispatcher stop installed its error")
+                                });
+                                (outcome, wakeups, signal_wakeups, slot_elapsed)
                             }
                         };
 

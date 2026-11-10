@@ -21,9 +21,12 @@ use dreamvm_error::{
     charge_owner = "continuation"
 )]
 pub fn bif_reverse_2_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    if let Some(outcome) = try_fast_reverse_2(call, args) {
+        return outcome;
+    }
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_reverse(
         YieldingRootSeed::Argument(0),
         YieldingRootSeed::Argument(1),
@@ -31,8 +34,68 @@ pub fn bif_reverse_2_selected<'call>(
 }
 
 const REVERSE_CELLS_PER_REDUCTION: usize = 40;
+const REVERSE_FAST_MAX_CELLS: usize = REVERSE_CELLS_PER_REDUCTION - 1;
+const REVERSE_BATCH_CELLS: usize = 64;
 const REVERSE_REDUCTIONS_PER_SLICE: usize = 4_000;
 const REVERSE_CELLS_PER_SLICE: usize = REVERSE_CELLS_PER_REDUCTION * REVERSE_REDUCTIONS_PER_SLICE;
+
+fn try_fast_reverse_2<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> Option<dreamvm_bif_traits::NativeOutcome<'call>> {
+    use dreamvm_bif_traits::{RegionSetListVisit, TermRefListItem};
+
+    let visit = args
+        .with_term_ref(0, |list| list.visit_list(REVERSE_FAST_MAX_CELLS, |_| true))
+        .ok()?
+        .ok()?;
+    let RegionSetListVisit::Proper { elements } = visit else {
+        return None;
+    };
+    if elements == 0 {
+        return call.return_argument(args, 1).ok();
+    }
+    let mut pins = Vec::new();
+    pins.try_reserve_exact(elements).ok()?;
+    let mut pin_failed = false;
+    let second_visit = args
+        .with_term_ref(0, |list| {
+            list.visit_list(REVERSE_FAST_MAX_CELLS, |item| match item {
+                TermRefListItem::Element(head) => match call.pin(head) {
+                    Ok(pinned) => {
+                        pins.push(pinned);
+                        true
+                    }
+                    Err(_) => {
+                        pin_failed = true;
+                        false
+                    }
+                },
+                TermRefListItem::ImproperTail(_) => {
+                    pin_failed = true;
+                    false
+                }
+            })
+        })
+        .ok()?
+        .ok()?;
+    if pin_failed
+        || second_visit != (RegionSetListVisit::Proper { elements })
+        || pins.len() != elements
+    {
+        return None;
+    }
+    let count = pins.len();
+    call.return_built_with_pins(args, &[1], &pins, move |builder| {
+        let mut acc = builder.argument(0)?;
+        for index in 0..count {
+            let head = builder.pinned(index)?;
+            acc = builder.cons(head, acc)?;
+        }
+        builder.select(acc)
+    })
+    .ok()
+}
 
 fn start_reverse(list: YieldingRootSeed, acc: YieldingRootSeed) -> YieldingBifStart {
     YieldingBifStart::new(ReverseSeed { list, acc })
@@ -102,31 +165,75 @@ fn selected_cons_onto(
     })
 }
 
+fn flush_reverse_batch(
+    context: &mut YieldingResumeContext<'_>,
+    target: YieldingRootId,
+    heads: &mut [YieldingRootId; REVERSE_BATCH_CELLS + 1],
+    len: &mut usize,
+) -> Result<(), YieldingResumeFailure> {
+    let count = *len;
+    if count == 0 {
+        return Ok(());
+    }
+    heads[count] = target;
+    context.replace_root(target, &heads[..=count], |builder, roots| {
+        let mut list = builder.existing(
+            roots
+                .get(count)
+                .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+        )?;
+        for ordinal in 0..count {
+            let head = builder.existing(
+                roots
+                    .get(ordinal)
+                    .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            list = builder.cons(head, list)?;
+        }
+        builder.select_result(list)
+    })?;
+    for head in heads[..count].iter().copied() {
+        context.release_root(head)?;
+    }
+    *len = 0;
+    Ok(())
+}
+
 impl YieldingBifContinuation for ReverseContinuation {
     fn resume(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let mut batch = [self.acc; REVERSE_BATCH_CELLS + 1];
+        let mut batch_len = 0usize;
         for scanned in 0..REVERSE_CELLS_PER_SLICE {
             match context.pop_list_root(self.list)? {
                 YieldingListCell::Nil => {
+                    flush_reverse_batch(context, self.acc, &mut batch, &mut batch_len)?;
                     context.return_root(self.acc)?;
                     return Ok(YieldingBifStep::Complete {
                         reductions: Self::reductions_for(scanned),
                     });
                 }
                 YieldingListCell::Improper => {
+                    for head in batch[..batch_len].iter().copied() {
+                        context.release_root(head)?;
+                    }
                     context.raise_badarg()?;
                     return Ok(YieldingBifStep::Complete {
                         reductions: Self::reductions_for(scanned),
                     });
                 }
                 YieldingListCell::Cons { head } => {
-                    selected_cons_onto(context, self.acc, head)?;
-                    context.release_root(head)?;
+                    batch[batch_len] = head;
+                    batch_len += 1;
+                    if batch_len == REVERSE_BATCH_CELLS {
+                        flush_reverse_batch(context, self.acc, &mut batch, &mut batch_len)?;
+                    }
                 }
             }
         }
+        flush_reverse_batch(context, self.acc, &mut batch, &mut batch_len)?;
         Ok(YieldingBifStep::Yielded {
             reductions: REVERSE_REDUCTIONS_PER_SLICE as u32,
         })

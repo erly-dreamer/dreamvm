@@ -2585,6 +2585,75 @@ impl RegionSetOwner {
         Ok(Some((result, published)))
     }
 
+    pub(super) fn append_float_in_geometry(
+        &mut self,
+        geometry: &SegmentGeometry,
+        value: f64,
+    ) -> Result<Option<(ExecutionWord, CanonicalDescriptor)>, RegionSetTermBuildRejection> {
+        let float_desc = ResidentFloatDescriptor::new(value)
+            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        let (descriptor, cold_end, publication, index, generation, exported_root) = {
+            let source = LiveB5Source::from_geometry(self, geometry)
+                .map_err(map_term_build_relocation_rejection)?;
+            if !collection::direct_tail_fits(source.descriptor, source.descriptor.young_len) {
+                return Ok(None);
+            }
+            let Some(cold_slots) =
+                prepare_cold_slot_append(&source, 1).map_err(map_term_build_build_rejection)?
+            else {
+                return Ok(None);
+            };
+            let index = cold_slots.indices[0];
+            let generation = source
+                .core
+                .cold
+                .get(index)
+                .map_or(DescriptorSlotGeneration::INITIAL, |slot| slot.generation);
+            let one_based = index
+                .checked_add(1)
+                .and_then(|index| u32::try_from(index).ok())
+                .ok_or(RegionSetTermBuildRejection::Capacity)?;
+            let word = ExecutionWord::external(ExternalKind::Boxed, one_based, 0)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            (
+                source.descriptor,
+                cold_slots.cold_len,
+                source.marker().pin_receipt(),
+                index,
+                generation,
+                word,
+            )
+        };
+        let mut records = [(
+            DescriptorRecordPlan {
+                kind: DescriptorRecordKind::ResidentFloat,
+                index,
+            },
+            Some(PreparedTermBuildTailRecord::Resident(ColdRecord::Float(
+                float_desc,
+            ))),
+            ColdDescriptorSlot {
+                generation,
+                age: HeapObjectAge::Fresh,
+                placement: HeapObjectPlacement::Heap,
+            },
+        )];
+        self.commit_prepared_term_tail(PreparedTermBuildTail {
+            placement: HeapObjectPlacement::Heap,
+            publication,
+            descriptor,
+            young_end: descriptor.young_len,
+            cold_end,
+            words: &[][..],
+            starts: PreparedTermTailStarts::Borrowed(&[]),
+            records: &mut records,
+        });
+        let published = self
+            .current_descriptor()
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        Ok(Some((exported_root, published)))
+    }
+
     pub(super) fn prepare_single_tuple_tail_in_source(
         source: &LiveB5Source<'_>,
         words: usize,
@@ -3235,6 +3304,40 @@ impl RegionSetOwner {
             Ok(None) => Ok(Err(plan)),
             Err(rejection) => Err((plan, rejection)),
         }
+    }
+
+    /// Return `true` when vacant cold-descriptor and direct-tail capacity can
+    /// absorb one rootless PID leaf without moving or growing this owner.
+    #[doc(hidden)]
+    pub fn has_vacant_rootless_pid_capacity(&self, lease: &SchedulerTermLease) -> bool {
+        if self.root_scan_identity(lease).is_err() {
+            return false;
+        }
+        let Ok(source) = LiveB5Source::open_region_set_detach(self) else {
+            return false;
+        };
+        collection::direct_tail_fits(source.descriptor, source.descriptor.young_len)
+            && matches!(prepare_cold_slot_append(&source, 1), Ok(Some(_)))
+    }
+
+    /// Return `true` when vacant young direct-word capacity can absorb a
+    /// bounded cons plan of `direct_words` without moving or growing this owner.
+    #[doc(hidden)]
+    pub fn has_vacant_bounded_cons_capacity(
+        &self,
+        lease: &SchedulerTermLease,
+        direct_words: usize,
+    ) -> bool {
+        if self.root_scan_identity(lease).is_err() {
+            return false;
+        }
+        let Ok(source) = LiveB5Source::open_region_set_detach(self) else {
+            return false;
+        };
+        matches!(
+            Self::has_cons_build_capacity(&source, direct_words),
+            Ok(true)
+        )
     }
 
     /// Append a bounded sealed cons plan without moving this exact owner.

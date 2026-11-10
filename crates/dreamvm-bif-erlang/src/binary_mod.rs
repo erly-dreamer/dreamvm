@@ -370,8 +370,18 @@ mod selected_longest_common_tests {
 /// (~line 879) and `create_acdata` (~line 700).
 
 #[derive(Clone)]
+enum CompiledPatternBackend {
+    /// Single-byte needle (`memchr::memchr`, zero heap allocation on compile).
+    SingleByte(u8),
+    /// Multi-byte single needle (`memchr::memmem::Finder`, SIMD prefilter + two-way).
+    SingleFinder(Arc<memchr::memmem::Finder<'static>>),
+    /// Multi-pattern Aho-Corasick automaton (`MatchKind::LeftmostLongest`).
+    Multi(Arc<NFA>),
+}
+
+#[derive(Clone)]
 struct CompiledPattern {
-    /// Compiled automaton.  `MatchKind::LeftmostLongest` matches OTP's
+    /// Compiled pattern backend. `MatchKind::LeftmostLongest` on `Multi` matches OTP's
     /// `binary:match`/`matches` tie-break: at a given start position the
     /// LONGEST pattern wins, independent of declaration order (POSIX leftmost-
     /// longest). `LeftmostFirst` instead prefers the earliest-declared pattern,
@@ -379,15 +389,13 @@ struct CompiledPattern {
     /// is `[{1,2}]` in OTP (longest), not `[{1,1}]`.
     ///
     /// OTP docs (`binary:matches/2`): on overlapping matches "the first and
-    /// longest" match is returned. Both the C Boyer-Moore and Aho-Corasick
-    /// backends report the longest match starting at the leftmost position.
-    automaton: Arc<NFA>,
-    /// The tag `compile_pattern/1` paired this automaton with: `"bm"` for one
+    /// longest" match is returned. Both the single-pattern SIMD search and
+    /// Aho-Corasick backends report the longest match starting at the leftmost position.
+    backend: CompiledPatternBackend,
+    /// The tag `compile_pattern/1` paired this pattern with: `"bm"` for one
     /// pattern, `"ac"` for two or more.
     ///
-    /// DREAM runs both through the same Aho-Corasick engine, so the tag has no
-    /// effect on matching -- but it is still part of the VALUE, and OTP checks
-    /// it. `erl_bif_binary.c`'s `get_binary_match_data` rejects the pair when
+    /// `erl_bif_binary.c`'s `get_binary_match_data` rejects the pair when
     /// the tag disagrees with the magic binary's destructor (`cleanup_my_data_bm`
     /// vs `cleanup_my_data_ac`), so `binary:match(Subject, {bm, AcRef})` is
     /// `badarg` on C BEAM even though the referenced automaton is perfectly
@@ -410,10 +418,30 @@ impl CompiledPattern {
         I: IntoIterator<Item = P>,
         P: AsRef<[u8]>,
     {
+        if tag == "bm" {
+            let mut iter = patterns.into_iter();
+            let first = iter.next()?;
+            debug_assert!(iter.next().is_none(), "bm tag requires a single pattern");
+            let needle = first.as_ref();
+            if needle.is_empty() {
+                return None;
+            }
+            let backend = if let [byte] = needle {
+                CompiledPatternBackend::SingleByte(*byte)
+            } else {
+                CompiledPatternBackend::SingleFinder(Arc::new(
+                    memchr::memmem::Finder::new(needle).into_owned(),
+                ))
+            };
+            return Some(Self { backend, tag });
+        }
         let mut builder = NFA::builder();
         builder.match_kind(MatchKind::LeftmostLongest);
         let automaton = Arc::new(builder.build(patterns).ok()?);
-        Some(Self { automaton, tag })
+        Some(Self {
+            backend: CompiledPatternBackend::Multi(automaton),
+            tag,
+        })
     }
 }
 
@@ -1171,43 +1199,149 @@ enum MatchWindow {
 fn selected_match_scanner(
     compiled: CompiledPattern,
 ) -> Result<SelectedMatchScanner, ExceptionSpec> {
-    let automaton = compiled.automaton;
-    let start = automaton
-        .start_state(Anchored::No)
-        .map_err(|_| ExceptionSpec::RustPanic)?;
-    let mut state = start;
-    let mut candidate = None;
-    Ok(Box::new(move |bytes, offset, final_window, mode| {
-        if matches!(mode, MatchScanMode::Restart) {
-            state = start;
-            candidate = None;
+    match compiled.backend {
+        CompiledPatternBackend::SingleByte(needle) => {
+            let mut settled: Option<Option<(usize, usize)>> = None;
+            Ok(Box::new(move |bytes, offset, final_window, mode| {
+                if matches!(mode, MatchScanMode::Restart) {
+                    settled = None;
+                }
+                if let Some(found) = settled {
+                    return MatchWindow::Done {
+                        consumed: bytes.len().min(1),
+                        found,
+                    };
+                }
+                if let Some(pos) = memchr::memchr(needle, bytes) {
+                    let found = Some((offset + pos, 1));
+                    settled = Some(found);
+                    return MatchWindow::Done {
+                        consumed: pos + 1,
+                        found,
+                    };
+                }
+                if final_window {
+                    settled = Some(None);
+                    MatchWindow::Done {
+                        consumed: bytes.len(),
+                        found: None,
+                    }
+                } else {
+                    MatchWindow::Continue {
+                        consumed: bytes.len(),
+                    }
+                }
+            }))
         }
-        for (index, byte) in bytes.iter().enumerate() {
-            state = automaton.next_state(Anchored::No, state, *byte);
-            if automaton.is_dead(state) {
-                return MatchWindow::Done {
-                    consumed: index + 1,
-                    found: candidate,
-                };
-            }
-            if automaton.is_match(state) {
-                let pattern = automaton.match_pattern(state, 0);
-                let length = automaton.pattern_len(pattern);
-                let end = offset + index + 1;
-                candidate = Some((end - length, length));
-            }
+        CompiledPatternBackend::SingleFinder(finder) => {
+            let k = finder.needle().len();
+            debug_assert!(k >= 2, "SingleFinder handles needles of length >= 2");
+            let mut overlap: Vec<u8> = Vec::new();
+            let mut settled: Option<Option<(usize, usize)>> = None;
+            Ok(Box::new(move |bytes, offset, final_window, mode| {
+                if matches!(mode, MatchScanMode::Restart) {
+                    overlap.clear();
+                    settled = None;
+                }
+                if let Some(found) = settled {
+                    return MatchWindow::Done {
+                        consumed: bytes.len().min(1),
+                        found,
+                    };
+                }
+                if !overlap.is_empty() {
+                    let prev_len = overlap.len();
+                    let take = bytes.len().min(k - 1);
+                    overlap.extend_from_slice(&bytes[..take]);
+                    if let Some(rel_pos) = finder.find(&overlap) {
+                        let match_start = (offset - prev_len) + rel_pos;
+                        let consumed = (match_start + k) - offset;
+                        let found = Some((match_start, k));
+                        overlap.clear();
+                        settled = Some(found);
+                        return MatchWindow::Done { consumed, found };
+                    }
+                    if bytes.len() < k {
+                        if final_window {
+                            overlap.clear();
+                            settled = Some(None);
+                            return MatchWindow::Done {
+                                consumed: bytes.len(),
+                                found: None,
+                            };
+                        }
+                        if overlap.len() > k - 1 {
+                            let drop_n = overlap.len() - (k - 1);
+                            overlap.drain(..drop_n);
+                        }
+                        return MatchWindow::Continue {
+                            consumed: bytes.len(),
+                        };
+                    }
+                    overlap.clear();
+                }
+                if let Some(pos) = finder.find(bytes) {
+                    let found = Some((offset + pos, k));
+                    settled = Some(found);
+                    return MatchWindow::Done {
+                        consumed: pos + k,
+                        found,
+                    };
+                }
+                if final_window {
+                    settled = Some(None);
+                    MatchWindow::Done {
+                        consumed: bytes.len(),
+                        found: None,
+                    }
+                } else {
+                    let keep = bytes.len().min(k - 1);
+                    overlap.extend_from_slice(&bytes[bytes.len() - keep..]);
+                    MatchWindow::Continue {
+                        consumed: bytes.len(),
+                    }
+                }
+            }))
         }
-        if final_window {
-            MatchWindow::Done {
-                consumed: bytes.len(),
-                found: candidate,
-            }
-        } else {
-            MatchWindow::Continue {
-                consumed: bytes.len(),
-            }
+        CompiledPatternBackend::Multi(automaton) => {
+            let start = automaton
+                .start_state(Anchored::No)
+                .map_err(|_| ExceptionSpec::RustPanic)?;
+            let mut state = start;
+            let mut candidate = None;
+            Ok(Box::new(move |bytes, offset, final_window, mode| {
+                if matches!(mode, MatchScanMode::Restart) {
+                    state = start;
+                    candidate = None;
+                }
+                for (index, byte) in bytes.iter().enumerate() {
+                    state = automaton.next_state(Anchored::No, state, *byte);
+                    if automaton.is_dead(state) {
+                        return MatchWindow::Done {
+                            consumed: index + 1,
+                            found: candidate,
+                        };
+                    }
+                    if automaton.is_match(state) {
+                        let pattern = automaton.match_pattern(state, 0);
+                        let length = automaton.pattern_len(pattern);
+                        let end = offset + index + 1;
+                        candidate = Some((end - length, length));
+                    }
+                }
+                if final_window {
+                    MatchWindow::Done {
+                        consumed: bytes.len(),
+                        found: candidate,
+                    }
+                } else {
+                    MatchWindow::Continue {
+                        consumed: bytes.len(),
+                    }
+                }
+            }))
         }
-    }))
+    }
 }
 
 #[cfg(test)]
@@ -1336,6 +1470,37 @@ mod scanner_reuse_tests {
             trace(&pattern, &subject, MATCH_BYTES_PER_SLICE, true),
             trace(&pattern, &subject, MATCH_BYTES_PER_SLICE, false)
         );
+        for (single, subj) in [
+            (b"a".as_slice(), b"aaa".as_slice()),
+            (b"\n".as_slice(), b"hello\nworld\n\nend".as_slice()),
+            (b"ab".as_slice(), subject.as_slice()),
+            (b"abcd".as_slice(), b"abcxabcdabcd".as_slice()),
+            (b"zz".as_slice(), b"abc".as_slice()),
+        ] {
+            let bm = CompiledPattern::build([single], "bm").unwrap();
+            let ac = CompiledPattern::build([single], "ac").unwrap();
+            for window in [1, 2, 3, MATCH_BYTES_PER_SLICE] {
+                assert_eq!(
+                    trace(&bm, subj, window, true),
+                    trace(&bm, subj, window, false)
+                );
+                let bm_found: Vec<_> = trace(&bm, subj, window, true)
+                    .into_iter()
+                    .filter_map(|(_, w, _)| match w {
+                        MatchWindow::Done { found: Some(m), .. } => Some(m),
+                        _ => None,
+                    })
+                    .collect();
+                let ac_found: Vec<_> = trace(&ac, subj, window, true)
+                    .into_iter()
+                    .filter_map(|(_, w, _)| match w {
+                        MatchWindow::Done { found: Some(m), .. } => Some(m),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(bm_found, ac_found);
+            }
+        }
     }
 }
 

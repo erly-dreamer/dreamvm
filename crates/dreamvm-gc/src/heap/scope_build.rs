@@ -953,6 +953,48 @@ impl ProcessTermScope<'_> {
         Ok(built)
     }
 
+    /// Append one finite float into vacant cold-descriptor capacity, if it fits.
+    ///
+    /// # Errors
+    /// Rejects encode-fenced heaps or non-finite floats before mutation.
+    #[doc(hidden)]
+    pub fn try_put_float(
+        &mut self,
+        value: f64,
+    ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
+        if self.is_encode_fenced() {
+            return Err(RegionSetTermBuildRejection::EncodeFenced);
+        }
+        let built = self.region.try_append_float(value)?;
+        if built.is_some() {
+            self.policy.account_constructed_words(2);
+            dreamvm_term::commit_young_alloc_words(2);
+        }
+        Ok(built)
+    }
+
+    /// Check whether a rootless PID leaf fits in vacant cold capacity.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_vacant_rootless_pid_capacity(&self, lease: &SchedulerTermLease) -> bool {
+        !self.is_encode_fenced() && self.region.owner().has_vacant_rootless_pid_capacity(lease)
+    }
+
+    /// Check whether `direct_words` of bounded cons cells fit in vacant young capacity.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_vacant_bounded_cons_capacity(
+        &self,
+        lease: &SchedulerTermLease,
+        direct_words: usize,
+    ) -> bool {
+        !self.is_encode_fenced()
+            && self
+                .region
+                .owner()
+                .has_vacant_bounded_cons_capacity(lease, direct_words)
+    }
+
     /// Try a bounded rooted-cons plan before enumerating complete roots.
     ///
     /// Sources stay in the caller's selected slab. Transient pins validate the

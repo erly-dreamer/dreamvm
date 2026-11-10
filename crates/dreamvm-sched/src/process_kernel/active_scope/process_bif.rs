@@ -3750,30 +3750,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         relationship: None,
                     });
                 };
-                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                let root_plan = RootCountPlan::running(
-                    self.process(),
-                    &task.interp,
-                    x_extent,
-                    y_extent,
-                    task.parked_apply_task(),
-                );
-                let payload = self
-                    .with_running_root_inventory(
-                        task,
-                        x_extent,
-                        y_extent,
-                        root_plan,
-                        |term_lease, inventory| {
-                            inventory.detach_direct_process_bif_argument(
-                                heap_scope,
-                                term_lease,
-                                call,
-                                request.message_argument,
-                            )
-                        },
-                    )
-                    .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
+                let term_lease = self.context.state.term_domain_lease();
+                let payload = task.interp.detach_direct_process_bif_argument(
+                    call,
+                    heap_scope,
+                    term_lease,
+                    request.message_argument,
+                )?;
                 let delivery = route
                     .prepare_recipient_timer_arm(request.deadline, payload, request.kind, ack)
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;

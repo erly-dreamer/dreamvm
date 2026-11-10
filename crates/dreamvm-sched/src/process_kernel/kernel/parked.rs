@@ -787,12 +787,70 @@ impl ProcessKernel {
                     };
                     ResumeFailure::new(kind, false)
                 })?;
+            let pending = match heap_scope.try_term_tail_build(
+                term_lease,
+                plan,
+                Vec::new(),
+                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+            ) {
+                Ok(dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built)) => {
+                    if let Some(prepared_pg_flush) = prepared_pg_flush {
+                        resident
+                            .process_mut()
+                            .inbox
+                            .commit_resident_message_flush(prepared_pg_flush);
+                    }
+                    task.interp.publish_parked_trap_return_build(built);
+                    return Ok(());
+                }
+                Ok(dreamvm_gc::ProcessRegionTermTailBuildAttempt::NeedsInventory(pending)) => {
+                    pending
+                }
+                Err(dreamvm_gc::ProcessRegionTermTailBuildFailure::Unprepared {
+                    failure, ..
+                }) => {
+                    let kind = match failure {
+                        PreparationFailure::Inventory(_) => ResumeFailureKind::RootInventory,
+                        PreparationFailure::Plan(
+                            dreamvm_term::TermBuildPlanPreparationRejection::AtomResolution(_),
+                        ) => ResumeFailureKind::AtomResolution,
+                        PreparationFailure::Plan(
+                            dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
+                        )
+                        | PreparationFailure::Pins(
+                            dreamvm_term::RegionSetPinnedTermBatchRejection::Allocation,
+                        )
+                        | PreparationFailure::RootScratchAllocationFailure => {
+                            ResumeFailureKind::Resource
+                        }
+                        PreparationFailure::Plan(_) | PreparationFailure::Pins(_) => {
+                            ResumeFailureKind::Build
+                        }
+                        PreparationFailure::TermDomain(_) => ResumeFailureKind::Install,
+                    };
+                    return Err(ResumeFailure::new(kind, false));
+                }
+                Err(dreamvm_gc::ProcessRegionTermTailBuildFailure::Refused {
+                    rejection, ..
+                }) => {
+                    let kind = match rejection {
+                        dreamvm_term::RegionSetTermBuildRejection::Allocation
+                        | dreamvm_term::RegionSetTermBuildRejection::Capacity => {
+                            ResumeFailureKind::Resource
+                        }
+                        _ => ResumeFailureKind::Install,
+                    };
+                    return Err(ResumeFailure::new(kind, false));
+                }
+            };
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-            let root_plan =
-                RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent, task.parked_apply_task());
-            let root_map = root_plan
-                .terminal_term_build_root_map()
-                .map_err(|_| ResumeFailure::new(ResumeFailureKind::RootInventory, false))?;
+            let root_plan = RootCountPlan::running(
+                resident.process(),
+                &task.interp,
+                x_extent,
+                y_extent,
+                task.parked_apply_task(),
+            );
             let authorities = BeamResidentRootAuthorities {
                 state: state_roots,
                 store,
@@ -808,11 +866,9 @@ impl ProcessKernel {
             );
             let inventory = RunningRootInventory::new(scope, root_plan);
             let mut retained_zero_roots = None;
-            let prepared = match heap_scope.prepare_term_build(
+            let prepared = match heap_scope.prepare_term_tail_build_with_inventory(
                 term_lease,
-                plan,
-                root_map,
-                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                pending,
                 |admission| {
                     let inventory = inventory.admit(admission)?;
                     let (roots, zero_roots) = inventory.into_process_region_install_parts();
@@ -821,26 +877,40 @@ impl ProcessKernel {
                 },
             ) {
                 Ok(prepared) => prepared,
-                Err(PreparationFailure::Inventory(_)) => {
-                    return Err(ResumeFailure::new(ResumeFailureKind::RootInventory, false));
-                }
-                Err(PreparationFailure::Plan(
-                    dreamvm_term::TermBuildPlanPreparationRejection::AtomResolution(_),
+                Err((
+                    _pending,
+                    dreamvm_gc::ProcessRegionTermTailInventoryFailure::Preparation(failure),
                 )) => {
-                    return Err(ResumeFailure::new(ResumeFailureKind::AtomResolution, false));
+                    let kind = match failure {
+                        PreparationFailure::Inventory(_) => ResumeFailureKind::RootInventory,
+                        PreparationFailure::Plan(
+                            dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
+                        )
+                        | PreparationFailure::Pins(
+                            dreamvm_term::RegionSetPinnedTermBatchRejection::Allocation,
+                        )
+                        | PreparationFailure::RootScratchAllocationFailure => {
+                            ResumeFailureKind::Resource
+                        }
+                        PreparationFailure::Plan(_) | PreparationFailure::Pins(_) => {
+                            ResumeFailureKind::Build
+                        }
+                        PreparationFailure::TermDomain(_) => ResumeFailureKind::Install,
+                    };
+                    return Err(ResumeFailure::new(kind, false));
                 }
-                Err(PreparationFailure::Plan(
-                    dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
-                ) | PreparationFailure::Pins(
-                    dreamvm_term::RegionSetPinnedTermBatchRejection::Allocation,
-                ) | PreparationFailure::RootScratchAllocationFailure) => {
-                    return Err(ResumeFailure::new(ResumeFailureKind::Resource, false));
-                }
-                Err(PreparationFailure::Plan(_) | PreparationFailure::Pins(_)) => {
-                    return Err(ResumeFailure::new(ResumeFailureKind::Build, false));
-                }
-                Err(PreparationFailure::TermDomain(_)) => {
-                    return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
+                Err((
+                    _pending,
+                    dreamvm_gc::ProcessRegionTermTailInventoryFailure::Build(rejection),
+                )) => {
+                    let kind = match rejection {
+                        dreamvm_term::RegionSetTermBuildRejection::Allocation
+                        | dreamvm_term::RegionSetTermBuildRejection::Capacity => {
+                            ResumeFailureKind::Resource
+                        }
+                        _ => ResumeFailureKind::Install,
+                    };
+                    return Err(ResumeFailure::new(kind, false));
                 }
             };
             let retained_zero_roots = retained_zero_roots

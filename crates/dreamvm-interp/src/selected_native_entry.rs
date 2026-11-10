@@ -1167,11 +1167,15 @@ impl ProcessImpl {
         self.native_local_call.external_spare = Some(attachment);
         Some(request)
     }
+    #[inline]
     pub(super) fn retire_uncommitted_native_external_caller(
         &mut self,
         owner: Option<&ExecutionModuleOwner>,
         terminal: bool,
     ) {
+        if self.native_local_call.pending_external.is_none() {
+            return;
+        }
         // A terminal handler may already have moved the actual owner into the
         // original saved dispatch slot. Cleanup must qualify that same owner.
         let owner = owner.or(self.dispatch_module.as_ref());

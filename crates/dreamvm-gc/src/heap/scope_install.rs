@@ -702,6 +702,24 @@ impl ProcessTermScope<'_> {
         })
     }
 
+    /// Validate that the resident inbox heap belongs to the active scheduler
+    /// term domain without enumerating execution roots.
+    ///
+    /// Rootless identity and timer-arm signals allocate nothing, move nothing,
+    /// and import zero heap words, so validating domain membership in `O(1)`
+    /// preserves the exact domain guard without walking `O(|StackRoots|)`.
+    #[doc(hidden)]
+    pub fn validate_guarded_resident_inbox_domain(
+        &self,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), ()> {
+        self.region
+            .owner()
+            .root_scan_identity(lease)
+            .map(|_| ())
+            .map_err(|_| ())
+    }
+
     /// Admit complete roots for one rootless resident-inbox publication.
     ///
     /// This purpose-bound seam performs no collection, allocation, or source

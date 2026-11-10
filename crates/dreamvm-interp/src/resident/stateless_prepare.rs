@@ -618,6 +618,26 @@ impl ProcessImpl {
         Ok(true)
     }
 
+    pub(crate) fn put_float_in_place(
+        &mut self,
+        heap: &dreamvm_process::ProcessTermContext<'_>,
+        value: f64,
+        destination: Register,
+    ) -> Result<bool, InterpError> {
+        let destination = self
+            .reserve_operand_destination(destination)
+            .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
+        let Some(word) = heap
+            .try_put_float(value)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+        else {
+            return Ok(false);
+        };
+        *self.prepared_operand_destination_slot(destination) = word;
+        self.ip += 1;
+        Ok(true)
+    }
+
     /// Complete a fitting original Cons, or promote into its canonical holder.
     ///
     /// The saved dispatch owner and original registers remain the only sources.
