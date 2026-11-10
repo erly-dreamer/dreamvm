@@ -42,7 +42,7 @@ use std::sync::Arc;
 mod encode;
 use encode::Frame as SelectedEtfEncodeFrame;
 
-const SELECTED_ETF_WORK_PER_SLICE: u32 = 16_384;
+const SELECTED_ETF_WORK_PER_SLICE: u32 = 256;
 
 #[derive(Clone, Copy)]
 enum SelectedEtfPurpose {
@@ -878,7 +878,7 @@ impl SelectedEtfContinuation {
                                 // An empty traversal still needs its constant-time
                                 // Complete step before another reader can seed a root.
                                 // Sizing can then seed output at this same boundary.
-                                if host_steps >= 65_536 && !frames.is_empty() {
+                                if host_steps >= 256 && !frames.is_empty() {
                                     budget = Some(SelectedEtfEncodeBudget::Active {
                                         initial,
                                         remaining: units,

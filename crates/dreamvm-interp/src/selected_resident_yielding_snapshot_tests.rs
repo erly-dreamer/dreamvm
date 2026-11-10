@@ -58,47 +58,48 @@ fn dynamic_snapshot_retirement_rejects_stale_ids_and_reuses_nonwrapping_generati
 #[test]
 fn snapshot_collection_authority_uses_occupied_root_ordinals_across_holes() {
     let proof = dreamvm_term::execution_word_proof();
-    let mut wrapper = ResidentYieldingBif {
-        encode_fence: None,
-        continuation: None,
-        roots: ResidentYieldingRootSlab::from_slots(
-            NonZeroU64::new(7).unwrap(),
-            vec![
-                ResidentYieldingRootSlot::new(NonZeroU64::MIN, Some(proof.small(10).unwrap())),
-                ResidentYieldingRootSlot::new(NonZeroU64::MIN, None),
-                ResidentYieldingRootSlot::new(NonZeroU64::MIN, Some(proof.small(20).unwrap())),
-            ],
-        )
-        .unwrap(),
-        origin: None,
-        trace_origin: None,
-        match_spec_origin: None,
-        match_spec_diagnostic_origin: None,
-        map_snapshots: ResidentYieldingMapSnapshotSlab {
-            wrapper_generation: NonZeroU64::new(7).unwrap(),
-            slots: vec![ResidentYieldingMapSnapshotSlot {
-                generation: NonZeroU64::new(3).unwrap(),
-                map: Some(root(2)),
-                direction: YieldingMapSnapshotDirection::Forward,
-                role: YieldingMapSnapshotRole::Association,
-                position: 0,
-                order: dreamvm_term::PreparedResidentMapSnapshotOrder::ExactKey,
-                semantic_roots: vec![proof.small(30).unwrap()],
-                semantic_root_admission: None,
-                semantics: dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace::new(),
-                ready_entry: None,
-                ready_has_more: None,
-                postcollection_source_category_ordinal: None,
-            }],
-        },
-        semantic_pair: ResidentYieldingSemanticPair::new(),
-        portable_hash: ResidentYieldingPortableHash::new(),
-        trace_change: None,
-        trace_admission: None,
-        trace_admission_retry: None,
-        parked_purpose: None,
-        _thread_bound: core::marker::PhantomData,
-    };
+    let mut wrapper =
+        ResidentYieldingBif::new_boxed(super::resident::yielding::ResidentYieldingBifInner {
+            encode_fence: None,
+            continuation: None,
+            roots: ResidentYieldingRootSlab::from_slots(
+                NonZeroU64::new(7).unwrap(),
+                vec![
+                    ResidentYieldingRootSlot::new(NonZeroU64::MIN, Some(proof.small(10).unwrap())),
+                    ResidentYieldingRootSlot::new(NonZeroU64::MIN, None),
+                    ResidentYieldingRootSlot::new(NonZeroU64::MIN, Some(proof.small(20).unwrap())),
+                ],
+            )
+            .unwrap(),
+            origin: None,
+            trace_origin: None,
+            match_spec_origin: None,
+            match_spec_diagnostic_origin: None,
+            map_snapshots: ResidentYieldingMapSnapshotSlab {
+                wrapper_generation: NonZeroU64::new(7).unwrap(),
+                slots: vec![ResidentYieldingMapSnapshotSlot {
+                    generation: NonZeroU64::new(3).unwrap(),
+                    map: Some(root(2)),
+                    direction: YieldingMapSnapshotDirection::Forward,
+                    role: YieldingMapSnapshotRole::Association,
+                    position: 0,
+                    order: dreamvm_term::PreparedResidentMapSnapshotOrder::ExactKey,
+                    semantic_roots: vec![proof.small(30).unwrap()],
+                    semantic_root_admission: None,
+                    semantics: dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace::new(),
+                    ready_entry: None,
+                    ready_has_more: None,
+                    postcollection_source_category_ordinal: None,
+                }],
+            },
+            semantic_pair: ResidentYieldingSemanticPair::new(),
+            portable_hash: ResidentYieldingPortableHash::new(),
+            trace_change: None,
+            trace_admission: None,
+            trace_admission_retry: None,
+            parked_purpose: None,
+            _thread_bound: core::marker::PhantomData,
+        });
     let mut visited = 0_usize;
     let mut retained = None;
     wrapper.visit_roots_mut(

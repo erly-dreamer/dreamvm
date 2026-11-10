@@ -1127,6 +1127,7 @@ dependencies = [
  "erly-file-host-core",
  "erly-io-lib",
  "erly-symbols",
+ "memchr",
  "fancy-regex",
  "flate2",
  "inventory",

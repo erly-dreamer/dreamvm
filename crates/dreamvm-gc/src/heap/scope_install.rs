@@ -709,6 +709,7 @@ impl ProcessTermScope<'_> {
     /// and import zero heap words, so validating domain membership in `O(1)`
     /// preserves the exact domain guard without walking `O(|StackRoots|)`.
     #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
     pub fn validate_guarded_resident_inbox_domain(
         &self,
         lease: &SchedulerTermLease,

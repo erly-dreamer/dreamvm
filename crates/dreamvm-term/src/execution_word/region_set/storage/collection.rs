@@ -4556,13 +4556,12 @@ fn direct_object_heap_words_with_purpose(
             _ => return Err(B5RelocationRejection::CandidateReachabilityMismatch),
         };
         let kind = header.kind();
-        if metadata.private_map_allocation
-            || matches!(kind, ObjectKind::FlatMap | ObjectKind::HamtMap)
+        if (metadata.private_map_allocation
+            || matches!(kind, ObjectKind::FlatMap | ObjectKind::HamtMap))
+            && let Some(map) = DirectMapAllocationView::at(source, space, index)?
         {
-            if let Some(map) = DirectMapAllocationView::at(source, space, index)? {
-                return usize::try_from(map.semantic_words())
-                    .map_err(|_| B5RelocationRejection::TraversalBoundExceeded);
-            }
+            return usize::try_from(map.semantic_words())
+                .map_err(|_| B5RelocationRejection::TraversalBoundExceeded);
         }
         if matches!(kind, ObjectKind::Binary | ObjectKind::BitBinary) {
             source.validate_collection_binary_window(space, index, header, young_only)?;

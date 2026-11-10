@@ -351,7 +351,7 @@ impl RegionSetTermRef<'_> {
                     return Err(PersistentMapRejection::InvalidFragmentProjection);
                 }
                 let object = LiveResidentSemanticObject::Direct { space, start };
-                return match view.kind() {
+                match view.kind() {
                     DirectMapAllocationKind::FlatMap { pair_count } => self
                         .resident_flat_map_query_bounded(
                             &socket, object, pair_count, key, &mut work,
@@ -364,7 +364,7 @@ impl RegionSetTermRef<'_> {
                     | DirectMapAllocationKind::Collision { .. } => {
                         Ok(RegionSetInlineMapQuery::Undecided)
                     }
-                };
+                }
             }
             DecodedExecutionWord::External(reference) => {
                 let location = RelocationWordLocation::Root(reference.word_offset() as usize);
@@ -417,12 +417,12 @@ impl RegionSetTermRef<'_> {
                     &socket.live.source,
                     reference,
                 )?;
-                return match qualified.kind {
+                match qualified.kind {
                     DescriptorRecordKind::ResidentFlatMap => {
                         self.flat_map_query_bounded(&socket, qualified, key, &mut work)
                     }
                     _ => Ok(RegionSetInlineMapQuery::Undecided),
-                };
+                }
             }
             _ => Ok(RegionSetInlineMapQuery::Undecided),
         }

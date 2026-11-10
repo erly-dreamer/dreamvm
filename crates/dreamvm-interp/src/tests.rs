@@ -2903,26 +2903,28 @@ fn yielding_semantic_pair_root_bank_downgrades_on_capacity() {
         ],
     )
     .unwrap();
-    process.yielding_bif = Some(ResidentYieldingBif {
-        encode_fence: None,
-        continuation: None,
-        roots,
-        origin: None,
-        trace_origin: None,
-        match_spec_origin: None,
-        match_spec_diagnostic_origin: None,
-        map_snapshots: ResidentYieldingMapSnapshotSlab {
-            wrapper_generation,
-            slots: Vec::new(),
+    process.yielding_bif = Some(ResidentYieldingBif::new_boxed(
+        crate::resident::yielding::ResidentYieldingBifInner {
+            encode_fence: None,
+            continuation: None,
+            roots,
+            origin: None,
+            trace_origin: None,
+            match_spec_origin: None,
+            match_spec_diagnostic_origin: None,
+            map_snapshots: ResidentYieldingMapSnapshotSlab {
+                wrapper_generation,
+                slots: Vec::new(),
+            },
+            semantic_pair: ResidentYieldingSemanticPair::new(),
+            portable_hash: ResidentYieldingPortableHash::new(),
+            trace_change: None,
+            trace_admission: None,
+            trace_admission_retry: None,
+            parked_purpose: None,
+            _thread_bound: core::marker::PhantomData,
         },
-        semantic_pair: ResidentYieldingSemanticPair::new(),
-        portable_hash: ResidentYieldingPortableHash::new(),
-        trace_change: None,
-        trace_admission: None,
-        trace_admission_retry: None,
-        parked_purpose: None,
-        _thread_bound: core::marker::PhantomData,
-    });
+    ));
     let left_id =
         dreamvm_error::YieldingRootId::from_resident_parts(wrapper_generation, 0, slot_generation);
     let right_id =
@@ -3295,7 +3297,7 @@ fn dynamic_apply_captures_stateless_arguments_before_outer_restore() {
             .pending_dynamic_apply_outer
             .push(SelectedDynamicApplyOuter {
                 resume_ip: process.ip,
-                owner: ExecutionModuleCatchOwner(Arc::clone(&owner.record)),
+                owner: owner.catch_owner(),
                 roots: outer,
                 arity: outer_arity,
             });
@@ -3340,7 +3342,7 @@ fn nested_dynamic_apply_retains_rewritable_outer_roots_until_exception() {
         .pending_dynamic_apply_outer
         .push(SelectedDynamicApplyOuter {
             resume_ip: 0,
-            owner: ExecutionModuleCatchOwner(Arc::clone(&owner.record)),
+            owner: owner.catch_owner(),
             roots,
             arity: 3,
         });
@@ -3348,7 +3350,7 @@ fn nested_dynamic_apply_retains_rewritable_outer_roots_until_exception() {
         .pending_dynamic_apply_outer
         .push(SelectedDynamicApplyOuter {
             resume_ip: 0,
-            owner: ExecutionModuleCatchOwner(Arc::clone(&owner.record)),
+            owner: owner.catch_owner(),
             roots: [roots[1], roots[0], process.nil_word],
             arity: 2,
         });
@@ -7258,50 +7260,52 @@ fn yielding_roots_named_by_open_work_cannot_be_released_or_taken() {
         )
     };
     let mut process = make_process();
-    process.yielding_bif = Some(ResidentYieldingBif {
-        encode_fence: None,
-        continuation: None,
-        roots: ResidentYieldingRootSlab::from_slots(
-            wrapper_generation,
-            vec![slot(1), slot(2), slot(3), slot(4)],
-        )
-        .unwrap(),
-        origin: None,
-        trace_origin: None,
-        match_spec_origin: None,
-        match_spec_diagnostic_origin: None,
-        map_snapshots: ResidentYieldingMapSnapshotSlab {
-            wrapper_generation,
-            slots: vec![ResidentYieldingMapSnapshotSlot {
-                generation: core::num::NonZeroU64::MIN,
-                map: Some(root(0)),
-                direction: dreamvm_error::YieldingMapSnapshotDirection::Forward,
-                role: dreamvm_error::YieldingMapSnapshotRole::Association,
-                position: 0,
-                order: dreamvm_term::PreparedResidentMapSnapshotOrder::ExactKey,
-                semantic_roots: Vec::new(),
-                semantic_root_admission: None,
-                semantics: dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace::new(),
-                ready_entry: None,
-                ready_has_more: None,
-                postcollection_source_category_ordinal: None,
-            }],
+    process.yielding_bif = Some(ResidentYieldingBif::new_boxed(
+        crate::resident::yielding::ResidentYieldingBifInner {
+            encode_fence: None,
+            continuation: None,
+            roots: ResidentYieldingRootSlab::from_slots(
+                wrapper_generation,
+                vec![slot(1), slot(2), slot(3), slot(4)],
+            )
+            .unwrap(),
+            origin: None,
+            trace_origin: None,
+            match_spec_origin: None,
+            match_spec_diagnostic_origin: None,
+            map_snapshots: ResidentYieldingMapSnapshotSlab {
+                wrapper_generation,
+                slots: vec![ResidentYieldingMapSnapshotSlot {
+                    generation: core::num::NonZeroU64::MIN,
+                    map: Some(root(0)),
+                    direction: dreamvm_error::YieldingMapSnapshotDirection::Forward,
+                    role: dreamvm_error::YieldingMapSnapshotRole::Association,
+                    position: 0,
+                    order: dreamvm_term::PreparedResidentMapSnapshotOrder::ExactKey,
+                    semantic_roots: Vec::new(),
+                    semantic_root_admission: None,
+                    semantics: dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace::new(),
+                    ready_entry: None,
+                    ready_has_more: None,
+                    postcollection_source_category_ordinal: None,
+                }],
+            },
+            semantic_pair: ResidentYieldingSemanticPair {
+                identity: Some((
+                    root(1),
+                    root(2),
+                    dreamvm_error::YieldingSemanticPurpose::ExactEquality,
+                )),
+                ..ResidentYieldingSemanticPair::new()
+            },
+            portable_hash: ResidentYieldingPortableHash::new(),
+            trace_change: None,
+            trace_admission: None,
+            trace_admission_retry: None,
+            parked_purpose: None,
+            _thread_bound: core::marker::PhantomData,
         },
-        semantic_pair: ResidentYieldingSemanticPair {
-            identity: Some((
-                root(1),
-                root(2),
-                dreamvm_error::YieldingSemanticPurpose::ExactEquality,
-            )),
-            ..ResidentYieldingSemanticPair::new()
-        },
-        portable_hash: ResidentYieldingPortableHash::new(),
-        trace_change: None,
-        trace_admission: None,
-        trace_admission_retry: None,
-        parked_purpose: None,
-        _thread_bound: core::marker::PhantomData,
-    });
+    ));
 
     for pinned in [root(0), root(1), root(2)] {
         assert_eq!(
@@ -7616,47 +7620,49 @@ fn writable_phase_one_test_holder(
         tail_bits,
     )
     .unwrap();
-    process.resident_writable_construction = Some(ResidentWritableConstructionHolder {
-        generation: core::num::NonZeroU64::MIN,
-        resume_ip: 0,
-        owner: owner.dispatch_borrow(),
-        fail: Label::NO_FAIL,
-        destination: Register::X(0),
-        dst: ResidentOperandDestination::X {
-            index: 0,
-            required_len: 1,
-        },
-        live: 0,
-        utf_sizing: dispatch::binary::OtpUtfSizingContext::otp_defaults(),
-        destination_root_ordinal: 0,
-        operands: match leading_append {
-            WritableConstructionLeadingAppend::Activated { .. } => {
-                Box::new([ResidentWritableOperandLocus::Activated])
-            }
-            WritableConstructionLeadingAppend::Resident { .. }
-            | WritableConstructionLeadingAppend::None => Box::new([]),
-        },
-        roots: Box::new([nil]),
-        phase_one_writer: nil,
-        stage: ResidentWritableConstructionStage::SizedReady {
-            leading_append,
-            source_bits,
-            tail_bits,
-            placeholder: Some(placeholder),
-            builder: BinaryBuilder::try_with_bit_capacity(usize::try_from(tail_bits).unwrap())
-                .unwrap(),
-            resolved_bits: vec![None; segment_count],
-            next_segment: usize::from(!matches!(
+    process.resident_writable_construction = Some(ResidentWritableConstructionHolder::new_boxed(
+        crate::resident::writable::ResidentWritableConstructionHolderInner {
+            generation: core::num::NonZeroU64::MIN,
+            resume_ip: 0,
+            owner: owner.dispatch_borrow(),
+            fail: Label::NO_FAIL,
+            destination: Register::X(0),
+            dst: ResidentOperandDestination::X {
+                index: 0,
+                required_len: 1,
+            },
+            live: 0,
+            utf_sizing: dispatch::binary::OtpUtfSizingContext::otp_defaults(),
+            destination_root_ordinal: 0,
+            operands: match leading_append {
+                WritableConstructionLeadingAppend::Activated { .. } => {
+                    Box::new([ResidentWritableOperandLocus::Activated])
+                }
+                WritableConstructionLeadingAppend::Resident { .. }
+                | WritableConstructionLeadingAppend::None => Box::new([]),
+            },
+            roots: Box::new([nil]),
+            phase_one_writer: nil,
+            stage: ResidentWritableConstructionStage::SizedReady {
                 leading_append,
-                WritableConstructionLeadingAppend::None
-            )),
-            next_operand: usize::from(!matches!(
-                leading_append,
-                WritableConstructionLeadingAppend::None
-            )),
-            phase_one_copied_bits,
+                source_bits,
+                tail_bits,
+                placeholder: Some(placeholder),
+                builder: BinaryBuilder::try_with_bit_capacity(usize::try_from(tail_bits).unwrap())
+                    .unwrap(),
+                resolved_bits: vec![None; segment_count],
+                next_segment: usize::from(!matches!(
+                    leading_append,
+                    WritableConstructionLeadingAppend::None
+                )),
+                next_operand: usize::from(!matches!(
+                    leading_append,
+                    WritableConstructionLeadingAppend::None
+                )),
+                phase_one_copied_bits,
+            },
         },
-    });
+    ));
     (
         process,
         WritableConstructionSettlementRequest {
@@ -8414,8 +8420,10 @@ fn real_recursive_external_entry_charges_each_invocation_once() {
     context.module_table = module_table.as_ref();
     for _ in 0..3 {
         process.fcalls = 1;
-        let result =
-            test_dispatcher(&mut process, &module, &bifs, Some(&mut context)).run_slot(false);
+        let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context));
+        let result = dispatcher
+            .run_slot(false)
+            .map_err(|DispatchStop| dispatcher.take_stop_error());
         assert!(
             matches!(result, Err(InterpError::Yielded { resume_ip }) if resume_ip == entry),
             "each invocation admits the same actual target: {result:?}"
@@ -8608,7 +8616,9 @@ fn check_real_call_ext_original_argument_completion(prepaid: bool, initial_budge
                     dreamvm_gc::arm_alloc_pressure_cap(1, 0);
                 }
                 dispatcher.slot_steps = if pressure { 0 } else { SLOT_STEP_CAP };
-                let stopped = dispatcher.run_slot(false);
+                let stopped = dispatcher
+                    .run_slot(false)
+                    .map_err(|DispatchStop| dispatcher.take_stop_error());
                 dreamvm_gc::clear_alloc_pressure_cap();
                 assert!(matches!(
                     stopped,
@@ -8627,7 +8637,9 @@ fn check_real_call_ext_original_argument_completion(prepaid: bool, initial_budge
                     let before = process.fcalls;
                     let mut dispatcher =
                         test_dispatcher(&mut process, &module, &bifs, Some(&mut context));
-                    let stopped = dispatcher.run_slot(false);
+                    let stopped = dispatcher
+                        .run_slot(false)
+                        .map_err(|DispatchStop| dispatcher.take_stop_error());
                     assert!(matches!(
                         stopped, Err(InterpError::Yielded { resume_ip }) if resume_ip == ip
                     ));
@@ -8763,10 +8775,10 @@ fn real_embedded_file_call_retains_its_original_prebody_cohort() {
         context.code_path = Some(&path);
         let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
             .with_preemptible(true);
-        assert!(matches!(
-            dispatcher.run_slot(false),
-            Err(InterpError::Yielded { .. })
-        ));
+        let stopped = dispatcher
+            .run_slot(false)
+            .map_err(|DispatchStop| dispatcher.take_stop_error());
+        assert!(matches!(stopped, Err(InterpError::Yielded { .. })));
         assert_eq!(
             dispatcher.process.fcalls, 0,
             "the sole source entry is paid"
@@ -8943,7 +8955,9 @@ fn real_call_ext_promoted_build_rewrites_operands_before_replay() {
             let Err(InterpError::StatelessBifSettlementReady {
                 request,
                 invocation,
-            }) = dispatcher.run_slot(false)
+            }) = dispatcher
+                .run_slot(false)
+                .map_err(|DispatchStop| dispatcher.take_stop_error())
             else {
                 panic!("the real list_to_tuple CallExt retains its prepared build miss")
             };
@@ -10685,11 +10699,13 @@ fn debugger_inspection_awaiting_process_bif_trap() {
         )
         .unwrap();
 
-    process.parked_direct_process_bif_trap = Some(ParkedResidentProcessBifTrap {
-        call,
-        stage: ParkedResidentProcessBifTrapStage::Awaiting,
-        fallback: None,
-    });
+    process.parked_direct_process_bif_trap = Some(ParkedResidentProcessBifTrap::new_boxed(
+        crate::ParkedResidentProcessBifTrapInner {
+            call,
+            stage: ParkedResidentProcessBifTrapStage::Awaiting,
+            fallback: None,
+        },
+    ));
 
     assert_eq!(process.debugger_x_count(&process_bifs).unwrap(), 1);
 
@@ -10777,33 +10793,38 @@ fn debugger_inspection_yielding_bif() {
     process.seed_activated_dispatch_module(&module);
     process.ip = 3;
 
-    process.yielding_bif = Some(ResidentYieldingBif {
-        encode_fence: None,
-        continuation: None,
-        roots: ResidentYieldingRootSlab::from_slots(wrapper_generation, vec![slot(10), slot(20)])
+    process.yielding_bif = Some(ResidentYieldingBif::new_boxed(
+        crate::resident::yielding::ResidentYieldingBifInner {
+            encode_fence: None,
+            continuation: None,
+            roots: ResidentYieldingRootSlab::from_slots(
+                wrapper_generation,
+                vec![slot(10), slot(20)],
+            )
             .unwrap(),
-        origin: Some(ResidentYieldingBifOrigin {
-            bif,
-            site: ResidentStatelessBifSite::CallExt,
-            trap_arity: None,
-            trapped: false,
-            arguments: Box::new([root(0), root(1)]),
-        }),
-        trace_origin: None,
-        match_spec_origin: None,
-        match_spec_diagnostic_origin: None,
-        map_snapshots: ResidentYieldingMapSnapshotSlab {
-            wrapper_generation,
-            slots: Vec::new(),
+            origin: Some(ResidentYieldingBifOrigin {
+                bif,
+                site: ResidentStatelessBifSite::CallExt,
+                trap_arity: None,
+                trapped: false,
+                arguments: Box::new([root(0), root(1)]),
+            }),
+            trace_origin: None,
+            match_spec_origin: None,
+            match_spec_diagnostic_origin: None,
+            map_snapshots: ResidentYieldingMapSnapshotSlab {
+                wrapper_generation,
+                slots: Vec::new(),
+            },
+            semantic_pair: ResidentYieldingSemanticPair::new(),
+            portable_hash: ResidentYieldingPortableHash::new(),
+            trace_change: None,
+            trace_admission: None,
+            trace_admission_retry: None,
+            parked_purpose: None,
+            _thread_bound: core::marker::PhantomData,
         },
-        semantic_pair: ResidentYieldingSemanticPair::new(),
-        portable_hash: ResidentYieldingPortableHash::new(),
-        trace_change: None,
-        trace_admission: None,
-        trace_admission_retry: None,
-        parked_purpose: None,
-        _thread_bound: core::marker::PhantomData,
-    });
+    ));
 
     assert_eq!(process.debugger_x_count(&process_bifs).unwrap(), 2);
 
@@ -10978,11 +10999,13 @@ fn debugger_inspection_post_body_settlement() {
             )
             .unwrap();
 
-        process.pending_process_bif_completion = Some(ResidentProcessBifCompletion {
-            call,
-            invocation: ResidentStatelessBifInvocation::NotHandled,
-            effect: None,
-        });
+        process.pending_process_bif_completion = Some(
+            crate::ResidentProcessBifCompletionOwner::new_boxed(ResidentProcessBifCompletion {
+                call,
+                invocation: ResidentStatelessBifInvocation::NotHandled,
+                effect: None,
+            }),
+        );
 
         assert_eq!(process.debugger_x_count(&process_bifs).unwrap(), 1);
 
@@ -11043,11 +11066,15 @@ fn debugger_inspection_post_body_settlement() {
         let mut process2 = make_process();
         process2.seed_activated_dispatch_module(&module);
         let ret_val2 = proof.small(88).unwrap();
-        process2.completed_return = Some(crate::ResidentCompletedReturnHolder {
-            root: ret_val2,
-            detach: None,
-            source: None,
-        });
+        process2.completed_return = Some(
+            crate::resident::port::ResidentCompletedReturnOwner::new_boxed(
+                crate::ResidentCompletedReturnHolder {
+                    root: ret_val2,
+                    detach: None,
+                    source: None,
+                },
+            ),
+        );
         assert_eq!(process2.debugger_x_count(&process_bifs).unwrap(), 1);
         heap.with_term_scope(|mut scope| {
             let mut pins = Vec::new();
@@ -11150,11 +11177,14 @@ fn debugger_inspection_post_body_settlement() {
             )
             .unwrap();
 
-        process.parked_direct_process_bif_trap = Some(crate::ParkedResidentProcessBifTrap {
-            call,
-            stage: crate::ParkedResidentProcessBifTrapStage::Declined,
-            fallback: None,
-        });
+        process.parked_direct_process_bif_trap =
+            Some(crate::ParkedResidentProcessBifTrap::new_boxed(
+                crate::ParkedResidentProcessBifTrapInner {
+                    call,
+                    stage: crate::ParkedResidentProcessBifTrapStage::Declined,
+                    fallback: None,
+                },
+            ));
 
         assert_eq!(process.debugger_x_count(&process_bifs).unwrap(), 1);
         let prebody = process
@@ -11692,7 +11722,10 @@ fn binary_match_start_holder_retries_moving_install_without_early_pin() {
         context.term_context = Some(&terms);
         let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
             .with_preemptible(false);
-        match dispatcher.run_slot(false) {
+        match dispatcher
+            .run_slot(false)
+            .map_err(|DispatchStop| dispatcher.take_stop_error())
+        {
             Err(InterpError::StatelessBifDispatchRequested { request }) => request,
             other => panic!("the real bs_start_match3 retains its holder: {other:?}"),
         }

@@ -253,6 +253,7 @@ macro_rules! cold_custody_box {
             }
 
             #[inline]
+            #[allow(clippy::result_large_err)]
             pub(crate) fn try_new_boxed(inner: $Inner) -> Result<Self, $Inner> {
                 let mut storage = Vec::new();
                 if storage.try_reserve_exact(1).is_err() || storage.capacity() != 1 {
@@ -346,6 +347,7 @@ macro_rules! cold_plain_box {
             }
 
             #[inline]
+            #[allow(clippy::result_large_err)]
             pub(crate) fn try_new_boxed(inner: $Inner) -> Result<Self, $Inner> {
                 let mut storage = Vec::new();
                 if storage.try_reserve_exact(1).is_err() || storage.capacity() != 1 {

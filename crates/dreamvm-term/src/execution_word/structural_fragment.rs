@@ -564,6 +564,7 @@ impl FragmentStructuralMapCursor {
         Ok(self.next_entry(backing)?.map(|(_, pair)| pair))
     }
 
+    #[allow(clippy::type_complexity)]
     pub(super) fn next_hamt_leaf_and_pair(
         &mut self,
         backing: &FragmentBackingV1,
@@ -581,6 +582,7 @@ impl FragmentStructuralMapCursor {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn next_entry(
         &mut self,
         backing: &FragmentBackingV1,

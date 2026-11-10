@@ -655,7 +655,7 @@ impl SchedulerTermLease {
         {
             PHASE_OPEN => {}
             PHASE_CLOSING => return Err(TermDomainClockRejection::Closing),
-            PHASE_TERMINAL | _ => return Err(TermDomainClockRejection::Terminal),
+            _ => return Err(TermDomainClockRejection::Terminal),
         }
         if !self.state.vm.accepts_fragment_publication() {
             return Err(TermDomainClockRejection::VmIdentityTerminal);

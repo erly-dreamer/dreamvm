@@ -2015,11 +2015,11 @@ struct SharedOwnerRecord(Option<Arc<ExecutionModuleOwnerRecord>>);
 impl SharedOwnerRecord {
     fn new(kind: ExecutionModuleOwnerKind) -> Self {
         let reused = RECYCLED_MODULE_OWNER_RECORDS.with(|pool| pool.borrow_mut().pop());
-        if let Some(mut arc) = reused {
-            if let Some(record) = Arc::get_mut(&mut arc) {
-                record.kind = Some(kind);
-                return Self(Some(arc));
-            }
+        if let Some(mut arc) = reused
+            && let Some(record) = Arc::get_mut(&mut arc)
+        {
+            record.kind = Some(kind);
+            return Self(Some(arc));
         }
         let arc = Arc::new(ExecutionModuleOwnerRecord { kind: Some(kind) });
         Self(Some(arc))
@@ -9928,6 +9928,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     /// Register-sized variant of [`Self::run_in_place`] writing any stop/fault
     /// [`InterpError`] directly into `out_error`.
     #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
     pub fn run_in_place_into(
         &mut self,
         out_error: &mut Option<InterpError>,
@@ -9964,6 +9965,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     /// Register-sized variant of [`Self::run_for_native_term_entry`] writing any
     /// stop/fault [`InterpError`] directly into `out_error`.
     #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
     pub fn run_for_native_term_entry_into(
         &mut self,
         out_error: &mut Option<InterpError>,

@@ -1605,6 +1605,7 @@ fn settle_restored_native_outcome(
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum DispatcherSlotOutcome {
     Interpreter(Result<dreamvm_interp::ProcessWord, ()>),
     Native(

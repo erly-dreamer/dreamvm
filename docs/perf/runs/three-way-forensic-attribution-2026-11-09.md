@@ -163,3 +163,72 @@ driving L1D load misses up `5.96x` (`147.8K` to `881.0K`) and dTLB misses up
    `13.6x` to `12.38 MiB`, `dreamvm-sched` `10.0x` to `8.84 MiB`,
    `drop_in_place` `21.30 MiB` = `31.0%` of `.text`); `.bss` grew `2.0 -> 34.5
    MiB` (`32 MiB` static `ChunkMap` in `dreamvm-alloc`).
+
+## Structural recovery outcomes and blind-spot verification
+
+Applying the structural cuts identified above across `dreamvm-term`,
+`dreamvm-etf`, `dreamvm-gc`, `dreamvm-process`, `dreamvm-atom-table`,
+`dreamvm-bif-traits`, `dreamvm-bif-lists`, `dreamvm-bif-erlang`,
+`dreamvm-interp`, `dreamvm-sched`, and `dreamvm-jit-cranelift` yields the
+following verified outcomes on the same quiet core with complete pinned-OTP
+stdout parity:
+
+| Workload (`N_lo -> N_hi`) | Unit | OTP 29.0.5 | Pre-C1/C3 | Baseline | Recovered | Rec/Base CPU | Rec/Base Insns | Rec/Pre CPU |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `boot_fib0` (whole command) | cmd | `78.3 ms` | `15.9 ms` | `147.5 ms` | `63.3 ms` | `0.43x` | `0.21x` | `3.97x` (`0.81x` OTP) |
+| `jit_tailchain` (`1M -> 100M`) | hop | `29.4 ins` (`1.02 ns`) | `21.1 ins` (`1.01 ns`) | `22.5 ins` (`0.61 ns`) | `22.9 ins` (`0.61 ns`) | `0.99x` | `1.02x` | `0.60x` |
+| `rec_mutual` (`mf(40) - boot`) | run | `12.00B` (`516 ms`) | `15.69B` (`570 ms`) | `19.57B` (`573 ms`) | `19.52B` (`577 ms`) | `1.01x` | `1.00x` | `1.01x` |
+| `fib` (`fib(37) - fib(35)`) | delta | `1.75B` (`80.4 ms`) | `2.18B` (`70.1 ms`) | `2.77B` (`79.5 ms`) | `2.67B` (`77.4 ms`) | `0.97x` | `0.97x` | `1.10x` |
+| `callext_bif` (`5M -> 200M`) | `++` | `139.7 ins` (`6.50 ns`) | `97.1 ins` (`2.71 ns`) | `145.6 ins` (`3.93 ns`) | `145.2 ins` (`3.93 ns`) | `1.00x` | `1.00x` | `1.45x` |
+| `subsys_counters` (`500K -> 3M` x4) | `add` | `227.4 ins` (`15.0 ns`) | `1,012.6 ins` (`49.7 ns`) | `1,676.9 ins` (`86.9 ns`) | `1,015.6 ins` (`43.6 ns`) | `0.50x` | `0.61x` | `0.88x` |
+| `jit_callext` (`5M -> 100M`) | call | `65.1 ins` (`5.53 ns`) | `169.7 ins` (`4.23 ns`) | `294.7 ins` (`9.93 ns`) | `294.3 ins` (`9.72 ns`) | `0.98x` | `1.00x` | `2.30x` |
+| `subsys_binparse` (`20 -> 200`, 1 MiB) | pass | `12.60M` (`0.46 ms`) | `233.9M` (`10.45 ms`) | `551.1M` (`28.96 ms`) | `356.9M` (`15.54 ms`) | `0.54x` | `0.65x` | `1.49x` |
+| `ring` (`100K -> 750K`, 1,000 procs) | hop | `2,774 ins` (`218 ns`) | `14,272 ins` (`1.04 us`) | `49,606 ins` (`4.11 us`) | `47,388 ins` (`3.98 us`) | `0.97x` | `0.96x` | `3.81x` |
+| `gen_server` (`10K -> 300K`) | call | `10,829 ins` (`821 ns`) | `137.4K ins` (`9.96 us`) | `478.9K ins` (`42.0 us`) | `449.5K ins` (`36.8 us`) | `0.88x` | `0.94x` | `3.70x` |
+| `subsys_etf` (`10 -> 500`) | iter | `5.13M` (`0.16 ms`) | `24.89M` (`1.38 ms`) | `165.25M` (`8.08 ms`) | `140.82M` (`6.51 ms`) | `0.81x` | `0.85x` | `4.72x` |
+
+Whole-command CPU times improve across all twenty basket rows (`0.42x` to
+`0.94x` of baseline), retiring `2.37B` to `41.38B` fewer user instructions per
+command:
+
+- **Cold boot and flat maps:** Linear HAMT leaf indexing in
+  `FragmentStructuralMapProjection::pair` and cached `DirectFlatMap` key order
+  cut `boot_fib0` from `147.5 ms` (`3,076.5M` instructions) to `63.3 ms`
+  (`638.7M` instructions, `0.43x` baseline and `0.81x` OTP 29.0.5). Single-pass
+  physical-slot and `ImmediateKey` flat-map lookup plus bounded literal-map
+  queries cut `op_cost_probe:is_key_int` (`35,161 -> 12,170`, `0.35x`),
+  `get_atom` (`34,991 -> 12,245`, `0.35x`), and `is_key_flat_res`
+  (`20,511 -> 11,340`, `0.55x`).
+- **Process footprint, scheduler seat churn, and error transport:** Cold-boxing
+  nineteen parked continuation holders shrinks `ProcessImpl` `7.00x`
+  (`12,208 -> 1,744 B`) and `Task` `6.52x` (`13,304 -> 2,040 B`, moving from the
+  `16 KiB` to the `2 KiB` allocator bin) and cuts `10,000`-process parked PSS
+  by `40.3%` (`29,454 -> 17,592 B/proc`, `-115.8 MiB`). Reusing
+  `SlotContextCache::materialization_spare`, pooling `SharedOwnerRecord`,
+  deduplicating same-millisecond `schedule_timer_wake` sleepers (`-96%`), and
+  replacing `480 B` `Result<_, InterpError>` returns with register-sized
+  `Result<DispatchStep, DispatchStop>` (`16 B`) plus `O(1)` rootless signal/trap
+  publication cut `ring` heap churn by `80.6%` (`7,585 -> 1,474 B/hop`),
+  `gen_server` heap churn by `62.6%` (`23,128 -> 8,655 B/call`), and `5,000`-timer
+  cancel/set pairs by `4.85x` (`2.374M -> 489.2K` instructions/pair).
+- **Binary parsing, lists, and float/numeric fast paths:** Direct scalar
+  `bs_match` evaluation (`get_unsigned_small_be` and
+  `evaluate_scalar_match_into_scratch`), `Ordering::Acquire` in
+  `scalar_binary_callback`, batched `SplitContinuation::build_slice`, and SIMD
+  `memchr` / `memmem` scanning cut `walk/2` by `40.6%` (`19.99M -> 11.87M`
+  instructions/pass, `2.09x` faster than baseline and `2.20x` faster than
+  pre-C1/C3), `binary:split` by `2.83x`, and `binparse_200` from `5,959.3 ms` to
+  `3,197.6 ms` (`0.54x`, `-41.38B` instructions). In-slot `fmove` and unary
+  numeric/size BIFs (`byte_size`, `bit_size`, `tuple_size`, `abs`, `trunc`,
+  `round`, `floor`, `ceil`, `float`, `bnot`), inline `0..=39` `lists:reverse/2`,
+  and `64`-cell continuation batching cut `float` churn `2.05x` (`45.9K -> 22.3K`
+  instructions/op) and `reverse8` `1.48x` (`153.7K -> 103.6K` instructions/op).
+- **Counters, ETF, and exact equality:** Constant-cost `BifTable::reduction_cost`
+  and retained `PreparedCountersAddEffect::apply_retained` in
+  `try_fixed_counter_add` cut `counters_3m` from `1,201.1 ms` to `592.9 ms`
+  (`0.49x` baseline, `0.97x` pre-C1/C3; `0.88x` pre-C1/C3 marginal slope).
+  Single-buffer `scalar_bytes` ETF encoding, streamlined `SelectedEtfDecode`,
+  hoisted `try_commit_prepared_term_tail` root-pinning, `FxBuildHasher` fragment
+  detaching, and same-source/tail-loop `exact_equality::equal` cut `etf_10` to
+  `0.61x` (`272.7 -> 166.6 ms`) and `etf_500` by `14.68B` instructions
+  (`4,233.4 -> 3,355.2 ms`, `0.79x`).
