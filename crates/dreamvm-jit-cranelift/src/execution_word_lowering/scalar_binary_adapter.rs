@@ -48,7 +48,7 @@ impl<'loan, 'reader, 'owner, 'effect> ScalarBinaryInvocation<'loan, 'reader, 'ow
         let sites = self.sites;
         let epoch = self.epoch;
         let status = contain(&mut self.incident, || {
-            if reader.code_epoch().load(Ordering::SeqCst) != epoch
+            if reader.code_epoch().load(Ordering::Acquire) != epoch
                 || !reader.argument_forwarding_observers_current()
             {
                 return Ok(NativeScalarBinaryOutcome::BeforeInstruction);

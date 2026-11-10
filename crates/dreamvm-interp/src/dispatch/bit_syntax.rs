@@ -473,6 +473,67 @@ impl ResidentBinaryMatchAnswer {
         Ok(Some((values, include_context)))
     }
 
+    pub(crate) fn evaluate_scalar_match_into_scratch(
+        &self,
+        owner: &ExecutionModuleDispatchBorrow,
+        resume_ip: usize,
+        source: &mut dreamvm_term::ResidentBinaryMatchSource<'_>,
+        scratch: &mut [ProcessWord],
+    ) -> Result<Option<usize>, ResidentStatelessBifFailure> {
+        let ResidentBinaryMatchOperation::Match { instruction_ip, .. } = &self.operation else {
+            return Err(ResidentStatelessBifFailure::Dispatch);
+        };
+        if *instruction_ip != resume_ip || self.destinations.is_empty() {
+            return Err(ResidentStatelessBifFailure::Dispatch);
+        }
+        let Some(Instruction::BsMatch { commands, .. }) =
+            owner.module().instructions.get(*instruction_ip)
+        else {
+            return Err(ResidentStatelessBifFailure::Dispatch);
+        };
+        let proof = dreamvm_term::execution_word_proof();
+        let mut count = 0_usize;
+        for command in commands.iter() {
+            let matched = match command {
+                BsMatchCommand::NeverMatches => false,
+                BsMatchCommand::EnsureAtLeast { size, unit } => {
+                    source.bits_remaining() >= *size
+                        && (*unit <= 1
+                            || (source.bits_remaining() - *size).is_multiple_of(u64::from(*unit)))
+                }
+                BsMatchCommand::EnsureExactly { stride } => source.bits_remaining() == *stride,
+                BsMatchCommand::Integer {
+                    flags, size, unit, ..
+                } => {
+                    if flags.signed || flags.little || flags.native || count >= scratch.len() {
+                        return Err(ResidentStatelessBifFailure::Dispatch);
+                    }
+                    if let Some(bits) = Self::fixed_bits(*size, *unit)
+                        && let Some(value) = source.get_unsigned_small_be(bits)
+                    {
+                        scratch[count] = proof
+                            .small(value)
+                            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+                        count += 1;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                BsMatchCommand::Eq { bits, value } => source.match_integer(*bits, *value),
+                BsMatchCommand::Skip { stride } => source.skip(*stride),
+                _ => return Err(ResidentStatelessBifFailure::Dispatch),
+            };
+            if !matched {
+                return Ok(None);
+            }
+        }
+        if count + 1 != self.destinations.len() {
+            return Err(ResidentStatelessBifFailure::Dispatch);
+        }
+        Ok(Some(count))
+    }
+
     pub(crate) fn plan_from_evaluation(
         &self,
         evaluated: EvaluatedResidentBinaryMatch<'_>,

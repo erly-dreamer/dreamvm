@@ -21641,6 +21641,45 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             return Ok(None);
         };
         let module = self.cur_module.activated_module();
+        match operator {
+            Op::ByteSize | Op::BitSize => {
+                let bit_len = with_lexical_operand(operand, self.process, module, terms, |term| {
+                    term.bitstring_bit_len()
+                        .map_err(|_| InterpError::MalformedLexicalOperand)
+                })?;
+                if let Some(bit_len) = bit_len {
+                    let count = if operator == Op::ByteSize {
+                        bit_len.div_ceil(8)
+                    } else {
+                        bit_len
+                    };
+                    if let Ok(small) = i64::try_from(count)
+                        && let Ok(word) = terms.small_word(small)
+                    {
+                        self.process.write_process_word(destination, word)?;
+                        self.process.ip += 1;
+                        return Ok(Some(DispatchStep::Continue));
+                    }
+                }
+                return Ok(None);
+            }
+            Op::TupleSize => {
+                let arity = with_lexical_operand(operand, self.process, module, terms, |term| {
+                    term.tuple_arity()
+                        .map_err(|_| InterpError::MalformedLexicalOperand)
+                })?;
+                if let Some(arity) = arity
+                    && let Ok(small) = i64::try_from(arity)
+                    && let Ok(word) = terms.small_word(small)
+                {
+                    self.process.write_process_word(destination, word)?;
+                    self.process.ip += 1;
+                    return Ok(Some(DispatchStep::Continue));
+                }
+                return Ok(None);
+            }
+            _ => {}
+        }
         if let Some(small) = selected_operand_small(operand, self.process, module, terms)? {
             match operator {
                 Op::UnaryPlus | Op::Trunc | Op::Round | Op::Floor | Op::Ceil => {
@@ -21683,6 +21722,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         return Ok(Some(DispatchStep::Continue));
                     }
                 }
+                Op::ByteSize | Op::BitSize | Op::TupleSize => unreachable!(),
             }
             return Ok(None);
         }
@@ -21746,7 +21786,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     return Ok(Some(DispatchStep::Continue));
                 }
             }
-            Op::BitNot => unreachable!(),
+            Op::BitNot | Op::ByteSize | Op::BitSize | Op::TupleSize => unreachable!(),
         }
         Ok(None)
     }
@@ -24635,6 +24675,13 @@ type LexicalExactImmediate = RegionSetExactImmediate;
 type LexicalExactProbe = RegionSetExactProbe;
 
 impl LexicalOperandRef<'_> {
+    fn bitstring_bit_len(&self) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
+        match self {
+            Self::Resident(term) => term.bitstring_bit_len(),
+            Self::Activated(term) => term.bitstring_bit_len(),
+        }
+    }
+
     fn tuple_arity(&self) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
         match self {
             Self::Resident(term) => term.tuple_arity(),

@@ -889,6 +889,15 @@ impl NativePreparedCountersAddScope<'_> {
             &mut self.prepared,
         )
     }
+
+    #[inline]
+    pub(super) fn try_apply_retained(&self) -> bool {
+        let Some(prepared) = &self.prepared else {
+            return false;
+        };
+        prepared.apply_retained();
+        true
+    }
 }
 
 pub(super) enum NativeTermOperationDispatchOutcome {
@@ -4024,7 +4033,8 @@ pub struct NativeLocalCallReader<'reader, 'owner, 'effect> {
     binary: std::cell::RefCell<Option<dreamvm_term::RegionSetScalarBinaryMatch<'reader>>>,
     forwarding_shape: NativeArgumentForwardingShape,
     forwarding_observer: Option<NativeArgumentForwardingObserver<'reader>>,
-    fixed_counter_result: std::cell::Cell<Option<(ProcessWord, &'static erly_symbols::Atom)>>,
+    fixed_counter_result:
+        std::cell::Cell<Option<(BifRef, ProcessWord, i32, &'static erly_symbols::Atom)>>,
     fixed_counter_atom: std::cell::RefCell<Option<erly_symbols::Atom>>,
     counter: std::cell::RefCell<(
         Option<[ProcessWord; 3]>,
@@ -4254,35 +4264,23 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         let NativeScalarBinaryOperation::Match(answer) = &site.operation else {
             return Ok(NativeScalarBinaryOutcome::Success);
         };
-        let arguments = [word; INTEGER_RUNNING_X_WORDS + 1];
         context
             .with_source(|source| {
                 let evaluated = answer
-                    .evaluate_from_source_ref(
-                        &arguments[..1 + answer.destinations.len()],
+                    .evaluate_scalar_match_into_scratch(
                         owner,
                         site.source.offset.index(),
-                        None,
                         source,
+                        scratch,
                     )
                     .map_err(|_| {
                         dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed
                     })?;
-                let Some((values, include_context)) = evaluated else {
-                    return Ok((NativeScalarBinaryOutcome::Mismatch, false));
-                };
-                if !include_context {
-                    return Ok((NativeScalarBinaryOutcome::BeforeInstruction, false));
+                if evaluated.is_some() {
+                    Ok((NativeScalarBinaryOutcome::Success, true))
+                } else {
+                    Ok((NativeScalarBinaryOutcome::Mismatch, false))
                 }
-                for (index, value) in values.iter().enumerate() {
-                    let dreamvm_term::PreparedResidentBinaryMatchValue::Small(value) = value else {
-                        return Ok((NativeScalarBinaryOutcome::BeforeInstruction, false));
-                    };
-                    scratch[index] = dreamvm_term::execution_word_proof().small(*value).map_err(
-                        |_| dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed,
-                    )?;
-                }
-                Ok((NativeScalarBinaryOutcome::Success, true))
             })
             .map_err(|_| NativeLocalCallEntryRefusal::Publication)
     }
@@ -4428,8 +4426,6 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
                         _ => return Ok(None),
                     }
                 }
-                let argument_count = 1 + destinations.len();
-                let arguments = [word; INTEGER_RUNNING_X_WORDS + 1];
                 let answer = ResidentBinaryMatchAnswer {
                     operation: ResidentBinaryMatchOperation::Match {
                         instruction_ip: ip,
@@ -4445,23 +4441,18 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
                     return Ok(None);
                 };
                 context.with_source(|source| {
-                    let evaluated = answer.evaluate_from_source_ref(
-                        &arguments[..argument_count], owner, ip, None, source,
+                    let mut scratch = [word; INTEGER_RUNNING_X_WORDS];
+                    let evaluated = answer.evaluate_scalar_match_into_scratch(
+                        owner, ip, source, &mut scratch,
                     ).map_err(|_| dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    let Some((values, include_context)) = evaluated else {
+                    let Some(count) = evaluated else {
                         return Ok((mismatch.map(|successor| NativeBinaryStep {
                             successor, writes: [(*ctx, word); INTEGER_RUNNING_X_WORDS], write_count: 0,
                         }), false));
                     };
-                    if !include_context { return Ok((None, false)); }
                     let mut writes = [(*ctx, word); INTEGER_RUNNING_X_WORDS];
                     let mut write_count = 1;
-                    for (value, destination) in values.iter().zip(answer.destinations.iter().skip(1)) {
-                        let dreamvm_term::PreparedResidentBinaryMatchValue::Small(value) = value else {
-                            return Ok((None, false));
-                        };
-                        let result = dreamvm_term::execution_word_proof().small(*value)
-                            .map_err(|_| dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    for (result, destination) in scratch[..count].iter().copied().zip(answer.destinations.iter().skip(1)) {
                         writes[write_count] = (*destination, result);
                         write_count += 1;
                     }
@@ -4484,25 +4475,25 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         let owner = &self.request.owner;
         let module = owner.module();
         let offset = source.offset.index();
-        let Some(
-            instruction @ (Instruction::CallExt { dest, .. }
-            | Instruction::CallExtOnly { dest, .. }),
-        ) = module.instructions.get(offset)
-        else {
-            return Err(NativeLocalCallEntryRefusal::Publication);
-        };
-        let table = self
-            .bif_table
-            .as_deref()
-            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
         // Which function owns the site and which original dispatch policy its
         // target has are fixed for this generation and this VM's BIF tables, so
         // they are worked out the first time the site is seen. The source is
         // still checked against the recorded function on every call.
         let activated = owner.activated_module();
-        let (entry, target) = match activated.site_fact(offset) {
+        let (entry, inst_cost, target) = match activated.site_fact(offset) {
             Some(word) => unpack_entry_cost_fact(word),
             None => {
+                let Some(
+                    instruction @ (Instruction::CallExt { dest, .. }
+                    | Instruction::CallExtOnly { dest, .. }),
+                ) = module.instructions.get(offset)
+                else {
+                    return Err(NativeLocalCallEntryRefusal::Publication);
+                };
+                let table = self
+                    .bif_table
+                    .as_deref()
+                    .ok_or(NativeLocalCallEntryRefusal::Stale)?;
                 let function = owner
                     .function_at_ip(offset)
                     .ok_or(NativeLocalCallEntryRefusal::Publication)?;
@@ -4518,21 +4509,22 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
                         )
                     });
                 let entry = function.entry.0;
-                activated.record_site_fact(offset, pack_entry_cost_fact(entry, target));
-                (entry, target)
+                let inst_cost = LatencyPolicy::cost(instruction);
+                activated.record_site_fact(offset, pack_entry_cost_fact(entry, inst_cost, target));
+                (entry, inst_cost, target)
             }
         };
+        if self.bif_table.is_none() {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
         if source.function.module != module.semantic_identity() || source.function.entry.0 != entry
         {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
-        Ok(select_original_entry_debit(
-            LatencyPolicy::cost(instruction),
-            true,
-            self.save_calls_depth.is_some(),
-            target,
+        Ok(
+            select_original_entry_debit(inst_cost, true, self.save_calls_depth.is_some(), target)
+                .min(i32::MAX as u32) as i32,
         )
-        .min(i32::MAX as u32) as i32)
     }
 
     /// Borrow the exact callable generation that created this reader.
@@ -4771,7 +4763,7 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         let retained_result = self
             .fixed_counter_result
             .get()
-            .filter(|(word, _)| *word == result);
+            .filter(|(retained_bif, word, _, _)| *retained_bif == bif && *word == result);
         if retained_result.is_none() {
             self.word(NativeIntegerSlot::Resident(result))?;
         }
@@ -4785,28 +4777,31 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         let Some(table) = self.bif_table.as_deref() else {
             return Ok(None);
         };
-        if !table.is_selected_counters_add(bif) {
-            return Ok(None);
-        }
-        let Some(cost) = table.entry_view(bif).and_then(|entry| {
-            (entry.visibility == dreamvm_bif_traits::BifVisibility::Public)
-                .then(|| entry.cost_model.constant())
-                .flatten()
-        }) else {
-            return Ok(None);
-        };
-        let cost = table
-            .external_call_body_cost(bif, cost)
-            .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
-            .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
-            .unwrap_or(0)
-            .min(i32::MAX as u32) as i32;
-        if reductions <= cost {
-            return Ok(None);
-        }
-        let atom = if let Some((_, atom)) = retained_result {
-            atom
+        let (cost, atom) = if let Some((_, _, cost, atom)) = retained_result {
+            if reductions <= cost {
+                return Ok(None);
+            }
+            (cost, atom)
         } else {
+            if !table.is_selected_counters_add(bif) {
+                return Ok(None);
+            }
+            let Some(cost) = table.entry_view(bif).and_then(|entry| {
+                (entry.visibility == dreamvm_bif_traits::BifVisibility::Public)
+                    .then(|| entry.cost_model.constant())
+                    .flatten()
+            }) else {
+                return Ok(None);
+            };
+            let cost = table
+                .external_call_body_cost(bif, cost)
+                .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
+                .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
+                .unwrap_or(0)
+                .min(i32::MAX as u32) as i32;
+            if reductions <= cost {
+                return Ok(None);
+            }
             let proof = dreamvm_term::execution_word_proof();
             let dreamvm_term::DecodedExecutionWord::Atom(index) = proof
                 .classify_raw(proof.execution_bits(result))
@@ -4819,11 +4814,19 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
                 .ok_or(NativeLocalCallEntryRefusal::Slot)?
                 .atom_index()
                 .atom();
-            self.fixed_counter_result.set(Some((result, atom)));
-            atom
+            self.fixed_counter_result
+                .set(Some((bif, result, cost, atom)));
+            (cost, atom)
         };
         let mut counter = self.counter.borrow_mut();
         let (retained_words, prepared_scope) = &mut *counter;
+        if *retained_words == Some(words)
+            && prepared_scope.expected_bif == Some(bif)
+            && prepared_scope.try_apply_retained()
+        {
+            table.record_selected_counters_cost(bif);
+            return Ok(Some(reductions.saturating_sub(cost)));
+        }
         if *retained_words != Some(words) || prepared_scope.expected_bif != Some(bif) {
             prepared_scope.retire();
             prepared_scope.expected_bif = Some(bif);
@@ -6398,10 +6401,15 @@ mod deferred_history_debit_tests {
     }
 }
 
-/// A call site's function entry label and original dispatch policy, as one
-/// non-zero word: the policy in the low byte (0 for none), the entry above it,
-/// and a marker bit so that a recorded fact is never zero.
-fn pack_entry_cost_fact(entry: u32, target: Option<dreamvm_bif_erlang::SavedCallDispatch>) -> u64 {
+/// A call site's function entry label, instruction cost, and original dispatch
+/// policy, as one non-zero word: the policy in the low byte (0 for none), the
+/// entry in bits 8..40, the instruction cost in bits 40..56, and a marker bit
+/// so that a recorded fact is never zero.
+fn pack_entry_cost_fact(
+    entry: u32,
+    inst_cost: u32,
+    target: Option<dreamvm_bif_erlang::SavedCallDispatch>,
+) -> u64 {
     use dreamvm_bif_erlang::SavedCallDispatch as D;
     let code = match target {
         None => 0,
@@ -6410,10 +6418,11 @@ fn pack_entry_cost_fact(entry: u32, target: Option<dreamvm_bif_erlang::SavedCall
         Some(D::Heavy) => 3,
         Some(D::YieldInstruction) => 4,
     };
-    (1 << 63) | (u64::from(entry) << 8) | code
+    let inst_cost = u64::from(inst_cost.min(u32::from(u16::MAX)));
+    (1 << 63) | (inst_cost << 40) | (u64::from(entry) << 8) | code
 }
 
-fn unpack_entry_cost_fact(word: u64) -> (u32, Option<dreamvm_bif_erlang::SavedCallDispatch>) {
+fn unpack_entry_cost_fact(word: u64) -> (u32, u32, Option<dreamvm_bif_erlang::SavedCallDispatch>) {
     use dreamvm_bif_erlang::SavedCallDispatch as D;
     let target = match word & 0xff {
         1 => Some(D::Unclassified),
@@ -6422,7 +6431,11 @@ fn unpack_entry_cost_fact(word: u64) -> (u32, Option<dreamvm_bif_erlang::SavedCa
         4 => Some(D::YieldInstruction),
         _ => None,
     };
-    (((word >> 8) & 0xffff_ffff) as u32, target)
+    (
+        ((word >> 8) & 0xffff_ffff) as u32,
+        ((word >> 40) & 0xffff) as u32,
+        target,
+    )
 }
 
 #[cfg(test)]

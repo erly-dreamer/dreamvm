@@ -458,6 +458,44 @@ impl ResidentBinaryMatchSource<'_> {
         }
     }
 
+    /// Extract one unsigned big-endian integer within the canonical small range
+    /// and advance only on success.
+    #[inline]
+    pub fn get_unsigned_small_be(&mut self, bit_len: u64) -> Option<i64> {
+        let small_bits = u64::from((crate::execution_word::SMALL_MAX as u64).ilog2() + 1);
+        if bit_len > self.bits_remaining() || bit_len > small_bits {
+            return None;
+        }
+        let absolute = self.backing_bit_start().checked_add(self.bit_position)?;
+        let magnitude = if absolute.is_multiple_of(8) && bit_len.is_multiple_of(8) {
+            let start = usize::try_from(absolute / 8).ok()?;
+            let len = usize::try_from(bit_len / 8).ok()?;
+            let slice = self.bytes().get(start..start.checked_add(len)?)?;
+            match len {
+                0 => 0,
+                1 => u64::from(slice[0]),
+                2 => u64::from(u16::from_be_bytes([slice[0], slice[1]])),
+                4 => u64::from(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]])),
+                _ => slice
+                    .iter()
+                    .fold(0_u64, |value, byte| (value << 8) | u64::from(*byte)),
+            }
+        } else {
+            let mut magnitude = 0_u64;
+            let mut remaining = bit_len;
+            let mut cursor = self.bit_position;
+            while remaining != 0 {
+                let width = remaining.min(8);
+                magnitude = (magnitude << width) | u64::from(self.stream_byte(cursor, width));
+                cursor += width;
+                remaining -= width;
+            }
+            magnitude
+        };
+        self.bit_position += bit_len;
+        Some(magnitude as i64)
+    }
+
     /// Extract one integer and advance only on success.
     pub fn get_integer(
         &mut self,
@@ -470,30 +508,11 @@ impl ResidentBinaryMatchSource<'_> {
         // Keep the established unsigned big-endian path ahead of the
         // generalized reader. It folds aligned whole-byte fields directly
         // from the backing slice and covers the canonical small range.
-        let small_bits = u64::from((crate::execution_word::SMALL_MAX as u64).ilog2() + 1);
-        if !flags.signed && !flags.resolved_little() && bit_len <= small_bits {
-            let absolute = self.backing_bit_start().checked_add(self.bit_position)?;
-            let magnitude = if absolute.is_multiple_of(8) && bit_len.is_multiple_of(8) {
-                let start = usize::try_from(absolute / 8).ok()?;
-                let len = usize::try_from(bit_len / 8).ok()?;
-                self.bytes()
-                    .get(start..start.checked_add(len)?)?
-                    .iter()
-                    .fold(0_u64, |value, byte| (value << 8) | u64::from(*byte))
-            } else {
-                let mut magnitude = 0_u64;
-                let mut remaining = bit_len;
-                let mut cursor = self.bit_position;
-                while remaining != 0 {
-                    let width = remaining.min(8);
-                    magnitude = (magnitude << width) | u64::from(self.stream_byte(cursor, width));
-                    cursor += width;
-                    remaining -= width;
-                }
-                magnitude
-            };
-            self.bit_position += bit_len;
-            return Some(PreparedResidentBinaryMatchValue::Small(magnitude as i64));
+        if !flags.signed
+            && !flags.resolved_little()
+            && let Some(small) = self.get_unsigned_small_be(bit_len)
+        {
+            return Some(PreparedResidentBinaryMatchValue::Small(small));
         }
         if bit_len != 0 && bit_len <= 64 {
             let magnitude = self.fixed_width_unsigned_at(self.bit_position, bit_len, flags)?;
@@ -587,6 +606,25 @@ impl ResidentBinaryMatchSource<'_> {
         if bit_len > self.bits_remaining() {
             return false;
         }
+        if bit_len <= 64 {
+            let Some(observed) = self.fixed_width_unsigned_at(
+                self.bit_position,
+                bit_len,
+                ResidentBinaryMatchFlags::default(),
+            ) else {
+                return false;
+            };
+            let expected = if value < 0 {
+                (1_i128 << bit_len) + i128::from(value)
+            } else {
+                i128::from(value)
+            };
+            if i128::from(observed) != expected {
+                return false;
+            }
+            self.bit_position += bit_len;
+            return true;
+        }
         let Ok(width) = usize::try_from(bit_len) else {
             return false;
         };
@@ -618,6 +656,21 @@ impl ResidentBinaryMatchSource<'_> {
         };
         if bit_len > self.bits_remaining() || bit_len > available {
             return false;
+        }
+        if let Some(absolute) = self.backing_bit_start().checked_add(self.bit_position)
+            && absolute.is_multiple_of(8)
+            && bit_len.is_multiple_of(8)
+            && let Ok(start) = usize::try_from(absolute / 8)
+            && let Ok(byte_len) = usize::try_from(bit_len / 8)
+            && let Some(end) = start.checked_add(byte_len)
+            && let Some(observed) = self.bytes().get(start..end)
+            && let Some(expected) = bytes.get(..byte_len)
+        {
+            if observed != expected {
+                return false;
+            }
+            self.bit_position += bit_len;
+            return true;
         }
         for offset in 0..bit_len {
             let byte = bytes[usize::try_from(offset / 8).expect("literal bit offset fits usize")];

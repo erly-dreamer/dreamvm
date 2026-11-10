@@ -2203,7 +2203,7 @@ fn execute(
                     && calls.epoch == observed_epoch
                     && reader
                         .code_epoch()
-                        .load(std::sync::atomic::Ordering::SeqCst)
+                        .load(std::sync::atomic::Ordering::Acquire)
                         == calls.epoch
                     && let Some(call) = calls
                         .calls

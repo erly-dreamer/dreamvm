@@ -430,12 +430,24 @@ pub enum SelectedUnaryNumericOperator {
     Ceil,
     /// The canonical `erlang:float/1` provider.
     Float,
+    /// The canonical `erlang:byte_size/1` provider.
+    ByteSize,
+    /// The canonical `erlang:bit_size/1` provider.
+    BitSize,
+    /// The canonical `erlang:tuple_size/1` provider.
+    TupleSize,
 }
 
 impl SelectedUnaryNumericOperator {
     const fn expected_cost(self) -> u32 {
         match self {
-            Self::UnaryPlus | Self::BitNot | Self::Abs | Self::Float => 1,
+            Self::UnaryPlus
+            | Self::BitNot
+            | Self::Abs
+            | Self::Float
+            | Self::ByteSize
+            | Self::BitSize
+            | Self::TupleSize => 1,
             Self::Negate | Self::Trunc | Self::Round | Self::Floor | Self::Ceil => 2,
         }
     }
@@ -473,6 +485,7 @@ struct BifRowFacts {
     small_arithmetic_operator: Option<SelectedSmallArithmeticOperator>,
     unary_numeric_operator: Option<SelectedUnaryNumericOperator>,
     argument_forwarding: bool,
+    counters_add: bool,
 }
 
 impl BifRowFacts {
@@ -487,6 +500,8 @@ impl BifRowFacts {
         let small_arithmetic_operator = selected_small_arithmetic_operator(entry, cost_provenance);
         let unary_numeric_operator = selected_unary_numeric_operator(entry, cost_provenance);
         let callback: dreamvm_bif_traits::BifFn = crate::stdlib::bif_append_op_selected_shim;
+        let counters_add_callback: dreamvm_bif_traits::BifFn =
+            crate::counters::bif_counters_add_selected_shim;
         Self {
             call,
             small_arithmetic_operator,
@@ -495,6 +510,10 @@ impl BifRowFacts {
                 && entry.function == "++"
                 && entry.arity == 2
                 && std::ptr::fn_addr_eq(entry.func, callback),
+            counters_add: entry.module == "counters"
+                && entry.function == "add"
+                && entry.arity == 3
+                && std::ptr::fn_addr_eq(entry.func, counters_add_callback),
         }
     }
 }
@@ -546,6 +565,18 @@ fn selected_unary_numeric_operator(
             "float" => (
                 SelectedUnaryNumericOperator::Float,
                 crate::arith::bif_float_selected_shim,
+            ),
+            "byte_size" => (
+                SelectedUnaryNumericOperator::ByteSize,
+                crate::stdlib::bif_byte_size_selected_shim,
+            ),
+            "bit_size" => (
+                SelectedUnaryNumericOperator::BitSize,
+                crate::stdlib::bif_bit_size_selected_shim,
+            ),
+            "tuple_size" => (
+                SelectedUnaryNumericOperator::TupleSize,
+                crate::stdlib::bif_tuple_size_selected_shim,
             ),
             _ => return None,
         };
@@ -1474,14 +1505,26 @@ impl BifTable {
     #[doc(hidden)]
     #[must_use]
     pub fn is_selected_counters_add(&self, bif: BifRef) -> bool {
-        let Some(entry) = self.entry_view(bif) else {
-            return false;
-        };
-        let callback: dreamvm_bif_traits::BifFn = crate::counters::bif_counters_add_selected_shim;
-        entry.module == "counters"
-            && entry.function == "add"
-            && entry.arity == 3
-            && std::ptr::fn_addr_eq(entry.func, callback)
+        self.row_facts
+            .get(bif.index() as usize)
+            .is_some_and(|facts| facts.counters_add)
+    }
+
+    /// Record one selected `counters` cost evaluation when test observability is
+    /// enabled.
+    #[doc(hidden)]
+    #[inline]
+    pub fn record_selected_counters_cost(&self, bif: BifRef) {
+        #[cfg(feature = "test-observability")]
+        if let Ok(entry) = self.selected_entry(bif) {
+            crate::counters::record_selected_counters_cost(
+                entry.module,
+                entry.function,
+                entry.arity,
+            );
+        }
+        #[cfg(not(feature = "test-observability"))]
+        let _ = bif;
     }
 
     /// Qualify the original regex provider before its BEAM global trap export.
@@ -1589,6 +1632,9 @@ impl BifTable {
         let entry = self.selected_entry(bif)?;
         #[cfg(feature = "test-observability")]
         crate::counters::record_selected_counters_cost(entry.module, entry.function, entry.arity);
+        if let Some(cost) = entry.cost_model.constant() {
+            return Ok(cost);
+        }
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             entry.cost_model.evaluate(args)
         }))

@@ -223,6 +223,14 @@ impl PreparedCountersAddEffect<'_> {
         self.allocation
             .add_at(self.index, self.delta, self.backend, self.stripe);
     }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn apply_retained(&self) {
+        #[cfg(feature = "test-observability")]
+        record_selected_counters_body(2);
+        self.apply_one();
+    }
 }
 
 impl Drop for CountersAllocation {
