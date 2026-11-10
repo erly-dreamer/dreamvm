@@ -485,12 +485,12 @@ pub(super) struct DirectMapAllocationView<'source, 'owner> {
 /// Checked immutable-area map node view for literal-copy planning.
 pub(super) struct LiteralAreaMapAllocationView<'area> {
     area: &'area ResidentLiteralArea,
+    words: &'area [FragmentStorageWord],
     binding_slot: u32,
     generation: DescriptorSlotGeneration,
     #[cfg(test)]
     reference: ExternalReference,
     kind: DirectMapAllocationKind,
-    root: ResolvedFragmentRoot,
     physical_words: usize,
 }
 
@@ -1998,22 +1998,9 @@ impl<'area> LiteralAreaMapAllocationView<'area> {
         location: RelocationWordLocation,
     ) -> Result<Option<DirectMapAllocationKind>, B5RelocationRejection> {
         let (_, area) = source.literal_area_binding(reference, location)?;
-        let Some(root) = area.resolve_external_root(reference) else {
+        let Some((root, words)) = area.resolve_public_external_root_and_words(reference) else {
             return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
         };
-        if area
-            .fragment_storage()
-            .is_private_map_allocation(root)
-            .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?
-        {
-            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
-        }
-        if !area.contains_public_root(root) {
-            return Ok(None);
-        }
-        let words = area
-            .object_words(root)
-            .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
         checked_literal_public_map_kind(root, words, location)
     }
 
@@ -2026,18 +2013,8 @@ impl<'area> LiteralAreaMapAllocationView<'area> {
         location: RelocationWordLocation,
     ) -> Result<Option<DirectMapAllocationKind>, B5RelocationRejection> {
         let (_, area) = source.literal_area_binding(reference, location)?;
-        let root = area
-            .resolve_external_root(reference)
-            .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
-        if area
-            .fragment_storage()
-            .is_private_map_allocation(root)
-            .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?
-        {
-            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
-        }
-        let words = area
-            .object_words(root)
+        let (root, words) = area
+            .resolve_public_external_root_and_words(reference)
             .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
         checked_literal_public_map_kind(root, words, location)
     }
@@ -2050,21 +2027,18 @@ impl<'area> LiteralAreaMapAllocationView<'area> {
         location: RelocationWordLocation,
     ) -> Result<Self, B5RelocationRejection> {
         let (slot, area) = source.literal_area_map_binding(reference, kind, location)?;
-        let root = area
-            .resolve_external_root(reference)
-            .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
-        let words = area
-            .object_words(root)
+        let (root, words) = area
+            .resolve_external_root_and_words(reference)
             .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
         validate_literal_area_map_node(root, words, kind, location)?;
         Ok(Self {
             area,
+            words,
             binding_slot: reference.owner_slot(),
             generation: slot.generation,
             #[cfg(test)]
             reference,
             kind,
-            root,
             physical_words: words.len(),
         })
     }
@@ -2104,10 +2078,8 @@ impl<'area> LiteralAreaMapAllocationView<'area> {
 
     /// Borrow the complete checked source node for the canonical destination
     /// writer. Scalar/header words remain inert until classified by `kind`.
-    pub(super) fn words(&self) -> &'area [FragmentStorageWord] {
-        self.area
-            .object_words(self.root)
-            .expect("a checked immutable map root retains its sealed span")
+    pub(super) const fn words(&self) -> &'area [FragmentStorageWord] {
+        self.words
     }
 
     /// Visit public values and private links in source word order.
@@ -2769,27 +2741,6 @@ fn validate_public_map_value(
         }
         DecodedExecutionWord::External(reference) => {
             source.validate_external(reference, location)?;
-            let index = usize::try_from(
-                reference
-                    .owner_slot()
-                    .checked_sub(1)
-                    .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?,
-            )
-            .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?;
-            let (_, plan, _) = source.record_pointer(index)?;
-            if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
-                let (_, area) = source.literal_area_binding(reference, location)?;
-                let root = area
-                    .resolve_external_root(reference)
-                    .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
-                if area
-                    .fragment_storage()
-                    .is_private_map_allocation(root)
-                    .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?
-                {
-                    return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
-                }
-            }
             Ok(())
         }
     }

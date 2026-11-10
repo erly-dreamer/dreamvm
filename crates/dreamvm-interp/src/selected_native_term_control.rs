@@ -181,6 +181,7 @@ impl NativeLocalCallLoan<'_, '_> {
         }
         let mut execute = |terms: &dreamvm_process::ProcessTermContext<'_>| {
             let mut unrepresented_guard_failure = false;
+            let mut heap_check_pending = false;
             let result: Result<(), InterpError> = (|| {
                 match instruction {
                     Instruction::Swap { a, b } => {
@@ -188,9 +189,20 @@ impl NativeLocalCallLoan<'_, '_> {
                         process.ip += 1;
                     }
                     Instruction::Move { src, dst } => {
-                        let prepared = process.prepare_operand(src, *dst, owner, process.ip)?;
-                        process.publish_prepared_operand(prepared, *dst)?;
-                        process.ip += 1;
+                        if process.try_publish_move_literal_immediate(
+                            src,
+                            *dst,
+                            owner.activated_module(),
+                            terms,
+                            identity_domain,
+                            process.ip,
+                        )? {
+                            process.ip += 1;
+                        } else {
+                            let prepared = process.prepare_operand(src, *dst, owner, process.ip)?;
+                            process.publish_prepared_operand(prepared, *dst)?;
+                            process.ip += 1;
+                        }
                     }
                     Instruction::IsMap { fail, src } => {
                         let passed = with_lexical_operand(
@@ -256,22 +268,26 @@ impl NativeLocalCallLoan<'_, '_> {
                         )?;
                     }
                     Instruction::GetMapElements { fail, src, pairs } => {
-                        match process.selected_get_map_elements(*fail, src, pairs, owner) {
-                            Err(InterpError::GetMapElementsSettlementRequested { request }) => {
-                                match process
-                                    .try_settle_lexical_get_map_elements(request, terms, lease)
-                                {
-                                    Ok(result) => result.map_err(InterpError::from)?,
-                                    Err(request) => {
-                                        return Err(
-                                            InterpError::GetMapElementsSettlementRequested {
-                                                request,
-                                            },
-                                        );
+                        if !process
+                            .try_inline_get_map_elements(*fail, src, pairs, owner, terms, None)?
+                        {
+                            match process.selected_get_map_elements(*fail, src, pairs, owner) {
+                                Err(InterpError::GetMapElementsSettlementRequested { request }) => {
+                                    match process
+                                        .try_settle_lexical_get_map_elements(request, terms, lease)
+                                    {
+                                        Ok(result) => result.map_err(InterpError::from)?,
+                                        Err(request) => {
+                                            return Err(
+                                                InterpError::GetMapElementsSettlementRequested {
+                                                    request,
+                                                },
+                                            );
+                                        }
                                     }
                                 }
+                                result => result?,
                             }
-                            result => result?,
                         }
                     }
                     Instruction::PutMapAssoc {
@@ -293,21 +309,61 @@ impl NativeLocalCallLoan<'_, '_> {
                         } else {
                             ResidentMapUpdateOperation::Exact
                         };
-                        match process.admit_selected_map_update(
-                            operation, *fail, *live, src, *dst, pairs, false, owner,
-                        ) {
-                            Err(InterpError::MapUpdateSettlementRequested { request }) => {
-                                match process.try_settle_lexical_map_update(request, terms, lease) {
-                                    Ok(result) => result.map_err(InterpError::from)?,
-                                    Err(request) => {
-                                        return Err(InterpError::MapUpdateSettlementRequested {
-                                            request,
-                                        });
+                        match process.put_flat_map_in_place(
+                            operation, *fail, src, *dst, pairs, owner, terms,
+                        )? {
+                            Some(0) => {}
+                            Some(needed_words) => {
+                                process.record_gc_live(*live);
+                                if !dreamvm_gc::request_young_capacity(needed_words) {
+                                    heap_check_pending = true;
+                                    return Ok(());
+                                }
+                                match process.admit_selected_map_update(
+                                    operation, *fail, *live, src, *dst, pairs, false, owner,
+                                ) {
+                                    Err(InterpError::MapUpdateSettlementRequested { request }) => {
+                                        match process
+                                            .try_settle_lexical_map_update(request, terms, lease)
+                                        {
+                                            Ok(result) => result.map_err(InterpError::from)?,
+                                            Err(request) => {
+                                                return Err(
+                                                    InterpError::MapUpdateSettlementRequested {
+                                                        request,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(error) => return Err(error),
+                                    Ok(_) => {
+                                        return Err(MapUpdateSettlementFailure::StaleRequest.into());
                                     }
                                 }
                             }
-                            Err(error) => return Err(error),
-                            Ok(_) => return Err(MapUpdateSettlementFailure::StaleRequest.into()),
+                            None => match process.admit_selected_map_update(
+                                operation, *fail, *live, src, *dst, pairs, false, owner,
+                            ) {
+                                Err(InterpError::MapUpdateSettlementRequested { request }) => {
+                                    match process
+                                        .try_settle_lexical_map_update(request, terms, lease)
+                                    {
+                                        Ok(result) => result.map_err(InterpError::from)?,
+                                        Err(request) => {
+                                            return Err(
+                                                InterpError::MapUpdateSettlementRequested {
+                                                    request,
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(error) => return Err(error),
+                                Ok(_) => {
+                                    return Err(MapUpdateSettlementFailure::StaleRequest.into());
+                                }
+                            },
                         }
                     }
                     Instruction::PutTuple { dst, elements } => {
@@ -339,6 +395,7 @@ impl NativeLocalCallLoan<'_, '_> {
                 Ok(()) if unrepresented_guard_failure => {
                     NativeTermControlResult::BeforeInstructionDeopt
                 }
+                Ok(()) if heap_check_pending => NativeTermControlResult::HeapCheckPending,
                 Ok(())
                     if process.ip == site.source.offset.index()
                         && matches!(operation, Operation::MapLookup | Operation::MapUpdate) =>

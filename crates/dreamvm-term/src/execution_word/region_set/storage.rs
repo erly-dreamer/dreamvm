@@ -80,8 +80,8 @@ pub use etf_read::{
 mod inline_exact;
 mod persistent_literal_copy;
 pub use inline_exact::{
-    ActivatedInlineMapQuery, ActivatedInlineMapValue, RegionSetInlineMapKey,
-    RegionSetInlineMapQuery,
+    ActivatedInlineMapQuery, ActivatedInlineMapValue, RegionSetInlineFlatMapUpdate,
+    RegionSetInlineMapKey, RegionSetInlineMapQuery,
 };
 mod map_allocation;
 use map_allocation::{
@@ -140,8 +140,9 @@ use detach::{
 };
 use lexical_semantic::{
     compare_flat_lookup_immediate_tuple, compare_flat_lookup_immediate_word,
-    compare_flat_point_immediate_tuple_order, find_flat_lookup_immediate_key,
-    finish_lexical_semantic_pair, map_lexical_semantic_rejection, reject_lexical_semantic_pair,
+    compare_flat_point_immediate_scalar_order, compare_flat_point_immediate_tuple_order,
+    find_flat_lookup_immediate_key, finish_lexical_semantic_pair, map_lexical_semantic_rejection,
+    reject_lexical_semantic_pair,
 };
 use map_update::{
     is_immediate_execution_word, map_map_update_plan_rejection,
@@ -7275,14 +7276,6 @@ impl<'owner> LiveB5Source<'owner> {
             let word = area
                 .external_word_for_root(slot, root)
                 .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
-            let DecodedExecutionWord::External(reference) = word
-                .decode()
-                .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
-            else {
-                return Err(FragmentHeapCopyRejection::InvalidReference);
-            };
-            self.literal_area_binding(reference, RelocationWordLocation::Root(0))
-                .map_err(map_fragment_relocation_rejection)?;
             return Ok(Some(word));
         }
         Ok(None)
@@ -7328,8 +7321,6 @@ impl<'owner> LiveB5Source<'owner> {
         else {
             return Err(FragmentHeapCopyRejection::InvalidReference);
         };
-        self.literal_area_binding(reference, RelocationWordLocation::Root(0))
-            .map_err(map_fragment_relocation_rejection)?;
         Ok(Some(LiteralResidentCoordinate::Cold {
             kind: reference.kind(),
             slot: reference.owner_slot(),
@@ -7753,7 +7744,7 @@ impl<'owner> LiveB5Source<'owner> {
         }
     }
 
-    fn literal_area_binding_parts(
+    pub(super) fn literal_area_binding_parts(
         &self,
         reference: ExternalReference,
         location: RelocationWordLocation,
@@ -12316,13 +12307,10 @@ impl RegionSetOwner {
             young_len: next_len,
             ..descriptor
         };
-        let stock = collection::appended_direct_heap_word_stock(
-            core,
-            DirectSpace::Young,
-            descriptor.young_len,
-            next_len,
-        )
-        .expect("a committed rooted snapshot retains its direct object boundaries");
+        let mut stock = RegionSetHeapWordObservation::default();
+        stock
+            .include_cold(HeapObjectAge::Fresh, HeapObjectPlacement::Heap, 2)
+            .expect("appended cons word stock fits");
         core.add_heap_word_stock(stock);
         Some((result, core.descriptor))
     }
@@ -12583,20 +12571,24 @@ impl RegionSetOwner {
             .core
             .as_deref_mut()
             .expect("a live RegionSet owner retains one core");
-        let direct_delta = collection::appended_direct_heap_word_stock(
-            core,
-            DirectSpace::Young,
-            descriptor.young_len,
-            young_end,
-        )
-        .expect("a prepared direct tail retains exact object boundaries");
-        let cold_delta = collection::appended_cold_heap_word_stock_for_slots(
-            core,
-            records.iter().map(|(plan, _, _)| plan.index),
-        )
-        .expect("a prepared cold tail retains its checked semantic extents");
-        core.add_heap_word_stock(direct_delta);
-        core.add_heap_word_stock(cold_delta);
+        if descriptor.young_len < young_end {
+            let direct_delta = collection::appended_direct_heap_word_stock(
+                core,
+                DirectSpace::Young,
+                descriptor.young_len,
+                young_end,
+            )
+            .expect("a prepared direct tail retains exact object boundaries");
+            core.add_heap_word_stock(direct_delta);
+        }
+        if !records.is_empty() {
+            let cold_delta = collection::appended_cold_heap_word_stock_for_slots(
+                core,
+                records.iter().map(|(plan, _, _)| plan.index),
+            )
+            .expect("a prepared cold tail retains its checked semantic extents");
+            core.add_heap_word_stock(cold_delta);
+        }
         Ok(())
     }
 

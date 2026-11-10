@@ -13,12 +13,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         dst: Register,
         resume_ip: usize,
     ) -> Result<bool, InterpError> {
-        if self.process.resident_operand.is_some() {
-            return Ok(false);
-        }
-        let Operand::Literal(value) = src else {
-            return Ok(false);
-        };
         let Some(context) = self.proc_ctx.as_deref() else {
             return Ok(false);
         };
@@ -26,38 +20,14 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             return Ok(false);
         };
         let module = self.cur_module.activated_module();
-        if !module.belongs_to_vm(context.services.identity_domain()) {
-            return Ok(false);
-        }
-        let word = match value.as_ref() {
-            ModuleValue::Small(value) => terms.small_word(*value).ok(),
-            ModuleValue::Atom(locus) => module
-                .atom(*locus)
-                .and_then(|atom| terms.atom_word(atom).ok()),
-            // Nil was minted by the original process scope at admission and is
-            // already the canonical register-initialization immediate.
-            ModuleValue::Nil => Some(self.process.nil_word),
-            // A compound literal this process already copied is reused where
-            // it stands: a pure read of the process's own origin metadata, with
-            // no holder and no slot exit. A literal not copied yet, or whose
-            // copy a collection moved, declines and takes the installing path.
-            ModuleValue::Image(_) => module
-                .operand(value.as_ref())
-                .ok()
-                .and_then(|operand| terms.reused_module_literal_word(&operand.into_selection())),
-        };
-        let Some(word) = word else {
-            // Preserve the existing typed qualification and range failures.
-            return Ok(false);
-        };
-        self.process.reserve_operand_destination(dst)?;
-        resume_ip
-            .checked_add(1)
-            .ok_or(OperandMaterializationFailure::DestinationReservation)?;
-        // Reservation precedes this sole write. No source owner, cohort, or
-        // retirement receipt is withdrawn for an immediate literal.
-        self.process.write_process_word(dst, word)?;
-        Ok(true)
+        self.process.try_publish_move_literal_immediate(
+            src,
+            dst,
+            module,
+            terms,
+            context.services.identity_domain(),
+            resume_ip,
+        )
     }
 
     /// `move` straight-line handler, residency-local variant: advance `*ip`

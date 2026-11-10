@@ -7636,6 +7636,41 @@ impl ResidentLiteralArea {
         self.fragment_storage().resolve_location(location)
     }
 
+    pub(in crate::execution_word) fn resolve_external_root_and_words(
+        &self,
+        reference: super::ExternalReference,
+    ) -> Option<(
+        ResolvedFragmentRoot,
+        &[super::fragment_storage::FragmentStorageWord],
+    )> {
+        let shape = match reference.kind() {
+            ExternalKind::Boxed => FragmentRootShape::Boxed,
+            ExternalKind::Cons => FragmentRootShape::Cons,
+        };
+        let offset = WordOffset::new(reference.word_offset()).ok()?;
+        let location =
+            FragmentRootLocation::from_region_set_detach(shape, self.inner.segment, offset);
+        self.fragment_storage().resolve_location_and_words(location)
+    }
+
+    pub(in crate::execution_word) fn resolve_public_external_root_and_words(
+        &self,
+        reference: super::ExternalReference,
+    ) -> Option<(
+        ResolvedFragmentRoot,
+        &[super::fragment_storage::FragmentStorageWord],
+    )> {
+        let shape = match reference.kind() {
+            ExternalKind::Boxed => FragmentRootShape::Boxed,
+            ExternalKind::Cons => FragmentRootShape::Cons,
+        };
+        let offset = WordOffset::new(reference.word_offset()).ok()?;
+        let location =
+            FragmentRootLocation::from_region_set_detach(shape, self.inner.segment, offset);
+        self.fragment_storage()
+            .resolve_public_location_and_words(location)
+    }
+
     /// Re-encode one checked immutable-area object through its current process
     /// binding. Private callers retain the source-qualified root kind.
     pub(in crate::execution_word) fn external_word_for_root(
@@ -7672,10 +7707,6 @@ impl ResidentLiteralArea {
         root: ResolvedFragmentRoot,
     ) -> bool {
         root.segment() == self.inner.segment.get()
-            && self
-                .fragment_storage()
-                .resolve_location(root.root_location())
-                == Some(root)
             && self
                 .fragment_storage()
                 .is_private_map_allocation(root)

@@ -38,18 +38,8 @@ impl<'area> LiteralAreaObjectView<'area> {
         reference: ExternalReference,
         location: RelocationWordLocation,
     ) -> Result<Self, B5RelocationRejection> {
-        let root = area
-            .resolve_external_root(reference)
-            .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
-        if area
-            .fragment_storage()
-            .is_private_map_allocation(root)
-            .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?
-        {
-            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
-        }
-        let words = area
-            .object_words(root)
+        let (root, words) = area
+            .resolve_public_external_root_and_words(reference)
             .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
         Ok(Self {
             area,

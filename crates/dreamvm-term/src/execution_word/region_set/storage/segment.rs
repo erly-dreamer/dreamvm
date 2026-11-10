@@ -244,8 +244,7 @@ impl<'o> RegionSetSegment<'o> {
         let Some(geometry) = self.geometry().copied() else {
             return Ok(None);
         };
-        self.owner.qualify_holder_in(&geometry, head)?;
-        self.owner.qualify_holder_in(&geometry, tail)?;
+        self.owner.qualify_holders_in(&geometry, &[head, tail])?;
         let Some((word, descriptor)) = self.owner.append_cons_in_geometry(&geometry, head, tail)
         else {
             return Ok(None);
@@ -269,9 +268,7 @@ impl<'o> RegionSetSegment<'o> {
         let Some(geometry) = self.geometry().copied() else {
             return Ok(None);
         };
-        for field in fields {
-            self.owner.qualify_holder_in(&geometry, *field)?;
-        }
+        self.owner.qualify_holders_in(&geometry, fields)?;
         let Some((word, descriptor)) = self.owner.append_tuple_in_geometry(&geometry, fields)?
         else {
             return Ok(None);
@@ -298,6 +295,24 @@ impl<'o> RegionSetSegment<'o> {
         };
         self.published(descriptor);
         Ok(Some(word))
+    }
+
+    /// Append one single-pair FlatMap update into vacant young capacity, if it
+    /// is decided by immediate keys and fits in the young tail.
+    #[doc(hidden)]
+    pub fn try_append_flat_map_update(
+        &mut self,
+        exact: bool,
+        source: ExecutionWord,
+        key: ExecutionWord,
+        value: ExecutionWord,
+    ) -> Option<RegionSetInlineFlatMapUpdate> {
+        let geometry = *self.geometry()?;
+        let (update, descriptor) = self
+            .owner
+            .append_flat_map_update_in_geometry(&geometry, exact, source, key, value)?;
+        self.published(descriptor);
+        Some(update)
     }
 
     /// Record the descriptor an append published, so the next read need not

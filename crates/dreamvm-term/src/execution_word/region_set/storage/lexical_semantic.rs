@@ -1017,21 +1017,12 @@ pub(super) fn compare_flat_lookup_immediate_tuple(
     }
     *work += HEADER_WORK;
     let live = LiveRegionSemanticSource::from_open_source(owner, source, map_word)?;
-    let Ok(DecodedExecutionWord::External(reference)) = map_word.decode() else {
-        return Ok(None);
-    };
-    let qualified = LiveRegionSemanticSource::qualified_descriptor(owner, source, reference)?;
-    if qualified.kind != DescriptorRecordKind::ResidentFlatMap {
+    if live.flat_map_root_pair_count()?.is_none() {
         return Ok(None);
     }
     let SemanticValue::Object(LiveSemanticObject::Resident(map)) = live.root_value()? else {
         return Ok(None);
     };
-    if !matches!(map, LiveResidentSemanticObject::Descriptor(reference)
-        if reference.kind == DescriptorRecordKind::ResidentFlatMap)
-    {
-        return Ok(None);
-    }
     let candidate_word = live.resident_field_word(map, candidate)?;
     if !matches!(candidate_word.decode(), Ok(DecodedExecutionWord::Direct(reference))
         if reference.kind() == DirectKind::Boxed)
@@ -1188,6 +1179,50 @@ pub(super) fn compare_flat_point_immediate_tuple_order(
     }
     *work += 2;
     Ok(Some(Ordering::Equal))
+}
+
+pub(super) fn compare_flat_point_immediate_scalar_order(
+    owner: &RegionSetOwner,
+    source: &LiveB5Source<'_>,
+    left_word: ExecutionWord,
+    right_word: ExecutionWord,
+    remaining: usize,
+    work: &mut usize,
+) -> Result<Option<Ordering>, PersistentMapRejection> {
+    if !is_immediate_execution_word(left_word)
+        || !is_immediate_execution_word(right_word)
+        || remaining == 0
+    {
+        return Ok(None);
+    }
+    let live = LiveRegionSemanticSource::from_open_source(owner, source, left_word)?;
+    let SemanticValue::Scalar(left_scalar) = live.word_value(left_word)? else {
+        return Ok(None);
+    };
+    let SemanticValue::Scalar(right_scalar) = live.word_value(right_word)? else {
+        return Ok(None);
+    };
+    match (left_word.decode(), right_word.decode()) {
+        (Ok(DecodedExecutionWord::Atom(left)), Ok(DecodedExecutionWord::Atom(right))) => {
+            *work += 1;
+            return Ok(Some(left.cmp(&right)));
+        }
+        (Ok(DecodedExecutionWord::Small(left)), Ok(DecodedExecutionWord::Small(right))) => {
+            *work += 1;
+            return Ok(Some(left.cmp(&right)));
+        }
+        _ => {}
+    }
+    let rank_order = scalar_rank(&left_scalar).cmp(&scalar_rank(&right_scalar));
+    if rank_order != Ordering::Equal {
+        *work += 1;
+        return Ok(Some(rank_order));
+    }
+    if remaining < 2 {
+        return Ok(None);
+    }
+    *work += 2;
+    Ok(Some(compare_scalars(&left_scalar, &right_scalar)))
 }
 
 impl PreparedLexicalSemanticSource<'_> {

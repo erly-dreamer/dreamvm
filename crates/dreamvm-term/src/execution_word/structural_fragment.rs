@@ -1446,6 +1446,24 @@ impl SealedFragmentSegment {
             .map(|(shape, _)| shape)
     }
 
+    fn exact_public_start_shape_and_span(
+        &self,
+        offset: WordOffset,
+    ) -> Option<(FragmentObjectShape, usize)> {
+        let extent = usize::try_from(self._extent.get()).ok()?;
+        let offset = usize::try_from(offset.get()).ok()?;
+        match self.start_index.kind(extent, offset) {
+            PackedFragmentStartKind::None | PackedFragmentStartKind::PrivateMapAllocation => None,
+            PackedFragmentStartKind::Boxed => {
+                exact_boxed_shape_and_span(&self.words, offset, extent)
+            }
+            PackedFragmentStartKind::Cons => offset
+                .checked_add(2)
+                .filter(|end| *end <= extent && *end <= self.words.len())
+                .map(|_| (FragmentObjectShape::Cons, 2)),
+        }
+    }
+
     fn exact_start_shape_and_span(
         &self,
         offset: WordOffset,
@@ -2397,6 +2415,52 @@ impl FragmentBackingV1 {
         Some(ResolvedFragmentRoot { location, shape })
     }
 
+    pub(super) fn resolve_location_and_words(
+        &self,
+        location: FragmentRootLocation,
+    ) -> Option<(ResolvedFragmentRoot, &[FragmentStorageWord])> {
+        let segment_index = location.segment().checked_sub(1)?;
+        let segment_index = usize::try_from(segment_index).ok()?;
+        let local_word_offset = location.offset();
+        let segment = self.segments.get(segment_index)?;
+        let expected_segment = u32::try_from(segment_index.checked_add(1)?).ok()?;
+        if segment._id.get() != expected_segment {
+            return None;
+        }
+        let offset = WordOffset::new(local_word_offset).ok()?;
+        let (shape, span) = segment.exact_start_shape_and_span(offset)?;
+        if !location.shape().matches(shape) {
+            return None;
+        }
+        let start = usize::try_from(offset.get()).ok()?;
+        let end = start.checked_add(span)?;
+        let words = segment.words.get(start..end)?;
+        Some((ResolvedFragmentRoot { location, shape }, words))
+    }
+
+    pub(super) fn resolve_public_location_and_words(
+        &self,
+        location: FragmentRootLocation,
+    ) -> Option<(ResolvedFragmentRoot, &[FragmentStorageWord])> {
+        let segment_index = location.segment().checked_sub(1)?;
+        let segment_index = usize::try_from(segment_index).ok()?;
+        let local_word_offset = location.offset();
+        let segment = self.segments.get(segment_index)?;
+        let expected_segment = u32::try_from(segment_index.checked_add(1)?).ok()?;
+        if segment._id.get() != expected_segment {
+            return None;
+        }
+        let offset = WordOffset::new(local_word_offset).ok()?;
+        let (shape, span) = segment.exact_public_start_shape_and_span(offset)?;
+        if !location.shape().matches(shape) {
+            return None;
+        }
+        let start = usize::try_from(offset.get()).ok()?;
+        let end = start.checked_add(span)?;
+        let words = segment.words.get(start..end)?;
+        Some((ResolvedFragmentRoot { location, shape }, words))
+    }
+
     pub(super) fn resolve_reference(
         &self,
         reference: super::FragmentReference,
@@ -2406,6 +2470,30 @@ impl FragmentBackingV1 {
             super::FragmentReferenceKind::Cons => FragmentRootShape::Cons,
         };
         self.resolve_location(FragmentRootLocation::new(
+            shape,
+            reference.segment(),
+            reference.word_offset(),
+        ))
+        .ok_or(FragmentProjectionRejection::MalformedObject)
+    }
+
+    pub(super) fn resolve_public_reference(
+        &self,
+        reference: super::FragmentReference,
+    ) -> Result<ResolvedFragmentRoot, FragmentProjectionRejection> {
+        self.resolve_public_reference_and_words(reference)
+            .map(|(root, _)| root)
+    }
+
+    pub(super) fn resolve_public_reference_and_words(
+        &self,
+        reference: super::FragmentReference,
+    ) -> Result<(ResolvedFragmentRoot, &[FragmentStorageWord]), FragmentProjectionRejection> {
+        let shape = match reference.kind() {
+            super::FragmentReferenceKind::Boxed => FragmentRootShape::Boxed,
+            super::FragmentReferenceKind::Cons => FragmentRootShape::Cons,
+        };
+        self.resolve_public_location_and_words(FragmentRootLocation::new(
             shape,
             reference.segment(),
             reference.word_offset(),

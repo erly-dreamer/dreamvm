@@ -80,75 +80,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let Some(terms) = ctx.term_context else {
             return Ok(None);
         };
-        let activated_module = self.cur_module.activated_module();
-        let map = resolve_lexical_semantic_operand(map, &*self.process, activated_module)?;
-        let key = resolve_lexical_semantic_operand(key, &*self.process, activated_module)?;
-        Ok(match &map {
-            LexicalSemanticOperand::Resident(map) => terms.with_term_read_loan(|loan| match &key {
-                LexicalSemanticOperand::Resident(key) => loan
-                    .with_term_ref_pair(*map, *key, |map, key| {
-                        map.exact_map_query_bounded(ResidentInlineMapKey::Resident(&key))
-                    })
-                    .ok(),
-                LexicalSemanticOperand::Activated(literal) => loan
-                    .with_term_ref(*map, |map| {
-                        literal
-                            .with_term_ref(|literal| {
-                                map.exact_map_query_bounded(ResidentInlineMapKey::Activated(
-                                    &literal,
-                                ))
-                            })
-                            .ok()
-                    })
-                    .ok()
-                    .flatten(),
-            }),
-            LexicalSemanticOperand::Activated(map_literal) => {
-                let project_value = |query: ActivatedInlineMapQuery<'_>| match query {
-                    ActivatedInlineMapQuery::Absent => ResidentInlineMapQuery::Absent,
-                    ActivatedInlineMapQuery::Undecided => ResidentInlineMapQuery::Undecided,
-                    ActivatedInlineMapQuery::Present(value) => {
-                        let word = match value {
-                            ActivatedInlineMapValue::Small(v) => terms.small_word(v).ok(),
-                            ActivatedInlineMapValue::Nil => Some(self.process.nil_word),
-                            ActivatedInlineMapValue::Atom(name) => ctx
-                                .atom_table
-                                .existing(name)
-                                .and_then(|idx| terms.atom_word(&idx).ok()),
-                            ActivatedInlineMapValue::Compound => None,
-                        };
-                        ResidentInlineMapQuery::Present(word)
-                    }
-                };
-                match &key {
-                    LexicalSemanticOperand::Resident(key) => terms.with_term_read_loan(|loan| {
-                        loan.with_term_ref(*key, |key| {
-                            map_literal
-                                .with_term_ref(|map| {
-                                    project_value(map.exact_map_query_bounded(
-                                        ResidentInlineMapKey::Resident(&key),
-                                    ))
-                                })
-                                .ok()
-                        })
-                        .ok()
-                        .flatten()
-                    }),
-                    LexicalSemanticOperand::Activated(key_literal) => map_literal
-                        .with_term_ref(|map| {
-                            key_literal
-                                .with_term_ref(|key| {
-                                    project_value(map.exact_map_query_bounded(
-                                        ResidentInlineMapKey::Activated(&key),
-                                    ))
-                                })
-                                .ok()
-                        })
-                        .ok()
-                        .flatten(),
-                }
-            }
-        })
+        self.process.inline_map_query_with(
+            map,
+            key,
+            self.cur_module.activated_module(),
+            terms,
+            Some(&ctx.atom_table),
+        )
     }
 
     fn inline_bool_word(&self, value: bool) -> Option<ProcessWord> {
@@ -923,6 +861,39 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         bif_tail: bool,
     ) -> Result<DispatchStep, InterpError> {
         let owner = self.cur_module.owner().dispatch_borrow();
+        if !bif_tail
+            && self.process.resident_map_update.is_none()
+            && self.process.resident_lexical_semantic.identity.is_none()
+            && let Some(ctx) = self.proc_ctx.as_deref()
+            && let Some(terms) = ctx.term_context
+            && owner
+                .activated_module()
+                .belongs_to_vm(ctx.services.identity_domain())
+            && ctx.lexical_semantics.as_ref().is_none_or(|semantic| {
+                semantic.workspace.is_clear() && !semantic.workspace.has_instruction_barrier()
+            })
+            && let Some(needed_words) = self.process.put_flat_map_in_place(
+                operation,
+                fail,
+                source,
+                destination,
+                pairs,
+                &owner,
+                terms,
+            )?
+        {
+            if needed_words == 0 {
+                return Ok(DispatchStep::Continue);
+            }
+            if self.preemptible {
+                self.process.record_gc_live(live);
+                if !dreamvm_gc::request_young_capacity(needed_words) {
+                    return Ok(DispatchStep::Service {
+                        resume_ip: self.process.ip,
+                    });
+                }
+            }
+        }
         self.process.admit_selected_map_update(
             operation,
             fail,
@@ -941,46 +912,21 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         source: &Operand,
         pairs: &[(Operand, Register)],
     ) -> Result<(), InterpError> {
-        // A fitting read needs no retained operation holder or destination
-        // heap build. Read before writing to preserve the original map across
-        // destination aliases and leave an undecided query untouched. A known
-        // miss still publishes its matched prefix before taking the fail edge.
-        if !pairs.is_empty() && pairs.len() <= 32 && self.inline_map_query_admitted() {
-            let mut answers = [self.process.nil_word; 32];
-            let mut matched = 0;
-            let mut decided = true;
-            let mut missing = false;
-            for (ordinal, (key, _)) in pairs.iter().enumerate() {
-                match self.inline_map_query(source, key)? {
-                    Some(ResidentInlineMapQuery::Present(Some(word))) => {
-                        answers[ordinal] = word;
-                        matched += 1;
-                    }
-                    Some(ResidentInlineMapQuery::Absent) => {
-                        missing = true;
-                        break;
-                    }
-                    _ => {
-                        decided = false;
-                        break;
-                    }
-                }
-            }
-            if decided && (!missing || fail != Label::NO_FAIL) {
-                let next_ip = if missing {
-                    resolve_label(&self.cur_module, fail)?
-                } else {
-                    self.process.ip + 1
-                };
-                for (ordinal, (_, destination)) in pairs[..matched].iter().enumerate() {
-                    self.process
-                        .write_process_word(*destination, answers[ordinal])?;
-                }
-                self.process.ip = next_ip;
-                return Ok(());
-            }
-        }
         let owner = self.cur_module.owner().dispatch_borrow();
+        if self.inline_map_query_admitted()
+            && let Some(ctx) = self.proc_ctx.as_deref()
+            && let Some(terms) = ctx.term_context
+            && self.process.try_inline_get_map_elements(
+                fail,
+                source,
+                pairs,
+                &owner,
+                terms,
+                Some(&ctx.atom_table),
+            )?
+        {
+            return Ok(());
+        }
         self.process
             .selected_get_map_elements(fail, source, pairs, &owner)
     }
@@ -1146,5 +1092,137 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             pairs,
             false,
         )
+    }
+}
+
+#[allow(clippy::result_large_err)]
+impl ProcessImpl {
+    pub(crate) fn inline_map_query_with(
+        &self,
+        map: &Operand,
+        key: &Operand,
+        activated_module: &ActivatedExecutionModule,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        atom_table: Option<&AtomTable>,
+    ) -> Result<Option<ResidentInlineMapQuery>, InterpError> {
+        let map = resolve_lexical_semantic_operand(map, self, activated_module)?;
+        let key = resolve_lexical_semantic_operand(key, self, activated_module)?;
+        Ok(match &map {
+            LexicalSemanticOperand::Resident(map) => terms.with_term_read_loan(|loan| match &key {
+                LexicalSemanticOperand::Resident(key) => loan
+                    .with_term_ref_pair(*map, *key, |map, key| {
+                        map.exact_map_query_bounded(ResidentInlineMapKey::Resident(&key))
+                    })
+                    .ok(),
+                LexicalSemanticOperand::Activated(literal) => loan
+                    .with_term_ref(*map, |map| {
+                        literal
+                            .with_term_ref(|literal| {
+                                map.exact_map_query_bounded(ResidentInlineMapKey::Activated(
+                                    &literal,
+                                ))
+                            })
+                            .ok()
+                    })
+                    .ok()
+                    .flatten(),
+            }),
+            LexicalSemanticOperand::Activated(map_literal) => {
+                let project_value = |query: ActivatedInlineMapQuery<'_>| match query {
+                    ActivatedInlineMapQuery::Absent => ResidentInlineMapQuery::Absent,
+                    ActivatedInlineMapQuery::Undecided => ResidentInlineMapQuery::Undecided,
+                    ActivatedInlineMapQuery::Present(value) => {
+                        let word = match value {
+                            ActivatedInlineMapValue::Small(v) => terms.small_word(v).ok(),
+                            ActivatedInlineMapValue::Nil => Some(self.nil_word),
+                            ActivatedInlineMapValue::Atom(name) => atom_table
+                                .and_then(|table| table.existing(name))
+                                .and_then(|idx| terms.atom_word(&idx).ok()),
+                            ActivatedInlineMapValue::Compound => None,
+                        };
+                        ResidentInlineMapQuery::Present(word)
+                    }
+                };
+                match &key {
+                    LexicalSemanticOperand::Resident(key) => terms.with_term_read_loan(|loan| {
+                        loan.with_term_ref(*key, |key| {
+                            map_literal
+                                .with_term_ref(|map| {
+                                    project_value(map.exact_map_query_bounded(
+                                        ResidentInlineMapKey::Resident(&key),
+                                    ))
+                                })
+                                .ok()
+                        })
+                        .ok()
+                        .flatten()
+                    }),
+                    LexicalSemanticOperand::Activated(key_literal) => map_literal
+                        .with_term_ref(|map| {
+                            key_literal
+                                .with_term_ref(|key| {
+                                    project_value(map.exact_map_query_bounded(
+                                        ResidentInlineMapKey::Activated(&key),
+                                    ))
+                                })
+                                .ok()
+                        })
+                        .ok()
+                        .flatten(),
+                }
+            }
+        })
+    }
+
+    pub(crate) fn try_inline_get_map_elements(
+        &mut self,
+        fail: Label,
+        source: &Operand,
+        pairs: &[(Operand, Register)],
+        owner: &ExecutionModuleDispatchBorrow,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        atom_table: Option<&AtomTable>,
+    ) -> Result<bool, InterpError> {
+        if pairs.is_empty()
+            || pairs.len() > 32
+            || self.resident_get_map_elements.is_some()
+            || self.resident_lexical_semantic.identity.is_some()
+        {
+            return Ok(false);
+        }
+        let activated = owner.activated_module();
+        let mut answers = [self.nil_word; 32];
+        let mut matched = 0;
+        let mut decided = true;
+        let mut missing = false;
+        for (ordinal, (key, _)) in pairs.iter().enumerate() {
+            match self.inline_map_query_with(source, key, activated, terms, atom_table)? {
+                Some(ResidentInlineMapQuery::Present(Some(word))) => {
+                    answers[ordinal] = word;
+                    matched += 1;
+                }
+                Some(ResidentInlineMapQuery::Absent) => {
+                    missing = true;
+                    break;
+                }
+                _ => {
+                    decided = false;
+                    break;
+                }
+            }
+        }
+        if decided && (!missing || fail != Label::NO_FAIL) {
+            let next_ip = if missing {
+                resolve_label(owner.module(), fail)?
+            } else {
+                self.ip + 1
+            };
+            for (ordinal, (_, destination)) in pairs[..matched].iter().enumerate() {
+                self.write_process_word(*destination, answers[ordinal])?;
+            }
+            self.ip = next_ip;
+            return Ok(true);
+        }
+        Ok(false)
     }
 }

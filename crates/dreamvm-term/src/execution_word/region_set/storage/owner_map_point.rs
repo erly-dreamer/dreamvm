@@ -660,8 +660,9 @@ impl RegionSetOwner {
                 ));
             }
             if work_budget > 1
-                && matches!(incoming.decode(),
-                Ok(DecodedExecutionWord::Direct(reference)) if reference.kind() == DirectKind::Boxed)
+                && (is_immediate_execution_word(incoming)
+                    || matches!(incoming.decode(),
+                        Ok(DecodedExecutionWord::Direct(reference)) if reference.kind() == DirectKind::Boxed))
             {
                 let source = LiveB5Source::open_region_set_detach(self)
                     .map_err(|_| plan(PreparedMapUpdateSemanticPlanRejection::SourceChanged))?;
@@ -676,15 +677,27 @@ impl RegionSetOwner {
                 let candidate = live
                     .resident_loader_field_word(map, pair)
                     .map_err(|error| semantic(map_lexical_semantic_rejection(error)))?;
-                if let Some(order) = compare_flat_point_immediate_tuple_order(
-                    self,
-                    &source,
-                    incoming,
-                    candidate,
-                    work_budget - 1,
-                    &mut work_charged,
-                )
-                .map_err(|error| semantic(map_lexical_semantic_rejection(error)))?
+                let ordered = if is_immediate_execution_word(incoming) {
+                    compare_flat_point_immediate_scalar_order(
+                        self,
+                        &source,
+                        incoming,
+                        candidate,
+                        work_budget - 1,
+                        &mut work_charged,
+                    )
+                } else {
+                    compare_flat_point_immediate_tuple_order(
+                        self,
+                        &source,
+                        incoming,
+                        candidate,
+                        work_budget - 1,
+                        &mut work_charged,
+                    )
+                };
+                if let Some(order) =
+                    ordered.map_err(|error| semantic(map_lexical_semantic_rejection(error)))?
                 {
                     return Ok(PreparedMapUpdateCandidateSemanticProgress::ReadyOrder {
                         work_charged,

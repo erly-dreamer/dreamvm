@@ -537,9 +537,131 @@ impl ProcessImpl {
                 ModuleValue::Atom(locus) => {
                     owner.atom(locus).and_then(|atom| heap.atom_word(atom).ok())
                 }
-                ModuleValue::Image(_) => None,
+                ModuleValue::Image(_) => owner
+                    .operand(value.as_ref())
+                    .ok()
+                    .and_then(|operand| heap.reused_module_literal_word(&operand.into_selection())),
             },
         })
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_publish_move_literal_immediate(
+        &mut self,
+        src: &Operand,
+        dst: Register,
+        module: &ActivatedExecutionModule,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        identity_domain: &dreamvm_term::VmIdentityDomain,
+        resume_ip: usize,
+    ) -> Result<bool, InterpError> {
+        if self.resident_operand.is_some() {
+            return Ok(false);
+        }
+        let Operand::Literal(value) = src else {
+            return Ok(false);
+        };
+        if !module.belongs_to_vm(identity_domain) {
+            return Ok(false);
+        }
+        let word = match value.as_ref() {
+            ModuleValue::Small(value) => terms.small_word(*value).ok(),
+            ModuleValue::Atom(locus) => module
+                .atom(*locus)
+                .and_then(|atom| terms.atom_word(atom).ok()),
+            ModuleValue::Nil => Some(self.nil_word),
+            ModuleValue::Image(_) => module
+                .operand(value.as_ref())
+                .ok()
+                .and_then(|operand| terms.reused_module_literal_word(&operand.into_selection())),
+        };
+        let Some(word) = word else {
+            return Ok(false);
+        };
+        self.reserve_operand_destination(dst)?;
+        resume_ip
+            .checked_add(1)
+            .ok_or(OperandMaterializationFailure::DestinationReservation)?;
+        self.write_process_word(dst, word)?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn put_flat_map_in_place(
+        &mut self,
+        operation: ResidentMapUpdateOperation,
+        fail: Label,
+        source: &Operand,
+        destination: Register,
+        pairs: &[(Operand, Operand)],
+        owner: &ExecutionModuleDispatchBorrow,
+        heap: &dreamvm_process::ProcessTermContext<'_>,
+    ) -> Result<Option<usize>, InterpError> {
+        if self.resident_map_update.is_some()
+            || self.pending_resident_exception_materialization.is_some()
+            || pairs.len() != 1
+            || !matches!(
+                operation,
+                ResidentMapUpdateOperation::Assoc | ResidentMapUpdateOperation::Exact
+            )
+        {
+            return Ok(None);
+        }
+        let Some(generation) = self.next_map_update_generation else {
+            return Ok(None);
+        };
+        let Some(next_ip) = self.ip.checked_add(1) else {
+            return Ok(None);
+        };
+        let fail_ip = if fail == Label::NO_FAIL {
+            None
+        } else {
+            let Ok(fail_ip) = resolve_label(owner.module(), fail) else {
+                return Ok(None);
+            };
+            Some(fail_ip)
+        };
+        let activated = owner.activated_module();
+        let Some(source_word) = self.construction_word(activated, heap, source)? else {
+            return Ok(None);
+        };
+        let (key_op, val_op) = &pairs[0];
+        let Some(key_word) = self.construction_word(activated, heap, key_op)? else {
+            return Ok(None);
+        };
+        let Some(val_word) = self.construction_word(activated, heap, val_op)? else {
+            return Ok(None);
+        };
+        let Ok(destination_slot) = self.reserve_operand_destination(destination) else {
+            return Ok(None);
+        };
+        let exact = operation == ResidentMapUpdateOperation::Exact;
+        match heap.try_put_flat_map_update(exact, source_word, key_word, val_word) {
+            Some(dreamvm_term::RegionSetInlineFlatMapUpdate::Updated { word, .. }) => {
+                *self.prepared_operand_destination_slot(destination_slot) = word;
+                self.next_map_update_generation = generation
+                    .get()
+                    .checked_add(1)
+                    .and_then(core::num::NonZeroU64::new);
+                self.ip = next_ip;
+                Ok(Some(0))
+            }
+            Some(dreamvm_term::RegionSetInlineFlatMapUpdate::ExactKeyAbsent) => {
+                let Some(fail_ip) = fail_ip else {
+                    return Ok(None);
+                };
+                self.next_map_update_generation = generation
+                    .get()
+                    .checked_add(1)
+                    .and_then(core::num::NonZeroU64::new);
+                self.ip = fail_ip;
+                Ok(Some(0))
+            }
+            Some(dreamvm_term::RegionSetInlineFlatMapUpdate::NeedYoungCapacity {
+                needed_words,
+            }) => Ok(Some(needed_words.max(1))),
+            None => Ok(None),
+        }
     }
 
     /// Build `[head | tail]` in vacant young capacity and store it in

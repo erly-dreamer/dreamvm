@@ -502,103 +502,247 @@ impl ProcessImpl {
             return Err(request);
         }
         let result = (|| {
-            let progress = match self.drive_map_update_settlement(&request, terms, lease) {
-                Ok(progress) => progress,
-                Err(failure) => return Err(Err(failure)),
-            };
-            let Progress::Action(Action::NeedPointInstall {
-                selection,
-                current_map_role,
-                key_role,
-                value_role,
-                hash,
-                route,
-                promotion,
-            }) = progress
-            else {
-                return Err(Ok(progress));
-            };
-            let mut promotion_slot = Some(promotion);
-            let local = self.with_map_update_point_install_slots(
-                &request,
-                selection,
-                current_map_role,
-                key_role,
-                value_role,
-                hash,
-                route,
-                |current_map, key, value| {
-                    terms.try_install_nonmoving_map_update_point(
-                        lease,
-                        request.update_generation(),
-                        current_map,
-                        key,
-                        value,
-                        hash,
-                        route,
-                        promotion_slot
-                            .take()
-                            .expect("one lexical point consumes its promotion once"),
-                    )
-                },
-            );
-            let (failure, promotion) = match local {
-                Ok(Ok(dreamvm_gc::ProcessRegionMapUpdatePointAttempt::Committed(commit))) => {
-                    if commit.retirement_incident {
-                        return Err(Err(Failure::InvalidInstruction));
+            for _ in 0..64 {
+                let progress = match self.drive_map_update_settlement(&request, terms, lease) {
+                    Ok(progress) => progress,
+                    Err(failure) => return Err(Err(failure)),
+                };
+                match progress {
+                    Progress::Action(Action::NeedActivatedOperand {
+                        mut admission,
+                        literals,
+                    }) => {
+                        let nonmoving = terms
+                            .try_install_inline_module_literal_batch(lease, literals)
+                            .and_then(|attempt| match attempt {
+                                Ok(built) => Ok(Ok(built)),
+                                Err(literals) => terms.try_install_direct_module_literal_batch(
+                                    lease,
+                                    literals,
+                                    |work| {
+                                        self.charge_resident_yielding_reductions(
+                                            u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
+                                        );
+                                    },
+                                ),
+                            });
+                        match nonmoving {
+                            Ok(Ok(built)) => {
+                                let mut values = built.into_values();
+                                let Some(sole) = values.next().filter(|_| values.next().is_none())
+                                else {
+                                    let _ = self
+                                        .cancel_map_update_activated_operand_admission(admission);
+                                    return Err(Err(Failure::InvalidInstruction));
+                                };
+                                if !admission.begin_fulfillment() {
+                                    return Err(Err(Failure::StaleRequest));
+                                }
+                                if let Err(failure) = self
+                                    .finish_map_update_activated_operand_admission(admission, sole)
+                                {
+                                    return Err(Err(failure));
+                                }
+                                continue;
+                            }
+                            Ok(Err(literals)) => {
+                                return Err(Ok(Progress::Action(Action::NeedActivatedOperand {
+                                    admission,
+                                    literals,
+                                })));
+                            }
+                            Err((literals, failure)) => {
+                                let retirement_incident = literals.retire_contained();
+                                if let Err(cancel) =
+                                    self.cancel_map_update_activated_operand_admission(admission)
+                                {
+                                    return Err(Err(cancel));
+                                }
+                                if !failure.retirement_incident
+                                    && !retirement_incident
+                                    && matches!(
+                                        failure.rejection,
+                                        dreamvm_term::RegionSetFragmentInstallRejection::AllocationFailure
+                                    )
+                                {
+                                    return Err(Ok(Progress::Action(Action::Service {
+                                        allocation_retry: true,
+                                    })));
+                                }
+                                return Err(Err(Failure::InvalidInstruction));
+                            }
+                        }
                     }
-                    return Ok(self.finish_map_update_point_install(&request, selection));
-                }
-                Ok(Ok(dreamvm_gc::ProcessRegionMapUpdatePointAttempt::NeedsInventory(pending))) => {
-                    self.resident_map_update
-                        .as_deref_mut()
-                        .expect("validated original map holder")
-                        .pending_point = Some(pending);
-                    return Err(Ok(Progress::Action(Action::NeedPointInstall {
+                    Progress::Action(Action::NeedResidentSemanticRoot { mut admission }) => {
+                        let fulfilled = self.with_resident_map_update_semantic_root_slots(
+                            &request,
+                            &mut admission,
+                            |generation, source_role, need, source, target| {
+                                terms.fulfill_nonmoving_map_update_resident_semantic_root(
+                                    lease,
+                                    source,
+                                    generation,
+                                    source_role,
+                                    need,
+                                    target,
+                                )
+                            },
+                        );
+                        match fulfilled {
+                            Ok(Ok(())) => {
+                                if let Err(failure) =
+                                    self.finish_map_update_semantic_root_admission(admission)
+                                {
+                                    return Err(Err(failure));
+                                }
+                                continue;
+                            }
+                            Ok(Err(
+                                dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Resolve(
+                                    dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
+                                ),
+                            )) => {
+                                if let Err(failure) =
+                                    self.cancel_map_update_semantic_root_admission(admission)
+                                {
+                                    return Err(Err(failure));
+                                }
+                                return Err(Ok(Progress::Action(Action::Service {
+                                    allocation_retry: true,
+                                })));
+                            }
+                            Ok(Err(fused_failure)) => {
+                                let failure = match fused_failure {
+                                    dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::TermDomain(_)
+                                    | dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Resolve(
+                                        dreamvm_term::PreparedMapUpdateSemanticPlanRejection::TermDomain(_)
+                                        | dreamvm_term::PreparedMapUpdateSemanticPlanRejection::MapRoot
+                                        | dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Candidate,
+                                    ) => Failure::InvalidInstruction,
+                                    dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Inventory(_)
+                                    | dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::RootOrdinal => {
+                                        Failure::RootInventory
+                                    }
+                                    dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Resolve(
+                                        dreamvm_term::PreparedMapUpdateSemanticPlanRejection::SourceChanged
+                                        | dreamvm_term::PreparedMapUpdateSemanticPlanRejection::RoleMismatch
+                                        | dreamvm_term::PreparedMapUpdateSemanticPlanRejection::PlanIdentityMismatch
+                                        | dreamvm_term::PreparedMapUpdateSemanticPlanRejection::BindingExpired,
+                                    ) => Failure::StaleRequest,
+                                    dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Resolve(
+                                        dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
+                                    ) => unreachable!(),
+                                };
+                                return Err(Err(failure));
+                            }
+                            Err(_) => return Err(Err(Failure::InvalidInstruction)),
+                        }
+                    }
+                    Progress::Action(Action::NeedPointInstall {
                         selection,
                         current_map_role,
                         key_role,
                         value_role,
                         hash,
                         route,
-                        promotion: None,
-                    })));
+                        promotion,
+                    }) => {
+                        let mut promotion_slot = Some(promotion);
+                        let local = self.with_map_update_point_install_slots(
+                            &request,
+                            selection,
+                            current_map_role,
+                            key_role,
+                            value_role,
+                            hash,
+                            route,
+                            |current_map, key, value| {
+                                terms.try_install_nonmoving_map_update_point(
+                                    lease,
+                                    request.update_generation(),
+                                    current_map,
+                                    key,
+                                    value,
+                                    hash,
+                                    route,
+                                    promotion_slot
+                                        .take()
+                                        .expect("one lexical point consumes its promotion once"),
+                                )
+                            },
+                        );
+                        let (failure, promotion) = match local {
+                            Ok(Ok(dreamvm_gc::ProcessRegionMapUpdatePointAttempt::Committed(
+                                commit,
+                            ))) => {
+                                if commit.retirement_incident {
+                                    return Err(Err(Failure::InvalidInstruction));
+                                }
+                                match self.finish_map_update_point_install(&request, selection) {
+                                    Ok(true) => return Ok(Ok(true)),
+                                    Ok(false) => continue,
+                                    Err(failure) => return Ok(Err(failure)),
+                                }
+                            }
+                            Ok(Ok(
+                                dreamvm_gc::ProcessRegionMapUpdatePointAttempt::NeedsInventory(
+                                    pending,
+                                ),
+                            )) => {
+                                self.resident_map_update
+                                    .as_deref_mut()
+                                    .expect("validated original map holder")
+                                    .pending_point = Some(pending);
+                                return Err(Ok(Progress::Action(Action::NeedPointInstall {
+                                    selection,
+                                    current_map_role,
+                                    key_role,
+                                    value_role,
+                                    hash,
+                                    route,
+                                    promotion: None,
+                                })));
+                            }
+                            Err(failure) => (
+                                failure,
+                                promotion_slot
+                                    .take()
+                                    .expect("refused point lender retains promotion"),
+                            ),
+                            Ok(Err(PointFailure::RootScratchAllocationFailure { promotion }))
+                            | Ok(Err(PointFailure::Prepare {
+                                rejection: PointRejection::Allocation,
+                                promotion,
+                            })) => (Failure::Allocation, promotion),
+                            Ok(Err(PointFailure::Install(mut failure)))
+                                if failure.rejection == PointRejection::Allocation =>
+                            {
+                                (Failure::Allocation, failure.receipt.take_flat_promotion())
+                            }
+                            Ok(Err(PointFailure::Prepare { promotion, .. }))
+                            | Ok(Err(PointFailure::TermDomain { promotion, .. })) => {
+                                (Failure::StaleRequest, promotion)
+                            }
+                            Ok(Err(PointFailure::Install(mut failure))) => {
+                                (Failure::StaleRequest, failure.receipt.take_flat_promotion())
+                            }
+                            Ok(Err(PointFailure::Inventory { promotion, .. }))
+                            | Ok(Err(PointFailure::CommitInvariant { promotion })) => {
+                                (Failure::RootInventory, promotion)
+                            }
+                        };
+                        if let Some(promotion) = promotion
+                            && let Err(failure) = self
+                                .restore_map_update_flat_promotion(&request, selection, promotion)
+                        {
+                            return Err(Err(failure));
+                        }
+                        return Err(Err(failure));
+                    }
+                    other => return Err(Ok(other)),
                 }
-                Err(failure) => (
-                    failure,
-                    promotion_slot
-                        .take()
-                        .expect("refused point lender retains promotion"),
-                ),
-                Ok(Err(PointFailure::RootScratchAllocationFailure { promotion }))
-                | Ok(Err(PointFailure::Prepare {
-                    rejection: PointRejection::Allocation,
-                    promotion,
-                })) => (Failure::Allocation, promotion),
-                Ok(Err(PointFailure::Install(mut failure)))
-                    if failure.rejection == PointRejection::Allocation =>
-                {
-                    (Failure::Allocation, failure.receipt.take_flat_promotion())
-                }
-                Ok(Err(PointFailure::Prepare { promotion, .. }))
-                | Ok(Err(PointFailure::TermDomain { promotion, .. })) => {
-                    (Failure::StaleRequest, promotion)
-                }
-                Ok(Err(PointFailure::Install(mut failure))) => {
-                    (Failure::StaleRequest, failure.receipt.take_flat_promotion())
-                }
-                Ok(Err(PointFailure::Inventory { promotion, .. }))
-                | Ok(Err(PointFailure::CommitInvariant { promotion })) => {
-                    (Failure::RootInventory, promotion)
-                }
-            };
-            if let Some(promotion) = promotion
-                && let Err(failure) =
-                    self.restore_map_update_flat_promotion(&request, selection, promotion)
-            {
-                return Err(Err(failure));
             }
-            Err(Err(failure))
+            Err(Ok(Progress::BoundReached))
         })();
         match result {
             Ok(Ok(false)) => Ok(Ok(())),

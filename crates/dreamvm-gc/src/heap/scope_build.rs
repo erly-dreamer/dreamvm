@@ -973,6 +973,33 @@ impl ProcessTermScope<'_> {
         Ok(built)
     }
 
+    /// Append one single-pair FlatMap update into vacant young capacity, if it
+    /// is decided by immediate keys and fits in the young tail.
+    #[doc(hidden)]
+    pub fn try_put_flat_map_update(
+        &mut self,
+        exact: bool,
+        source: ExecutionWord,
+        key: ExecutionWord,
+        value: ExecutionWord,
+    ) -> Option<dreamvm_term::RegionSetInlineFlatMapUpdate> {
+        if self.is_encode_fenced() {
+            return None;
+        }
+        let built = self
+            .region
+            .try_append_flat_map_update(exact, source, key, value);
+        if let Some(dreamvm_term::RegionSetInlineFlatMapUpdate::Updated {
+            allocated_words, ..
+        }) = built
+            && allocated_words > 0
+        {
+            self.policy.account_constructed_words(allocated_words);
+            dreamvm_term::commit_young_alloc_words(allocated_words);
+        }
+        built
+    }
+
     /// Check whether a rootless PID leaf fits in vacant cold capacity.
     #[doc(hidden)]
     #[must_use]

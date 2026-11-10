@@ -105,6 +105,20 @@ impl<'scope> ProcessTermContext<'scope> {
         self.borrow_mut().try_put_float(value)
     }
 
+    /// Append one single-pair FlatMap update through this exact current heap
+    /// lender, if it is decided by immediate keys and fits in the young tail.
+    #[doc(hidden)]
+    pub fn try_put_flat_map_update(
+        &self,
+        exact: bool,
+        source: ExecutionWord,
+        key: ExecutionWord,
+        value: ExecutionWord,
+    ) -> Option<dreamvm_term::RegionSetInlineFlatMapUpdate> {
+        self.borrow_mut()
+            .try_put_flat_map_update(exact, source, key, value)
+    }
+
     /// Check whether a rootless PID leaf fits in vacant cold capacity.
     #[doc(hidden)]
     #[must_use]
@@ -275,7 +289,8 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_gc::ProcessRegionMapUpdatePointAttempt,
         dreamvm_gc::ProcessRegionMapUpdatePointFailure<core::convert::Infallible>,
     > {
-        self.borrow_mut().try_install_nonmoving_map_update_point(
+        let mut scope = self.borrow_mut();
+        let attempt = scope.try_install_nonmoving_map_update_point(
             lease,
             update_generation,
             current_map,
@@ -284,7 +299,86 @@ impl<'scope> ProcessTermContext<'scope> {
             hash,
             route,
             promotion,
-        )
+        )?;
+        if matches!(
+            &attempt,
+            dreamvm_gc::ProcessRegionMapUpdatePointAttempt::Committed(_)
+        ) {
+            let (_, occupied) = scope.young_allocation_pressure_base();
+            dreamvm_term::refresh_young_alloc_occupancy(occupied);
+        }
+        Ok(attempt)
+    }
+
+    /// Install an all-inline module-literal batch without moving roots.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "ready, fallback, and retained refusal carry distinct ownership"
+    )]
+    pub fn try_install_inline_module_literal_batch(
+        &self,
+        lease: &SchedulerTermLease,
+        prepared: dreamvm_term::PreparedModuleLiteralValueBatch,
+    ) -> Result<
+        Result<dreamvm_gc::ProcessBuiltTermCohort, dreamvm_term::PreparedModuleLiteralValueBatch>,
+        (
+            dreamvm_term::PreparedModuleLiteralValueBatch,
+            dreamvm_term::RegionSetFragmentInstallFailure,
+        ),
+    > {
+        self.borrow()
+            .try_install_inline_module_literal_batch(lease, prepared)
+    }
+
+    /// Install a fitting direct module-literal batch without moving roots.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "ready, fallback, and retained refusal carry distinct ownership"
+    )]
+    pub fn try_install_direct_module_literal_batch(
+        &self,
+        lease: &SchedulerTermLease,
+        prepared: dreamvm_term::PreparedModuleLiteralValueBatch,
+        charge: impl FnMut(usize),
+    ) -> Result<
+        Result<dreamvm_gc::ProcessBuiltTermCohort, dreamvm_term::PreparedModuleLiteralValueBatch>,
+        (
+            dreamvm_term::PreparedModuleLiteralValueBatch,
+            dreamvm_term::RegionSetFragmentInstallFailure,
+        ),
+    > {
+        let mut scope = self.borrow_mut();
+        let attempt = scope.try_install_direct_module_literal_batch(lease, prepared, charge)?;
+        if attempt.is_ok() {
+            let (_, occupied) = scope.young_allocation_pressure_base();
+            dreamvm_term::refresh_young_alloc_occupancy(occupied);
+        }
+        Ok(attempt)
+    }
+
+    /// Project one resident map child into an exact holder-owned nil tail.
+    #[doc(hidden)]
+    pub fn fulfill_nonmoving_map_update_resident_semantic_root(
+        &self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+        target: &mut ExecutionWord,
+    ) -> Result<(), dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure<core::convert::Infallible>>
+    {
+        self.borrow()
+            .fulfill_nonmoving_map_update_resident_semantic_root(
+                lease,
+                source,
+                update_generation,
+                source_role,
+                need,
+                target,
+            )
     }
 
     /// Bind one exact process term scope for this run slice.

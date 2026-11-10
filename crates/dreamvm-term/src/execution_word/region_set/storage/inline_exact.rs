@@ -33,6 +33,21 @@ pub enum RegionSetInlineMapQuery {
     Undecided,
 }
 
+/// The outcome of one inline single-pair FlatMap update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum RegionSetInlineFlatMapUpdate {
+    /// The FlatMap was updated (or was an exact-value no-op) without moving roots.
+    Updated {
+        word: ExecutionWord,
+        allocated_words: usize,
+    },
+    /// An exact (`:=`) update proved the immediate key absent.
+    ExactKeyAbsent,
+    /// The FlatMap update is valid and immediate-keyed, but the young tail needs GC capacity.
+    NeedYoungCapacity { needed_words: usize },
+}
+
 /// A key that is one machine word; it can only equal a stored immediate word.
 enum ImmediateKey<'key> {
     Small(i64),

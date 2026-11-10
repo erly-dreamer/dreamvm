@@ -914,6 +914,9 @@ impl RegionSetOwner {
         if !reused.map_err(|_| FragmentHeapCopyRejection::InvalidRoot)? {
             return Ok(None);
         }
+        if let Some(word) = reused_word {
+            return Ok(Some(word));
+        }
         selection
             .with_reused_output(
                 |inline| match inline {
