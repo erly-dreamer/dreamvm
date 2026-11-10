@@ -237,7 +237,8 @@ use resident::exception::{
     normalize_captured_boot_tail,
 };
 use resident::introspect::{
-    ModuleInfoDispatchSite, ModuleInfoKey, ResidentModuleInfoCohort, prepare_module_info_literals,
+    ModuleInfoDispatchSite, ModuleInfoKey, ResidentModuleInfoCohort, ResidentModuleInfoOwner,
+    prepare_module_info_literals,
 };
 pub use resident::introspect::{
     ModuleInfoMaterializationRequest, PreparedResidentModuleInfoTarget,
@@ -271,14 +272,18 @@ pub use resident::nif_init::{
     ResidentNifInitFailure, ResidentNifInitProgressStage, ResidentNifInitRequest,
     ResidentNifInitResultReceipt, ResidentNifInitTerminal, ResidentTraceRetirement,
 };
-use resident::nif_init::{ResidentNifInitHolder, ResidentNifInitStage, ResidentTraceSource};
+use resident::nif_init::{
+    ResidentCodeMutationRetirementOwner, ResidentNifInitHolder, ResidentNifInitHolderInner,
+    ResidentNifInitStage, ResidentTraceSource,
+};
 pub use resident::persistent_term::{
     PreparedResidentPersistentTermPointTarget, ResidentPersistentTermAction,
     ResidentPersistentTermFailure, ResidentPersistentTermOperation,
     ResidentPersistentTermPointSources, ResidentPersistentTermRequest,
 };
 use resident::persistent_term::{
-    ResidentPersistentTermHolder, ResidentPersistentTermReadySources, ResidentPersistentTermStage,
+    ResidentPersistentTermHolder, ResidentPersistentTermHolderInner,
+    ResidentPersistentTermReadySources, ResidentPersistentTermStage,
 };
 pub use resident::port::{
     ArmedResidentPortSettlementRequest, PreparedResidentPortArgumentDetach,
@@ -286,12 +291,14 @@ pub use resident::port::{
     ResidentPortTarget, ResidentYieldingPortableHashAdvance, prepare_classic_birth_recipe,
 };
 use resident::port::{
-    ResidentCompletedReturnHolder, ResidentPortSourceHolder, ResidentPortSourceStage,
+    ParkedPortRequestOwner, ResidentCompletedReturnHolder, ResidentCompletedReturnOwner,
+    ResidentPortSourceHolder, ResidentPortSourceOwner, ResidentPortSourceStage,
     ResidentYieldingPortableHash, selected_port_bang_operation, selected_socket_backend_wrapper,
 };
 use resident::send::{
-    SelectedSendHolder, SelectedSendOptionsHolder, SelectedSendOptionsStep, SelectedSendReturnRole,
-    SelectedSendSite, SelectedSendState,
+    SelectedSendHolder, SelectedSendHolderInner, SelectedSendOptionsHolder,
+    SelectedSendOptionsOwner, SelectedSendOptionsStep, SelectedSendReturnRole, SelectedSendSite,
+    SelectedSendState,
 };
 pub use resident::stateless_bif::{
     PreparedResidentStatelessBifTarget, PublishedStatelessBifRequest, ResidentBifTarget,
@@ -305,8 +312,9 @@ use resident::stateless_bif::{
 };
 use resident::writable::{
     ResidentWritableBuildFailure, ResidentWritableConstructionHolder,
-    ResidentWritableConstructionStage, ResidentWritableFailureOffender,
-    ResidentWritableOperandLocus, visit_resident_writable_segment_operands,
+    ResidentWritableConstructionHolderInner, ResidentWritableConstructionStage,
+    ResidentWritableFailureOffender, ResidentWritableOperandLocus,
+    visit_resident_writable_segment_operands,
 };
 pub use resident::writable::{
     WritableConstructionActivatedSource, WritableConstructionBuildResultPartition,
@@ -325,8 +333,8 @@ pub use resident::yielding::{
     YieldingSemanticPairRootPairAdmission,
 };
 use resident::yielding::{
-    PreparedYieldingBuildTargetKind, ResidentYieldingBif, ResidentYieldingBifOrigin,
-    ResidentYieldingMapSnapshotSlab, ResidentYieldingMapSnapshotSlot,
+    PreparedYieldingBuildTargetKind, ResidentYieldingBif, ResidentYieldingBifInner,
+    ResidentYieldingBifOrigin, ResidentYieldingMapSnapshotSlab, ResidentYieldingMapSnapshotSlot,
     ResidentYieldingParkedPurpose, ResidentYieldingTraceChange, ResidentYieldingTraceChangePurpose,
 };
 pub use resident_owner_transfer::custody::{
@@ -3160,6 +3168,10 @@ pub struct ResidentProcessBifCompletion {
     pub(crate) effect: Option<dreamvm_process::SelectedProcessBifEffect>,
 }
 
+crate::resident_owner_transfer::cold_custody_box! {
+    pub(crate) struct ResidentProcessBifCompletionOwner(pub(crate) ResidentProcessBifCompletion);
+}
+
 impl Drop for ResidentCompletedReturnHolder {
     fn drop(&mut self) {
         contain_inline_owned_drop(self.source.take());
@@ -3244,10 +3256,14 @@ enum ParkedResidentProcessBifTrapStage {
 /// covered by the suspended execution root inventory. This holder owns only
 /// scalar call coordinates and the thread-bound dispatch borrow that keeps the
 /// issuing executable generation alive. It therefore adds no GC root role.
-struct ParkedResidentProcessBifTrap {
+struct ParkedResidentProcessBifTrapInner {
     pub(crate) call: ResidentProcessBifCall,
     pub(crate) stage: ParkedResidentProcessBifTrapStage,
     pub(crate) fallback: Option<ProcessBifMfaFallback>,
+}
+
+crate::resident_owner_transfer::cold_custody_box! {
+    struct ParkedResidentProcessBifTrap(pub(crate) ParkedResidentProcessBifTrapInner);
 }
 
 /// The original shared dispatch tail after an optional provider declines.
@@ -3280,11 +3296,11 @@ impl core::fmt::Debug for ResidentProcessBifCall {
 
 impl ParkedResidentProcessBifTrap {
     fn assert_detached_root_contract(&self) {
-        let Self {
+        let ParkedResidentProcessBifTrapInner {
             call,
             stage,
             fallback,
-        } = self;
+        } = &**self;
         call.assert_detached_root_contract();
         let _: &ParkedResidentProcessBifTrapStage = stage;
         if let Some(ProcessBifMfaFallback {
@@ -3342,14 +3358,17 @@ impl ProcessImpl {
             self.pending_process_bif_completion.is_none(),
             "a process BIF completion is taken before the next one is published"
         );
-        self.pending_process_bif_completion = Some(completion);
+        self.pending_process_bif_completion =
+            Some(ResidentProcessBifCompletionOwner::new_boxed(completion));
         InterpError::ProcessBifSettlementReady
     }
 
     /// Take the completion that a `ProcessBifSettlementReady` stop names.
     #[doc(hidden)]
     pub fn take_process_bif_completion(&mut self) -> Option<ResidentProcessBifCompletion> {
-        self.pending_process_bif_completion.take()
+        self.pending_process_bif_completion
+            .take()
+            .map(ResidentProcessBifCompletionOwner::into_inner)
     }
 
     /// Restore a completed call after prepublication admission refuses it.
@@ -3493,6 +3512,10 @@ struct ResidentOperandCohort {
     destination: ResidentOperandDestination,
     values: Box<[ProcessWord]>,
     ready: bool,
+}
+
+crate::resident_owner_transfer::cold_plain_box! {
+    struct ResidentOperandOwner(pub(crate) ResidentOperandCohort);
 }
 
 /// Rootless exact-current removal request emitted by `remove_message`.
@@ -3844,6 +3867,10 @@ struct ResidentPutRecordCohort {
     ready: bool,
 }
 
+crate::resident_owner_transfer::cold_plain_box! {
+    struct ResidentPutRecordOwner(pub(crate) ResidentPutRecordCohort);
+}
+
 /// Allocation-free coordinate for one validated fresh-record holder.
 #[doc(hidden)]
 pub struct PreparedResidentPutRecordTarget {
@@ -3879,6 +3906,10 @@ struct ResidentSelectValCohort {
     values: Box<[ProcessWord]>,
     literal_source: bool,
     target: Option<Label>,
+}
+
+crate::resident_owner_transfer::cold_plain_box! {
+    struct ResidentSelectValOwner(pub(crate) ResidentSelectValCohort);
 }
 
 impl ResidentMapQueryBifOperation {
@@ -4091,11 +4122,83 @@ use dreamvm_process::yielding_roots::ResidentYieldingSemanticPair;
 /// only role ordinals and immutable semantic receipts. Collection rewrites the
 /// words through the interpreter root inventory, then refreshes every
 /// publication-relative identity without replaying completed semantic work.
+pub(crate) struct ResidentLexicalSemanticWorkspaceSlot(
+    pub(crate) Option<Box<[PreparedMapUpdateCandidateSemanticWorkspace; 1]>>,
+);
+
+impl ResidentLexicalSemanticWorkspaceSlot {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self(None)
+    }
+
+    #[inline]
+    pub(crate) fn is_clear(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|workspace| workspace[0].is_clear())
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        if let Some(workspace) = self.0.as_mut() {
+            workspace[0].clear();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn expects_resident_semantic_root(
+        &self,
+        need: &PreparedMapUpdateResidentSemanticRootNeed,
+    ) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|workspace| workspace[0].expects_resident_semantic_root(need))
+    }
+
+    #[inline]
+    pub(crate) fn ensure_allocated(
+        &mut self,
+    ) -> Result<
+        &mut PreparedMapUpdateCandidateSemanticWorkspace,
+        PreparedLexicalSemanticWorkspaceRejection,
+    > {
+        if self.0.is_none() {
+            let mut storage = Vec::new();
+            storage
+                .try_reserve_exact(1)
+                .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Allocation)?;
+            if storage.capacity() != 1 {
+                return Err(PreparedLexicalSemanticWorkspaceRejection::Allocation);
+            }
+            storage.push(PreparedMapUpdateCandidateSemanticWorkspace::new());
+            self.0 = Some(
+                storage
+                    .into_boxed_slice()
+                    .try_into()
+                    .unwrap_or_else(|_| unreachable!("singleton lexical semantic workspace")),
+            );
+        }
+        Ok(&mut self
+            .0
+            .as_mut()
+            .expect("allocated lexical semantic workspace")[0])
+    }
+
+    #[inline]
+    pub(crate) fn allocated_mut(&mut self) -> &mut PreparedMapUpdateCandidateSemanticWorkspace {
+        &mut self
+            .0
+            .as_mut()
+            .expect("admitted lexical semantic operation owns its workspace")[0]
+    }
+}
+
 struct ResidentLexicalSemanticHolder {
     identity: Option<ResidentLexicalSemanticIdentity>,
     roots: Vec<ProcessWord>,
     semantic_root_admission: Option<usize>,
-    semantics: PreparedMapUpdateCandidateSemanticWorkspace,
+    semantics: ResidentLexicalSemanticWorkspaceSlot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4118,7 +4221,7 @@ impl ResidentLexicalSemanticHolder {
             identity: None,
             roots: Vec::new(),
             semantic_root_admission: None,
-            semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
+            semantics: ResidentLexicalSemanticWorkspaceSlot::new(),
         }
     }
 
@@ -4251,6 +4354,10 @@ impl PendingModuleActivationRetry {
     fn root_count(&self) -> usize {
         usize::from(self.original_x0.is_some())
     }
+}
+
+crate::resident_owner_transfer::cold_plain_box! {
+    struct PendingModuleActivationRetryOwner(pub(crate) PendingModuleActivationRetry);
 }
 
 struct ModuleActivationRetryWake;
@@ -4661,9 +4768,9 @@ pub struct ProcessImpl {
     resident_lexical_semantic: ResidentLexicalSemanticHolder,
     /// One table-owned selected ETS transaction at the current call.
     resident_ets: ResidentEtsOwner,
-    resident_port_source: Option<ResidentPortSourceHolder>,
-    parked_port_request: Option<ResidentPortSettlementRequest>,
-    completed_return: Option<ResidentCompletedReturnHolder>,
+    resident_port_source: Option<ResidentPortSourceOwner>,
+    parked_port_request: Option<ParkedPortRequestOwner>,
+    completed_return: Option<ResidentCompletedReturnOwner>,
     /// OTP's caller-local ETS super-user access flag.
     ets_super_user: bool,
     /// LIFO fold callbacks parked while their ordinary BEAM fun executes.
@@ -4724,7 +4831,7 @@ pub struct ProcessImpl {
     /// same-IP terminal consumes it.
     pending_dynamic_apply_ready_result: Option<ProcessWord>,
     /// Exact direct runtime operation parked behind a module activation.
-    pending_module_activation_retry: Option<PendingModuleActivationRetry>,
+    pending_module_activation_retry: Option<PendingModuleActivationRetryOwner>,
     /// Floating-point register bank (`FR0..FRn`).
     ///
     /// BEAM evaluates float expressions in a register bank held separate from
@@ -4797,7 +4904,7 @@ pub struct ProcessImpl {
     next_yielding_bif_generation: Option<core::num::NonZeroU64>,
 
     /// Allocation-complete root holder for one retried module operand.
-    resident_operand: Option<ResidentOperandCohort>,
+    resident_operand: Option<ResidentOperandOwner>,
 
     /// Rootless exact mailbox candidate held from `loop_rec` through either
     /// `loop_rec_end` or `remove_message` settlement.
@@ -4807,7 +4914,7 @@ pub struct ProcessImpl {
     next_resident_operand_generation: Option<core::num::NonZeroU64>,
 
     /// Allocation-complete source and case holder for one retried SelectVal.
-    resident_select_val: Option<ResidentSelectValCohort>,
+    resident_select_val: Option<ResidentSelectValOwner>,
 
     /// Next nonwrapping identity for a SelectVal materialization request.
     next_resident_select_val_generation: Option<core::num::NonZeroU64>,
@@ -4830,12 +4937,12 @@ pub struct ProcessImpl {
 
     next_writable_construction_generation: Option<core::num::NonZeroU64>,
 
-    resident_put_record: Option<ResidentPutRecordCohort>,
+    resident_put_record: Option<ResidentPutRecordOwner>,
 
     next_resident_put_record_generation: Option<core::num::NonZeroU64>,
 
     /// Allocation-complete root holder for one retried module-info call.
-    resident_module_info: Option<ResidentModuleInfoCohort>,
+    resident_module_info: Option<ResidentModuleInfoOwner>,
 
     /// Imported selected `process_info` key or key list retained until one
     /// detached reply has been prepared.
@@ -4849,7 +4956,7 @@ pub struct ProcessImpl {
 
     /// Root-free displaced on-load sources, retired after the running lease.
     pending_on_load_trace_retirement:
-        Option<dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement>,
+        Option<Box<[dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement; 1]>>,
 
     /// Persistent ETS clear storage withdrawn for postlease retirement.
     pending_ets_clear_retirement: Option<ResidentEtsClearRetirementOwner>,
@@ -4891,7 +4998,7 @@ pub struct ProcessImpl {
     /// package inline made every stop and every `?` frame 728 bytes wide.
     /// Exactly one completion exists at a time; the scheduler takes it before
     /// the process runs again.
-    pending_process_bif_completion: Option<ResidentProcessBifCompletion>,
+    pending_process_bif_completion: Option<ResidentProcessBifCompletionOwner>,
 
     /// Next nonwrapping identity for selected stateless-BIF dispatch.
     next_resident_stateless_bif_generation: Option<core::num::NonZeroU64>,
@@ -6276,7 +6383,7 @@ impl ProcessImpl {
         } = self;
         _gates.assert_detached_root_contracts();
         let _: &Option<SavedOtpArgumentRegisters> = _saved_otp_argument_registers;
-        let _: &Option<dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement> =
+        let _: &Option<Box<[dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement; 1]>> =
             _pending_on_load_trace_retirement;
         let _: &Option<ResidentEtsClearRetirementOwner> = _pending_ets_clear_retirement;
         let _: &Option<CallablePurgeToken> = _callable_purge_token;
@@ -6291,7 +6398,7 @@ impl ProcessImpl {
         let _: &Vec<SelectedDynamicApplyOuter> = _pending_dynamic_apply_outer;
 
         let _: &Option<ProcessWord> = _pending_dynamic_apply_ready_result;
-        let _: &Option<PendingModuleActivationRetry> = _pending_module_activation_retry;
+        let _: &Option<PendingModuleActivationRetryOwner> = _pending_module_activation_retry;
         if let Some(holder) = _selected_call_trace.as_ref() {
             // The transport owns detached documents and its callback cohort,
             // never an execution word or an unvisited resident source.
@@ -6302,7 +6409,7 @@ impl ProcessImpl {
         let _: &Option<ResidentReceiveCandidateHolder> = _resident_receive_candidate;
 
         let _: &Option<ParkedResidentProcessBifTrap> = _parked_direct_process_bif_trap;
-        let _: &Option<ResidentProcessBifCompletion> = _pending_process_bif_completion;
+        let _: &Option<ResidentProcessBifCompletionOwner> = _pending_process_bif_completion;
 
         if let Some(holder) = _parked_direct_process_bif_trap.as_ref() {
             holder.assert_detached_root_contract();
@@ -7154,6 +7261,7 @@ impl ProcessImpl {
             visit(InterpreterExecutionRootRole::YStack, slot);
         }
         let mut visit_bank = |bank: &'roots mut NativeIntegerBank, parents: usize| {
+            let bank = &mut **bank;
             for (index, slot) in bank.x.iter_mut().enumerate() {
                 if bank.live_x & (1 << index) != 0 {
                     visit(InterpreterExecutionRootRole::NativeIntegerX, slot);
@@ -7475,12 +7583,12 @@ impl ProcessImpl {
                             generation,
                             roots_len,
                             semantic_roots_len,
-                            semantics,
+                            semantics.allocated_mut(),
                         );
                     }
                 }
 
-                if let Some(holder) = self.resident_nif_init.as_mut() {
+                if let Some(holder) = self.resident_nif_init.as_deref_mut() {
                     visit(
                         InterpreterExecutionRootRole::ResidentNifInit,
                         &mut holder.source,
@@ -7498,7 +7606,7 @@ impl ProcessImpl {
                     });
                 }
 
-                if let Some(holder) = self.completed_return.as_mut() {
+                if let Some(holder) = self.completed_return.as_deref_mut() {
                     visit(
                         InterpreterExecutionRootRole::ResidentCompletedReturn,
                         &mut holder.root,
@@ -7561,7 +7669,7 @@ impl ProcessImpl {
                     }
                 }
 
-                if let Some(holder) = self.resident_writable_construction.as_mut() {
+                if let Some(holder) = self.resident_writable_construction.as_deref_mut() {
                     for root in &mut holder.roots {
                         visit(
                             InterpreterExecutionRootRole::ResidentWritableConstruction,
@@ -9881,7 +9989,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
 
         if let Some(request) = self.process.parked_port_request.take() {
-            return Err(InterpError::ResidentPortSettlementRequested { request });
+            return Err(InterpError::ResidentPortSettlementRequested {
+                request: request.into_inner(),
+            });
         }
 
         // Serve pending system code checks before running the slot body.
@@ -19028,11 +19138,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             &holder.call,
             &self.cur_module.owner().dispatch_borrow(),
         )?;
-        let ParkedResidentProcessBifTrap {
+        let ParkedResidentProcessBifTrapInner {
             call,
             stage,
             fallback,
-        } = holder;
+        } = holder.into_inner();
         let mut retained = Some(call);
         let step = if stage == ParkedResidentProcessBifTrapStage::BeforeBody {
             self.dispatch_direct_process_bif_retaining_call(&mut retained, false, None)
@@ -19075,11 +19185,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             // Autoload or another source-preserving service may park this
             // original decline tail. Never invoke the provider a second time.
             assert!(self.process.parked_direct_process_bif_trap.is_none());
-            self.process.parked_direct_process_bif_trap = Some(ParkedResidentProcessBifTrap {
-                call,
-                stage: ParkedResidentProcessBifTrapStage::Declined,
-                fallback: Some(fallback),
-            });
+            self.process.parked_direct_process_bif_trap = Some(
+                ParkedResidentProcessBifTrap::new_boxed(ParkedResidentProcessBifTrapInner {
+                    call,
+                    stage: ParkedResidentProcessBifTrapStage::Declined,
+                    fallback: Some(fallback),
+                }),
+            );
         }
         result
     }
@@ -19181,11 +19293,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .validate_direct_process_bif_invocation(call, &current_owner)?;
             assert!(self.process.parked_direct_process_bif_trap.is_none());
             self.process.gates.clear_paid_call_source();
-            self.process.parked_direct_process_bif_trap = Some(ParkedResidentProcessBifTrap {
-                call: retained.take().expect("validated original prebody call"),
-                stage: ParkedResidentProcessBifTrapStage::BeforeBody,
-                fallback,
-            });
+            self.process.parked_direct_process_bif_trap = Some(
+                ParkedResidentProcessBifTrap::new_boxed(ParkedResidentProcessBifTrapInner {
+                    call: retained.take().expect("validated original prebody call"),
+                    stage: ParkedResidentProcessBifTrapStage::BeforeBody,
+                    fallback,
+                }),
+            );
             self.drain_admitted_stop_signals()?;
             return Ok(DispatchStep::Yield {
                 resume_ip: self.process.ip,
@@ -21693,22 +21807,24 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .get()
             .checked_add(1)
             .and_then(core::num::NonZeroU64::new);
-        self.process.selected_send = Some(SelectedSendState::Ready(SelectedSendHolder {
-            generation,
-            resume_ip: self.process.ip,
-            site,
-            target,
-            routes,
-            detach: None,
-            owned_send_preparation: None,
-            badarg_prepared: false,
-            copy_settled: false,
-            copy_acceptance: None,
-            copy_token_accepted: false,
-            saved_call_recorded: false,
-            copy_retirement: Vec::new(),
-            policy,
-        }));
+        self.process.selected_send = Some(SelectedSendState::Ready(SelectedSendHolder::new_boxed(
+            SelectedSendHolderInner {
+                generation,
+                resume_ip: self.process.ip,
+                site,
+                target,
+                routes,
+                detach: None,
+                owned_send_preparation: None,
+                badarg_prepared: false,
+                copy_settled: false,
+                copy_acceptance: None,
+                copy_token_accepted: false,
+                saved_call_recorded: false,
+                copy_retirement: Vec::new(),
+                policy,
+            },
+        )));
         match site {
             SelectedSendSite::Opcode => {
                 // Route snapshot refusal may yield before this holder exists.

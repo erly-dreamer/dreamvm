@@ -2003,7 +2003,10 @@ impl ProcessImpl {
     pub fn take_on_load_trace_retirement(
         &mut self,
     ) -> Option<dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement> {
-        self.pending_on_load_trace_retirement.take()
+        self.pending_on_load_trace_retirement.take().map(|boxed| {
+            let [retirement] = *boxed;
+            retirement
+        })
     }
 
     /// Withdraw the original selected table row after the running owner ends.

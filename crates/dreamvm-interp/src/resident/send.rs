@@ -3,7 +3,7 @@
 use crate::*;
 
 /// Same-IP holder for one selected process send and its bounded detach.
-pub(crate) struct SelectedSendHolder {
+pub(crate) struct SelectedSendHolderInner {
     pub(crate) generation: core::num::NonZeroU64,
     pub(crate) resume_ip: usize,
     pub(crate) site: SelectedSendSite,
@@ -23,6 +23,10 @@ pub(crate) struct SelectedSendHolder {
     pub(crate) policy: SelectedSendPolicy,
 }
 
+crate::resident_owner_transfer::cold_custody_box! {
+    pub(crate) struct SelectedSendHolder(pub(crate) SelectedSendHolderInner);
+}
+
 /// The one selected-send authority owned by the interpreter.
 ///
 /// `Options` and `Ready` are mutually exclusive. Finishing the bounded list
@@ -31,7 +35,7 @@ pub(crate) struct SelectedSendHolder {
 // The admitted send holder carries its detach rollback state without a second allocation.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum SelectedSendState {
-    Options(SelectedSendOptionsHolder),
+    Options(SelectedSendOptionsOwner),
     Ready(SelectedSendHolder),
 }
 
@@ -56,6 +60,10 @@ pub(crate) struct SelectedSendOptionsHolder {
     pub(crate) site: SelectedSendSite,
     pub(crate) cursor: ExecutionWord,
     pub(crate) policy: SelectedSendPolicy,
+}
+
+crate::resident_owner_transfer::cold_plain_box! {
+    pub(crate) struct SelectedSendOptionsOwner(pub(crate) SelectedSendOptionsHolder);
 }
 
 pub(crate) enum SelectedSendOptionsStep {

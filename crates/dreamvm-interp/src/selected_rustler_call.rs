@@ -5,7 +5,7 @@ use super::*;
 /// Retained state for one admitted Rustler call. Only the detach stage lends
 /// resident words; documents, callback outcomes and terminal plans retain
 /// detached semantic owners through destination allocation retries.
-pub(super) struct ResidentRustlerCallHolder {
+pub(super) struct ResidentRustlerCallHolderInner {
     generation: core::num::NonZeroU64,
     bif: dreamvm_process::ProcessBifIndex,
     resume_ip: usize,
@@ -16,6 +16,10 @@ pub(super) struct ResidentRustlerCallHolder {
     // document projection, callback execution, and terminal installation.
     argument_sources: Vec<OwnedTerm>,
     stage: ResidentRustlerCallStage,
+}
+
+crate::resident_owner_transfer::cold_custody_box! {
+    pub(super) struct ResidentRustlerCallHolder(pub(super) ResidentRustlerCallHolderInner);
 }
 
 // Keep the move-only detach transaction inline across stage changes, without a
@@ -106,22 +110,24 @@ impl ProcessImpl {
             .get()
             .checked_add(1)
             .and_then(core::num::NonZeroU64::new);
-        self.resident_rustler_call = Some(ResidentRustlerCallHolder {
-            generation,
-            bif: call.bif,
-            resume_ip: call.resume_ip,
-            owner: call.owner.shared_dispatch_borrow(),
-            selected,
-            capability,
-            argument_sources: Vec::new(),
-            stage: if call.argument_count == 0 {
-                ResidentRustlerCallStage::CallbackReady {
-                    arguments: Vec::new(),
-                }
-            } else {
-                ResidentRustlerCallStage::AwaitingDetach
+        self.resident_rustler_call = Some(ResidentRustlerCallHolder::new_boxed(
+            ResidentRustlerCallHolderInner {
+                generation,
+                bif: call.bif,
+                resume_ip: call.resume_ip,
+                owner: call.owner.shared_dispatch_borrow(),
+                selected,
+                capability,
+                argument_sources: Vec::new(),
+                stage: if call.argument_count == 0 {
+                    ResidentRustlerCallStage::CallbackReady {
+                        arguments: Vec::new(),
+                    }
+                } else {
+                    ResidentRustlerCallStage::AwaitingDetach
+                },
             },
-        });
+        ));
         Ok(())
     }
 
@@ -439,6 +445,7 @@ impl ProcessImpl {
         if matches!(holder.stage, ResidentRustlerCallStage::CallbackReady { .. }) {
             return Ok((true, 0));
         }
+        let holder = &mut **holder;
         let ResidentRustlerCallStage::Documents {
             sources,
             session,
@@ -997,7 +1004,7 @@ pub(crate) struct ResidentRustlerCallHolderOwnerFlight {
     argument_sources: Vec<OwnedTerm>,
     stage: crate::resident_owner_transfer::Flight<ResidentRustlerCallStage>,
 }
-impl crate::resident_owner_transfer::Custody for ResidentRustlerCallHolder {
+impl crate::resident_owner_transfer::Custody for ResidentRustlerCallHolderInner {
     type Flight = ResidentRustlerCallHolderOwnerFlight;
     type Forward = (crate::resident_owner_transfer::Forward<ResidentRustlerCallStage>,);
     type Inverse = (crate::resident_owner_transfer::Inverse<ResidentRustlerCallStage>,);
@@ -1044,7 +1051,7 @@ impl crate::resident_owner_transfer::Custody for ResidentRustlerCallHolder {
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
         let (stage_storage,) = storage;
-        let ResidentRustlerCallHolder {
+        let ResidentRustlerCallHolderInner {
             generation,
             bif,
             resume_ip,
@@ -1080,7 +1087,7 @@ impl crate::resident_owner_transfer::Custody for ResidentRustlerCallHolder {
             argument_sources,
             stage,
         } = source;
-        ResidentRustlerCallHolder {
+        ResidentRustlerCallHolderInner {
             generation,
             bif,
             resume_ip,

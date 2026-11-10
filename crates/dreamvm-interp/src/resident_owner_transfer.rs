@@ -240,6 +240,154 @@ impl<T: Custody, const N: usize> Custody for Box<[T; N]> {
     }
 }
 
+macro_rules! cold_custody_box {
+    ($(#[$meta:meta])* $vis:vis struct $Name:ident($inner_vis:vis $Inner:ty);) => {
+        $(#[$meta])*
+        $vis struct $Name($inner_vis Box<[$Inner; 1]>);
+
+        #[allow(dead_code)]
+        impl $Name {
+            #[inline]
+            pub(crate) fn new_boxed(inner: $Inner) -> Self {
+                Self(Box::new([inner]))
+            }
+
+            #[inline]
+            pub(crate) fn try_new_boxed(inner: $Inner) -> Result<Self, $Inner> {
+                let mut storage = Vec::new();
+                if storage.try_reserve_exact(1).is_err() || storage.capacity() != 1 {
+                    return Err(inner);
+                }
+                storage.push(inner);
+                Ok(Self(
+                    storage
+                        .into_boxed_slice()
+                        .try_into()
+                        .unwrap_or_else(|_| unreachable!("exact singleton cold box")),
+                ))
+            }
+
+            #[inline]
+            pub(crate) fn into_inner(self) -> $Inner {
+                let slice: Box<[$Inner]> = self.0;
+                slice
+                    .into_vec()
+                    .pop()
+                    .unwrap_or_else(|| unreachable!("singleton cold box"))
+            }
+        }
+
+        impl core::ops::Deref for $Name {
+            type Target = $Inner;
+            #[inline]
+            fn deref(&self) -> &Self::Target {
+                &self.0[0]
+            }
+        }
+
+        impl core::ops::DerefMut for $Name {
+            #[inline]
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.0[0]
+            }
+        }
+
+        impl $crate::resident_owner_transfer::Custody for $Name {
+            type Flight = <Box<[$Inner; 1]> as $crate::resident_owner_transfer::Custody>::Flight;
+            type Forward = <Box<[$Inner; 1]> as $crate::resident_owner_transfer::Custody>::Forward;
+            type Inverse = <Box<[$Inner; 1]> as $crate::resident_owner_transfer::Custody>::Inverse;
+
+            fn prepare(
+                &self,
+                scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+                lease: &dreamvm_term::SchedulerTermLease,
+            ) -> Result<(Self::Forward, Self::Inverse), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+                <Box<[$Inner; 1]> as $crate::resident_owner_transfer::Custody>::prepare(&self.0, scope, lease)
+            }
+
+            fn prepare_restore(
+                source: &Self::Flight,
+                scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+                lease: &dreamvm_term::SchedulerTermLease,
+            ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+                <Box<[$Inner; 1]> as $crate::resident_owner_transfer::Custody>::prepare_restore(source, scope, lease)
+            }
+
+            fn validate_restore(
+                source: &Self::Flight,
+                scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+                lease: &dreamvm_term::SchedulerTermLease,
+            ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+                <Box<[$Inner; 1]> as $crate::resident_owner_transfer::Custody>::validate_restore(source, scope, lease)
+            }
+
+            fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+                <Box<[$Inner; 1]> as $crate::resident_owner_transfer::Custody>::withdraw(self.0, storage)
+            }
+
+            fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+                Self(<Box<[$Inner; 1]> as $crate::resident_owner_transfer::Custody>::restore(source, storage))
+            }
+        }
+    };
+}
+pub(crate) use cold_custody_box;
+
+macro_rules! cold_plain_box {
+    ($(#[$meta:meta])* $vis:vis struct $Name:ident($inner_vis:vis $Inner:ty);) => {
+        $(#[$meta])*
+        $vis struct $Name($inner_vis Box<[$Inner; 1]>);
+
+        #[allow(dead_code)]
+        impl $Name {
+            #[inline]
+            pub(crate) fn new_boxed(inner: $Inner) -> Self {
+                Self(Box::new([inner]))
+            }
+
+            #[inline]
+            pub(crate) fn try_new_boxed(inner: $Inner) -> Result<Self, $Inner> {
+                let mut storage = Vec::new();
+                if storage.try_reserve_exact(1).is_err() || storage.capacity() != 1 {
+                    return Err(inner);
+                }
+                storage.push(inner);
+                Ok(Self(
+                    storage
+                        .into_boxed_slice()
+                        .try_into()
+                        .unwrap_or_else(|_| unreachable!("exact singleton cold box")),
+                ))
+            }
+
+            #[inline]
+            pub(crate) fn into_inner(self) -> $Inner {
+                let slice: Box<[$Inner]> = self.0;
+                slice
+                    .into_vec()
+                    .pop()
+                    .unwrap_or_else(|| unreachable!("singleton cold box"))
+            }
+        }
+
+        impl core::ops::Deref for $Name {
+            type Target = $Inner;
+            #[inline]
+            fn deref(&self) -> &Self::Target {
+                &self.0[0]
+            }
+        }
+
+        impl core::ops::DerefMut for $Name {
+            #[inline]
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.0[0]
+            }
+        }
+    };
+}
+pub(crate) use cold_plain_box;
+
 impl Custody for dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace {
     type Flight = dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceTransfer;
     type Forward = dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage;

@@ -2256,7 +2256,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if task.pending_selected_dist_spawn.is_some() {
                     return Err(ResidentStatelessBifFailure::Dispatch);
                 }
-                task.pending_selected_dist_spawn = Some(ticket);
+                task.pending_selected_dist_spawn =
+                    Some(crate::task::ColdTaskBox::new_boxed(ticket));
                 match task.interp.finish_direct_process_bif_yielding(call, start) {
                     Ok(_) => {
                         return Ok(RunningSelectedProcessBifSettlement::Yield);

@@ -44,7 +44,7 @@ impl ProcessImpl {
     ) -> ResidentOperandResultPartition<'_> {
         let holder = self
             .resident_operand
-            .as_mut()
+            .as_deref_mut()
             .expect("a prepared operand target retains its resident holder");
         assert_eq!(holder.generation, target.generation);
         assert!(!holder.ready);
@@ -417,7 +417,7 @@ impl ProcessImpl {
     ) -> ResidentPutRecordResultPartition<'_> {
         let holder = self
             .resident_put_record
-            .as_mut()
+            .as_deref_mut()
             .expect("a prepared put_record target retains its holder");
         assert_eq!(holder.generation, target.generation);
         let result = holder
@@ -470,7 +470,7 @@ impl ProcessImpl {
     ) -> ResidentSelectValResultPartition<'_> {
         let holder = self
             .resident_select_val
-            .as_mut()
+            .as_deref_mut()
             .expect("a prepared select_val target retains its resident holder");
         assert_eq!(holder.generation, target.generation);
         assert!(holder.target.is_none());

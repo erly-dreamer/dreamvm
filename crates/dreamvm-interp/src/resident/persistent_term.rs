@@ -106,7 +106,7 @@ pub(crate) enum ResidentPersistentTermStage {
     Badarg,
 }
 
-pub(crate) struct ResidentPersistentTermHolder {
+pub(crate) struct ResidentPersistentTermHolderInner {
     pub(crate) generation: core::num::NonZeroU64,
     pub(crate) resume_ip: usize,
     pub(crate) owner: ExecutionModuleDispatchBorrow,
@@ -114,6 +114,10 @@ pub(crate) struct ResidentPersistentTermHolder {
     pub(crate) destination: ResidentOperandDestination,
     pub(crate) sources: Option<ResidentPersistentTermReadySources>,
     pub(crate) stage: ResidentPersistentTermStage,
+}
+
+crate::resident_owner_transfer::cold_custody_box! {
+    pub(crate) struct ResidentPersistentTermHolder(pub(crate) ResidentPersistentTermHolderInner);
 }
 
 pub(crate) enum ResidentPersistentTermReadySources {
@@ -230,19 +234,21 @@ impl ProcessImpl {
             .checked_add(1)
             .and_then(core::num::NonZeroU64::new)
             .unwrap_or(core::num::NonZeroU64::MIN);
-        self.resident_persistent_term = Some(ResidentPersistentTermHolder {
-            generation,
-            resume_ip: self.ip,
-            owner: owner.shared_dispatch_borrow(),
-            operation,
-            destination,
-            sources: None,
-            stage: if resident_persistent_term_source_count(operation) == 0 {
-                ResidentPersistentTermStage::SourcesReady
-            } else {
-                ResidentPersistentTermStage::AwaitingDetach
+        self.resident_persistent_term = Some(ResidentPersistentTermHolder::new_boxed(
+            ResidentPersistentTermHolderInner {
+                generation,
+                resume_ip: self.ip,
+                owner: owner.shared_dispatch_borrow(),
+                operation,
+                destination,
+                sources: None,
+                stage: if resident_persistent_term_source_count(operation) == 0 {
+                    ResidentPersistentTermStage::SourcesReady
+                } else {
+                    ResidentPersistentTermStage::AwaitingDetach
+                },
             },
-        });
+        ));
         InterpError::PersistentTermSettlementRequested {
             request: ResidentPersistentTermRequest {
                 resume_ip: self.ip,

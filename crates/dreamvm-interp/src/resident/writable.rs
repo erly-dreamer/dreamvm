@@ -125,7 +125,7 @@ pub enum WritableConstructionLeadingAppend {
 }
 
 /// Complete resident authority for one selected writable construction.
-pub(crate) struct ResidentWritableConstructionHolder {
+pub(crate) struct ResidentWritableConstructionHolderInner {
     pub(crate) generation: core::num::NonZeroU64,
     pub(crate) resume_ip: usize,
     pub(crate) owner: ExecutionModuleDispatchBorrow,
@@ -139,6 +139,10 @@ pub(crate) struct ResidentWritableConstructionHolder {
     pub(crate) roots: Box<[ProcessWord]>,
     pub(crate) phase_one_writer: ProcessWord,
     pub(crate) stage: ResidentWritableConstructionStage,
+}
+
+crate::resident_owner_transfer::cold_plain_box! {
+    pub(crate) struct ResidentWritableConstructionHolder(pub(crate) ResidentWritableConstructionHolderInner);
 }
 
 /// Reversible phase-one payload and scalar coordinates for one writable build.
@@ -461,6 +465,7 @@ impl ProcessImpl {
         {
             return Err(WritableConstructionSettlementFailure::StaleRequest);
         }
+        let holder = &mut **holder;
         let ResidentWritableConstructionStage::SizedReady {
             leading_append,
             source_bits,
@@ -597,6 +602,7 @@ impl ProcessImpl {
         {
             return Err(WritableConstructionSettlementFailure::StaleRequest);
         }
+        let holder = &mut **holder;
         let ResidentWritableConstructionStage::SizedReady { placeholder, .. } = &mut holder.stage
         else {
             return Err(WritableConstructionSettlementFailure::StaleRequest);
@@ -727,6 +733,7 @@ impl ProcessImpl {
             &mut holder.stage,
             ResidentWritableConstructionStage::Admitted,
         );
+        let holder = &mut **holder;
         let ResidentWritableConstructionStage::SizedReady {
             source_bits,
             tail_bits,

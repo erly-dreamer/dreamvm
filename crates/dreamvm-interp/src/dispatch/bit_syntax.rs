@@ -968,21 +968,24 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 dispatch::binary::OtpUtfSizingContext::from_limits(process_limit, port_limit)
             })
             .unwrap_or_else(dispatch::binary::OtpUtfSizingContext::otp_defaults);
-        self.process.resident_writable_construction = Some(ResidentWritableConstructionHolder {
-            generation,
-            resume_ip,
-            owner: self.cur_module.owner().dispatch_borrow(),
-            fail,
-            destination,
-            dst: destination_slot,
-            live,
-            utf_sizing,
-            destination_root_ordinal,
-            operands: operands.into_boxed_slice(),
-            roots: roots.into_boxed_slice(),
-            phase_one_writer: self.process.nil_word,
-            stage: ResidentWritableConstructionStage::Admitted,
-        });
+        self.process.resident_writable_construction =
+            Some(ResidentWritableConstructionHolder::new_boxed(
+                ResidentWritableConstructionHolderInner {
+                    generation,
+                    resume_ip,
+                    owner: self.cur_module.owner().dispatch_borrow(),
+                    fail,
+                    destination,
+                    dst: destination_slot,
+                    live,
+                    utf_sizing,
+                    destination_root_ordinal,
+                    operands: operands.into_boxed_slice(),
+                    roots: roots.into_boxed_slice(),
+                    phase_one_writer: self.process.nil_word,
+                    stage: ResidentWritableConstructionStage::Admitted,
+                },
+            ));
         self.process.next_writable_construction_generation = generation
             .get()
             .checked_add(1)

@@ -986,7 +986,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 }
             };
             assert!(self.process.pending_on_load_trace_retirement.is_none());
-            self.process.pending_on_load_trace_retirement = retirement;
+            self.process.pending_on_load_trace_retirement = retirement.map(|r| Box::new([r]));
             if let Err(incident) = permission {
                 self.process.retain_resident_code_mutation_retirement(
                     ResidentCodeMutationRetirement::Incident(incident),
@@ -1018,7 +1018,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     self.process.pending_on_load_trace_retirement.is_none(),
                     "slot retires the prior on-load source before another update"
                 );
-                self.process.pending_on_load_trace_retirement = retirement;
+                self.process.pending_on_load_trace_retirement = retirement.map(|r| Box::new([r]));
                 let dispatch = holder.plan.dispatch;
                 let match_count = holder.plan.match_count;
                 self.process.selected_trace_pattern_compile = Some(holder);

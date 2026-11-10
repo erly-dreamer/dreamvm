@@ -179,6 +179,10 @@ pub enum ResidentCodeMutationRetirement {
     },
 }
 
+crate::resident_owner_transfer::cold_custody_box! {
+    pub(crate) struct ResidentCodeMutationRetirementOwner(pub(crate) ResidentCodeMutationRetirement);
+}
+
 /// Source-free trace cleanup combined in the existing post-lease receipt.
 #[doc(hidden)]
 pub struct ResidentTraceRetirement {
@@ -752,7 +756,7 @@ impl ResidentNifInitTerminal {
 }
 
 /// Process-owned same-IP continuation for one selected Rustler init callback.
-pub(crate) struct ResidentNifInitHolder {
+pub(crate) struct ResidentNifInitHolderInner {
     pub(crate) generation: core::num::NonZeroU64,
     pub(crate) resume_ip: usize,
     pub(crate) site: ResidentStatelessBifSite,
@@ -764,6 +768,10 @@ pub(crate) struct ResidentNifInitHolder {
     pub(crate) callback:
         Option<dreamvm_code_server::nif_interception::SelectedModuleNifLoadCallback>,
     pub(crate) stage: Option<ResidentNifInitStage>,
+}
+
+crate::resident_owner_transfer::cold_custody_box! {
+    pub(crate) struct ResidentNifInitHolder(pub(crate) ResidentNifInitHolderInner);
 }
 
 // Preserve inline scheduler handoffs without allocating on the Err path.
@@ -856,17 +864,20 @@ impl ProcessImpl {
     ) {
         if let Some(previous) = self.gates.resident_code_mutation_retirement_mut().take() {
             let mut combined = ResidentTraceRetirement::empty();
-            combined.absorb(previous);
+            combined.absorb(previous.into_inner());
             combined.absorb(retirement);
             *self.gates.resident_code_mutation_retirement_mut() =
-                Some(ResidentCodeMutationRetirement::TraceCleanup(combined));
+                Some(ResidentCodeMutationRetirementOwner::new_boxed(
+                    ResidentCodeMutationRetirement::TraceCleanup(combined),
+                ));
             return;
         }
         assert!(
             self.gates.resident_code_mutation_retirement().is_none(),
             "one slot owns one code mutation retirement"
         );
-        *self.gates.resident_code_mutation_retirement_mut() = Some(retirement);
+        *self.gates.resident_code_mutation_retirement_mut() =
+            Some(ResidentCodeMutationRetirementOwner::new_boxed(retirement));
     }
 
     /// Keep original canceled message owners until the existing cleanup
@@ -893,8 +904,10 @@ impl ProcessImpl {
         &mut self,
         visit: impl FnOnce(&mut dreamvm_process::DeferredMonitorFlushRetirement) -> R,
     ) -> R {
-        if let Some(ResidentCodeMutationRetirement::TraceCleanup(cleanup)) =
-            self.gates.resident_code_mutation_retirement_mut().as_mut()
+        if let Some(ResidentCodeMutationRetirement::TraceCleanup(cleanup)) = self
+            .gates
+            .resident_code_mutation_retirement_mut()
+            .as_deref_mut()
             && let Some(retirement) = cleanup.deferred_monitor_messages.as_mut()
         {
             return visit(retirement);
@@ -953,7 +966,10 @@ impl ProcessImpl {
     pub fn take_resident_code_mutation_retirement(
         &mut self,
     ) -> Option<ResidentCodeMutationRetirement> {
-        self.gates.resident_code_mutation_retirement_mut().take()
+        self.gates
+            .resident_code_mutation_retirement_mut()
+            .take()
+            .map(ResidentCodeMutationRetirementOwner::into_inner)
     }
 
     /// Withdraw only source-free NIF authority for selected owner terminal cleanup.
@@ -990,7 +1006,7 @@ impl ProcessImpl {
             );
         }
         if let Some(retirement) = self.gates.resident_code_mutation_retirement_mut().take() {
-            return Some(retirement);
+            return Some(retirement.into_inner());
         }
         let holder = self.resident_nif_init.as_mut()?;
         let attempt = holder.attempt.take()?;
@@ -1042,18 +1058,20 @@ impl ProcessImpl {
             .get()
             .checked_add(1)
             .and_then(core::num::NonZeroU64::new);
-        self.resident_nif_init = Some(ResidentNifInitHolder {
-            generation,
-            resume_ip: self.ip,
-            site,
-            tail,
-            owner,
-            source,
-            attempt: Some(attempt),
-            code_server,
-            callback,
-            stage: Some(ResidentNifInitStage::AwaitingDetach),
-        });
+        self.resident_nif_init = Some(ResidentNifInitHolder::new_boxed(
+            ResidentNifInitHolderInner {
+                generation,
+                resume_ip: self.ip,
+                site,
+                tail,
+                owner,
+                source,
+                attempt: Some(attempt),
+                code_server,
+                callback,
+                stage: Some(ResidentNifInitStage::AwaitingDetach),
+            },
+        ));
         InterpError::ResidentNifInitSettlementRequested {
             request: Self::resident_nif_init_request(generation, self.ip),
         }
@@ -1337,7 +1355,8 @@ impl ProcessImpl {
         let holder = self
             .resident_nif_init
             .take()
-            .expect("a validated terminal retains its NIF-init holder");
+            .expect("a validated terminal retains its NIF-init holder")
+            .into_inner();
         let ResidentNifInitStage::CallbackComplete {
             source,
             transaction,
@@ -1379,7 +1398,8 @@ impl ProcessImpl {
         let holder = self
             .resident_nif_init
             .take()
-            .expect("a validated abort retains its NIF-init holder");
+            .expect("a validated abort retains its NIF-init holder")
+            .into_inner();
         drop(holder.stage);
         Ok((
             holder.attempt.expect("active NIF abort owns its attempt"),

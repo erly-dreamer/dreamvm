@@ -188,7 +188,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .process
                 .gates
                 .resident_code_mutation_retirement()
-                .as_ref()
+                .as_deref()
             else {
                 unreachable!("purge preparation owns its mutation permission")
             };
@@ -535,7 +535,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .process
             .gates
             .resident_code_mutation_retirement()
-            .as_ref()
+            .as_deref()
         else {
             unreachable!("purge settlement owns its mutation permission")
         };
@@ -560,7 +560,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .process
             .gates
             .resident_code_mutation_retirement()
-            .as_ref()
+            .as_deref()
         else {
             unreachable!("purge settlement owns its mutation permission")
         };
@@ -610,7 +610,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .process
             .gates
             .resident_code_mutation_retirement()
-            .as_ref()
+            .as_deref()
         else {
             unreachable!("purge settlement owns its mutation permission")
         };

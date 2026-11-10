@@ -2474,6 +2474,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let Some(pending) = task.pending_fiber_receive.take() else {
             return step!(SelectedFiberReceiveDrive::Absent);
         };
+        let (pending, shell) = pending.into_parts();
         let (refs, select_any, deadline_abs, removal, message, trace, watched_index, kind) =
             match pending {
                 PendingResidentFiberReceive::Ready { resume } => {
@@ -2532,11 +2533,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     dreamvm_process::ResidentFiberReceivePreparationFailure::ColdState(_),
                                 ) => {
                                     task.pending_fiber_receive =
-                                        Some(PendingResidentFiberReceive::Waiting {
-                                            refs,
-                                            select_any,
-                                            deadline_abs,
-                                        });
+                                        Some(crate::task::ColdTaskBox::from_parts(
+                                            PendingResidentFiberReceive::Waiting {
+                                                refs,
+                                                select_any,
+                                                deadline_abs,
+                                            },
+                                            shell,
+                                        ));
                                     return step!(SelectedFiberReceiveDrive::Retry { attempt: 1 });
                                 }
                                 Err(
@@ -2567,28 +2571,39 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 }
                                 self.process_mut().trap_wants_mailbox = false;
                                 task.pending_fiber_receive =
-                                    Some(PendingResidentFiberReceive::Ready {
-                                        resume: PendingFiberReceiveResume::new(Resume::TimedOut),
-                                    });
+                                    Some(crate::task::ColdTaskBox::from_parts(
+                                        PendingResidentFiberReceive::Ready {
+                                            resume: PendingFiberReceiveResume::new(
+                                                Resume::TimedOut,
+                                            ),
+                                        },
+                                        shell,
+                                    ));
                                 self.complete_receive_removal_service();
                                 return step!(SelectedFiberReceiveDrive::Installed);
                             }
                             task.pending_fiber_receive =
-                                Some(PendingResidentFiberReceive::Waiting {
-                                    refs,
-                                    select_any,
-                                    deadline_abs,
-                                });
+                                Some(crate::task::ColdTaskBox::from_parts(
+                                    PendingResidentFiberReceive::Waiting {
+                                        refs,
+                                        select_any,
+                                        deadline_abs,
+                                    },
+                                    shell,
+                                ));
                             self.complete_receive_removal_service();
                             return step!(SelectedFiberReceiveDrive::Parked);
                         }
                         Preparation::Advanced => {
                             task.pending_fiber_receive =
-                                Some(PendingResidentFiberReceive::Waiting {
-                                    refs,
-                                    select_any,
-                                    deadline_abs,
-                                });
+                                Some(crate::task::ColdTaskBox::from_parts(
+                                    PendingResidentFiberReceive::Waiting {
+                                        refs,
+                                        select_any,
+                                        deadline_abs,
+                                    },
+                                    shell,
+                                ));
                             return step!(SelectedFiberReceiveDrive::Retry { attempt: 0 });
                         }
                         Preparation::Matched {
@@ -2656,19 +2671,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         Ok(delivery) => delivery,
                         Err(failure) => {
                             task.pending_fiber_receive =
-                                Some(PendingResidentFiberReceive::Prepared {
-                                    refs,
-                                    select_any,
-                                    deadline_abs,
-                                    removal,
-                                    message,
-                                    trace: Some(PendingResidentReceiveTrace::new(
-                                        tracer,
-                                        failure.into_recipe(),
-                                    )),
-                                    watched_index,
-                                    kind,
-                                });
+                                Some(crate::task::ColdTaskBox::from_parts(
+                                    PendingResidentFiberReceive::Prepared {
+                                        refs,
+                                        select_any,
+                                        deadline_abs,
+                                        removal,
+                                        message,
+                                        trace: Some(PendingResidentReceiveTrace::new(
+                                            tracer,
+                                            failure.into_recipe(),
+                                        )),
+                                        watched_index,
+                                        kind,
+                                    },
+                                    shell,
+                                ));
                             return step!(SelectedFiberReceiveDrive::Retry { attempt: 1 });
                         }
                     };
@@ -2684,16 +2702,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         PendingResidentReceiveTrace::new(tracer, recipe).retire_with_incident();
                 }
                 Err(()) => {
-                    task.pending_fiber_receive = Some(PendingResidentFiberReceive::Prepared {
-                        refs,
-                        select_any,
-                        deadline_abs,
-                        removal,
-                        message,
-                        trace: Some(PendingResidentReceiveTrace::new(tracer, recipe)),
-                        watched_index,
-                        kind,
-                    });
+                    task.pending_fiber_receive = Some(crate::task::ColdTaskBox::from_parts(
+                        PendingResidentFiberReceive::Prepared {
+                            refs,
+                            select_any,
+                            deadline_abs,
+                            removal,
+                            message,
+                            trace: Some(PendingResidentReceiveTrace::new(tracer, recipe)),
+                            watched_index,
+                            kind,
+                        },
+                        shell,
+                    ));
                     return step!(SelectedFiberReceiveDrive::Retry { attempt: 1 });
                 }
             }
@@ -2707,9 +2728,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         let resume = Resume::Message(message.into_inner());
         self.process_mut().trap_wants_mailbox = false;
-        task.pending_fiber_receive = Some(PendingResidentFiberReceive::Ready {
-            resume: PendingFiberReceiveResume::new(resume),
-        });
+        task.pending_fiber_receive = Some(crate::task::ColdTaskBox::from_parts(
+            PendingResidentFiberReceive::Ready {
+                resume: PendingFiberReceiveResume::new(resume),
+            },
+            shell,
+        ));
         self.complete_receive_removal_service();
         match publication_incident {
             Some(incident) => step!(SelectedFiberReceiveDrive::Fatal {
@@ -3043,9 +3067,9 @@ impl ProcessKernel {
                 if !resident.process().flags.is_fiber || task.pending_fiber_receive.is_some() {
                     return false;
                 }
-                task.pending_fiber_receive = Some(
+                task.pending_fiber_receive = Some(crate::task::ColdTaskBox::new_boxed(
                     crate::task::PendingResidentFiberReceive::waiting_any(deadline_abs),
-                );
+                ));
                 resident.process_mut().trap_wants_mailbox = true;
                 resident
                     .process_mut()
@@ -3086,9 +3110,9 @@ impl ProcessKernel {
                 if !resident.process().flags.is_fiber || task.pending_fiber_receive.is_some() {
                     return false;
                 }
-                task.pending_fiber_receive = Some(
+                task.pending_fiber_receive = Some(crate::task::ColdTaskBox::new_boxed(
                     crate::task::PendingResidentFiberReceive::waiting_message(refs, deadline_abs),
-                );
+                ));
                 resident.process_mut().trap_wants_mailbox = true;
                 resident
                     .process_mut()

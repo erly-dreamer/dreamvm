@@ -654,7 +654,7 @@ pub(crate) type TraceSessionSourceSlots<'a> = (
 
 pub(crate) struct ResidentStatelessBifCallBackend<'call, 'sender> {
     socket_registry_sender: Option<&'sender mut dyn dreamvm_bif_traits::NativeSocketRegistrySender>,
-    pub(crate) direct_retirement: Option<&'call mut Option<ResidentCodeMutationRetirement>>,
+    pub(crate) direct_retirement: Option<&'call mut Option<ResidentCodeMutationRetirementOwner>>,
     trace_session_retirement:
         Option<&'call mut Vec<dreamvm_trace::registry::SelectedTraceSessionRetirementSource>>,
     retirement_incident: Option<&'call mut Option<Box<dyn core::any::Any + Send>>>,
@@ -703,7 +703,7 @@ impl<'call, 'sender> ResidentStatelessBifCallBackend<'call, 'sender> {
 
 impl ResidentStatelessBifCallBackend<'_, '_> {
     fn direct_trace_sources_mut(&mut self) -> Option<TraceSessionSourceSlots<'_>> {
-        match self.direct_retirement.as_deref_mut()?.as_mut()? {
+        match self.direct_retirement.as_deref_mut()?.as_deref_mut()? {
             ResidentCodeMutationRetirement::Stateless(sources) => Some(sources.trace_sources_mut()),
             ResidentCodeMutationRetirement::TraceCleanup(sources) => {
                 Some(sources.stateless.as_mut()?.trace_sources_mut())
@@ -732,8 +732,10 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend<'_, '_> {
                 .direct_retirement
                 .as_deref_mut()
                 .ok_or(NativeCallBackendRejection::Invariant)?;
-            if matches!(&*slot, Some(ResidentCodeMutationRetirement::Stateless(_)))
-                || matches!(&*slot, Some(ResidentCodeMutationRetirement::TraceCleanup(sources)) if sources.stateless.is_some())
+            if matches!(
+                slot.as_deref(),
+                Some(ResidentCodeMutationRetirement::Stateless(_))
+            ) || matches!(slot.as_deref(), Some(ResidentCodeMutationRetirement::TraceCleanup(sources)) if sources.stateless.is_some())
             {
                 return Err(NativeCallBackendRejection::Invariant);
             }
@@ -742,10 +744,12 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend<'_, '_> {
             // leaves the source in the existing postlease retirement slot.
             let mut combined = ResidentTraceRetirement::empty();
             if let Some(previous) = slot.take() {
-                combined.absorb(previous);
+                combined.absorb(previous.into_inner());
             }
             combined.absorb(ResidentCodeMutationRetirement::Stateless(sources));
-            *slot = Some(ResidentCodeMutationRetirement::TraceCleanup(combined));
+            *slot = Some(ResidentCodeMutationRetirementOwner::new_boxed(
+                ResidentCodeMutationRetirement::TraceCleanup(combined),
+            ));
         }
         let rows = if self.trace_session_retirement.is_some() {
             self.trace_session_retirement

@@ -3984,6 +3984,58 @@ impl ProcessApplyParent {
     }
 }
 
+/// Heap-allocated cold single-item holder for [`Task`] fields that are `None`
+/// on >99% of processes, preserving allocation-free owner transfer by reusing
+/// the `Box<[Option<T>; 1]>` shell across flight withdrawal and restoration.
+pub(crate) struct ColdTaskBox<T>(Box<[Option<T>; 1]>);
+
+impl<T> ColdTaskBox<T> {
+    #[inline]
+    pub(crate) fn new_boxed(value: T) -> Self {
+        Self(Box::new([Some(value)]))
+    }
+
+    #[inline]
+    pub(crate) fn into_inner(mut self) -> T {
+        self.0[0]
+            .take()
+            .expect("occupied ColdTaskBox retains its value")
+    }
+
+    #[inline]
+    pub(crate) fn into_parts(mut self) -> (T, Box<[Option<T>; 1]>) {
+        let value = self.0[0]
+            .take()
+            .expect("occupied ColdTaskBox retains its value");
+        (value, self.0)
+    }
+
+    #[inline]
+    pub(crate) fn from_parts(value: T, mut shell: Box<[Option<T>; 1]>) -> Self {
+        shell[0] = Some(value);
+        Self(shell)
+    }
+}
+
+impl<T> core::ops::Deref for ColdTaskBox<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.0[0]
+            .as_ref()
+            .expect("occupied ColdTaskBox retains its value")
+    }
+}
+
+impl<T> core::ops::DerefMut for ColdTaskBox<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0[0]
+            .as_mut()
+            .expect("occupied ColdTaskBox retains its value")
+    }
+}
+
 /// Per-process execution state co-owned by a resident body.
 ///
 /// The resident store selects a runnable BEAM resident and lends its task and
@@ -4051,13 +4103,14 @@ pub struct Task {
     /// continuation is active. On completion the matching ticket contains the
     /// exact detached canonical roles and blocks bytecode progress until the
     /// scheduler atomically publishes the request queue and reply state.
-    pub(crate) pending_selected_dist_spawn: Option<dreamvm_process::SelectedDistSpawnTicket>,
+    pub(crate) pending_selected_dist_spawn:
+        Option<ColdTaskBox<dreamvm_process::SelectedDistSpawnTicket>>,
 
     /// One selected fiber monitor or demonitor ahead of its later-pass poll.
-    pub(crate) pending_fiber_relationship: Option<PendingResidentFiberRelationship>,
+    pub(crate) pending_fiber_relationship: Option<ColdTaskBox<PendingResidentFiberRelationship>>,
 
     /// One selected BEAM-fiber mailbox wait or postcommit resume payload.
-    pub(crate) pending_fiber_receive: Option<PendingResidentFiberReceive>,
+    pub(crate) pending_fiber_receive: Option<ColdTaskBox<PendingResidentFiberReceive>>,
 
     /// Detached Fiber request group retained by the existing Task owner.
     ///
@@ -4070,7 +4123,7 @@ pub struct Task {
     /// mailbox terminal. The process holder owns the matched message root and
     /// frozen return request; this rootless recipe survives only destination
     /// refusal and is published before the exact mailbox removal.
-    pub(crate) pending_mailbox_await_trace: Option<PendingResidentReceiveTrace>,
+    pub(crate) pending_mailbox_await_trace: Option<ColdTaskBox<PendingResidentReceiveTrace>>,
 
     /// Lazy, host-only scratch for this task's operand-local semantic work.
     ///
@@ -4405,13 +4458,14 @@ impl Task {
 
         let _: &ResidentMaterializationSeat = pending_resident_materialization;
 
-        let _: &Option<dreamvm_process::SelectedDistSpawnTicket> = pending_selected_dist_spawn;
+        let _: &Option<ColdTaskBox<dreamvm_process::SelectedDistSpawnTicket>> =
+            pending_selected_dist_spawn;
 
-        let _: &Option<PendingResidentFiberRelationship> = pending_fiber_relationship;
+        let _: &Option<ColdTaskBox<PendingResidentFiberRelationship>> = pending_fiber_relationship;
 
-        let _: &Option<PendingResidentFiberReceive> = pending_fiber_receive;
+        let _: &Option<ColdTaskBox<PendingResidentFiberReceive>> = pending_fiber_receive;
 
-        let _: &Option<PendingResidentReceiveTrace> = pending_mailbox_await_trace;
+        let _: &Option<ColdTaskBox<PendingResidentReceiveTrace>> = pending_mailbox_await_trace;
 
         let _: &Option<Box<[PreparedLexicalSemanticWorkspace; 1]>> = lexical_semantic_workspace;
         TaskGcRootParts {
@@ -5952,12 +6006,12 @@ pub(crate) struct TaskOwnerMetadata {
     hibernated_continuation: Option<dreamvm_interp::HibernateContinuation>,
     on_load_destination: Option<OnLoadCoordinatorDestination>,
     pending_resident_materialization: ResidentMaterializationSeatFlight,
-    pending_selected_dist_spawn: Option<dreamvm_process::SelectedDistSpawnTicket>,
-    pending_fiber_relationship: Option<PendingResidentFiberRelationship>,
+    pending_selected_dist_spawn: Option<ColdTaskBox<dreamvm_process::SelectedDistSpawnTicket>>,
+    pending_fiber_relationship: Option<ColdTaskBox<PendingResidentFiberRelationship>>,
     pending_fiber_receive: Option<PendingResidentFiberReceiveFlight>,
     #[cfg(feature = "beam")]
     pending_process_requests: Option<Box<[crate::process_kernel::FiberRequestGroup; 1]>>,
-    pending_mailbox_await_trace: Option<PendingResidentReceiveTrace>,
+    pending_mailbox_await_trace: Option<ColdTaskBox<PendingResidentReceiveTrace>>,
     pending_native_execution: Option<Box<dyn crate::SelectedNativeContinuation>>,
     parked_native_callers: Vec<crate::selected_native_execution::NativeExternalCallerControl>,
 }
@@ -5976,6 +6030,7 @@ pub(crate) struct TaskOwnerTransferStorage {
 
 pub(crate) struct TaskOwnerRollbackStorage {
     receive: ReceiveRemovalCustodyInverse,
+    receive_shell: Option<Box<[Option<PendingResidentFiberReceive>; 1]>>,
     terminal_cleanup: Option<crate::process_kernel::TaskTerminalCleanupSpare>,
     materialization: ResidentMaterializationSeatInverse,
     interp: dreamvm_interp::ProcessImplOwnerRollbackStorage,
@@ -5983,6 +6038,21 @@ pub(crate) struct TaskOwnerRollbackStorage {
         Box<[PreparedLexicalSemanticWorkspace; 1]>,
         TaskWorkspaceInverse,
     )>,
+}
+
+fn prepare_cold_task_shell<T>() -> Result<Box<[Option<T>; 1]>, TaskHolderRefusal> {
+    let mut storage = Vec::new();
+    storage
+        .try_reserve_exact(1)
+        .map_err(|_| TaskHolderRefusal::Allocation)?;
+    if storage.capacity() != 1 {
+        return Err(TaskHolderRefusal::Allocation);
+    }
+    storage.push(None);
+    storage
+        .into_boxed_slice()
+        .try_into()
+        .map_err(|_| TaskHolderRefusal::Allocation)
 }
 
 fn prepare_task_workspace_box()
@@ -6104,8 +6174,13 @@ impl Task {
         let (pending_resident_materialization, materialization) =
             pending_resident_materialization.into_prepared_owner_transfer(storage.materialization);
         let mut receive = ReceiveRemovalCustodyInverse::default();
-        let pending_fiber_receive =
-            pending_fiber_receive.map(|original| original.into_owner_transfer(&mut receive));
+        let (pending_fiber_receive, receive_shell) = match pending_fiber_receive {
+            Some(boxed) => {
+                let (original, shell) = boxed.into_parts();
+                (Some(original.into_owner_transfer(&mut receive)), Some(shell))
+            }
+            None => (None, None),
+        };
         let metadata = TaskOwnerMetadata {
             pid,
             module,
@@ -6134,6 +6209,7 @@ impl Task {
             },
             TaskOwnerRollbackStorage {
                 receive,
+                receive_shell,
                 terminal_cleanup,
                 materialization,
                 interp: inverse_interp,
@@ -6151,6 +6227,7 @@ impl TaskOwnerMetadata {
         materialization: ResidentMaterializationSeatInverse,
         terminal_cleanup: Option<crate::process_kernel::TaskTerminalCleanupSpare>,
         mut receive: ReceiveRemovalCustodyInverse,
+        receive_shell: Option<Box<[Option<PendingResidentFiberReceive>; 1]>>,
     ) -> Task {
         let Self {
             pid,
@@ -6175,8 +6252,13 @@ impl TaskOwnerMetadata {
         let pending_resident_materialization =
             pending_resident_materialization.into_prepared_owner_restore(materialization);
         assert_eq!(cleanup_present, terminal_cleanup.is_some());
-        let pending_fiber_receive =
-            pending_fiber_receive.map(|flight| flight.restore(&mut receive));
+        let pending_fiber_receive = match (pending_fiber_receive, receive_shell) {
+            (None, None) => None,
+            (Some(flight), Some(shell)) => {
+                Some(ColdTaskBox::from_parts(flight.restore(&mut receive), shell))
+            }
+            _ => panic!("task fiber-receive custody and shell shape must match"),
+        };
         Task {
             process_apply_parent: None,
             interp,
@@ -6246,14 +6328,19 @@ impl TaskOwnerTransfer {
             Ok(storage) => storage,
             Err(refusal) => return Err((TaskTransferRefusal::Holder(refusal), self, receipt)),
         };
-        let receive = match self
+        let (receive, receive_shell) = match self
             .metadata
             .pending_fiber_receive
             .as_ref()
-            .map(PendingResidentFiberReceiveFlight::prepare_receive_inverse)
+            .map(|flight| {
+                let inv = PendingResidentFiberReceiveFlight::prepare_receive_inverse(flight)?;
+                let shell = prepare_cold_task_shell()?;
+                Ok::<_, TaskHolderRefusal>((inv, shell))
+            })
             .transpose()
         {
-            Ok(storage) => storage.unwrap_or_default(),
+            Ok(Some((inv, shell))) => (inv, Some(shell)),
+            Ok(None) => (ReceiveRemovalCustodyInverse::default(), None),
             Err(refusal) => return Err((TaskTransferRefusal::Holder(refusal), self, receipt)),
         };
         let terminal_cleanup = if self.metadata.terminal_cleanup {
@@ -6282,6 +6369,7 @@ impl TaskOwnerTransfer {
                 materialization,
                 terminal_cleanup,
                 receive,
+                receive_shell,
             )),
             Err((refusal, interp, receipt)) => Err((
                 refusal,
@@ -6344,6 +6432,7 @@ impl TaskOwnerTransfer {
         } = self;
         let TaskOwnerRollbackStorage {
             receive,
+            receive_shell,
             interp: inverse_interp,
             workspace: inverse_workspace,
             materialization,
@@ -6356,6 +6445,7 @@ impl TaskOwnerTransfer {
                 materialization,
                 terminal_cleanup,
                 receive,
+                receive_shell,
             )),
             Err((refusal, interp, receipt, inverse_interp)) => Err((
                 refusal,
@@ -6367,6 +6457,7 @@ impl TaskOwnerTransfer {
                 receipt,
                 TaskOwnerRollbackStorage {
                     receive,
+                    receive_shell,
                     terminal_cleanup,
                     materialization,
                     interp: inverse_interp,

@@ -255,7 +255,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let dist_spawn = task
                     .pending_selected_dist_spawn
                     .take()
-                    .map(dreamvm_process::SelectedDistSpawnTicket::take_outcome);
+                    .map(|boxed| boxed.into_inner().take_outcome());
                 Ok(RunningYieldingSlice::Complete { dist_spawn })
             }
             (

@@ -7883,6 +7883,7 @@ impl Scheduler {
                         slot_timing_on = long_schedule_timing_on;
 
                         if let Some(pending) = task.pending_fiber_relationship.take() {
+                            let (pending, shell) = pending.into_parts();
                             let resume_start = slot_timing_on.then(std::time::Instant::now);
                             match active_kernel.settle_running_selected_fiber_relationship(pending) {
                         crate::process_kernel::RunningResidentFiberRelationshipSettlement::Ready(
@@ -7908,7 +7909,8 @@ impl Scheduler {
                         crate::process_kernel::RunningResidentFiberRelationshipSettlement::Retry(
                             pending,
                         ) => {
-                            task.pending_fiber_relationship = Some(pending);
+                            task.pending_fiber_relationship =
+                                Some(crate::task::ColdTaskBox::from_parts(pending, shell));
                             break (
                                 Err(InterpError::Yielded {
                                     resume_ip: task.interp.ip,

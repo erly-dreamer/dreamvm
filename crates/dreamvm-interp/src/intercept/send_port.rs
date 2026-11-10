@@ -106,13 +106,14 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     Some(cursor) => cursor,
                     None => return Some(Err(SelectedSendFailure::StaleRequest.into())),
                 };
-                self.process.selected_send =
-                    Some(SelectedSendState::Options(SelectedSendOptionsHolder {
+                self.process.selected_send = Some(SelectedSendState::Options(
+                    SelectedSendOptionsOwner::new_boxed(SelectedSendOptionsHolder {
                         resume_ip: self.process.ip,
                         site,
                         cursor,
                         policy: SelectedSendPolicy::default(),
-                    }));
+                    }),
+                ));
                 if function == "send" {
                     self.trace_selected_send_roles(dispatch_site.trace_label());
                 }

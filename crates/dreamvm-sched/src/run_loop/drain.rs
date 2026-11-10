@@ -17311,8 +17311,9 @@ impl Scheduler {
                         task.pending_fiber_relationship.is_none(),
                         "one parked fiber retains at most one relationship transaction"
                     );
-                    task.pending_fiber_relationship =
-                        Some(crate::task::PendingResidentFiberRelationship::Link { target });
+                    task.pending_fiber_relationship = Some(crate::task::ColdTaskBox::new_boxed(
+                        crate::task::PendingResidentFiberRelationship::Link { target },
+                    ));
                 });
                 if installed.is_none() {
                     return true;
@@ -17332,11 +17333,12 @@ impl Scheduler {
                         task.pending_fiber_relationship.is_none(),
                         "one parked fiber retains at most one relationship transaction"
                     );
-                    task.pending_fiber_relationship =
-                        Some(crate::task::PendingResidentFiberRelationship::Unlink {
+                    task.pending_fiber_relationship = Some(crate::task::ColdTaskBox::new_boxed(
+                        crate::task::PendingResidentFiberRelationship::Unlink {
                             target,
                             id: None,
-                        });
+                        },
+                    ));
                 });
                 if installed.is_none() {
                     return true;
@@ -17375,11 +17377,12 @@ impl Scheduler {
                         task.pending_fiber_relationship.is_none(),
                         "one parked fiber retains at most one relationship transaction"
                     );
-                    task.pending_fiber_relationship =
-                        Some(crate::task::PendingResidentFiberRelationship::Monitor {
+                    task.pending_fiber_relationship = Some(crate::task::ColdTaskBox::new_boxed(
+                        crate::task::PendingResidentFiberRelationship::Monitor {
                             target,
                             reference: ref_,
-                        });
+                        },
+                    ));
                 });
                 if installed.is_none() {
                     return true;
@@ -17399,10 +17402,11 @@ impl Scheduler {
                         task.pending_fiber_relationship.is_none(),
                         "one parked fiber retains at most one relationship transaction"
                     );
-                    task.pending_fiber_relationship =
-                        Some(crate::task::PendingResidentFiberRelationship::Demonitor {
+                    task.pending_fiber_relationship = Some(crate::task::ColdTaskBox::new_boxed(
+                        crate::task::PendingResidentFiberRelationship::Demonitor {
                             reference: ref_,
-                        });
+                        },
+                    ));
                 });
                 if installed.is_none() {
                     return true;

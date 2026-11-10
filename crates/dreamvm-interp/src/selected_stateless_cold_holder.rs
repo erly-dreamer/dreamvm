@@ -411,16 +411,20 @@ impl ProcessImpl {
             return Ok(());
         }
         let slot = self.gates.resident_code_mutation_retirement_mut();
-        let present = matches!(&*slot, Some(ResidentCodeMutationRetirement::Stateless(_)))
-            || matches!(&*slot, Some(ResidentCodeMutationRetirement::TraceCleanup(sources)) if sources.stateless.is_some());
+        let present = matches!(
+            slot.as_deref(),
+            Some(ResidentCodeMutationRetirement::Stateless(_))
+        ) || matches!(slot.as_deref(), Some(ResidentCodeMutationRetirement::TraceCleanup(sources)) if sources.stateless.is_some());
         if !present {
             let sources = StatelessRetirement::try_admit_trace_sources()?;
             let mut combined = ResidentTraceRetirement::empty();
             if let Some(previous) = slot.take() {
-                combined.absorb(previous);
+                combined.absorb(previous.into_inner());
             }
             combined.absorb(ResidentCodeMutationRetirement::Stateless(sources));
-            *slot = Some(ResidentCodeMutationRetirement::TraceCleanup(combined));
+            *slot = Some(ResidentCodeMutationRetirementOwner::new_boxed(
+                ResidentCodeMutationRetirement::TraceCleanup(combined),
+            ));
         }
         Ok(())
     }
@@ -441,13 +445,20 @@ impl ProcessImpl {
                 .as_mut()
                 .expect("preadmitted holder retirement")
         } else {
-            match self.gates.resident_code_mutation_retirement_mut().as_mut() {
-                Some(ResidentCodeMutationRetirement::Stateless(sources)) => sources,
-                Some(ResidentCodeMutationRetirement::TraceCleanup(combined)) => combined
-                    .stateless
-                    .as_mut()
-                    .expect("preadmitted stateless retirement"),
-                _ => panic!("preadmitted stateless retirement is missing"),
+            match self
+                .gates
+                .resident_code_mutation_retirement_mut()
+                .as_deref_mut()
+            {
+                Some(retirement) => match retirement {
+                    ResidentCodeMutationRetirement::Stateless(sources) => sources,
+                    ResidentCodeMutationRetirement::TraceCleanup(combined) => combined
+                        .stateless
+                        .as_mut()
+                        .expect("preadmitted stateless retirement"),
+                    _ => panic!("preadmitted stateless retirement is missing"),
+                },
+                None => panic!("preadmitted stateless retirement is missing"),
             }
         };
         &mut sources

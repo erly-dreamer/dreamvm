@@ -260,7 +260,7 @@ impl ProcessImpl {
                     .get()
                     .checked_add(1)
                     .and_then(core::num::NonZeroU64::new);
-                let holder = ResidentOperandCohort {
+                let holder = ResidentOperandOwner::try_new_boxed(ResidentOperandCohort {
                     generation,
                     resume_ip,
                     owner: owner.shared(),
@@ -268,7 +268,8 @@ impl ProcessImpl {
                     destination,
                     values: values.into_boxed_slice(),
                     ready: false,
-                };
+                })
+                .map_err(|_| OperandMaterializationFailure::HolderAllocation)?;
 
                 // A literal move has no resident register source. Once every
                 // fallible request resource above is ready, the old destination
@@ -472,7 +473,7 @@ impl ProcessImpl {
         let generation = self
             .next_resident_select_val_generation
             .ok_or(SelectValMaterializationFailure::GenerationExhausted)?;
-        self.resident_select_val = Some(ResidentSelectValCohort {
+        let holder = ResidentSelectValOwner::try_new_boxed(ResidentSelectValCohort {
             generation,
             resume_ip,
             owner: owner.shared(),
@@ -481,7 +482,9 @@ impl ProcessImpl {
             values: values.into_boxed_slice(),
             literal_source,
             target: None,
-        });
+        })
+        .map_err(|_| SelectValMaterializationFailure::HolderAllocation)?;
+        self.resident_select_val = Some(holder);
         self.next_resident_select_val_generation = generation
             .get()
             .checked_add(1)
@@ -555,11 +558,7 @@ impl ProcessImpl {
         let generation = self
             .next_resident_put_record_generation
             .ok_or(PutRecordMaterializationFailure::GenerationExhausted)?;
-        self.next_resident_put_record_generation = generation
-            .get()
-            .checked_add(1)
-            .and_then(core::num::NonZeroU64::new);
-        self.resident_put_record = Some(ResidentPutRecordCohort {
+        let holder = ResidentPutRecordOwner::try_new_boxed(ResidentPutRecordCohort {
             generation,
             resume_ip: self.ip,
             continuation_ip,
@@ -571,7 +570,13 @@ impl ProcessImpl {
             kind,
             values: existing_inputs.into_boxed_slice(),
             ready: false,
-        });
+        })
+        .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
+        self.next_resident_put_record_generation = generation
+            .get()
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new);
+        self.resident_put_record = Some(holder);
         Err(InterpError::PutRecordMaterializationRequested {
             request: PutRecordMaterializationRequest {
                 generation,
@@ -682,11 +687,7 @@ impl ProcessImpl {
         let generation = self
             .next_resident_module_info_generation
             .ok_or(ModuleInfoMaterializationFailure::GenerationExhausted)?;
-        self.next_resident_module_info_generation = generation
-            .get()
-            .checked_add(1)
-            .and_then(core::num::NonZeroU64::new);
-        self.resident_module_info = Some(ResidentModuleInfoCohort {
+        let holder = ResidentModuleInfoOwner::try_new_boxed(ResidentModuleInfoCohort {
             generation,
             resume_ip,
             site,
@@ -695,7 +696,13 @@ impl ProcessImpl {
             key,
             value: self.nil_word,
             ready: false,
-        });
+        })
+        .map_err(|_| ModuleInfoMaterializationFailure::HolderAllocation)?;
+        self.next_resident_module_info_generation = generation
+            .get()
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new);
+        self.resident_module_info = Some(holder);
         Err(InterpError::ModuleInfoMaterializationRequested {
             request: ModuleInfoMaterializationRequest {
                 generation,

@@ -572,7 +572,7 @@ impl ResidentYieldingTraceChangePurpose {
 
 /// Canonical process-resident owner of one selected yielding continuation and
 /// every value it retains across slices.
-pub(crate) struct ResidentYieldingBif {
+pub(crate) struct ResidentYieldingBifInner {
     pub(crate) encode_fence: Option<dreamvm_gc::ProcessHeapEncodeFence>,
     pub(crate) continuation: Option<Box<dyn dreamvm_error::YieldingBifContinuation>>,
     pub(crate) roots: ResidentYieldingRootSlab,
@@ -591,13 +591,17 @@ pub(crate) struct ResidentYieldingBif {
     pub(crate) _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
-impl ResidentYieldingBif {
+crate::resident_owner_transfer::cold_custody_box! {
+    pub(crate) struct ResidentYieldingBif(pub(crate) ResidentYieldingBifInner);
+}
+
+impl ResidentYieldingBifInner {
     /// Refuse a root that open map-snapshot or semantic-pair work still names.
     ///
     /// Collection resolves those roots by id, so releasing or consuming one
     /// before its owner retires would leave the next root visit with a vacant
     /// slot. Retirement of the owning snapshot releases its root itself.
-    fn ensure_root_unpinned(
+    pub(crate) fn ensure_root_unpinned(
         &self,
         root: dreamvm_error::YieldingRootId,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
@@ -616,7 +620,9 @@ impl ResidentYieldingBif {
             Ok(())
         }
     }
+}
 
+impl ResidentYieldingBif {
     // The caller owns an unchanged seed through every pre-bind refusal or
     // declaration panic. Only bind consumes it, after both root cohorts exist.
     pub(crate) fn prepare_retaining_start(
@@ -626,6 +632,13 @@ impl ResidentYieldingBif {
         origin_bif: Option<(BifRef, ResidentStatelessBifSite)>,
         nil: ProcessWord,
     ) -> Result<Self, dreamvm_error::YieldingResumeFailure> {
+        let mut wrapper_storage = Vec::new();
+        wrapper_storage
+            .try_reserve_exact(1)
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+        if wrapper_storage.capacity() != 1 {
+            return Err(dreamvm_error::YieldingResumeFailure::Allocation);
+        }
         let start = retained
             .as_ref()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
@@ -643,7 +656,7 @@ impl ResidentYieldingBif {
             .take()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
             .bind(&ids, &map_snapshot_ids)?;
-        Ok(Self {
+        wrapper_storage.push(ResidentYieldingBifInner {
             encode_fence: None,
             continuation: Some(continuation),
             roots,
@@ -665,7 +678,13 @@ impl ResidentYieldingBif {
             match_spec_diagnostic_origin: None,
             parked_purpose: None,
             _thread_bound: core::marker::PhantomData,
-        })
+        });
+        Ok(Self(
+            wrapper_storage
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("exact singleton yielding box")),
+        ))
     }
 
     pub(crate) fn root_count(&self) -> usize {
@@ -707,40 +726,41 @@ impl ResidentYieldingBif {
             &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
         ),
     ) {
-        for snapshot in &mut self.map_snapshots.slots {
+        let this = &mut **self;
+        for snapshot in &mut this.map_snapshots.slots {
             snapshot.postcollection_source_category_ordinal = snapshot.map.map(|map| {
-                self.roots
+                this.roots
                     .category_ordinal(map)
                     .expect("active yielding snapshot retains its exact map root")
             });
         }
-        if let Some((left, right, purpose)) = self.semantic_pair.identity {
+        if let Some((left, right, purpose)) = this.semantic_pair.identity {
             if purpose == dreamvm_error::YieldingSemanticPurpose::FlatMapMerge {
                 let maps = [
-                    self.roots.word(left).expect("merge retains its left map"),
-                    self.roots.word(right).expect("merge retains its right map"),
+                    this.roots.word(left).expect("merge retains its left map"),
+                    this.roots.word(right).expect("merge retains its right map"),
                 ];
-                self.semantic_pair
+                this.semantic_pair
                     .semantics
-                    .validate_flat_map_merge_sources(maps, &self.semantic_pair.semantic_roots)
+                    .validate_flat_map_merge_sources(maps, &this.semantic_pair.semantic_roots)
                     .expect("merge sources match their original rooted operation");
             }
-            self.semantic_pair.postcollection_left_category_ordinal = Some(
-                self.roots
+            this.semantic_pair.postcollection_left_category_ordinal = Some(
+                this.roots
                     .category_ordinal(left)
                     .expect("active yielding semantic pair retains its left root"),
             );
-            self.semantic_pair.postcollection_right_category_ordinal = Some(
-                self.roots
+            this.semantic_pair.postcollection_right_category_ordinal = Some(
+                this.roots
                     .category_ordinal(right)
                     .expect("active yielding semantic pair retains its right root"),
             );
         }
-        let wrapper_generation = self.roots.wrapper_generation().get();
-        let base_root_count = self.roots.root_count();
-        self.roots.visit_roots_mut(&mut visit);
+        let wrapper_generation = this.roots.wrapper_generation().get();
+        let base_root_count = this.roots.root_count();
+        this.roots.visit_roots_mut(&mut visit);
         let mut preceding_semantic_roots = 0_usize;
-        for snapshot in &mut self.map_snapshots.slots {
+        for snapshot in &mut this.map_snapshots.slots {
             let Some(_map) = snapshot.map else {
                 assert!(
                     snapshot.postcollection_source_category_ordinal.is_none(),
@@ -769,20 +789,20 @@ impl ResidentYieldingBif {
                 .checked_add(semantic_roots_len)
                 .expect("yielding snapshot semantic root count fits usize");
         }
-        if self.semantic_pair.identity.is_some() {
-            let left_category_ordinal = self
+        if this.semantic_pair.identity.is_some() {
+            let left_category_ordinal = this
                 .semantic_pair
                 .postcollection_left_category_ordinal
                 .expect("active yielding semantic pair retains its left category ordinal");
-            let right_category_ordinal = self
+            let right_category_ordinal = this
                 .semantic_pair
                 .postcollection_right_category_ordinal
                 .expect("active yielding semantic pair retains its right category ordinal");
             let semantic_category_start = base_root_count
                 .checked_add(preceding_semantic_roots)
                 .expect("yielding pair semantic category start fits usize");
-            let semantic_roots_len = self.semantic_pair.semantic_roots.len();
-            for root in &mut self.semantic_pair.semantic_roots {
+            let semantic_roots_len = this.semantic_pair.semantic_roots.len();
+            for root in &mut this.semantic_pair.semantic_roots {
                 visit(root);
             }
             retain_semantic_pair(
@@ -791,27 +811,27 @@ impl ResidentYieldingBif {
                 right_category_ordinal,
                 semantic_category_start,
                 semantic_roots_len,
-                &mut self.semantic_pair.semantics,
+                &mut this.semantic_pair.semantics,
             );
         } else {
-            assert!(self.semantic_pair.semantic_roots.is_empty());
-            assert!(self.semantic_pair.semantic_root_admission.is_none());
-            assert!(self.semantic_pair.semantics.is_clear());
+            assert!(this.semantic_pair.semantic_roots.is_empty());
+            assert!(this.semantic_pair.semantic_root_admission.is_none());
+            assert!(this.semantic_pair.semantics.is_clear());
             assert!(
-                self.semantic_pair
+                this.semantic_pair
                     .postcollection_left_category_ordinal
                     .is_none()
             );
             assert!(
-                self.semantic_pair
+                this.semantic_pair
                     .postcollection_right_category_ordinal
                     .is_none()
             );
         }
-        if let Some(session) = self.portable_hash.session.as_mut() {
+        if let Some(session) = this.portable_hash.session.as_mut() {
             session.visit_roots_mut(visit);
         } else {
-            assert!(self.portable_hash.identity.is_none());
+            assert!(this.portable_hash.identity.is_none());
         }
     }
 
@@ -1720,7 +1740,7 @@ impl ProcessImpl {
         let nil_word = self.nil_word;
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         let fun_word = wrapper.roots.word(root)?;
 
@@ -1789,7 +1809,7 @@ impl ProcessImpl {
         let nil_word = self.nil_word;
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         let word = wrapper.roots.word(root)?;
         let mut output = nil_word;
@@ -2441,7 +2461,10 @@ impl ProcessImpl {
         if !self.resident_yielding_trap_is_unguarded() {
             return Err(Failure::InvalidRoot);
         }
-        let wrapper = self.yielding_bif.as_mut().ok_or(Failure::InvalidRoot)?;
+        let wrapper = self
+            .yielding_bif
+            .as_deref_mut()
+            .ok_or(Failure::InvalidRoot)?;
         if wrapper.continuation.is_none() || wrapper.parked_purpose.is_some() {
             return Err(Failure::InvalidRoot);
         }
@@ -2455,7 +2478,10 @@ impl ProcessImpl {
         &mut self,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         use dreamvm_error::YieldingResumeFailure as Failure;
-        let wrapper = self.yielding_bif.as_mut().ok_or(Failure::InvalidRoot)?;
+        let wrapper = self
+            .yielding_bif
+            .as_deref_mut()
+            .ok_or(Failure::InvalidRoot)?;
         if wrapper.continuation.is_none()
             || !matches!(
                 wrapper.parked_purpose,
@@ -2493,7 +2519,10 @@ impl ProcessImpl {
         {
             return Err(Failure::InvalidRoot);
         }
-        let wrapper = self.yielding_bif.as_mut().ok_or(Failure::InvalidRoot)?;
+        let wrapper = self
+            .yielding_bif
+            .as_deref_mut()
+            .ok_or(Failure::InvalidRoot)?;
         let origin = wrapper.origin.as_ref().ok_or(Failure::InvalidRoot)?;
         let entry = self
             .bif_table
@@ -2517,7 +2546,10 @@ impl ProcessImpl {
         continuation: Box<dyn dreamvm_error::YieldingBifContinuation + Send>,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         use dreamvm_error::YieldingResumeFailure as Failure;
-        let wrapper = self.yielding_bif.as_mut().ok_or(Failure::InvalidRoot)?;
+        let wrapper = self
+            .yielding_bif
+            .as_deref_mut()
+            .ok_or(Failure::InvalidRoot)?;
         if wrapper.continuation.is_some()
             || !matches!(
                 wrapper.parked_purpose,
@@ -2700,7 +2732,7 @@ impl ProcessImpl {
         }
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         for root in roots {
             wrapper.roots.release(*root)?;
@@ -2995,7 +3027,7 @@ impl ProcessImpl {
         let capability = module.lexical_semantic_capability();
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         if wrapper.continuation.is_some() || work_budget == 0 {
             return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
@@ -3070,7 +3102,7 @@ impl ProcessImpl {
         let capability = module.lexical_semantic_capability();
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         if wrapper.continuation.is_some() {
             return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
@@ -3164,7 +3196,7 @@ impl ProcessImpl {
         let capability = module.lexical_semantic_capability();
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         if wrapper.continuation.is_some() || wrapper.semantic_pair.semantic_root_admission.is_some()
         {
@@ -3228,7 +3260,10 @@ impl ProcessImpl {
             .or(self.module.as_deref())
             .ok_or(Failure::Projection)?;
         let capability = module.lexical_semantic_capability();
-        let wrapper = self.yielding_bif.as_mut().ok_or(Failure::InvalidRoot)?;
+        let wrapper = self
+            .yielding_bif
+            .as_deref_mut()
+            .ok_or(Failure::InvalidRoot)?;
         if wrapper.continuation.is_some() || wrapper.semantic_pair.semantic_root_admission.is_some()
         {
             return Err(Failure::InvalidRoot);
@@ -3303,7 +3338,10 @@ impl ProcessImpl {
             .or(self.module.as_deref())
             .ok_or(Failure::Projection)?;
         let capability = module.lexical_semantic_capability();
-        let wrapper = self.yielding_bif.as_mut().ok_or(Failure::InvalidRoot)?;
+        let wrapper = self
+            .yielding_bif
+            .as_deref_mut()
+            .ok_or(Failure::InvalidRoot)?;
         if wrapper.continuation.is_some()
             || wrapper.semantic_pair.identity != Some((map, key, YieldingSemanticPurpose::MapValue))
             || wrapper.semantic_pair.semantic_root_admission.is_some()
@@ -3339,7 +3377,10 @@ impl ProcessImpl {
         values: dreamvm_gc::ProcessBuiltTermCohort,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         use dreamvm_error::YieldingResumeFailure as Failure;
-        let wrapper = self.yielding_bif.as_mut().ok_or(Failure::InvalidRoot)?;
+        let wrapper = self
+            .yielding_bif
+            .as_deref_mut()
+            .ok_or(Failure::InvalidRoot)?;
         if wrapper.continuation.is_some()
             || wrapper.semantic_pair.identity.is_some()
             || target == map
@@ -3367,7 +3408,7 @@ impl ProcessImpl {
     ) -> Result<YieldingSemanticPairRootAdmission, dreamvm_error::YieldingResumeFailure> {
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         let identity @ (left, right, _) = wrapper
             .semantic_pair
@@ -3435,7 +3476,7 @@ impl ProcessImpl {
     ) -> Result<Result<(), Error>, dreamvm_error::YieldingResumeFailure> {
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         if wrapper.continuation.is_some()
             || wrapper.roots.wrapper_generation().get() != admission.generation
@@ -3496,7 +3537,7 @@ impl ProcessImpl {
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         if wrapper.continuation.is_some()
             || wrapper.semantic_pair.identity != Some(admission.identity)
@@ -3535,7 +3576,7 @@ impl ProcessImpl {
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         if wrapper.continuation.is_some()
             || wrapper.semantic_pair.identity != Some(admission.identity)
@@ -3675,7 +3716,7 @@ impl ProcessImpl {
         let nil_word = self.nil_word;
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         let [first_ordinal, second_ordinal] = admission.semantic_ordinals;
         let pair_end = second_ordinal
@@ -3777,7 +3818,7 @@ impl ProcessImpl {
         let nil_word = self.nil_word;
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         let [first_ordinal, second_ordinal] = admission.semantic_ordinals;
         let pair_end = second_ordinal
@@ -3836,7 +3877,7 @@ impl ProcessImpl {
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         let [first_ordinal, second_ordinal] = admission.semantic_ordinals;
         let pair_end = second_ordinal
@@ -3876,7 +3917,7 @@ impl ProcessImpl {
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         let expected_duplicate = wrapper
             .semantic_pair
@@ -3997,7 +4038,7 @@ impl ProcessImpl {
     ) -> Result<ResidentYieldingPortableHashAdvance, dreamvm_error::YieldingResumeFailure> {
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         if wrapper.continuation.is_some()
             || wrapper.portable_hash.semantic_root_admission
@@ -4090,7 +4131,7 @@ impl ProcessImpl {
     ) -> Result<Result<(), Error>, dreamvm_error::YieldingResumeFailure> {
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         let (generation, _, _) = source.resident_parts();
         if wrapper.continuation.is_some()
@@ -4141,7 +4182,7 @@ impl ProcessImpl {
     {
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         let word = wrapper.roots.word(map)?;
         let is_map = scope
@@ -4194,7 +4235,10 @@ impl ProcessImpl {
         member: usize,
     ) -> Result<dreamvm_error::YieldingMapSnapshotId, dreamvm_error::YieldingResumeFailure> {
         use dreamvm_error::YieldingResumeFailure as Failure;
-        let wrapper = self.yielding_bif.as_mut().ok_or(Failure::InvalidRoot)?;
+        let wrapper = self
+            .yielding_bif
+            .as_deref_mut()
+            .ok_or(Failure::InvalidRoot)?;
         wrapper.roots.validate(map)?;
         let snapshot = wrapper.map_snapshots.open(
             map,
@@ -4244,7 +4288,7 @@ impl ProcessImpl {
         let capability = module.lexical_semantic_capability();
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         if wrapper.continuation.is_some() {
             return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
@@ -4338,7 +4382,7 @@ impl ProcessImpl {
     {
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         let snapshot_index = wrapper.map_snapshots.validate(snapshot)?;
         let slot = &mut wrapper.map_snapshots.slots[snapshot_index];
@@ -4388,7 +4432,7 @@ impl ProcessImpl {
     ) -> Result<Result<(), Error>, dreamvm_error::YieldingResumeFailure> {
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         let snapshot_index = wrapper.map_snapshots.validate(admission.snapshot)?;
         let map_source = wrapper.roots.word(admission.map)?;
@@ -4437,7 +4481,7 @@ impl ProcessImpl {
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         let snapshot_index = wrapper.map_snapshots.validate(admission.snapshot)?;
         let slot = &mut wrapper.map_snapshots.slots[snapshot_index];
@@ -4473,7 +4517,7 @@ impl ProcessImpl {
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         let snapshot_index = wrapper.map_snapshots.validate(admission.snapshot)?;
         let slot = &mut wrapper.map_snapshots.slots[snapshot_index];
@@ -4503,7 +4547,7 @@ impl ProcessImpl {
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         let snapshot_index = wrapper.map_snapshots.validate(snapshot)?;
         let slot = &mut wrapper.map_snapshots.slots[snapshot_index];
@@ -4527,7 +4571,7 @@ impl ProcessImpl {
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         let snapshot_index = wrapper.map_snapshots.validate(snapshot)?;
         let slot = &mut wrapper.map_snapshots.slots[snapshot_index];
@@ -4584,7 +4628,7 @@ impl ProcessImpl {
     ) -> Result<dreamvm_error::YieldingRootId, dreamvm_error::YieldingResumeFailure> {
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         let output = wrapper.roots.retain(tuple)?;
         let tuple_word = wrapper.roots.word(tuple)?;
@@ -4610,7 +4654,7 @@ impl ProcessImpl {
     ) -> Result<Option<dreamvm_error::YieldingRootId>, dreamvm_error::YieldingResumeFailure> {
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         let output = wrapper.roots.retain(map)?;
         let map_word = wrapper.roots.word(map)?;
@@ -4652,7 +4696,7 @@ impl ProcessImpl {
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         wrapper.ensure_root_unpinned(root)?;
         wrapper.roots.release(root)
@@ -5365,7 +5409,7 @@ impl ProcessImpl {
     ) -> YieldingMapSnapshotBatchResultPartition<'_> {
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .expect("a prepared batch retains its yielding wrapper");
         let index = wrapper
             .map_snapshots
@@ -5559,7 +5603,7 @@ impl ProcessImpl {
     ) -> YieldingMapSnapshotResultPartition<'_> {
         let wrapper = self
             .yielding_bif
-            .as_mut()
+            .as_deref_mut()
             .expect("a prepared map snapshot retains its resident wrapper");
         let snapshot_index = wrapper
             .map_snapshots

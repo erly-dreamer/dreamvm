@@ -34,29 +34,34 @@ pub(crate) struct DispatchGateParts {
     pub(crate) debugger_x_context: Option<SavedDebuggerXContext>,
     pub(crate) paid_call_source: Option<PaidCallSource>,
     pub(crate) admitted_beam_call_entry: Option<AdmittedBeamCallEntry>,
-    pub(crate) resident_code_mutation_retirement: Option<ResidentCodeMutationRetirement>,
+    pub(crate) resident_code_mutation_retirement: Option<ResidentCodeMutationRetirementOwner>,
     pub(crate) selected_completed_call_trace_entry: Option<SelectedCompletedCallTraceEntry>,
     pub(crate) resident_stateless_bif: Option<ResidentStatelessBifOwner>,
     pub(crate) saved_call_refresh_pending: bool,
 }
 
 #[derive(Default)]
-pub(crate) struct DispatchGates {
-    bits: u32,
-    resident_code_mutation_retirement: Option<ResidentCodeMutationRetirement>,
+struct DispatchGatesCold {
     selected_completed_call_trace_entry: Option<SelectedCompletedCallTraceEntry>,
     admitted_beam_call_entry: Option<AdmittedBeamCallEntry>,
     paid_call_source: Option<PaidCallSource>,
     debugger_x_context: Option<SavedDebuggerXContext>,
-    /// Complete ordered argument and terminal holder for selected stateless
-    /// BIF dispatch.
-    resident_stateless_bif: Option<ResidentStatelessBifOwner>,
+}
+
+#[derive(Default)]
+pub(crate) struct DispatchGates {
+    bits: u32,
     // A self mutation exhausts its original scheduling route at the next
     // call/receive checkpoint, not at an implementation service replay.
     saved_call_refresh_pending: bool,
+    resident_code_mutation_retirement: Option<ResidentCodeMutationRetirementOwner>,
+    /// Complete ordered argument and terminal holder for selected stateless
+    /// BIF dispatch.
+    resident_stateless_bif: Option<ResidentStatelessBifOwner>,
+    cold: Option<Box<[DispatchGatesCold; 1]>>,
 }
 
-macro_rules! gated_option {
+macro_rules! gated_inline_option {
     ($($field:ident: $ty:ty => $bit:expr, $mutable:ident;)*) => {
         impl DispatchGates {
             $(
@@ -77,9 +82,41 @@ macro_rules! gated_option {
     };
 }
 
-gated_option! {
-    resident_code_mutation_retirement: ResidentCodeMutationRetirement => RETIREMENT,
+macro_rules! gated_cold_option {
+    ($($field:ident: $ty:ty => $bit:expr, $mutable:ident;)*) => {
+        impl DispatchGates {
+            $(
+                #[inline]
+                pub(crate) fn $field(&self) -> &Option<$ty> {
+                    match self.cold.as_ref() {
+                        Some(cold) => &cold[0].$field,
+                        None => const { &None },
+                    }
+                }
+
+                /// Exclusive access. The gate is raised before the caller can
+                /// make the option `Some`.
+                #[inline]
+                pub(crate) fn $mutable(&mut self) -> &mut Option<$ty> {
+                    self.bits |= $bit;
+                    &mut self
+                        .cold
+                        .get_or_insert_with(|| Box::new([DispatchGatesCold::default()]))[0]
+                        .$field
+                }
+            )*
+        }
+    };
+}
+
+gated_inline_option! {
+    resident_code_mutation_retirement: ResidentCodeMutationRetirementOwner => RETIREMENT,
         resident_code_mutation_retirement_mut;
+    resident_stateless_bif: ResidentStatelessBifOwner => STATELESS_HOLDER,
+        resident_stateless_bif_mut;
+}
+
+gated_cold_option! {
     selected_completed_call_trace_entry: SelectedCompletedCallTraceEntry => COMPLETED_CALL_TRACE,
         selected_completed_call_trace_entry_mut;
     admitted_beam_call_entry: AdmittedBeamCallEntry => ADMITTED_ENTRY,
@@ -88,18 +125,33 @@ gated_option! {
         paid_call_source_mut;
     debugger_x_context: SavedDebuggerXContext => DEBUGGER,
         debugger_x_context_mut;
-    resident_stateless_bif: ResidentStatelessBifOwner => STATELESS_HOLDER,
-        resident_stateless_bif_mut;
 }
 
 impl DispatchGates {
     pub(crate) fn into_parts(self) -> DispatchGateParts {
+        let (
+            debugger_x_context,
+            paid_call_source,
+            admitted_beam_call_entry,
+            selected_completed_call_trace_entry,
+        ) = match self.cold {
+            Some(cold) => {
+                let [cold] = *cold;
+                (
+                    cold.debugger_x_context,
+                    cold.paid_call_source,
+                    cold.admitted_beam_call_entry,
+                    cold.selected_completed_call_trace_entry,
+                )
+            }
+            None => (None, None, None, None),
+        };
         DispatchGateParts {
-            debugger_x_context: self.debugger_x_context,
-            paid_call_source: self.paid_call_source,
-            admitted_beam_call_entry: self.admitted_beam_call_entry,
+            debugger_x_context,
+            paid_call_source,
+            admitted_beam_call_entry,
             resident_code_mutation_retirement: self.resident_code_mutation_retirement,
-            selected_completed_call_trace_entry: self.selected_completed_call_trace_entry,
+            selected_completed_call_trace_entry,
             resident_stateless_bif: self.resident_stateless_bif,
             saved_call_refresh_pending: self.saved_call_refresh_pending,
         }
@@ -108,15 +160,26 @@ impl DispatchGates {
     /// Reassemble the gated fields. The summary is rebuilt from them, so a
     /// condition that held before a transfer still holds after it.
     pub(crate) fn from_parts(parts: DispatchGateParts) -> Self {
+        let cold = if parts.debugger_x_context.is_some()
+            || parts.paid_call_source.is_some()
+            || parts.admitted_beam_call_entry.is_some()
+            || parts.selected_completed_call_trace_entry.is_some()
+        {
+            Some(Box::new([DispatchGatesCold {
+                debugger_x_context: parts.debugger_x_context,
+                paid_call_source: parts.paid_call_source,
+                admitted_beam_call_entry: parts.admitted_beam_call_entry,
+                selected_completed_call_trace_entry: parts.selected_completed_call_trace_entry,
+            }]))
+        } else {
+            None
+        };
         let mut gates = Self {
             bits: 0,
-            debugger_x_context: parts.debugger_x_context,
-            paid_call_source: parts.paid_call_source,
-            admitted_beam_call_entry: parts.admitted_beam_call_entry,
-            resident_code_mutation_retirement: parts.resident_code_mutation_retirement,
-            selected_completed_call_trace_entry: parts.selected_completed_call_trace_entry,
-            resident_stateless_bif: parts.resident_stateless_bif,
             saved_call_refresh_pending: parts.saved_call_refresh_pending,
+            resident_code_mutation_retirement: parts.resident_code_mutation_retirement,
+            resident_stateless_bif: parts.resident_stateless_bif,
+            cold,
         };
         gates.bits = gates.owned_bits();
         gates
@@ -130,7 +193,9 @@ impl DispatchGates {
     /// Consume the original call receipt without raising an empty obligation.
     #[inline]
     pub(crate) fn clear_paid_call_source(&mut self) {
-        self.paid_call_source = None;
+        if let Some(cold) = self.cold.as_mut() {
+            cold[0].paid_call_source = None;
+        }
         self.bits &= !PAID_CALL_SOURCE;
     }
 
@@ -160,7 +225,7 @@ impl DispatchGates {
     #[inline]
     pub(crate) fn lend_resident_code_mutation_retirement(
         &mut self,
-    ) -> &mut Option<ResidentCodeMutationRetirement> {
+    ) -> &mut Option<ResidentCodeMutationRetirementOwner> {
         &mut self.resident_code_mutation_retirement
     }
 
@@ -175,8 +240,10 @@ impl DispatchGates {
     /// one, so the common case is one bit test.
     #[inline(always)]
     pub(crate) fn expire_debugger_x_context(&mut self) {
-        if self.bits & DEBUGGER != 0 {
-            self.debugger_x_context = None;
+        if self.bits & DEBUGGER != 0
+            && let Some(cold) = self.cold.as_mut()
+        {
+            cold[0].debugger_x_context = None;
         }
     }
 
@@ -211,17 +278,20 @@ impl DispatchGates {
         if self.resident_code_mutation_retirement.is_some() {
             bits |= RETIREMENT;
         }
-        if self.selected_completed_call_trace_entry.is_some() {
-            bits |= COMPLETED_CALL_TRACE;
-        }
-        if self.admitted_beam_call_entry.is_some() {
-            bits |= ADMITTED_ENTRY;
-        }
-        if self.paid_call_source.is_some() {
-            bits |= PAID_CALL_SOURCE;
-        }
-        if self.debugger_x_context.is_some() {
-            bits |= DEBUGGER;
+        if let Some(cold) = self.cold.as_ref() {
+            let cold = &cold[0];
+            if cold.selected_completed_call_trace_entry.is_some() {
+                bits |= COMPLETED_CALL_TRACE;
+            }
+            if cold.admitted_beam_call_entry.is_some() {
+                bits |= ADMITTED_ENTRY;
+            }
+            if cold.paid_call_source.is_some() {
+                bits |= PAID_CALL_SOURCE;
+            }
+            if cold.debugger_x_context.is_some() {
+                bits |= DEBUGGER;
+            }
         }
         if self.resident_stateless_bif.is_some() {
             bits |= STATELESS_HOLDER;
@@ -237,22 +307,27 @@ impl DispatchGates {
     pub(crate) fn assert_detached_root_contracts(&self) {
         let Self {
             bits: _bits,
-            resident_code_mutation_retirement: _retirement,
-            selected_completed_call_trace_entry: _completed,
-            admitted_beam_call_entry,
-            paid_call_source,
-            debugger_x_context,
-            resident_stateless_bif: _stateless,
             saved_call_refresh_pending: _pending,
+            resident_code_mutation_retirement: _retirement,
+            resident_stateless_bif: _stateless,
+            cold,
         } = self;
-        if let Some(entry) = admitted_beam_call_entry {
-            entry.assert_detached_root_contract();
-        }
-        if let Some(source) = paid_call_source {
-            source.assert_detached_root_contract();
-        }
-        if let Some(context) = debugger_x_context {
-            context.assert_detached_root_contract();
+        if let Some(cold) = cold.as_ref() {
+            let DispatchGatesCold {
+                selected_completed_call_trace_entry: _completed,
+                admitted_beam_call_entry,
+                paid_call_source,
+                debugger_x_context,
+            } = &cold[0];
+            if let Some(entry) = admitted_beam_call_entry {
+                entry.assert_detached_root_contract();
+            }
+            if let Some(source) = paid_call_source {
+                source.assert_detached_root_contract();
+            }
+            if let Some(context) = debugger_x_context {
+                context.assert_detached_root_contract();
+            }
         }
     }
 }

@@ -129,6 +129,10 @@ pub(crate) struct ResidentModuleInfoCohort {
     pub(crate) ready: bool,
 }
 
+crate::resident_owner_transfer::cold_plain_box! {
+    pub(crate) struct ResidentModuleInfoOwner(pub(crate) ResidentModuleInfoCohort);
+}
+
 /// Allocation-free postcommit coordinate for a module-info result.
 #[doc(hidden)]
 #[must_use = "a prepared module-info target must publish after commit"]
@@ -749,7 +753,7 @@ impl ProcessImpl {
     ) -> ResidentModuleInfoResultPartition<'_> {
         let holder = self
             .resident_module_info
-            .as_mut()
+            .as_deref_mut()
             .expect("a prepared module-info target retains its holder");
         assert_eq!(holder.generation, target.generation);
         assert!(!holder.ready);

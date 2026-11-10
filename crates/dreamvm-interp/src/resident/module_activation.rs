@@ -15,13 +15,15 @@ impl ProcessImpl {
             self.pending_module_activation_retry.is_none(),
             "one process owns at most one module-activation retry"
         );
-        self.pending_module_activation_retry = Some(PendingModuleActivationRetry {
-            retry: Some(ModuleMutationRetryObservation::Activation(retry)),
-            operation,
-            module,
-            instruction_ip: self.ip,
-            original_x0: self.x_regs.first().cloned(),
-        });
+        self.pending_module_activation_retry = Some(PendingModuleActivationRetryOwner::new_boxed(
+            PendingModuleActivationRetry {
+                retry: Some(ModuleMutationRetryObservation::Activation(retry)),
+                operation,
+                module,
+                instruction_ip: self.ip,
+                original_x0: self.x_regs.first().cloned(),
+            },
+        ));
     }
 
     pub(crate) fn park_code_permission_retry(
@@ -31,13 +33,15 @@ impl ProcessImpl {
         module: Atom,
     ) {
         assert!(self.pending_module_activation_retry.is_none());
-        self.pending_module_activation_retry = Some(PendingModuleActivationRetry {
-            retry: Some(ModuleMutationRetryObservation::Permission(retry)),
-            operation,
-            module,
-            instruction_ip: self.ip,
-            original_x0: self.x_regs.first().cloned(),
-        });
+        self.pending_module_activation_retry = Some(PendingModuleActivationRetryOwner::new_boxed(
+            PendingModuleActivationRetry {
+                retry: Some(ModuleMutationRetryObservation::Permission(retry)),
+                operation,
+                module,
+                instruction_ip: self.ip,
+                original_x0: self.x_regs.first().cloned(),
+            },
+        ));
     }
 
     /// Move the exact reservation observation into the scheduler trap slot.
@@ -153,7 +157,7 @@ impl ProcessImpl {
     #[doc(hidden)]
     pub fn pending_module_activation_retry_root_count(&self) -> usize {
         self.pending_module_activation_retry
-            .as_ref()
+            .as_deref()
             .map_or(0, PendingModuleActivationRetry::root_count)
     }
 

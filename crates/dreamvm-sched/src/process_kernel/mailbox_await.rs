@@ -822,15 +822,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let mut trace_delivery = None;
         let mut publication_incident = None;
         if let Some(trace) = pending_trace {
+            let (trace, shell) = trace.into_parts();
             let (tracer, recipe) = trace.into_parts();
             match self.context.state.prepare_resident_delivery_route(&tracer) {
                 Ok(Some(route)) => match route.prepare_seq_trace_receive(recipe) {
                     Ok(delivery) => trace_delivery = Some(delivery),
                     Err(failure) => {
                         task.pending_mailbox_await_trace =
-                            Some(crate::task::PendingResidentReceiveTrace::new(
-                                tracer,
-                                failure.into_recipe(),
+                            Some(crate::task::ColdTaskBox::from_parts(
+                                crate::task::PendingResidentReceiveTrace::new(
+                                    tracer,
+                                    failure.into_recipe(),
+                                ),
+                                shell,
                             ));
                         return Err(Rejection::Retry(request));
                     }
@@ -841,9 +845,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .retire_with_incident();
                 }
                 Err(()) => {
-                    task.pending_mailbox_await_trace = Some(
+                    task.pending_mailbox_await_trace = Some(crate::task::ColdTaskBox::from_parts(
                         crate::task::PendingResidentReceiveTrace::new(tracer, recipe),
-                    );
+                        shell,
+                    ));
                     return Err(Rejection::Retry(request));
                 }
             }
@@ -1047,7 +1052,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             token,
                         )
                         .map(|(tracer, recipe)| {
-                            crate::task::PendingResidentReceiveTrace::new(tracer, recipe)
+                            crate::task::ColdTaskBox::new_boxed(
+                                crate::task::PendingResidentReceiveTrace::new(tracer, recipe),
+                            )
                         });
                 }
                 Ok(None) => {}
@@ -1134,18 +1141,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     SelectedMailboxAwaitDrive::Installed
                 } else {
                     SelectedMailboxAwaitDrive::Fatal {
-                        incident: task.pending_mailbox_await_trace.take().and_then(
-                            crate::task::PendingResidentReceiveTrace::retire_with_incident,
-                        ),
+                        incident: task
+                            .pending_mailbox_await_trace
+                            .take()
+                            .and_then(|boxed| boxed.into_inner().retire_with_incident()),
                     }
                 }
             }
             Ok(disposition) => {
                 let Some(request) = disposition.into_retry() else {
                     return SelectedMailboxAwaitDrive::Fatal {
-                        incident: task.pending_mailbox_await_trace.take().and_then(
-                            crate::task::PendingResidentReceiveTrace::retire_with_incident,
-                        ),
+                        incident: task
+                            .pending_mailbox_await_trace
+                            .take()
+                            .and_then(|boxed| boxed.into_inner().retire_with_incident()),
                     };
                 };
                 match self
@@ -1156,9 +1165,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Err(request) => {
                         drop(request);
                         SelectedMailboxAwaitDrive::Fatal {
-                            incident: task.pending_mailbox_await_trace.take().and_then(
-                                crate::task::PendingResidentReceiveTrace::retire_with_incident,
-                            ),
+                            incident: task
+                                .pending_mailbox_await_trace
+                                .take()
+                                .and_then(|boxed| boxed.into_inner().retire_with_incident()),
                         }
                     }
                 }
@@ -1174,7 +1184,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     incident: task
                         .pending_mailbox_await_trace
                         .take()
-                        .and_then(crate::task::PendingResidentReceiveTrace::retire_with_incident),
+                        .and_then(|boxed| boxed.into_inner().retire_with_incident()),
                 }
             }
         }

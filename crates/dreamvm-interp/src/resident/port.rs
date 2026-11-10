@@ -391,10 +391,18 @@ impl Drop for ResidentPortSourceHolder {
     }
 }
 
+crate::resident_owner_transfer::cold_custody_box! {
+    pub(crate) struct ResidentPortSourceOwner(pub(crate) ResidentPortSourceHolder);
+}
+
 pub(crate) struct ResidentCompletedReturnHolder {
     pub(crate) root: ProcessWord,
     pub(crate) detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession>,
     pub(crate) source: Option<dreamvm_term::OwnedTerm>,
+}
+
+crate::resident_owner_transfer::cold_custody_box! {
+    pub(crate) struct ResidentCompletedReturnOwner(pub(crate) ResidentCompletedReturnHolder);
 }
 
 /// One decoded selected port call plus its exact lexical continuation.
@@ -416,6 +424,10 @@ pub struct ResidentPortSettlementRequest {
     pub(crate) callee: (erly_symbols::Atom, erly_symbols::Atom),
     pub(crate) recipe: Box<Option<ResidentPortCallRecipe>>,
     pub(crate) _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+crate::resident_owner_transfer::cold_custody_box! {
+    pub(crate) struct ParkedPortRequestOwner(pub(crate) ResidentPortSettlementRequest);
 }
 
 /// One request-qualified port argument held across complete-root admission.
@@ -660,7 +672,7 @@ impl ProcessImpl {
         if self.parked_port_request.is_some() {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
-        self.parked_port_request = Some(request);
+        self.parked_port_request = Some(ParkedPortRequestOwner::new_boxed(request));
         Ok(())
     }
 
@@ -700,12 +712,14 @@ impl ProcessImpl {
             Ok(detach) => detach,
             Err(failure) => return Ok(Err(failure)),
         };
-        self.resident_port_source = Some(ResidentPortSourceHolder {
-            resume_ip: request.resume_ip,
-            argument,
-            detach: Some(ResidentPortSourceStage::Detaching(detach)),
-            source: None,
-        });
+        self.resident_port_source = Some(ResidentPortSourceOwner::new_boxed(
+            ResidentPortSourceHolder {
+                resume_ip: request.resume_ip,
+                argument,
+                detach: Some(ResidentPortSourceStage::Detaching(detach)),
+                source: None,
+            },
+        ));
         Ok(Ok(()))
     }
 
@@ -805,12 +819,14 @@ impl ProcessImpl {
         let literal_area_admissions = result.take_literal_area_admission_custody();
         let mut root = self.nil_word;
         result.publish_into(&mut root);
-        self.resident_port_source = Some(ResidentPortSourceHolder {
-            resume_ip: request.resume_ip,
-            argument: usize::MAX,
-            detach: Some(ResidentPortSourceStage::PreparedOpenResult(root)),
-            source: None,
-        });
+        self.resident_port_source = Some(ResidentPortSourceOwner::new_boxed(
+            ResidentPortSourceHolder {
+                resume_ip: request.resume_ip,
+                argument: usize::MAX,
+                detach: Some(ResidentPortSourceStage::PreparedOpenResult(root)),
+                source: None,
+            },
+        ));
         drop(literal_area_admissions);
         Ok(())
     }

@@ -177,13 +177,18 @@ pub struct NativeIntegerParent {
 /// Sole process-owned execution-word bank for one current integer invocation.
 /// A sealed native exit qualifies its live masks before GC may visit the bank.
 #[doc(hidden)]
-pub struct NativeIntegerBank {
+pub struct NativeIntegerBankInner {
     pub x: [ExecutionWord; INTEGER_RUNNING_X_WORDS],
     pub y: [ExecutionWord; INTEGER_CURRENT_Y_WORDS],
     pub parents: Vec<dreamvm_native_statepoint::NativeIntegerParentWord>,
     pub(super) live_x: u8,
     pub(super) live_y: u8,
     pub(super) frozen: bool,
+}
+
+crate::resident_owner_transfer::cold_plain_box! {
+    #[doc(hidden)]
+    pub struct NativeIntegerBank(pub(crate) NativeIntegerBankInner);
 }
 
 impl NativeIntegerBank {
@@ -201,7 +206,7 @@ impl NativeIntegerBank {
                 return_coordinate: 0,
             },
         );
-        Some(Self {
+        Self::try_new_boxed(NativeIntegerBankInner {
             x: [nil; INTEGER_RUNNING_X_WORDS],
             y: [non_value; INTEGER_CURRENT_Y_WORDS],
             parents,
@@ -209,6 +214,7 @@ impl NativeIntegerBank {
             live_y: 0,
             frozen: false,
         })
+        .ok()
     }
 }
 
@@ -1263,7 +1269,7 @@ impl ProcessImpl {
         if let Some(attachment) = attachment.as_mut() {
             let continuation_live_y = attachment.continuation_live_y;
             let successor = attachment.successor;
-            if let Some(bank) = attachment.bank.as_mut() {
+            if let Some(bank) = attachment.bank.as_deref_mut() {
                 assert!(!tail, "retained external caller is non-tail");
                 bank.live_y = continuation_live_y;
                 for (index, word) in bank.y.iter_mut().enumerate() {

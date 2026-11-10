@@ -693,11 +693,13 @@ impl ProcessImpl {
     #[doc(hidden)]
     pub fn retain_completed_return(&mut self, root: ProcessWord) {
         assert!(self.completed_return.is_none());
-        self.completed_return = Some(ResidentCompletedReturnHolder {
-            root,
-            detach: None,
-            source: None,
-        });
+        self.completed_return = Some(ResidentCompletedReturnOwner::new_boxed(
+            ResidentCompletedReturnHolder {
+                root,
+                detach: None,
+                source: None,
+            },
+        ));
     }
 
     #[doc(hidden)]
@@ -1724,11 +1726,13 @@ impl ProcessImpl {
         {
             return Err((ResidentStatelessBifFailure::StaleRequest, call));
         }
-        self.parked_direct_process_bif_trap = Some(ParkedResidentProcessBifTrap {
-            call,
-            stage: ParkedResidentProcessBifTrapStage::Awaiting,
-            fallback: None,
-        });
+        self.parked_direct_process_bif_trap = Some(ParkedResidentProcessBifTrap::new_boxed(
+            ParkedResidentProcessBifTrapInner {
+                call,
+                stage: ParkedResidentProcessBifTrapStage::Awaiting,
+                fallback: None,
+            },
+        ));
         Ok(())
     }
 

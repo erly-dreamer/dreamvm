@@ -139,7 +139,9 @@ impl ProcessImpl {
         holder
             .roots
             .try_reserve_exact(required)
-            .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Allocation)
+            .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Allocation)?;
+        holder.semantics.ensure_allocated()?;
+        Ok(())
     }
 
     fn promote_fresh_resident_lexical_pair(
@@ -199,6 +201,7 @@ impl ProcessImpl {
                 .roots
                 .try_reserve_exact(required)
                 .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Allocation)?;
+            holder.semantics.ensure_allocated()?;
             let left_role = left.map(|word| {
                 let role = holder.roots.len();
                 holder.roots.push(word);
@@ -255,6 +258,7 @@ impl ProcessImpl {
                 .roots
                 .try_reserve_exact(1)
                 .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Allocation)?;
+            holder.semantics.ensure_allocated()?;
             holder.roots.push(root);
             holder.identity = Some(ResidentLexicalSemanticIdentity::Hash {
                 resume_ip,
@@ -386,6 +390,7 @@ impl ProcessImpl {
         }
         holder
             .semantics
+            .allocated_mut()
             .bind_resident_semantic_root(&admission.need, admission.target_role)
             .map_err(map_map_update_semantic_plan_rejection_to_lexical)?;
         holder.semantic_root_admission = None;
@@ -919,7 +924,7 @@ pub(crate) fn shared_selected_semantic_pair(
                     advance_rooted_lexical_semantic_operands(
                         loan,
                         lease,
-                        &mut holder.semantics,
+                        holder.semantics.allocated_mut(),
                         roots,
                         ip,
                         &capability,
@@ -1108,6 +1113,7 @@ pub(crate) fn shared_selected_semantic_pair(
                     process
                         .resident_lexical_semantic
                         .semantics
+                        .allocated_mut()
                         .try_reserve_pending_pair_capacity(),
                     ip,
                 ) {
@@ -1137,6 +1143,7 @@ pub(crate) fn shared_selected_semantic_pair(
                     process
                         .resident_lexical_semantic
                         .semantics
+                        .allocated_mut()
                         .try_reserve_pending_resident_identity_capacity(),
                     ip,
                 ) {
@@ -1166,6 +1173,7 @@ pub(crate) fn shared_selected_semantic_pair(
                     process
                         .resident_lexical_semantic
                         .semantics
+                        .allocated_mut()
                         .try_reserve_pending_map_schedule_capacity(),
                     ip,
                 ) {
@@ -1679,6 +1687,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         process
                             .resident_lexical_semantic
                             .semantics
+                            .allocated_mut()
                             .try_reserve_pending_hash_capacity(),
                         ip,
                     ) {
@@ -1708,6 +1717,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         process
                             .resident_lexical_semantic
                             .semantics
+                            .allocated_mut()
                             .try_reserve_pending_resident_identity_capacity(),
                         ip,
                     ) {
@@ -1737,6 +1747,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         process
                             .resident_lexical_semantic
                             .semantics
+                            .allocated_mut()
                             .try_reserve_pending_map_schedule_capacity(),
                         ip,
                     ) {
@@ -2382,7 +2393,7 @@ pub(crate) fn start_or_resume_rooted_lexical_semantic_hash(
         generation,
         root_role,
         PreparedMapUpdateResidentRootSet::new(base_roots, semantic_roots),
-        &mut holder.semantics,
+        holder.semantics.allocated_mut(),
         capability,
         work_budget,
     )

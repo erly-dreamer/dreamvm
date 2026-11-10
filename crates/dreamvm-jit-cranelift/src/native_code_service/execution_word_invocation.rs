@@ -2004,6 +2004,7 @@ fn execute(
         |bank: &mut dreamvm_interp::NativeIntegerBank,
          reader: dreamvm_interp::NativeLocalCallReader<'_, '_, '_>,
          _child_bank: Option<&mut dreamvm_interp::NativeIntegerBank>| {
+            let bank = &mut **bank;
             let active = u32::try_from(parent_count).map_err(|_| ())?;
             let capacity = u32::try_from(capacity).map_err(|_| ())?;
             if active > capacity || bank.parents.len() != capacity as usize {
@@ -2020,6 +2021,7 @@ fn execute(
             // First entry and every physical resume still verify the full bank.
             let mut child_configuration = match (machine_run.as_mut(), _child_bank) {
                 (Some((child, receipt)), Some(bank)) => {
+                    let bank = &mut **bank;
                     let Continuation {
                         request,
                         binding,
