@@ -8,6 +8,74 @@
 
 use super::*;
 
+/// Immutable byte input independent of a resident heap loan.
+///
+/// Inline binaries keep their bytes in fixed storage. Larger binaries retain
+/// the exact backing owner and byte window without copying the payload.
+/// This input grants no term projection or heap mutation authority.
+#[doc(hidden)]
+pub struct RegionSetBinaryInput {
+    backing: BinaryInputBacking,
+}
+
+enum BinaryInputBacking {
+    Inline {
+        bytes: [u8; 64],
+        len: usize,
+    },
+    Leased {
+        owner: BinaryOwnerLease,
+        start: usize,
+        end: usize,
+    },
+}
+
+impl RegionSetBinaryInput {
+    pub(super) fn inline(bytes: [u8; 64], len: usize) -> Self {
+        debug_assert!(len <= bytes.len());
+        Self {
+            backing: BinaryInputBacking::Inline { bytes, len },
+        }
+    }
+
+    pub(super) fn leased(
+        owner: &BinaryOwnerLease,
+        bit_start: u64,
+        bit_len: u64,
+        maximum_bytes: usize,
+    ) -> Result<Option<Self>, RegionSetTermProjectionRejection> {
+        if !bit_start.is_multiple_of(8) || !bit_len.is_multiple_of(8) {
+            return Ok(None);
+        }
+        let malformed = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
+        let len = usize::try_from(bit_len / 8).map_err(|_| malformed())?;
+        if len > maximum_bytes {
+            return Ok(None);
+        }
+        let start = usize::try_from(bit_start / 8).map_err(|_| malformed())?;
+        let end = start.checked_add(len).ok_or_else(malformed)?;
+        owner
+            .accessible_bytes()
+            .get(start..end)
+            .ok_or_else(malformed)?;
+        let owner = owner.clone_pinned_exact().map_err(|_| malformed())?;
+        Ok(Some(Self {
+            backing: BinaryInputBacking::Leased { owner, start, end },
+        }))
+    }
+
+    /// Lend the retained exact byte extent without a resident source borrow.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        match &self.backing {
+            BinaryInputBacking::Inline { bytes, len } => &bytes[..*len],
+            BinaryInputBacking::Leased { owner, start, end } => {
+                &owner.accessible_bytes()[*start..*end]
+            }
+        }
+    }
+}
+
 impl RetainedBinaryRange {
     /// Retain an already qualified immutable binary source and its exact window.
     ///

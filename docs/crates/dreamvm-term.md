@@ -454,6 +454,13 @@ offsets across Fragment detachment. Retained literal-area binaries use the same
 exact source window and remain ordinary binaries without a match cursor;
 portable host range projection normalizes unaligned bytes separately.
 
+`RegionSetBinaryInput` retains aligned byte input without a resident source
+borrow. Inline input uses fixed storage; a leased window pins its exact
+original backing and byte extent. Literal Area input follows the same checked
+projection. The caller supplies its byte envelope; unaligned and unsupported
+sources keep their original projection path. The carrier grants no heap or
+term authority and remains readable after collection or source retirement.
+
 Writable binaries have one descriptor-owned writer epoch. Append prepares
 copy-on-write whenever backing is shared, even if capacity fits. A projected
 slice retains the pinned immutable backing charge and cannot continue the

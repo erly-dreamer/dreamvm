@@ -148,7 +148,7 @@ pub use execution_word::{
     PreparedResidentMapSnapshotOrder, PreparedResidentMapSnapshotProgress,
     PreparedResidentScalarSnapshotBatch, PreparedTermBuild, PreparedTermBuildCohortPlan,
     PreparedTermBuildPlan, PreparedTermBuildPlanTransfer, PreparedTermBuildTransfer,
-    RegionRootLocus, RegionRootScanIdentity, RegionRootValidationRejection,
+    RegionRootLocus, RegionRootScanIdentity, RegionRootValidationRejection, RegionSetBinaryInput,
     RegionSetBinarySizeInteger, RegionSetBoundedMapProjection, RegionSetCollectionCommit,
     RegionSetCollectionExcludedReachability, RegionSetCollectionKind,
     RegionSetCollectionMarkedFacts, RegionSetCollectionRejection, RegionSetCollectionRootRange,

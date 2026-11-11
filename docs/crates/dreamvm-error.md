@@ -81,6 +81,11 @@ resident holder and detached cohort.
 
 ## Suspended native work
 
+The yielding byte-input projection returns immutable byte custody independent
+of its resident root and scope. A destination may decline unsupported sources;
+the continuation keeps its original root for the existing copying path. The
+carrier supplies no term projection or heap authority.
+
 The yielding ETF decode options retain explicit caller size and depth bounds
 as scalar metadata. Their defaults impose no policy ceiling; the decoder
 retains its checked wire lengths, storage refusal and per-resume work limits.

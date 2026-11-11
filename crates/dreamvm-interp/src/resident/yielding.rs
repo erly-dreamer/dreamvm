@@ -1293,6 +1293,29 @@ impl ProcessImpl {
             .binary_len(scope, root)
     }
 
+    /// Retain immutable aligned bytes without keeping a process-heap loan.
+    /// # Errors
+    /// Rejects invalid root identity or malformed binary storage.
+    #[doc(hidden)]
+    pub fn retain_resident_yielding_binary_input(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        root: dreamvm_error::YieldingRootId,
+        maximum_bytes: usize,
+    ) -> Result<Option<dreamvm_term::RegionSetBinaryInput>, dreamvm_error::YieldingResumeFailure>
+    {
+        let word = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .word(root)?;
+        scope
+            .with_term_ref(word, |term| term.retain_binary_input(maximum_bytes))
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
     /// Reproject a retained binary root into one exact source-relative part.
     ///
     /// The source keeps its typed backing lease until the scheduler's complete

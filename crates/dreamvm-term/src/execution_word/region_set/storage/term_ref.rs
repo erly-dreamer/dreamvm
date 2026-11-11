@@ -4651,6 +4651,124 @@ impl<'owner> RegionSetTermRef<'owner> {
         })
     }
 
+    /// Retain aligned byte input without keeping a resident storage borrow.
+    ///
+    /// Non-binaries, unaligned windows and inputs above `maximum_bytes`
+    /// return `None`. Inline payloads use fixed storage; leased payloads
+    /// clone only the original backing owner.
+    ///
+    /// # Errors
+    /// Rejects malformed storage or a backing owner that cannot be pinned.
+    #[doc(hidden)]
+    pub fn retain_binary_input(
+        &self,
+        maximum_bytes: usize,
+    ) -> Result<Option<RegionSetBinaryInput>, RegionSetTermProjectionRejection> {
+        let malformed = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
+        self.with_published_source(
+            |source| match self.word.decode().map_err(|_| malformed())? {
+                DecodedExecutionWord::Direct(reference)
+                    if reference.kind() == DirectKind::Boxed =>
+                {
+                    let (space, start, _) = source
+                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| malformed())?;
+                    let ObjectStorageControl::Header(header) = source
+                        .word(space, start)
+                        .map_err(|_| malformed())?
+                        .decode_control()
+                        .map_err(|_| malformed())?
+                    else {
+                        return Err(malformed());
+                    };
+                    if header.kind() != ObjectKind::Binary {
+                        return Ok(None);
+                    }
+                    let (window, lease) = source
+                        .validate_binary_window_with_lease(space, start, header)
+                        .map_err(|_| malformed())?;
+                    if !window.bit_len.is_multiple_of(8) {
+                        return Ok(None);
+                    }
+                    let len = usize::try_from(window.bit_len / 8).map_err(|_| malformed())?;
+                    if len > maximum_bytes {
+                        return Ok(None);
+                    }
+                    if let Some(lease) = lease {
+                        return RegionSetBinaryInput::leased(
+                            &lease.owner,
+                            window.bit_start.ok_or_else(malformed)?,
+                            window.bit_len,
+                            maximum_bytes,
+                        );
+                    }
+                    if len > 64 || window.bit_start.is_some() || window.lease.is_some() {
+                        return Err(malformed());
+                    }
+                    let mut bytes = [0; 64];
+                    for (index, byte) in bytes[..len].iter_mut().enumerate() {
+                        let bits = source
+                            .word(space, start + 3 + index / 8)
+                            .map_err(|_| malformed())?
+                            .raw();
+                        *byte = (bits >> (56 - index % 8 * 8)) as u8;
+                    }
+                    Ok(Some(RegionSetBinaryInput::inline(bytes, len)))
+                }
+                DecodedExecutionWord::External(reference) => {
+                    source
+                        .validate_external(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| malformed())?;
+                    let Some(view) =
+                        literal_area_object_view(self.owner, source, reference, reference.kind())?
+                    else {
+                        return Ok(None);
+                    };
+                    if view.shape() != FragmentObjectShape::Binary {
+                        return Ok(None);
+                    }
+                    let root = view
+                        .area()
+                        .select_internal_root(view.root())
+                        .ok_or_else(malformed)?;
+                    let projection = root
+                        .joined_binary_projection(view.root())
+                        .map_err(|_| malformed())?;
+                    let (kind, bit_len) = validate_fragment_binary_projection(&projection)
+                        .map_err(|_| malformed())?;
+                    if kind != ObjectKind::Binary || !bit_len.is_multiple_of(8) {
+                        return Ok(None);
+                    }
+                    let len = usize::try_from(bit_len / 8).map_err(|_| malformed())?;
+                    if len > maximum_bytes {
+                        return Ok(None);
+                    }
+                    match projection {
+                        JoinedFragmentBinaryProjection::Leased {
+                            owner, bit_start, ..
+                        } => RegionSetBinaryInput::leased(owner, bit_start, bit_len, maximum_bytes),
+                        JoinedFragmentBinaryProjection::Inline { data, .. } => {
+                            if len > 64 {
+                                return Err(malformed());
+                            }
+                            let mut bytes = [0; 64];
+                            for (index, byte) in bytes[..len].iter_mut().enumerate() {
+                                let bits = data
+                                    .get(index / 8)
+                                    .ok_or_else(malformed)?
+                                    .scalar_payload_bits();
+                                *byte = (bits >> (56 - index % 8 * 8)) as u8;
+                            }
+                            Ok(Some(RegionSetBinaryInput::inline(bytes, len)))
+                        }
+                    }
+                }
+                DecodedExecutionWord::NonValue => Err(malformed()),
+                _ => Ok(None),
+            },
+        )
+    }
+
     /// Copy one whole-byte resident binary into host-owned bytes.
     ///
     /// Partial bitstrings and non-binary values return `Ok(None)`.

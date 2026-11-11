@@ -1147,6 +1147,17 @@ pub trait YieldingResumeDestination {
     /// Return the exact byte length of a whole-byte resident binary view.
     fn binary_len(&mut self, root: YieldingRootId) -> Result<Option<usize>, YieldingResumeFailure>;
 
+    /// Retain immutable aligned bytes independent of the current heap loan.
+    /// Unsupported representations leave the original source unchanged.
+    fn retain_binary_input(
+        &mut self,
+        root: YieldingRootId,
+        maximum_bytes: usize,
+    ) -> Result<Option<dreamvm_term::RegionSetBinaryInput>, YieldingResumeFailure> {
+        let _ = (root, maximum_bytes);
+        Ok(None)
+    }
+
     /// Atomically prepend one source-relative binary range to a retained list.
     ///
     /// The destination reprojects `subject` from its current resident root,
@@ -2204,6 +2215,19 @@ impl<'resume> YieldingResumeContext<'resume> {
     ) -> Result<Option<usize>, YieldingResumeFailure> {
         self.require_active()?;
         self.destination.binary_len(root)
+    }
+
+    /// Retain byte input without a resident borrow or a payload-sized copy.
+    ///
+    /// # Errors
+    /// Rejects a terminal context, invalid root or malformed backing.
+    pub fn retain_binary_input(
+        &mut self,
+        root: YieldingRootId,
+        maximum_bytes: usize,
+    ) -> Result<Option<dreamvm_term::RegionSetBinaryInput>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.retain_binary_input(root, maximum_bytes)
     }
 
     /// Prepend one exact subject range to a private retained list root.

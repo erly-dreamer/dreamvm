@@ -3,11 +3,106 @@
 use super::*;
 
 #[test]
+fn retained_binary_input_survives_collection_and_source_close() {
+    let domain = Domain::new();
+    for len in [0_usize, 2, 64, 65, 1024] {
+        let expected = (0..len).map(|index| index as u8).collect::<Vec<_>>();
+        let mut young = FreshDirectInput::empty();
+        young.capacity = 256;
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                descriptor_capacity: 8,
+            },
+        )
+        .unwrap();
+        let mut state = RegionSetSegmentState::default();
+        let root = {
+            let mut segment = owner.open_segment(&mut state);
+            build_young(&mut segment, |cursor| cursor.alloc_heap_binary(&expected))
+                .unwrap()
+                .unwrap()
+        };
+        let input = owner
+            .with_owner_term_ref(root, |term| {
+                assert!(term.retain_binary_input(len.saturating_sub(1))?.is_none() || len == 0);
+                let input = term.retain_binary_input(1024)?.unwrap();
+                if len > 64 {
+                    assert_eq!(
+                        input.as_bytes().as_ptr(),
+                        term.with_binary_bytes(|bytes| bytes.as_ptr())?.unwrap(),
+                        "leased input retains the original allocation without copying"
+                    );
+                }
+                Ok::<_, RegionSetTermProjectionRejection>(input)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(input.as_bytes(), expected);
+        owner
+            .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut [])
+            .unwrap();
+        owner.close();
+        assert_eq!(
+            input.as_bytes(),
+            expected,
+            "retained bytes outlive the original heap"
+        );
+    }
+}
+
+#[test]
+fn retained_binary_input_declines_unaligned_window_without_normalization() {
+    let domain = Domain::new();
+    let mut young = FreshDirectInput::empty();
+    append_direct_object(
+        &mut young,
+        leased_binary_words(
+            ObjectKind::Binary,
+            3,
+            1024,
+            1,
+            DescriptorSlotGeneration::INITIAL,
+        ),
+    );
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young,
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([Some(binary_lease(
+                BinaryLeaseGeneration::Young,
+                Arc::from(vec![0x5a; 256]),
+            ))]),
+            descriptor_capacity: 1,
+        },
+    )
+    .unwrap();
+    let root = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    let before = owner_projection_state(&owner);
+    assert!(
+        owner
+            .with_owner_term_ref(root, |term| term.retain_binary_input(1024))
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(owner_projection_state(&owner), before);
+    owner.close();
+}
+
+#[test]
 fn literal_area_aligned_byte_copy_rejects_partial_byte_extents() {
     let domain = Domain::new();
     let cases = [
         (EtfTerm::Binary(Vec::new()), Some(Vec::new())),
         (EtfTerm::Binary(vec![0xa5, 0x12]), Some(vec![0xa5, 0x12])),
+        (EtfTerm::Binary(vec![0x69; 128]), Some(vec![0x69; 128])),
         (
             EtfTerm::BitBinary(erly_etf::BitBinary::new(vec![0x80], 1).unwrap()),
             None,
@@ -50,6 +145,14 @@ fn literal_area_aligned_byte_copy_rejects_partial_byte_extents() {
             .unwrap()
             .literal_area_binding(reference, RelocationWordLocation::Root(0))
             .unwrap();
+        let retained = owner
+            .with_owner_term_ref(*root, |term| term.retain_binary_input(1024))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            retained.as_ref().map(|input| input.as_bytes()),
+            expected.as_deref()
+        );
         assert_eq!(
             owner
                 .with_owner_term_ref(*root, |term| term.copy_aligned_bitstring_bytes())

@@ -28,7 +28,9 @@ mod binary_match;
 #[path = "storage/binary_match_range_evidence.rs"]
 mod binary_match_range_evidence;
 use binary_match::{BinaryMatchLease, PreparedResidentBinaryMatchBacking};
-pub use binary_match::{RegionSetScalarBinaryMatch, ResidentBinaryMatchSource};
+pub use binary_match::{
+    RegionSetBinaryInput, RegionSetScalarBinaryMatch, ResidentBinaryMatchSource,
+};
 mod custody;
 use custody::{Detached, PinCustody, Seated, validate_semantic_transfer_identity};
 mod direct_copy;

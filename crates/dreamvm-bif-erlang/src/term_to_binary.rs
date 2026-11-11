@@ -807,6 +807,30 @@ impl SelectedEtfContinuation {
                         context.raise_badarg()?;
                         return Ok(YieldingBifStep::Complete { reductions: 1 });
                     };
+                    if let Some(input) = context.retain_binary_input(self.source, 64 * 1024)? {
+                        let options = dreamvm_etf::SelectedEtfDecodeOptions::new(
+                            self.decode.safe,
+                            self.decode.used,
+                        );
+                        let limits = dreamvm_etf::SelectedEtfTermBuildLimits::new(
+                            self.decode.max_term_size,
+                            usize::MAX,
+                        );
+                        let decode_limits = dreamvm_etf::DecodeLimits {
+                            max_depth: self.decode.max_term_depth,
+                            max_size_bytes: self.decode.max_term_size,
+                        };
+                        self.runtime = SelectedEtfRuntime::Decoding(
+                            dreamvm_etf::SelectedEtfDecodeSession::new_retained_bounded(
+                                input,
+                                options,
+                                context.etf_identity_domain()?,
+                                limits,
+                                decode_limits,
+                            ),
+                        );
+                        return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                    }
                     let mut bytes = Vec::new();
                     if bytes.try_reserve_exact(len).is_err() {
                         self.runtime = SelectedEtfRuntime::New { budget: None };

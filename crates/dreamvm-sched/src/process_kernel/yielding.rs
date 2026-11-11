@@ -2364,6 +2364,17 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             .resident_yielding_binary_len(self.heap_scope, root)
     }
 
+    fn retain_binary_input(
+        &mut self,
+        root: dreamvm_error::YieldingRootId,
+        maximum_bytes: usize,
+    ) -> Result<Option<dreamvm_term::RegionSetBinaryInput>, dreamvm_error::YieldingResumeFailure>
+    {
+        self.task
+            .interp
+            .retain_resident_yielding_binary_input(self.heap_scope, root, maximum_bytes)
+    }
+
     fn prepend_binary_part(
         &mut self,
         subject: dreamvm_error::YieldingRootId,

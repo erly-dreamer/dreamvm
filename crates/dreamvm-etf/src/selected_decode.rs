@@ -401,8 +401,29 @@ enum DirectRecipeProgress {
     Complete { work_charged: usize },
 }
 
+enum DecodeInput {
+    Copied(Box<[u8]>),
+    Retained(dreamvm_term::RegionSetBinaryInput),
+}
+
+impl Default for DecodeInput {
+    fn default() -> Self {
+        Self::Copied(Box::new([]))
+    }
+}
+
+impl core::ops::Deref for DecodeInput {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Copied(bytes) => bytes,
+            Self::Retained(input) => input.as_bytes(),
+        }
+    }
+}
+
 struct DirectRecipeDecoder {
-    bytes: Box<[u8]>,
+    bytes: DecodeInput,
     input: ReadCursor,
     identity_domain: VmIdentityDomain,
     safe: bool,
@@ -420,7 +441,7 @@ struct DirectRecipeDecoder {
 
 impl DirectRecipeDecoder {
     fn new(
-        bytes: Box<[u8]>,
+        bytes: DecodeInput,
         start: usize,
         identity_domain: VmIdentityDomain,
         safe: bool,
@@ -2350,7 +2371,7 @@ enum SelectedEtfDecodeState {
 /// state only. It never retains a VM term, heap owner, or destination root.
 #[doc(hidden)]
 pub struct SelectedEtfDecodeSession {
-    raw: Box<[u8]>,
+    raw: DecodeInput,
     options: SelectedEtfDecodeOptions,
     identity_domain: VmIdentityDomain,
     limits: SelectedEtfTermBuildLimits,
@@ -2498,7 +2519,27 @@ impl SelectedEtfDecodeSession {
         decode_limits: DecodeLimits,
     ) -> Self {
         Self {
-            raw,
+            raw: DecodeInput::Copied(raw),
+            options,
+            identity_domain,
+            limits,
+            decode_limits,
+            state: SelectedEtfDecodeState::Start,
+        }
+    }
+
+    /// Decode retained immutable input under the same selected limits.
+    /// The input contains bytes and backing custody, without a heap borrow.
+    #[must_use]
+    pub fn new_retained_bounded(
+        raw: dreamvm_term::RegionSetBinaryInput,
+        options: SelectedEtfDecodeOptions,
+        identity_domain: VmIdentityDomain,
+        limits: SelectedEtfTermBuildLimits,
+        decode_limits: DecodeLimits,
+    ) -> Self {
+        Self {
+            raw: DecodeInput::Retained(raw),
             options,
             identity_domain,
             limits,
@@ -2702,7 +2743,7 @@ impl SelectedEtfDecodeSession {
                 };
             }
             let decoder = DirectRecipeDecoder::new(
-                inflated.into_boxed_slice(),
+                DecodeInput::Copied(inflated.into_boxed_slice()),
                 0,
                 self.identity_domain.clone(),
                 self.options.safe,

@@ -119,6 +119,14 @@ limits. Completed asynchronous consumers can retain the unchanged source and
 retry allocation without repeating their host operation; permanent capacity
 and identity failures remain typed terminals.
 
+The selected decoder accepts copied host bytes or an immutable retained
+binary input. Both use the same parser, effect order, limits and continuation.
+Retained bytes remain independent of a resident heap borrow through parsing
+and inflation. The production BIF selects this input for supported aligned
+binaries within its direct-input envelope; other sources retain bounded byte
+copying. This removes the initial payload copy, while semantic recipe building
+and destination installation still use their existing owners.
+
 Checked scalar wire reads, atom decoding, signed integer fields and legacy
 float grammar share one internal reader. Reference parsing keeps its bounded
 wire IDs in fixed storage before canonical receiving-domain classification.
