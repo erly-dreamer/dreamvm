@@ -2209,6 +2209,62 @@ pub(crate) fn otp_internal_hash_fixed_atom_tuple_with_budget(
     }
 }
 
+/// Hash a bounded non-map semantic key directly on the stack without allocating
+/// a lexical workspace. Returns `Ok(None)` when the key contains a non-empty
+/// map (whose flat-map pairs may require canonical key-order scheduling),
+/// exceeds `work_budget`, or overflows the inline 64-entry stack scratch.
+pub(crate) fn otp_internal_hash_source_bounded<Source: ExactMapKeySemanticSource>(
+    source: &Source,
+    work_budget: usize,
+) -> Result<Option<(u64, usize)>, PersistentMapRejection>
+where
+    Source::Object: Copy + PartialEq,
+{
+    if work_budget == 0 {
+        return Ok(None);
+    }
+    let root = source.root_value()?;
+    if let SemanticValue::Scalar(ref scalar) = root
+        && is_immediate_scalar(scalar)
+    {
+        return Ok(Some((otp_ihash_mix64(otp_immediate_word(scalar)?), 1)));
+    }
+    let mut tasks = SmallVec::<[OtpHashTask<Source::Object>; 64]>::new();
+    let mut visited = SmallVec::<[(Source::Object, OtpHashVisit); 64]>::new();
+    tasks.push(OtpHashTask::RootValue(OtpHashValueLocation::BorrowedRoot));
+    let mut stream = OtpHashStream::default();
+    let mut work_charged = 0;
+    loop {
+        if work_charged == work_budget {
+            return Ok(None);
+        }
+        match otp_hash_step(
+            source,
+            Some(&root),
+            &OtpDirectPositions,
+            &mut stream,
+            &mut tasks,
+            &mut visited,
+            false,
+            None,
+        )? {
+            OtpHashStep::Pending => {
+                if stream.report.maps_seen {
+                    return Ok(None);
+                }
+                work_charged += 1;
+            }
+            OtpHashStep::Done { hash, .. } => {
+                if stream.report.maps_seen {
+                    return Ok(None);
+                }
+                return Ok(Some((hash, work_charged + 1)));
+            }
+            OtpHashStep::NeedCapacity { .. } => return Ok(None),
+        }
+    }
+}
+
 #[cfg(test)]
 enum OtpStackItem<'source, Object> {
     Value(SemanticValue<'source, Object>),

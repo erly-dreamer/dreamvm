@@ -1000,6 +1000,121 @@ impl ProcessTermScope<'_> {
         built
     }
 
+    /// Append a reversed proper list (`<= max_cells`) onto `tail` in vacant
+    /// young capacity.
+    #[doc(hidden)]
+    pub fn try_reverse_proper_list_onto_tail(
+        &mut self,
+        list: ExecutionWord,
+        tail: ExecutionWord,
+        max_cells: usize,
+    ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
+        if self.is_encode_fenced() {
+            return Err(RegionSetTermBuildRejection::EncodeFenced);
+        }
+        let Some((word, allocated_words)) = self
+            .region
+            .try_append_reversed_proper_list(list, tail, max_cells)?
+        else {
+            return Ok(None);
+        };
+        if allocated_words > 0 {
+            self.policy.account_constructed_words(allocated_words);
+            dreamvm_term::commit_young_alloc_words(allocated_words);
+        }
+        Ok(Some(word))
+    }
+
+    /// Append the UTF-8 codepoint list of `atom` in vacant young capacity.
+    #[doc(hidden)]
+    pub fn try_atom_to_list(
+        &mut self,
+        atom: ExecutionWord,
+    ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
+        if self.is_encode_fenced() {
+            return Err(RegionSetTermBuildRejection::EncodeFenced);
+        }
+        let Some((word, allocated_words)) = self.region.try_append_atom_codepoints(atom)? else {
+            return Ok(None);
+        };
+        if allocated_words > 0 {
+            self.policy.account_constructed_words(allocated_words);
+            dreamvm_term::commit_young_alloc_words(allocated_words);
+        }
+        Ok(Some(word))
+    }
+
+    /// Append a replaced-element tuple (`arity <= 16`) in vacant young capacity.
+    #[doc(hidden)]
+    pub fn try_setelement(
+        &mut self,
+        index_one_based: i64,
+        tuple: ExecutionWord,
+        value: ExecutionWord,
+    ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
+        if self.is_encode_fenced() {
+            return Err(RegionSetTermBuildRejection::EncodeFenced);
+        }
+        let Some((word, allocated_words)) =
+            self.region
+                .try_append_setelement(index_one_based, tuple, value)?
+        else {
+            return Ok(None);
+        };
+        self.policy.account_constructed_words(allocated_words);
+        dreamvm_term::commit_young_alloc_words(allocated_words);
+        Ok(Some(word))
+    }
+
+    /// Append a byte-aligned `binary:part` slice in vacant young capacity.
+    #[doc(hidden)]
+    pub fn try_binary_part(
+        &mut self,
+        subject: ExecutionWord,
+        byte_start: usize,
+        byte_len: usize,
+    ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
+        if self.is_encode_fenced() {
+            return Err(RegionSetTermBuildRejection::EncodeFenced);
+        }
+        let Some((word, physical_words, policy_words)) = self
+            .region
+            .try_append_binary_part(subject, byte_start, byte_len)?
+        else {
+            return Ok(None);
+        };
+        if policy_words > 0 {
+            self.policy.account_constructed_words(policy_words);
+        }
+        if physical_words > 0 {
+            dreamvm_term::commit_young_alloc_words(physical_words);
+        }
+        Ok(Some(word))
+    }
+
+    /// Append an ETS candidate bucket into vacant young capacity via `build`.
+    #[doc(hidden)]
+    pub fn try_put_ets_bucket_with<E>(
+        &mut self,
+        build: impl FnOnce(
+            &mut dreamvm_term::RegionSetSegment<'_>,
+        ) -> Result<Option<(ExecutionWord, usize, usize)>, E>,
+    ) -> Result<Option<ExecutionWord>, E> {
+        if self.is_encode_fenced() {
+            return Ok(None);
+        }
+        let Some((word, physical_words, policy_words)) = build(&mut self.region)? else {
+            return Ok(None);
+        };
+        if policy_words > 0 {
+            self.policy.account_constructed_words(policy_words);
+        }
+        if physical_words > 0 {
+            dreamvm_term::commit_young_alloc_words(physical_words);
+        }
+        Ok(Some(word))
+    }
+
     /// Check whether a rootless PID leaf fits in vacant cold capacity.
     #[doc(hidden)]
     #[must_use]

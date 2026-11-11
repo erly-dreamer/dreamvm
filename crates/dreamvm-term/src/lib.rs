@@ -226,8 +226,8 @@ pub use execution_word::{
 };
 #[doc(hidden)]
 pub use execution_word::{
-    ResidentEtsHashAnchorTransform, ResidentEtsHashCandidate, ResidentEtsHashKeyCursor,
-    ResidentEtsHashMutationFailure, ResidentEtsHashPreparedMutation,
+    ResidentEtsHashAnchorTransform, ResidentEtsHashBorrowedCandidates, ResidentEtsHashCandidate,
+    ResidentEtsHashKeyCursor, ResidentEtsHashMutationFailure, ResidentEtsHashPreparedMutation,
     ResidentEtsHashPreparedRemoval, ResidentEtsHashQueryRoute, ResidentEtsHashRemovalFailure,
     ResidentEtsHashSelectedRoute, ResidentEtsHashSlotCursor, ResidentEtsHashSlotStep,
     ResidentEtsHashSnapshot, ResidentEtsHashSnapshotStep, ResidentEtsHashStatistics,

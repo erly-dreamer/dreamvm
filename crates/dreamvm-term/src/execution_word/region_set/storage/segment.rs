@@ -315,6 +315,125 @@ impl<'o> RegionSetSegment<'o> {
         Some(update)
     }
 
+    /// Append a reversed proper list (`<= max_cells`) onto `tail` in vacant
+    /// young capacity, returning `(result_word, allocated_words)`.
+    #[doc(hidden)]
+    pub fn try_append_reversed_proper_list(
+        &mut self,
+        list: ExecutionWord,
+        tail: ExecutionWord,
+        max_cells: usize,
+    ) -> Result<Option<(ExecutionWord, usize)>, RegionSetTermBuildRejection> {
+        if list == ExecutionWord::non_value() || tail == ExecutionWord::non_value() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let Some(geometry) = self.geometry().copied() else {
+            return Ok(None);
+        };
+        self.owner.qualify_holders_in(&geometry, &[list, tail])?;
+        let Some((word, published_descriptor, allocated_words)) = self
+            .owner
+            .append_reversed_proper_list_in_geometry(&geometry, list, tail, max_cells)?
+        else {
+            return Ok(None);
+        };
+        self.published(published_descriptor);
+        Ok(Some((word, allocated_words)))
+    }
+
+    /// Append the UTF-8 codepoint list of `atom` into vacant young capacity,
+    /// returning `(result_word, allocated_words)`.
+    #[doc(hidden)]
+    pub fn try_append_atom_codepoints(
+        &mut self,
+        atom: ExecutionWord,
+    ) -> Result<Option<(ExecutionWord, usize)>, RegionSetTermBuildRejection> {
+        if atom == ExecutionWord::non_value() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let Some(geometry) = self.geometry().copied() else {
+            return Ok(None);
+        };
+        self.owner.qualify_holders_in(&geometry, &[atom])?;
+        let Some((word, descriptor, allocated_words)) = self
+            .owner
+            .append_atom_codepoints_in_geometry(&geometry, atom)?
+        else {
+            return Ok(None);
+        };
+        self.published(descriptor);
+        Ok(Some((word, allocated_words)))
+    }
+
+    /// Append a replaced-element tuple (`arity <= 16`) into vacant young
+    /// capacity, returning `(result_word, allocated_words)`.
+    #[doc(hidden)]
+    pub fn try_append_setelement(
+        &mut self,
+        index_one_based: i64,
+        tuple: ExecutionWord,
+        value: ExecutionWord,
+    ) -> Result<Option<(ExecutionWord, usize)>, RegionSetTermBuildRejection> {
+        if tuple == ExecutionWord::non_value() || value == ExecutionWord::non_value() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let Some(geometry) = self.geometry().copied() else {
+            return Ok(None);
+        };
+        self.owner.qualify_holders_in(&geometry, &[tuple, value])?;
+        let Some((word, descriptor, allocated_words)) =
+            self.owner
+                .append_setelement_in_geometry(&geometry, index_one_based, tuple, value)?
+        else {
+            return Ok(None);
+        };
+        self.published(descriptor);
+        Ok(Some((word, allocated_words)))
+    }
+
+    /// Append a byte-aligned `binary:part` slice into vacant young capacity,
+    /// returning `(result_word, physical_words, policy_words)`.
+    #[doc(hidden)]
+    pub fn try_append_binary_part(
+        &mut self,
+        subject: ExecutionWord,
+        byte_start: usize,
+        byte_len: usize,
+    ) -> Result<Option<(ExecutionWord, usize, usize)>, RegionSetTermBuildRejection> {
+        if subject == ExecutionWord::non_value() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let Some(geometry) = self.geometry().copied() else {
+            return Ok(None);
+        };
+        self.owner.qualify_holders_in(&geometry, &[subject])?;
+        let Some((word, descriptor, physical_words, policy_words)) = self
+            .owner
+            .append_binary_part_in_geometry(&geometry, subject, byte_start, byte_len)?
+        else {
+            return Ok(None);
+        };
+        self.published(descriptor);
+        Ok(Some((word, physical_words, policy_words)))
+    }
+
+    pub(in crate::execution_word) fn try_append_ets_roots_list(
+        &mut self,
+        roots: &[crate::execution_word::persistent_map::PersistentRoot],
+    ) -> Result<Option<(ExecutionWord, usize, usize)>, RegionSetTermBuildRejection> {
+        let Some(geometry) = self.geometry().copied() else {
+            return Ok(None);
+        };
+        let Some((word, published_descriptor, physical_words, policy_words)) = self
+            .owner
+            .append_ets_roots_list_in_geometry(&geometry, roots)?
+        else {
+            return Ok(None);
+        };
+        self.published(published_descriptor);
+        Ok(Some((word, physical_words, policy_words)))
+    }
+
     /// Record the descriptor an append published, so the next read need not
     /// qualify the owner again.
     fn published(&mut self, descriptor: CanonicalDescriptor) {

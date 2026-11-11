@@ -931,6 +931,14 @@ impl ProcessTermScope<'_> {
         )
     }
 
+    /// O(1) check whether the young binary virtual heap has exceeded its threshold.
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn is_bin_vheap_full(&self) -> bool {
+        self.policy.bin_vheap() > self.policy.bin_vheap_size()
+    }
+
     /// Capture GC-info counters from the original committed occupancy stock.
     ///
     /// This reads the same O(1) stock as [`observation`](Self::observation),

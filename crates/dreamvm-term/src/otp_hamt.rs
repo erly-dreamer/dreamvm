@@ -369,7 +369,6 @@ pub(crate) struct OtpHamtBorrowedCandidates<'a, K, V> {
 }
 
 impl<'a, K, V> OtpHamtBorrowedCandidates<'a, K, V> {
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         match self.leaf {
             PointQueryLeaf::Empty => 0,

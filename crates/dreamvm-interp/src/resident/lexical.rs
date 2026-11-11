@@ -1724,7 +1724,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             if let LexicalSemanticOperand::Resident(word) = source {
                 let ready = with_selected_resident_term(terms, word, |value| {
                     value
-                        .try_exact_hash_atom_pair(SEMANTIC_SLICE_WORK)
+                        .try_exact_hash_bounded(SEMANTIC_SLICE_WORK)
                         .map_err(|_| ())
                 })
                 .map_err(|_| InterpError::MalformedLexicalOperand)?;

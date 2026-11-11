@@ -119,6 +119,63 @@ impl<'scope> ProcessTermContext<'scope> {
             .try_put_flat_map_update(exact, source, key, value)
     }
 
+    /// Append a reversed proper list (`<= max_cells`) onto `tail` in vacant
+    /// young capacity.
+    #[doc(hidden)]
+    pub fn try_reverse_proper_list_onto_tail(
+        &self,
+        list: ExecutionWord,
+        tail: ExecutionWord,
+        max_cells: usize,
+    ) -> Result<Option<ExecutionWord>, dreamvm_term::RegionSetTermBuildRejection> {
+        self.borrow_mut()
+            .try_reverse_proper_list_onto_tail(list, tail, max_cells)
+    }
+
+    /// Append the UTF-8 codepoint list of `atom` in vacant young capacity.
+    #[doc(hidden)]
+    pub fn try_atom_to_list(
+        &self,
+        atom: ExecutionWord,
+    ) -> Result<Option<ExecutionWord>, dreamvm_term::RegionSetTermBuildRejection> {
+        self.borrow_mut().try_atom_to_list(atom)
+    }
+
+    /// Append a replaced-element tuple (`arity <= 16`) in vacant young capacity.
+    #[doc(hidden)]
+    pub fn try_setelement(
+        &self,
+        index_one_based: i64,
+        tuple: ExecutionWord,
+        value: ExecutionWord,
+    ) -> Result<Option<ExecutionWord>, dreamvm_term::RegionSetTermBuildRejection> {
+        self.borrow_mut()
+            .try_setelement(index_one_based, tuple, value)
+    }
+
+    /// Append a byte-aligned `binary:part` slice in vacant young capacity.
+    #[doc(hidden)]
+    pub fn try_binary_part(
+        &self,
+        subject: ExecutionWord,
+        byte_start: usize,
+        byte_len: usize,
+    ) -> Result<Option<ExecutionWord>, dreamvm_term::RegionSetTermBuildRejection> {
+        self.borrow_mut()
+            .try_binary_part(subject, byte_start, byte_len)
+    }
+
+    /// Append an ETS candidate bucket into vacant young capacity via `build`.
+    #[doc(hidden)]
+    pub fn try_put_ets_bucket_with<E>(
+        &self,
+        build: impl FnOnce(
+            &mut dreamvm_term::RegionSetSegment<'_>,
+        ) -> Result<Option<(ExecutionWord, usize, usize)>, E>,
+    ) -> Result<Option<ExecutionWord>, E> {
+        self.borrow_mut().try_put_ets_bucket_with(build)
+    }
+
     /// Check whether a rootless PID leaf fits in vacant cold capacity.
     #[doc(hidden)]
     #[must_use]
@@ -631,6 +688,14 @@ impl<'scope> ProcessTermContext<'scope> {
     #[must_use]
     pub fn observation(&self) -> ProcessHeapObservation {
         ProcessHeapObservation::from_gc(self.borrow().observation())
+    }
+
+    /// O(1) check whether the young binary virtual heap has exceeded its threshold.
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn is_bin_vheap_full(&self) -> bool {
+        self.borrow().is_bin_vheap_full()
     }
 
     pub(super) fn set_max_minor_gcs(&self, value: u16) {

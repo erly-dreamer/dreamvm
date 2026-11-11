@@ -20227,10 +20227,23 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         Ok(InlineStatelessBifSettlement::Declined)
     }
 
+    #[inline]
     fn check_post_bif_gc_yield(&mut self) -> bool {
         if let Some(ctx) = self.proc_ctx.as_deref_mut()
             && let Some(term_ctx) = ctx.term_context
         {
+            if term_ctx.is_bin_vheap_full() {
+                return true;
+            }
+            let (force_gc, received_fragment_words) = ctx
+                .resident_ops
+                .actor_force_gc_or_received_fragment_words(&self.process.pid);
+            if force_gc {
+                return true;
+            }
+            if received_fragment_words == 0 {
+                return false;
+            }
             let observation = term_ctx.observation();
             ctx.resident_ops.actor_gc_desired(
                 &self.process.pid,
@@ -20687,6 +20700,20 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 self.process.write_process_word(Register::X(0), result)?;
                 return self.advance_after_intercept(is_tail);
             }
+        }
+        if let Some(inline_bif) = self.bif_table.selected_inline_stateless_bif(bif_ref)
+            && self.process.yielding_bif.is_none()
+            && let Some(forwarding_observer) = self.forwarding_observer()
+            && forwarding_observer.is_current()
+            && let Some(step) = self.try_dispatch_inline_static_bif_call(
+                bif_ref,
+                inline_bif,
+                arg_count,
+                selected_site,
+                is_tail,
+            )?
+        {
+            return Ok(step);
         }
         if arg_count == 2 {
             let operands = [
@@ -21680,6 +21707,33 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 }
                 return Ok(None);
             }
+            Op::Length => {
+                if self.process.yielding_bif.is_some() {
+                    return Ok(None);
+                }
+                let len = with_lexical_operand(operand, self.process, module, terms, |term| {
+                    term.proper_list_len_bounded(63)
+                        .map_err(|_| InterpError::MalformedLexicalOperand)
+                })?;
+                if let Some(len) = len
+                    && let Ok(small) = i64::try_from(len)
+                    && let Ok(word) = terms.small_word(small)
+                {
+                    let raw_reds = (len / 16) as u32;
+                    let charge = raw_reds
+                        .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
+                        .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
+                        .unwrap_or(0)
+                        .min(i32::MAX as u32) as i32;
+                    if charge == 0 || self.process.fcalls > charge {
+                        self.process.fcalls = self.process.fcalls.saturating_sub(charge);
+                        self.process.write_process_word(destination, word)?;
+                        self.process.ip += 1;
+                        return Ok(Some(DispatchStep::Continue));
+                    }
+                }
+                return Ok(None);
+            }
             _ => {}
         }
         if let Some(small) = selected_operand_small(operand, self.process, module, terms)? {
@@ -21724,7 +21778,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         return Ok(Some(DispatchStep::Continue));
                     }
                 }
-                Op::ByteSize | Op::BitSize | Op::TupleSize => unreachable!(),
+                Op::ByteSize | Op::BitSize | Op::TupleSize | Op::Length => unreachable!(),
             }
             return Ok(None);
         }
@@ -21788,7 +21842,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     return Ok(Some(DispatchStep::Continue));
                 }
             }
-            Op::BitNot | Op::ByteSize | Op::BitSize | Op::TupleSize => unreachable!(),
+            Op::BitNot | Op::ByteSize | Op::BitSize | Op::TupleSize | Op::Length => {
+                unreachable!()
+            }
         }
         Ok(None)
     }
@@ -21893,6 +21949,14 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
         if let Some(step) =
             self.try_dispatch_selected_map_query_bif(bif, operands, destination, fail, site)?
+        {
+            return Ok(step);
+        }
+        if let Some(inline_bif) = self.bif_table.selected_inline_stateless_bif(bif)
+            && self.selected_small_arithmetic_ready()
+            && self.process.yielding_bif.is_none()
+            && let Some(step) =
+                self.try_dispatch_inline_stateless_opcode(bif, inline_bif, operands, destination)?
         {
             return Ok(step);
         }
@@ -22078,6 +22142,428 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             false,
             0,
         )
+    }
+
+    fn inline_binary_part_byte_range(start: i64, length: i64) -> Option<(usize, usize)> {
+        if start < 0 {
+            return None;
+        }
+        let mut byte_start = start as u64;
+        let byte_len = if length >= 0 {
+            length as u64
+        } else {
+            if length == i64::MIN {
+                return None;
+            }
+            let mag = (-length) as u64;
+            if mag > byte_start {
+                return None;
+            }
+            byte_start -= mag;
+            mag
+        };
+        Some((
+            usize::try_from(byte_start).ok()?,
+            usize::try_from(byte_len).ok()?,
+        ))
+    }
+
+    fn scale_inline_bif_reductions(raw: u32) -> i32 {
+        raw.saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
+            .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
+            .unwrap_or(0)
+            .min(i32::MAX as u32) as i32
+    }
+
+    fn try_dispatch_inline_stateless_opcode(
+        &mut self,
+        bif_ref: BifRef,
+        inline_bif: dreamvm_bif_erlang::SelectedInlineStatelessBif,
+        operands: &[Operand],
+        destination: Register,
+    ) -> Result<Option<DispatchStep>, InterpError> {
+        use dreamvm_bif_erlang::SelectedInlineStatelessBif as Inline;
+
+        let Some(context) = self.proc_ctx.as_deref() else {
+            return Ok(None);
+        };
+        let Some(terms) = context.term_context else {
+            return Ok(None);
+        };
+        let module = self.cur_module.activated_module();
+        let (result_word, raw_reds) = match (inline_bif, operands) {
+            (Inline::BinaryPart3, [subject, start, length]) => {
+                let Some(subject_word) = resident_lexical_word(subject, self.process)? else {
+                    return Ok(None);
+                };
+                let Some(start) = selected_operand_small(start, self.process, module, terms)?
+                else {
+                    return Ok(None);
+                };
+                let Some(length) = selected_operand_small(length, self.process, module, terms)?
+                else {
+                    return Ok(None);
+                };
+                let Some((byte_start, byte_len)) =
+                    Self::inline_binary_part_byte_range(start, length)
+                else {
+                    return Ok(None);
+                };
+                let Some(word) = terms
+                    .try_binary_part(subject_word, byte_start, byte_len)
+                    .ok()
+                    .flatten()
+                else {
+                    return Ok(None);
+                };
+                (word, self.bif_table.external_call_body_cost(bif_ref, 1))
+            }
+            (Inline::BinaryPart2, [subject, pos_len]) => {
+                let Some(subject_word) = resident_lexical_word(subject, self.process)? else {
+                    return Ok(None);
+                };
+                let Some(pos_len_word) = resident_lexical_word(pos_len, self.process)? else {
+                    return Ok(None);
+                };
+                let pair = with_selected_resident_term(terms, pos_len_word, |t| {
+                    if t.tuple_arity().map_err(|_| ())? != Some(2) {
+                        return Ok(None);
+                    }
+                    let start = t
+                        .with_tuple_element(0, |e| e.as_small())
+                        .map_err(|_| ())?
+                        .flatten();
+                    let length = t
+                        .with_tuple_element(1, |e| e.as_small())
+                        .map_err(|_| ())?
+                        .flatten();
+                    Ok(start.zip(length))
+                })
+                .ok()
+                .flatten();
+                let Some((start, length)) = pair else {
+                    return Ok(None);
+                };
+                let Some((byte_start, byte_len)) =
+                    Self::inline_binary_part_byte_range(start, length)
+                else {
+                    return Ok(None);
+                };
+                let Some(word) = terms
+                    .try_binary_part(subject_word, byte_start, byte_len)
+                    .ok()
+                    .flatten()
+                else {
+                    return Ok(None);
+                };
+                (word, self.bif_table.external_call_body_cost(bif_ref, 1))
+            }
+            (Inline::Setelement3, [index, tuple, value]) => {
+                let Some(index) = selected_operand_small(index, self.process, module, terms)?
+                else {
+                    return Ok(None);
+                };
+                let Some(tuple_word) = resident_lexical_word(tuple, self.process)? else {
+                    return Ok(None);
+                };
+                let value_word = if let Some(w) = resident_lexical_word(value, self.process)? {
+                    w
+                } else if let Some(small) =
+                    selected_operand_small(value, self.process, module, terms)?
+                    && let Ok(w) = terms.small_word(small)
+                {
+                    w
+                } else {
+                    return Ok(None);
+                };
+                let Some(word) = terms
+                    .try_setelement(index, tuple_word, value_word)
+                    .ok()
+                    .flatten()
+                else {
+                    return Ok(None);
+                };
+                (word, self.bif_table.external_call_body_cost(bif_ref, 1))
+            }
+            _ => return Ok(None),
+        };
+        let charge = Self::scale_inline_bif_reductions(raw_reds);
+        self.process.fcalls = self.process.fcalls.saturating_sub(charge);
+        self.process.write_process_word(destination, result_word)?;
+        self.process.ip += 1;
+        Ok(Some(DispatchStep::Continue))
+    }
+
+    fn try_dispatch_inline_static_bif_call(
+        &mut self,
+        bif_ref: BifRef,
+        inline_bif: dreamvm_bif_erlang::SelectedInlineStatelessBif,
+        arg_count: usize,
+        selected_site: ResidentStatelessBifSite,
+        is_tail: bool,
+    ) -> Result<Option<DispatchStep>, InterpError> {
+        use dreamvm_bif_erlang::SelectedInlineStatelessBif as Inline;
+
+        let Some(context) = self.proc_ctx.as_deref() else {
+            return Ok(None);
+        };
+        if !self
+            .cur_module
+            .activated_module()
+            .belongs_to_vm(context.services.identity_domain())
+        {
+            return Ok(None);
+        }
+        let Some(terms) = context.term_context else {
+            return Ok(None);
+        };
+        let Some(args) = self.process.x_regs.get(..arg_count) else {
+            return Ok(None);
+        };
+
+        let (result_word, raw_reds, check_yield_gate) = match (inline_bif, args) {
+            (Inline::Length1, &[list_word]) => {
+                let len = with_selected_resident_term(terms, list_word, |t| {
+                    t.proper_list_len_bounded(63).map_err(|_| ())
+                })
+                .ok()
+                .flatten();
+                let Some(len) = len else {
+                    return Ok(None);
+                };
+                let Ok(small) = i64::try_from(len) else {
+                    return Ok(None);
+                };
+                let Ok(word) = terms.small_word(small) else {
+                    return Ok(None);
+                };
+                let raw = self
+                    .bif_table
+                    .external_call_body_cost(bif_ref, 0)
+                    .saturating_add((len / 16) as u32);
+                (word, raw, true)
+            }
+            (Inline::ListsReverse2, &[list_word, tail_word]) => {
+                let Some(word) = terms
+                    .try_reverse_proper_list_onto_tail(list_word, tail_word, 39)
+                    .ok()
+                    .flatten()
+                else {
+                    return Ok(None);
+                };
+                (
+                    word,
+                    self.bif_table.external_call_body_cost(bif_ref, 1),
+                    false,
+                )
+            }
+            (Inline::ListsMember2, &[elem_word, list_word]) => {
+                let decided = terms
+                    .with_term_read_loan(|loan| {
+                        loan.with_term_ref_pair(list_word, elem_word, |list, elem| {
+                            list.exact_member_bounded(&elem, 32)
+                        })
+                    })
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten();
+                let Some((found, visited_cells)) = decided else {
+                    return Ok(None);
+                };
+                let Some(word) = context
+                    .atom_table
+                    .existing_bool(found)
+                    .and_then(|atom| terms.atom_word(atom).ok())
+                    .or_else(|| {
+                        context
+                            .atom_table
+                            .existing(if found { "true" } else { "false" })
+                            .and_then(|atom| terms.atom_word(&atom).ok())
+                    })
+                else {
+                    return Ok(None);
+                };
+                let cont_reds = visited_cells.div_ceil(16) as u32;
+                let raw = self
+                    .bif_table
+                    .external_call_body_cost(bif_ref, 1)
+                    .saturating_add(cont_reds);
+                (word, raw, visited_cells > 0)
+            }
+            (Inline::Phash2Arity1, &[term_word]) => {
+                let hash = with_selected_resident_term(terms, term_word, |t| {
+                    t.try_portable_hash_bounded(dreamvm_term::RegionSetPortableHashAlgorithm::Hash2)
+                        .map_err(|_| ())
+                })
+                .ok()
+                .flatten();
+                let Some(hash) = hash else {
+                    return Ok(None);
+                };
+                let val = i64::from(hash & ((1_u32 << 27) - 1));
+                let Ok(word) = terms.small_word(val) else {
+                    return Ok(None);
+                };
+                (
+                    word,
+                    self.bif_table.external_call_body_cost(bif_ref, 0),
+                    false,
+                )
+            }
+            (Inline::Phash2Arity2 | Inline::PhashArity2, &[term_word, range_word]) => {
+                let range = with_selected_resident_term(terms, range_word, |r| {
+                    r.portable_hash_range_u64().map_err(|_| ())
+                })
+                .ok()
+                .flatten();
+                let Some(range) = range else {
+                    return Ok(None);
+                };
+                let alg = if inline_bif == Inline::Phash2Arity2 {
+                    dreamvm_term::RegionSetPortableHashAlgorithm::Hash2
+                } else {
+                    dreamvm_term::RegionSetPortableHashAlgorithm::Legacy
+                };
+                let hash = with_selected_resident_term(terms, term_word, |t| {
+                    t.try_portable_hash_bounded(alg).map_err(|_| ())
+                })
+                .ok()
+                .flatten();
+                let Some(hash) = hash else {
+                    return Ok(None);
+                };
+                let val = if inline_bif == Inline::Phash2Arity2 {
+                    if range == (1_u64 << 32) {
+                        u64::from(hash)
+                    } else {
+                        u64::from(hash) % range
+                    }
+                } else if range == (1_u64 << 32) {
+                    u64::from(hash) + 1
+                } else {
+                    1 + (u64::from(hash) % range)
+                };
+                let Ok(word) = terms.small_word(val as i64) else {
+                    return Ok(None);
+                };
+                (
+                    word,
+                    self.bif_table.external_call_body_cost(bif_ref, 0),
+                    false,
+                )
+            }
+            (Inline::BinaryPart3, &[subject_word, start_word, length_word]) => {
+                let start = with_selected_resident_term(terms, start_word, |t| Ok(t.as_small()))
+                    .ok()
+                    .flatten();
+                let length = with_selected_resident_term(terms, length_word, |t| Ok(t.as_small()))
+                    .ok()
+                    .flatten();
+                let (Some(start), Some(length)) = (start, length) else {
+                    return Ok(None);
+                };
+                let Some((byte_start, byte_len)) =
+                    Self::inline_binary_part_byte_range(start, length)
+                else {
+                    return Ok(None);
+                };
+                let Some(word) = terms
+                    .try_binary_part(subject_word, byte_start, byte_len)
+                    .ok()
+                    .flatten()
+                else {
+                    return Ok(None);
+                };
+                (
+                    word,
+                    self.bif_table.external_call_body_cost(bif_ref, 1),
+                    false,
+                )
+            }
+            (Inline::BinaryPart2, &[subject_word, pos_len_word]) => {
+                let pair = with_selected_resident_term(terms, pos_len_word, |t| {
+                    if t.tuple_arity().map_err(|_| ())? != Some(2) {
+                        return Ok(None);
+                    }
+                    let start = t
+                        .with_tuple_element(0, |e| e.as_small())
+                        .map_err(|_| ())?
+                        .flatten();
+                    let length = t
+                        .with_tuple_element(1, |e| e.as_small())
+                        .map_err(|_| ())?
+                        .flatten();
+                    Ok(start.zip(length))
+                })
+                .ok()
+                .flatten();
+                let Some((start, length)) = pair else {
+                    return Ok(None);
+                };
+                let Some((byte_start, byte_len)) =
+                    Self::inline_binary_part_byte_range(start, length)
+                else {
+                    return Ok(None);
+                };
+                let Some(word) = terms
+                    .try_binary_part(subject_word, byte_start, byte_len)
+                    .ok()
+                    .flatten()
+                else {
+                    return Ok(None);
+                };
+                (
+                    word,
+                    self.bif_table.external_call_body_cost(bif_ref, 1),
+                    false,
+                )
+            }
+            (Inline::AtomToList1, &[atom_word]) => {
+                let Some(word) = terms.try_atom_to_list(atom_word).ok().flatten() else {
+                    return Ok(None);
+                };
+                (
+                    word,
+                    self.bif_table.external_call_body_cost(bif_ref, 1),
+                    false,
+                )
+            }
+            (Inline::Setelement3, &[index_word, tuple_word, value_word]) => {
+                let Some(index) =
+                    with_selected_resident_term(terms, index_word, |t| Ok(t.as_small()))
+                        .ok()
+                        .flatten()
+                else {
+                    return Ok(None);
+                };
+                let Some(word) = terms
+                    .try_setelement(index, tuple_word, value_word)
+                    .ok()
+                    .flatten()
+                else {
+                    return Ok(None);
+                };
+                (
+                    word,
+                    self.bif_table.external_call_body_cost(bif_ref, 1),
+                    false,
+                )
+            }
+            _ => return Ok(None),
+        };
+
+        let charge = Self::scale_inline_bif_reductions(raw_reds);
+        if check_yield_gate && charge > 0 && self.process.fcalls <= charge {
+            return Ok(None);
+        }
+        self.process.fcalls = self.process.fcalls.saturating_sub(charge);
+        if is_tail {
+            self.process
+                .charge_resident_stateless_tail_return(bif_ref, selected_site);
+        }
+        self.process
+            .write_process_word(Register::X(0), result_word)?;
+        self.advance_after_intercept(is_tail).map(Some)
     }
 
     fn op_bif0(
@@ -24688,6 +25174,16 @@ impl LexicalOperandRef<'_> {
         match self {
             Self::Resident(term) => term.tuple_arity(),
             Self::Activated(term) => term.tuple_arity(),
+        }
+    }
+
+    fn proper_list_len_bounded(
+        &self,
+        limit: usize,
+    ) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
+        match self {
+            Self::Resident(term) => term.proper_list_len_bounded(limit),
+            Self::Activated(term) => term.proper_list_len_bounded(limit),
         }
     }
 

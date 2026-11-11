@@ -1524,7 +1524,7 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// Copy the inert word while an internal source-qualified visitor is
     /// running. This grants no projection authority; storage consumers must
     /// keep the word within the same synchronous owner transaction.
-    pub(super) const fn execution_word(&self) -> ExecutionWord {
+    pub(in crate::execution_word) const fn execution_word(&self) -> ExecutionWord {
         self.word
     }
 
@@ -5415,6 +5415,713 @@ impl<'owner> RegionSetTermRef<'owner> {
             &[left.name(), right.name()],
             work_budget,
         ))
+    }
+
+    /// Hash a bounded non-map term on the stack without allocating a lexical
+    /// workspace. Returns `Ok(None)` when the term contains a non-empty map or
+    /// exceeds `work_budget`.
+    #[doc(hidden)]
+    pub fn try_exact_hash_bounded(
+        &self,
+        work_budget: usize,
+    ) -> Result<Option<(u64, usize)>, RegionSetTermProjectionRejection> {
+        use crate::execution_word::otp_internal_hash::{
+            otp_atom_word, otp_ihash_mix64, otp_internal_hash_source_bounded, otp_nil_word,
+            otp_small_word,
+        };
+        if work_budget == 0 {
+            return Ok(None);
+        }
+        match self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            DecodedExecutionWord::Small(val) => Ok(Some((otp_ihash_mix64(otp_small_word(val)), 1))),
+            DecodedExecutionWord::Nil => Ok(Some((otp_ihash_mix64(otp_nil_word()), 1))),
+            DecodedExecutionWord::Atom(index) => {
+                if crate::atom_registry::resolve(index).is_none() {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                }
+                Ok(Some((otp_ihash_mix64(otp_atom_word(index)), 1)))
+            }
+            DecodedExecutionWord::NonValue => {
+                Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+            }
+            _ => otp_internal_hash_source_bounded(
+                &self
+                    .semantic_source()
+                    .map_err(map_live_semantic_rejection)?,
+                work_budget.min(64),
+            )
+            .map_err(map_live_semantic_rejection),
+        }
+    }
+
+    /// Return the exact length of a proper list when its length is at most
+    /// `limit`. Improper lists, non-lists, and longer lists return `Ok(None)`.
+    #[doc(hidden)]
+    pub fn proper_list_len_bounded(
+        &self,
+        limit: usize,
+    ) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
+        let decoded = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        match decoded {
+            DecodedExecutionWord::Nil => Ok(Some(0)),
+            DecodedExecutionWord::NonValue => {
+                Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+            }
+            DecodedExecutionWord::Direct(r) if r.kind() == DirectKind::Cons => {
+                if limit == 0 {
+                    return Ok(None);
+                }
+                self.proper_list_len_in_source(limit)
+            }
+            DecodedExecutionWord::External(r) if r.kind() == ExternalKind::Cons => {
+                if limit == 0 {
+                    return Ok(None);
+                }
+                self.proper_list_len_in_source(limit)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn proper_list_len_in_source(
+        &self,
+        limit: usize,
+    ) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
+        self.with_published_source(|source| {
+            let malformed = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
+            let mut count = 0_usize;
+            let mut word = self.word;
+            loop {
+                match word.decode().map_err(|_| malformed())? {
+                    DecodedExecutionWord::Nil => return Ok(Some(count)),
+                    DecodedExecutionWord::Direct(reference)
+                        if reference.kind() == DirectKind::Cons =>
+                    {
+                        if count == limit {
+                            return Ok(None);
+                        }
+                        let (space, start, kind) = source
+                            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                            .map_err(|_| malformed())?;
+                        if kind != DirectKind::Cons {
+                            return Err(malformed());
+                        }
+                        word = source
+                            .word(space, start + 1)
+                            .map_err(|_| malformed())?
+                            .decode_execution()
+                            .map_err(|_| malformed())?;
+                        count += 1;
+                    }
+                    DecodedExecutionWord::External(reference)
+                        if reference.kind() == ExternalKind::Cons =>
+                    {
+                        if count == limit {
+                            return Ok(None);
+                        }
+                        let view = literal_area_object_view(
+                            self.owner,
+                            source,
+                            reference,
+                            ExternalKind::Cons,
+                        )?
+                        .ok_or_else(malformed)?;
+                        if view.shape() != FragmentObjectShape::Cons || view.physical_words() != 2 {
+                            return Err(malformed());
+                        }
+                        word = view
+                            .public_value_at(1, RelocationWordLocation::Root(0))
+                            .map_err(|_| malformed())?
+                            .ok_or_else(malformed)?;
+                        count += 1;
+                    }
+                    DecodedExecutionWord::NonValue => return Err(malformed()),
+                    _ => return Ok(None),
+                }
+            }
+        })
+    }
+
+    /// Test exact membership (`=:=`) across at most `limit` spine cells of a
+    /// list, returning `Some((found, visited_cells))` when decided before
+    /// hitting an improper tail or exceeding `limit`.
+    #[doc(hidden)]
+    pub fn exact_member_bounded(
+        &self,
+        elem: &RegionSetTermRef<'_>,
+        limit: usize,
+    ) -> Result<Option<(bool, usize)>, RegionSetTermProjectionRejection> {
+        if !core::ptr::eq(self.owner, elem.owner) {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        }
+        let decoded = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let elem_decoded = elem
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if matches!(
+            (&decoded, &elem_decoded),
+            (DecodedExecutionWord::NonValue, _) | (_, DecodedExecutionWord::NonValue)
+        ) {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        }
+        match decoded {
+            DecodedExecutionWord::Nil => return Ok(Some((false, 0))),
+            DecodedExecutionWord::Direct(r) if r.kind() == DirectKind::Cons => {}
+            DecodedExecutionWord::External(r) if r.kind() == ExternalKind::Cons => {}
+            _ => return Ok(None),
+        }
+        if limit == 0 {
+            return Ok(None);
+        }
+        let elem_is_unique_immediate = matches!(
+            elem_decoded,
+            DecodedExecutionWord::Small(_)
+                | DecodedExecutionWord::Atom(_)
+                | DecodedExecutionWord::Nil
+                | DecodedExecutionWord::EmptyTuple
+        );
+        self.with_published_source(|source| {
+            let malformed = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
+            let elem_ref = RegionSetTermRef {
+                owner: self.owner,
+                word: elem.word,
+                source: Some(source),
+                _thread_bound: PhantomData,
+            };
+            let mut count = 0_usize;
+            let mut word = self.word;
+            loop {
+                let (head, tail) = match word.decode().map_err(|_| malformed())? {
+                    DecodedExecutionWord::Nil => return Ok(Some((false, count))),
+                    DecodedExecutionWord::Direct(reference)
+                        if reference.kind() == DirectKind::Cons =>
+                    {
+                        if count == limit {
+                            return Ok(None);
+                        }
+                        let (space, start, kind) = source
+                            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                            .map_err(|_| malformed())?;
+                        if kind != DirectKind::Cons {
+                            return Err(malformed());
+                        }
+                        let head = source
+                            .word(space, start)
+                            .map_err(|_| malformed())?
+                            .decode_execution()
+                            .map_err(|_| malformed())?;
+                        let tail = source
+                            .word(space, start + 1)
+                            .map_err(|_| malformed())?
+                            .decode_execution()
+                            .map_err(|_| malformed())?;
+                        (head, tail)
+                    }
+                    DecodedExecutionWord::External(reference)
+                        if reference.kind() == ExternalKind::Cons =>
+                    {
+                        if count == limit {
+                            return Ok(None);
+                        }
+                        let view = literal_area_object_view(
+                            self.owner,
+                            source,
+                            reference,
+                            ExternalKind::Cons,
+                        )?
+                        .ok_or_else(malformed)?;
+                        if view.shape() != FragmentObjectShape::Cons || view.physical_words() != 2 {
+                            return Err(malformed());
+                        }
+                        let location = RelocationWordLocation::Root(0);
+                        let head = view
+                            .public_value_at(0, location)
+                            .map_err(|_| malformed())?
+                            .ok_or_else(malformed)?;
+                        let tail = view
+                            .public_value_at(1, location)
+                            .map_err(|_| malformed())?
+                            .ok_or_else(malformed)?;
+                        (head, tail)
+                    }
+                    DecodedExecutionWord::NonValue => return Err(malformed()),
+                    _ => return Ok(None),
+                };
+                count += 1;
+                if head == elem.word {
+                    return Ok(Some((true, count)));
+                }
+                if !elem_is_unique_immediate {
+                    let head_decoded = head.decode().map_err(|_| malformed())?;
+                    let head_is_unique_immediate = matches!(
+                        head_decoded,
+                        DecodedExecutionWord::Small(_)
+                            | DecodedExecutionWord::Atom(_)
+                            | DecodedExecutionWord::Nil
+                            | DecodedExecutionWord::EmptyTuple
+                    );
+                    if !head_is_unique_immediate {
+                        self.owner
+                            .validate_decoded_owner_term_in_source(head_decoded, Some(source))
+                            .map_err(|_| malformed())?;
+                        let head_ref = RegionSetTermRef {
+                            owner: self.owner,
+                            word: head,
+                            source: Some(source),
+                            _thread_bound: PhantomData,
+                        };
+                        if head_ref.equal_synchronous(&elem_ref, SemanticEquality::Exact)? {
+                            return Ok(Some((true, count)));
+                        }
+                    }
+                }
+                word = tail;
+            }
+        })
+    }
+
+    /// Project a valid `phash2/2` or `phash/2` range `[1, 2^32]` when encoded
+    /// as a small integer.
+    #[doc(hidden)]
+    pub fn portable_hash_range_u64(&self) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
+        match self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            DecodedExecutionWord::Small(val) if (1..=(1_i64 << 32)).contains(&val) => {
+                Ok(Some(val as u64))
+            }
+            DecodedExecutionWord::NonValue => {
+                Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Compute the exact OTP 32-bit portable hash synchronously when the term
+    /// uses strictly fewer than 128 portable-hash work units (so zero
+    /// continuation reductions apply) and contains no maps, funs, or native
+    /// records.
+    #[doc(hidden)]
+    pub fn try_portable_hash_bounded(
+        &self,
+        algorithm: RegionSetPortableHashAlgorithm,
+    ) -> Result<Option<u32>, RegionSetTermProjectionRejection> {
+        const MAX_WORK: usize = 127;
+        const MAX_STACK: usize = 32;
+
+        #[derive(Clone, Copy)]
+        enum BoundedTask {
+            Word(ExecutionWord),
+            DirectFields {
+                space: DirectSpace,
+                next_index: usize,
+                end_index: usize,
+            },
+            End,
+        }
+
+        fn push_event(
+            stream: &mut PortableHashStream,
+            event: PortableHashEvent<'_>,
+            work: &mut usize,
+        ) -> Result<bool, RegionSetTermProjectionRejection> {
+            if *work >= MAX_WORK {
+                return Ok(false);
+            }
+            match stream.accept(event) {
+                Ok(()) => {
+                    *work += 1;
+                    Ok(true)
+                }
+                Err(PortableHashEventRejection::NeedCapacity { required }) => {
+                    if stream.try_reserve_events(required.max(8)).is_err() {
+                        return Ok(false);
+                    }
+                    match stream.accept(event) {
+                        Ok(()) => {
+                            *work += 1;
+                            Ok(true)
+                        }
+                        Err(_) => Ok(false),
+                    }
+                }
+                Err(_) => Ok(false),
+            }
+        }
+
+        let alg = match algorithm {
+            RegionSetPortableHashAlgorithm::Hash2 => PortableHashAlgorithm::Hash2,
+            RegionSetPortableHashAlgorithm::Legacy => PortableHashAlgorithm::Legacy,
+        };
+        let mut stream = PortableHashStream::new(alg);
+        let decoded = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        match decoded {
+            DecodedExecutionWord::Small(value) => {
+                let mut work = 0;
+                if !push_event(&mut stream, PortableHashEvent::Integer(value), &mut work)? {
+                    return Ok(None);
+                }
+                return Ok(stream.finish().ok());
+            }
+            DecodedExecutionWord::Nil => {
+                let mut work = 0;
+                if !push_event(&mut stream, PortableHashEvent::Nil, &mut work)? {
+                    return Ok(None);
+                }
+                return Ok(stream.finish().ok());
+            }
+            DecodedExecutionWord::Atom(index) => {
+                let atom = crate::atom_registry::resolve(index)
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let mut work = 0;
+                if !push_event(
+                    &mut stream,
+                    PortableHashEvent::Atom(atom.name().as_bytes()),
+                    &mut work,
+                )? {
+                    return Ok(None);
+                }
+                return Ok(stream.finish().ok());
+            }
+            DecodedExecutionWord::NonValue => {
+                return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+            }
+            _ => {}
+        }
+
+        self.with_published_source(|source| {
+            let malformed = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
+            let mut stack = [BoundedTask::End; MAX_STACK];
+            stack[0] = BoundedTask::Word(self.word);
+            let mut sp = 1_usize;
+            let mut work = 0_usize;
+
+            while sp > 0 {
+                sp -= 1;
+                match stack[sp] {
+                    BoundedTask::End => {
+                        if !push_event(&mut stream, PortableHashEvent::End, &mut work)? {
+                            return Ok(None);
+                        }
+                    }
+                    BoundedTask::DirectFields {
+                        space,
+                        next_index,
+                        end_index,
+                    } => {
+                        if work >= MAX_WORK {
+                            return Ok(None);
+                        }
+                        work += 1;
+                        let child = source
+                            .word(space, next_index)
+                            .map_err(|_| malformed())?
+                            .decode_execution()
+                            .map_err(|_| malformed())?;
+                        let has_more = next_index + 1 < end_index;
+                        let needed = 1 + usize::from(has_more);
+                        if sp + needed > MAX_STACK {
+                            return Ok(None);
+                        }
+                        if has_more {
+                            stack[sp] = BoundedTask::DirectFields {
+                                space,
+                                next_index: next_index + 1,
+                                end_index,
+                            };
+                            sp += 1;
+                        }
+                        stack[sp] = BoundedTask::Word(child);
+                        sp += 1;
+                    }
+                    BoundedTask::Word(word) => match word.decode().map_err(|_| malformed())? {
+                        DecodedExecutionWord::Small(value) => {
+                            if !push_event(
+                                &mut stream,
+                                PortableHashEvent::Integer(value),
+                                &mut work,
+                            )? {
+                                return Ok(None);
+                            }
+                        }
+                        DecodedExecutionWord::Atom(index) => {
+                            let atom =
+                                crate::atom_registry::resolve(index).ok_or_else(malformed)?;
+                            if !push_event(
+                                &mut stream,
+                                PortableHashEvent::Atom(atom.name().as_bytes()),
+                                &mut work,
+                            )? {
+                                return Ok(None);
+                            }
+                        }
+                        DecodedExecutionWord::Nil => {
+                            if !push_event(&mut stream, PortableHashEvent::Nil, &mut work)? {
+                                return Ok(None);
+                            }
+                        }
+                        DecodedExecutionWord::EmptyTuple => {
+                            if sp + 1 > MAX_STACK {
+                                return Ok(None);
+                            }
+                            stack[sp] = BoundedTask::End;
+                            sp += 1;
+                            if !push_event(
+                                &mut stream,
+                                PortableHashEvent::BeginTuple { arity: 0 },
+                                &mut work,
+                            )? {
+                                return Ok(None);
+                            }
+                        }
+                        DecodedExecutionWord::NonValue => return Err(malformed()),
+                        DecodedExecutionWord::Direct(reference) => {
+                            let (space, start, kind) = source
+                                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                                .map_err(|_| malformed())?;
+                            match kind {
+                                DirectKind::Cons => {
+                                    if sp + 2 > MAX_STACK {
+                                        return Ok(None);
+                                    }
+                                    stack[sp] = BoundedTask::End;
+                                    stack[sp + 1] = BoundedTask::DirectFields {
+                                        space,
+                                        next_index: start,
+                                        end_index: start + 2,
+                                    };
+                                    sp += 2;
+                                    if !push_event(
+                                        &mut stream,
+                                        PortableHashEvent::BeginCons,
+                                        &mut work,
+                                    )? {
+                                        return Ok(None);
+                                    }
+                                }
+                                DirectKind::Boxed => {
+                                    let header = LiveRegionSemanticSource::direct_header(
+                                        source, space, start,
+                                    )
+                                    .map_err(|_| malformed())?;
+                                    match header.kind() {
+                                        ObjectKind::Tuple => {
+                                            let arity = usize::try_from(header.payload_words())
+                                                .map_err(|_| malformed())?;
+                                            let needed = 1 + usize::from(arity != 0);
+                                            if sp + needed > MAX_STACK {
+                                                return Ok(None);
+                                            }
+                                            stack[sp] = BoundedTask::End;
+                                            sp += 1;
+                                            if arity != 0 {
+                                                stack[sp] = BoundedTask::DirectFields {
+                                                    space,
+                                                    next_index: start + 1,
+                                                    end_index: start + 1 + arity,
+                                                };
+                                                sp += 1;
+                                            }
+                                            if !push_event(
+                                                &mut stream,
+                                                PortableHashEvent::BeginTuple { arity },
+                                                &mut work,
+                                            )? {
+                                                return Ok(None);
+                                            }
+                                        }
+                                        ObjectKind::Binary | ObjectKind::BitBinary => {
+                                            let semantic =
+                                                LiveRegionSemanticSource::from_open_source(
+                                                    self.owner, source, word,
+                                                )
+                                                .map_err(map_live_semantic_rejection)?;
+                                            let SemanticValue::Scalar(SemanticScalar::Binary(
+                                                binary,
+                                            )) = semantic
+                                                .root_value()
+                                                .map_err(map_live_semantic_rejection)?
+                                            else {
+                                                return Err(malformed());
+                                            };
+                                            let bit_len = binary.bit_len();
+                                            if !push_event(
+                                                &mut stream,
+                                                PortableHashEvent::BeginBitString { bit_len },
+                                                &mut work,
+                                            )? {
+                                                return Ok(None);
+                                            }
+                                            let mut next_bit = 0_u64;
+                                            while next_bit < bit_len {
+                                                let Some((bits, width)) =
+                                                    binary.chunk_bits(next_bit)
+                                                else {
+                                                    return Err(malformed());
+                                                };
+                                                if !push_event(
+                                                    &mut stream,
+                                                    PortableHashEvent::BitStringChunk {
+                                                        bits,
+                                                        width,
+                                                    },
+                                                    &mut work,
+                                                )? {
+                                                    return Ok(None);
+                                                }
+                                                next_bit = next_bit
+                                                    .checked_add(u64::from(width))
+                                                    .ok_or_else(malformed)?;
+                                            }
+                                            if !push_event(
+                                                &mut stream,
+                                                PortableHashEvent::EndBitString,
+                                                &mut work,
+                                            )? {
+                                                return Ok(None);
+                                            }
+                                        }
+                                        _ => return Ok(None),
+                                    }
+                                }
+                            }
+                        }
+                        DecodedExecutionWord::External(reference) => {
+                            let descriptor = LiveRegionSemanticSource::qualified_descriptor(
+                                self.owner, source, reference,
+                            )
+                            .map_err(map_live_semantic_rejection)?;
+                            match descriptor.kind {
+                                DescriptorRecordKind::ResidentFloat => {
+                                    let ResidentDescriptorView::Float(value) = self
+                                        .owner
+                                        .project_descriptor_in_source(descriptor, Some(source))
+                                        .map_err(|_| malformed())?
+                                    else {
+                                        return Err(malformed());
+                                    };
+                                    if !push_event(
+                                        &mut stream,
+                                        PortableHashEvent::Float(f64::from_bits(value.bits)),
+                                        &mut work,
+                                    )? {
+                                        return Ok(None);
+                                    }
+                                }
+                                DescriptorRecordKind::ResidentBigInt => {
+                                    let ResidentDescriptorView::BigInt(value) = self
+                                        .owner
+                                        .project_descriptor_in_source(descriptor, Some(source))
+                                        .map_err(|_| malformed())?
+                                    else {
+                                        return Err(malformed());
+                                    };
+                                    if !push_event(
+                                        &mut stream,
+                                        PortableHashEvent::BeginBigInteger {
+                                            negative: value.sign == ResidentBigIntSign::Negative,
+                                            limb_count: value.limbs.len(),
+                                        },
+                                        &mut work,
+                                    )? {
+                                        return Ok(None);
+                                    }
+                                    for &limb in value.limbs.iter() {
+                                        if !push_event(
+                                            &mut stream,
+                                            PortableHashEvent::BigIntegerLimb(limb),
+                                            &mut work,
+                                        )? {
+                                            return Ok(None);
+                                        }
+                                    }
+                                    if !push_event(
+                                        &mut stream,
+                                        PortableHashEvent::EndBigInteger,
+                                        &mut work,
+                                    )? {
+                                        return Ok(None);
+                                    }
+                                }
+                                DescriptorRecordKind::ResidentPid => {
+                                    let ResidentDescriptorView::Pid(value) = self
+                                        .owner
+                                        .project_descriptor_in_source(descriptor, Some(source))
+                                        .map_err(|_| malformed())?
+                                    else {
+                                        return Err(malformed());
+                                    };
+                                    if !push_event(
+                                        &mut stream,
+                                        PortableHashEvent::Pid(value.identity.id()),
+                                        &mut work,
+                                    )? {
+                                        return Ok(None);
+                                    }
+                                }
+                                DescriptorRecordKind::ResidentPort => {
+                                    let ResidentDescriptorView::Port(value) = self
+                                        .owner
+                                        .project_descriptor_in_source(descriptor, Some(source))
+                                        .map_err(|_| malformed())?
+                                    else {
+                                        return Err(malformed());
+                                    };
+                                    if !push_event(
+                                        &mut stream,
+                                        PortableHashEvent::Port(value.identity.id()),
+                                        &mut work,
+                                    )? {
+                                        return Ok(None);
+                                    }
+                                }
+                                DescriptorRecordKind::ResidentRef
+                                | DescriptorRecordKind::ResidentMagicRef => {
+                                    let id = match self
+                                        .owner
+                                        .project_descriptor_in_source(descriptor, Some(source))
+                                        .map_err(|_| malformed())?
+                                    {
+                                        ResidentDescriptorView::Ref(value) => {
+                                            value.identity.ids().first().copied().unwrap_or(0)
+                                        }
+                                        ResidentDescriptorView::MagicRef(value) => {
+                                            value.identity.ids().first().copied().unwrap_or(0)
+                                        }
+                                        _ => return Err(malformed()),
+                                    };
+                                    if !push_event(
+                                        &mut stream,
+                                        PortableHashEvent::Reference(id),
+                                        &mut work,
+                                    )? {
+                                        return Ok(None);
+                                    }
+                                }
+                                _ => return Ok(None),
+                            }
+                        }
+                    },
+                }
+            }
+            Ok(stream.finish().ok())
+        })
     }
 
     /// Lend the head and tail of one direct cons cell.

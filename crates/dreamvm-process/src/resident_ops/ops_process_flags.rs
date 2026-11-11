@@ -280,4 +280,19 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             process.is_some_and(|p| p.is_gc_desired_from_gc_info(&observation.gc_info, stack_words))
         })
     }
+
+    /// Fast O(1) check for forced GC or non-zero received fragment words on the current actor.
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn actor_force_gc_or_received_fragment_words(&self, pid: &Pid) -> (bool, usize) {
+        self.read_actor_process(pid, |process| {
+            process.map_or((false, 0), |p| {
+                (
+                    p.flags.gc_request.is_some(),
+                    p.inbox.received_fragment_words(),
+                )
+            })
+        })
+    }
 }

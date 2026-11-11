@@ -617,6 +617,8 @@ pub use stdlib::{SelectedRaise3Decision, selected_raise_3_decision};
 #[doc(hidden)]
 pub use dispatch::SavedCallDispatch;
 #[doc(hidden)]
+pub use dispatch::SelectedInlineStatelessBif;
+#[doc(hidden)]
 pub use dispatch::SelectedSmallArithmeticOperator;
 #[doc(hidden)]
 pub use dispatch::SelectedUnaryNumericOperator;

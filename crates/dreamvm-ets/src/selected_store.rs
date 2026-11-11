@@ -666,6 +666,22 @@ impl ResidentEtsHashTable {
         }
     }
 
+    /// Probe exact-hash candidates under a short read guard without cloning
+    /// `Arc` version or accounting handles.
+    #[doc(hidden)]
+    pub fn with_borrowed_candidates<R>(
+        &self,
+        exact_hash: u64,
+        f: impl FnOnce(dreamvm_term::ResidentEtsHashBorrowedCandidates<'_>) -> R,
+    ) -> Result<R, dreamvm_term::ResidentEtsSetStoreRejection> {
+        let current = self
+            .publication
+            .read()
+            .expect("selected ETS hash publication poisoned");
+        let candidates = current.version.borrowed_candidates(exact_hash)?;
+        Ok(f(candidates))
+    }
+
     /// Retain the current version only when its publication lock is free.
     ///
     /// Crashdump capture uses this path from a panic hook, where waiting for

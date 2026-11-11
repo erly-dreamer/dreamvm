@@ -880,6 +880,45 @@ impl ActivatedModuleLiteralTermRef<'_> {
         })
     }
 
+    /// Return the exact length of a proper list when its length is at most
+    /// `limit`. Improper lists, non-lists, and longer lists return `Ok(None)`.
+    #[doc(hidden)]
+    pub fn proper_list_len_bounded(
+        &self,
+        limit: usize,
+    ) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
+        let mut current = self
+            .root_value()
+            .map_err(map_semantic_projection_rejection)?;
+        let mut count = 0_usize;
+        loop {
+            match current {
+                SemanticValue::Scalar(SemanticScalar::Nil) => return Ok(Some(count)),
+                SemanticValue::Object(object) => {
+                    let ActivatedModuleLiteralTermSource::Forest(source) = &self.source else {
+                        return Ok(None);
+                    };
+                    if !matches!(
+                        source
+                            .object_header(object)
+                            .map_err(map_semantic_projection_rejection)?,
+                        super::super::persistent_map_store::SemanticObjectHeader::Cons
+                    ) {
+                        return Ok(None);
+                    }
+                    if count == limit {
+                        return Ok(None);
+                    }
+                    current = source
+                        .object_field_value(object, 1)
+                        .map_err(map_semantic_projection_rejection)?;
+                    count += 1;
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+
     fn object(&self) -> Result<Option<PreparedSemanticObject>, RegionSetTermProjectionRejection> {
         Ok(
             match self

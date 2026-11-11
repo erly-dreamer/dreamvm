@@ -151,8 +151,8 @@ pub enum LexicalFunctionArityArgument {
 
 pub use atom_resolver::AtomResolver;
 pub use ets_store::{
-    ResidentEtsHashAnchorTransform, ResidentEtsHashCandidate, ResidentEtsHashKeyCursor,
-    ResidentEtsHashMutationFailure, ResidentEtsHashPreparedMutation,
+    ResidentEtsHashAnchorTransform, ResidentEtsHashBorrowedCandidates, ResidentEtsHashCandidate,
+    ResidentEtsHashKeyCursor, ResidentEtsHashMutationFailure, ResidentEtsHashPreparedMutation,
     ResidentEtsHashPreparedRemoval, ResidentEtsHashQueryRoute, ResidentEtsHashRemovalFailure,
     ResidentEtsHashSelectedRoute, ResidentEtsHashSlotCursor, ResidentEtsHashSlotStep,
     ResidentEtsHashSnapshot, ResidentEtsHashSnapshotStep, ResidentEtsHashStatistics,

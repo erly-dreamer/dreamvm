@@ -3020,6 +3020,1150 @@ impl RegionSetOwner {
         ))
     }
 
+    pub(super) fn append_reversed_proper_list_in_geometry(
+        &mut self,
+        geometry: &SegmentGeometry,
+        list_word: ExecutionWord,
+        tail_word: ExecutionWord,
+        max_cells: usize,
+    ) -> Result<Option<(ExecutionWord, CanonicalDescriptor, usize)>, RegionSetTermBuildRejection>
+    {
+        const CAP: usize = 39;
+        let limit = max_cells.min(CAP);
+        let mut heads = [ExecutionWord::nil(); CAP];
+        let len = {
+            let source = LiveB5Source::from_geometry(self, geometry)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            let mut count = 0_usize;
+            let mut word = list_word;
+            loop {
+                match word
+                    .decode()
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                {
+                    DecodedExecutionWord::Nil => break count,
+                    DecodedExecutionWord::Direct(reference)
+                        if reference.kind() == DirectKind::Cons =>
+                    {
+                        if count == limit {
+                            return Ok(None);
+                        }
+                        let (space, start, kind) = source
+                            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                        if kind != DirectKind::Cons {
+                            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                        }
+                        let head = source
+                            .word(space, start)
+                            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                            .decode_execution()
+                            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                        let tail = source
+                            .word(space, start + 1)
+                            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                            .decode_execution()
+                            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                        heads[count] = head;
+                        count += 1;
+                        word = tail;
+                    }
+                    DecodedExecutionWord::External(reference)
+                        if reference.kind() == ExternalKind::Cons =>
+                    {
+                        if count == limit {
+                            return Ok(None);
+                        }
+                        let Some(view) = term_ref::literal_area_object_view(
+                            self,
+                            &source,
+                            reference,
+                            ExternalKind::Cons,
+                        )
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                        else {
+                            return Ok(None);
+                        };
+                        if view.shape() != FragmentObjectShape::Cons || view.physical_words() != 2 {
+                            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                        }
+                        let location = RelocationWordLocation::Root(0);
+                        let head = view
+                            .public_value_at(0, location)
+                            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                            .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                        let tail = view
+                            .public_value_at(1, location)
+                            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                            .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                        heads[count] = head;
+                        count += 1;
+                        word = tail;
+                    }
+                    DecodedExecutionWord::NonValue => {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    _ => return Ok(None),
+                }
+            }
+        };
+        if len == 0 {
+            return Ok(Some((tail_word, geometry.descriptor, 0)));
+        }
+        let words = len * 2;
+        let core = self
+            .core
+            .as_mut()
+            .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        core.validate_geometry()
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        let descriptor = core.descriptor;
+        if descriptor != geometry.descriptor {
+            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+        }
+        let start = descriptor.young_len;
+        let end = start
+            .checked_add(words)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if end > descriptor.young_capacity || !collection::direct_tail_fits(descriptor, end) {
+            return Ok(None);
+        }
+        for index in start..end {
+            if core
+                .young
+                .start(index)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                .shape
+                != DirectStartShape::Vacant
+            {
+                return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+            }
+        }
+        let mut acc = tail_word;
+        for (i, &head) in heads[..len].iter().enumerate() {
+            let cell_start = start + i * 2;
+            let pointer = core
+                .young
+                .pointer(cell_start)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            core.young.words[cell_start] = ObjectStorageWord::execution(head);
+            core.young.words[cell_start + 1] = ObjectStorageWord::execution(acc);
+            core.young
+                .set_start(
+                    cell_start,
+                    DirectStartMetadata::heap(DirectStartShape::Cons),
+                )
+                .expect("admitted reversed cons start fits");
+            core.young
+                .set_start(
+                    cell_start + 1,
+                    DirectStartMetadata::heap(DirectStartShape::Interior),
+                )
+                .expect("admitted reversed cons tail fits");
+            acc = ExecutionWord::direct(pointer, DirectKind::Cons)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        }
+        core.descriptor = CanonicalDescriptor {
+            young_len: end,
+            ..descriptor
+        };
+        let mut stock = RegionSetHeapWordObservation::default();
+        stock
+            .include_cold(HeapObjectAge::Fresh, HeapObjectPlacement::Heap, words)
+            .expect("appended reversed cons stock fits");
+        core.add_heap_word_stock(stock);
+        Ok(Some((acc, core.descriptor, words)))
+    }
+
+    pub(super) fn append_atom_codepoints_in_geometry(
+        &mut self,
+        geometry: &SegmentGeometry,
+        atom_word: ExecutionWord,
+    ) -> Result<Option<(ExecutionWord, CanonicalDescriptor, usize)>, RegionSetTermBuildRejection>
+    {
+        const CAP: usize = 64;
+        let DecodedExecutionWord::Atom(index) = atom_word
+            .decode()
+            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+        else {
+            return Ok(None);
+        };
+        let atom = crate::atom_registry::resolve(index)
+            .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        let mut chars = [0_i64; CAP];
+        let mut len = 0_usize;
+        for ch in atom.name().chars() {
+            if len == CAP {
+                return Ok(None);
+            }
+            chars[len] = i64::from(u32::from(ch));
+            len += 1;
+        }
+        if len == 0 {
+            return Ok(Some((ExecutionWord::nil(), geometry.descriptor, 0)));
+        }
+        let words = len * 2;
+        let core = self
+            .core
+            .as_mut()
+            .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        core.validate_geometry()
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        let descriptor = core.descriptor;
+        if descriptor != geometry.descriptor {
+            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+        }
+        let start = descriptor.young_len;
+        let end = start
+            .checked_add(words)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if end > descriptor.young_capacity || !collection::direct_tail_fits(descriptor, end) {
+            return Ok(None);
+        }
+        for index in start..end {
+            if core
+                .young
+                .start(index)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                .shape
+                != DirectStartShape::Vacant
+            {
+                return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+            }
+        }
+        let mut acc = ExecutionWord::nil();
+        for (i, &cp) in chars[..len].iter().rev().enumerate() {
+            let cell_start = start + i * 2;
+            let pointer = core
+                .young
+                .pointer(cell_start)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            let head = ExecutionWord::small(cp)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            core.young.words[cell_start] = ObjectStorageWord::execution(head);
+            core.young.words[cell_start + 1] = ObjectStorageWord::execution(acc);
+            core.young
+                .set_start(
+                    cell_start,
+                    DirectStartMetadata::heap(DirectStartShape::Cons),
+                )
+                .expect("admitted atom_to_list cons start fits");
+            core.young
+                .set_start(
+                    cell_start + 1,
+                    DirectStartMetadata::heap(DirectStartShape::Interior),
+                )
+                .expect("admitted atom_to_list cons tail fits");
+            acc = ExecutionWord::direct(pointer, DirectKind::Cons)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        }
+        core.descriptor = CanonicalDescriptor {
+            young_len: end,
+            ..descriptor
+        };
+        let mut stock = RegionSetHeapWordObservation::default();
+        stock
+            .include_cold(HeapObjectAge::Fresh, HeapObjectPlacement::Heap, words)
+            .expect("appended atom_to_list cons stock fits");
+        core.add_heap_word_stock(stock);
+        Ok(Some((acc, core.descriptor, words)))
+    }
+
+    pub(super) fn append_setelement_in_geometry(
+        &mut self,
+        geometry: &SegmentGeometry,
+        index_one_based: i64,
+        tuple_word: ExecutionWord,
+        value_word: ExecutionWord,
+    ) -> Result<Option<(ExecutionWord, CanonicalDescriptor, usize)>, RegionSetTermBuildRejection>
+    {
+        const CAP: usize = 16;
+        if index_one_based < 1 {
+            return Ok(None);
+        }
+        let Some(target_idx) = usize::try_from(index_one_based - 1).ok() else {
+            return Ok(None);
+        };
+        let mut fields = [ExecutionWord::nil(); CAP];
+        let arity = {
+            let source = LiveB5Source::from_geometry(self, geometry)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            match tuple_word
+                .decode()
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+            {
+                DecodedExecutionWord::Direct(reference)
+                    if reference.kind() == DirectKind::Boxed =>
+                {
+                    let (space, start, kind) = source
+                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    if kind != DirectKind::Boxed {
+                        return Ok(None);
+                    }
+                    let ObjectStorageControl::Header(header) = source
+                        .word(space, start)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                        .decode_control()
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                    else {
+                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                    };
+                    if header.kind() != ObjectKind::Tuple {
+                        return Ok(None);
+                    }
+                    let arity = usize::try_from(header.payload_words())
+                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                    if arity == 0 || arity > CAP || target_idx >= arity {
+                        return Ok(None);
+                    }
+                    for (slot, offset) in fields[..arity].iter_mut().zip(0..arity) {
+                        *slot = source
+                            .word(space, start + 1 + offset)
+                            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                            .decode_execution()
+                            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    }
+                    arity
+                }
+                DecodedExecutionWord::External(reference)
+                    if reference.kind() == ExternalKind::Boxed =>
+                {
+                    let Some(view) = term_ref::literal_area_object_view(
+                        self,
+                        &source,
+                        reference,
+                        ExternalKind::Boxed,
+                    )
+                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                    else {
+                        return Ok(None);
+                    };
+                    if view.shape() != FragmentObjectShape::Tuple || view.physical_words() < 2 {
+                        return Ok(None);
+                    }
+                    let arity = view.physical_words() - 1;
+                    if arity > CAP || target_idx >= arity {
+                        return Ok(None);
+                    }
+                    let location = RelocationWordLocation::Root(0);
+                    for (slot, offset) in fields[..arity].iter_mut().zip(0..arity) {
+                        *slot = view
+                            .public_value_at(1 + offset, location)
+                            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                            .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    }
+                    arity
+                }
+                _ => return Ok(None),
+            }
+        };
+        fields[target_idx] = value_word;
+        let words = arity + 1;
+        let core = self
+            .core
+            .as_mut()
+            .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        core.validate_geometry()
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        let descriptor = core.descriptor;
+        if descriptor != geometry.descriptor {
+            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+        }
+        let start = descriptor.young_len;
+        let end = start
+            .checked_add(words)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if end > descriptor.young_capacity || !collection::direct_tail_fits(descriptor, end) {
+            return Ok(None);
+        }
+        for index in start..end {
+            if core
+                .young
+                .start(index)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                .shape
+                != DirectStartShape::Vacant
+            {
+                return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+            }
+        }
+        let pointer = core
+            .young
+            .pointer(start)
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        let result = ExecutionWord::direct(pointer, DirectKind::Boxed)
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        core.young.words[start] = ObjectStorageWord::header(ObjectKind::Tuple, arity as u64)
+            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        for (offset, &field) in fields[..arity].iter().enumerate() {
+            core.young.words[start + 1 + offset] = ObjectStorageWord::execution(field);
+        }
+        core.young
+            .set_start(start, DirectStartMetadata::heap(DirectStartShape::Boxed))
+            .expect("admitted setelement tuple start fits");
+        for index in (start + 1)..end {
+            core.young
+                .set_start(index, DirectStartMetadata::heap(DirectStartShape::Interior))
+                .expect("admitted setelement tuple interior fits");
+        }
+        core.descriptor = CanonicalDescriptor {
+            young_len: end,
+            ..descriptor
+        };
+        let mut stock = RegionSetHeapWordObservation::default();
+        stock
+            .include_cold(HeapObjectAge::Fresh, HeapObjectPlacement::Heap, words)
+            .expect("appended setelement tuple stock fits");
+        core.add_heap_word_stock(stock);
+        Ok(Some((result, core.descriptor, words)))
+    }
+
+    pub(super) fn append_binary_part_in_geometry(
+        &mut self,
+        geometry: &SegmentGeometry,
+        subject_word: ExecutionWord,
+        byte_start: usize,
+        byte_len: usize,
+    ) -> Result<
+        Option<(ExecutionWord, CanonicalDescriptor, usize, usize)>,
+        RegionSetTermBuildRejection,
+    > {
+        enum PreparedPart {
+            Inline {
+                bytes: [u8; 64],
+                byte_len: usize,
+            },
+            Leased {
+                bit_len: u64,
+                absolute_bit_start: u64,
+                lease_word: ExecutionWord,
+                slot_generation: u64,
+            },
+        }
+
+        let Some(byte_end) = byte_start.checked_add(byte_len) else {
+            return Ok(None);
+        };
+        let prepared = {
+            let source = LiveB5Source::from_geometry(self, geometry)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            match subject_word
+                .decode()
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+            {
+                DecodedExecutionWord::Direct(reference)
+                    if reference.kind() == DirectKind::Boxed =>
+                {
+                    let (space, start, kind) = source
+                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    if kind != DirectKind::Boxed {
+                        return Ok(None);
+                    }
+                    let ObjectStorageControl::Header(header) = source
+                        .word(space, start)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                        .decode_control()
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                    else {
+                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                    };
+                    if header.kind() != ObjectKind::Binary {
+                        return Ok(None);
+                    }
+                    let window = source
+                        .validate_binary_window(space, start, header)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    if window.active_writable_epoch.is_some() || !window.bit_len.is_multiple_of(8) {
+                        return Ok(None);
+                    }
+                    let total_bytes = usize::try_from(window.bit_len / 8)
+                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                    if byte_end > total_bytes {
+                        return Ok(None);
+                    }
+                    if byte_len <= 64 {
+                        let mut bytes = [0_u8; 64];
+                        if let Some(lease) = window.lease {
+                            let Some(bit_start) = window.bit_start else {
+                                return Ok(None);
+                            };
+                            if !bit_start.is_multiple_of(8) {
+                                return Ok(None);
+                            }
+                            let (_, _, record) = source
+                                .record_pointer(lease.slot_index)
+                                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                            if record.binary_lease().writable_epoch != 0 {
+                                return Ok(None);
+                            }
+                            let backing = record.binary_lease().owner.accessible_bytes();
+                            let base = usize::try_from(bit_start / 8)
+                                .ok()
+                                .and_then(|b| b.checked_add(byte_start))
+                                .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                            let slice = backing
+                                .get(base..base + byte_len)
+                                .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                            bytes[..byte_len].copy_from_slice(slice);
+                        } else {
+                            let mut all = [0_u8; 64];
+                            let src_words = total_bytes.div_ceil(8);
+                            for w in 0..src_words {
+                                let raw = source
+                                    .word(space, start + 3 + w)
+                                    .map_err(|_| {
+                                        RegionSetTermBuildRejection::OwnerStorageInvariant
+                                    })?
+                                    .raw()
+                                    .to_be_bytes();
+                                let dst_off = w * 8;
+                                let copy_n = (total_bytes - dst_off).min(8);
+                                all[dst_off..dst_off + copy_n].copy_from_slice(&raw[..copy_n]);
+                            }
+                            bytes[..byte_len].copy_from_slice(&all[byte_start..byte_end]);
+                        }
+                        PreparedPart::Inline { bytes, byte_len }
+                    } else {
+                        let (Some(lease), Some(window_bit_start)) =
+                            (window.lease, window.bit_start)
+                        else {
+                            return Ok(None);
+                        };
+                        let (_, _, record) = source
+                            .record_pointer(lease.slot_index)
+                            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                        if record.binary_lease().writable_epoch != 0 {
+                            return Ok(None);
+                        }
+                        let bit_offset = (byte_start as u64)
+                            .checked_mul(8)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                        let absolute_bit_start = window_bit_start
+                            .checked_add(bit_offset)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                        let bit_len = (byte_len as u64)
+                            .checked_mul(8)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                        let one_based_slot = u32::try_from(lease.slot_index)
+                            .ok()
+                            .and_then(|s| s.checked_add(1))
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                        let lease_word =
+                            ExecutionWord::external(ExternalKind::Boxed, one_based_slot, 0)
+                                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                        PreparedPart::Leased {
+                            bit_len,
+                            absolute_bit_start,
+                            lease_word,
+                            slot_generation: lease.slot_generation.get(),
+                        }
+                    }
+                }
+                DecodedExecutionWord::External(reference)
+                    if reference.kind() == ExternalKind::Boxed && byte_len <= 64 =>
+                {
+                    let Some(view) = term_ref::literal_area_object_view(
+                        self,
+                        &source,
+                        reference,
+                        ExternalKind::Boxed,
+                    )
+                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                    else {
+                        return Ok(None);
+                    };
+                    if view.shape() != FragmentObjectShape::Binary {
+                        return Ok(None);
+                    }
+                    let binary = view
+                        .area()
+                        .joined_binary_semantic_view(view.root())
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    if binary.kind() != ObjectKind::Binary || !binary.bit_len().is_multiple_of(8) {
+                        return Ok(None);
+                    }
+                    let total_bytes = usize::try_from(binary.bit_len() / 8)
+                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                    if byte_end > total_bytes {
+                        return Ok(None);
+                    }
+                    let mut bytes = [0_u8; 64];
+                    let mut copied = 0_usize;
+                    while copied < byte_len {
+                        let bit_start = ((byte_start + copied) as u64) * 8;
+                        let (chunk, _) = binary
+                            .chunk_bits(bit_start)
+                            .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                        let raw = chunk.to_be_bytes();
+                        let copy_n = (byte_len - copied).min(8);
+                        bytes[copied..copied + copy_n].copy_from_slice(&raw[..copy_n]);
+                        copied += copy_n;
+                    }
+                    PreparedPart::Inline { bytes, byte_len }
+                }
+                _ => return Ok(None),
+            }
+        };
+
+        let core = self
+            .core
+            .as_mut()
+            .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        core.validate_geometry()
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        let descriptor = core.descriptor;
+        if descriptor != geometry.descriptor {
+            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+        }
+        let start = descriptor.young_len;
+        match prepared {
+            PreparedPart::Inline { bytes, byte_len } => {
+                let data_words = byte_len.div_ceil(8);
+                let physical_words = 3 + data_words;
+                let stock_words = 2 + data_words;
+                let end = start
+                    .checked_add(physical_words)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                if end > descriptor.young_capacity || !collection::direct_tail_fits(descriptor, end)
+                {
+                    return Ok(None);
+                }
+                for index in start..end {
+                    if core
+                        .young
+                        .start(index)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                        .shape
+                        != DirectStartShape::Vacant
+                    {
+                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                    }
+                }
+                let pointer = core
+                    .young
+                    .pointer(start)
+                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                let result = ExecutionWord::direct(pointer, DirectKind::Boxed)
+                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                core.young.words[start] =
+                    ObjectStorageWord::header(ObjectKind::Binary, stock_words as u64)
+                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                core.young.words[start + 1] = ObjectStorageWord::from_raw(BINARY_WINDOW_INLINE);
+                core.young.words[start + 2] = ObjectStorageWord::from_raw((byte_len * 8) as u64);
+                for w in 0..data_words {
+                    let mut chunk = [0_u8; 8];
+                    let src_off = w * 8;
+                    let copy_n = (byte_len - src_off).min(8);
+                    chunk[..copy_n].copy_from_slice(&bytes[src_off..src_off + copy_n]);
+                    core.young.words[start + 3 + w] =
+                        ObjectStorageWord::from_raw(u64::from_be_bytes(chunk));
+                }
+                core.young
+                    .set_start(start, DirectStartMetadata::heap(DirectStartShape::Boxed))
+                    .expect("admitted inline binary_part start fits");
+                for index in (start + 1)..end {
+                    core.young
+                        .set_start(index, DirectStartMetadata::heap(DirectStartShape::Interior))
+                        .expect("admitted inline binary_part interior fits");
+                }
+                core.descriptor = CanonicalDescriptor {
+                    young_len: end,
+                    ..descriptor
+                };
+                let mut stock = RegionSetHeapWordObservation::default();
+                stock
+                    .include_cold(HeapObjectAge::Fresh, HeapObjectPlacement::Heap, stock_words)
+                    .expect("appended inline binary_part stock fits");
+                core.add_heap_word_stock(stock);
+                Ok(Some((
+                    result,
+                    core.descriptor,
+                    physical_words,
+                    ERL_SUB_BITS_WORDS,
+                )))
+            }
+            PreparedPart::Leased {
+                bit_len,
+                absolute_bit_start,
+                lease_word,
+                slot_generation,
+            } => {
+                let physical_words = 6;
+                let stock_words = 5;
+                let end = start
+                    .checked_add(physical_words)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                if end > descriptor.young_capacity || !collection::direct_tail_fits(descriptor, end)
+                {
+                    return Ok(None);
+                }
+                for index in start..end {
+                    if core
+                        .young
+                        .start(index)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                        .shape
+                        != DirectStartShape::Vacant
+                    {
+                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                    }
+                }
+                let pointer = core
+                    .young
+                    .pointer(start)
+                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                let result = ExecutionWord::direct(pointer, DirectKind::Boxed)
+                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                core.young.words[start] = ObjectStorageWord::header(ObjectKind::Binary, 5)
+                    .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                core.young.words[start + 1] = ObjectStorageWord::from_raw(BINARY_WINDOW_LEASED);
+                core.young.words[start + 2] = ObjectStorageWord::from_raw(bit_len);
+                core.young.words[start + 3] = ObjectStorageWord::from_raw(absolute_bit_start);
+                core.young.words[start + 4] = ObjectStorageWord::execution(lease_word);
+                core.young.words[start + 5] = ObjectStorageWord::from_raw(slot_generation);
+                core.young
+                    .set_start(start, DirectStartMetadata::heap(DirectStartShape::Boxed))
+                    .expect("admitted leased binary_part start fits");
+                for index in (start + 1)..end {
+                    core.young
+                        .set_start(index, DirectStartMetadata::heap(DirectStartShape::Interior))
+                        .expect("admitted leased binary_part interior fits");
+                }
+                core.descriptor = CanonicalDescriptor {
+                    young_len: end,
+                    ..descriptor
+                };
+                let mut stock = RegionSetHeapWordObservation::default();
+                stock
+                    .include_cold(HeapObjectAge::Fresh, HeapObjectPlacement::Heap, stock_words)
+                    .expect("appended leased binary_part stock fits");
+                core.add_heap_word_stock(stock);
+                Ok(Some((
+                    result,
+                    core.descriptor,
+                    physical_words,
+                    ERL_SUB_BITS_WORDS,
+                )))
+            }
+        }
+    }
+
+    pub(super) fn append_ets_roots_list_in_geometry(
+        &mut self,
+        geometry: &SegmentGeometry,
+        roots: &[crate::execution_word::persistent_map::PersistentRoot],
+    ) -> Result<
+        Option<(ExecutionWord, CanonicalDescriptor, usize, usize)>,
+        RegionSetTermBuildRejection,
+    > {
+        use crate::execution_word::persistent_map::PersistentRootProjection;
+        use crate::execution_word::structural_fragment::FragmentBinaryProjection;
+
+        const MAX_BUCKET_OBJECTS: usize = 8;
+        const MAX_TOTAL_WORDS: usize = 256;
+        const MAX_DEPTH: usize = 8;
+
+        fn measure_fragment_word(
+            backing: &crate::execution_word::structural_fragment::FragmentBackingV1,
+            word: FragmentStorageWord,
+            depth: usize,
+            total_words: &mut usize,
+            stock_words: &mut usize,
+        ) -> Result<bool, RegionSetTermBuildRejection> {
+            match word
+                .decode()
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+            {
+                DecodedFragmentStorageWord::Small(v) => {
+                    ExecutionWord::small(v)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    Ok(true)
+                }
+                DecodedFragmentStorageWord::Atom(idx) => {
+                    ExecutionWord::atom(idx)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    Ok(true)
+                }
+                DecodedFragmentStorageWord::Nil | DecodedFragmentStorageWord::EmptyTuple => {
+                    Ok(true)
+                }
+                DecodedFragmentStorageWord::Local(reference) => {
+                    let resolved = backing
+                        .resolve_reference(reference)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    measure_fragment_object(backing, resolved, depth + 1, total_words, stock_words)
+                }
+                DecodedFragmentStorageWord::Header(_) => {
+                    Err(RegionSetTermBuildRejection::OwnerStorageInvariant)
+                }
+            }
+        }
+
+        fn measure_fragment_object(
+            backing: &crate::execution_word::structural_fragment::FragmentBackingV1,
+            resolved: crate::execution_word::structural_fragment::ResolvedFragmentRoot,
+            depth: usize,
+            total_words: &mut usize,
+            stock_words: &mut usize,
+        ) -> Result<bool, RegionSetTermBuildRejection> {
+            if depth > MAX_DEPTH {
+                return Ok(false);
+            }
+            match resolved.shape() {
+                FragmentObjectShape::Tuple => {
+                    let fields = backing
+                        .object_fields(resolved)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    if fields.len() > 16 {
+                        return Ok(false);
+                    }
+                    ObjectStorageWord::header(ObjectKind::Tuple, fields.len() as u64)
+                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                    for &field in fields {
+                        if !measure_fragment_word(backing, field, depth, total_words, stock_words)?
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    let n = 1 + fields.len();
+                    *total_words = total_words.saturating_add(n);
+                    *stock_words = stock_words.saturating_add(n);
+                    Ok(*total_words <= MAX_TOTAL_WORDS)
+                }
+                FragmentObjectShape::Cons => {
+                    let fields = backing
+                        .object_fields(resolved)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    let [head_f, tail_f] = *fields else {
+                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                    };
+                    if !measure_fragment_word(backing, head_f, depth, total_words, stock_words)?
+                        || !measure_fragment_word(backing, tail_f, depth, total_words, stock_words)?
+                    {
+                        return Ok(false);
+                    }
+                    *total_words = total_words.saturating_add(2);
+                    *stock_words = stock_words.saturating_add(2);
+                    Ok(*total_words <= MAX_TOTAL_WORDS)
+                }
+                FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => {
+                    let FragmentBinaryProjection::Inline {
+                        kind,
+                        bit_len,
+                        data,
+                    } = backing
+                        .binary_projection(resolved)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                    else {
+                        return Ok(false);
+                    };
+                    if bit_len > BINARY_INLINE_BITS_LIMIT
+                        || Some(data.len()) != usize::try_from(bit_len.div_ceil(64)).ok()
+                    {
+                        return Ok(false);
+                    }
+                    let payload_words = 2 + data.len();
+                    let physical_words = 3 + data.len();
+                    ObjectStorageWord::header(kind, payload_words as u64)
+                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                    *total_words = total_words.saturating_add(physical_words);
+                    *stock_words = stock_words.saturating_add(payload_words);
+                    Ok(*total_words <= MAX_TOTAL_WORDS)
+                }
+                _ => Ok(false),
+            }
+        }
+
+        fn emit_fragment_word(
+            young: &mut super::physical::DirectBuffer,
+            cursor: &mut usize,
+            backing: &crate::execution_word::structural_fragment::FragmentBackingV1,
+            word: FragmentStorageWord,
+        ) -> Result<ExecutionWord, RegionSetTermBuildRejection> {
+            match word
+                .decode()
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+            {
+                DecodedFragmentStorageWord::Small(v) => ExecutionWord::small(v)
+                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant),
+                DecodedFragmentStorageWord::Atom(idx) => ExecutionWord::atom(idx)
+                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant),
+                DecodedFragmentStorageWord::Nil => Ok(ExecutionWord::nil()),
+                DecodedFragmentStorageWord::EmptyTuple => Ok(ExecutionWord::empty_tuple()),
+                DecodedFragmentStorageWord::Local(reference) => {
+                    let resolved = backing
+                        .resolve_reference(reference)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    emit_fragment_object(young, cursor, backing, resolved)
+                }
+                DecodedFragmentStorageWord::Header(_) => {
+                    Err(RegionSetTermBuildRejection::OwnerStorageInvariant)
+                }
+            }
+        }
+
+        fn emit_fragment_object(
+            young: &mut super::physical::DirectBuffer,
+            cursor: &mut usize,
+            backing: &crate::execution_word::structural_fragment::FragmentBackingV1,
+            resolved: crate::execution_word::structural_fragment::ResolvedFragmentRoot,
+        ) -> Result<ExecutionWord, RegionSetTermBuildRejection> {
+            match resolved.shape() {
+                FragmentObjectShape::Tuple => {
+                    let fields = backing
+                        .object_fields(resolved)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    let mut built = [ExecutionWord::nil(); 16];
+                    for (slot, &field) in built[..fields.len()].iter_mut().zip(fields.iter()) {
+                        *slot = emit_fragment_word(young, cursor, backing, field)?;
+                    }
+                    let abs = *cursor;
+                    *cursor += 1 + fields.len();
+                    young.words[abs] =
+                        ObjectStorageWord::header(ObjectKind::Tuple, fields.len() as u64)
+                            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                    young
+                        .set_start(abs, DirectStartMetadata::heap(DirectStartShape::Boxed))
+                        .expect("admitted ETS tuple start fits");
+                    for (i, &w) in built[..fields.len()].iter().enumerate() {
+                        young.words[abs + 1 + i] = ObjectStorageWord::execution(w);
+                        young
+                            .set_start(
+                                abs + 1 + i,
+                                DirectStartMetadata::heap(DirectStartShape::Interior),
+                            )
+                            .expect("admitted ETS tuple field fits");
+                    }
+                    let ptr = young
+                        .pointer(abs)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    ExecutionWord::direct(ptr, DirectKind::Boxed)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)
+                }
+                FragmentObjectShape::Cons => {
+                    let fields = backing
+                        .object_fields(resolved)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    let [head_f, tail_f] = *fields else {
+                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                    };
+                    let head_w = emit_fragment_word(young, cursor, backing, head_f)?;
+                    let tail_w = emit_fragment_word(young, cursor, backing, tail_f)?;
+                    let abs = *cursor;
+                    *cursor += 2;
+                    young.words[abs] = ObjectStorageWord::execution(head_w);
+                    young.words[abs + 1] = ObjectStorageWord::execution(tail_w);
+                    young
+                        .set_start(abs, DirectStartMetadata::heap(DirectStartShape::Cons))
+                        .expect("admitted ETS cons start fits");
+                    young
+                        .set_start(
+                            abs + 1,
+                            DirectStartMetadata::heap(DirectStartShape::Interior),
+                        )
+                        .expect("admitted ETS cons tail fits");
+                    let ptr = young
+                        .pointer(abs)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    ExecutionWord::direct(ptr, DirectKind::Cons)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)
+                }
+                FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => {
+                    let FragmentBinaryProjection::Inline {
+                        kind,
+                        bit_len,
+                        data,
+                    } = backing
+                        .binary_projection(resolved)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                    else {
+                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                    };
+                    let payload_words = 2 + data.len();
+                    let physical_words = 3 + data.len();
+                    let abs = *cursor;
+                    *cursor += physical_words;
+                    young.words[abs] = ObjectStorageWord::header(kind, payload_words as u64)
+                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                    young.words[abs + 1] = ObjectStorageWord::from_raw(BINARY_WINDOW_INLINE);
+                    young.words[abs + 2] = ObjectStorageWord::from_raw(bit_len);
+                    young
+                        .set_start(abs, DirectStartMetadata::heap(DirectStartShape::Boxed))
+                        .expect("admitted ETS binary start fits");
+                    young
+                        .set_start(
+                            abs + 1,
+                            DirectStartMetadata::heap(DirectStartShape::Interior),
+                        )
+                        .expect("admitted ETS binary window fits");
+                    young
+                        .set_start(
+                            abs + 2,
+                            DirectStartMetadata::heap(DirectStartShape::Interior),
+                        )
+                        .expect("admitted ETS binary bit_len fits");
+                    for (i, w) in data.iter().enumerate() {
+                        young.words[abs + 3 + i] =
+                            ObjectStorageWord::from_raw(w.scalar_payload_bits());
+                        young
+                            .set_start(
+                                abs + 3 + i,
+                                DirectStartMetadata::heap(DirectStartShape::Interior),
+                            )
+                            .expect("admitted ETS binary payload fits");
+                    }
+                    let ptr = young
+                        .pointer(abs)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    ExecutionWord::direct(ptr, DirectKind::Boxed)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)
+                }
+                _ => Err(RegionSetTermBuildRejection::OwnerStorageInvariant),
+            }
+        }
+
+        if roots.is_empty() {
+            return Ok(Some((ExecutionWord::nil(), geometry.descriptor, 0, 0)));
+        }
+        if roots.len() > MAX_BUCKET_OBJECTS {
+            return Ok(None);
+        }
+
+        let mut total_words = 0usize;
+        let mut stock_words = 0usize;
+        for root in roots {
+            match root
+                .project()
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+            {
+                PersistentRootProjection::Inline(imm) => {
+                    if let Some(v) = imm.as_small() {
+                        ExecutionWord::small(v)
+                            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    } else if imm.as_atom().is_some() || imm.is_nil() || imm.is_empty_tuple() {
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                PersistentRootProjection::Fragment { backing, resolved } => {
+                    if !measure_fragment_object(
+                        backing,
+                        resolved,
+                        0,
+                        &mut total_words,
+                        &mut stock_words,
+                    )? {
+                        return Ok(None);
+                    }
+                }
+                PersistentRootProjection::NestedMap => {
+                    return Ok(None);
+                }
+            }
+        }
+        let cons_words = 2 * roots.len();
+        total_words = total_words.saturating_add(cons_words);
+        stock_words = stock_words.saturating_add(cons_words);
+        if total_words > MAX_TOTAL_WORDS {
+            return Ok(None);
+        }
+
+        let core = self
+            .core
+            .as_mut()
+            .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        core.validate_geometry()
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        let descriptor = core.descriptor;
+        if descriptor != geometry.descriptor {
+            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+        }
+        let base_start = descriptor.young_len;
+        let Some(end) = base_start.checked_add(total_words) else {
+            return Ok(None);
+        };
+        if end > descriptor.young_capacity || !collection::direct_tail_fits(descriptor, end) {
+            return Ok(None);
+        }
+        for index in base_start..end {
+            if core
+                .young
+                .start(index)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                .shape
+                != DirectStartShape::Vacant
+            {
+                return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+            }
+        }
+
+        let mut cursor = base_start;
+        let mut obj_words = [ExecutionWord::nil(); MAX_BUCKET_OBJECTS];
+        for (slot, root) in obj_words[..roots.len()].iter_mut().zip(roots.iter()) {
+            let word = match root
+                .project()
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+            {
+                PersistentRootProjection::Inline(imm) => {
+                    if let Some(v) = imm.as_small() {
+                        ExecutionWord::small(v)
+                            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                    } else if let Some(atom) = imm.as_atom() {
+                        let idx = crate::atom_registry::intern(atom.as_str()).index();
+                        ExecutionWord::atom(idx)
+                            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                    } else if imm.is_nil() {
+                        ExecutionWord::nil()
+                    } else {
+                        ExecutionWord::empty_tuple()
+                    }
+                }
+                PersistentRootProjection::Fragment { backing, resolved } => {
+                    emit_fragment_object(&mut core.young, &mut cursor, backing, resolved)?
+                }
+                PersistentRootProjection::NestedMap => {
+                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                }
+            };
+            *slot = word;
+        }
+        let mut acc = ExecutionWord::nil();
+        for &obj_w in obj_words[..roots.len()].iter().rev() {
+            let abs = cursor;
+            cursor += 2;
+            core.young.words[abs] = ObjectStorageWord::execution(obj_w);
+            core.young.words[abs + 1] = ObjectStorageWord::execution(acc);
+            core.young
+                .set_start(abs, DirectStartMetadata::heap(DirectStartShape::Cons))
+                .expect("admitted ETS bucket cons start fits");
+            core.young
+                .set_start(
+                    abs + 1,
+                    DirectStartMetadata::heap(DirectStartShape::Interior),
+                )
+                .expect("admitted ETS bucket cons tail fits");
+            let ptr = core
+                .young
+                .pointer(abs)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            acc = ExecutionWord::direct(ptr, DirectKind::Cons)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        }
+        debug_assert_eq!(cursor, end);
+        core.descriptor = CanonicalDescriptor {
+            young_len: end,
+            ..descriptor
+        };
+        let mut stock = RegionSetHeapWordObservation::default();
+        stock
+            .include_cold(HeapObjectAge::Fresh, HeapObjectPlacement::Heap, stock_words)
+            .expect("appended ETS bucket stock fits");
+        core.add_heap_word_stock(stock);
+        Ok(Some((acc, core.descriptor, total_words, stock_words)))
+    }
+
     pub(super) fn append_float_in_geometry(
         &mut self,
         geometry: &SegmentGeometry,

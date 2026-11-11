@@ -436,11 +436,14 @@ pub enum SelectedUnaryNumericOperator {
     BitSize,
     /// The canonical `erlang:tuple_size/1` provider.
     TupleSize,
+    /// The canonical `erlang:length/1` provider.
+    Length,
 }
 
 impl SelectedUnaryNumericOperator {
     const fn expected_cost(self) -> u32 {
         match self {
+            Self::Length => 0,
             Self::UnaryPlus
             | Self::BitNot
             | Self::Abs
@@ -451,6 +454,33 @@ impl SelectedUnaryNumericOperator {
             Self::Negate | Self::Trunc | Self::Round | Self::Floor | Self::Ceil => 2,
         }
     }
+}
+
+/// Selected stateless BIF proved by one immutable inventory row for bounded
+/// in-slot interpreter fast paths.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectedInlineStatelessBif {
+    /// `erlang:length/1` (`cost = 0`, continuation charges `len / 16`).
+    Length1,
+    /// `lists:reverse/2` (`cost = 1`, `<= 39` cells synchronous with 0 extra reductions).
+    ListsReverse2,
+    /// `lists:member/2` (`cost = 1`, continuation charges `visited_cells.div_ceil(16)`).
+    ListsMember2,
+    /// `erlang:phash2/1` (`cost = 0`, `< 128` work synchronous with 0 extra reductions).
+    Phash2Arity1,
+    /// `erlang:phash2/2` (`cost = 0`, `< 128` work synchronous with 0 extra reductions).
+    Phash2Arity2,
+    /// `erlang:phash/2` (`cost = 0`, `< 128` work synchronous with 0 extra reductions).
+    PhashArity2,
+    /// `erlang:binary_part/2` or `binary:part/2` (`cost = 1`, `owns_call_entry = true`).
+    BinaryPart2,
+    /// `erlang:binary_part/3` or `binary:part/3` (`cost = 1`, `owns_call_entry = true`).
+    BinaryPart3,
+    /// `erlang:atom_to_list/1` (`cost = 1`, `owns_call_entry = true`).
+    AtomToList1,
+    /// `erlang:setelement/3` (`cost = 1`, `owns_call_entry = true`).
+    Setelement3,
 }
 
 /// Immutable call classifications shared by stateless and process BIF rows.
@@ -484,12 +514,17 @@ struct BifRowFacts {
     call: BifCallFacts,
     small_arithmetic_operator: Option<SelectedSmallArithmeticOperator>,
     unary_numeric_operator: Option<SelectedUnaryNumericOperator>,
+    inline_stateless_bif: Option<SelectedInlineStatelessBif>,
     argument_forwarding: bool,
     counters_add: bool,
 }
 
 impl BifRowFacts {
-    fn new(entry: &BifRegistration, cost_provenance: ResolvedBifCostProvenance) -> Self {
+    fn new(
+        entry: &BifRegistration,
+        cost_provenance: ResolvedBifCostProvenance,
+        is_inventory: bool,
+    ) -> Self {
         let call = BifCallFacts::new(
             entry.module,
             entry.function,
@@ -499,6 +534,8 @@ impl BifRowFacts {
         );
         let small_arithmetic_operator = selected_small_arithmetic_operator(entry, cost_provenance);
         let unary_numeric_operator = selected_unary_numeric_operator(entry, cost_provenance);
+        let inline_stateless_bif =
+            selected_inline_stateless_bif(entry, cost_provenance, is_inventory);
         let callback: dreamvm_bif_traits::BifFn = crate::stdlib::bif_append_op_selected_shim;
         let counters_add_callback: dreamvm_bif_traits::BifFn =
             crate::counters::bif_counters_add_selected_shim;
@@ -506,6 +543,7 @@ impl BifRowFacts {
             call,
             small_arithmetic_operator,
             unary_numeric_operator,
+            inline_stateless_bif,
             argument_forwarding: entry.module == "erlang"
                 && entry.function == "++"
                 && entry.arity == 2
@@ -516,6 +554,88 @@ impl BifRowFacts {
                 && std::ptr::fn_addr_eq(entry.func, counters_add_callback),
         }
     }
+}
+
+fn selected_inline_stateless_bif(
+    entry: &BifRegistration,
+    cost_provenance: ResolvedBifCostProvenance,
+    is_inventory: bool,
+) -> Option<SelectedInlineStatelessBif> {
+    if !is_inventory || cost_provenance != ResolvedBifCostProvenance::SourceExplicit {
+        return None;
+    }
+    if entry.module == "lists"
+        && entry.arity == 2
+        && entry.native_impl == "dreamvm-bif-lists"
+        && entry.visibility == BifVisibility::Public
+        && entry.cost_model.constant() == Some(1)
+    {
+        return match entry.function {
+            "reverse" => Some(SelectedInlineStatelessBif::ListsReverse2),
+            "member" => Some(SelectedInlineStatelessBif::ListsMember2),
+            _ => None,
+        };
+    }
+    let (candidate, expected_cost, callback): (
+        SelectedInlineStatelessBif,
+        u32,
+        dreamvm_bif_traits::BifFn,
+    ) = match (entry.module, entry.function, entry.arity) {
+        ("erlang", "length", 1) => (
+            SelectedInlineStatelessBif::Length1,
+            0,
+            crate::stdlib::bif_length_selected_shim,
+        ),
+        ("erlang", "phash2", 1) => (
+            SelectedInlineStatelessBif::Phash2Arity1,
+            0,
+            crate::phash2::bif_phash2_1_selected_shim,
+        ),
+        ("erlang", "phash2", 2) => (
+            SelectedInlineStatelessBif::Phash2Arity2,
+            0,
+            crate::phash2::bif_phash2_2_selected_shim,
+        ),
+        ("erlang", "phash", 2) => (
+            SelectedInlineStatelessBif::PhashArity2,
+            0,
+            crate::phash2::bif_phash_2_selected_shim,
+        ),
+        ("erlang", "binary_part", 2) => (
+            SelectedInlineStatelessBif::BinaryPart2,
+            1,
+            crate::stdlib::bif_binary_part_2_selected_shim,
+        ),
+        ("binary", "part", 2) => (
+            SelectedInlineStatelessBif::BinaryPart2,
+            1,
+            crate::binary_mod::bif_binary_part_mod_2_selected_shim,
+        ),
+        ("erlang", "binary_part", 3) => (
+            SelectedInlineStatelessBif::BinaryPart3,
+            1,
+            crate::stdlib::bif_binary_part_3_selected_shim,
+        ),
+        ("binary", "part", 3) => (
+            SelectedInlineStatelessBif::BinaryPart3,
+            1,
+            crate::binary_mod::bif_binary_part_mod_3_selected_shim,
+        ),
+        ("erlang", "atom_to_list", 1) => (
+            SelectedInlineStatelessBif::AtomToList1,
+            1,
+            crate::stdlib::bif_atom_to_list_selected_shim,
+        ),
+        ("erlang", "setelement", 3) => (
+            SelectedInlineStatelessBif::Setelement3,
+            1,
+            crate::stdlib::bif_setelement_selected_shim,
+        ),
+        _ => return None,
+    };
+    (entry.cost_model.constant() == Some(expected_cost)
+        && std::ptr::fn_addr_eq(entry.func, callback))
+    .then_some(candidate)
 }
 
 fn selected_unary_numeric_operator(
@@ -577,6 +697,10 @@ fn selected_unary_numeric_operator(
             "tuple_size" => (
                 SelectedUnaryNumericOperator::TupleSize,
                 crate::stdlib::bif_tuple_size_selected_shim,
+            ),
+            "length" => (
+                SelectedUnaryNumericOperator::Length,
+                crate::stdlib::bif_length_selected_shim,
             ),
             _ => return None,
         };
@@ -890,6 +1014,7 @@ impl BifTable {
             row_facts.push(BifRowFacts::new(
                 &entries[entries.len() - 1],
                 resolved_provenance,
+                true,
             ));
         }
 
@@ -1182,7 +1307,7 @@ impl BifTable {
             entry.cost_model = resolved_model;
             self.invalidate_abi_fingerprint();
             self.row_facts
-                .push(BifRowFacts::new(&entry, resolved_provenance));
+                .push(BifRowFacts::new(&entry, resolved_provenance, false));
             self.ext.push(entry);
             self.ext_cost_provenance.push(resolved_provenance);
         }
@@ -1246,7 +1371,7 @@ impl BifTable {
             entry.cost_model = resolved_model;
             self.invalidate_abi_fingerprint();
             self.row_facts
-                .push(BifRowFacts::new(&entry, resolved_provenance));
+                .push(BifRowFacts::new(&entry, resolved_provenance, false));
             self.ext.push(entry);
             self.ext_cost_provenance.push(resolved_provenance);
         }
@@ -1496,6 +1621,14 @@ impl BifTable {
             .unary_numeric_operator
     }
 
+    #[doc(hidden)]
+    #[must_use]
+    pub fn selected_inline_stateless_bif(&self, bif: BifRef) -> Option<SelectedInlineStatelessBif> {
+        self.row_facts
+            .get(bif.index() as usize)?
+            .inline_stateless_bif
+    }
+
     /// Check the source-selected `counters:add/3` implementation without
     /// exposing its callback address to downstream crates.
     ///
@@ -1601,7 +1734,7 @@ impl BifTable {
                 callback: argument_dependent_append_test_cost,
                 expression: "test-left-nil-cost",
             };
-            BifRowFacts::new(entry, provenance)
+            BifRowFacts::new(entry, provenance, true)
         };
         self.row_facts[index] = facts;
         self.invalidate_abi_fingerprint();

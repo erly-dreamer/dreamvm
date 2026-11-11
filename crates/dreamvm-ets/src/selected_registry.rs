@@ -1502,6 +1502,17 @@ impl ResidentEtsRegistry {
         }
     }
 
+    /// Borrow the live table directory under its read lock so bounded point
+    /// reads can inspect a live table without cloning or dropping its `Arc`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn read_directory(&self) -> ResidentEtsDirectoryGuard<'_> {
+        ResidentEtsDirectoryGuard {
+            registry: self,
+            tables: self.tables(),
+        }
+    }
+
     /// Begin a bounded host observation of OTP's named `ac_tab`.
     ///
     /// The caller supplies detached canonical atom names and the same reader
@@ -2244,6 +2255,44 @@ impl dreamvm_term::MagicReferenceRecovery for ResidentEtsRegistry {
             entries.get(identity)?.upgrade()
         }?;
         Some(crate::SelectedEtsCompiledMatchSpec::payload(owner))
+    }
+}
+
+/// Borrowed read guard over [`ResidentEtsRegistry`] for zero-`Arc` point reads.
+#[doc(hidden)]
+pub struct ResidentEtsDirectoryGuard<'a> {
+    registry: &'a ResidentEtsRegistry,
+    tables: RwLockReadGuard<'a, HashMap<TableId, Arc<ResidentEtsTable>>>,
+}
+
+impl<'a> ResidentEtsDirectoryGuard<'a> {
+    /// Borrow a live named table in directory lock order (`tables -> names`).
+    #[must_use]
+    pub fn resolve_name(&self, name: &Atom) -> Option<&ResidentEtsTable> {
+        let id = *self
+            .registry
+            .names
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)?;
+        self.tables.get(&id).map(Arc::as_ref)
+    }
+
+    /// Borrow a live anonymous table in directory lock order (`tables -> references`).
+    #[must_use]
+    pub fn resolve_tid(&self, identity: &Ref, payload: &MagicPayload) -> Option<&ResidentEtsTable> {
+        identity.local_parts(&self.registry.vm)?;
+        let marker = payload.downcast_ref::<ResidentEtsTidPayload>()?;
+        let id = *self
+            .registry
+            .references
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(identity)?;
+        if id != marker.table {
+            return None;
+        }
+        self.tables.get(&id).map(Arc::as_ref)
     }
 }
 

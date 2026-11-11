@@ -6593,18 +6593,25 @@ impl B5CollectionPlan {
                     source.descriptor.young_capacity.max(young_len),
                 )?,
             ),
-            B5CollectionMode::Minor => (
-                source.descriptor.young_capacity.max(young_capacity_floor),
-                physical_old_capacity(
-                    source.descriptor.old_capacity,
-                    old_len,
-                    if source.descriptor.old_capacity == 0 {
-                        source.descriptor.young_capacity.max(young_capacity_floor)
-                    } else {
-                        young_len
-                    },
-                )?,
-            ),
+            B5CollectionMode::Minor => {
+                let next_young = source.descriptor.young_capacity.max(young_capacity_floor);
+                (
+                    next_young,
+                    physical_old_capacity(
+                        source.descriptor.old_capacity,
+                        old_len,
+                        if source.descriptor.old_capacity == 0 {
+                            if young_capacity_floor > 0 {
+                                next_young.saturating_mul(2).max(4096)
+                            } else {
+                                next_young
+                            }
+                        } else {
+                            young_len
+                        },
+                    )?,
+                )
+            }
             B5CollectionMode::Full => (
                 source
                     .descriptor

@@ -66,6 +66,17 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 ResidentEtsFailure::StaleRequest,
             )));
         };
+        if self.process.resident_ets.is_none()
+            && static_module == "ets"
+            && arity == 2
+            && matches!(
+                operation,
+                ResidentEtsOperation::Lookup | ResidentEtsOperation::Member
+            )
+            && let Some(step) = self.try_inline_ets_hash_point_read(operation, registry, is_tail)
+        {
+            return Some(step);
+        }
         let owner = self.cur_module.owner().dispatch_borrow();
         if self.process.resident_ets.is_none() {
             if let Err(failure) = self.process.begin_ets_settlement(
@@ -2380,6 +2391,177 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     .record_saved_otp_argument_register_count(arity as usize);
             }
             Some(Err(request))
+        }
+    }
+
+    /// Execute a bounded hash-table `ets:lookup/2` or `ets:member/2` directly
+    /// in the active scheduler slot when the table is live, readable, and all
+    /// key hashing, candidate comparison, and result construction complete
+    /// synchronously within vacant young capacity. Any undecided, oversized,
+    /// ordered, error, or yield-boundary case returns `None` without mutating
+    /// process state so the canonical `ResidentEtsHolder` path runs unchanged.
+    fn try_inline_ets_hash_point_read(
+        &mut self,
+        operation: ResidentEtsOperation,
+        registry: &Arc<ResidentEtsRegistry>,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        const SEMANTIC_SLICE_WORK: usize = 64;
+
+        let context = self.proc_ctx.as_deref()?;
+        let terms = context.term_context?;
+        let locator_word = *self.process.x_regs.first()?;
+        let key_word = *self.process.x_regs.get(1)?;
+
+        let mut trial_fcalls = self.process.fcalls;
+        let mut trial_virt = self.process.virtual_reduction_adjustment;
+
+        enum LookupRead {
+            Member(bool),
+            LookupEmpty,
+            LookupBuilt {
+                word: dreamvm_term::ExecutionWord,
+                live_objects: usize,
+            },
+        }
+
+        let read = {
+            let directory = registry.read_directory();
+            let table = with_selected_resident_term(terms, locator_word, |locator| {
+                if let Some(name) = locator.as_atom().map_err(|_| ())? {
+                    return Ok(directory.resolve_name(&name));
+                }
+                if let Some(table) = locator
+                    .with_magic_ref(|identity, payload| directory.resolve_tid(identity, payload))
+                    .map_err(|_| ())?
+                {
+                    return Ok(table);
+                }
+                Ok(None)
+            })
+            .ok()??;
+            let hash_table = table.hash()?;
+            let allowed = self.process.ets_super_user
+                || matches!(
+                    table.access(),
+                    dreamvm_ets::AccessMode::Public | dreamvm_ets::AccessMode::Protected
+                )
+                || table.owner() == self.process.pid;
+            if !allowed {
+                return None;
+            }
+
+            let (hash, hash_work) = with_selected_resident_term(terms, key_word, |key| {
+                key.try_exact_hash_bounded(SEMANTIC_SLICE_WORK)
+                    .map_err(|_| ())
+            })
+            .ok()??;
+            crate::resident::lexical::charge_lexical_semantic_work(
+                &mut trial_fcalls,
+                &mut trial_virt,
+                hash_work,
+            );
+
+            hash_table
+                .with_borrowed_candidates(hash, |candidates| -> Option<LookupRead> {
+                    let candidate_count = candidates.candidate_count();
+                    let mut matched: Option<(usize, usize)> = None;
+                    if candidate_count > 0 {
+                        let compared = with_selected_resident_term(terms, key_word, |key| {
+                            for idx in 0..candidate_count {
+                                if trial_fcalls <= 0 {
+                                    return Ok(None);
+                                }
+                                let Some((equal, live_objects, cmp_work)) = candidates
+                                    .compare_candidate_key_bounded(idx, &key, SEMANTIC_SLICE_WORK)
+                                    .map_err(|_| ())?
+                                else {
+                                    return Ok(None);
+                                };
+                                crate::resident::lexical::charge_lexical_semantic_work(
+                                    &mut trial_fcalls,
+                                    &mut trial_virt,
+                                    cmp_work,
+                                );
+                                if equal {
+                                    return Ok(Some(Some((idx, live_objects))));
+                                }
+                            }
+                            Ok(Some(None))
+                        })
+                        .ok()??;
+                        matched = compared;
+                    }
+                    match operation {
+                        ResidentEtsOperation::Member => Some(LookupRead::Member(matched.is_some())),
+                        ResidentEtsOperation::Lookup => match matched {
+                            None => Some(LookupRead::LookupEmpty),
+                            Some((candidate_idx, live_objects)) => {
+                                if live_objects == 0 || live_objects > 8 {
+                                    return None;
+                                }
+                                let obj_reds = i32::try_from(live_objects).ok()?;
+                                if trial_fcalls < obj_reds {
+                                    return None;
+                                }
+                                let word = terms
+                                    .try_put_ets_bucket_with(|segment| {
+                                        candidates.try_append_candidate_bucket_to_segment(
+                                            candidate_idx,
+                                            segment,
+                                        )
+                                    })
+                                    .ok()??;
+                                Some(LookupRead::LookupBuilt { word, live_objects })
+                            }
+                        },
+                        _ => None,
+                    }
+                })
+                .ok()??
+        };
+
+        match read {
+            LookupRead::Member(present) => {
+                let word = context
+                    .atom_table
+                    .existing_bool(present)
+                    .and_then(|atom| terms.atom_word(atom).ok())
+                    .or_else(|| {
+                        context
+                            .atom_table
+                            .existing(if present { "true" } else { "false" })
+                            .and_then(|atom| terms.atom_word(&atom).ok())
+                    })?;
+                self.process.fcalls = trial_fcalls;
+                self.process.virtual_reduction_adjustment = trial_virt;
+                if let Err(err) = self.process.write_process_word(Register::X(0), word) {
+                    return Some(Err(err));
+                }
+                Some(self.advance_after_intercept(is_tail))
+            }
+            LookupRead::LookupEmpty => {
+                let nil = self.process.nil_word;
+                self.process.fcalls = trial_fcalls;
+                self.process.virtual_reduction_adjustment = trial_virt;
+                if let Err(err) = self.process.write_process_word(Register::X(0), nil) {
+                    return Some(Err(err));
+                }
+                Some(self.advance_after_intercept(is_tail))
+            }
+            LookupRead::LookupBuilt { word, live_objects } => {
+                crate::resident::lexical::charge_lexical_semantic_work(
+                    &mut trial_fcalls,
+                    &mut trial_virt,
+                    live_objects,
+                );
+                self.process.fcalls = trial_fcalls;
+                self.process.virtual_reduction_adjustment = trial_virt;
+                if let Err(err) = self.process.write_process_word(Register::X(0), word) {
+                    return Some(Err(err));
+                }
+                Some(self.advance_after_intercept(is_tail))
+            }
         }
     }
 }
