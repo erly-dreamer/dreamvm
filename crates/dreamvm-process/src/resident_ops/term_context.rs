@@ -67,42 +67,18 @@ impl<'scope> ProcessTermContext<'scope> {
             .try_binary_match_source_tail_build(lease, word, prepare)
     }
 
-    /// Append one cons through this exact current heap lender, if it fits.
-    /// A miss publishes nothing and the caller keeps its original inputs.
+    /// Build one cohort through the current exclusive heap lender.
     ///
     /// # Errors
-    /// Rejects the interpreter-private non-value sentinel as an element.
+    /// Rejects encode fencing, invalid operands or an inconsistent owner.
     #[doc(hidden)]
-    pub fn try_put_list(
+    pub fn with_young_cursor<R>(
         &self,
-        head: ExecutionWord,
-        tail: ExecutionWord,
-    ) -> Result<Option<ExecutionWord>, dreamvm_term::RegionSetTermBuildRejection> {
-        self.borrow_mut().try_put_list(head, tail)
-    }
-
-    /// Append one tuple through this exact current heap lender, if it fits.
-    ///
-    /// # Errors
-    /// Rejects the interpreter-private non-value sentinel as an element.
-    #[doc(hidden)]
-    pub fn try_put_tuple(
-        &self,
-        fields: &[ExecutionWord],
-    ) -> Result<Option<ExecutionWord>, dreamvm_term::RegionSetTermBuildRejection> {
-        self.borrow_mut().try_put_tuple(fields)
-    }
-
-    /// Append one finite float through this exact current heap lender, if it fits.
-    ///
-    /// # Errors
-    /// Rejects encode-fenced heaps or non-finite floats before mutation.
-    #[doc(hidden)]
-    pub fn try_put_float(
-        &self,
-        value: f64,
-    ) -> Result<Option<ExecutionWord>, dreamvm_term::RegionSetTermBuildRejection> {
-        self.borrow_mut().try_put_float(value)
+        build: impl FnOnce(
+            &mut dreamvm_term::YoungCursor<'_>,
+        ) -> Result<R, dreamvm_term::YoungAllocError>,
+    ) -> Result<Option<R>, dreamvm_term::RegionSetTermBuildRejection> {
+        self.borrow_mut().with_young_cursor(build)
     }
 
     /// Append one single-pair FlatMap update through this exact current heap

@@ -636,6 +636,41 @@ impl RegionSetCore {
         true
     }
 
+    /// Undo unpublished cold admissions, preserving exact free-list order and
+    /// generations. Finish all bookkeeping before propagating a drop incident.
+    pub(super) fn rollback_young_cold(&mut self, initial_len: usize, initial_young_len: usize) {
+        let mut incident = None;
+        while self.young_cold_slots.len() > initial_young_len {
+            let index = self
+                .young_cold_slots
+                .pop()
+                .expect("an admitted young seat exists") as usize;
+            let binary = Self::binary_stock(&self.cold[index]);
+            self.remove_binary_stock(binary);
+            let slot = if index >= initial_len {
+                assert_eq!(index + 1, self.cold.len());
+                self.cold.pop().expect("the appended slot is last")
+            } else {
+                let generation = self.cold[index].generation;
+                self.free_cold_slots.push(index as u32);
+                std::mem::replace(&mut self.cold[index], ColdSlot::vacant(generation))
+            };
+            self.boxed_record_bytes -= slot.record.boxed_requested_bytes();
+            self.cold_occupied -= 1;
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop_cold_record(slot.record)
+            })) && incident.is_none()
+            {
+                incident = Some(payload);
+            }
+        }
+        if !std::thread::panicking()
+            && let Some(payload) = incident
+        {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
     pub(super) fn cold_is_vacant(&self, index: usize) -> bool {
         self.cold
             .get(index)

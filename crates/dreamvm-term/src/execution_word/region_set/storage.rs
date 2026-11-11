@@ -119,6 +119,8 @@ pub use process_dictionary::{
     ResidentProcessDictionaryReadError,
 };
 mod segment;
+mod young_cursor;
+pub use young_cursor::{YoungAllocError, YoungCursor};
 mod semantic_pair;
 use segment::SegmentGeometry;
 pub use segment::{RegionSetSegment, RegionSetSegmentMut, RegionSetSegmentState};
@@ -9193,6 +9195,17 @@ struct RelocationFaultSelector {
 }
 
 impl RelocationFaultSelector {
+    fn has_any_fault(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.selected.is_some()
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
     #[cfg(test)]
     const fn selected(point: RelocationFaultPoint) -> Self {
         Self {
@@ -12261,60 +12274,6 @@ impl RegionSetOwner {
         Ok((bit_len, descriptor))
     }
 
-    /// Append one cons into vacant young capacity qualified for this owner.
-    fn append_cons_in_geometry(
-        &mut self,
-        geometry: &SegmentGeometry,
-        item: ExecutionWord,
-        accumulator: ExecutionWord,
-    ) -> Option<(ExecutionWord, CanonicalDescriptor)> {
-        let core = self.core.as_mut()?;
-        core.validate_geometry().ok()?;
-        let descriptor = core.descriptor;
-        if descriptor != geometry.descriptor {
-            return None;
-        }
-        let next_len = descriptor.young_len.checked_add(2)?;
-        if next_len > descriptor.young_capacity
-            || !collection::direct_tail_fits(descriptor, next_len)
-        {
-            return None;
-        }
-        for offset in 0..2 {
-            if core.young.start(descriptor.young_len + offset).ok()?.shape
-                != DirectStartShape::Vacant
-            {
-                return None;
-            }
-        }
-        let pointer = core.young.pointer(descriptor.young_len).ok()?;
-        let result = ExecutionWord::direct(pointer, DirectKind::Cons).ok()?;
-        for (offset, word) in [item, accumulator].into_iter().enumerate() {
-            core.young.words[descriptor.young_len + offset] = ObjectStorageWord::execution(word);
-            let shape = if offset == 0 {
-                DirectStartShape::Cons
-            } else {
-                DirectStartShape::Interior
-            };
-            core.young
-                .set_start(
-                    descriptor.young_len + offset,
-                    DirectStartMetadata::heap(shape),
-                )
-                .expect("the admitted snapshot tail remains in the original buffer");
-        }
-        core.descriptor = CanonicalDescriptor {
-            young_len: next_len,
-            ..descriptor
-        };
-        let mut stock = RegionSetHeapWordObservation::default();
-        stock
-            .include_cold(HeapObjectAge::Fresh, HeapObjectPlacement::Heap, 2)
-            .expect("appended cons word stock fits");
-        core.add_heap_word_stock(stock);
-        Some((result, core.descriptor))
-    }
-
     fn try_append_rooted_snapshot_cons(
         &mut self,
         existing_roots: &[ExecutionWord],
@@ -12323,8 +12282,11 @@ impl RegionSetOwner {
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
     ) -> Option<RegionSetTermBuildCommit> {
         let accumulator = *existing_roots.get(accumulator_root_ordinal)?;
-        let geometry = LiveB5Source::open_region_set_detach(self).ok()?.geometry();
-        let (result, _) = self.append_cons_in_geometry(&geometry, item, accumulator)?;
+        let mut state = RegionSetSegmentState::default();
+        let mut segment = self.open_segment(&mut state);
+        let mut cursor = segment.open_young_cursor().ok()??;
+        let result = cursor.alloc_cons(item, accumulator).ok()?;
+        cursor.commit().ok()?;
         Some(RegionSetTermBuildCommit {
             cohort_outputs: None,
             rewritten_existing_roots: None,
@@ -15563,6 +15525,28 @@ fn initialize_relocated_direct_space(
     }
 
     if matches!(tail, DirectRelocationTail::AppendAtLiveEnd) {
+        return Ok(());
+    }
+    // Fresh drafts already contain canonical vacant words and start bytes.
+    // Preserve the detailed per-index rejection below for malformed tails and
+    // the original write checkpoints whenever a fault is armed.
+    let source_buffer = source.core.direct(space);
+    let first_full_byte = live_len.div_ceil(STARTS_PER_BYTE);
+    let tail_starts_clear = (live_len % STARTS_PER_BYTE == 0
+        || source_buffer.starts[live_len / STARTS_PER_BYTE] >> START_BITS == 0)
+        && source_buffer.starts[first_full_byte..]
+            .iter()
+            .all(|byte| *byte == 0);
+    if !faults.has_any_fault()
+        && destination_capacity >= source_capacity
+        && tail_starts_clear
+        && source_buffer.words[live_len..source_capacity]
+            .iter()
+            .all(|word| *word == ObjectStorageWord::uninitialized())
+    {
+        let destination = draft.core_mut().direct_mut(space);
+        let live_bytes = live_len.div_ceil(STARTS_PER_BYTE);
+        destination.starts[..live_bytes].copy_from_slice(&source_buffer.starts[..live_bytes]);
         return Ok(());
     }
     for tail_index in live_len..source_capacity {

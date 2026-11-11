@@ -273,7 +273,7 @@ pub use region_set::{
     SelectedSendCopyRole, SelectedSendLiteralAdmissionFailure, SelectedSendLiteralClaims,
     SelectedTermBuildProgress, SelectedTermBuildSession, SelectedTermBuildSessionTransfer,
     SelectedTermBuildStep, TermBuildPlanPreparationRejection, TermBuildRootCohort,
-    TermBuildRootMap, TermBuildRootMapRejection, TermBuilder,
+    TermBuildRootMap, TermBuildRootMapRejection, TermBuilder, YoungAllocError, YoungCursor,
 };
 pub use region_set::{
     RegionSetWritableAppendMode, RegionSetWritableAppendRejection,

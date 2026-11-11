@@ -415,10 +415,11 @@ fn moving_message_fragment_reserves_cold_custody_before_commit() {
         let source_root = {
             let mut state = RegionSetSegmentState::default();
             let mut segment = sender.open_segment(&mut state);
-            segment
-                .try_append_tuple(&[external_word(1)])
-                .unwrap()
-                .unwrap()
+            build_young(&mut segment, |c| {
+                c.alloc_tuple_from_slice(&[external_word(1)])
+            })
+            .unwrap()
+            .unwrap()
         };
         let owned = sender
             .detach_fragment_root_batch_for_test(&domain.lease, &[source_root])
@@ -443,10 +444,11 @@ fn moving_message_fragment_reserves_cold_custody_before_commit() {
             let seven = receiver.small_word(7).unwrap();
             let mut state = RegionSetSegmentState::default();
             let mut segment = receiver.open_segment(&mut state);
-            segment
-                .try_append_tuple(&[seven, seven, seven])
-                .unwrap()
-                .unwrap()
+            build_young(&mut segment, |c| {
+                c.alloc_tuple_from_slice(&[seven, seven, seven])
+            })
+            .unwrap()
+            .unwrap()
         };
         let before = owner_projection_state(&receiver);
         let base = RegionSetFragmentInstallVHeapBase::default();
@@ -625,22 +627,24 @@ fn segment_cons_append_preserves_aliases_and_capacity_miss() {
     let mut state = RegionSetSegmentState::default();
     let mut segment = owner.open_segment(&mut state);
     assert!(matches!(
-        segment.try_append_cons(ExecutionWord::non_value(), nil_word()),
+        build_young(&mut segment, |c| c
+            .alloc_cons(ExecutionWord::non_value(), nil_word())),
         Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
     ));
-    let alias = segment
-        .try_append_cons(seven, nil_word())
+    let alias = build_young(&mut segment, |c| c.alloc_cons(seven, nil_word()))
         .unwrap()
         .expect("the first cell fits");
-    let second = segment
-        .try_append_cons(eight, alias)
+    let second = build_young(&mut segment, |c| c.alloc_cons(eight, alias))
         .unwrap()
         .expect("the second cell fits");
     assert!(segment.with_term_ref(alias, |_| ()).is_ok());
     assert!(segment.with_term_ref(second, |_| ()).is_ok());
     let full = owner_projection_state(segment.owner());
     assert_eq!(full.base_address, before.base_address);
-    assert!(matches!(segment.try_append_cons(nine, second), Ok(None)));
+    assert!(matches!(
+        build_young(&mut segment, |c| c.alloc_cons(nine, second)),
+        Ok(None)
+    ));
     assert_eq!(owner_projection_state(segment.owner()), full);
     owner.close();
 }
@@ -654,22 +658,24 @@ fn segment_tuple_append_preserves_aliases_and_capacity_miss() {
     let mut state = RegionSetSegmentState::default();
     let mut segment = owner.open_segment(&mut state);
     assert!(matches!(
-        segment.try_append_tuple(&[ExecutionWord::non_value()]),
+        build_young(&mut segment, |c| c
+            .alloc_tuple_from_slice(&[ExecutionWord::non_value()])),
         Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
     ));
-    let first = segment
-        .try_append_tuple(&[seven])
+    let first = build_young(&mut segment, |c| c.alloc_tuple_from_slice(&[seven]))
         .unwrap()
         .expect("the first tuple fits");
-    let second = segment
-        .try_append_tuple(&[first])
+    let second = build_young(&mut segment, |c| c.alloc_tuple_from_slice(&[first]))
         .unwrap()
         .expect("the second tuple fits");
     assert!(segment.with_term_ref(first, |_| ()).is_ok());
     assert!(segment.with_term_ref(second, |_| ()).is_ok());
     let full = owner_projection_state(segment.owner());
     assert_eq!(full.base_address, before.base_address);
-    assert!(matches!(segment.try_append_tuple(&[second]), Ok(None)));
+    assert!(matches!(
+        build_young(&mut segment, |c| c.alloc_tuple_from_slice(&[second])),
+        Ok(None)
+    ));
     assert_eq!(owner_projection_state(segment.owner()), full);
     owner.close();
 }
@@ -701,8 +707,7 @@ fn lexical_peer_graph_copy_preserves_aliases_and_miss_owners() {
     let root = {
         let mut state = RegionSetSegmentState::default();
         let mut segment = sender.open_segment(&mut state);
-        segment
-            .try_append_tuple(&[seven])
+        build_young(&mut segment, |c| c.alloc_tuple_from_slice(&[seven]))
             .unwrap()
             .expect("the fixture tuple fits")
     };

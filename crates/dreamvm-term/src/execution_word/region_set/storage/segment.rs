@@ -31,7 +31,7 @@ pub(super) struct SegmentGeometry {
 #[doc(hidden)]
 #[derive(Default)]
 pub struct RegionSetSegmentState {
-    geometry: std::cell::OnceCell<Option<SegmentGeometry>>,
+    pub(super) geometry: std::cell::OnceCell<Option<SegmentGeometry>>,
     // Held for its strong count: while it lives the owner's term domain cannot
     // terminalize, so no read under the segment proves liveness again.
     domain: std::cell::OnceCell<Option<DomainPin>>,
@@ -224,77 +224,18 @@ impl<'o> RegionSetSegment<'o> {
         self.owner.is_owner_non_value_in(self.geometry(), word)
     }
 
-    /// Append one cons into vacant young capacity, if it fits.
-    ///
-    /// The cell is written and the young length published once; no root is
-    /// admitted for the operands, because a holder word is qualified when it
-    /// is read. `Ok(None)` is a capacity miss and changes nothing.
+    /// Open a transactional nonmoving writer under this exclusive segment.
     ///
     /// # Errors
-    /// Rejects the interpreter-private non-value sentinel as an element.
+    /// Rejects an owner whose qualified storage no longer agrees.
     #[doc(hidden)]
-    pub fn try_append_cons(
+    pub fn open_young_cursor(
         &mut self,
-        head: ExecutionWord,
-        tail: ExecutionWord,
-    ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
-        if head == ExecutionWord::non_value() || tail == ExecutionWord::non_value() {
-            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-        }
+    ) -> Result<Option<YoungCursor<'_>>, RegionSetTermBuildRejection> {
         let Some(geometry) = self.geometry().copied() else {
             return Ok(None);
         };
-        self.owner.qualify_holders_in(&geometry, &[head, tail])?;
-        let Some((word, descriptor)) = self.owner.append_cons_in_geometry(&geometry, head, tail)
-        else {
-            return Ok(None);
-        };
-        self.published(descriptor);
-        Ok(Some(word))
-    }
-
-    /// Append one tuple into vacant young capacity, if it fits.
-    ///
-    /// # Errors
-    /// Rejects the interpreter-private non-value sentinel as an element.
-    #[doc(hidden)]
-    pub fn try_append_tuple(
-        &mut self,
-        fields: &[ExecutionWord],
-    ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
-        if fields.contains(&ExecutionWord::non_value()) {
-            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-        }
-        let Some(geometry) = self.geometry().copied() else {
-            return Ok(None);
-        };
-        self.owner.qualify_holders_in(&geometry, fields)?;
-        let Some((word, descriptor)) = self.owner.append_tuple_in_geometry(&geometry, fields)?
-        else {
-            return Ok(None);
-        };
-        self.published(descriptor);
-        Ok(Some(word))
-    }
-
-    /// Append one finite float into a vacant cold descriptor slot, if it fits.
-    ///
-    /// # Errors
-    /// Rejects non-finite floats or owner storage mismatches before mutation.
-    #[doc(hidden)]
-    pub fn try_append_float(
-        &mut self,
-        value: f64,
-    ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
-        let Some(geometry) = self.geometry().copied() else {
-            return Ok(None);
-        };
-        let Some((word, descriptor)) = self.owner.append_float_in_geometry(&geometry, value)?
-        else {
-            return Ok(None);
-        };
-        self.published(descriptor);
-        Ok(Some(word))
+        YoungCursor::open(self.owner, self.state, geometry, HeapObjectPlacement::Heap).map(Some)
     }
 
     /// Append one single-pair FlatMap update into vacant young capacity, if it

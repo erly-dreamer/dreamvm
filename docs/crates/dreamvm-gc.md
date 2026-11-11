@@ -1289,11 +1289,12 @@ before a single swap. It then publishes every rewritten root and the normal
 binary and construction accounting; the preadmitted Inbox carrier receives
 the copied cohort afterward without another fallible heap operation.
 
-The existing ProcessTermScope cons and tuple writers also serve ordinary inline
-dispatch through ProcessTermContext. Their canonical nonmoving preparation,
-final publication checks and construction accounting are unchanged. A fitting
-miss publishes no result and leaves moving construction to the original
-complete-root consumer. No collection occurs within the writer loan.
+`ProcessTermScope::with_young_cursor` serves nonmoving cons, tuple and float
+construction through the original `ProcessTermContext` lender. It checks the
+encode fence before opening the segment writer, commits only a successful
+callback and charges the complete cohort once. Capacity refusal drops the
+unpublished suffix and retains the caller's original inputs for complete-root
+fallback. No collection occurs within the writer loan.
 
 An unpublished map-point receipt can lend its original local root slots to
 the owning interpreter holder's complete inventory. Root visitation changes

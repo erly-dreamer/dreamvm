@@ -692,7 +692,7 @@ impl ProcessImpl {
             .reserve_operand_destination(destination)
             .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
         let Some(word) = heap
-            .try_put_list(head, tail)
+            .with_young_cursor(|cursor| cursor.alloc_cons(head, tail))
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
         else {
             return Ok(false);
@@ -715,22 +715,18 @@ impl ProcessImpl {
         elements: &[Operand],
         destination: Register,
     ) -> Result<bool, InterpError> {
-        const INLINE_FIELDS: usize = 8;
-        if elements.len() > INLINE_FIELDS {
-            return Ok(false);
-        }
-        let mut words = [self.nil_word; INLINE_FIELDS];
-        for (word, operand) in words.iter_mut().zip(elements) {
+        let mut words = smallvec::SmallVec::<[ExecutionWord; 8]>::new();
+        for operand in elements {
             let Some(resolved) = self.construction_word(owner, heap, operand)? else {
                 return Ok(false);
             };
-            *word = resolved;
+            words.push(resolved);
         }
         let destination = self
             .reserve_operand_destination(destination)
             .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
         let Some(word) = heap
-            .try_put_tuple(&words[..elements.len()])
+            .with_young_cursor(|cursor| cursor.alloc_tuple_from_slice(&words))
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
         else {
             return Ok(false);
@@ -750,7 +746,7 @@ impl ProcessImpl {
             .reserve_operand_destination(destination)
             .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
         let Some(word) = heap
-            .try_put_float(value)
+            .with_young_cursor(|cursor| cursor.alloc_float(value))
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
         else {
             return Ok(false);

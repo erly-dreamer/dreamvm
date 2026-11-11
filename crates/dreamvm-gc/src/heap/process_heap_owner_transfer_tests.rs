@@ -189,11 +189,11 @@ fn encode_fence_preserves_guarded_sources_and_fitting_destination() {
     heap.with_term_scope(|mut scope| {
         let nil = scope.nil();
         assert_eq!(
-            scope.try_put_list(nil, nil),
+            scope.with_young_cursor(|c| c.alloc_cons(nil, nil)),
             Err(RegionSetTermBuildRejection::EncodeFenced)
         );
         assert_eq!(
-            scope.try_put_tuple(&[nil]),
+            scope.with_young_cursor(|c| c.alloc_tuple_from_slice(&[nil])),
             Err(RegionSetTermBuildRejection::EncodeFenced)
         );
         let fragment = scope.prepare_fragment_root_install(&lease, |_| -> Result<_, ()> {
@@ -227,7 +227,13 @@ fn encode_fence_preserves_guarded_sources_and_fitting_destination() {
         let nil = scope.nil();
         // The fresh owner has no young allocation yet. Once the claim lifts,
         // these become ordinary capacity misses rather than writer refusals.
-        assert_eq!(scope.try_put_list(nil, nil), Ok(None));
-        assert_eq!(scope.try_put_tuple(&[nil]), Ok(None));
+        assert_eq!(
+            scope.with_young_cursor(|c| c.alloc_cons(nil, nil)),
+            Ok(None)
+        );
+        assert_eq!(
+            scope.with_young_cursor(|c| c.alloc_tuple_from_slice(&[nil])),
+            Ok(None)
+        );
     });
 }

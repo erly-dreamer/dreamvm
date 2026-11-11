@@ -18,6 +18,7 @@ mod portable_hash;
 mod shared_copy_size;
 mod term_builder;
 mod term_order;
+mod young_cursor;
 mod young_minor;
 #[cfg(miri)]
 use fragment_heap_copy::{
@@ -7477,7 +7478,7 @@ proptest! {
                         None => segment.owner().small_word(pick as i64).unwrap(),
                     };
                     let (head, tail) = (operand(head), operand(tail));
-                    if let Some(word) = segment.try_append_cons(head, tail).unwrap() {
+                    if let Some(word) = build_young(&mut segment, |c| c.alloc_cons(head, tail)).unwrap() {
                         roots.push(word);
                     }
                 }
@@ -7489,7 +7490,7 @@ proptest! {
                             None => segment.owner().small_word(*pick as i64).unwrap(),
                         })
                         .collect();
-                    if let Some(word) = segment.try_append_tuple(&fields).unwrap() {
+                    if let Some(word) = build_young(&mut segment, |c| c.alloc_tuple_from_slice(&fields)).unwrap() {
                         roots.push(word);
                     }
                 }
@@ -8800,4 +8801,22 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
             "surrounding Message containers retain no original source roots"
         );
     }
+}
+
+fn build_young<R>(
+    segment: &mut RegionSetSegment<'_>,
+    build: impl FnOnce(&mut YoungCursor<'_>) -> Result<R, YoungAllocError>,
+) -> Result<Option<R>, RegionSetTermBuildRejection> {
+    let Some(mut cursor) = segment.open_young_cursor()? else {
+        return Ok(None);
+    };
+    let built = match build(&mut cursor) {
+        Ok(built) => built,
+        Err(YoungAllocError::OutOfSpace { .. }) => return Ok(None),
+        Err(YoungAllocError::Rejected(error)) => return Err(error),
+    };
+    cursor
+        .commit()
+        .expect("a complete test transaction commits");
+    Ok(Some(built))
 }

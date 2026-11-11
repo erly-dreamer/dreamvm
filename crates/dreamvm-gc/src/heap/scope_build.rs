@@ -905,72 +905,40 @@ impl ProcessTermScope<'_> {
         })
     }
 
-    /// Append one cons into vacant young capacity, if it fits.
+    /// Build a nonmoving cohort, publishing and charging only on success.
     ///
-    /// The cell is written and the young length published once, with no root
-    /// admission for the operands: a holder word is qualified when it is read.
-    /// `Ok(None)` is a capacity miss; nothing changed.
+    /// A capacity miss drops the entire unpublished cohort. The caller retains
+    /// its original inputs for complete-root collection or growth.
     ///
     /// # Errors
-    /// Rejects the interpreter-private non-value sentinel as an element.
+    /// Rejects encode fencing, invalid operands or an inconsistent owner.
     #[doc(hidden)]
-    pub fn try_put_list(
+    pub fn with_young_cursor<R>(
         &mut self,
-        head: ExecutionWord,
-        tail: ExecutionWord,
-    ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
+        build: impl FnOnce(
+            &mut dreamvm_term::YoungCursor<'_>,
+        ) -> Result<R, dreamvm_term::YoungAllocError>,
+    ) -> Result<Option<R>, RegionSetTermBuildRejection> {
+        use dreamvm_term::YoungAllocError;
         if self.is_encode_fenced() {
             return Err(RegionSetTermBuildRejection::EncodeFenced);
         }
-        let built = self.region.try_append_cons(head, tail)?;
-        if built.is_some() {
-            self.policy.account_constructed_words(2);
-            // The cell is young occupancy like any other build: crossing the
-            // soft cap must end the slot for collection here, not at the next
-            // reduction-budget boundary.
-            dreamvm_term::commit_young_alloc_words(2);
-        }
-        Ok(built)
-    }
-
-    /// Append one tuple into vacant young capacity, if it fits.
-    ///
-    /// # Errors
-    /// Rejects the interpreter-private non-value sentinel as an element.
-    #[doc(hidden)]
-    pub fn try_put_tuple(
-        &mut self,
-        fields: &[ExecutionWord],
-    ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
-        if self.is_encode_fenced() {
-            return Err(RegionSetTermBuildRejection::EncodeFenced);
-        }
-        let built = self.region.try_append_tuple(fields)?;
-        if built.is_some() {
-            self.policy.account_constructed_words(fields.len() + 1);
-            dreamvm_term::commit_young_alloc_words(fields.len() + 1);
-        }
-        Ok(built)
-    }
-
-    /// Append one finite float into vacant cold-descriptor capacity, if it fits.
-    ///
-    /// # Errors
-    /// Rejects encode-fenced heaps or non-finite floats before mutation.
-    #[doc(hidden)]
-    pub fn try_put_float(
-        &mut self,
-        value: f64,
-    ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
-        if self.is_encode_fenced() {
-            return Err(RegionSetTermBuildRejection::EncodeFenced);
-        }
-        let built = self.region.try_append_float(value)?;
-        if built.is_some() {
-            self.policy.account_constructed_words(2);
-            dreamvm_term::commit_young_alloc_words(2);
-        }
-        Ok(built)
+        let Some(mut cursor) = self.region.open_young_cursor()? else {
+            return Ok(None);
+        };
+        let built = match build(&mut cursor) {
+            Ok(built) => built,
+            Err(YoungAllocError::OutOfSpace { .. }) => return Ok(None),
+            Err(YoungAllocError::Rejected(error)) => return Err(error),
+        };
+        let words = match cursor.commit() {
+            Ok(words) => words,
+            Err(YoungAllocError::OutOfSpace { .. }) => return Ok(None),
+            Err(YoungAllocError::Rejected(error)) => return Err(error),
+        };
+        self.policy.account_constructed_words(words);
+        dreamvm_term::commit_young_alloc_words(words);
+        Ok(Some(built))
     }
 
     /// Append one single-pair FlatMap update into vacant young capacity, if it

@@ -71,6 +71,13 @@ unlink points to the existing older suffix. A preallocated candidate publishes
 changed bucket roots and entry count after the same cohort build has produced
 the BIF result and rewritten the complete inventory.
 
+`YoungCursor` writes cons, arbitrary-arity tuples and finite floats under one
+exclusive segment loan. Commit publishes their common suffix and occupancy;
+drop restores initialized vacant words, packed starts, cold generations and
+free-list order. A partially filled tuple cannot commit. The process heap owns
+encode-fence admission and committed construction charging around that loan.
+Other construction families retain their existing writers during convergence.
+
 Fitting nonmoving construction validates the source cohort and prepares every
 word, typed record, output and fallible reservation before publishing the tail.
 Existing roots and publication identity remain unchanged. A capacity or shape
