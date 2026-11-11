@@ -1241,9 +1241,9 @@ scalar preparation into the canonical nonmoving writer. Committed word and
 binary accounting remain the heap owner's responsibility. A capacity miss has
 no heap effect and returns to the interpreter's original admission path.
 
-The original tuple loan uses one canonical field buffer and the existing term
-tail writer before complete-root admission. Committed construction and binary
-usage settle through the same heap accounting as prepared tuple results.
+The original tuple loan and sealed tuple results fill fields through the same
+YoungCursor primitive before complete-root admission. Committed construction
+and binary usage settle through the heap owner's ordinary accounting.
 Capacity and callback refusal publish no result and preserve the original
 interpreter request for its existing fallback.
 

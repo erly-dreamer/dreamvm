@@ -888,7 +888,7 @@ impl RegionSetOwner {
 
         if !plan.message_purpose.is_message() && ref_events.is_none() {
             if let Some(commit) =
-                self.try_install_prepared_single_tuple(&existing_roots, &plan, binary_vheap_base)?
+                self.try_install_cursor_tuple(&existing_roots, &plan, binary_vheap_base)?
             {
                 if let Some(refresh) = flat_merge {
                     refresh.refresh(self, lease, &existing_roots);
@@ -2397,7 +2397,7 @@ impl RegionSetOwner {
     }
 
     /// Append one sealed tuple into vacant capacity without moving roots.
-    fn try_install_prepared_single_tuple(
+    fn try_install_cursor_tuple(
         &mut self,
         roots: &[ExecutionWord],
         plan: &PreparedGraphTermBuild,
@@ -2443,34 +2443,52 @@ impl RegionSetOwner {
         {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
-        let mut initialized = BuildVec::new_in(capture_allocator());
-        initialized
-            .try_reserve_exact(words)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        // Field resolution retains its original precedence over header geometry.
-        initialized
-            .push(ObjectStorageWord::header(ObjectKind::Tuple, 0).expect("zero tuple header"));
-        for value in fields.iter() {
-            let word = match plan.values.get(*value) {
-                Some(PreparedTermBuildValue::Inline(word)) => *word,
-                Some(PreparedTermBuildValue::ExistingRoot(index)) => *roots
+        let resolve = |value: usize| -> Result<ExecutionWord, YoungAllocError> {
+            match plan.values.get(value) {
+                Some(PreparedTermBuildValue::Inline(word)) => Ok(*word),
+                Some(PreparedTermBuildValue::ExistingRoot(index)) => roots
                     .get(*index)
-                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
-            };
-            initialized.push(ObjectStorageWord::execution(word));
-        }
-        initialized[0] = ObjectStorageWord::header(
-            ObjectKind::Tuple,
-            u64::try_from(fields.len()).map_err(|_| RegionSetTermBuildRejection::Capacity)?,
-        )
-        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-        let stage = {
-            let source = LiveB5Source::open_region_set_detach(self)
-                .map_err(map_term_build_relocation_rejection)?;
-            Self::prepare_single_tuple_tail_in_source(&source, words)?
+                    .copied()
+                    .ok_or_else(|| RegionSetTermBuildRejection::InvalidBuiltTerm.into()),
+                _ => Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into()),
+            }
         };
-        Ok(stage.map(|stage| self.commit_single_tuple_tail(stage, initialized, binary_base)))
+        // Keep invalid field precedence over a capacity miss without staging
+        // the fields or header in another allocation.
+        for value in fields.iter().copied() {
+            resolve(value).map_err(|error| match error {
+                YoungAllocError::Rejected(error) => error,
+                YoungAllocError::OutOfSpace { .. } => unreachable!(),
+            })?;
+        }
+        let mut state = RegionSetSegmentState::default();
+        let mut segment = self.open_segment(&mut state);
+        let Some(mut cursor) = segment.open_young_cursor()? else {
+            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+        };
+        let exported_root =
+            match cursor.alloc_tuple_with(fields.len(), |_, index| resolve(fields[index])) {
+                Ok(word) => word,
+                Err(YoungAllocError::OutOfSpace { .. }) => return Ok(None),
+                Err(YoungAllocError::Rejected(error)) => return Err(error),
+            };
+        let report = cursor
+            .commit()
+            .expect("the complete tuple fills every field");
+        debug_assert_eq!(report.allocation_words, plan.allocation_words);
+        Ok(Some(RegionSetTermBuildCommit {
+            cohort_outputs: None,
+            rewritten_existing_roots: None,
+            exported_root,
+            constructed_objects: 1,
+            constructed_words: words,
+            allocation_words: plan.allocation_words,
+            fragment_words: 0,
+            fragment_span: None,
+            replacement_young_binary_words: binary_base.young_binary_words,
+            replacement_old_binary_words: binary_base.old_binary_words,
+            retirement_incident: false,
+        }))
     }
 
     pub(super) fn append_ets_roots_list_in_geometry(
@@ -2922,18 +2940,6 @@ impl RegionSetOwner {
         }))
     }
 
-    pub(super) fn commit_single_tuple_tail<Words: AsRef<[ObjectStorageWord]>>(
-        &mut self,
-        stage: PreparedSingleTupleTail,
-        initialized: Words,
-        binary_base: RegionSetFragmentInstallVHeapBase,
-    ) -> RegionSetTermBuildCommit {
-        let initialized = initialized.as_ref();
-        self.commit_single_tuple_tail_with(stage, initialized.len(), binary_base, |core, start| {
-            core.young.words[start..start + initialized.len()].copy_from_slice(initialized);
-        })
-    }
-
     pub(super) fn commit_single_tuple_tail_with(
         &mut self,
         stage: PreparedSingleTupleTail,
@@ -3016,17 +3022,16 @@ impl RegionSetOwner {
             .expect("a prepared tail retains its admitted geometry");
     }
 
-    // Prototype a direct physical discharge of an already sealed cursor-only
-    // recipe. The evaluator and portable plan remain the original authorities;
-    // unsupported values or capacity misses use their ordinary graph installer.
-    fn prepare_single_match_context_tail(
+    // Resolve a source-qualified match cohort before lending the shared writer.
+    // Only result custody remains allocated; the physical record is not staged.
+    fn prepare_cursor_match_context(
         &self,
         lease: &SchedulerTermLease,
         plan: &GraphTermBuildPlan,
         qualified: &QualifiedBinaryMatchSource<'_, '_>,
         binary_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<
-        Option<(PreparedTermBuildTail<'static>, RegionSetTermBuildCommit)>,
+        Option<(ColdRecord, ExecutionWord, RegionSetTermBuildCommit)>,
         RegionSetTermBuildRejection,
     > {
         let [
@@ -3086,27 +3091,11 @@ impl RegionSetOwner {
         }
         self.root_scan_identity(lease)
             .map_err(RegionSetTermBuildRejection::TermDomain)?;
-        let descriptor = source.descriptor;
-        let cold_slots =
-            match prepare_cold_slot_append(source, 1).map_err(map_term_build_build_rejection)? {
-                Some(slots) => slots,
-                None => return Ok(None),
-            };
-        let slot_index = cold_slots.indices[0];
-        let cold_end = cold_slots.cold_len;
-        let kind = DescriptorRecordKind::ResidentMatchContext;
-        let record_plan = DescriptorRecordPlan {
-            kind,
-            index: slot_index,
-        };
-        let slot = ColdDescriptorSlot {
-            generation: source
-                .core
-                .cold
-                .get(slot_index)
-                .map_or(DescriptorSlotGeneration::INITIAL, |slot| slot.generation),
-            age: HeapObjectAge::Fresh,
-            placement: HeapObjectPlacement::Heap,
+        if !collection::direct_tail_fits(source.descriptor, source.descriptor.young_len) {
+            return Ok(None);
+        }
+        let Some((slot_index, _)) = YoungCursor::available_cold_slot(source.core) else {
+            return Ok(None);
         };
         let context_word = ExecutionWord::external(
             ExternalKind::Boxed,
@@ -3138,29 +3127,9 @@ impl RegionSetOwner {
         let record =
             ResidentMatchContextDescriptor::new(qualified.binary_word, *bit_position, *bit_end)
                 .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-        let allocator = capture_allocator();
-        let mut records = BuildVec::new_in(allocator.clone());
-        records
-            .try_reserve_exact(1)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        records.push((
-            record_plan,
-            Some(PreparedTermBuildTailRecord::Resident(
-                ColdRecord::MatchContext(record),
-            )),
-            slot,
-        ));
         Ok(Some((
-            PreparedTermBuildTail {
-                placement: HeapObjectPlacement::Heap,
-                publication: source.marker().pin_receipt(),
-                descriptor,
-                young_end: descriptor.young_len,
-                cold_end,
-                words: BuildVec::new_in(allocator),
-                starts: PreparedTermTailStarts::Borrowed(&[]),
-                records,
-            },
+            ColdRecord::MatchContext(record),
+            context_word,
             RegionSetTermBuildCommit {
                 cohort_outputs: Some(outputs.into_boxed_slice()),
                 rewritten_existing_roots: None,
@@ -3285,10 +3254,27 @@ impl RegionSetOwner {
             });
         if let Some(qualified) = qualified.as_ref()
             && let TermBuildPlanRecipe::Graph(graph) = &portable.recipe
-            && let Some((tail, commit)) =
-                self.prepare_single_match_context_tail(lease, graph, qualified, base)?
+            && let Some((record, expected_word, commit)) =
+                self.prepare_cursor_match_context(lease, graph, qualified, base)?
         {
-            self.commit_prepared_term_tail(tail);
+            let mut state = RegionSetSegmentState::default();
+            let mut segment = self.open_segment(&mut state);
+            let Some(mut cursor) = segment.open_young_cursor()? else {
+                return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+            };
+            let context_word = cursor
+                .alloc_cold_record(record)
+                .map_err(|error| match error {
+                    YoungAllocError::Rejected(error) => error,
+                    YoungAllocError::OutOfSpace { .. } => {
+                        unreachable!("the unchanged source admitted its match-context seat")
+                    }
+                })?;
+            assert_eq!(context_word, expected_word);
+            let report = cursor
+                .commit()
+                .expect("the match-context record is complete");
+            debug_assert_eq!(report.allocation_words, commit.allocation_words);
             return Ok(Ok(Some(Ok(commit))));
         }
         // BsMatch creates no atoms. Reject a foreign recipe rather than run an
@@ -3427,9 +3413,7 @@ impl RegionSetOwner {
             if graph.active_writable_alias.is_some() {
                 return Ok(None);
             }
-            if let Some(commit) =
-                self.try_install_prepared_single_tuple(local_roots, graph, base)?
-            {
+            if let Some(commit) = self.try_install_cursor_tuple(local_roots, graph, base)? {
                 return Ok(Some(commit));
             }
             if graph.cohort_outputs.is_none()

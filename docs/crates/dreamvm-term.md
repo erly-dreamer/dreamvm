@@ -106,6 +106,11 @@ payload out of its original recipe. Scalar snapshots retain their semantic
 batch admission and complete-root growth, then publish the list cohort once.
 Cons dependencies resolve from their validated node offsets under the same
 writer; complete-root growth retains its original inventory and refresh rules.
+Sealed tuple fields resolve directly from their original value ordinals without
+an initialized word buffer. Binary-match context admission retains only its
+qualified cold record and necessary output cohort before the shared writer
+claims the observed seat. Source window, cursor and backing identity checks
+remain under the original immutable loan.
 Other construction families retain their existing writers during convergence.
 
 Fitting nonmoving construction validates the source cohort and prepares every

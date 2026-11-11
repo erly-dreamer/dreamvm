@@ -382,15 +382,22 @@ impl<'seg> YoungCursor<'seg> {
         if self.core().descriptor.young_len > self.young_limit {
             return Err(YoungAllocError::OutOfSpace { needed_words: 0 });
         }
-        let core = self.core();
+        Self::available_cold_slot(self.core())
+            .ok_or(YoungAllocError::OutOfSpace { needed_words: 0 })
+    }
+
+    /// Observe the next cold seat while an immutable source loan still lives.
+    pub(super) fn available_cold_slot(
+        core: &RegionSetCore,
+    ) -> Option<(usize, DescriptorSlotGeneration)> {
         let index = if let Some(&index) = core.free_cold_slots.last() {
             index as usize
         } else if core.cold.len() < core.descriptor.cold_capacity {
             core.cold.len()
         } else {
-            return Err(YoungAllocError::OutOfSpace { needed_words: 0 });
+            return None;
         };
-        Ok((
+        Some((
             index,
             core.cold
                 .get(index)

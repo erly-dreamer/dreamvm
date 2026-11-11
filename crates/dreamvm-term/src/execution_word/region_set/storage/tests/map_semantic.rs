@@ -2517,7 +2517,7 @@ fn flat_tuple_lookup_keeps_selection_receipt_and_resumes_small_budgets() {
             plan,
         )
         .unwrap();
-    let roots = owner
+    let mut roots = owner
         .with_term_ref(&domain.lease, commit.exported_root, |term| {
             [
                 term.tuple_element_word(0).unwrap().unwrap(),
@@ -2525,11 +2525,11 @@ fn flat_tuple_lookup_keeps_selection_receipt_and_resumes_small_budgets() {
             ]
         })
         .unwrap();
-    for (purpose, budget) in [
-        (PreparedLexicalSemanticPurpose::GetMapElements, 64),
-        (PreparedLexicalSemanticPurpose::GetMapElements, 1),
-        (PreparedLexicalSemanticPurpose::MapMembership, 64),
-        (PreparedLexicalSemanticPurpose::MapMembership, 1),
+    for (purpose, budget, expected_candidate_roots) in [
+        (PreparedLexicalSemanticPurpose::GetMapElements, 64, 0),
+        (PreparedLexicalSemanticPurpose::GetMapElements, 1, 1),
+        (PreparedLexicalSemanticPurpose::MapMembership, 64, 0),
+        (PreparedLexicalSemanticPurpose::MapMembership, 1, 1),
     ] {
         let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
         let mut semantic_roots = Vec::new();
@@ -2601,12 +2601,31 @@ fn flat_tuple_lookup_keeps_selection_receipt_and_resumes_small_budgets() {
         }
         assert!(ready);
         assert_eq!(
-            admitted, 1,
-            "the direct Flat keys tuple needs one retained candidate root"
+            admitted, expected_candidate_roots,
+            "only a comparison that suspends retains the candidate tuple"
         );
         if purpose == PreparedLexicalSemanticPurpose::MapMembership {
             continue;
         }
+        // The inline comparison stores no descendant across its source loan.
+        // Both it and the suspended comparison must preserve the same value
+        // receipt after the complete map/query/semantic cohort moves.
+        let mut collected = roots.to_vec();
+        collected.extend_from_slice(&semantic_roots);
+        owner
+            .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut collected)
+            .unwrap();
+        roots.copy_from_slice(&collected[..2]);
+        semantic_roots.copy_from_slice(&collected[2..]);
+        owner
+            .refresh_map_update_candidate_semantics_after_collection(
+                &domain.lease,
+                91,
+                &mut workspace,
+                &roots,
+                &semantic_roots,
+            )
+            .unwrap();
         let selected = owner
             .finish_map_update_get_map_elements_selection(
                 &domain.lease,
