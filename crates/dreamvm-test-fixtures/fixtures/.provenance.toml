@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-11T18:29:09Z"
-git_commit       = "207da7c20574d1135999a7ae314d819dd8ddf1a9"
+generated_at     = "2026-11-11T20:30:09Z"
+git_commit       = "4c268ea65e1294154691bacac863039107cb2ca6"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -437,7 +437,7 @@ selected_process_dictionary = "fbc9da6c961d626bd6f14edede66a453d34462efba56f18d6
 selected_receive_candidate_source_stability = "e03bf347c03b80f56e345eeea007d338068f3ee3c6197cce8267e1a195c4b780"
 selected_self_gc_settlement = "70ff5115f4800bd5261fbbe5529ece71cf3d9bd40f48102c61b60772275d7539"
 selected_send_destinations = "d088723ea2d8a4af8b843d088eef5b051bb961f63441c119d6e3c120e5c62f98"
-selected_spawn_opt_oracle = "169165e55c876cf0c4322a8c5073eba6e1f9660dcb1a25892022a1fac9aff0db"
+selected_spawn_opt_oracle = "d4a97d26528f21d919b36876883d741a117bb6c043b2cef3a5d20c4aa66a8f66"
 selected_yield_settlement = "408de95c9e1a7410f03b7e96287239fd528e81eb0fbce9f9b60dc101f8429fcb"
 self_node_routing = "97e1cc35ac5665636f907d65c966d6bd1599f8dd8b90329fe48c1f0f5c1b7646"
 send_binary_vheap = "a5d9b88972dbce1e0714aafa74590ef8e718b0b5bff3aa698ac73b826f53f2b2"

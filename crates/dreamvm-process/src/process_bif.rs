@@ -2897,10 +2897,15 @@ impl<'resident> ProcessBifContext<'resident> {
     /// Returns rejection when the selected owner cannot admit this operation.
     // The caller maps opaque admission refusal to its selected terminal.
     #[allow(clippy::result_unit_err)]
-    pub fn select_local_spawn(&mut self, request: SelectedLocalSpawnRequest) -> Result<(), ()> {
+    pub fn select_local_spawn(&mut self, mut request: SelectedLocalSpawnRequest) -> Result<(), ()> {
         if self.effect.is_some() {
             return Err(());
         }
+        // OTP's parsed spawn options already carry this effective minimum.
+        // Preserve the same table ceiling used by max-heap validation through
+        // child admission rather than publishing the raw option value.
+        request.opts.min_heap_size =
+            Some(self.effective_local_spawn_min_heap_size(request.opts.min_heap_size));
         self.effect = Some(SelectedProcessBifEffect::LocalSpawn(request));
         Ok(())
     }

@@ -508,6 +508,10 @@ roots remain charged. `include_shared_binaries` subtracts only their exclusive
 payload contribution. Physical RegionSet capacity still owns all graphs.
 Ordinary GC enforces `min_heap_size`; Hibernate may compact below it. Semantic
 young/old limits, binary-vheap policy and physical requested bytes are distinct.
+The selected local-spawn effect retains the effective minimum after flooring
+against the VM default and rounding up through the pinned OTP heap-size table.
+Max-heap validation and child publication use that same semantic value. Direct
+Rust heap constructors retain their documented exact logical capacity.
 
 Inbox fragment accounting distinguishes consumed fragments awaiting absorption
 and queued on-heap fragments; `mbuf_words()` reports both. Its vector and

@@ -3,13 +3,12 @@
 %% OTP bills both from a work budget it consumes as it walks the term
 %% (`B2T_BYTES_PER_REDUCTION` = 128 units per reduction for decoding,
 %% `TERM_TO_BINARY_LOOP_FACTOR` = 32 for encoding), and bumps the process by the
-%% units spent. The probe runs in a process whose heap is large enough that
-%% no collection happens inside it, because OTP also bills collections to the
+%% units spent. The probe sizes its heap to keep collections outside the
+%% measured brackets, because OTP also bills collections to the
 %% reduction count and those are not part of the codec's rate. Explicit
 %% collections outside each bracket materialize physical heap capacity;
 %% min_heap_size alone can remain only a logical floor in a lazy heap.
-%% The binary
-%% virtual heap is sized the same way: the encoded binaries are reference
+%% The binary virtual heap is sized the same way: encoded binaries are reference
 %% counted, and their accumulated size would otherwise trigger a collection.
 -module(etf_reductions_corpus).
 -export([main/0]).

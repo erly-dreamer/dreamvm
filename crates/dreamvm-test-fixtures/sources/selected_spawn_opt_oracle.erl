@@ -1,6 +1,6 @@
 %% Local spawn_opt/4 admission and option semantics against pinned OTP.
 -module(selected_spawn_opt_oracle).
--export([run/0, reference_words/0, child/1, idle/0]).
+-export([run/0, reference_words/0, child/1, heap_floor_child/1, idle/0]).
 
 child(Parent) ->
     receive
@@ -8,6 +8,35 @@ child(Parent) ->
     end.
 
 idle() -> ok.
+
+heap_floor_child(Parent) ->
+    {garbage_collection, Options} = erlang:process_info(self(), garbage_collection),
+    Parent ! {heap_floor, self(), heap_floor_value(Options)}.
+
+heap_floor_value([{min_heap_size, Value} | _]) -> Value;
+heap_floor_value([_ | Rest]) -> heap_floor_value(Rest).
+
+heap_floor(Options) ->
+    {Pid, Ref} = erlang:spawn_opt(?MODULE, heap_floor_child, [self()],
+                                [monitor | Options]),
+    Value = receive
+        {heap_floor, Pid, Minimum} -> Minimum
+    after 5000 -> timeout
+    end,
+    Down = receive
+        {'DOWN', Ref, process, Pid, normal} -> down
+    after 5000 -> timeout
+    end,
+    {Value, Down}.
+
+heap_floors() ->
+    Ordinary = [heap_floor([{min_heap_size, N}]) || N <- [0, 12, 233, 234, 777, 4000000]],
+    Repeated = heap_floor([{min_heap_size, 4000}, {min_heap_size, 234}]),
+    Prior = erlang:system_flag(min_heap_size, 610),
+    Raised = try heap_floor([{min_heap_size, 234}])
+             after erlang:system_flag(min_heap_size, Prior)
+             end,
+    {Ordinary, Repeated, Raised}.
 
 observed(Options, Tag) ->
     {Pid, Ref} = erlang:spawn_opt(?MODULE, child, [self()], [monitor | Options]),
@@ -85,4 +114,4 @@ run() ->
     AliasLifetime = {alias_after_demonitor(demonitor),
                      alias_after_demonitor(reply_demonitor),
                      alias_after_demonitor(explicit_unalias)},
-    {Basic, Tagged, Scalars, Invalid, AliasLifetime}.
+    {Basic, Tagged, Scalars, Invalid, AliasLifetime, heap_floors()}.

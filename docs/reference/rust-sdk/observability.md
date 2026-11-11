@@ -31,6 +31,10 @@ These fields describe the BEAM-visible process. In particular, `memory`,
 `heap_size`, and `stack_size` cover VM-managed storage. They do not include
 memory owned by the Rust service, its async task, or its OS thread.
 
+The `min_heap_size` option to `spawn_opt` is floored by the VM minimum and
+rounded up to a supported heap size. `garbage_collection` reports this effective
+minimum. The minimum controls sizing; physical capacity may be reserved later.
+
 A BEAM process inspecting itself with `process_info(self(), Items)` reads its
 current state within the current reduction budget. Both `process_info/1` and
 `process_info/2` capture the requested values before charging the query's item
