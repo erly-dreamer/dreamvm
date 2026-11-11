@@ -2375,12 +2375,20 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             max_depth: options.max_term_depth,
             max_size_bytes: options.max_term_size,
         };
+        // Reserve the one-shot base and ordinary completion debits. The
+        // measurement separately bounds billed units and inspected bytes;
+        // bignum magnitude scans must not hide behind their small OTP fee.
+        let maximum_work = usize::try_from(self.task.interp.fcalls.max(0))
+            .unwrap_or(usize::MAX)
+            .saturating_sub(2)
+            .saturating_mul(128);
         let measured = {
             let table = self.resident.context.state.atom_table();
             dreamvm_etf::b2t_measure_uncompressed(
                 input.as_bytes(),
                 options.used,
                 limits,
+                maximum_work,
                 &mut |atom| {
                     if options.safe && !table.contains_existing(atom) {
                         return Err(DecodeFailure::Badarg(

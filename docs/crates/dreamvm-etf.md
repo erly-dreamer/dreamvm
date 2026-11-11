@@ -140,8 +140,13 @@ The selected fallback accepts copied host bytes or an immutable retained
 binary input. Both use the same parser, effect order, limits and continuation.
 Retained bytes remain independent of a resident heap borrow through parsing
 and inflation. The production BIF selects this input for supported aligned
-binaries within its direct-input envelope; other sources retain bounded byte
-copying. Direct construction preadmits measured cold seats and publishes
+binaries; other sources retain bounded byte copying. Direct measurement stops
+when logical work or inspected prefix bytes exceed their separate bounds,
+derived from the current caller allowance after reserving base and completion
+debits. The byte bound is physical admission only; it adds no fee for bignum
+magnitude bytes that OTP does not bill. Refused work keeps the same retained input for
+bounded decoding. Admission therefore follows the existing decoder reduction
+rate rather than a byte-length cutoff. Direct construction preadmits measured cold seats and publishes
 through the ordinary result partition. Direct-word capacity refusal rolls
 back before requesting the scheduler's existing collection lane and retrying;
 trace, heap limits and complete-root refresh stay with that owner. Retry adds

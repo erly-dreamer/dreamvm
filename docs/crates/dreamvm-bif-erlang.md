@@ -1130,8 +1130,12 @@ Arguments are rooted once, and each bounded continuation retains its encode or
 decode cursor across scheduler yields, allocation retry, and moving
 collection. Completed atom, export, MagicRef, result, and exception effects
 publish through the typed yielding destination without replaying the BIF.
-The decode input reserves its final buffer once, then appends bounded borrowed
-source windows before advancing the cursor. Recoverable source, build, or root
+Aligned decode input can retain its original immutable byte owner without a
+payload copy. Borrowed measurement admits direct cursor construction only when
+its logical work and separate byte-traversal bound fit the caller's actual
+allowance after base and completion admission. The physical byte bound adds
+no semantic fee. Larger work retains the bounded selected continuation. Other input sources reserve their final buffer
+once, then append bounded borrowed windows before advancing the cursor. Recoverable source, build, or root
 refusals retain the byte prefix and cursor for retry; a missing source remains
 `badarg`. The original roots and per-window reduction contract remain
 unchanged.

@@ -240,7 +240,9 @@ impl YoungBuildSource for CursorSource<'_, '_> {
 
 /// Validate and size a supported uncompressed byte prefix without a term plan.
 /// The atom callback performs the destination's noncreating safe checks.
-/// Unsupported typed events return `None` before destination mutation.
+/// The slice limit independently bounds logical decoder units and input-prefix
+/// bytes inspected. Neither physical limit adds an OTP fee. Unsupported typed
+/// events or either exhausted bound return `None` before mutation.
 /// # Errors
 /// Rejects malformed input, configured limits or atom admission.
 #[doc(hidden)]
@@ -248,6 +250,7 @@ pub fn b2t_measure_uncompressed(
     bytes: &[u8],
     used: bool,
     limits: DecodeLimits,
+    slice_limit: usize,
     atom: &mut dyn FnMut(&str) -> Result<(), SelectedEtfDecodeFailure>,
 ) -> Result<Option<B2tMeasure>, SelectedEtfDecodeFailure> {
     let mut source = Source::new(bytes, limits)?;
@@ -257,6 +260,9 @@ pub fn b2t_measure_uncompressed(
     let mut cold_slots = 0usize;
     let mut physical_words = direct_words;
     while let Some((remaining, depth)) = pending.last_mut() {
+        if source.work > slice_limit {
+            return Ok(None);
+        }
         if *remaining == 0 {
             pending.pop();
             continue;
@@ -268,6 +274,11 @@ pub fn b2t_measure_uncompressed(
             Err(_) if source.unsupported => return Ok(None),
             Err(error) => return Err(error),
         };
+        // Byte traversal has a separate bound: OTP does not bill every
+        // bignum magnitude byte, so logical fees cannot cap its scans.
+        if source.work > slice_limit || source.read.pos > slice_limit {
+            return Ok(None);
+        }
         let layout = match event {
             ParsedEvent::Atom(name) => {
                 name.with_utf8(&mut *atom)??;
@@ -365,19 +376,97 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_measure_declines_large_unbilled_integer_byte_scans() {
+        let mut bytes = vec![131, 104, 2];
+        for _ in 0..2 {
+            bytes.push(111);
+            bytes.extend_from_slice(&524_280_u32.to_be_bytes());
+            bytes.push(0);
+            bytes.resize(bytes.len() + 524_280, 0);
+        }
+        assert!(
+            b2t_measure_uncompressed(
+                &bytes,
+                false,
+                DecodeLimits::default(),
+                64 * 1024,
+                &mut |_| unreachable!()
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn borrowed_measure_admits_actual_work_and_stops_before_later_effects() {
+        let mut bytes = vec![131, 109];
+        bytes.extend_from_slice(&85_316_u32.to_be_bytes());
+        bytes.resize(bytes.len() + 85_316, 7);
+        let measure = b2t_measure_uncompressed(
+            &bytes,
+            false,
+            DecodeLimits::default(),
+            128 * 4000,
+            &mut |_| unreachable!(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(measure.bytes_used, bytes.len());
+        assert!(
+            b2t_measure_uncompressed(
+                &bytes,
+                false,
+                DecodeLimits::default(),
+                measure.bytes_used - 1,
+                &mut |_| unreachable!()
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            b2t_measure_uncompressed(
+                &bytes,
+                false,
+                DecodeLimits::default(),
+                measure.bytes_used,
+                &mut |_| unreachable!()
+            )
+            .unwrap()
+            .is_some()
+        );
+        // The later atom is left for the ordinary continuation after work refusal.
+        assert!(
+            b2t_measure_uncompressed(
+                &[131, 104, 2, 97, 1, 119, 1, b'a'],
+                false,
+                DecodeLimits::default(),
+                4,
+                &mut |_| panic!("work stopped before this effect")
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
     fn borrowed_atom_names_share_utf8_and_latin1_validation() {
         let utf8 = [131, 119, 2, 0xc3, 0xa9];
         let latin1 = [131, 115, 1, 0xe9];
         for bytes in [&utf8[..], &latin1[..]] {
             let mut checks = 0;
-            let measure =
-                b2t_measure_uncompressed(bytes, false, DecodeLimits::default(), &mut |name| {
+            let measure = b2t_measure_uncompressed(
+                bytes,
+                false,
+                DecodeLimits::default(),
+                usize::MAX,
+                &mut |name| {
                     assert_eq!(name, "\u{00e9}");
                     checks += 1;
                     Ok(())
-                })
-                .unwrap()
-                .unwrap();
+                },
+            )
+            .unwrap()
+            .unwrap();
             assert_eq!(checks, 1);
             assert_eq!(measure.direct_words, 0);
             assert_eq!(measure.cold_slots, 0);
@@ -388,21 +477,34 @@ mod tests {
             long.extend_from_slice(&[0xc3, 0xa9]);
         }
         assert!(
-            b2t_measure_uncompressed(&long, false, DecodeLimits::default(), &mut check_atom)
-                .unwrap()
-                .is_some()
+            b2t_measure_uncompressed(
+                &long,
+                false,
+                DecodeLimits::default(),
+                usize::MAX,
+                &mut check_atom
+            )
+            .unwrap()
+            .is_some()
         );
         long[2..4].copy_from_slice(&512_u16.to_be_bytes());
         long.extend_from_slice(&[0xc3, 0xa9]);
         assert!(
-            b2t_measure_uncompressed(&long, false, DecodeLimits::default(), &mut check_atom)
-                .is_err()
+            b2t_measure_uncompressed(
+                &long,
+                false,
+                DecodeLimits::default(),
+                usize::MAX,
+                &mut check_atom
+            )
+            .is_err()
         );
         assert!(
             b2t_measure_uncompressed(
                 &[131, 119, 1, 0xff],
                 false,
                 DecodeLimits::default(),
+                usize::MAX,
                 &mut |_| { panic!("malformed UTF-8 rejects before destination atom checks") }
             )
             .is_err()
@@ -416,7 +518,7 @@ mod tests {
             131, 104, 3, 108, 0, 0, 0, 0, 97, 9, 104, 0, 109, 0, 0, 0, 0, 42,
         ];
         let limits = DecodeLimits::default();
-        let measure = b2t_measure_uncompressed(&bytes, true, limits, &mut check_atom)
+        let measure = b2t_measure_uncompressed(&bytes, true, limits, usize::MAX, &mut check_atom)
             .unwrap()
             .unwrap();
         assert_eq!(measure.bytes_used, bytes.len() - 1);
@@ -486,7 +588,7 @@ mod tests {
         }
         bytes.push(106);
         let limits = DecodeLimits::default();
-        let measure = b2t_measure_uncompressed(&bytes, false, limits, &mut check_atom)
+        let measure = b2t_measure_uncompressed(&bytes, false, limits, usize::MAX, &mut check_atom)
             .unwrap()
             .unwrap();
         assert_eq!(measure.direct_words, 2048);
@@ -531,6 +633,7 @@ mod tests {
                     max_depth: 1023,
                     ..limits
                 },
+                usize::MAX,
                 &mut check_atom
             )
             .is_err()
@@ -600,9 +703,10 @@ mod scalar_tests {
                 bytes.extend_from_slice(&[97, 1, 97, 2]);
             }
             let limits = DecodeLimits::default();
-            let measure = b2t_measure_uncompressed(&bytes, false, limits, &mut |_| Ok(()))
-                .unwrap()
-                .unwrap();
+            let measure =
+                b2t_measure_uncompressed(&bytes, false, limits, usize::MAX, &mut |_| Ok(()))
+                    .unwrap()
+                    .unwrap();
             let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
             let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
             let mut heap = heap_with_min(&lease, 4096);
@@ -671,9 +775,10 @@ mod scalar_tests {
             let mut bytes = vec![131, 110, digits.len() as u8, u8::from(negative)];
             bytes.extend_from_slice(&digits);
             let limits = DecodeLimits::default();
-            let measure = b2t_measure_uncompressed(&bytes, false, limits, &mut |_| Ok(()))
-                .unwrap()
-                .unwrap();
+            let measure =
+                b2t_measure_uncompressed(&bytes, false, limits, usize::MAX, &mut |_| Ok(()))
+                    .unwrap()
+                    .unwrap();
             assert_eq!(measure.direct_words, 0);
             assert_eq!(measure.physical_words, words);
             assert_eq!(measure.cold_slots, usize::from(words != 0));
@@ -726,9 +831,10 @@ mod scalar_tests {
             let mut expected = vec![0xff; len];
             *expected.last_mut().unwrap() &= u8::MAX << (8 - last_bits);
             let limits = DecodeLimits::default();
-            let measure = b2t_measure_uncompressed(&bytes, false, limits, &mut |_| Ok(()))
-                .unwrap()
-                .unwrap();
+            let measure =
+                b2t_measure_uncompressed(&bytes, false, limits, usize::MAX, &mut |_| Ok(()))
+                    .unwrap()
+                    .unwrap();
             assert_eq!(
                 measure.direct_words,
                 if len <= 64 { 3 + len.div_ceil(8) } else { 6 }
@@ -773,6 +879,7 @@ mod scalar_tests {
                 &[131, 77, 0, 0, 0, 0, 0],
                 false,
                 DecodeLimits::default(),
+                usize::MAX,
                 &mut |_| Ok(())
             )
             .is_err()

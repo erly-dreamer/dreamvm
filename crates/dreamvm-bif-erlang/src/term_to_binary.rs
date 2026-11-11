@@ -807,7 +807,7 @@ impl SelectedEtfContinuation {
                         context.raise_badarg()?;
                         return Ok(YieldingBifStep::Complete { reductions: 1 });
                     };
-                    if let Some(input) = context.retain_binary_input(self.source, 64 * 1024)? {
+                    if let Some(input) = context.retain_binary_input(self.source, usize::MAX)? {
                         match context.try_decode_etf_in_young_cursor(&input, self.decode)? {
                             dreamvm_error::YieldingEtfCursorDecode::Unsupported => {}
                             dreamvm_error::YieldingEtfCursorDecode::Returned { work_charged } => {
