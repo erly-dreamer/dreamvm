@@ -596,3 +596,56 @@ impl ReadCursor {
         })
     }
 }
+
+/// EXPORT_EXT metadata, independent of the destination export registry.
+pub(super) struct WireExportFields<Node> {
+    pub(super) module: Node,
+    pub(super) function: Node,
+    pub(super) arity: u32,
+}
+
+impl<Node> WireExportFields<Node> {
+    pub(super) fn map_atoms<T>(
+        self,
+        mut map: impl FnMut(Node) -> Result<T, SelectedEtfDecodeFailure>,
+    ) -> Result<WireExportFields<T>, SelectedEtfDecodeFailure> {
+        Ok(WireExportFields {
+            module: map(self.module)?,
+            function: map(self.function)?,
+            arity: self.arity,
+        })
+    }
+}
+
+impl WireExportFields<WireAtomName<'_>> {
+    pub(super) fn with_names<R>(
+        &self,
+        read: impl FnOnce(&str, &str) -> R,
+    ) -> Result<R, SelectedEtfDecodeFailure> {
+        self.module
+            .with_utf8(|module| self.function.with_utf8(|function| read(module, function)))?
+    }
+}
+
+impl ReadCursor {
+    pub(super) fn read_export_fields<'a>(
+        &mut self,
+        bytes: &'a [u8],
+    ) -> Result<WireExportFields<WireAtomName<'a>>, SelectedEtfDecodeFailure> {
+        let tag = self.read_u8(bytes)?;
+        let module = self.read_atom_name_for_tag(bytes, tag)?;
+        let tag = self.read_u8(bytes)?;
+        let function = self.read_atom_name_for_tag(bytes, tag)?;
+        let arity = self.read_integer_i64(bytes)?;
+        if !(0..=(1_i64 << 59) - 1).contains(&arity) {
+            return Err(malformed(erly_etf::DecodeError::InvalidExportArity));
+        }
+        // dec_term validates a signed Small, then the export stub uses its
+        // unsigned-int key. Preserve that cast independently of packed arity.
+        Ok(WireExportFields {
+            module,
+            function,
+            arity: arity as u32,
+        })
+    }
+}

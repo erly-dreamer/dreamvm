@@ -743,16 +743,17 @@ impl DirectRecipeDecoder {
                 self.push_reference(reference)?;
             }
             direct_tag::EXPORT => {
-                let module = self.read_atom()?;
-                let function = self.read_atom()?;
-                let arity = self.input.read_integer_i64(&self.bytes)?;
-                if !(0..=(1_i64 << 59) - 1).contains(&arity) {
-                    return Err(Self::malformed(erly_etf::DecodeError::InvalidExportArity));
-                }
-                // OTP validates the signed small value, then passes it to
-                // erts_export_get_or_make_stub's unsigned-int key. Preserve
-                // that conversion independently of the fun's packed arity.
-                let arity = arity as u32;
+                let fields = self
+                    .input
+                    .read_export_fields(&self.bytes)?
+                    .map_atoms(wire::WireAtomName::into_atom)?;
+                self.retain_atom(&fields.module)?;
+                self.retain_atom(&fields.function)?;
+                let wire::WireExportFields {
+                    module,
+                    function,
+                    arity,
+                } = fields;
                 self.effects
                     .try_reserve(1)
                     .map_err(|_| SelectedEtfDecodeFailure::Capacity)?;

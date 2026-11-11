@@ -123,8 +123,8 @@ and identity failures remain typed terminals.
 Borrowed direct decoding measures aligned input before filling the common
 YoungCursor from sequential construction events. Nil, Small integers, atoms,
 finite floats, normalized integers, binaries, bitstrings, strings, tuples,
-lists, maps, native records, pids, ports, ordinary references and local funs
-use this path.
+lists, maps, native records, pids, ports, ordinary references, local closures
+and global exports use this path.
 Tuple fields and list heads fill actual destination slots; an empty list prefix
 forwards its tail. The `used` tuple reports the exact first-term byte width.
 Fallible inline traversal storage supports deeper nesting without native
@@ -149,7 +149,14 @@ the faulty encoded Size field as pinned OTP does, validates the encoded
 creator, then uses the owning VM's stable creator anchor. Captures stream into
 the final cold array without an intermediate environment bank. Header atoms
 add no wire nesting; their size-pass work remains distinct from capture terms.
-Global export and VM-local forms retain the selected semantic recipe decoder.
+Global export headers share their checked reader with the recipe path.
+Noncreating safe validation and trusted stub admission use the destination's
+existing export registry. Stub admission does not promote an inactive export;
+retry preserves that registry's idempotent publication. The resulting value
+retains canonical MFA identity and zero global-export heap stock. Measurement
+keeps its original `used` and depth/size options for construction, so the
+build cannot select a different envelope. VM-local forms retain the selected
+semantic recipe decoder.
 
 The selected fallback accepts copied host bytes or an immutable retained
 binary input. Both use the same parser, effect order, limits and continuation.

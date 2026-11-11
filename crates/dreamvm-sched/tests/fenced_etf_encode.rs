@@ -677,6 +677,38 @@ fn actual_decode_work_boundaries_match_pinned_otp_exactly() {
         bytes.resize(bytes.len() + len as usize, 7);
         cases.push(bytes);
     }
+    for (counts, child) in [
+        (
+            [20_u8, 21, 42, 43],
+            erly_etf::encode_with_prefix(&Term::Export(erly_etf::Export {
+                module: erly_symbols::Atom::known("erlang"),
+                function: erly_symbols::Atom::known("length"),
+                arity: 1,
+            })),
+        ),
+        (
+            [15, 16, 31, 32],
+            erly_etf::encode_with_prefix(&Term::new_fun(erly_etf::NewFun {
+                size: 0,
+                arity: 0,
+                uniq: [3; 16],
+                index: 1,
+                module: erly_symbols::Atom::known("fixture"),
+                old_index: 1,
+                old_uniq: 2,
+                pid: erly_symbols::Pid::new(erly_symbols::Atom::known("nonode@nohost"), 0, 0, 0),
+                free_vars: Vec::new(),
+            })),
+        ),
+    ] {
+        for count in counts {
+            let mut bytes = vec![131, 104, count];
+            for _ in 0..count {
+                bytes.extend_from_slice(&child[1..]);
+            }
+            cases.push(bytes);
+        }
+    }
     let mut compressed = vec![131, 80, 0, 0, 0, 1, 0x78, 0x01];
     for _ in 0..30 {
         compressed.extend_from_slice(&[0, 0, 0, 255, 255]);
@@ -760,4 +792,50 @@ fn actual_decode_work_boundaries_match_pinned_otp_exactly() {
         actual_delta, expected_delta,
         "structure, payload, inflation and alignment codec fees"
     );
+}
+
+#[test]
+fn borrowed_export_safe_admission_and_stub_visibility_match_pinned_otp() {
+    let values = [
+        erly_etf::Export {
+            module: erly_symbols::Atom::known("erlang"),
+            function: erly_symbols::Atom::known("length"),
+            arity: 1,
+        },
+        erly_etf::Export {
+            module: erly_symbols::Atom::known("fenced_etf_encode"),
+            function: erly_symbols::Atom::known("export_stub_target"),
+            arity: 7,
+        },
+    ];
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().unwrap();
+    otp.require_canonical_beam().unwrap();
+    let fixture = dreamvm_test_fixtures::fixture_path("fenced_etf_encode").with_extension("");
+    for value in values {
+        let bytes = erly_etf::encode_with_prefix(&Term::Export(value));
+        let wire = bytes
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let eval = format!(
+            r#"{{module,fenced_etf_encode}}=code:load_abs("{}"), Result=fenced_etf_encode:export_admission(<<{wire}>>), ok=file:write_file("/dev/stdout",term_to_binary(Result)),halt()."#,
+            fixture.display()
+        );
+        let output = std::process::Command::new("timeout")
+            .arg("20s")
+            .arg(otp.executable("erl").unwrap())
+            .args(["+S", "1:1", "+A", "1", "-noshell", "-eval"])
+            .arg(eval)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let expected = erly_etf::decode_with_prefix(&output.stdout).unwrap();
+        let (actual, _) = run_fixture("export_admission", &[Term::Binary(bytes)]);
+        assert_eq!(actual, expected);
+    }
 }

@@ -6,7 +6,7 @@
          iovec_subbinary_identity/1, iovec_partial_identity/1,
          iovec_unaligned/1, iovec_map_identity/2,
          iovec_literal_map_identity/0, suspend_then_resume/1,
-         encode_receive_order/2, encode_updated/4, encode_nested_literal/1, encode_updated_nested_literal/1, encode_roundtrip/2, encode_reductions/2, decode_reductions/2, decode_unaligned_reductions/2, encode_literal_lists/0]).
+         encode_receive_order/2, encode_updated/4, encode_nested_literal/1, encode_updated_nested_literal/1, encode_roundtrip/2, encode_reductions/2, decode_reductions/2, decode_unaligned_reductions/2, encode_literal_lists/0, export_admission/1]).
 
 encode_literal_lists() ->
     {term_to_binary([42, 43]),
@@ -38,6 +38,17 @@ decode_reductions(Bytes, Options) ->
     Term = binary_to_term(Bytes, Options),
     {reductions, After} = process_info(self(), reductions),
     {After - Before, Term}.
+export_admission(Bytes) ->
+    %% Keep the target names admitted independently of export availability.
+    {{fenced_etf_encode, export_stub_target},
+     decode_result(Bytes, [safe]),
+     decode_result(Bytes, []),
+     decode_result(Bytes, [safe])}.
+decode_result(Bytes, Options) ->
+    try {ok, binary_to_term(Bytes, Options)}
+    catch Class:Reason -> {Class, Reason}
+    end.
+
 iovec(Term) -> term_to_iovec(Term).
 iovec(Term, Options) -> term_to_iovec(Term, Options).
 

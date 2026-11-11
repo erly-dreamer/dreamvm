@@ -101,7 +101,9 @@ installing their final cold descriptor. Their stock follows the canonical
 identity's actual representation. Decoded local closures fill the final cold
 capture array under the same completion debt. Their metadata uses the owner's
 VM anchor and canonical local carrier layout; allocation refusal stays typed
-through final descriptor preparation.
+through final descriptor preparation. Global export events use the existing
+canonical MFA identity and zero-stock global carrier, with no captures or
+creator role.
 Measured cold admission reserves the
 existing directory, Young enumeration and free-seat backing before the cursor
 opens, accounting for reusable vacancies separately from directory extent.

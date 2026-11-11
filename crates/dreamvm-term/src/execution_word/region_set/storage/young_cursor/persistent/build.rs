@@ -19,6 +19,12 @@ pub enum YoungBuildEvent<'bytes> {
     Port(crate::Port),
     /// Receiving-domain canonical ordinary reference.
     Reference(crate::Ref),
+    /// Canonical global export identity, admitted by the caller's registry.
+    ExternalFun {
+        module: crate::AtomIndex,
+        function: crate::AtomIndex,
+        arity: u32,
+    },
     /// Decoded closure metadata, followed by its capture values.
     LocalFun {
         module: crate::AtomIndex,
@@ -135,6 +141,7 @@ impl YoungBuildEvent<'_> {
             Self::Pid(value) => (0, 1, value.beam_heap_words() as usize, 0),
             Self::Port(value) => (0, 1, value.beam_heap_words() as usize, 0),
             Self::Reference(value) => (0, 1, value.beam_heap_words() as usize, 0),
+            Self::ExternalFun { .. } => (0, 1, 0, 0),
             Self::LocalFun { environment, .. } => return YoungBuildLayout::local_fun(*environment),
             Self::Float(_) => (0, 1, FLOAT_HEAP_WORDS, 0),
             Self::Integer { negative, digits } => {
@@ -388,6 +395,32 @@ impl YoungCursor<'_> {
                     return self
                         .alloc_cold_record(ColdRecord::Ref(ResidentRefDescriptor { identity }))
                         .map(CopyStep::Value);
+                }
+                YoungBuildEvent::ExternalFun {
+                    module,
+                    function,
+                    arity,
+                } => {
+                    let fun = ResidentFunDescriptor {
+                        module,
+                        function,
+                        creator: None,
+                        children: ResidentChildren::new(Box::new([])),
+                        new_uniq: None,
+                        arity,
+                        fun_label: u32::MAX,
+                        index: 0,
+                        old_index: 0,
+                        old_uniq: 0,
+                        carrier: FunCarrier::GlobalExport,
+                    };
+                    fun.validate_marker(&self.core().marker).map_err(invalid)?;
+                    let record = ColdRecord::prepare(
+                        ResidentDescriptorInput::Fun(fun),
+                        &capture_allocator(),
+                    )
+                    .map_err(map_term_build_build_rejection)?;
+                    return self.alloc_cold_record(record).map(CopyStep::Value);
                 }
                 YoungBuildEvent::LocalFun {
                     module,
