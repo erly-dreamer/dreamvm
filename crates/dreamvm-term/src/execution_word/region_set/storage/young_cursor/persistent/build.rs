@@ -19,6 +19,16 @@ pub enum YoungBuildEvent<'bytes> {
     Port(crate::Port),
     /// Receiving-domain canonical ordinary reference.
     Reference(crate::Ref),
+    /// Decoded closure metadata, followed by its capture values.
+    LocalFun {
+        module: crate::AtomIndex,
+        arity: u8,
+        index: u32,
+        old_index: i32,
+        old_uniq: u32,
+        new_uniq: [u8; 16],
+        environment: usize,
+    },
     /// One qualified immediate or previously completed value.
     Word(ExecutionWord),
     /// One finite float.
@@ -59,6 +69,25 @@ pub struct YoungBuildLayout {
     pub physical_words: usize,
     /// Following child events in source order.
     pub children: usize,
+}
+
+impl YoungBuildLayout {
+    /// Admit a decoded local closure and its final capture array.
+    /// # Errors
+    /// Rejects an environment beyond the current BEAM arity bound.
+    pub fn local_fun(environment: usize) -> Result<Self, RegionSetTermBuildRejection> {
+        if environment > usize::from(u8::MAX) {
+            return Err(RegionSetTermBuildRejection::Capacity);
+        }
+        Ok(Self {
+            direct_words: 0,
+            cold_slots: 1,
+            physical_words: FunCarrier::Local
+                .heap_words(environment)
+                .ok_or(RegionSetTermBuildRejection::Capacity)?,
+            children: environment,
+        })
+    }
 }
 
 struct IntegerLayout {
@@ -106,6 +135,7 @@ impl YoungBuildEvent<'_> {
             Self::Pid(value) => (0, 1, value.beam_heap_words() as usize, 0),
             Self::Port(value) => (0, 1, value.beam_heap_words() as usize, 0),
             Self::Reference(value) => (0, 1, value.beam_heap_words() as usize, 0),
+            Self::LocalFun { environment, .. } => return YoungBuildLayout::local_fun(*environment),
             Self::Float(_) => (0, 1, FLOAT_HEAP_WORDS, 0),
             Self::Integer { negative, digits } => {
                 let layout = integer_layout(*negative, digits);
@@ -358,6 +388,49 @@ impl YoungCursor<'_> {
                     return self
                         .alloc_cold_record(ColdRecord::Ref(ResidentRefDescriptor { identity }))
                         .map(CopyStep::Value);
+                }
+                YoungBuildEvent::LocalFun {
+                    module,
+                    arity,
+                    index,
+                    old_index,
+                    old_uniq,
+                    new_uniq,
+                    environment,
+                } => {
+                    YoungBuildLayout::local_fun(environment)?;
+                    let vm = self
+                        .core()
+                        .marker
+                        .current_encode_identity_domain()
+                        .map_err(RegionSetTermBuildRejection::TermDomain)?;
+                    let creator = vm
+                        .mint_pid(0, 0)
+                        .map_err(|_| RegionSetTermBuildRejection::PidIdentity)?;
+                    let fun = ResidentFunDescriptor {
+                        module: module.clone(),
+                        function: module,
+                        creator: Some(creator),
+                        children: ResidentChildren::new(self.copied_children_payload(environment)?),
+                        new_uniq: Some(new_uniq),
+                        arity: u32::from(arity),
+                        fun_label: u32::MAX,
+                        index,
+                        old_index,
+                        old_uniq,
+                        carrier: FunCarrier::Local,
+                    };
+                    fun.validate_marker(&self.core().marker).map_err(invalid)?;
+                    let record = ColdRecord::prepare(
+                        ResidentDescriptorInput::Fun(fun),
+                        &capture_allocator(),
+                    )
+                    .map_err(map_term_build_build_rejection)?;
+                    let word = self.alloc_cold_record(record)?;
+                    if environment == 0 {
+                        return Ok(CopyStep::Value(word));
+                    }
+                    (self.copied_cold_destination(word)?, environment)
                 }
                 YoungBuildEvent::Float(value) => {
                     return self.alloc_float(value).map(CopyStep::Value);

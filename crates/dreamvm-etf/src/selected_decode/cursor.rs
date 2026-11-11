@@ -38,6 +38,7 @@ enum ParsedEvent<'a> {
     Atom(super::wire::WireAtomName<'a>),
     SyntheticAtom(&'static str),
     Identity(super::wire::WireIdentityFields<super::wire::WireAtomName<'a>>),
+    LocalFun(super::wire::WireNewFunFields<super::wire::WireAtomName<'a>>),
 }
 
 struct RecordPrefix {
@@ -259,11 +260,16 @@ impl<'a> Source<'a> {
                     .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
                 return Ok(ParsedEvent::Identity(fields));
             }
-            // Executable and VM-local admission retain the existing parser.
-            direct_tag::NEW_FUN
-            | direct_tag::EXPORT
-            | direct_tag::LOCAL
-            | direct_tag::COMPRESSED => {
+            direct_tag::NEW_FUN => {
+                let fields = self.read.read_new_fun_fields(self.bytes, false)?;
+                self.work = self
+                    .work
+                    .checked_add(5)
+                    .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
+                return Ok(ParsedEvent::LocalFun(fields));
+            }
+            // Export registry and VM-local admission retain the existing parser.
+            direct_tag::EXPORT | direct_tag::LOCAL | direct_tag::COMPRESSED => {
                 self.unsupported = true;
                 return Err(malformed(erly_etf::DecodeError::UnknownTag(tag)));
             }
@@ -295,6 +301,23 @@ impl YoungBuildSource for CursorSource<'_, '_> {
                     name.with_utf8(|name| (self.atom)(name).map(|atom| atom.atom().clone()))?
                 })
                 .and_then(|fields| fields.classify(self.identity_domain)),
+            Ok(ParsedEvent::LocalFun(fields)) => fields
+                .map_atoms(|name| name.with_utf8(&mut *self.atom)?)
+                .and_then(|fields| {
+                    fields
+                        .creator
+                        .map_node(|atom| Ok(atom.atom().clone()))?
+                        .classify(self.identity_domain)?;
+                    Ok(YoungBuildEvent::LocalFun {
+                        module: fields.module,
+                        arity: fields.arity,
+                        index: fields.index,
+                        old_index: fields.old_index,
+                        old_uniq: fields.old_uniq,
+                        new_uniq: fields.new_uniq,
+                        environment: fields.environment,
+                    })
+                }),
             Ok(ParsedEvent::Atom(name)) => name
                 .with_utf8(|name| (self.atom)(name))
                 .and_then(|result| result)
@@ -366,6 +389,14 @@ pub fn b2t_measure_uncompressed(
         }
         let layout = match event {
             ParsedEvent::SyntheticAtom(_) => dreamvm_term::YoungBuildLayout::default(),
+            ParsedEvent::LocalFun(fields) => {
+                fields.module.with_utf8(&mut *atom)??;
+                if let Some(node) = fields.creator.node {
+                    node.with_utf8(&mut *atom)??;
+                }
+                dreamvm_term::YoungBuildLayout::local_fun(fields.environment)
+                    .map_err(|_| SelectedEtfDecodeFailure::SystemLimit)?
+            }
             ParsedEvent::Identity(fields) => {
                 if let Some(node) = fields.node {
                     node.with_utf8(&mut *atom)??;
@@ -931,6 +962,86 @@ mod scalar_tests {
                         })?;
                         assert_eq!(cursor.allocation_report().physical_words, actual_words);
                         Ok(root)
+                    })
+                    .unwrap()
+                    .unwrap();
+                drop(built);
+            });
+        }
+    }
+
+    #[test]
+    fn borrowed_local_fun_uses_owning_creator_and_final_capture_stock() {
+        for environment in [0, 1, 65, 255] {
+            let value = erly_etf::Term::new_fun(erly_etf::NewFun {
+                size: 0,
+                arity: 2,
+                uniq: [3; 16],
+                index: 7,
+                module: erly_symbols::Atom::known("cursor_fun_fixture"),
+                old_index: -5,
+                old_uniq: -7,
+                pid: erly_symbols::Pid::new(erly_symbols::Atom::known("creator@remote"), 19, 2, 7),
+                free_vars: (0..environment)
+                    .map(|value| erly_etf::Term::SmallInteger(value as u8))
+                    .collect(),
+            });
+            let mut bytes = erly_etf::encode_with_prefix(&value);
+            bytes[2..6].copy_from_slice(&u32::MAX.to_be_bytes());
+            let limits = DecodeLimits {
+                max_depth: usize::from(environment != 0) as u32,
+                ..DecodeLimits::default()
+            };
+            let mut names = Vec::new();
+            let measure =
+                b2t_measure_uncompressed(&bytes, false, limits, usize::MAX, &mut |name| {
+                    names.push(name.to_owned());
+                    Ok(())
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(names, ["cursor_fun_fixture", "creator@remote"]);
+            assert_eq!(measure.direct_words, 0);
+            assert_eq!(measure.cold_slots, 1);
+            assert_eq!(measure.physical_words, 2 + environment);
+            assert_eq!(measure.work_charged, 7 + 2 * environment);
+            let identity_domain = VmIdentityDomain::new();
+            let runtime = VmIdentityRuntimeOwner::new(identity_domain.clone());
+            let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+            let mut heap = heap_with_min(&lease, measure.physical_words.max(64));
+            heap.with_term_scope(|mut scope| {
+                let built = scope
+                    .with_young_built_term(measure.cold_slots, |cursor| {
+                        let word = b2t_build_in_young_cursor(
+                            cursor,
+                            &identity_domain,
+                            &bytes,
+                            false,
+                            limits,
+                            &measure,
+                            &mut |name| Ok(dreamvm_term::atom_registry::intern(name)),
+                        )
+                        .unwrap();
+                        let fun = cursor
+                            .with_term_ref(word, |term| term.fun_metadata())?
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(fun.module().atom().as_str(), "cursor_fun_fixture");
+                        assert_eq!(
+                            fun.creator().unwrap().local_parts(&identity_domain),
+                            Some((0, 0))
+                        );
+                        assert_eq!(fun.arity(), 2);
+                        assert_eq!(fun.index(), 7);
+                        assert_eq!(fun.old_index(), -5);
+                        assert_eq!(fun.old_uniq(), (-7_i32) as u32);
+                        assert_eq!(fun.new_uniq(), Some(&[3; 16]));
+                        assert_eq!(fun.environment_len(), environment);
+                        assert_eq!(
+                            cursor.allocation_report().physical_words,
+                            measure.physical_words
+                        );
+                        Ok(word)
                     })
                     .unwrap()
                     .unwrap();

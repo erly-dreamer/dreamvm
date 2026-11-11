@@ -522,3 +522,77 @@ impl ReadCursor {
         Ok(u32::from(value))
     }
 }
+
+/// NEW_FUN_EXT header fields; capture terms remain with the stream reader.
+pub(super) struct WireNewFunFields<Node> {
+    pub(super) module: Node,
+    pub(super) creator: WireIdentityFields<Node>,
+    pub(super) arity: u8,
+    pub(super) index: u32,
+    pub(super) old_index: i32,
+    pub(super) old_uniq: u32,
+    pub(super) new_uniq: [u8; 16],
+    pub(super) environment: usize,
+}
+
+impl<Node> WireNewFunFields<Node> {
+    pub(super) fn map_atoms<T>(
+        self,
+        mut map: impl FnMut(Node) -> Result<T, SelectedEtfDecodeFailure>,
+    ) -> Result<WireNewFunFields<T>, SelectedEtfDecodeFailure> {
+        Ok(WireNewFunFields {
+            module: map(self.module)?,
+            creator: self.creator.map_node(map)?,
+            arity: self.arity,
+            index: self.index,
+            old_index: self.old_index,
+            old_uniq: self.old_uniq,
+            new_uniq: self.new_uniq,
+            environment: self.environment,
+        })
+    }
+}
+
+impl ReadCursor {
+    pub(super) fn read_new_fun_fields<'a>(
+        &mut self,
+        bytes: &'a [u8],
+        local: bool,
+    ) -> Result<WireNewFunFields<WireAtomName<'a>>, SelectedEtfDecodeFailure> {
+        // Pinned external.c intentionally ignores the encoded Size field.
+        let _size = self.read_u32(bytes)?;
+        let arity = self.read_u8(bytes)?;
+        let new_uniq = self
+            .read_bytes(bytes, 16)?
+            .try_into()
+            .expect("requested uniq has sixteen bytes");
+        let index = self.read_u32(bytes)?;
+        let environment = self.read_u32(bytes)?;
+        if environment > 255 {
+            return Err(malformed(erly_etf::DecodeError::NewFunTooManyFreeVars {
+                declared: environment,
+            }));
+        }
+        let tag = self.read_u8(bytes)?;
+        let module = self.read_atom_name_for_tag(bytes, tag)?;
+        let old_index = self.read_new_fun_word(bytes)? as i32;
+        let old_uniq = self.read_new_fun_word(bytes)?;
+        let tag = self.read_u8(bytes)?;
+        if !matches!(tag, direct_tag::NEW_PID | direct_tag::PID) {
+            return Err(malformed(erly_etf::DecodeError::NewFunPidExpected {
+                observed_tag: tag,
+            }));
+        }
+        let creator = self.read_identity_fields(bytes, tag, local)?;
+        Ok(WireNewFunFields {
+            module,
+            creator,
+            arity,
+            index,
+            old_index,
+            old_uniq,
+            new_uniq,
+            environment: environment as usize,
+        })
+    }
+}

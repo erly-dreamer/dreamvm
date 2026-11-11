@@ -481,6 +481,51 @@ fn borrowed_identity_wire_forms_match_receiving_vm_classification_on_pinned_otp(
 }
 
 #[test]
+fn borrowed_local_fun_wire_preserves_captures_and_ignores_faulty_size_on_pinned_otp() {
+    let mut scenario = Scenario::new();
+    for environment in [0, 1, 65, 255] {
+        let value = EtfTerm::new_fun(erly_etf::NewFun {
+            size: 0,
+            arity: 2,
+            uniq: [3; 16],
+            index: 7,
+            module: Atom::known("cursor_fun_fixture"),
+            old_index: -5,
+            old_uniq: -7,
+            pid: erly_symbols::Pid::new(Atom::known("creator@remote"), 19, 2, 7),
+            free_vars: (0..environment)
+                .map(|value| EtfTerm::Tuple(vec![EtfTerm::SmallInteger(value)]))
+                .collect(),
+        });
+        let mut bytes = erly_etf::encode_with_prefix(&value);
+        bytes[2..6].copy_from_slice(&u32::MAX.to_be_bytes());
+        let wire = bytes
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let Some(otp) = run_pinned_otp_call(&format!(
+            "encode2_tail({FIXTURE}:decode1_call(<<{wire}>>), [deterministic])"
+        )) else {
+            eprintln!("pinned OTP unavailable; local fun differential excluded precisely");
+            return;
+        };
+        let pid = scenario.spawn("decode1_call", &[EtfTerm::Binary(bytes)]);
+        let decoded = scenario.drive_until_exit(&pid);
+        let options = EtfTerm::List {
+            elements: vec![atom("deterministic")],
+            tail: Box::new(EtfTerm::Nil),
+        };
+        let encoder = scenario.spawn("encode2_tail", &[decoded, options]);
+        assert_eq!(
+            scenario.drive_until_exit(&encoder),
+            otp,
+            "local fun captures={environment}"
+        );
+    }
+}
+
+#[test]
 fn borrowed_native_record_wire_preserves_definition_order_on_pinned_otp() {
     let mut scenario = Scenario::new();
     for fields in [0, 1, 3, 65] {

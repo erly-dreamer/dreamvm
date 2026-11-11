@@ -776,33 +776,22 @@ impl DirectRecipeDecoder {
                 })?;
             }
             direct_tag::NEW_FUN => {
-                let _size = self.input.read_u32(&self.bytes)?;
-                let arity = u32::from(self.input.read_u8(&self.bytes)?);
-                let new_uniq: [u8; 16] = self
+                let fields = self
                     .input
-                    .read_bytes(&self.bytes, 16)?
-                    .try_into()
-                    .expect("sixteen requested ETF bytes have width sixteen");
-                let index = self.input.read_u32(&self.bytes)?;
-                let remaining = usize::try_from(self.input.read_u32(&self.bytes)?)
-                    .map_err(|_| SelectedEtfDecodeFailure::SystemLimit)?;
-                if remaining > 255 {
-                    return Err(Self::malformed(
-                        erly_etf::DecodeError::NewFunTooManyFreeVars {
-                            declared: remaining as u32,
-                        },
-                    ));
+                    .read_new_fun_fields(&self.bytes, self.local_depth != 0)?
+                    .map_atoms(wire::WireAtomName::into_atom)?;
+                self.retain_atom(&fields.module)?;
+                if let Some(node) = fields.creator.node.as_ref() {
+                    self.retain_atom(node)?;
                 }
-                let module = self.read_atom()?;
-                let old_index = self.input.read_new_fun_word(&self.bytes)? as i32;
-                let old_uniq = self.input.read_new_fun_word(&self.bytes)?;
-                let creator_tag = self.input.read_u8(&self.bytes)?;
-                if !matches!(creator_tag, direct_tag::NEW_PID | direct_tag::PID) {
-                    return Err(Self::malformed(erly_etf::DecodeError::NewFunPidExpected {
-                        observed_tag: creator_tag,
-                    }));
-                }
-                let _wire_creator = self.read_pid_for_tag(creator_tag)?;
+                let _wire_creator = fields.creator.classify(&self.identity_domain)?;
+                let module = fields.module;
+                let arity = u32::from(fields.arity);
+                let index = fields.index;
+                let old_index = fields.old_index;
+                let old_uniq = fields.old_uniq;
+                let new_uniq = fields.new_uniq;
+                let remaining = fields.environment;
                 let creator = self.identity_domain.mint_pid(0, 0).map_err(|error| {
                     SelectedEtfDecodeFailure::Badarg(EtfError::LocalIdentity(error))
                 })?;

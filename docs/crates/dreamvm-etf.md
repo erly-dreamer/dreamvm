@@ -123,7 +123,8 @@ and identity failures remain typed terminals.
 Borrowed direct decoding measures aligned input before filling the common
 YoungCursor from sequential construction events. Nil, Small integers, atoms,
 finite floats, normalized integers, binaries, bitstrings, strings, tuples,
-lists, maps, native records, pids, ports and ordinary references use this path.
+lists, maps, native records, pids, ports, ordinary references and local funs
+use this path.
 Tuple fields and list heads fill actual destination slots; an empty list prefix
 forwards its tail. The `used` tuple reports the exact first-term byte width.
 Fallible inline traversal storage supports deeper nesting without native
@@ -142,8 +143,13 @@ identity field parsing covers legacy and modern forms without constructing
 identities during measurement. It reserves a conservative cold-shell bound;
 the build uses the receiving VM's existing canonical classifier and charges
 actual stock. Potential MagicRef markers retain the recipe path, which holds
-recovered payload custody across moving installation retries. Executable and
-VM-local forms retain the selected semantic recipe decoder.
+recovered payload custody across moving installation retries. Local-fun header
+parsing also shares its bounded field reader with the recipe path. It ignores
+the faulty encoded Size field as pinned OTP does, validates the encoded
+creator, then uses the owning VM's stable creator anchor. Captures stream into
+the final cold array without an intermediate environment bank. Header atoms
+add no wire nesting; their size-pass work remains distinct from capture terms.
+Global export and VM-local forms retain the selected semantic recipe decoder.
 
 The selected fallback accepts copied host bytes or an immutable retained
 binary input. Both use the same parser, effect order, limits and continuation.
