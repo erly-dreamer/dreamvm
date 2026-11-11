@@ -128,14 +128,14 @@ impl YoungCursor<'_> {
         })?
     }
 
-    fn read_flat_map(&self, source_word: ExecutionWord) -> Option<FlatInput> {
+    fn read_flat_map(&self, source_word: ExecutionWord, input: &mut FlatInput) -> Option<()> {
         let geometry = SegmentGeometry {
             descriptor: self.core().descriptor,
         };
-        let (pair_count, keys_tuple, keys, values) = {
+        let (pair_count, keys_tuple) = {
             let source = LiveB5Source::from_geometry(self.owner, &geometry).ok()?;
-            let mut keys = [ExecutionWord::nil(); 32];
-            let mut values = [ExecutionWord::nil(); 32];
+            let keys = &mut input.keys;
+            let values = &mut input.values;
             let (pair_count, keys_tuple, keys_decoded) = match source_word.decode().ok()? {
                 DecodedExecutionWord::Direct(reference)
                     if reference.kind() == DirectKind::Boxed =>
@@ -337,15 +337,11 @@ impl YoungCursor<'_> {
                     _ => return None,
                 }
             }
-            (pair_count, keys_tuple, keys, values)
+            (pair_count, keys_tuple)
         };
-
-        Some(FlatInput {
-            count: pair_count,
-            keys_tuple,
-            keys,
-            values,
-        })
+        input.count = pair_count;
+        input.keys_tuple = keys_tuple;
+        Some(())
     }
 
     /// Apply one complete map-update cohort without moving existing roots.
@@ -360,9 +356,15 @@ impl YoungCursor<'_> {
         pairs: &[(ExecutionWord, ExecutionWord)],
     ) -> Result<RegionSetInlineMapUpdate, YoungAllocError> {
         let mut work = InlineWork::without_nested_maps(INLINE_EXACT_WORK);
-        let Some(mut input) = self.read_flat_map(source_word) else {
-            return self.update_hamt_cohort(exact, source_word, pairs, &mut work);
+        let mut input = FlatInput {
+            count: 0,
+            keys_tuple: ExecutionWord::empty_tuple(),
+            keys: [ExecutionWord::nil(); 32],
+            values: [ExecutionWord::nil(); 32],
         };
+        if self.read_flat_map(source_word, &mut input).is_none() {
+            return self.update_hamt_cohort(exact, source_word, pairs, &mut work);
+        }
         for keys in input.keys[..input.count].windows(2) {
             if !self.flat_key_order(keys[0], keys[1], &mut work)?.is_lt() {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
