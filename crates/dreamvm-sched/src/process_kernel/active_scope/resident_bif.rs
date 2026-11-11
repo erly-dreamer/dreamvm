@@ -885,7 +885,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             Err(BuildFailure::Inventory(_)) => {
                                 return Err(Failure::RootInventory);
                             }
-                            Err(BuildFailure::RootScratchAllocationFailure)
+                            Err(
+                                BuildFailure::RootScratchAllocationFailure
+                                | BuildFailure::EncodeFenced,
+                            )
                             | Err(BuildFailure::Plan(
                                 dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
                             )) => return Err(Failure::Allocation),
@@ -1032,7 +1035,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             Err(BuildFailure::Inventory(_)) => {
                                 return Err(Failure::RootInventory);
                             }
-                            Err(BuildFailure::RootScratchAllocationFailure)
+                            Err(
+                                BuildFailure::RootScratchAllocationFailure
+                                | BuildFailure::EncodeFenced,
+                            )
                             | Err(BuildFailure::Plan(
                                 dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
                             )) => return Err(Failure::Allocation),
@@ -1507,7 +1513,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             Err(BuildFailure::Inventory(_)) => {
                                 return Err(Failure::RootInventory);
                             }
-                            Err(BuildFailure::RootScratchAllocationFailure)
+                            Err(
+                                BuildFailure::RootScratchAllocationFailure
+                                | BuildFailure::EncodeFenced,
+                            )
                             | Err(BuildFailure::Plan(
                                 dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
                             )) => return Err(Failure::Allocation),
@@ -2248,7 +2257,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Err(BuildFailure::Inventory(_)) => {
                         return Err(Failure::RootInventory);
                     }
-                    Err(BuildFailure::RootScratchAllocationFailure)
+                    Err(
+                        BuildFailure::RootScratchAllocationFailure | BuildFailure::EncodeFenced,
+                    )
                     | Err(BuildFailure::Plan(
                         dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
                     )) => return Err(Failure::Allocation),
@@ -2300,185 +2311,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         plan: PreparedTermBuildPlan,
         pins: Vec<RegionSetPinnedTerm>,
     ) -> Result<RunningResidentStatelessBuild, dreamvm_interp::ResidentStatelessBifFailure> {
-        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
         use dreamvm_interp::ResidentStatelessBifFailure;
 
-        if pins.is_empty() && plan.is_rootless_pid_build() {
-            use dreamvm_gc::{
-                ProcessRegionRootlessPidBuildAttempt as Attempt,
-                ProcessRegionRootlessPidBuildFailure as Failure,
-            };
-            let atom_table = self.context.state.atom_table();
-            let lease = self.context.state.term_domain_lease();
-            let pending = match heap_scope
-                .try_rootless_pid_build(lease, plan, |atom: erly_symbols::Atom| {
-                    atom_table.intern(atom.as_str())
-                })
-                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-            {
-                Attempt::Appended(built) => {
-                    return Ok(RunningResidentStatelessBuild {
-                        built,
-                        retirement_incident: false,
-                    });
-                }
-                Attempt::NeedsInventory(pending) => pending,
-            };
-            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-            let root_plan = RootCountPlan::running(
-                self.process(),
-                &task.interp,
-                x_extent,
-                y_extent,
-                task.parked_apply_task(),
-            );
-            return self
-                .with_running_root_inventory(
-                    task,
-                    x_extent,
-                    y_extent,
-                    root_plan,
-                    |term_lease, inventory| {
-                        let mut retained_zero_roots = None;
-                        let prepared = heap_scope
-                            .prepare_rootless_pid_build_with_inventory(
-                                term_lease,
-                                pending,
-                                |admission| {
-                                    let inventory = inventory.admit(admission)?;
-                                    let (roots, zero_roots) =
-                                        inventory.into_process_region_install_parts();
-                                    retained_zero_roots = Some(zero_roots);
-                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
-                                        roots,
-                                    )
-                                },
-                            )
-                            .map_err(|failure| match failure {
-                                Failure::Preparation(PreparationFailure::Inventory(_)) => {
-                                    ResidentStatelessBifFailure::RootInventory
-                                }
-                                _ => ResidentStatelessBifFailure::TerminalInstall,
-                            })?;
-                        let retained_zero_roots = retained_zero_roots
-                            .expect("a PID capacity miss admitted its complete inventory");
-                        let commit = prepared
-                            .build()
-                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                        let (built, _, _, retirement_incident) = commit.into_parts();
-                        drop(retained_zero_roots);
-                        Ok::<_, ResidentStatelessBifFailure>(RunningResidentStatelessBuild {
-                            built,
-                            retirement_incident,
-                        })
-                    },
-                )
-                .map_err(|_| ResidentStatelessBifFailure::RootInventory)?;
-        }
-
-        if plan.is_bounded_cons_build() {
-            use dreamvm_gc::{
-                ProcessRegionConsBuildAttempt as Attempt, ProcessRegionConsGrowthFailure as Failure,
-            };
-            let atom_table = self.context.state.atom_table();
-            let lease = self.context.state.term_domain_lease();
-            let pending = match heap_scope
-                .try_bounded_cons_build(lease, plan, pins, |atom: erly_symbols::Atom| {
-                    atom_table.intern(atom.as_str())
-                })
-                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-            {
-                Attempt::Appended(built) => {
-                    return Ok(RunningResidentStatelessBuild {
-                        built,
-                        retirement_incident: false,
-                    });
-                }
-                Attempt::NeedsGrowth(pending) => pending,
-            };
-            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-            let root_plan = RootCountPlan::running(
-                self.process(),
-                &task.interp,
-                x_extent,
-                y_extent,
-                task.parked_apply_task(),
-            );
-            let authority = task.interp.current_dispatch_literal_semantic_authority();
-            let outcome = match authority {
-                Some(authority) => authority.consume(|capability| {
-                    let capability = Some(capability);
-                    self.with_running_root_inventory(
-                        task,
-                        x_extent,
-                        y_extent,
-                        root_plan,
-                        |term_lease, inventory| {
-                            let mut zero_roots = None;
-                            let outcome = heap_scope.grow_bounded_cons_build(
-                                term_lease,
-                                pending,
-                                capability.as_ref(),
-                                |admission| {
-                                    let inventory = inventory.admit(admission)?;
-                                    let (roots, zero, refresh) =
-                                        inventory.into_process_region_collection_parts();
-                                    zero_roots = Some(zero);
-                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
-                                        roots, refresh,
-                                    ))
-                                },
-                            );
-                            drop(zero_roots);
-                            outcome
-                        },
-                    )
-                }),
-                None => {
-                    let capability: Option<
-                        dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
-                    > = None;
-                    self.with_running_root_inventory(
-                        task,
-                        x_extent,
-                        y_extent,
-                        root_plan,
-                        |term_lease, inventory| {
-                            let mut zero_roots = None;
-                            let outcome = heap_scope.grow_bounded_cons_build(
-                                term_lease,
-                                pending,
-                                capability.as_ref(),
-                                |admission| {
-                                    let inventory = inventory.admit(admission)?;
-                                    let (roots, zero, refresh) =
-                                        inventory.into_process_region_collection_parts();
-                                    zero_roots = Some(zero);
-                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
-                                        roots, refresh,
-                                    ))
-                                },
-                            );
-                            drop(zero_roots);
-                            outcome
-                        },
-                    )
-                }
-            };
-            return outcome
-                .map_err(|_| ResidentStatelessBifFailure::RootInventory)?
-                .map(
-                    |(built, _, retirement_incident)| RunningResidentStatelessBuild {
-                        built,
-                        retirement_incident,
-                    },
-                )
-                .map_err(|failure| match failure {
-                    Failure::Inventory(_) => ResidentStatelessBifFailure::RootInventory,
-                    Failure::Allocation => ResidentStatelessBifFailure::TerminalInstall,
-                    Failure::Build(_) => ResidentStatelessBifFailure::TerminalInstall,
-                });
-        }
         let atom_table = self.context.state.atom_table();
         let lease = self.context.state.term_domain_lease();
         let pending = match heap_scope

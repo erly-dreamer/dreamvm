@@ -1798,48 +1798,6 @@ impl PreparedTermBuildPlan {
         }
     }
 
-    /// Whether this sealed plan is a bounded construction of rooted conses.
-    ///
-    /// This permits the selected heap transaction to append into vacant direct
-    /// capacity before requesting a complete moving-root inventory. The same
-    /// semantic builder and existing-value validation remain authoritative.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn is_bounded_cons_build(&self) -> bool {
-        match &self.recipe {
-            TermBuildPlanRecipe::Graph(graph) => graph.is_bounded_cons_build(),
-            TermBuildPlanRecipe::Leaf(_) => false,
-        }
-    }
-
-    /// Direct-word footprint of a bounded cons build, if eligible.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn bounded_cons_direct_words(&self) -> Option<usize> {
-        match &self.recipe {
-            TermBuildPlanRecipe::Graph(graph) if graph.is_bounded_cons_build() => {
-                Some(graph.direct_words)
-            }
-            _ => None,
-        }
-    }
-
-    /// Whether the complete result is one PID with no source roots.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn is_rootless_pid_build(&self) -> bool {
-        match &self.recipe {
-            TermBuildPlanRecipe::Leaf(plan) => {
-                plan.local_root_count == 0
-                    && matches!(
-                        plan.leaf,
-                        TermBuildLeaf::Cold(TermBuildColdLeaf::Pid { .. })
-                    )
-            }
-            TermBuildPlanRecipe::Graph(graph) => graph.is_rootless_pid_build(),
-        }
-    }
-
     /// Resolve this semantic plan for one exact same-VM process install.
     ///
     /// Every canonical atom and local-root mapping is resolved before the
@@ -2506,28 +2464,6 @@ impl GraphTermBuildPlan {
             TermBuildValue::ExistingRoot(_) | TermBuildValue::Node(_) => return Ok(None),
         };
         Ok(Some(word))
-    }
-    pub fn is_bounded_cons_build(&self) -> bool {
-        if self.cohort_outputs.is_some() {
-            return false;
-        }
-        !self.nodes.is_empty()
-            && self.nodes.len() <= 64
-            && self.local_root_count <= 65
-            && self.cold_descriptors == 0
-            && self.young_binary_words == 0
-            && self
-                .nodes
-                .iter()
-                .all(|node| matches!(node, TermBuildNode::Cons { .. }))
-    }
-    pub fn is_rootless_pid_build(&self) -> bool {
-        if self.cohort_outputs.is_some() {
-            return false;
-        }
-        self.local_root_count == 0
-            && matches!(self.nodes.as_slice(), [TermBuildNode::Pid { .. }])
-            && matches!(self.values.get(self.root), Some(TermBuildValue::Node(0)))
     }
     pub fn prepare_incoming_message_copy(
         &self,

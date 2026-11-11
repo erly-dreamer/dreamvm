@@ -846,7 +846,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             );
                             let prepared = match prepared {
                                 Ok(prepared) => prepared,
-                                Err(PreparationFailure::RootScratchAllocationFailure)
+                                Err(
+                                    PreparationFailure::RootScratchAllocationFailure
+                                    | PreparationFailure::EncodeFenced,
+                                )
                                 | Err(PreparationFailure::Plan(
                                     dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
                                 )) => return Err(Failure::Allocation),
@@ -1980,7 +1983,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             );
                             let prepared = match prepared {
                                 Ok(prepared) => prepared,
-                                Err(PreparationFailure::RootScratchAllocationFailure)
+                                Err(
+                                    PreparationFailure::RootScratchAllocationFailure
+                                    | PreparationFailure::EncodeFenced,
+                                )
                                 | Err(PreparationFailure::Plan(
                                     dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
                                 )) => return Err(Failure::Allocation),
@@ -2604,7 +2610,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     Err(BuildPreparationFailure::Inventory(_)) => {
                                         return Err(InstallFailure::Fatal(Failure::RootInventory));
                                     }
-                                    Err(BuildPreparationFailure::RootScratchAllocationFailure) => {
+                                    Err(BuildPreparationFailure::RootScratchAllocationFailure
+                                    | BuildPreparationFailure::EncodeFenced) => {
                                         return Err(InstallFailure::Retry(Failure::Allocation));
                                     }
                                     Err(BuildPreparationFailure::Plan(

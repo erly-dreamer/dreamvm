@@ -94,17 +94,18 @@ threads. The crate performs no I/O and has no async runtime dependency.
 
 Selected yielding builders reuse the complete-root term-build transaction for
 bounded chunks containing tuples and flat maps. Its physical build
-is not billed to the scheduler. The existing cons-only append transaction remains the
-nonmoving path for rooted list chunks.
-The fitting term-tail transaction borrows an exact pinned-root scratch with
-its original allocator. On a capacity miss or refusal, the pending build keeps
+is not billed to the scheduler. Rooted list chunks and rootless PID results
+use the same recoverable fitting-tail transaction as other sealed results.
+The fitting term-tail transaction refuses an active encode fence before atom
+resolution or complete-root admission, retaining the original recipe or pending
+receipt for retry after the raw encoder retires. It borrows exact pinned-root
+scratch with its original allocator. On a capacity miss or refusal, the pending build keeps
 that same scratch until its separate complete-root fallback prepares the
 moving cohort. Root ordinals, publication checks and refusal custody remain
 unchanged.
-Rootless single-PID results also try the existing term-tail installer before
-root enumeration. A capacity miss retains the opaque prepared plan and exact
-owner-publication stamp. Its fallback validates that stamp, admits every
-moving root, and uses the ordinary builder and binary accounting transaction.
+A capacity miss retains the opaque prepared plan and exact owner-publication
+stamp. Its fallback validates that stamp, admits every moving root and uses
+the ordinary builder and binary accounting transaction.
 
 Fitting activated tuple/cons batches use the term owner's checked nonmoving
 tail writer before root enumeration. Ready results use the existing opaque
@@ -281,11 +282,11 @@ to cons one existing item onto the accumulating list. Vacant B5 young capacity
 publishes without moving roots; exhausted capacity grows the sole owner and
 rewrites every admitted slot before returning an opaque built result. The
 scope preserves binary-vheap usage because this step adds no binary lease.
-Bounded cons-only semantic plans share that writer. Their selected source pins
-validate under the current owner before vacant capacity appends without a
-complete-inventory scan. Exhaustion returns an opaque stamped receipt, consumed
-in the same stopped turn under the complete root inventory for geometric
-growth. The transaction rewrites its complete prefix and transient pins once,
+Sealed cons recipes use the shared YoungCursor writer without a storage-side
+batch limit. Their selected source pins validate under the current owner
+before vacant capacity appends without a complete-inventory scan. Exhaustion
+returns the same stamped tail-build receipt as other construction families,
+consumed under the complete root inventory for geometric growth. The transaction rewrites its complete prefix and transient pins once,
 refreshes semantic workspaces, and returns the retirement incident for scheduler
 reporting. The scheduler bills nothing for the move; the
 BIF that returns the term bills its own work. Vacant destination initialization and late

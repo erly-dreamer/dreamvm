@@ -1921,7 +1921,8 @@ where
         Err(
             PreparationFailure::TermDomain(_)
             | PreparationFailure::Pins(_)
-            | PreparationFailure::RootScratchAllocationFailure,
+            | PreparationFailure::RootScratchAllocationFailure
+            | PreparationFailure::EncodeFenced,
         ) => return Err(ResidentMailboxPublicationFailure::HeapInstall),
     };
     let mut reserve_fragment_slot = || root_admission.reserve_fragment_slot();
@@ -1996,7 +1997,8 @@ where
         Err(
             PreparationFailure::TermDomain(_)
             | PreparationFailure::Pins(_)
-            | PreparationFailure::RootScratchAllocationFailure,
+            | PreparationFailure::RootScratchAllocationFailure
+            | PreparationFailure::EncodeFenced,
         ) => return Err(ResidentMailboxPublicationFailure::HeapInstall),
     };
     let mut reserve_fragment_slot = || root_admission.reserve_fragment_slot();

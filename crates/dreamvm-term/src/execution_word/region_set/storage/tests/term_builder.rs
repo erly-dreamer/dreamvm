@@ -1954,7 +1954,6 @@ fn bounded_cons_builder_grows_once_then_preserves_unselected_root_coordinates() 
         builder.select_result(result)
     })
     .unwrap();
-    assert!(!scalar.is_bounded_cons_build());
     let scalar = scalar
         .prepare_same_vm_process_term_build(
             |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
@@ -1997,7 +1996,6 @@ fn bounded_cons_builder_grows_once_then_preserves_unselected_root_coordinates() 
         .unwrap()
     };
     let plan = make_plan();
-    assert!(plan.is_bounded_cons_build());
     let appended_plan = make_plan()
         .prepare_same_vm_process_term_build_with_transient_pins(
             |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
@@ -2016,12 +2014,15 @@ fn bounded_cons_builder_grows_once_then_preserves_unselected_root_coordinates() 
         young_binary_words: 71,
         old_binary_words: 83,
     };
-    assert!(
-        owner
-            .try_install_prepared_cons_build(&domain.lease, &[young, old], &plan, base)
-            .unwrap()
-            .is_none()
-    );
+    let plan = match owner.try_install_prepared_term_tail_build(
+        &domain.lease,
+        &[young, old],
+        plan,
+        base,
+    ) {
+        Ok(Err(plan)) => plan,
+        _ => panic!("the complete cons recipe survives its capacity miss"),
+    };
     // The slow caller supplies its complete collector prefix. This case
     // uses the same roots as the selected cohort, as ordinary source pins
     // would be appended and rebound by the GC facade.
@@ -2145,7 +2146,6 @@ fn bounded_cons_builder_grows_once_then_preserves_unselected_root_coordinates() 
         builder.select_result(tail)
     })
     .unwrap();
-    assert!(!plan.is_bounded_cons_build());
     let plan = plan
         .prepare_same_vm_process_term_build_with_transient_pins(
             |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
@@ -3201,7 +3201,6 @@ fn rootless_pid_append_preserves_capacity_miss_and_exact_domain() {
             builder.select_result(pid)
         })
         .unwrap();
-        assert!(plan.is_rootless_pid_build());
         plan.prepare_same_vm_process_term_build_with_transient_pins(
             |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
             0,
@@ -3216,8 +3215,9 @@ fn rootless_pid_append_preserves_capacity_miss_and_exact_domain() {
     let pid = domain.vm.mint_pid(41, 7).unwrap();
     let mut owner = RegionSetOwner::build(&domain.lease, FreshB5Input::empty()).unwrap();
     let before = owner_projection_state(&owner);
-    let pending = match owner.try_install_prepared_rootless_pid_build(
+    let pending = match owner.try_install_prepared_term_tail_build(
         &domain.lease,
+        &[],
         plan(pid.clone()),
         RegionSetFragmentInstallVHeapBase::default(),
     ) {
@@ -3226,8 +3226,9 @@ fn rootless_pid_append_preserves_capacity_miss_and_exact_domain() {
     };
     assert_eq!(owner_projection_state(&owner), before);
     assert!(matches!(
-        owner.try_install_prepared_rootless_pid_build(
+        owner.try_install_prepared_term_tail_build(
             &domain.lease,
+            &[],
             plan(foreign.vm.mint_pid(41, 7).unwrap()),
             RegionSetFragmentInstallVHeapBase::default(),
         ),
@@ -3235,8 +3236,9 @@ fn rootless_pid_append_preserves_capacity_miss_and_exact_domain() {
     ));
     assert_eq!(owner_projection_state(&owner), before);
     assert!(matches!(
-        owner.try_install_prepared_rootless_pid_build(
+        owner.try_install_prepared_term_tail_build(
             &foreign.lease,
+            &[],
             plan(pid.clone()),
             RegionSetFragmentInstallVHeapBase::default(),
         ),
@@ -3266,8 +3268,9 @@ fn rootless_pid_append_preserves_capacity_miss_and_exact_domain() {
         .expect("complete PID roots preserve identity during growth");
     owner = grown.owner;
     let before = owner_projection_state(&owner);
-    let commit = match owner.try_install_prepared_rootless_pid_build(
+    let commit = match owner.try_install_prepared_term_tail_build(
         &domain.lease,
+        &[],
         plan(pid.clone()),
         RegionSetFragmentInstallVHeapBase::default(),
     ) {

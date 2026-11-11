@@ -69,26 +69,24 @@ pub use owner_transfer::{
 mod scope_build;
 pub use scope_build::{
     OffVmOwnedTermBuildFailure, OffVmQualifiedOwnedTermBuildFailure,
-    OffVmRecoverableOwnedTermBuildFailure, PreparedProcessRegionConsBuild,
-    PreparedProcessRegionRecordBuild, PreparedProcessRegionRootlessPidBuild,
+    OffVmRecoverableOwnedTermBuildFailure, PreparedProcessRegionRecordBuild,
     PreparedProcessRegionTermTailBuild, PreparedProcessRegionTermTailBuildTransfer,
     PreparedProcessSameOwnerMessageConversion, ProcessBuiltTerm, ProcessBuiltTermCohort,
     ProcessBuiltTermCohortIter, ProcessBuiltTupleProjectionRejection,
     ProcessDetachedReplyBuildFailure, ProcessGraphCopyCommitLoan,
     ProcessLiteralAreaAdmissionCustody, ProcessRecoverableOwnedTermBuildFailure,
-    ProcessRecoverableOwnedTermInstallFailure, ProcessRegionConsBuildAttempt,
-    ProcessRegionConsBuildFailure, ProcessRegionConsGrowthFailure,
-    ProcessRegionFragmentInstallPreparationFailure, ProcessRegionMapUpdatePointAttempt,
-    ProcessRegionMapUpdatePointCommit, ProcessRegionModuleLiteralBatchInstaller,
-    ProcessRegionModuleLiteralTermBuildCommit, ProcessRegionModuleLiteralTermBuildInstaller,
+    ProcessRecoverableOwnedTermInstallFailure, ProcessRegionFragmentInstallPreparationFailure,
+    ProcessRegionMapUpdatePointAttempt, ProcessRegionMapUpdatePointCommit,
+    ProcessRegionModuleLiteralBatchInstaller, ProcessRegionModuleLiteralTermBuildCommit,
+    ProcessRegionModuleLiteralTermBuildInstaller,
     ProcessRegionModuleLiteralTermBuildPreparationFailure, ProcessRegionOwnedTermCohortInstaller,
     ProcessRegionOwnedTermImportBatchInstaller, ProcessRegionOwnedTermInstaller,
     ProcessRegionOwnedTermTermBuildInstaller, ProcessRegionOwnedTermTermBuildPreparationFailure,
     ProcessRegionRecordBuildAttempt, ProcessRegionRecordBuildFailure,
-    ProcessRegionRecoverableOwnedTermTermBuildInstaller, ProcessRegionRootlessPidBuildAttempt,
-    ProcessRegionRootlessPidBuildFailure, ProcessRegionRootlessTermBuildPreparationFailure,
-    ProcessRegionTermBuildCommit, ProcessRegionTermBuildPreparationFailure,
-    ProcessRegionTermBuilder, ProcessRegionTermTailBuildAttempt, ProcessRegionTermTailBuildFailure,
+    ProcessRegionRecoverableOwnedTermTermBuildInstaller,
+    ProcessRegionRootlessTermBuildPreparationFailure, ProcessRegionTermBuildCommit,
+    ProcessRegionTermBuildPreparationFailure, ProcessRegionTermBuilder,
+    ProcessRegionTermTailBuildAttempt, ProcessRegionTermTailBuildFailure,
     ProcessRegionTermTailInventoryFailure, ProcessRegionWritableAppendCommit,
     ProcessRegionWritableAppendFailure, ProcessRegionWritableAppendInstaller,
     ProcessRegionWritableAppendPreparationFailure, ProcessSameOwnerMessageConversionAttempt,
@@ -143,8 +141,6 @@ use sizing::{
 #[cfg(test)]
 mod active_writable_process_facade_tests;
 #[cfg(test)]
-mod bounded_cons_process_facade_tests;
-#[cfg(test)]
 mod get_map_elements_selection_tests;
 #[cfg(test)]
 mod guarded_owned_cohort_tests;
@@ -158,6 +154,8 @@ mod provided_stacktrace_normalization_tests;
 mod replacement_owner_exit_fanout_tests;
 #[cfg(test)]
 mod semantic_collection_size_tests;
+#[cfg(test)]
+mod tail_build_process_facade_tests;
 
 #[cfg(test)]
 pub(crate) fn with_term_scope_retiring_detach<R>(

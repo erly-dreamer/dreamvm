@@ -886,7 +886,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         PreparationFailure::Inventory(_)
                         | PreparationFailure::Plan(_)
                         | PreparationFailure::Pins(_)
-                        | PreparationFailure::RootScratchAllocationFailure,
+                        | PreparationFailure::RootScratchAllocationFailure
+                        | PreparationFailure::EncodeFenced,
                     ) => return Ok(None),
                     Err(PreparationFailure::TermDomain(_)) => {
                         return Err(dreamvm_interp::SelectedCallTraceEmissionFailure::Publication);

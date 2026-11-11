@@ -5473,8 +5473,9 @@ fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
     )
     .unwrap();
     let commit = match owner
-        .try_install_prepared_rootless_pid_build(
+        .try_install_prepared_term_tail_build(
             &domain.lease,
+            &[],
             plan,
             RegionSetFragmentInstallVHeapBase::default(),
         )

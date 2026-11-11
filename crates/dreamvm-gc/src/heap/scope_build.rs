@@ -567,122 +567,6 @@ impl ProcessTermScope<'_> {
         })
     }
 
-    /// Try a rootless PID before enumerating complete moving roots.
-    ///
-    /// # Errors
-    /// Rejects an ineligible plan, unavailable owner, or invalid PID source.
-    #[doc(hidden)]
-    pub fn try_rootless_pid_build<ResolveError>(
-        &mut self,
-        lease: &SchedulerTermLease,
-        plan: PreparedTermBuildPlan,
-        resolve_atom: impl AtomResolver<Error = ResolveError>,
-    ) -> Result<
-        ProcessRegionRootlessPidBuildAttempt,
-        ProcessRegionRootlessPidBuildFailure<core::convert::Infallible, ResolveError>,
-    > {
-        use ProcessRegionTermBuildPreparationFailure as Failure;
-        if !plan.is_rootless_pid_build() {
-            return Err(ProcessRegionRootlessPidBuildFailure::Build(
-                RegionSetTermBuildRejection::InvalidBuiltTerm,
-            ));
-        }
-        let identity = self
-            .region
-            .owner()
-            .root_scan_identity(lease)
-            .map_err(Failure::TermDomain)?;
-        let prepared = plan
-            .prepare_same_vm_process_term_build_with_transient_pins(resolve_atom, 0, 0)
-            .map_err(Failure::Plan)?;
-        let base = self.policy.region_set_binary_vheap_base();
-        match self
-            .region
-            .owner_mut()
-            .try_install_prepared_rootless_pid_build(lease, prepared, base)
-        {
-            Ok(Ok(commit)) => {
-                debug_assert!(commit.rewritten_existing_roots.is_none());
-                debug_assert_eq!(
-                    commit.replacement_young_binary_words,
-                    base.young_binary_words
-                );
-                debug_assert_eq!(commit.replacement_old_binary_words, base.old_binary_words);
-                self.policy
-                    .account_constructed_words(commit.allocation_words);
-                self.policy.settle_region_set_binary_usage(
-                    commit.replacement_young_binary_words,
-                    commit.replacement_old_binary_words,
-                );
-                Ok(ProcessRegionRootlessPidBuildAttempt::Appended(
-                    ProcessBuiltTerm {
-                        fragment_words: 0,
-                        fragment_span: None,
-                        cohort_outputs: None,
-                        literal_area_admissions: None,
-                        word: commit.exported_root,
-                        _thread_bound: core::marker::PhantomData,
-                    },
-                ))
-            }
-            Ok(Err(plan)) => Ok(ProcessRegionRootlessPidBuildAttempt::NeedsInventory(
-                PreparedProcessRegionRootlessPidBuild { identity, plan },
-            )),
-            Err((_plan, rejection)) => Err(ProcessRegionRootlessPidBuildFailure::Build(rejection)),
-        }
-    }
-
-    /// Admit complete roots for an unchanged rootless PID capacity miss.
-    ///
-    /// # Errors
-    /// Rejects stale source publication or inventory and scratch refusal.
-    #[doc(hidden)]
-    pub fn prepare_rootless_pid_build_with_inventory<'heap, 'roots, InventoryError>(
-        &'heap mut self,
-        lease: &'heap SchedulerTermLease,
-        pending: PreparedProcessRegionRootlessPidBuild,
-        build: impl for<'scan> FnOnce(
-            &mut ProcessRegionRootAdmission<'scan>,
-        ) -> Result<Rootset<'roots>, InventoryError>,
-    ) -> Result<
-        ProcessRegionTermBuilder<'heap, 'roots>,
-        ProcessRegionRootlessPidBuildFailure<InventoryError, core::convert::Infallible>,
-    > {
-        use ProcessRegionTermBuildPreparationFailure as Failure;
-        let identity = self
-            .region
-            .owner()
-            .root_scan_identity(lease)
-            .map_err(Failure::TermDomain)?;
-        if !identity.same_publication(&pending.identity) {
-            return Err(ProcessRegionRootlessPidBuildFailure::Build(
-                RegionSetTermBuildRejection::InvalidBuiltTerm,
-            ));
-        }
-        let mut admission =
-            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity.clone());
-        let roots = build(&mut admission).map_err(Failure::Inventory)?;
-        drop(admission);
-        let root_words = self
-            .region
-            .owner()
-            .combine_complete_roots_and_pins(
-                &identity,
-                roots.len(),
-                roots.iter().copied(),
-                Vec::new(),
-            )
-            .map_err(Failure::Pins)?;
-        Ok(ProcessRegionTermBuilder {
-            heap: self.reborrow(),
-            lease,
-            roots,
-            root_words,
-            prepared: pending.plan,
-            _thread_bound: core::marker::PhantomData,
-        })
-    }
-
     /// Copy each incoming message edge from an original stopped peer without
     /// intermediate Fragment backing or collection of either owner.
     /// The receiver must root the returned cohort before its body loan ends.
@@ -977,190 +861,6 @@ impl ProcessTermScope<'_> {
         Ok(Some(word))
     }
 
-    /// Check whether a rootless PID leaf fits in vacant cold capacity.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn has_vacant_rootless_pid_capacity(&self, lease: &SchedulerTermLease) -> bool {
-        !self.is_encode_fenced() && self.region.owner().has_vacant_rootless_pid_capacity(lease)
-    }
-
-    /// Check whether `direct_words` of bounded cons cells fit in vacant young capacity.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn has_vacant_bounded_cons_capacity(
-        &self,
-        lease: &SchedulerTermLease,
-        direct_words: usize,
-    ) -> bool {
-        !self.is_encode_fenced()
-            && self
-                .region
-                .owner()
-                .has_vacant_bounded_cons_capacity(lease, direct_words)
-    }
-
-    /// Try a bounded rooted-cons plan before enumerating complete roots.
-    ///
-    /// Sources stay in the caller's selected slab. Transient pins validate the
-    /// exact publication; only vacant nonmoving capacity can commit here.
-    /// `NeedsGrowth` is consumed immediately through the complete-root sibling.
-    ///
-    /// # Errors
-    ///
-    /// Every typed rejection precedes direct-word or owner publication.
-    #[doc(hidden)]
-    pub fn try_bounded_cons_build<ResolveError>(
-        &mut self,
-        lease: &SchedulerTermLease,
-        plan: PreparedTermBuildPlan,
-        pins: Vec<RegionSetPinnedTerm>,
-        resolve_atom: impl AtomResolver<Error = ResolveError>,
-    ) -> Result<ProcessRegionConsBuildAttempt, ProcessRegionConsBuildFailure<ResolveError>> {
-        use ProcessRegionConsBuildFailure::{Build, Preparation};
-        use ProcessRegionTermBuildPreparationFailure as Failure;
-        let identity = self
-            .region
-            .owner()
-            .root_scan_identity(lease)
-            .map_err(|error| Preparation(Failure::TermDomain(error)))?;
-        let pin_count = pins.len();
-        let prepared = plan
-            .prepare_same_vm_process_term_build_with_transient_pins(resolve_atom, 0, pin_count)
-            .map_err(|error| Preparation(Failure::Plan(error)))?;
-        let local_roots = self
-            .region
-            .owner()
-            .combine_complete_roots_and_pins(&identity, 0, core::iter::empty(), pins)
-            .map_err(|error| Preparation(Failure::Pins(error)))?;
-        let base = self.policy.region_set_binary_vheap_base();
-        match self
-            .region
-            .owner_mut()
-            .try_install_prepared_cons_build(lease, &local_roots, &prepared, base)
-            .map_err(Build)?
-        {
-            Some(commit) => {
-                debug_assert!(commit.rewritten_existing_roots.is_none());
-                self.policy
-                    .account_constructed_words(commit.allocation_words);
-                self.policy.settle_region_set_binary_usage(
-                    commit.replacement_young_binary_words,
-                    commit.replacement_old_binary_words,
-                );
-                Ok(ProcessRegionConsBuildAttempt::Appended(ProcessBuiltTerm {
-                    fragment_words: 0,
-                    fragment_span: None,
-                    cohort_outputs: None,
-                    literal_area_admissions: None,
-                    word: commit.exported_root,
-                    _thread_bound: core::marker::PhantomData,
-                }))
-            }
-            None => Ok(ProcessRegionConsBuildAttempt::NeedsGrowth(
-                PreparedProcessRegionConsBuild {
-                    identity,
-                    local_roots,
-                    plan: prepared,
-                },
-            )),
-        }
-    }
-
-    /// Consume a cons growth receipt under the complete selected root authority.
-    ///
-    /// The source stamp, all scratch, and ordinal arithmetic precede growth.
-    /// Its single replacement rewrites complete roots and bounded transient
-    /// inputs together. Only the complete prefix is published back to holders;
-    /// postcollection semantic refresh finishes before the opaque result leaves.
-    /// The returned extent is diagnostic; scheduler work is not billed
-    /// for the build.
-    ///
-    /// # Errors
-    ///
-    /// Every rejection conserves the original owner and caller root slots.
-    #[doc(hidden)]
-    pub fn grow_bounded_cons_build<'roots, InventoryError>(
-        &mut self,
-        lease: &SchedulerTermLease,
-        mut pending: PreparedProcessRegionConsBuild,
-        capability: Option<&dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>>,
-        build: impl for<'scan> FnOnce(
-            &mut ProcessRegionRootAdmission<'scan>,
-        ) -> Result<
-            (Rootset<'roots>, ProcessRegionPostCollection<'roots>),
-            InventoryError,
-        >,
-    ) -> Result<(ProcessBuiltTerm, usize, bool), ProcessRegionConsGrowthFailure<InventoryError>>
-    {
-        use ProcessRegionConsGrowthFailure::{Allocation, Build, Inventory};
-        let identity = self
-            .region
-            .owner()
-            .root_scan_identity(lease)
-            .map_err(|error| Build(RegionSetTermBuildRejection::TermDomain(error)))?;
-        if !identity.same_publication(&pending.identity) {
-            return Err(Build(RegionSetTermBuildRejection::InvalidBuiltTerm));
-        }
-        let mut admission =
-            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
-        let (mut roots, refresh) = build(&mut admission).map_err(Inventory)?;
-        drop(admission);
-        let complete_count = roots.len();
-        let combined_count = complete_count
-            .checked_add(pending.local_roots.len())
-            .ok_or(Allocation)?;
-        let mut words = Vec::new();
-        words
-            .try_reserve_exact(combined_count)
-            .map_err(|_| Allocation)?;
-        words.extend(roots.iter().copied());
-        words.extend(pending.local_roots.iter().copied());
-        pending
-            .plan
-            .prepend_existing_root_prefix(complete_count)
-            .map_err(Build)?;
-        let base = self.policy.region_set_binary_vheap_base();
-        let (commit, work) = self
-            .region
-            .owner_mut()
-            .install_prepared_cons_build_growing(
-                lease,
-                words.into_boxed_slice(),
-                &pending.plan,
-                base,
-            )
-            .map_err(Build)?;
-        let rewritten = commit
-            .rewritten_existing_roots
-            .as_ref()
-            .expect("cons growth returns its complete rewritten root prefix");
-        roots.publish_rewritten(self.region.owner(), lease, &rewritten[..complete_count]);
-        refresh.run(
-            self.region.owner(),
-            lease,
-            capability,
-            &rewritten[..complete_count],
-        );
-        self.policy
-            .account_constructed_words(commit.allocation_words);
-        self.policy.settle_region_set_binary_usage(
-            commit.replacement_young_binary_words,
-            commit.replacement_old_binary_words,
-        );
-        Ok((
-            ProcessBuiltTerm {
-                fragment_words: 0,
-                fragment_span: None,
-                cohort_outputs: None,
-                literal_area_admissions: None,
-                word: commit.exported_root,
-                _thread_bound: core::marker::PhantomData,
-            },
-            work,
-            commit.retirement_incident,
-        ))
-    }
-
     /// Try the existing nonmoving result writer before complete-root admission.
     ///
     /// # Errors
@@ -1189,6 +889,12 @@ impl ProcessTermScope<'_> {
                 });
             }
         };
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionTermTailBuildFailure::Unprepared {
+                plan,
+                failure: Failure::EncodeFenced,
+            });
+        }
         if pins.is_empty() {
             match plan.prepare_rootless_scalar(|atom| resolve_atom.resolve(atom)) {
                 Ok(Some(word)) => {
@@ -1324,6 +1030,11 @@ impl ProcessTermScope<'_> {
             if !identity.same_publication(&pending.identity) {
                 return Err(ProcessRegionTermTailInventoryFailure::Build(
                     RegionSetTermBuildRejection::InvalidBuiltTerm,
+                ));
+            }
+            if self.is_encode_fenced() {
+                return Err(ProcessRegionTermTailInventoryFailure::Build(
+                    RegionSetTermBuildRejection::EncodeFenced,
                 ));
             }
             let mut admission =
@@ -2054,6 +1765,8 @@ pub enum ProcessRegionFragmentInstallPreparationFailure<InventoryError> {
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ProcessRegionTermBuildPreparationFailure<InventoryError, ResolveError> {
+    /// Retained encode frames exclude preparation that could mutate the heap.
+    EncodeFenced,
     /// The scheduler lease does not name the process owner domain.
     TermDomain(TermDomainClockRejection),
     /// Semantic-plan atom or local-root preparation rejected before mutation.
@@ -2161,49 +1874,6 @@ enum PreparedBuildRefEvents<'reserve, 'events> {
         first_tuple_child: bool,
     },
     TuplePayload(&'events mut dyn FnMut([u32; 3])),
-}
-
-/// Refusal before a rootless PID result publishes.
-#[doc(hidden)]
-#[derive(Debug)]
-pub enum ProcessRegionRootlessPidBuildFailure<InventoryError, ResolveError> {
-    /// Existing owner, plan, scratch, or complete-inventory preparation failed.
-    Preparation(ProcessRegionTermBuildPreparationFailure<InventoryError, ResolveError>),
-    /// Exact source qualification or nonmoving construction failed.
-    Build(RegionSetTermBuildRejection),
-}
-
-impl<InventoryError, ResolveError>
-    From<ProcessRegionTermBuildPreparationFailure<InventoryError, ResolveError>>
-    for ProcessRegionRootlessPidBuildFailure<InventoryError, ResolveError>
-{
-    fn from(
-        failure: ProcessRegionTermBuildPreparationFailure<InventoryError, ResolveError>,
-    ) -> Self {
-        Self::Preparation(failure)
-    }
-}
-
-/// A rootless PID result or its unchanged capacity-miss receipt.
-#[doc(hidden)]
-#[must_use = "a PID result must publish or its inventory receipt must settle"]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "retaining the original prepared plan needs no allocation on a capacity miss"
-)]
-pub enum ProcessRegionRootlessPidBuildAttempt {
-    /// Existing vacant record capacity committed without moving roots.
-    Appended(ProcessBuiltTerm),
-    /// The same prepared result needs a complete moving-root inventory.
-    NeedsInventory(PreparedProcessRegionRootlessPidBuild),
-}
-
-/// Exact-publication receipt for a rootless PID capacity miss.
-#[doc(hidden)]
-#[must_use = "a retained PID plan must install under complete roots or retire"]
-pub struct PreparedProcessRegionRootlessPidBuild {
-    identity: RegionRootScanIdentity,
-    plan: PreparedTermBuild,
 }
 
 /// A nonmoving result or the exact prepared full-inventory fallback.
@@ -2429,54 +2099,6 @@ impl<InventoryError>
     ) -> Self {
         Self::Preparation(failure)
     }
-}
-
-/// Result of a bounded cons build before any moving-root admission.
-#[doc(hidden)]
-#[must_use = "a cons result must publish or its growth receipt must be consumed"]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "the capacity miss retains its exact prepared cohort without another allocation"
-)]
-pub enum ProcessRegionConsBuildAttempt {
-    /// Vacant direct capacity committed without moving existing roots.
-    Appended(ProcessBuiltTerm),
-    /// The same semantic plan needs complete roots for geometric growth.
-    NeedsGrowth(PreparedProcessRegionConsBuild),
-}
-
-/// Move-only owner-stamped cons preparation consumed in the same stopped turn.
-///
-/// Its bounded transient inputs expose no word or owner projection. The caller
-/// keeps the original sources in its resident root slab until publication.
-#[doc(hidden)]
-#[must_use = "prepared cons growth must settle under complete resident roots"]
-pub struct PreparedProcessRegionConsBuild {
-    identity: RegionRootScanIdentity,
-    local_roots: Box<[ExecutionWord]>,
-    plan: PreparedTermBuild,
-}
-
-/// A bounded cons attempt rejected before its first owner mutation.
-#[doc(hidden)]
-#[derive(Debug)]
-pub enum ProcessRegionConsBuildFailure<ResolveError> {
-    /// Owner, semantic-plan, or transient-pin preparation failed.
-    Preparation(ProcessRegionTermBuildPreparationFailure<core::convert::Infallible, ResolveError>),
-    /// Direct capacity or construction validation failed.
-    Build(RegionSetTermBuildRejection),
-}
-
-/// A complete-root cons growth rejected without publishing a result.
-#[doc(hidden)]
-#[derive(Debug)]
-pub enum ProcessRegionConsGrowthFailure<InventoryError> {
-    /// The selected complete holder inventory refused admission.
-    Inventory(InventoryError),
-    /// Complete-root scratch could not be reserved.
-    Allocation,
-    /// The exact owner, source stamp, or geometric growth rejected.
-    Build(RegionSetTermBuildRejection),
 }
 
 /// Prepared fused literal import and enclosing build under one root inventory.

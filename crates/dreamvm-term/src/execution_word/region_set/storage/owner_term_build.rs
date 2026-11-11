@@ -909,13 +909,11 @@ impl RegionSetOwner {
             }
         }
 
-        // Ordinary result builders use the selected audited cons writer when
-        // its complete plan fits vacant capacity. Capacity misses reuse the
-        // existing complete-root growth transaction.
+        // A sealed cons recipe uses the common cursor on a fit and preserves
+        // geometric growth under its complete inventory on a capacity miss.
         if !plan.message_purpose.is_message()
             && ref_events.is_none()
             && plan.cohort_outputs.is_none()
-            && plan.nodes.len() <= 64
             && plan.cold_descriptors == 0
             && plan.young_binary_words == 0
             && plan
@@ -3436,7 +3434,6 @@ impl RegionSetOwner {
             }
             if graph.cohort_outputs.is_none()
                 && !graph.nodes.is_empty()
-                && graph.nodes.len() <= 64
                 && graph.cold_descriptors == 0
                 && graph.young_binary_words == 0
                 && graph
@@ -3466,132 +3463,6 @@ impl RegionSetOwner {
         }
     }
 
-    /// Try one rootless PID through the existing nonmoving tail installer.
-    ///
-    /// A capacity miss returns the exact prepared plan without changing any
-    /// owner or root. Only a complete-root installer may consume that fallback.
-    ///
-    /// # Errors
-    /// Returns the plan beside a lease, identity, or construction rejection.
-    #[doc(hidden)]
-    #[allow(
-        clippy::result_large_err,
-        reason = "refusal retains the exact prepared plan without allocating a failure carrier"
-    )]
-    pub fn try_install_prepared_rootless_pid_build(
-        &mut self,
-        lease: &SchedulerTermLease,
-        mut plan: PreparedTermBuild,
-        binary_base: RegionSetFragmentInstallVHeapBase,
-    ) -> Result<
-        Result<RegionSetTermBuildCommit, PreparedTermBuild>,
-        (PreparedTermBuild, RegionSetTermBuildRejection),
-    > {
-        if matches!(
-            &plan.recipe,
-            PreparedTermBuildRecipe::Leaf(PreparedTermBuildLeaf {
-                value: PreparedTermBuildLeafValue::Cold(TermBuildColdLeaf::Pid { .. }),
-                ..
-            })
-        ) {
-            return self.try_install_prepared_term_tail_build(lease, &[], plan, binary_base);
-        }
-        let qualification = (|| {
-            self.root_scan_identity(lease)
-                .map_err(RegionSetTermBuildRejection::TermDomain)?;
-            let PreparedTermBuildRecipe::Graph(graph) = &plan.recipe else {
-                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-            };
-            if graph.young_binary_words != 0
-                || graph.direct_words != 0
-                || graph.cold_descriptors != 1
-                || !matches!(graph.nodes.as_slice(), [TermBuildNode::Pid { .. }])
-                || !matches!(
-                    graph.values.get(graph.root),
-                    Some(PreparedTermBuildValue::Node(0))
-                )
-                || graph.values.iter().any(|value| {
-                    matches!(
-                        value,
-                        PreparedTermBuildValue::ExistingRoot(_)
-                            | PreparedTermBuildValue::ImportedRole(_)
-                    )
-                })
-                || graph.active_writable_alias.is_some()
-            {
-                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-            }
-            let source = LiveB5Source::open_region_set_detach(self)
-                .map_err(map_term_build_relocation_rejection)?;
-            validate_term_build_identities(&source, &graph.nodes)
-        })();
-        if let Err(rejection) = qualification {
-            return Err((plan, rejection));
-        }
-        let PreparedTermBuildRecipe::Graph(graph) = &mut plan.recipe else {
-            unreachable!()
-        };
-        match self.try_install_prepared_term_tail(lease, &[], graph, binary_base) {
-            Ok(Some(commit)) => Ok(Ok(commit)),
-            Ok(None) => Ok(Err(plan)),
-            Err(rejection) => Err((plan, rejection)),
-        }
-    }
-
-    /// Return `true` when vacant cold-descriptor and direct-tail capacity can
-    /// absorb one rootless PID leaf without moving or growing this owner.
-    #[doc(hidden)]
-    pub fn has_vacant_rootless_pid_capacity(&self, lease: &SchedulerTermLease) -> bool {
-        if self.root_scan_identity(lease).is_err() {
-            return false;
-        }
-        let Ok(source) = LiveB5Source::open_region_set_detach(self) else {
-            return false;
-        };
-        collection::direct_tail_fits(source.descriptor, source.descriptor.young_len)
-            && matches!(prepare_cold_slot_append(&source, 1), Ok(Some(_)))
-    }
-
-    /// Return `true` when vacant young direct-word capacity can absorb a
-    /// bounded cons plan of `direct_words` without moving or growing this owner.
-    #[doc(hidden)]
-    pub fn has_vacant_bounded_cons_capacity(
-        &self,
-        lease: &SchedulerTermLease,
-        direct_words: usize,
-    ) -> bool {
-        if self.root_scan_identity(lease).is_err() {
-            return false;
-        }
-        let Ok(source) = LiveB5Source::open_region_set_detach(self) else {
-            return false;
-        };
-        matches!(
-            Self::has_cons_build_capacity(&source, direct_words),
-            Ok(true)
-        )
-    }
-
-    /// Append a bounded sealed cons plan without moving this exact owner.
-    ///
-    /// The supplied roots are the validated transaction-local source cohort.
-    /// `None` requests complete roots for geometric growth and changes nothing.
-    /// Every allocation, dependency, pointer, and vacant start is checked before
-    /// the existing audited cons writer publishes its first word.
-    #[doc(hidden)]
-    pub fn try_install_prepared_cons_build(
-        &mut self,
-        lease: &SchedulerTermLease,
-        local_roots: &[ExecutionWord],
-        plan: &PreparedTermBuild,
-        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
-    ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
-        let PreparedTermBuildRecipe::Graph(graph) = &plan.recipe else {
-            return Ok(None);
-        };
-        self.try_install_prepared_cons_graph(lease, local_roots, graph, binary_vheap_base)
-    }
-
     fn try_install_prepared_cons_graph(
         &mut self,
         lease: &SchedulerTermLease,
@@ -3603,7 +3474,7 @@ impl RegionSetOwner {
             return Ok(None);
         }
         {
-            let mut admission = self.validate_bounded_cons_plan(lease, local_roots, plan)?;
+            let mut admission = self.validate_cons_plan(lease, local_roots, plan)?;
             if admission.source.is_none() {
                 admission.source = Some(
                     LiveB5Source::open_region_set_detach(self)
@@ -3638,26 +3509,6 @@ impl RegionSetOwner {
         Ok(capacity)
     }
 
-    /// Grow the sole owner geometrically under complete roots, then append.
-    ///
-    /// The complete prefix and bounded transient suffix are rewritten together.
-    /// Scratch and validation precede growth; its successful publication is
-    /// followed only by the infallible existing cons writer. Rejected growth
-    /// restores the original owner and reports no rewritten roots.
-    #[doc(hidden)]
-    pub fn install_prepared_cons_build_growing(
-        &mut self,
-        lease: &SchedulerTermLease,
-        existing_roots: Box<[ExecutionWord]>,
-        plan: &PreparedTermBuild,
-        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
-    ) -> Result<(RegionSetTermBuildCommit, usize), RegionSetTermBuildRejection> {
-        let PreparedTermBuildRecipe::Graph(graph) = &plan.recipe else {
-            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-        };
-        self.install_prepared_cons_graph_growing(lease, existing_roots, graph, binary_vheap_base)
-    }
-
     fn install_prepared_cons_graph_growing(
         &mut self,
         lease: &SchedulerTermLease,
@@ -3668,7 +3519,7 @@ impl RegionSetOwner {
         if plan.cohort_outputs.is_some() {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
-        self.validate_bounded_cons_plan(lease, &existing_roots, plan)?;
+        self.validate_cons_plan(lease, &existing_roots, plan)?;
         let descriptor = LiveB5Source::open_region_set_detach(self)
             .map_err(map_term_build_relocation_rejection)?
             .descriptor;
@@ -3725,7 +3576,7 @@ impl RegionSetOwner {
         Ok((commit, work))
     }
 
-    fn validate_bounded_cons_plan<'owner>(
+    fn validate_cons_plan<'owner>(
         &'owner self,
         lease: &SchedulerTermLease,
         roots: &[ExecutionWord],

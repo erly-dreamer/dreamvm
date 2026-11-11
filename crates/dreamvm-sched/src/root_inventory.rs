@@ -2743,7 +2743,8 @@ fn build_deferred_message_slice<'roots>(
             | PreparationFailure::Plan(_)
             | PreparationFailure::Pins(_)
             | PreparationFailure::Inventory(_)
-            | PreparationFailure::RootScratchAllocationFailure,
+            | PreparationFailure::RootScratchAllocationFailure
+            | PreparationFailure::EncodeFenced,
         ) => return Err(()),
     };
     let retained_zero_roots = retained_zero_roots.ok_or(())?;

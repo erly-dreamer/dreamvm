@@ -420,7 +420,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         PreparationFailure::TermDomain(_)
                         | PreparationFailure::Pins(_)
                         | PreparationFailure::Plan(_)
-                        | PreparationFailure::RootScratchAllocationFailure,
+                        | PreparationFailure::RootScratchAllocationFailure
+                        | PreparationFailure::EncodeFenced,
                     ) => return Err(ResidentStatelessBifFailure::TerminalInstall),
                 };
                 let retained_zero_roots = retained_zero_roots
@@ -2559,7 +2560,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 PreparationFailure::TermDomain(_)
                                 | PreparationFailure::Pins(_)
                                 | PreparationFailure::Plan(_)
-                                | PreparationFailure::RootScratchAllocationFailure,
+                                | PreparationFailure::RootScratchAllocationFailure
+                                | PreparationFailure::EncodeFenced,
                             ) => {
                                 return Err(ResidentStatelessBifFailure::TerminalInstall);
                             }

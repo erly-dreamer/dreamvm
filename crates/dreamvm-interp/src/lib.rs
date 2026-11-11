@@ -19900,12 +19900,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 ResidentStatelessBifStagedTerminal::ReturnBuild {
                     arguments,
                     pins,
-                    plan,
-                } => {
-                    arguments.iter().next().is_none()
-                        && pins.is_empty()
-                        && !plan.is_bounded_cons_build()
-                }
+                    plan: _,
+                } => arguments.iter().next().is_none() && pins.is_empty(),
                 _ => false,
             },
             _ => false,

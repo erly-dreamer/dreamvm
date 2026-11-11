@@ -823,7 +823,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             Err(PreparationFailure::Plan(
                                 TermBuildPlanPreparationRejection::Allocation,
                             ))
-                            | Err(PreparationFailure::RootScratchAllocationFailure) => {
+                            | Err(PreparationFailure::RootScratchAllocationFailure
+                            | PreparationFailure::EncodeFenced) => {
                                 return Err(AttemptFailure::Retry(
                                     ResidentExceptionMaterializationFailure::HeapInstall,
                                 ));
@@ -1089,7 +1090,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         Err(
                             PreparationFailure::TermDomain(_)
                             | PreparationFailure::Pins(_)
-                            | PreparationFailure::RootScratchAllocationFailure,
+                            | PreparationFailure::RootScratchAllocationFailure
+                            | PreparationFailure::EncodeFenced,
                         ) => return Err(ResidentExceptionUnwindFailure::HeapInstall),
                     };
                     let retained_zero_roots = retained_zero_roots

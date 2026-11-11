@@ -820,7 +820,8 @@ impl ProcessKernel {
                         | PreparationFailure::Pins(
                             dreamvm_term::RegionSetPinnedTermBatchRejection::Allocation,
                         )
-                        | PreparationFailure::RootScratchAllocationFailure => {
+                        | PreparationFailure::RootScratchAllocationFailure
+                        | PreparationFailure::EncodeFenced => {
                             ResumeFailureKind::Resource
                         }
                         PreparationFailure::Plan(_) | PreparationFailure::Pins(_) => {
@@ -889,7 +890,8 @@ impl ProcessKernel {
                         | PreparationFailure::Pins(
                             dreamvm_term::RegionSetPinnedTermBatchRejection::Allocation,
                         )
-                        | PreparationFailure::RootScratchAllocationFailure => {
+                        | PreparationFailure::RootScratchAllocationFailure
+                        | PreparationFailure::EncodeFenced => {
                             ResumeFailureKind::Resource
                         }
                         PreparationFailure::Plan(_) | PreparationFailure::Pins(_) => {
@@ -1164,7 +1166,8 @@ impl ProcessKernel {
                 }
                 Err(
                     PreparationFailure::TermDomain(_)
-                    | PreparationFailure::RootScratchAllocationFailure,
+                    | PreparationFailure::RootScratchAllocationFailure
+                    | PreparationFailure::EncodeFenced,
                 ) => {
                     return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
                 }
