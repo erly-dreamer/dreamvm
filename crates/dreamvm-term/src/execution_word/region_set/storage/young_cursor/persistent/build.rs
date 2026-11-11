@@ -13,6 +13,12 @@ pub enum YoungBuildEvent<'bytes> {
     Small(i64),
     /// A canonical atom already admitted by the destination authority.
     Atom(crate::AtomIndex),
+    /// Receiving-domain canonical pid.
+    Pid(crate::Pid),
+    /// Receiving-domain canonical port.
+    Port(crate::Port),
+    /// Receiving-domain canonical ordinary reference.
+    Reference(crate::Ref),
     /// One qualified immediate or previously completed value.
     Word(ExecutionWord),
     /// One finite float.
@@ -97,6 +103,9 @@ impl YoungBuildEvent<'_> {
         let capacity = || RegionSetTermBuildRejection::Capacity;
         let (direct_words, cold_slots, cold_words, children) = match self {
             Self::Nil | Self::Small(_) | Self::Atom(_) | Self::Word(_) => (0, 0, 0, 0),
+            Self::Pid(value) => (0, 1, value.beam_heap_words() as usize, 0),
+            Self::Port(value) => (0, 1, value.beam_heap_words() as usize, 0),
+            Self::Reference(value) => (0, 1, value.beam_heap_words() as usize, 0),
             Self::Float(_) => (0, 1, FLOAT_HEAP_WORDS, 0),
             Self::Integer { negative, digits } => {
                 let layout = integer_layout(*negative, digits);
@@ -292,6 +301,63 @@ impl YoungCursor<'_> {
                 YoungBuildEvent::Word(word) => {
                     self.qualify(&[word])?;
                     return Ok(CopyStep::Value(word));
+                }
+                YoungBuildEvent::Pid(identity) => {
+                    if identity
+                        .internal_domain()
+                        .is_some_and(|vm| !self.core().marker.belongs_to_vm(vm))
+                    {
+                        return Err(RegionSetTermBuildRejection::PidIdentity.into());
+                    }
+                    let vm = self
+                        .core()
+                        .marker
+                        .current_encode_identity_domain()
+                        .map_err(RegionSetTermBuildRejection::TermDomain)?;
+                    let identity = identity
+                        .retained_in(&vm)
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    return self
+                        .alloc_cold_record(ColdRecord::Pid(ResidentPidDescriptor { identity }))
+                        .map(CopyStep::Value);
+                }
+                YoungBuildEvent::Port(identity) => {
+                    if identity
+                        .internal_domain()
+                        .is_some_and(|vm| !self.core().marker.belongs_to_vm(vm))
+                    {
+                        return Err(RegionSetTermBuildRejection::PortIdentity.into());
+                    }
+                    let vm = self
+                        .core()
+                        .marker
+                        .current_encode_identity_domain()
+                        .map_err(RegionSetTermBuildRejection::TermDomain)?;
+                    let identity = identity
+                        .retained_in(&vm)
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    return self
+                        .alloc_cold_record(ColdRecord::Port(ResidentPortDescriptor { identity }))
+                        .map(CopyStep::Value);
+                }
+                YoungBuildEvent::Reference(identity) => {
+                    if identity
+                        .internal_domain()
+                        .is_some_and(|vm| !self.core().marker.belongs_to_vm(vm))
+                    {
+                        return Err(RegionSetTermBuildRejection::RefIdentity.into());
+                    }
+                    let vm = self
+                        .core()
+                        .marker
+                        .current_encode_identity_domain()
+                        .map_err(RegionSetTermBuildRejection::TermDomain)?;
+                    let identity = identity
+                        .retained_in(&vm)
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    return self
+                        .alloc_cold_record(ColdRecord::Ref(ResidentRefDescriptor { identity }))
+                        .map(CopyStep::Value);
                 }
                 YoungBuildEvent::Float(value) => {
                     return self.alloc_float(value).map(CopyStep::Value);

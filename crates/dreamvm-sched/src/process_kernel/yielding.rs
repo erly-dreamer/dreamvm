@@ -2425,6 +2425,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             .task
             .interp
             .prepare_resident_yielding_build_target(dreamvm_error::YieldingBuildTarget::Return)?;
+        let identity_domain = self.resident.context.state.identity_domain().clone();
         let mut decode_failure = None;
         let mut required = needed;
         let built = {
@@ -2433,6 +2434,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 .with_young_built_term(measure.cold_slots, |cursor| {
                     match dreamvm_etf::b2t_build_in_young_cursor(
                         cursor,
+                        &identity_domain,
                         input.as_bytes(),
                         options.used,
                         limits,

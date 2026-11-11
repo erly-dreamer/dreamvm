@@ -14,7 +14,8 @@ pub struct B2tMeasure {
     pub direct_words: usize,
     /// Required typed cold seats.
     pub cold_slots: usize,
-    /// Known direct and cold-shell pressure, excluding pending map topology.
+    /// Initial pressure admission, with conservative identity shell bounds.
+    /// Pending map topology can still require additional capacity.
     pub physical_words: usize,
     /// First term width, including its version prefix.
     pub bytes_used: usize,
@@ -36,6 +37,7 @@ enum ParsedEvent<'a> {
     Build(YoungBuildEvent<'a>),
     Atom(super::wire::WireAtomName<'a>),
     SyntheticAtom(&'static str),
+    Identity(super::wire::WireIdentityFields<super::wire::WireAtomName<'a>>),
 }
 
 struct RecordPrefix {
@@ -235,8 +237,6 @@ impl<'a> Source<'a> {
                     .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
                 YoungBuildEvent::BitBinary { bytes, bit_len }
             }
-            // These retain the existing parser until their typed identity,
-            // executable or VM-local admission joins the cursor boundary.
             direct_tag::NEW_PID
             | direct_tag::PID
             | direct_tag::V4_PORT
@@ -244,8 +244,23 @@ impl<'a> Source<'a> {
             | direct_tag::PORT
             | direct_tag::NEWER_REFERENCE
             | direct_tag::NEW_REFERENCE
-            | direct_tag::REFERENCE
-            | direct_tag::NEW_FUN
+            | direct_tag::REFERENCE => {
+                let fields = self.read.read_identity_fields(self.bytes, tag, false)?;
+                if fields.may_recover_magic() {
+                    // The recipe retains a recovered payload across moving
+                    // installation retry. A rejected direct transaction must
+                    // not release that custody and change a later recovery.
+                    self.unsupported = true;
+                    return Err(malformed(erly_etf::DecodeError::UnknownTag(tag)));
+                }
+                self.work = self
+                    .work
+                    .checked_add(1)
+                    .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
+                return Ok(ParsedEvent::Identity(fields));
+            }
+            // Executable and VM-local admission retain the existing parser.
+            direct_tag::NEW_FUN
             | direct_tag::EXPORT
             | direct_tag::LOCAL
             | direct_tag::COMPRESSED => {
@@ -266,6 +281,7 @@ impl<'a> Source<'a> {
 struct CursorSource<'a, 'input> {
     source: Source<'input>,
     atom: &'a mut dyn FnMut(&str) -> Result<AtomIndex, SelectedEtfDecodeFailure>,
+    identity_domain: &'a VmIdentityDomain,
     failure: Option<SelectedEtfDecodeFailure>,
 }
 
@@ -274,6 +290,11 @@ impl YoungBuildSource for CursorSource<'_, '_> {
         let event = match self.source.event(depth) {
             Ok(ParsedEvent::Build(event)) => Ok(event),
             Ok(ParsedEvent::SyntheticAtom(name)) => (self.atom)(name).map(YoungBuildEvent::Atom),
+            Ok(ParsedEvent::Identity(fields)) => fields
+                .map_node(|name| {
+                    name.with_utf8(|name| (self.atom)(name).map(|atom| atom.atom().clone()))?
+                })
+                .and_then(|fields| fields.classify(self.identity_domain)),
             Ok(ParsedEvent::Atom(name)) => name
                 .with_utf8(|name| (self.atom)(name))
                 .and_then(|result| result)
@@ -345,6 +366,16 @@ pub fn b2t_measure_uncompressed(
         }
         let layout = match event {
             ParsedEvent::SyntheticAtom(_) => dreamvm_term::YoungBuildLayout::default(),
+            ParsedEvent::Identity(fields) => {
+                if let Some(node) = fields.node {
+                    node.with_utf8(&mut *atom)??;
+                }
+                dreamvm_term::YoungBuildLayout {
+                    cold_slots: 1,
+                    physical_words: fields.maximum_heap_words(),
+                    ..dreamvm_term::YoungBuildLayout::default()
+                }
+            }
             ParsedEvent::Atom(name) => {
                 name.with_utf8(&mut *atom)??;
                 dreamvm_term::YoungBuildLayout::default()
@@ -389,6 +420,7 @@ pub fn b2t_measure_uncompressed(
 #[doc(hidden)]
 pub fn b2t_build_in_young_cursor(
     cursor: &mut YoungCursor<'_>,
+    identity_domain: &VmIdentityDomain,
     bytes: &[u8],
     used: bool,
     limits: DecodeLimits,
@@ -398,6 +430,7 @@ pub fn b2t_build_in_young_cursor(
     let mut source = CursorSource {
         source: Source::new(bytes, limits).map_err(B2tBuildFailure::Decode)?,
         atom,
+        identity_domain,
         failure: None,
     };
     let root = match cursor.build_from_source(&mut source) {
@@ -621,7 +654,8 @@ mod tests {
         assert_eq!(measure.bytes_used, bytes.len() - 1);
         assert_eq!(measure.direct_words, 10);
         assert_eq!(measure.cold_slots, 0);
-        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let identity_domain = VmIdentityDomain::new();
+        let runtime = VmIdentityRuntimeOwner::new(identity_domain.clone());
         let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
         let mut heap = ProcessHeap::with_capacity_in_term_domain(&lease, 64).unwrap();
         heap.with_term_scope(|mut scope| {
@@ -642,7 +676,13 @@ mod tests {
             scope
                 .with_young_cursor(|cursor| {
                     let root = b2t_build_in_young_cursor(
-                        cursor, &bytes, true, limits, &measure, &mut atom,
+                        cursor,
+                        &identity_domain,
+                        &bytes,
+                        true,
+                        limits,
+                        &measure,
+                        &mut atom,
                     )
                     .unwrap();
                     let width = cursor.tuple_field(root, 1)?.unwrap();
@@ -689,7 +729,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(measure.direct_words, 2048);
-        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let identity_domain = VmIdentityDomain::new();
+        let runtime = VmIdentityRuntimeOwner::new(identity_domain.clone());
         let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
         let mut heap = ProcessHeap::with_capacity_in_term_domain(&lease, 4096).unwrap();
         heap.with_term_scope(|mut scope| {
@@ -710,7 +751,13 @@ mod tests {
             scope
                 .with_young_cursor(|cursor| {
                     let mut word = b2t_build_in_young_cursor(
-                        cursor, &bytes, false, limits, &measure, &mut atom,
+                        cursor,
+                        &identity_domain,
+                        &bytes,
+                        false,
+                        limits,
+                        &measure,
+                        &mut atom,
                     )
                     .unwrap();
                     for _ in 0..1024 {
@@ -792,6 +839,125 @@ mod scalar_tests {
     }
 
     #[test]
+    fn borrowed_identities_preserve_canonical_provenance_and_actual_stock() {
+        let identity_domain = VmIdentityDomain::new();
+        let runtime = VmIdentityRuntimeOwner::new(identity_domain.clone());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let remote = erly_symbols::Atom::known("cursor_remote@host");
+        let values = [
+            YoungBuildEvent::Pid(identity_domain.mint_pid(19, 2).unwrap()),
+            YoungBuildEvent::Port(identity_domain.mint_port(31).unwrap()),
+            YoungBuildEvent::Reference(identity_domain.mint_ref([1, 2, 3]).unwrap()),
+            YoungBuildEvent::Pid(
+                identity_domain
+                    .classify_pid(
+                        erly_symbols::Pid::new(remote.clone(), u32::MAX, 17, 7),
+                        None,
+                    )
+                    .unwrap(),
+            ),
+            YoungBuildEvent::Port(
+                identity_domain
+                    .classify_port(erly_symbols::Port::new(remote.clone(), u64::MAX, 7), None)
+                    .unwrap(),
+            ),
+            YoungBuildEvent::Reference(
+                identity_domain
+                    .classify_ref(
+                        erly_symbols::Ref::new(remote, 7, &[1, 2, 3, 4, 5]).unwrap(),
+                        None,
+                    )
+                    .unwrap(),
+            ),
+        ];
+        for value in values {
+            let wire = match &value {
+                YoungBuildEvent::Pid(value) => erly_etf::Term::Pid(value.to_erly()),
+                YoungBuildEvent::Port(value) => erly_etf::Term::Port(value.to_erly()),
+                YoungBuildEvent::Reference(value) => erly_etf::Term::Reference(value.to_erly()),
+                _ => unreachable!(),
+            };
+            let bytes = erly_etf::encode_with_prefix(&wire);
+            let actual_words = value.layout().unwrap().physical_words;
+            let limits = DecodeLimits::default();
+            let measure =
+                b2t_measure_uncompressed(&bytes, false, limits, usize::MAX, &mut |_| Ok(()))
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(measure.direct_words, 0);
+            assert_eq!(measure.cold_slots, 1);
+            assert_eq!(measure.work_charged, 3);
+            assert!(actual_words <= measure.physical_words);
+            let mut heap = heap(&lease);
+            heap.with_term_scope(|mut scope| {
+                let built = scope
+                    .with_young_built_term(measure.cold_slots, |cursor| {
+                        let root = b2t_build_in_young_cursor(
+                            cursor,
+                            &identity_domain,
+                            &bytes,
+                            false,
+                            limits,
+                            &measure,
+                            &mut |name| Ok(dreamvm_term::atom_registry::intern(name)),
+                        )
+                        .unwrap();
+                        cursor.with_term_ref(root, |term| match &value {
+                            YoungBuildEvent::Pid(expected) => {
+                                let actual = term.with_pid(Clone::clone).unwrap().unwrap();
+                                assert_eq!(&actual, expected);
+                                assert_eq!(
+                                    actual.local_parts(&identity_domain),
+                                    expected.local_parts(&identity_domain)
+                                );
+                            }
+                            YoungBuildEvent::Port(expected) => {
+                                let actual = term.as_port().unwrap().unwrap();
+                                assert_eq!(&actual, expected);
+                                assert_eq!(
+                                    actual.local_parts(&identity_domain),
+                                    expected.local_parts(&identity_domain)
+                                );
+                            }
+                            YoungBuildEvent::Reference(expected) => {
+                                let actual = term.with_ordinary_ref(Clone::clone).unwrap().unwrap();
+                                assert_eq!(&actual, expected);
+                                assert_eq!(
+                                    actual.local_parts(&identity_domain),
+                                    expected.local_parts(&identity_domain)
+                                );
+                            }
+                            _ => unreachable!(),
+                        })?;
+                        assert_eq!(cursor.allocation_report().physical_words, actual_words);
+                        Ok(root)
+                    })
+                    .unwrap()
+                    .unwrap();
+                drop(built);
+            });
+        }
+    }
+
+    #[test]
+    fn borrowed_magic_marker_keeps_recovery_with_the_recipe() {
+        let domain = VmIdentityDomain::new();
+        let reference = domain.mint_magic_ref([1, 1 << 17, 3]).unwrap();
+        let bytes = erly_etf::encode_with_prefix(&erly_etf::Term::Reference(reference.to_erly()));
+        assert!(
+            b2t_measure_uncompressed(
+                &bytes,
+                false,
+                DecodeLimits::default(),
+                usize::MAX,
+                &mut |_| panic!("direct refusal precedes atom admission")
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
     fn borrowed_map_duplicates_are_badarg_after_unpublished_children_finish() {
         for pairs in [2_u32, 33] {
             let mut bytes = vec![131, 116];
@@ -804,7 +970,8 @@ mod scalar_tests {
                 b2t_measure_uncompressed(&bytes, false, limits, usize::MAX, &mut |_| Ok(()))
                     .unwrap()
                     .unwrap();
-            let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+            let identity_domain = VmIdentityDomain::new();
+            let runtime = VmIdentityRuntimeOwner::new(identity_domain.clone());
             let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
             let mut heap = heap_with_min(&lease, 4096);
             heap.with_term_scope(|mut scope| {
@@ -812,6 +979,7 @@ mod scalar_tests {
                     assert!(matches!(
                         b2t_build_in_young_cursor(
                             cursor,
+                            &identity_domain,
                             &bytes,
                             false,
                             limits,
@@ -879,7 +1047,8 @@ mod scalar_tests {
             assert_eq!(measure.direct_words, 0);
             assert_eq!(measure.physical_words, words);
             assert_eq!(measure.cold_slots, usize::from(words != 0));
-            let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+            let identity_domain = VmIdentityDomain::new();
+            let runtime = VmIdentityRuntimeOwner::new(identity_domain.clone());
             let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
             let mut heap = heap(&lease);
             heap.with_term_scope(|mut scope| {
@@ -887,6 +1056,7 @@ mod scalar_tests {
                     .with_young_built_term(measure.cold_slots, |cursor| {
                         let root = b2t_build_in_young_cursor(
                             cursor,
+                            &identity_domain,
                             &bytes,
                             false,
                             limits,
@@ -940,7 +1110,8 @@ mod scalar_tests {
                 measure.physical_words,
                 if len <= 64 { measure.direct_words } else { 9 }
             );
-            let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+            let identity_domain = VmIdentityDomain::new();
+            let runtime = VmIdentityRuntimeOwner::new(identity_domain.clone());
             let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
             let mut heap = heap(&lease);
             heap.with_term_scope(|mut scope| {
@@ -948,6 +1119,7 @@ mod scalar_tests {
                     .with_young_built_term(measure.cold_slots, |cursor| {
                         let root = b2t_build_in_young_cursor(
                             cursor,
+                            &identity_domain,
                             &bytes,
                             false,
                             limits,

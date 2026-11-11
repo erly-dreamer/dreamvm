@@ -16,6 +16,16 @@ pub(super) enum WireAtomName<'a> {
 }
 
 impl WireAtomName<'_> {
+    pub(super) fn into_atom(self) -> Result<Atom, SelectedEtfDecodeFailure> {
+        if let Self::Internal(index) = self {
+            return dreamvm_term::atom_registry::resolve(index)
+                .map(|entry| entry.atom_index().atom().clone())
+                .ok_or_else(|| malformed(erly_etf::DecodeError::InvalidAtom));
+        }
+        self.with_utf8(|name| Atom::from_utf8(name.as_bytes()))?
+            .map_err(|_| malformed(erly_etf::DecodeError::InvalidAtom))
+    }
+
     pub(super) fn with_utf8<R>(
         self,
         read: impl FnOnce(&str) -> R,
@@ -173,14 +183,7 @@ impl ReadCursor {
         bytes: &[u8],
         tag: u8,
     ) -> Result<Atom, SelectedEtfDecodeFailure> {
-        let name = self.read_atom_name_for_tag(bytes, tag)?;
-        if let WireAtomName::Internal(index) = name {
-            return dreamvm_term::atom_registry::resolve(index)
-                .map(|entry| entry.atom_index().atom().clone())
-                .ok_or_else(|| malformed(erly_etf::DecodeError::InvalidAtom));
-        }
-        name.with_utf8(|name| Atom::from_utf8(name.as_bytes()))?
-            .map_err(|_| malformed(erly_etf::DecodeError::InvalidAtom))
+        self.read_atom_name_for_tag(bytes, tag)?.into_atom()
     }
 
     pub(super) fn parse_legacy_float_field(raw: &[u8]) -> Result<f64, erly_etf::DecodeError> {
@@ -310,5 +313,212 @@ impl ReadCursor {
             return Err(malformed(erly_etf::DecodeError::IntegerOutOfRangeI32));
         }
         Ok(value as u32)
+    }
+}
+
+/// Parsed wire fields, before the receiving VM classifies a canonical value.
+/// A missing node is the LOCAL_EXT implicit node, not an identity authority.
+pub(super) struct WireIdentityFields<Node> {
+    pub(super) node: Option<Node>,
+    kind: WireIdentityKind,
+}
+
+enum WireIdentityKind {
+    Pid {
+        id: u32,
+        serial: u32,
+        creation: u32,
+    },
+    Port {
+        id: u64,
+        creation: u32,
+    },
+    Reference {
+        ids: [u32; 5],
+        count: usize,
+        creation: u32,
+    },
+}
+
+impl<Node> WireIdentityFields<Node> {
+    pub(super) fn map_node<T>(
+        self,
+        map: impl FnOnce(Node) -> Result<T, SelectedEtfDecodeFailure>,
+    ) -> Result<WireIdentityFields<T>, SelectedEtfDecodeFailure> {
+        Ok(WireIdentityFields {
+            node: self.node.map(map).transpose()?,
+            kind: self.kind,
+        })
+    }
+
+    /// Bound cold-shell pressure without creating an identity or node lease.
+    /// The writer still charges the classified value's actual stock.
+    pub(super) fn maximum_heap_words(&self) -> usize {
+        match self.kind {
+            WireIdentityKind::Pid { .. } | WireIdentityKind::Port { .. } => 4,
+            WireIdentityKind::Reference { count, .. } => 4 + count / 2,
+        }
+    }
+
+    pub(super) fn may_recover_magic(&self) -> bool {
+        match self.kind {
+            WireIdentityKind::Reference { ids, count, .. } if count > 1 => {
+                ids[1] & (1 << 17) != 0 && ids[1] & (1 << 16) == 0
+            }
+            _ => false,
+        }
+    }
+}
+
+impl WireIdentityFields<Atom> {
+    pub(super) fn classify(
+        self,
+        domain: &dreamvm_term::VmIdentityDomain,
+    ) -> Result<dreamvm_term::YoungBuildEvent<'static>, SelectedEtfDecodeFailure> {
+        use dreamvm_term::YoungBuildEvent;
+        use erly_symbols::{Pid, Port, Ref};
+        let classified = |error| match error {
+            dreamvm_term::IdentityClassificationError::NodeEntryCapacity => {
+                SelectedEtfDecodeFailure::Capacity
+            }
+            error => SelectedEtfDecodeFailure::Badarg(EtfError::IdentityClassification(error)),
+        };
+        let local = |error| SelectedEtfDecodeFailure::Badarg(EtfError::LocalIdentity(error));
+        Ok(match self.kind {
+            WireIdentityKind::Pid {
+                id,
+                serial,
+                creation,
+            } => YoungBuildEvent::Pid(match self.node {
+                Some(node) => domain
+                    .classify_pid(Pid::new(node, id, serial, creation), None)
+                    .map_err(classified)?,
+                None => domain.mint_pid(id, serial).map_err(local)?,
+            }),
+            WireIdentityKind::Port { id, creation } => YoungBuildEvent::Port(match self.node {
+                Some(node) => domain
+                    .classify_port(Port::new(node, id, creation), None)
+                    .map_err(classified)?,
+                None => domain.mint_port(id).map_err(local)?,
+            }),
+            WireIdentityKind::Reference {
+                ids,
+                count,
+                creation,
+            } => {
+                let (node, creation) = match self.node {
+                    Some(node) => (node, creation),
+                    None => {
+                        let wire = domain.wire_identity();
+                        (wire.atom().clone(), wire.creation())
+                    }
+                };
+                let value = Ref::new(node, creation, &ids[..count])
+                    .map_err(|_| malformed(erly_etf::DecodeError::RefTooManyIds))?;
+                YoungBuildEvent::Reference(domain.classify_ref(value, None).map_err(classified)?)
+            }
+        })
+    }
+}
+
+impl ReadCursor {
+    pub(super) fn read_identity_fields<'a>(
+        &mut self,
+        bytes: &'a [u8],
+        tag: u8,
+        local: bool,
+    ) -> Result<WireIdentityFields<WireAtomName<'a>>, SelectedEtfDecodeFailure> {
+        let count = match tag {
+            direct_tag::NEW_REFERENCE | direct_tag::NEWER_REFERENCE => {
+                let count = usize::from(self.read_u16(bytes)?);
+                if count > 5 {
+                    return Err(malformed(erly_etf::DecodeError::RefTooManyIds));
+                }
+                count
+            }
+            _ => 1,
+        };
+        let node_tag = self.read_u8(bytes)?;
+        let node = if node_tag == direct_tag::NIL && local {
+            None
+        } else {
+            Some(self.read_atom_name_for_tag(bytes, node_tag)?)
+        };
+        let kind = match tag {
+            direct_tag::PID | direct_tag::NEW_PID => {
+                let id = self.read_u32(bytes)?;
+                let serial = self.read_u32(bytes)?;
+                let creation = if tag == direct_tag::PID {
+                    self.read_tiny_creation(bytes, tag)?
+                } else {
+                    self.read_u32(bytes)?
+                };
+                WireIdentityKind::Pid {
+                    id,
+                    serial,
+                    creation,
+                }
+            }
+            direct_tag::PORT | direct_tag::NEW_PORT | direct_tag::V4_PORT => {
+                let id = if tag == direct_tag::V4_PORT {
+                    self.read_u64(bytes)?
+                } else {
+                    u64::from(self.read_u32(bytes)?)
+                };
+                let creation = if tag == direct_tag::PORT {
+                    self.read_tiny_creation(bytes, tag)?
+                } else {
+                    self.read_u32(bytes)?
+                };
+                WireIdentityKind::Port { id, creation }
+            }
+            direct_tag::REFERENCE | direct_tag::NEW_REFERENCE | direct_tag::NEWER_REFERENCE => {
+                let mut ids = [0; 5];
+                // The old single-word form places its ID before creation.
+                if tag == direct_tag::REFERENCE {
+                    ids[0] = self.read_u32(bytes)?;
+                }
+                let creation = if tag == direct_tag::NEWER_REFERENCE {
+                    self.read_u32(bytes)?
+                } else {
+                    self.read_tiny_creation(bytes, tag)?
+                };
+                if tag != direct_tag::REFERENCE {
+                    for id in &mut ids[..count] {
+                        *id = self.read_u32(bytes)?;
+                    }
+                }
+                if tag != direct_tag::NEWER_REFERENCE && count > 0 && ids[0] >= 1 << 18 {
+                    return Err(SelectedEtfDecodeFailure::Badarg(
+                        EtfError::LegacyReferenceNumberOutOfRange,
+                    ));
+                }
+                if count == 0 {
+                    return Err(malformed(erly_etf::DecodeError::RefTooManyIds));
+                }
+                WireIdentityKind::Reference {
+                    ids,
+                    count,
+                    creation,
+                }
+            }
+            _ => return Err(malformed(erly_etf::DecodeError::UnknownTag(tag))),
+        };
+        Ok(WireIdentityFields { node, kind })
+    }
+
+    fn read_tiny_creation(
+        &mut self,
+        bytes: &[u8],
+        tag: u8,
+    ) -> Result<u32, SelectedEtfDecodeFailure> {
+        let value = self.read_u8(bytes)?;
+        if value > 3 {
+            return Err(malformed(erly_etf::DecodeError::InvalidCreation {
+                tag,
+                value,
+            }));
+        }
+        Ok(u32::from(value))
     }
 }

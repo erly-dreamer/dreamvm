@@ -123,8 +123,8 @@ and identity failures remain typed terminals.
 Borrowed direct decoding measures aligned input before filling the common
 YoungCursor from sequential construction events. Nil, Small integers, atoms,
 finite floats, normalized integers, binaries, bitstrings, strings, tuples,
-lists, maps and native records use this path. Tuple fields and list heads
-fill actual destination slots; an empty list prefix
+lists, maps, native records, pids, ports and ordinary references use this path.
+Tuple fields and list heads fill actual destination slots; an empty list prefix
 forwards its tail. The `used` tuple reports the exact first-term byte width.
 Fallible inline traversal storage supports deeper nesting without native
 recursion. Flat maps fill and sort actual paired fields. Large maps fill
@@ -137,8 +137,13 @@ also excludes inner HAMT nodes. General key hashing and ordering retain their
 existing fallible semantic workspace; no separate pair or route graph is
 staged. Native records fill their final cold values, definition and declaration
 ordinal tuple, then canonicalize those fields in place. Synthetic definition
-metadata adds no wire depth, safe-atom admission or codec work. Other typed
-forms retain the selected semantic recipe decoder.
+metadata adds no wire depth, safe-atom admission or codec work. Shared checked
+identity field parsing covers legacy and modern forms without constructing
+identities during measurement. It reserves a conservative cold-shell bound;
+the build uses the receiving VM's existing canonical classifier and charges
+actual stock. Potential MagicRef markers retain the recipe path, which holds
+recovered payload custody across moving installation retries. Executable and
+VM-local forms retain the selected semantic recipe decoder.
 
 The selected fallback accepts copied host bytes or an immutable retained
 binary input. Both use the same parser, effect order, limits and continuation.

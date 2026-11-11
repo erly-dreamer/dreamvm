@@ -95,6 +95,10 @@ check. Duplicate keys reject the complete unpublished result. Decoded native
 records fill their final definition, ordinal tuple and cold child array.
 Canonical hashing precedes in-place field/value sorting; permutation inversion
 preserves declaration ordinals without a separate name or value bank.
+Canonical identity events validate their Internal provenance against the
+cursor owner, then retain External node membership in that same VM before
+installing their final cold descriptor. Their stock follows the canonical
+identity's actual representation.
 Measured cold admission reserves the
 existing directory, Young enumeration and free-seat backing before the cursor
 opens, accounting for reusable vacancies separately from directory extent.

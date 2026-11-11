@@ -412,6 +412,75 @@ fn borrowed_flat_and_hamt_map_decoding_matches_pinned_otp() {
 }
 
 #[test]
+fn borrowed_identity_wire_forms_match_receiving_vm_classification_on_pinned_otp() {
+    let mut scenario = Scenario::new();
+    for node in ["nonode@nohost", "cursor_remote@host"] {
+        for tag in [103, 88, 102, 89, 120, 101, 114, 90] {
+            let mut bytes = vec![131, tag];
+            if tag == 114 || tag == 90 {
+                bytes.extend_from_slice(&[0, if tag == 90 { 5 } else { 3 }]);
+            }
+            bytes.extend_from_slice(&[119, node.len() as u8]);
+            bytes.extend_from_slice(node.as_bytes());
+            match tag {
+                103 | 88 => {
+                    bytes.extend_from_slice(&19_u32.to_be_bytes());
+                    bytes.extend_from_slice(&2_u32.to_be_bytes());
+                    if tag == 103 {
+                        bytes.push(0);
+                    } else {
+                        bytes.extend_from_slice(&0_u32.to_be_bytes());
+                    }
+                }
+                102 | 89 | 120 => {
+                    if tag == 120 {
+                        bytes.extend_from_slice(&31_u64.to_be_bytes());
+                    } else {
+                        bytes.extend_from_slice(&31_u32.to_be_bytes());
+                    }
+                    if tag == 102 {
+                        bytes.push(0);
+                    } else {
+                        bytes.extend_from_slice(&0_u32.to_be_bytes());
+                    }
+                }
+                101 => {
+                    bytes.extend_from_slice(&0x1234_u32.to_be_bytes());
+                    bytes.push(0);
+                }
+                114 | 90 => {
+                    if tag == 114 {
+                        bytes.push(0);
+                    } else {
+                        bytes.extend_from_slice(&0_u32.to_be_bytes());
+                    }
+                    let ids = [1_u32, 2, 3, 0, 0];
+                    for id in &ids[..if tag == 90 { 5 } else { 3 }] {
+                        bytes.extend_from_slice(&id.to_be_bytes());
+                    }
+                }
+                _ => unreachable!(),
+            }
+            let wire = bytes
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let Some(otp) = run_pinned_otp_call(&format!("decode1_call(<<{wire}>>)")) else {
+                eprintln!("pinned OTP unavailable; identity wire differential excluded precisely");
+                return;
+            };
+            let pid = scenario.spawn("decode1_call", &[EtfTerm::Binary(bytes)]);
+            assert_eq!(
+                scenario.drive_until_exit(&pid),
+                otp,
+                "identity wire tag={tag}, node={node}"
+            );
+        }
+    }
+}
+
+#[test]
 fn borrowed_native_record_wire_preserves_definition_order_on_pinned_otp() {
     let mut scenario = Scenario::new();
     for fields in [0, 1, 3, 65] {

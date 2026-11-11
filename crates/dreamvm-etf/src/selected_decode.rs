@@ -9,7 +9,7 @@ use dreamvm_term::{
     SelectedTermBuildStep, TermBuilder, VmIdentityDomain, VmIdentityError,
 };
 use erly_etf::{Sign, Term};
-use erly_symbols::{Atom, ConstructionError, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
+use erly_symbols::Atom;
 
 use crate::{DecodeLimits, EtfError};
 
@@ -311,11 +311,6 @@ mod direct_tag {
     pub const ATOM_INTERNAL_REF3: u8 = 75;
 }
 
-enum DirectIdentityNode {
-    Local,
-    External(Atom),
-}
-
 enum DirectDecodeFrame {
     Tuple {
         remaining: usize,
@@ -544,124 +539,18 @@ impl DirectRecipeDecoder {
         self.read_atom_for_tag(tag)
     }
 
-    fn read_identity_node(&mut self) -> Result<DirectIdentityNode, SelectedEtfDecodeFailure> {
-        let tag = self.input.read_u8(&self.bytes)?;
-        if tag == direct_tag::NIL {
-            if self.local_depth == 0 {
-                return Err(Self::malformed(erly_etf::DecodeError::UnknownTag(tag)));
-            }
-            Ok(DirectIdentityNode::Local)
-        } else {
-            self.read_atom_for_tag(tag)
-                .map(DirectIdentityNode::External)
+    fn read_identity_for_tag(
+        &mut self,
+        tag: u8,
+    ) -> Result<dreamvm_term::YoungBuildEvent<'static>, SelectedEtfDecodeFailure> {
+        let fields = self
+            .input
+            .read_identity_fields(&self.bytes, tag, self.local_depth != 0)?;
+        let fields = fields.map_node(wire::WireAtomName::into_atom)?;
+        if let Some(node) = fields.node.as_ref() {
+            self.retain_atom(node)?;
         }
-    }
-
-    fn tiny_creation(&mut self, tag: u8) -> Result<u32, SelectedEtfDecodeFailure> {
-        let value = self.input.read_u8(&self.bytes)?;
-        if value > 3 {
-            return Err(Self::malformed(erly_etf::DecodeError::InvalidCreation {
-                tag,
-                value,
-            }));
-        }
-        Ok(u32::from(value))
-    }
-
-    fn make_pid(
-        &self,
-        node: DirectIdentityNode,
-        id: u32,
-        serial: u32,
-        creation: u32,
-    ) -> Result<dreamvm_term::Pid, SelectedEtfDecodeFailure> {
-        match node {
-            DirectIdentityNode::Local => self
-                .identity_domain
-                .mint_pid(id, serial)
-                .map_err(|error| SelectedEtfDecodeFailure::Badarg(EtfError::LocalIdentity(error))),
-            DirectIdentityNode::External(node) => self
-                .identity_domain
-                .classify_pid(ErlPid::new(node, id, serial, creation), None)
-                .map_err(|error| match error {
-                    IdentityClassificationError::NodeEntryCapacity => {
-                        SelectedEtfDecodeFailure::Capacity
-                    }
-                    error => {
-                        SelectedEtfDecodeFailure::Badarg(EtfError::IdentityClassification(error))
-                    }
-                }),
-        }
-    }
-
-    fn make_port(
-        &self,
-        node: DirectIdentityNode,
-        id: u64,
-        creation: u32,
-    ) -> Result<dreamvm_term::Port, SelectedEtfDecodeFailure> {
-        match node {
-            DirectIdentityNode::Local => self
-                .identity_domain
-                .mint_port(id)
-                .map_err(|error| SelectedEtfDecodeFailure::Badarg(EtfError::LocalIdentity(error))),
-            DirectIdentityNode::External(node) => self
-                .identity_domain
-                .classify_port(ErlPort::new(node, id, creation), None)
-                .map_err(|error| match error {
-                    IdentityClassificationError::NodeEntryCapacity => {
-                        SelectedEtfDecodeFailure::Capacity
-                    }
-                    error => {
-                        SelectedEtfDecodeFailure::Badarg(EtfError::IdentityClassification(error))
-                    }
-                }),
-        }
-    }
-
-    fn make_ref(
-        &self,
-        node: DirectIdentityNode,
-        creation: u32,
-        ids: &[u32],
-    ) -> Result<dreamvm_term::Ref, SelectedEtfDecodeFailure> {
-        match node {
-            DirectIdentityNode::Local => {
-                let wire = self.identity_domain.wire_identity();
-                let reference = ErlRef::new(wire.atom().clone(), wire.creation(), ids).map_err(
-                    |ConstructionError::InvalidRefLen| {
-                        Self::malformed(erly_etf::DecodeError::RefTooManyIds)
-                    },
-                )?;
-                self.identity_domain
-                    .classify_ref(reference, None)
-                    .map_err(|error| match error {
-                        IdentityClassificationError::NodeEntryCapacity => {
-                            SelectedEtfDecodeFailure::Capacity
-                        }
-                        error => SelectedEtfDecodeFailure::Badarg(
-                            EtfError::IdentityClassification(error),
-                        ),
-                    })
-            }
-            DirectIdentityNode::External(node) => {
-                let reference = ErlRef::new(node, creation, ids).map_err(
-                    |ConstructionError::InvalidRefLen| {
-                        Self::malformed(erly_etf::DecodeError::RefTooManyIds)
-                    },
-                )?;
-                self.identity_domain
-                    .classify_ref(reference, None)
-                    .map_err(|error| match error {
-                        IdentityClassificationError::NodeEntryCapacity => {
-                            SelectedEtfDecodeFailure::Capacity
-                        }
-                        error => SelectedEtfDecodeFailure::Badarg(
-                            EtfError::IdentityClassification(error),
-                        ),
-                    })
-            }
-        }
+        fields.classify(&self.identity_domain)
     }
 
     fn push_reference(
@@ -681,91 +570,27 @@ impl DirectRecipeDecoder {
     }
 
     fn read_pid_for_tag(&mut self, tag: u8) -> Result<dreamvm_term::Pid, SelectedEtfDecodeFailure> {
-        let node = self.read_identity_node()?;
-        let id = self.input.read_u32(&self.bytes)?;
-        let serial = self.input.read_u32(&self.bytes)?;
-        let creation = match tag {
-            direct_tag::NEW_PID => self.input.read_u32(&self.bytes)?,
-            direct_tag::PID => self.tiny_creation(tag)?,
-            _ => return Err(Self::malformed(erly_etf::DecodeError::UnknownTag(tag))),
-        };
-        self.make_pid(node, id, serial, creation)
+        match self.read_identity_for_tag(tag)? {
+            dreamvm_term::YoungBuildEvent::Pid(value) => Ok(value),
+            _ => unreachable!("pid wire tag selects canonical pid fields"),
+        }
     }
 
     fn read_port_for_tag(
         &mut self,
         tag: u8,
     ) -> Result<dreamvm_term::Port, SelectedEtfDecodeFailure> {
-        let node = self.read_identity_node()?;
-        let (id, creation) = match tag {
-            direct_tag::V4_PORT => (
-                self.input.read_u64(&self.bytes)?,
-                self.input.read_u32(&self.bytes)?,
-            ),
-            direct_tag::NEW_PORT => (
-                u64::from(self.input.read_u32(&self.bytes)?),
-                self.input.read_u32(&self.bytes)?,
-            ),
-            direct_tag::PORT => (
-                u64::from(self.input.read_u32(&self.bytes)?),
-                self.tiny_creation(tag)?,
-            ),
-            _ => return Err(Self::malformed(erly_etf::DecodeError::UnknownTag(tag))),
-        };
-        self.make_port(node, id, creation)
+        match self.read_identity_for_tag(tag)? {
+            dreamvm_term::YoungBuildEvent::Port(value) => Ok(value),
+            _ => unreachable!("port wire tag selects canonical port fields"),
+        }
     }
 
     fn read_ref_for_tag(&mut self, tag: u8) -> Result<dreamvm_term::Ref, SelectedEtfDecodeFailure> {
-        let (count, node, creation) = match tag {
-            direct_tag::NEWER_REFERENCE => {
-                let count = usize::from(self.input.read_u16(&self.bytes)?);
-                if count > 5 {
-                    return Err(Self::malformed(erly_etf::DecodeError::RefTooManyIds));
-                }
-                (
-                    count,
-                    self.read_identity_node()?,
-                    self.input.read_u32(&self.bytes)?,
-                )
-            }
-            direct_tag::NEW_REFERENCE => {
-                let count = usize::from(self.input.read_u16(&self.bytes)?);
-                if count > 5 {
-                    return Err(Self::malformed(erly_etf::DecodeError::RefTooManyIds));
-                }
-                (count, self.read_identity_node()?, self.tiny_creation(tag)?)
-            }
-            // REFERENCE_EXT is the one layout that carries its id before the creation.
-            direct_tag::REFERENCE => {
-                let node = self.read_identity_node()?;
-                let id = self.input.read_u32(&self.bytes)?;
-                let creation = self.tiny_creation(tag)?;
-                return self.finish_legacy_ref(tag, node, creation, &[id]);
-            }
-            _ => return Err(Self::malformed(erly_etf::DecodeError::UnknownTag(tag))),
-        };
-        let mut ids = [0; 5];
-        for id in &mut ids[..count] {
-            *id = self.input.read_u32(&self.bytes)?;
+        match self.read_identity_for_tag(tag)? {
+            dreamvm_term::YoungBuildEvent::Reference(value) => Ok(value),
+            _ => unreachable!("reference wire tag selects canonical reference fields"),
         }
-        self.finish_legacy_ref(tag, node, creation, &ids[..count])
-    }
-
-    fn finish_legacy_ref(
-        &self,
-        tag: u8,
-        node: DirectIdentityNode,
-        creation: u32,
-        ids: &[u32],
-    ) -> Result<dreamvm_term::Ref, SelectedEtfDecodeFailure> {
-        if matches!(tag, direct_tag::NEW_REFERENCE | direct_tag::REFERENCE)
-            && ids.first().is_some_and(|word| *word >= 1 << 18)
-        {
-            return Err(SelectedEtfDecodeFailure::Badarg(
-                EtfError::LegacyReferenceNumberOutOfRange,
-            ));
-        }
-        self.make_ref(node, creation, ids)
     }
 
     fn read_step(&mut self) -> Result<DirectDecodeStep, SelectedEtfDecodeFailure> {

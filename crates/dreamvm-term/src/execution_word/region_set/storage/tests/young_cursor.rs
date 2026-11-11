@@ -877,6 +877,54 @@ impl YoungBuildSource for CursorBuildEvents {
     }
 }
 
+#[test]
+fn young_cursor_decoded_identities_reject_foreign_internal_carriers_atomically() {
+    let domain = Domain::new();
+    let foreign = Domain::new();
+    for (event, expected) in [
+        (
+            YoungBuildEvent::Pid(foreign.vm.mint_pid(1, 2).unwrap()),
+            RegionSetTermBuildRejection::PidIdentity,
+        ),
+        (
+            YoungBuildEvent::Port(foreign.vm.mint_port(3).unwrap()),
+            RegionSetTermBuildRejection::PortIdentity,
+        ),
+        (
+            YoungBuildEvent::Reference(foreign.vm.mint_ref([1, 2, 3]).unwrap()),
+            RegionSetTermBuildRejection::RefIdentity,
+        ),
+    ] {
+        let mut owner = owner(&domain);
+        let mut state = RegionSetSegmentState::default();
+        let mut segment = owner.open_segment(&mut state);
+        assert!(segment.reserve_cold_slots(2).unwrap());
+        let before = owner_projection_state(segment.owner());
+        let mut events = CursorBuildEvents(
+            vec![
+                YoungBuildEvent::Tuple(2),
+                YoungBuildEvent::Float(3.0),
+                event,
+            ]
+            .into_iter(),
+        );
+        assert!(matches!(
+            build_young(&mut segment, |cursor| cursor.build_from_source(&mut events)),
+            Err(error) if error == expected
+        ));
+        assert_eq!(owner_projection_state(segment.owner()), before);
+        assert!(
+            segment
+                .owner()
+                .core
+                .as_ref()
+                .unwrap()
+                .validate_geometry()
+                .is_ok()
+        );
+    }
+}
+
 fn decoded_small_map_events(pairs: usize) -> CursorBuildEvents {
     let mut events = vec![YoungBuildEvent::Map(pairs)];
     for key in (0..pairs).rev() {
