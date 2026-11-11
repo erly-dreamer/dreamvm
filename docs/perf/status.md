@@ -8,6 +8,22 @@ per-row minima from incompatible products. The
 [historical baseline](runs/pre-c1-c3-baseline-summary.md) preserves its workloads
 and settings. Current pinned OTP separately owns semantic correctness.
 
+## Native wake and fitting local sends
+
+The [native wake and fitting-send comparison](runs/native-wake-and-fitting-send-2026-11-11.md)
+removes timer-delayed local native phases, eager fitting-send holders and
+quiet alias-signal detours. Off-thread calls and sends now share the accepted
+arrival frontier, preserving earlier info and cast messages when their host
+phases complete together.
+
+Matched ordinary gen_server rows use about 14% to 16% less whole-command CPU,
+with separated ranges, and about 11% to 13% fewer instructions. Ring uses fewer
+instructions and one fewer allocation per diagnostic hop; CPU repeats do not
+qualify a general ring gain. Warm native estimates are below 0.2 ms in the
+measured cases. The dated report distinguishes host controls, the allocation
+probe, native estimates and their limits. These local results do not establish
+original benchmark recovery or final release acceptance.
+
 ## Live pending-work enforcement
 
 The [cached-policy consumer cut](runs/live-pending-policy-2026-10-30.md) reuses

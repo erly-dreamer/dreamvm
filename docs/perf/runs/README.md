@@ -26,6 +26,7 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-11
 
+- [Native wake and fitting local sends, 2026-11-11](native-wake-and-fitting-send-2026-11-11.md)
 - [Three-way structural forensic attribution, 2026-11-09](three-way-forensic-attribution-2026-11-09.md)
 
 ### 2026-10
