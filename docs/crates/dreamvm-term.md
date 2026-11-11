@@ -90,6 +90,11 @@ stack and publish one keys/value result through the same writer. Exact missing
 keys publish no map, and capacity refusal rolls back the complete tail before
 instruction-boundary growth. Unsupported key and HAMT shapes retain the
 existing point-update owner while those consumers converge.
+Direct HAMT point preparation retains a validated logical route rather than
+word/start staging vectors. Its fitting commit replays one sink-backed writer
+under the exact publication and descriptor; replacement drafts use that same
+algorithm directly. Collision children project on demand. Private node tags,
+semantic stock and draft word-fault checkpoints retain their existing roles.
 Other construction families retain their existing writers during convergence.
 
 Fitting nonmoving construction validates the source cohort and prepares every

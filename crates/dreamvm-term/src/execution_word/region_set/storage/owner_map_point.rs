@@ -1258,6 +1258,54 @@ impl RegionSetOwner {
                     allocation_words,
                 }
             }
+            PreparedRegionSetMapUpdatePoint::HamtAppend {
+                publication,
+                descriptor,
+                route,
+                hash,
+                new_pair_count,
+                change,
+                physical_words,
+                result_word,
+                result_root_ordinal,
+                binary_vheap_words,
+                allocation_words,
+            } => {
+                let core = self
+                    .core
+                    .as_ref()
+                    .expect("the prepared map retains its owner");
+                assert!(
+                    core.descriptor == descriptor
+                        && core.marker.same_domain(&publication)
+                        && core.marker.generation() == publication.generation()
+                        && core.marker.epoch() == publication.epoch(),
+                    "prepared HAMT publication retains its exact source"
+                );
+                let mut state = RegionSetSegmentState::default();
+                let mut segment = self.open_segment(&mut state);
+                let mut cursor = segment
+                    .open_young_cursor()
+                    .expect("the prepared owner qualifies")
+                    .expect("the prepared owner is live");
+                let build = cursor
+                    .build_hamt_point(&route, hash, new_pair_count, change, physical_words)
+                    .expect("the fully validated nonmoving recipe retains its admitted tail");
+                assert_eq!(build.root, result_word);
+                assert_eq!(build.semantic_words, allocation_words as u64);
+                let report = cursor.commit().expect("the complete HAMT cohort commits");
+                assert_eq!(report.allocation_words, allocation_words);
+                let mut rewritten_roots = existing_roots;
+                rewritten_roots[result_root_ordinal] = result_word;
+                RegionSetMapUpdatePointCommit::Changed {
+                    rewritten_existing_roots: rewritten_roots,
+                    result_root_ordinal,
+                    replacement_young_binary_words: binary_vheap_words.0,
+                    replacement_old_binary_words: binary_vheap_words.1,
+                    retirement_incident: false,
+                    allocation_words,
+                }
+            }
             PreparedRegionSetMapUpdatePoint::Changed {
                 mut candidate,
                 rewritten_roots,
@@ -2253,8 +2301,11 @@ impl RegionSetOwner {
                 }
             };
             let build = build_direct_hamt_point_change(
-                &source,
-                draft.core(),
+                map_allocation::DraftHamtSink {
+                    source: &source,
+                    draft: &mut draft,
+                    faults,
+                },
                 &route,
                 receipt.hash,
                 new_pair_count,
@@ -2262,23 +2313,8 @@ impl RegionSetOwner {
                 change,
             )
             .map_err(map_map_update_point_relocation_rejection)?;
-            if build.words.len() != physical_words || build.starts.len() != physical_words {
+            if build.word_count != physical_words {
                 return Err(RegionSetMapUpdatePointRejection::SourceChanged);
-            }
-            for (offset, word) in build.words.iter().copied().enumerate() {
-                write_relocated_direct_word(
-                    &mut draft,
-                    DirectSpace::Young,
-                    allocation_start + offset,
-                    word,
-                    faults,
-                )
-                .map_err(map_map_update_point_relocation_rejection)?;
-                draft
-                    .core_mut()
-                    .young
-                    .set_start(allocation_start + offset, build.starts[offset])
-                    .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
             }
             rewritten_roots[receipt.current_map_role] = build.root;
             draft
@@ -2321,8 +2357,10 @@ impl RegionSetOwner {
             .check(RelocationFaultPoint::BeforeAllocation)
             .map_err(map_map_update_point_relocation_rejection)?;
         let build = build_direct_hamt_point_change(
-            &source,
-            source.core,
+            map_allocation::MeasureHamtSink {
+                source: &source,
+                destination: source.core,
+            },
             &route,
             receipt.hash,
             new_pair_count,
@@ -2330,7 +2368,7 @@ impl RegionSetOwner {
             change,
         )
         .map_err(map_map_update_point_relocation_rejection)?;
-        if build.words.len() != physical_words || build.starts.len() != physical_words {
+        if build.word_count != physical_words {
             return Err(RegionSetMapUpdatePointRejection::SourceChanged);
         }
         let binary_vheap_words = match baseline {
@@ -2352,17 +2390,14 @@ impl RegionSetOwner {
         faults
             .check(RelocationFaultPoint::BeforeSwap)
             .map_err(map_map_update_point_relocation_rejection)?;
-        Ok(PreparedRegionSetMapUpdatePoint::FlatAppend {
-            tail: PreparedTermBuildTail {
-                placement: HeapObjectPlacement::Heap,
-                publication: source.marker().pin_receipt(),
-                descriptor,
-                young_end: end,
-                cold_end: descriptor.cold_len,
-                words: build.words,
-                starts: PreparedTermTailStarts::Owned(build.starts),
-                records: BuildVec::new_in(capture_allocator()),
-            },
+        Ok(PreparedRegionSetMapUpdatePoint::HamtAppend {
+            publication: source.marker().pin_receipt(),
+            descriptor,
+            route,
+            hash: receipt.hash,
+            new_pair_count,
+            change,
+            physical_words,
             result_word: build.root,
             result_root_ordinal: receipt.current_map_role,
             binary_vheap_words,

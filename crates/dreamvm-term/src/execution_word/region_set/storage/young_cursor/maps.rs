@@ -331,3 +331,68 @@ impl YoungCursor<'_> {
         Ok(word)
     }
 }
+
+impl map_allocation::DirectHamtPointSink for &mut YoungCursor<'_> {
+    fn with_source<R>(
+        &self,
+        read: impl FnOnce(&LiveB5Source<'_>, &RegionSetCore) -> Result<R, B5RelocationRejection>,
+    ) -> Result<R, B5RelocationRejection> {
+        let source = LiveB5Source::from_geometry(
+            self.owner,
+            &SegmentGeometry {
+                descriptor: self.core().descriptor,
+            },
+        )?;
+        read(&source, source.core)
+    }
+
+    fn pointer(&self, index: usize) -> Result<NonNull<ObjectStorageWord>, B5RelocationRejection> {
+        destination_direct_pointer(self.core(), DirectSpace::Young, index)
+            .map_err(B5RelocationRejection::Source)
+    }
+
+    fn write_word(
+        &mut self,
+        index: usize,
+        word: ObjectStorageWord,
+        metadata: DirectStartMetadata,
+    ) -> Result<(), B5RelocationRejection> {
+        if index < self.initial.young_len || index >= self.core().descriptor.young_len {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+        self.core_mut().young.words[index] = word;
+        self.core_mut().young.set_start(index, metadata)?;
+        Ok(())
+    }
+}
+
+impl YoungCursor<'_> {
+    pub(in crate::execution_word::region_set::storage) fn build_hamt_point(
+        &mut self,
+        route: &map_allocation::DirectHamtPointRoute,
+        hash: MapKeyHash64,
+        new_pair_count: usize,
+        change: map_allocation::DirectHamtPointChange,
+        physical_words: usize,
+    ) -> Result<map_allocation::DirectHamtPointBuild, YoungAllocError> {
+        let start = self.core().descriptor.young_len;
+        self.reserve(physical_words, DirectStartShape::Boxed)?;
+        let build = map_allocation::build_direct_hamt_point_change(
+            &mut *self,
+            route,
+            hash,
+            new_pair_count,
+            start,
+            change,
+        )
+        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        if build.word_count != physical_words {
+            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant.into());
+        }
+        let semantic_words = usize::try_from(build.semantic_words)
+            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        self.account(semantic_words)?;
+        self.incomplete = false;
+        Ok(build)
+    }
+}

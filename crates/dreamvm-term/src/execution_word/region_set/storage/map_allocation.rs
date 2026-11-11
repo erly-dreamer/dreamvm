@@ -914,8 +914,7 @@ pub(super) enum DirectHamtPointChange {
 }
 
 pub(super) struct DirectHamtPointBuild {
-    pub(super) words: BuildVec<ObjectStorageWord>,
-    pub(super) starts: BuildVec<DirectStartMetadata>,
+    pub(super) word_count: usize,
     pub(super) root: ExecutionWord,
     pub(super) semantic_words: u64,
 }
@@ -1229,16 +1228,86 @@ pub(super) fn direct_hamt_point_change_words(
 /// Copy the selected Hamt path and create only the changed leaf, collision
 /// node, split route, and bitmap ancestors. Unchanged private subtrees remain
 /// source-qualified references, including links into immutable literal areas.
-pub(super) fn build_direct_hamt_point_change(
-    source: &LiveB5Source<'_>,
-    destination: &RegionSetCore,
+/// Storage for the same point-construction algorithm. Reads end before each
+/// write, so a cursor never aliases the original owner with its mutable tail.
+pub(super) trait DirectHamtPointSink {
+    fn with_source<R>(
+        &self,
+        read: impl FnOnce(&LiveB5Source<'_>, &RegionSetCore) -> Result<R, B5RelocationRejection>,
+    ) -> Result<R, B5RelocationRejection>;
+    fn pointer(&self, index: usize) -> Result<NonNull<ObjectStorageWord>, B5RelocationRejection>;
+    fn write_word(
+        &mut self,
+        index: usize,
+        word: ObjectStorageWord,
+        metadata: DirectStartMetadata,
+    ) -> Result<(), B5RelocationRejection>;
+}
+
+pub(super) struct MeasureHamtSink<'a, 'source> {
+    pub(super) source: &'a LiveB5Source<'source>,
+    pub(super) destination: &'a RegionSetCore,
+}
+
+impl DirectHamtPointSink for MeasureHamtSink<'_, '_> {
+    fn with_source<R>(
+        &self,
+        read: impl FnOnce(&LiveB5Source<'_>, &RegionSetCore) -> Result<R, B5RelocationRejection>,
+    ) -> Result<R, B5RelocationRejection> {
+        read(self.source, self.destination)
+    }
+    fn pointer(&self, index: usize) -> Result<NonNull<ObjectStorageWord>, B5RelocationRejection> {
+        destination_direct_pointer(self.destination, DirectSpace::Young, index)
+            .map_err(B5RelocationRejection::Source)
+    }
+    fn write_word(
+        &mut self,
+        _: usize,
+        _: ObjectStorageWord,
+        _: DirectStartMetadata,
+    ) -> Result<(), B5RelocationRejection> {
+        Ok(())
+    }
+}
+
+pub(super) struct DraftHamtSink<'a, 'source> {
+    pub(super) source: &'a LiveB5Source<'source>,
+    pub(super) draft: &'a mut B5Draft,
+    pub(super) faults: &'a RelocationFaultSelector,
+}
+
+impl DirectHamtPointSink for DraftHamtSink<'_, '_> {
+    fn with_source<R>(
+        &self,
+        read: impl FnOnce(&LiveB5Source<'_>, &RegionSetCore) -> Result<R, B5RelocationRejection>,
+    ) -> Result<R, B5RelocationRejection> {
+        read(self.source, self.draft.core())
+    }
+    fn pointer(&self, index: usize) -> Result<NonNull<ObjectStorageWord>, B5RelocationRejection> {
+        destination_direct_pointer(self.draft.core(), DirectSpace::Young, index)
+            .map_err(B5RelocationRejection::Source)
+    }
+    fn write_word(
+        &mut self,
+        index: usize,
+        word: ObjectStorageWord,
+        metadata: DirectStartMetadata,
+    ) -> Result<(), B5RelocationRejection> {
+        write_relocated_direct_word(self.draft, DirectSpace::Young, index, word, self.faults)?;
+        self.draft.core_mut().young.set_start(index, metadata)?;
+        Ok(())
+    }
+}
+
+pub(super) fn build_direct_hamt_point_change<S: DirectHamtPointSink>(
+    sink: S,
     route: &DirectHamtPointRoute,
     hash: MapKeyHash64,
     new_pair_count: usize,
     allocation_start: usize,
     change: DirectHamtPointChange,
 ) -> Result<DirectHamtPointBuild, B5RelocationRejection> {
-    let mut builder = DirectHamtPointBuilder::new(destination, allocation_start);
+    let mut builder = DirectHamtPointBuilder::new(sink, allocation_start);
     if new_pair_count == 0 {
         let root = builder.append_empty_flat_map()?;
         return builder.finish(root);
@@ -1256,22 +1325,15 @@ pub(super) fn build_direct_hamt_point_change(
                 DirectHamtPointTerminal::Collision { node, entry_count }
                     if candidate < entry_count =>
                 {
-                    let mut children = BuildVec::new_in(capture_allocator());
-                    children
-                        .try_reserve_exact(entry_count)
-                        .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-                    for index in 0..entry_count {
-                        children.push(if index == candidate {
-                            replacement_leaf
-                        } else {
-                            direct_hamt_node_word(
-                                source,
-                                destination,
-                                direct_hamt_child(source, node, index)?,
-                            )?
-                        });
-                    }
-                    Some(builder.append_collision(&children)?)
+                    Some(
+                        builder.append_collision_with(entry_count, |builder, index| {
+                            if index == candidate {
+                                Ok(replacement_leaf)
+                            } else {
+                                builder.child_word(node, index)
+                            }
+                        })?,
+                    )
                 }
                 _ => return Err(B5RelocationRejection::CandidateReachabilityMismatch),
             }
@@ -1289,26 +1351,16 @@ pub(super) fn build_direct_hamt_point_change(
                 }
                 if entry_count == 2 {
                     let survivor = if candidate == 0 { 1 } else { 0 };
-                    Some(direct_hamt_node_word(
-                        source,
-                        destination,
-                        direct_hamt_child(source, node, survivor)?,
-                    )?)
+                    Some(builder.child_word(node, survivor)?)
                 } else {
-                    let mut children = BuildVec::new_in(capture_allocator());
-                    children
-                        .try_reserve_exact(entry_count - 1)
-                        .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-                    for index in 0..entry_count {
-                        if index != candidate {
-                            children.push(direct_hamt_node_word(
-                                source,
-                                destination,
-                                direct_hamt_child(source, node, index)?,
-                            )?);
-                        }
-                    }
-                    Some(builder.append_collision(&children)?)
+                    Some(
+                        builder.append_collision_with(entry_count - 1, |builder, index| {
+                            builder.child_word(
+                                node,
+                                if index >= candidate { index + 1 } else { index },
+                            )
+                        })?,
+                    )
                 }
             }
             _ => return Err(B5RelocationRejection::CandidateReachabilityMismatch),
@@ -1328,8 +1380,8 @@ pub(super) fn build_direct_hamt_point_change(
                 let DirectHamtPointTerminal::Leaf(existing_leaf) = route.terminal else {
                     return Err(B5RelocationRejection::CandidateReachabilityMismatch);
                 };
-                direct_hamt_leaf_pair(source, existing_leaf)?;
-                let existing_leaf_word = direct_hamt_node_word(source, destination, existing_leaf)?;
+                builder.validate_leaf(existing_leaf)?;
+                let existing_leaf_word = builder.node_word(existing_leaf)?;
                 let new_leaf_word = builder.append_leaf(key, value)?;
                 Some(builder.append_split_leaf(
                     existing_leaf_word,
@@ -1349,20 +1401,15 @@ pub(super) fn build_direct_hamt_point_change(
                 let DirectHamtPointTerminal::Leaf(existing_leaf) = route.terminal else {
                     return Err(B5RelocationRejection::CandidateReachabilityMismatch);
                 };
-                let mut children = BuildVec::new_in(capture_allocator());
-                children
-                    .try_reserve_exact(2)
-                    .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
                 let new_leaf = builder.append_leaf(key, value)?;
-                let existing_leaf = direct_hamt_node_word(source, destination, existing_leaf)?;
-                if insertion == 0 {
-                    children.push(new_leaf);
-                    children.push(existing_leaf);
+                let existing_leaf = builder.node_word(existing_leaf)?;
+                let children = if insertion == 0 {
+                    [new_leaf, existing_leaf]
                 } else {
-                    children.push(existing_leaf);
-                    children.push(new_leaf);
-                }
-                let mut subtree = builder.append_collision(&children)?;
+                    [existing_leaf, new_leaf]
+                };
+                let mut subtree =
+                    builder.append_collision_with(2, |_, index| Ok(children[index]))?;
                 if route.route_depth > 16 {
                     return Err(B5RelocationRejection::CandidateReachabilityMismatch);
                 }
@@ -1385,25 +1432,17 @@ pub(super) fn build_direct_hamt_point_change(
                 let output_count = entry_count
                     .checked_add(1)
                     .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-                let mut children = BuildVec::new_in(capture_allocator());
-                children
-                    .try_reserve_exact(output_count)
-                    .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
                 let new_leaf = builder.append_leaf(key, value)?;
-                for output_index in 0..output_count {
-                    if output_index == insertion {
-                        children.push(new_leaf);
-                    } else {
-                        let source_index = if output_index > insertion {
-                            output_index - 1
+                Some(
+                    builder.append_collision_with(output_count, |builder, index| {
+                        if index == insertion {
+                            Ok(new_leaf)
                         } else {
-                            output_index
-                        };
-                        let leaf = direct_hamt_child(source, node, source_index)?;
-                        children.push(direct_hamt_node_word(source, destination, leaf)?);
-                    }
-                }
-                Some(builder.append_collision(&children)?)
+                            builder
+                                .child_word(node, if index > insertion { index - 1 } else { index })
+                        }
+                    })?,
+                )
             }
         },
     };
@@ -1412,41 +1451,59 @@ pub(super) fn build_direct_hamt_point_change(
         let step = route
             .path_step(path_index)
             .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
-        replacement = builder.append_updated_parent(source, step, replacement, new_pair_count)?;
+        replacement = builder.append_updated_parent(step, replacement, new_pair_count)?;
     }
     let root = replacement.ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
     builder.finish(root)
 }
 
-struct DirectHamtPointBuilder<'a> {
-    destination: &'a RegionSetCore,
+struct DirectHamtPointBuilder<S> {
+    sink: S,
     allocation_start: usize,
-    words: BuildVec<ObjectStorageWord>,
-    starts: BuildVec<DirectStartMetadata>,
+    written_words: usize,
     semantic_words: u64,
 }
 
-impl<'a> DirectHamtPointBuilder<'a> {
-    fn new(destination: &'a RegionSetCore, allocation_start: usize) -> Self {
+impl<S: DirectHamtPointSink> DirectHamtPointBuilder<S> {
+    fn new(sink: S, allocation_start: usize) -> Self {
         Self {
-            destination,
+            sink,
             allocation_start,
-            words: BuildVec::new_in(capture_allocator()),
-            starts: BuildVec::new_in(capture_allocator()),
+            written_words: 0,
             semantic_words: 0,
         }
     }
 
     fn finish(self, root: ExecutionWord) -> Result<DirectHamtPointBuild, B5RelocationRejection> {
-        if self.words.len() != self.starts.len() {
-            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
-        }
         Ok(DirectHamtPointBuild {
-            words: self.words,
-            starts: self.starts,
+            word_count: self.written_words,
             root,
             semantic_words: self.semantic_words,
         })
+    }
+
+    fn node_word(&self, node: DirectHamtNodeRef) -> Result<ExecutionWord, B5RelocationRejection> {
+        self.sink
+            .with_source(|source, destination| direct_hamt_node_word(source, destination, node))
+    }
+
+    fn child_word(
+        &self,
+        node: DirectHamtNodeRef,
+        ordinal: usize,
+    ) -> Result<ExecutionWord, B5RelocationRejection> {
+        self.sink.with_source(|source, destination| {
+            direct_hamt_node_word(
+                source,
+                destination,
+                direct_hamt_child(source, node, ordinal)?,
+            )
+        })
+    }
+
+    fn validate_leaf(&self, node: DirectHamtNodeRef) -> Result<(), B5RelocationRejection> {
+        self.sink
+            .with_source(|source, _| direct_hamt_leaf_pair(source, node).map(|_| ()))
     }
 
     fn append_leaf(
@@ -1455,8 +1512,7 @@ impl<'a> DirectHamtPointBuilder<'a> {
         value: ExecutionWord,
     ) -> Result<ExecutionWord, B5RelocationRejection> {
         let start = self.next_start()?;
-        let pointer = destination_direct_pointer(self.destination, DirectSpace::Young, start)
-            .map_err(B5RelocationRejection::Source)?;
+        let pointer = self.sink.pointer(start)?;
         let root = ExecutionWord::direct(pointer, DirectKind::Cons)
             .map_err(|_| B5RelocationRejection::CandidateReachabilityMismatch)?;
         self.append_word(
@@ -1477,22 +1533,22 @@ impl<'a> DirectHamtPointBuilder<'a> {
         Ok(root)
     }
 
-    fn append_collision(
+    fn append_collision_with(
         &mut self,
-        children: &[ExecutionWord],
+        child_count: usize,
+        mut child: impl FnMut(&Self, usize) -> Result<ExecutionWord, B5RelocationRejection>,
     ) -> Result<ExecutionWord, B5RelocationRejection> {
-        if children.len() < 2 {
+        if child_count < 2 {
             return Err(B5RelocationRejection::CandidateReachabilityMismatch);
         }
         let start = self.next_start()?;
-        let pointer = destination_direct_pointer(self.destination, DirectSpace::Young, start)
-            .map_err(B5RelocationRejection::Source)?;
+        let pointer = self.sink.pointer(start)?;
         let root = ExecutionWord::direct(pointer, DirectKind::Boxed)
             .map_err(|_| B5RelocationRejection::CandidateReachabilityMismatch)?;
         self.append_word(
             ObjectStorageWord::header(
                 ObjectKind::Tuple,
-                u64::try_from(children.len())
+                u64::try_from(child_count)
                     .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
             )
             .map_err(|_| B5RelocationRejection::CandidateReachabilityMismatch)?,
@@ -1501,16 +1557,17 @@ impl<'a> DirectHamtPointBuilder<'a> {
                 HeapObjectPlacement::Heap,
             ),
         )?;
-        for child in children {
+        for index in 0..child_count {
+            let word = child(self, index)?;
             self.append_word(
-                ObjectStorageWord::execution(*child),
+                ObjectStorageWord::execution(word),
                 DirectStartMetadata::heap(DirectStartShape::Interior),
             )?;
         }
         self.semantic_words = self
             .semantic_words
             .checked_add(
-                u64::try_from(children.len() + 1)
+                u64::try_from(child_count + 1)
                     .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
             )
             .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
@@ -1560,8 +1617,7 @@ impl<'a> DirectHamtPointBuilder<'a> {
             return Err(B5RelocationRejection::CandidateReachabilityMismatch);
         }
         let start = self.next_start()?;
-        let pointer = destination_direct_pointer(self.destination, DirectSpace::Young, start)
-            .map_err(B5RelocationRejection::Source)?;
+        let pointer = self.sink.pointer(start)?;
         let root = ExecutionWord::direct(pointer, DirectKind::Boxed)
             .map_err(|_| B5RelocationRejection::CandidateReachabilityMismatch)?;
         self.append_word(
@@ -1602,7 +1658,6 @@ impl<'a> DirectHamtPointBuilder<'a> {
 
     fn append_updated_parent(
         &mut self,
-        source: &LiveB5Source<'_>,
         step: DirectHamtPathStep,
         replacement: Option<ExecutionWord>,
         map_size: usize,
@@ -1640,11 +1695,7 @@ impl<'a> DirectHamtPointBuilder<'a> {
                     source_ordinal += 1;
                 }
             } else if child_present {
-                *child = Some(direct_hamt_node_word(
-                    source,
-                    self.destination,
-                    direct_hamt_child(source, step.parent, source_ordinal)?,
-                )?);
+                *child = Some(self.child_word(step.parent, source_ordinal)?);
                 source_ordinal += 1;
             }
         }
@@ -1685,8 +1736,7 @@ impl<'a> DirectHamtPointBuilder<'a> {
             return Err(B5RelocationRejection::CandidateReachabilityMismatch);
         }
         let start = self.next_start()?;
-        let pointer = destination_direct_pointer(self.destination, DirectSpace::Young, start)
-            .map_err(B5RelocationRejection::Source)?;
+        let pointer = self.sink.pointer(start)?;
         let root = ExecutionWord::direct(pointer, DirectKind::Boxed)
             .map_err(|_| B5RelocationRejection::CandidateReachabilityMismatch)?;
         self.append_word(
@@ -1731,8 +1781,7 @@ impl<'a> DirectHamtPointBuilder<'a> {
 
     fn append_empty_flat_map(&mut self) -> Result<ExecutionWord, B5RelocationRejection> {
         let start = self.next_start()?;
-        let pointer = destination_direct_pointer(self.destination, DirectSpace::Young, start)
-            .map_err(B5RelocationRejection::Source)?;
+        let pointer = self.sink.pointer(start)?;
         let root = ExecutionWord::direct(pointer, DirectKind::Boxed)
             .map_err(|_| B5RelocationRejection::CandidateReachabilityMismatch)?;
         self.append_word(
@@ -1760,20 +1809,14 @@ impl<'a> DirectHamtPointBuilder<'a> {
         word: ObjectStorageWord,
         start: DirectStartMetadata,
     ) -> Result<(), B5RelocationRejection> {
-        self.words
-            .try_reserve(1)
-            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-        self.starts
-            .try_reserve(1)
-            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-        self.words.push(word);
-        self.starts.push(start);
+        self.sink.write_word(self.next_start()?, word, start)?;
+        self.written_words += 1;
         Ok(())
     }
 
     fn next_start(&self) -> Result<usize, B5RelocationRejection> {
         self.allocation_start
-            .checked_add(self.words.len())
+            .checked_add(self.written_words)
             .ok_or(B5RelocationRejection::TraversalBoundExceeded)
     }
 }
