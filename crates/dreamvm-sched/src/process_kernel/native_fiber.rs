@@ -779,7 +779,8 @@ pub(crate) fn build_native_selected_process_exit_reason<'roots, 'owner>(
                 PreparationFailure::TermDomain(_)
                 | PreparationFailure::Plan(_)
                 | PreparationFailure::Pins(_)
-                | PreparationFailure::RootScratchAllocationFailure,
+                | PreparationFailure::RootScratchAllocationFailure
+                | PreparationFailure::EncodeFenced,
             ) => {
                 return Err(ResumeFailure::new(ResumeFailureKind::Build, false));
             }
