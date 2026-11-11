@@ -5,7 +5,10 @@
 %% `TERM_TO_BINARY_LOOP_FACTOR` = 32 for encoding), and bumps the process by the
 %% units spent. The probe runs in a process whose heap is large enough that
 %% no collection happens inside it, because OTP also bills collections to the
-%% reduction count and those are not part of the codec's rate. The binary
+%% reduction count and those are not part of the codec's rate. Explicit
+%% collections outside each bracket materialize physical heap capacity;
+%% min_heap_size alone can remain only a logical floor in a lazy heap.
+%% The binary
 %% virtual heap is sized the same way: the encoded binaries are reference
 %% counted, and their accumulated size would otherwise trigger a collection.
 -module(etf_reductions_corpus).
@@ -37,8 +40,10 @@ run() ->
     lists:foreach(
       fun({Name, Term}) ->
               Bin = term_to_binary(Term),
+              erlang:garbage_collect(),
               Encode = (reds(fun() -> rep(Reps, fun() -> term_to_binary(Term) end) end)
                         - Control) div Reps,
+              erlang:garbage_collect(),
               Decode = (reds(fun() -> rep(Reps, fun() -> binary_to_term(Bin) end) end)
                         - Control) div Reps,
               io:format("ETFRED ~w t2b=~w b2t=~w~n", [Name, Encode, Decode])
