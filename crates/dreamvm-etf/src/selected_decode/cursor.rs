@@ -38,22 +38,7 @@ pub enum B2tBuildFailure {
 enum ParsedEvent<'a> {
     Build(YoungBuildEvent<'a>),
     Atom(super::wire::WireAtomName<'a>),
-    SyntheticAtom(&'static str),
     Identity(super::wire::WireIdentityFields<super::wire::WireAtomName<'a>>),
-    LocalFun(super::wire::WireNewFunFields<super::wire::WireAtomName<'a>>),
-    Export(super::wire::WireExportFields<super::wire::WireAtomName<'a>>),
-}
-
-struct RecordPrefix {
-    fields: usize,
-    exported: bool,
-    next: usize,
-}
-
-struct PendingLocal {
-    expected: u32,
-    body_start: usize,
-    term_end: usize,
 }
 
 struct Source<'a> {
@@ -62,11 +47,6 @@ struct Source<'a> {
     limits: DecodeLimits,
     unsupported: bool,
     work: usize,
-    record_prefix: Option<RecordPrefix>,
-    wire_pending: usize,
-    local: Option<PendingLocal>,
-    local_ext_seed: u32,
-    work_limit: usize,
 }
 
 fn malformed(error: erly_etf::DecodeError) -> SelectedEtfDecodeFailure {
@@ -74,12 +54,7 @@ fn malformed(error: erly_etf::DecodeError) -> SelectedEtfDecodeFailure {
 }
 
 impl<'a> Source<'a> {
-    fn new(
-        bytes: &'a [u8],
-        limits: DecodeLimits,
-        local_ext_seed: u32,
-        work_limit: usize,
-    ) -> Result<Self, SelectedEtfDecodeFailure> {
+    fn new(bytes: &'a [u8], limits: DecodeLimits) -> Result<Self, SelectedEtfDecodeFailure> {
         if bytes.first() != Some(&131) {
             return Err(malformed(erly_etf::DecodeError::Truncated));
         }
@@ -89,100 +64,10 @@ impl<'a> Source<'a> {
             limits,
             unsupported: false,
             work: 0,
-            record_prefix: None,
-            wire_pending: 1,
-            local: None,
-            local_ext_seed,
-            work_limit,
         })
     }
 
-    fn finish_local(&mut self) -> Result<(), SelectedEtfDecodeFailure> {
-        let Some(local) = &self.local else {
-            return Ok(());
-        };
-        if self.wire_pending != local.term_end || self.record_prefix.is_some() {
-            return Ok(());
-        }
-        let bytes = &self.bytes[local.body_start..self.read.pos];
-        let work = self
-            .work
-            .checked_add(bytes.len())
-            .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
-        // Bound the prospective hash walk before touching payload bytes.
-        // Combined admitted work fits the caller's conservative allowance,
-        // so this synchronous path cannot encounter a logical hash trap.
-        if work > self.work_limit || self.read.pos > self.work_limit {
-            self.unsupported = true;
-            return Err(malformed(erly_etf::DecodeError::UnknownTag(
-                direct_tag::LOCAL,
-            )));
-        }
-        let mut hash = crate::SelectedBlockHash::new(self.local_ext_seed, bytes.len());
-        hash.push(bytes);
-        if hash.finish() != Some(local.expected) {
-            // Keep malformed LOCAL on the original logical-budget session,
-            // which owns its error settlement and possible unfinished hash.
-            self.unsupported = true;
-            return Err(SelectedEtfDecodeFailure::Badarg(
-                EtfError::LocalExtHashMismatch,
-            ));
-        }
-        self.work = work;
-        self.local = None;
-        Ok(())
-    }
-
     fn event(&mut self, depth: u32) -> Result<ParsedEvent<'a>, SelectedEtfDecodeFailure> {
-        let metadata = self.record_prefix.is_some();
-        let event = self.read_event(depth)?;
-        if !metadata {
-            let children = match &event {
-                ParsedEvent::Build(
-                    YoungBuildEvent::Tuple(n) | YoungBuildEvent::NativeRecord(n),
-                ) => *n,
-                ParsedEvent::Build(YoungBuildEvent::List(n)) => n
-                    .checked_add(1)
-                    .ok_or(SelectedEtfDecodeFailure::SystemLimit)?,
-                ParsedEvent::Build(YoungBuildEvent::Map(n)) => n
-                    .checked_mul(2)
-                    .ok_or(SelectedEtfDecodeFailure::SystemLimit)?,
-                ParsedEvent::LocalFun(fields) => fields.environment,
-                _ => 0,
-            };
-            self.wire_pending = self
-                .wire_pending
-                .checked_sub(1)
-                .and_then(|pending| pending.checked_add(children))
-                .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
-        }
-        self.finish_local()?;
-        Ok(event)
-    }
-
-    fn read_event(&mut self, depth: u32) -> Result<ParsedEvent<'a>, SelectedEtfDecodeFailure> {
-        if let Some(mut prefix) = self.record_prefix.take() {
-            // Metadata atoms cost one size-pass unit without adding wire
-            // nesting. The synthetic export flag is not a wire atom.
-            let event = match prefix.next {
-                0 => ParsedEvent::Build(YoungBuildEvent::NativeRecordDefinition(prefix.fields)),
-                3 => ParsedEvent::SyntheticAtom(if prefix.exported { "true" } else { "false" }),
-                _ => {
-                    let tag = self.read.read_u8(self.bytes)?;
-                    let name = self.read.read_atom_name_for_tag(self.bytes, tag)?;
-                    self.work = self
-                        .work
-                        .checked_add(1)
-                        .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
-                    ParsedEvent::Atom(name)
-                }
-            };
-            prefix.next += 1;
-            if prefix.next <= prefix.fields + 3 {
-                self.record_prefix = Some(prefix);
-            }
-            return Ok(event);
-        }
         if depth > self.limits.max_depth {
             return Err(SelectedEtfDecodeFailure::Badarg(
                 EtfError::DepthLimitExceeded {
@@ -246,25 +131,6 @@ impl<'a> Source<'a> {
                     .checked_add(count)
                     .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
                 YoungBuildEvent::Tuple(count)
-            }
-            direct_tag::RECORD => {
-                let fields = self.read.read_u32(self.bytes)? as usize;
-                fields
-                    .checked_add(3)
-                    .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
-                let exported = match self.read.read_u8(self.bytes)? {
-                    0 => false,
-                    1 => true,
-                    flags => {
-                        return Err(malformed(erly_etf::DecodeError::InvalidRecordFlags(flags)));
-                    }
-                };
-                self.record_prefix = Some(RecordPrefix {
-                    fields,
-                    exported,
-                    next: 0,
-                });
-                YoungBuildEvent::NativeRecord(fields)
             }
             direct_tag::MAP => YoungBuildEvent::Map(self.read.read_u32(self.bytes)? as usize),
             direct_tag::LIST => {
@@ -331,9 +197,7 @@ impl<'a> Source<'a> {
             | direct_tag::NEWER_REFERENCE
             | direct_tag::NEW_REFERENCE
             | direct_tag::REFERENCE => {
-                let fields =
-                    self.read
-                        .read_identity_fields(self.bytes, tag, self.local.is_some())?;
+                let fields = self.read.read_identity_fields(self.bytes, tag, false)?;
                 if fields.may_recover_magic() {
                     // The recipe retains a recovered payload across moving
                     // installation retry. A rejected direct transaction must
@@ -347,40 +211,11 @@ impl<'a> Source<'a> {
                     .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
                 return Ok(ParsedEvent::Identity(fields));
             }
-            direct_tag::NEW_FUN => {
-                let fields = self
-                    .read
-                    .read_new_fun_fields(self.bytes, self.local.is_some())?;
-                self.work = self
-                    .work
-                    .checked_add(5)
-                    .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
-                return Ok(ParsedEvent::LocalFun(fields));
-            }
-            direct_tag::EXPORT => {
-                let fields = self.read.read_export_fields(self.bytes)?;
-                self.work = self
-                    .work
-                    .checked_add(3)
-                    .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
-                return Ok(ParsedEvent::Export(fields));
-            }
-            direct_tag::LOCAL => {
-                let expected = self.read.read_u32(self.bytes)?;
-                self.local = Some(PendingLocal {
-                    expected,
-                    body_start: self.read.pos,
-                    term_end: self
-                        .wire_pending
-                        .checked_sub(1)
-                        .ok_or(SelectedEtfDecodeFailure::SystemLimit)?,
-                });
-                // A zero-length list prefix forwards its sole child unchanged.
-                // LOCAL itself has only a size-pass tag and adds wire depth.
-                self.work -= 1;
-                YoungBuildEvent::List(0)
-            }
-            direct_tag::COMPRESSED => {
+            direct_tag::RECORD
+            | direct_tag::NEW_FUN
+            | direct_tag::EXPORT
+            | direct_tag::LOCAL
+            | direct_tag::COMPRESSED => {
                 self.unsupported = true;
                 return Err(malformed(erly_etf::DecodeError::UnknownTag(tag)));
             }
@@ -399,7 +234,6 @@ struct CursorSource<'a, 'input> {
     source: Source<'input>,
     atom: &'a mut dyn FnMut(&str) -> Result<AtomIndex, SelectedEtfDecodeFailure>,
     identity_domain: &'a VmIdentityDomain,
-    export: &'a mut dyn FnMut(&AtomIndex, &AtomIndex, u32) -> Result<(), SelectedEtfDecodeFailure>,
     failure: Option<SelectedEtfDecodeFailure>,
 }
 
@@ -407,39 +241,11 @@ impl YoungBuildSource for CursorSource<'_, '_> {
     fn next(&mut self, depth: u32) -> Result<YoungBuildEvent<'_>, YoungAllocError> {
         let event = match self.source.event(depth) {
             Ok(ParsedEvent::Build(event)) => Ok(event),
-            Ok(ParsedEvent::SyntheticAtom(name)) => (self.atom)(name).map(YoungBuildEvent::Atom),
             Ok(ParsedEvent::Identity(fields)) => fields
                 .map_node(|name| {
                     name.with_utf8(|name| (self.atom)(name).map(|atom| atom.atom().clone()))?
                 })
                 .and_then(|fields| fields.classify(self.identity_domain)),
-            Ok(ParsedEvent::LocalFun(fields)) => fields
-                .map_atoms(|name| name.with_utf8(&mut *self.atom)?)
-                .and_then(|fields| {
-                    fields
-                        .creator
-                        .map_node(|atom| Ok(atom.atom().clone()))?
-                        .classify(self.identity_domain)?;
-                    Ok(YoungBuildEvent::LocalFun {
-                        module: fields.module,
-                        arity: fields.arity,
-                        index: fields.index,
-                        old_index: fields.old_index,
-                        old_uniq: fields.old_uniq,
-                        new_uniq: fields.new_uniq,
-                        environment: fields.environment,
-                    })
-                }),
-            Ok(ParsedEvent::Export(fields)) => fields
-                .map_atoms(|name| name.with_utf8(&mut *self.atom)?)
-                .and_then(|fields| {
-                    (self.export)(&fields.module, &fields.function, fields.arity)?;
-                    Ok(YoungBuildEvent::ExternalFun {
-                        module: fields.module,
-                        function: fields.function,
-                        arity: fields.arity,
-                    })
-                }),
             Ok(ParsedEvent::Atom(name)) => name
                 .with_utf8(|name| (self.atom)(name))
                 .and_then(|result| result)
@@ -466,27 +272,25 @@ impl YoungBuildSource for CursorSource<'_, '_> {
 }
 
 /// Validate and size a supported uncompressed byte prefix without a term plan.
-/// The callbacks perform noncreating destination atom and export checks.
-/// `local_ext_seed` is read from the receiving VM's identity domain.
+/// The callback performs noncreating destination atom checks. Control tags
+/// retain their existing bounded continuation before any destination effect.
 /// The slice limit independently bounds logical decoder units and input-prefix
 /// bytes inspected. Neither physical limit adds an OTP fee. Unsupported typed
 /// events or either exhausted bound return `None` before mutation.
 /// # Errors
-/// Rejects malformed input, configured limits or atom/export admission.
+/// Rejects malformed supported input, configured limits or atom admission.
 #[doc(hidden)]
 pub fn b2t_measure_uncompressed(
-    local_ext_seed: u32,
     bytes: &[u8],
     used: bool,
     limits: DecodeLimits,
     slice_limit: usize,
     atom: &mut dyn FnMut(&str) -> Result<(), SelectedEtfDecodeFailure>,
-    export: &mut dyn FnMut(&str, &str, u32) -> Result<(), SelectedEtfDecodeFailure>,
 ) -> Result<Option<B2tMeasure>, SelectedEtfDecodeFailure> {
     if slice_limit == 0 {
         return Ok(None);
     }
-    let mut source = Source::new(bytes, limits, local_ext_seed, slice_limit)?;
+    let mut source = Source::new(bytes, limits)?;
     let mut pending = SmallVec::<[(usize, u32); 16]>::new();
     pending.push((1, 0));
     let mut direct_words = usize::from(used) * 3;
@@ -513,26 +317,6 @@ pub fn b2t_measure_uncompressed(
             return Ok(None);
         }
         let layout = match event {
-            ParsedEvent::SyntheticAtom(_) => dreamvm_term::YoungBuildLayout::default(),
-            ParsedEvent::LocalFun(fields) => {
-                fields.module.with_utf8(&mut *atom)??;
-                if let Some(node) = fields.creator.node {
-                    node.with_utf8(&mut *atom)??;
-                }
-                dreamvm_term::YoungBuildLayout::local_fun(fields.environment)
-                    .map_err(|_| SelectedEtfDecodeFailure::SystemLimit)?
-            }
-            ParsedEvent::Export(fields) => {
-                fields.with_names(|module, function| {
-                    atom(module)?;
-                    atom(function)?;
-                    export(module, function, fields.arity)
-                })??;
-                dreamvm_term::YoungBuildLayout {
-                    cold_slots: 1,
-                    ..dreamvm_term::YoungBuildLayout::default()
-                }
-            }
             ParsedEvent::Identity(fields) => {
                 if let Some(node) = fields.node {
                     node.with_utf8(&mut *atom)??;
@@ -593,19 +377,11 @@ pub fn b2t_build_in_young_cursor(
     bytes: &[u8],
     measure: &B2tMeasure,
     atom: &mut dyn FnMut(&str) -> Result<AtomIndex, SelectedEtfDecodeFailure>,
-    export: &mut dyn FnMut(&AtomIndex, &AtomIndex, u32) -> Result<(), SelectedEtfDecodeFailure>,
 ) -> Result<ExecutionWord, B2tBuildFailure> {
     let mut source = CursorSource {
-        source: Source::new(
-            bytes,
-            measure.limits,
-            identity_domain.local_ext_seed(),
-            measure.work_charged.max(measure.bytes_used),
-        )
-        .map_err(B2tBuildFailure::Decode)?,
+        source: Source::new(bytes, measure.limits).map_err(B2tBuildFailure::Decode)?,
         atom,
         identity_domain,
-        export,
         failure: None,
     };
     let root = match cursor.build_from_source(&mut source) {
@@ -649,155 +425,29 @@ mod tests {
     }
 
     #[test]
-    fn borrowed_local_wrappers_use_latest_hash_and_exact_prefix() {
-        let domain = VmIdentityDomain::new();
-        let runtime = VmIdentityRuntimeOwner::new(domain.clone());
-        let (_domain_owner, lease) = runtime.claim_term_domain_owner().unwrap();
-        let mut heap = ProcessHeap::with_capacity_in_term_domain(&lease, 256).unwrap();
-        let wrap = |body: &[u8]| {
-            let mut hash = crate::SelectedBlockHash::new(domain.local_ext_seed(), body.len());
-            hash.push(body);
-            [
-                vec![131, direct_tag::LOCAL],
-                hash.finish().unwrap().to_be_bytes().to_vec(),
-                body.to_vec(),
-            ]
-            .concat()
-        };
-        let nil = wrap(&[direct_tag::NIL]);
-        let nested = [vec![131, direct_tag::LOCAL, 0, 0, 0, 0], nil[1..].to_vec()].concat();
-        let tuple = [vec![131, direct_tag::SMALL_TUPLE, 1], nil[1..].to_vec()].concat();
-        let record =
-            erly_etf::encode_with_prefix(&erly_etf::Term::native_record(erly_etf::NativeRecord {
-                module: erly_symbols::Atom::known("fixture"),
-                name: erly_symbols::Atom::known("empty"),
-                is_exported: true,
-                fields: Vec::new(),
-            }));
-        let local_record = wrap(&record[1..]);
-        for (mut bytes, expected_work) in [
-            (nil, 4),
-            (nested, 5),
-            (tuple, 7),
-            (local_record, 5 + record.len() - 1),
+    fn control_tags_decline_before_destination_admission() {
+        // The original continuation owns control bodies, including truncated
+        // headers and VM-bound hashes. A supported enclosing tuple cannot
+        // admit any destination atom before handing that source back.
+        for tag in [
+            direct_tag::RECORD,
+            direct_tag::NEW_FUN,
+            direct_tag::EXPORT,
+            direct_tag::LOCAL,
         ] {
-            let width = bytes.len();
-            bytes.extend_from_slice(&[42, 99]);
-            let measure = b2t_measure_uncompressed(
-                domain.local_ext_seed(),
-                &bytes,
-                false,
-                DecodeLimits::default(),
-                usize::MAX,
-                &mut check_atom,
-                &mut |_, _, _| Ok(()),
-            )
-            .unwrap()
-            .expect("bounded LOCAL should use the borrowed cursor");
-            assert_eq!(measure.bytes_used, width);
-            assert_eq!(measure.work_charged, expected_work);
-            heap.with_term_scope(|mut scope| {
-                scope
-                    .collect_with_region_root_inventory_and_min_heap_size(
-                        &lease,
-                        dreamvm_term::RegionSetCollectionKind::Full,
-                        256,
-                        |_| {
-                            Ok::<_, core::convert::Infallible>((
-                                dreamvm_gc::Rootset::with_capacity(0),
-                                dreamvm_gc::ProcessRegionPostCollection::none(),
-                            ))
-                        },
-                    )
-                    .unwrap();
-                let built = scope
-                    .with_young_built_term(measure.cold_slots, |cursor| {
-                        b2t_build_in_young_cursor(
-                            cursor,
-                            &domain,
-                            &bytes,
-                            &measure,
-                            &mut atom,
-                            &mut |_, _, _| Ok(()),
-                        )
-                        .map_err(|error| match error {
-                            B2tBuildFailure::Young(error) => error,
-                            B2tBuildFailure::Decode(error) => {
-                                panic!("measured LOCAL failed: {error:?}")
-                            }
-                        })
-                    })
-                    .unwrap()
-                    .unwrap();
-                drop(built);
-            });
+            let bytes = [131, direct_tag::SMALL_TUPLE, 1, tag];
+            assert!(
+                b2t_measure_uncompressed(
+                    &bytes,
+                    false,
+                    DecodeLimits::default(),
+                    usize::MAX,
+                    &mut |_| panic!("control refusal precedes atom admission"),
+                )
+                .unwrap()
+                .is_none()
+            );
         }
-        let mut corrupt = wrap(&[direct_tag::NIL]);
-        corrupt[2] ^= 1;
-        assert!(
-            b2t_measure_uncompressed(
-                domain.local_ext_seed(),
-                &corrupt,
-                false,
-                DecodeLimits::default(),
-                usize::MAX,
-                &mut check_atom,
-                &mut |_, _, _| Ok(())
-            )
-            .unwrap()
-            .is_none(),
-            "corrupt LOCAL retains original error settlement"
-        );
-        let mut binary = vec![direct_tag::BINARY, 0, 0, 1, 0];
-        binary.extend_from_slice(&[7; 256]);
-        assert!(
-            b2t_measure_uncompressed(
-                domain.local_ext_seed(),
-                &wrap(&binary),
-                false,
-                DecodeLimits::default(),
-                64,
-                &mut check_atom,
-                &mut |_, _, _| Ok(())
-            )
-            .unwrap()
-            .is_none(),
-            "prospective LOCAL hashing is bounded before its payload walk"
-        );
-    }
-
-    #[test]
-    fn native_record_definition_metadata_has_no_wire_depth_or_safe_boolean_check() {
-        let value = erly_etf::Term::native_record(erly_etf::NativeRecord {
-            module: erly_symbols::Atom::known("fixture"),
-            name: erly_symbols::Atom::known("empty"),
-            is_exported: true,
-            fields: Vec::new(),
-        });
-        let bytes = erly_etf::encode_with_prefix(&value);
-        let mut names = Vec::new();
-        let measured = b2t_measure_uncompressed(
-            0,
-            &bytes,
-            false,
-            DecodeLimits {
-                max_depth: 0,
-                ..DecodeLimits::default()
-            },
-            usize::MAX,
-            &mut |name| {
-                assert_ne!(name, "true", "the flag is not a safe wire-atom effect");
-                names.push(name.to_owned());
-                Ok(())
-            },
-            &mut |_, _, _| Ok(()),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(names, ["fixture", "empty"]);
-        assert_eq!(measured.bytes_used, bytes.len());
-        assert_eq!(measured.physical_words, 8);
-        assert_eq!(measured.cold_slots, 1);
     }
 
     #[test]
@@ -811,13 +461,11 @@ mod tests {
         }
         assert!(
             b2t_measure_uncompressed(
-                0,
                 &bytes,
                 false,
                 DecodeLimits::default(),
                 64 * 1024,
                 &mut |_| unreachable!(),
-                &mut |_, _, _| Ok(())
             )
             .unwrap()
             .is_none()
@@ -830,39 +478,33 @@ mod tests {
         bytes.extend_from_slice(&85_316_u32.to_be_bytes());
         bytes.resize(bytes.len() + 85_316, 7);
         let measure = b2t_measure_uncompressed(
-            0,
             &bytes,
             false,
             DecodeLimits::default(),
             128 * 4000,
             &mut |_| unreachable!(),
-            &mut |_, _, _| Ok(()),
         )
         .unwrap()
         .unwrap();
         assert_eq!(measure.bytes_used, bytes.len());
         assert!(
             b2t_measure_uncompressed(
-                0,
                 &bytes,
                 false,
                 DecodeLimits::default(),
                 measure.bytes_used - 1,
                 &mut |_| unreachable!(),
-                &mut |_, _, _| Ok(())
             )
             .unwrap()
             .is_none()
         );
         assert!(
             b2t_measure_uncompressed(
-                0,
                 &bytes,
                 false,
                 DecodeLimits::default(),
                 measure.bytes_used,
                 &mut |_| unreachable!(),
-                &mut |_, _, _| Ok(())
             )
             .unwrap()
             .is_some()
@@ -870,13 +512,11 @@ mod tests {
         // The later atom is left for the ordinary continuation after work refusal.
         assert!(
             b2t_measure_uncompressed(
-                0,
                 &[131, 104, 2, 97, 1, 119, 1, b'a'],
                 false,
                 DecodeLimits::default(),
                 4,
                 &mut |_| panic!("work stopped before this effect"),
-                &mut |_, _, _| Ok(())
             )
             .unwrap()
             .is_none()
@@ -890,7 +530,6 @@ mod tests {
         for bytes in [&utf8[..], &latin1[..]] {
             let mut checks = 0;
             let measure = b2t_measure_uncompressed(
-                0,
                 bytes,
                 false,
                 DecodeLimits::default(),
@@ -900,7 +539,6 @@ mod tests {
                     checks += 1;
                     Ok(())
                 },
-                &mut |_, _, _| Ok(()),
             )
             .unwrap()
             .unwrap();
@@ -915,13 +553,11 @@ mod tests {
         }
         assert!(
             b2t_measure_uncompressed(
-                0,
                 &long,
                 false,
                 DecodeLimits::default(),
                 usize::MAX,
                 &mut check_atom,
-                &mut |_, _, _| Ok(())
             )
             .unwrap()
             .is_some()
@@ -930,25 +566,21 @@ mod tests {
         long.extend_from_slice(&[0xc3, 0xa9]);
         assert!(
             b2t_measure_uncompressed(
-                0,
                 &long,
                 false,
                 DecodeLimits::default(),
                 usize::MAX,
                 &mut check_atom,
-                &mut |_, _, _| Ok(())
             )
             .is_err()
         );
         assert!(
             b2t_measure_uncompressed(
-                0,
                 &[131, 119, 1, 0xff],
                 false,
                 DecodeLimits::default(),
                 usize::MAX,
                 &mut |_| { panic!("malformed UTF-8 rejects before destination atom checks") },
-                &mut |_, _, _| Ok(())
             )
             .is_err()
         );
@@ -961,17 +593,9 @@ mod tests {
             131, 104, 3, 108, 0, 0, 0, 0, 97, 9, 104, 0, 109, 0, 0, 0, 0, 42,
         ];
         let limits = DecodeLimits::default();
-        let measure = b2t_measure_uncompressed(
-            0,
-            &bytes,
-            true,
-            limits,
-            usize::MAX,
-            &mut check_atom,
-            &mut |_, _, _| Ok(()),
-        )
-        .unwrap()
-        .unwrap();
+        let measure = b2t_measure_uncompressed(&bytes, true, limits, usize::MAX, &mut check_atom)
+            .unwrap()
+            .unwrap();
         assert_eq!(measure.bytes_used, bytes.len() - 1);
         assert_eq!(measure.direct_words, 10);
         assert_eq!(measure.cold_slots, 0);
@@ -1002,7 +626,6 @@ mod tests {
                         &bytes,
                         &measure,
                         &mut atom,
-                        &mut |_, _, _| Ok(()),
                     )
                     .unwrap();
                     let width = cursor.tuple_field(root, 1)?.unwrap();
@@ -1045,17 +668,9 @@ mod tests {
         }
         bytes.push(106);
         let limits = DecodeLimits::default();
-        let measure = b2t_measure_uncompressed(
-            0,
-            &bytes,
-            false,
-            limits,
-            usize::MAX,
-            &mut check_atom,
-            &mut |_, _, _| Ok(()),
-        )
-        .unwrap()
-        .unwrap();
+        let measure = b2t_measure_uncompressed(&bytes, false, limits, usize::MAX, &mut check_atom)
+            .unwrap()
+            .unwrap();
         assert_eq!(measure.direct_words, 2048);
         let identity_domain = VmIdentityDomain::new();
         let runtime = VmIdentityRuntimeOwner::new(identity_domain.clone());
@@ -1084,7 +699,6 @@ mod tests {
                         &bytes,
                         &measure,
                         &mut atom,
-                        &mut |_, _, _| Ok(()),
                     )
                     .unwrap();
                     for _ in 0..1024 {
@@ -1098,7 +712,6 @@ mod tests {
         });
         assert!(
             b2t_measure_uncompressed(
-                0,
                 &bytes,
                 false,
                 DecodeLimits {
@@ -1107,7 +720,6 @@ mod tests {
                 },
                 usize::MAX,
                 &mut check_atom,
-                &mut |_, _, _| Ok(())
             )
             .is_err()
         );
@@ -1209,17 +821,10 @@ mod scalar_tests {
             let bytes = erly_etf::encode_with_prefix(&wire);
             let actual_words = value.layout().unwrap().physical_words;
             let limits = DecodeLimits::default();
-            let measure = b2t_measure_uncompressed(
-                0,
-                &bytes,
-                false,
-                limits,
-                usize::MAX,
-                &mut |_| Ok(()),
-                &mut |_, _, _| Ok(()),
-            )
-            .unwrap()
-            .unwrap();
+            let measure =
+                b2t_measure_uncompressed(&bytes, false, limits, usize::MAX, &mut |_| Ok(()))
+                    .unwrap()
+                    .unwrap();
             assert_eq!(measure.direct_words, 0);
             assert_eq!(measure.cold_slots, 1);
             assert_eq!(measure.work_charged, 3);
@@ -1234,7 +839,6 @@ mod scalar_tests {
                             &bytes,
                             &measure,
                             &mut |name| Ok(dreamvm_term::atom_registry::intern(name)),
-                            &mut |_, _, _| Ok(()),
                         )
                         .unwrap();
                         cursor.with_term_ref(root, |term| match &value {
@@ -1275,218 +879,17 @@ mod scalar_tests {
     }
 
     #[test]
-    fn borrowed_local_fun_uses_owning_creator_and_final_capture_stock() {
-        for environment in [0, 1, 65, 255] {
-            let value = erly_etf::Term::new_fun(erly_etf::NewFun {
-                size: 0,
-                arity: 2,
-                uniq: [3; 16],
-                index: 7,
-                module: erly_symbols::Atom::known("cursor_fun_fixture"),
-                old_index: -5,
-                old_uniq: -7,
-                pid: erly_symbols::Pid::new(erly_symbols::Atom::known("creator@remote"), 19, 2, 7),
-                free_vars: (0..environment)
-                    .map(|value| erly_etf::Term::SmallInteger(value as u8))
-                    .collect(),
-            });
-            let mut bytes = erly_etf::encode_with_prefix(&value);
-            bytes[2..6].copy_from_slice(&u32::MAX.to_be_bytes());
-            let limits = DecodeLimits {
-                max_depth: usize::from(environment != 0) as u32,
-                ..DecodeLimits::default()
-            };
-            let mut names = Vec::new();
-            let measure = b2t_measure_uncompressed(
-                0,
-                &bytes,
-                false,
-                limits,
-                usize::MAX,
-                &mut |name| {
-                    names.push(name.to_owned());
-                    Ok(())
-                },
-                &mut |_, _, _| Ok(()),
-            )
-            .unwrap()
-            .unwrap();
-            assert_eq!(names, ["cursor_fun_fixture", "creator@remote"]);
-            assert_eq!(measure.direct_words, 0);
-            assert_eq!(measure.cold_slots, 1);
-            assert_eq!(measure.physical_words, 2 + environment);
-            assert_eq!(measure.work_charged, 7 + 2 * environment);
-            let identity_domain = VmIdentityDomain::new();
-            let runtime = VmIdentityRuntimeOwner::new(identity_domain.clone());
-            let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
-            let mut heap = heap_with_min(&lease, measure.physical_words.max(64));
-            heap.with_term_scope(|mut scope| {
-                let built = scope
-                    .with_young_built_term(measure.cold_slots, |cursor| {
-                        let word = b2t_build_in_young_cursor(
-                            cursor,
-                            &identity_domain,
-                            &bytes,
-                            &measure,
-                            &mut |name| Ok(dreamvm_term::atom_registry::intern(name)),
-                            &mut |_, _, _| Ok(()),
-                        )
-                        .unwrap();
-                        let fun = cursor
-                            .with_term_ref(word, |term| term.fun_metadata())?
-                            .unwrap()
-                            .unwrap();
-                        assert_eq!(fun.module().atom().as_str(), "cursor_fun_fixture");
-                        assert_eq!(
-                            fun.creator().unwrap().local_parts(&identity_domain),
-                            Some((0, 0))
-                        );
-                        assert_eq!(fun.arity(), 2);
-                        assert_eq!(fun.index(), 7);
-                        assert_eq!(fun.old_index(), -5);
-                        assert_eq!(fun.old_uniq(), (-7_i32) as u32);
-                        assert_eq!(fun.new_uniq(), Some(&[3; 16]));
-                        assert_eq!(fun.environment_len(), environment);
-                        assert_eq!(
-                            cursor.allocation_report().physical_words,
-                            measure.physical_words
-                        );
-                        Ok(word)
-                    })
-                    .unwrap()
-                    .unwrap();
-                drop(built);
-            });
-        }
-    }
-
-    #[test]
-    fn borrowed_export_preserves_admission_order_global_identity_and_zero_stock() {
-        let bytes = erly_etf::encode_with_prefix(&erly_etf::Term::Export(erly_etf::Export {
-            module: erly_symbols::Atom::known("erlang"),
-            function: erly_symbols::Atom::known("length"),
-            arity: 1,
-        }));
-        let calls = std::cell::RefCell::new(Vec::new());
-        let measure = b2t_measure_uncompressed(
-            0,
-            &bytes,
-            false,
-            DecodeLimits::default(),
-            usize::MAX,
-            &mut |name| {
-                calls.borrow_mut().push(format!("atom:{name}"));
-                Ok(())
-            },
-            &mut |module, function, arity| {
-                calls
-                    .borrow_mut()
-                    .push(format!("export:{module}:{function}/{arity}"));
-                Ok(())
-            },
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            *calls.borrow(),
-            ["atom:erlang", "atom:length", "export:erlang:length/1"]
-        );
-        assert_eq!(measure.direct_words, 0);
-        assert_eq!(measure.cold_slots, 1);
-        assert_eq!(measure.physical_words, 0);
-        assert_eq!(measure.work_charged, 5);
-        let identity_domain = VmIdentityDomain::new();
-        let runtime = VmIdentityRuntimeOwner::new(identity_domain.clone());
-        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
-        let mut heap = heap(&lease);
-        heap.with_term_scope(|mut scope| {
-            let built = scope
-                .with_young_built_term(2, |cursor| {
-                    let mut roots = Vec::new();
-                    for _ in 0..2 {
-                        calls.borrow_mut().clear();
-                        let root = b2t_build_in_young_cursor(
-                            cursor,
-                            &identity_domain,
-                            &bytes,
-                            &measure,
-                            &mut |name| {
-                                calls.borrow_mut().push(format!("atom:{name}"));
-                                Ok(dreamvm_term::atom_registry::intern(name))
-                            },
-                            &mut |module, function, arity| {
-                                calls.borrow_mut().push(format!(
-                                    "export:{}:{}/{arity}",
-                                    module.atom().as_str(),
-                                    function.atom().as_str()
-                                ));
-                                Ok(())
-                            },
-                        )
-                        .unwrap();
-                        roots.push(root);
-                        assert_eq!(
-                            *calls.borrow(),
-                            ["atom:erlang", "atom:length", "export:erlang:length/1"]
-                        );
-                    }
-                    assert!(
-                        cursor
-                            .with_term_ref(roots[0], |left| {
-                                cursor
-                                    .with_term_ref(roots[1], |right| left.same_tagged_word(&right))
-                            })??
-                            .unwrap()
-                    );
-                    let fun = cursor
-                        .with_term_ref(roots[0], |term| term.fun_metadata())?
-                        .unwrap()
-                        .unwrap();
-                    assert_eq!(fun.kind(), dreamvm_term::FunKind::External);
-                    assert_eq!(fun.module().atom().as_str(), "erlang");
-                    assert_eq!(fun.function().atom().as_str(), "length");
-                    assert_eq!(fun.arity(), 1);
-                    assert_eq!(fun.environment_len(), 0);
-                    assert!(fun.creator().is_none());
-                    assert_eq!(cursor.allocation_report().physical_words, 0);
-                    Ok(roots[0])
-                })
-                .unwrap()
-                .unwrap();
-            drop(built);
-        });
-        assert!(matches!(
-            b2t_measure_uncompressed(
-                0,
-                &bytes,
-                false,
-                DecodeLimits::default(),
-                usize::MAX,
-                &mut |_| Ok(()),
-                &mut |_, _, _| Err(SelectedEtfDecodeFailure::Badarg(
-                    EtfError::UnsupportedTermShape {
-                        reason: "active export refused"
-                    }
-                ))
-            ),
-            Err(SelectedEtfDecodeFailure::Badarg(_))
-        ));
-    }
-
-    #[test]
     fn borrowed_magic_marker_keeps_recovery_with_the_recipe() {
         let domain = VmIdentityDomain::new();
         let reference = domain.mint_magic_ref([1, 1 << 17, 3]).unwrap();
         let bytes = erly_etf::encode_with_prefix(&erly_etf::Term::Reference(reference.to_erly()));
         assert!(
             b2t_measure_uncompressed(
-                0,
                 &bytes,
                 false,
                 DecodeLimits::default(),
                 usize::MAX,
                 &mut |_| panic!("direct refusal precedes atom admission"),
-                &mut |_, _, _| Ok(())
             )
             .unwrap()
             .is_none()
@@ -1502,17 +905,10 @@ mod scalar_tests {
                 bytes.extend_from_slice(&[97, 1, 97, 2]);
             }
             let limits = DecodeLimits::default();
-            let measure = b2t_measure_uncompressed(
-                0,
-                &bytes,
-                false,
-                limits,
-                usize::MAX,
-                &mut |_| Ok(()),
-                &mut |_, _, _| Ok(()),
-            )
-            .unwrap()
-            .unwrap();
+            let measure =
+                b2t_measure_uncompressed(&bytes, false, limits, usize::MAX, &mut |_| Ok(()))
+                    .unwrap()
+                    .unwrap();
             let identity_domain = VmIdentityDomain::new();
             let runtime = VmIdentityRuntimeOwner::new(identity_domain.clone());
             let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
@@ -1526,7 +922,6 @@ mod scalar_tests {
                             &bytes,
                             &measure,
                             &mut |_| unreachable!(),
-                            &mut |_, _, _| Ok(())
                         ),
                         Err(B2tBuildFailure::Decode(SelectedEtfDecodeFailure::Badarg(_)))
                     ));
@@ -1582,17 +977,10 @@ mod scalar_tests {
             let mut bytes = vec![131, 110, digits.len() as u8, u8::from(negative)];
             bytes.extend_from_slice(&digits);
             let limits = DecodeLimits::default();
-            let measure = b2t_measure_uncompressed(
-                0,
-                &bytes,
-                false,
-                limits,
-                usize::MAX,
-                &mut |_| Ok(()),
-                &mut |_, _, _| Ok(()),
-            )
-            .unwrap()
-            .unwrap();
+            let measure =
+                b2t_measure_uncompressed(&bytes, false, limits, usize::MAX, &mut |_| Ok(()))
+                    .unwrap()
+                    .unwrap();
             assert_eq!(measure.direct_words, 0);
             assert_eq!(measure.physical_words, words);
             assert_eq!(measure.cold_slots, usize::from(words != 0));
@@ -1609,7 +997,6 @@ mod scalar_tests {
                             &bytes,
                             &measure,
                             &mut |_| unreachable!(),
-                            &mut |_, _, _| Ok(()),
                         )
                         .unwrap();
                         let actual = cursor
@@ -1646,17 +1033,10 @@ mod scalar_tests {
             let mut expected = vec![0xff; len];
             *expected.last_mut().unwrap() &= u8::MAX << (8 - last_bits);
             let limits = DecodeLimits::default();
-            let measure = b2t_measure_uncompressed(
-                0,
-                &bytes,
-                false,
-                limits,
-                usize::MAX,
-                &mut |_| Ok(()),
-                &mut |_, _, _| Ok(()),
-            )
-            .unwrap()
-            .unwrap();
+            let measure =
+                b2t_measure_uncompressed(&bytes, false, limits, usize::MAX, &mut |_| Ok(()))
+                    .unwrap()
+                    .unwrap();
             assert_eq!(
                 measure.direct_words,
                 if len <= 64 { 3 + len.div_ceil(8) } else { 6 }
@@ -1678,7 +1058,6 @@ mod scalar_tests {
                             &bytes,
                             &measure,
                             &mut |_| unreachable!(),
-                            &mut |_, _, _| Ok(()),
                         )
                         .unwrap();
                         cursor.with_term_ref(root, |term| {
@@ -1699,13 +1078,11 @@ mod scalar_tests {
         }
         assert!(
             b2t_measure_uncompressed(
-                0,
                 &[131, 77, 0, 0, 0, 0, 0],
                 false,
                 DecodeLimits::default(),
                 usize::MAX,
                 &mut |_| Ok(()),
-                &mut |_, _, _| Ok(())
             )
             .is_err()
         );

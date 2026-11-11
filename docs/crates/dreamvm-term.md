@@ -91,19 +91,13 @@ Flat fields or private HAMT leaves before canonical ordering and routing.
 Inner routing depth is bounded by the hash width; nested keys finish through
 the iterative child writer first. Large-map layout initially counts leaves,
 with additional inner nodes admitted by the same transactional capacity
-check. Duplicate keys reject the complete unpublished result. Decoded native
-records fill their final definition, ordinal tuple and cold child array.
-Canonical hashing precedes in-place field/value sorting; permutation inversion
-preserves declaration ordinals without a separate name or value bank.
+check. Duplicate keys reject the complete unpublished result.
 Canonical identity events validate their Internal provenance against the
 cursor owner, then retain External node membership in that same VM before
 installing their final cold descriptor. Their stock follows the canonical
-identity's actual representation. Decoded local closures fill the final cold
-capture array under the same completion debt. Their metadata uses the owner's
-VM anchor and canonical local carrier layout; allocation refusal stays typed
-through final descriptor preparation. Global export events use the existing
-canonical MFA identity and zero-stock global carrier, with no captures or
-creator role.
+identity's actual representation. Wire-specific native record, closure, export
+and LOCAL metadata stays in the ETF continuation; sequential construction
+events expose only the supported value and collection primitives.
 Measured cold admission reserves the
 existing directory, Young enumeration and free-seat backing before the cursor
 opens, accounting for reusable vacancies separately from directory extent.

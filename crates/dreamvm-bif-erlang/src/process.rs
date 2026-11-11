@@ -3700,10 +3700,8 @@ fn selected_process_observation_raise<'call>(
 
 /// Check whether the active public BIF inventory contains an MFA.
 ///
-/// Used by `erlang:function_exported/3`, native fun validation and selected
-/// ETF admission. The active VM registry supplies capability visibility.
-#[doc(hidden)]
-pub fn is_builtin_atoms(
+/// Used by `erlang:function_exported/3` and native fun validation.
+pub(crate) fn is_builtin_atoms(
     module_atom: &erly_symbols::Atom,
     function_atom: &erly_symbols::Atom,
     arity: u32,

@@ -2384,13 +2384,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             .saturating_mul(128);
         let measured = {
             let table = self.resident.context.state.atom_table();
-            let lookup = self.resident.context.state.export_lookup();
             dreamvm_etf::b2t_measure_uncompressed(
-                self.resident
-                    .context
-                    .state
-                    .identity_domain()
-                    .local_ext_seed(),
                 input.as_bytes(),
                 options.used,
                 limits,
@@ -2404,36 +2398,6 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                         ));
                     }
                     Ok(())
-                },
-                &mut |module, function, arity| {
-                    if !options.safe {
-                        return Ok(());
-                    }
-                    let active = table
-                        .existing(module)
-                        .zip(table.existing(function))
-                        .is_some_and(|(module, function)| {
-                            dreamvm_bif_erlang::process::is_builtin_atoms(
-                                module.atom(),
-                                function.atom(),
-                                arity,
-                            ) || lookup.is_some_and(|lookup| {
-                                lookup.is_etf_export_entry_active(
-                                    module.atom(),
-                                    function.atom(),
-                                    arity,
-                                )
-                            })
-                        });
-                    if active {
-                        Ok(())
-                    } else {
-                        Err(DecodeFailure::Badarg(
-                            dreamvm_etf::EtfError::UnsupportedTermShape {
-                                reason: "safe export admission refused",
-                            },
-                        ))
-                    }
                 },
             )
         };
@@ -2466,7 +2430,6 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         let mut required = needed;
         let built = {
             let table = self.resident.context.state.atom_table();
-            let lookup = self.resident.context.state.export_lookup();
             self.heap_scope
                 .with_young_built_term(measure.cold_slots, |cursor| {
                     match dreamvm_etf::b2t_build_in_young_cursor(
@@ -2480,39 +2443,6 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                                     reason: "atom admission refused",
                                 })
                             })
-                        },
-                        &mut |module, function, arity| {
-                            // The ordinary BIF controller admits public builtins
-                            // independently of a loaded code-index entry.
-                            if dreamvm_bif_erlang::process::is_builtin_atoms(
-                                module.atom(),
-                                function.atom(),
-                                arity,
-                            ) {
-                                return Ok(());
-                            }
-                            if options.safe {
-                                if !lookup.is_some_and(|lookup| {
-                                    lookup.is_etf_export_entry_active(
-                                        module.atom(),
-                                        function.atom(),
-                                        arity,
-                                    )
-                                }) {
-                                    return Err(DecodeFailure::Badarg(
-                                        dreamvm_etf::EtfError::UnsupportedTermShape {
-                                            reason: "safe export admission refused",
-                                        },
-                                    ));
-                                }
-                            } else if let Some(lookup) = lookup {
-                                lookup.stage_etf_export_entries(&[(
-                                    module.atom().clone(),
-                                    function.atom().clone(),
-                                    arity,
-                                )]);
-                            }
-                            Ok(())
                         },
                     ) {
                         Ok(word) => Ok(word),

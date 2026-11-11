@@ -19,22 +19,6 @@ pub enum YoungBuildEvent<'bytes> {
     Port(crate::Port),
     /// Receiving-domain canonical ordinary reference.
     Reference(crate::Ref),
-    /// Canonical global export identity, admitted by the caller's registry.
-    ExternalFun {
-        module: crate::AtomIndex,
-        function: crate::AtomIndex,
-        arity: u32,
-    },
-    /// Decoded closure metadata, followed by its capture values.
-    LocalFun {
-        module: crate::AtomIndex,
-        arity: u8,
-        index: u32,
-        old_index: i32,
-        old_uniq: u32,
-        new_uniq: [u8; 16],
-        environment: usize,
-    },
     /// One qualified immediate or previously completed value.
     Word(ExecutionWord),
     /// One finite float.
@@ -52,10 +36,6 @@ pub enum YoungBuildEvent<'bytes> {
     String(&'bytes [u8]),
     /// Tuple fields follow in ascending ordinal order.
     Tuple(usize),
-    /// A fresh declaration-order definition, followed by its field values.
-    NativeRecord(usize),
-    /// Module, name, export atom and declaration-order field names follow.
-    NativeRecordDefinition(usize),
     /// Map keys and values follow in alternating wire order.
     Map(usize),
     /// List heads follow, then one tail, including for an empty prefix.
@@ -75,25 +55,6 @@ pub struct YoungBuildLayout {
     pub physical_words: usize,
     /// Following child events in source order.
     pub children: usize,
-}
-
-impl YoungBuildLayout {
-    /// Admit a decoded local closure and its final capture array.
-    /// # Errors
-    /// Rejects an environment beyond the current BEAM arity bound.
-    pub fn local_fun(environment: usize) -> Result<Self, RegionSetTermBuildRejection> {
-        if environment > usize::from(u8::MAX) {
-            return Err(RegionSetTermBuildRejection::Capacity);
-        }
-        Ok(Self {
-            direct_words: 0,
-            cold_slots: 1,
-            physical_words: FunCarrier::Local
-                .heap_words(environment)
-                .ok_or(RegionSetTermBuildRejection::Capacity)?,
-            children: environment,
-        })
-    }
 }
 
 struct IntegerLayout {
@@ -141,8 +102,6 @@ impl YoungBuildEvent<'_> {
             Self::Pid(value) => (0, 1, value.beam_heap_words() as usize, 0),
             Self::Port(value) => (0, 1, value.beam_heap_words() as usize, 0),
             Self::Reference(value) => (0, 1, value.beam_heap_words() as usize, 0),
-            Self::ExternalFun { .. } => (0, 1, 0, 0),
-            Self::LocalFun { environment, .. } => return YoungBuildLayout::local_fun(*environment),
             Self::Float(_) => (0, 1, FLOAT_HEAP_WORDS, 0),
             Self::Integer { negative, digits } => {
                 let layout = integer_layout(*negative, digits);
@@ -179,29 +138,6 @@ impl YoungBuildEvent<'_> {
                 0,
                 0,
                 *arity,
-            ),
-            Self::NativeRecord(fields) => (
-                0,
-                1,
-                fields
-                    .checked_add(RECORD_INST_HEADER_WORDS)
-                    .ok_or_else(capacity)?,
-                fields.checked_add(1).ok_or_else(capacity)?,
-            ),
-            Self::NativeRecordDefinition(fields) => (
-                fields
-                    .checked_add(6)
-                    .and_then(|words| {
-                        if *fields == 0 {
-                            Some(words)
-                        } else {
-                            words.checked_add(fields.checked_add(1)?)
-                        }
-                    })
-                    .ok_or_else(capacity)?,
-                0,
-                0,
-                fields.checked_add(3).ok_or_else(capacity)?,
             ),
             Self::Map(pairs) => (
                 if *pairs <= 32 {
@@ -396,75 +332,6 @@ impl YoungCursor<'_> {
                         .alloc_cold_record(ColdRecord::Ref(ResidentRefDescriptor { identity }))
                         .map(CopyStep::Value);
                 }
-                YoungBuildEvent::ExternalFun {
-                    module,
-                    function,
-                    arity,
-                } => {
-                    let fun = ResidentFunDescriptor {
-                        module,
-                        function,
-                        creator: None,
-                        children: ResidentChildren::new(Box::new([])),
-                        new_uniq: None,
-                        arity,
-                        fun_label: u32::MAX,
-                        index: 0,
-                        old_index: 0,
-                        old_uniq: 0,
-                        carrier: FunCarrier::GlobalExport,
-                    };
-                    fun.validate_marker(&self.core().marker).map_err(invalid)?;
-                    let record = ColdRecord::prepare(
-                        ResidentDescriptorInput::Fun(fun),
-                        &capture_allocator(),
-                    )
-                    .map_err(map_term_build_build_rejection)?;
-                    return self.alloc_cold_record(record).map(CopyStep::Value);
-                }
-                YoungBuildEvent::LocalFun {
-                    module,
-                    arity,
-                    index,
-                    old_index,
-                    old_uniq,
-                    new_uniq,
-                    environment,
-                } => {
-                    YoungBuildLayout::local_fun(environment)?;
-                    let vm = self
-                        .core()
-                        .marker
-                        .current_encode_identity_domain()
-                        .map_err(RegionSetTermBuildRejection::TermDomain)?;
-                    let creator = vm
-                        .mint_pid(0, 0)
-                        .map_err(|_| RegionSetTermBuildRejection::PidIdentity)?;
-                    let fun = ResidentFunDescriptor {
-                        module: module.clone(),
-                        function: module,
-                        creator: Some(creator),
-                        children: ResidentChildren::new(self.copied_children_payload(environment)?),
-                        new_uniq: Some(new_uniq),
-                        arity: u32::from(arity),
-                        fun_label: u32::MAX,
-                        index,
-                        old_index,
-                        old_uniq,
-                        carrier: FunCarrier::Local,
-                    };
-                    fun.validate_marker(&self.core().marker).map_err(invalid)?;
-                    let record = ColdRecord::prepare(
-                        ResidentDescriptorInput::Fun(fun),
-                        &capture_allocator(),
-                    )
-                    .map_err(map_term_build_build_rejection)?;
-                    let word = self.alloc_cold_record(record)?;
-                    if environment == 0 {
-                        return Ok(CopyStep::Value(word));
-                    }
-                    (self.copied_cold_destination(word)?, environment)
-                }
                 YoungBuildEvent::Float(value) => {
                     return self.alloc_float(value).map(CopyStep::Value);
                 }
@@ -500,28 +367,6 @@ impl YoungCursor<'_> {
                             first: self.fresh_copy_index(word)? + 1,
                         },
                         arity,
-                    )
-                }
-                YoungBuildEvent::NativeRecord(fields) => {
-                    let count = fields
-                        .checked_add(1)
-                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                    let children = self.copied_children_payload(count)?;
-                    let record = ResidentNativeRecordDescriptor::new(children).map_err(invalid)?;
-                    let word = self.alloc_cold_record(ColdRecord::NativeRecord(record))?;
-                    let CopyDestination::Cold { slot, .. } = self.copied_cold_destination(word)?
-                    else {
-                        return Err(invalid(()));
-                    };
-                    (CopyDestination::DecodedRecord { word, slot }, count)
-                }
-                YoungBuildEvent::NativeRecordDefinition(fields) => {
-                    let destination = self.begin_decoded_record_definition(fields)?;
-                    (
-                        destination,
-                        fields
-                            .checked_add(3)
-                            .ok_or(RegionSetTermBuildRejection::Capacity)?,
                     )
                 }
                 YoungBuildEvent::Map(pairs) => {

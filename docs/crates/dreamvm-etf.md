@@ -123,8 +123,7 @@ and identity failures remain typed terminals.
 Borrowed direct decoding measures aligned input before filling the common
 YoungCursor from sequential construction events. Nil, Small integers, atoms,
 finite floats, normalized integers, binaries, bitstrings, strings, tuples,
-lists, maps, native records, pids, ports, ordinary references, local closures
-and global exports use this path.
+lists, maps, pids, ports and ordinary references use this path.
 Tuple fields and list heads fill actual destination slots; an empty list prefix
 forwards its tail. The `used` tuple reports the exact first-term byte width.
 Fallible inline traversal storage supports deeper nesting without native
@@ -136,32 +135,20 @@ inner topology can require ordinary rollback, heap service and retry. This
 matches pinned OTP `external.c`'s bottom-up map fixup, whose first size pass
 also excludes inner HAMT nodes. General key hashing and ordering retain their
 existing fallible semantic workspace; no separate pair or route graph is
-staged. Native records fill their final cold values, definition and declaration
-ordinal tuple, then canonicalize those fields in place. Synthetic definition
-metadata adds no wire depth, safe-atom admission or codec work. Shared checked
-identity field parsing covers legacy and modern forms without constructing
-identities during measurement. It reserves a conservative cold-shell bound;
-the build uses the receiving VM's existing canonical classifier and charges
-actual stock. Potential MagicRef markers retain the recipe path, which holds
-recovered payload custody across moving installation retries. Local-fun header
-parsing also shares its bounded field reader with the recipe path. It ignores
-the faulty encoded Size field as pinned OTP does, validates the encoded
-creator, then uses the owning VM's stable creator anchor. Captures stream into
-the final cold array without an intermediate environment bank. Header atoms
-add no wire nesting; their size-pass work remains distinct from capture terms.
-Global export headers share their checked reader with the recipe path.
-Noncreating safe validation and trusted stub admission use the destination's
-existing export registry. Stub admission does not promote an inactive export;
-retry preserves that registry's idempotent publication. The resulting value
-retains canonical MFA identity and zero global-export heap stock. Measurement
-keeps its original `used` and depth/size options for construction, so the
-build cannot select a different envelope. LOCAL wrappers use the owning VM's
-exact seed and one latest pending hash boundary. Real unread wire terms close
-that boundary after native-record metadata, without counting synthetic writer
-events as wire children. Combined work and inspected-prefix bounds precede
-hashing. Admitted LOCAL values fit the original caller allowance; larger or
-corrupt inputs retain the budgeted recipe decoder and its logical hash behavior.
-Compression and potential MagicRef recovery also retain that decoder.
+staged. Shared checked identity field parsing covers legacy and modern forms
+without constructing identities during measurement. It reserves a conservative
+cold-shell bound; the build uses the receiving VM's existing canonical
+classifier and charges actual stock. Measurement keeps its original `used`
+and depth/size options for construction, so the build cannot select a
+different envelope.
+
+Native records, local closures, global exports and LOCAL wrappers retain the
+existing bounded decoder. It owns their metadata, creator validation, export
+admission and VM-bound hashing. Compression and potential MagicRef recovery
+also use that continuation, which preserves recovered payload custody across
+moving installation retries. A direct measurement declines those tags before
+admitting destination effects; no second cold control decoder or writer is
+retained beside that authority.
 
 The selected fallback accepts copied host bytes or an immutable retained
 binary input. Both use the same parser, effect order, limits and continuation.
@@ -179,8 +166,9 @@ back before requesting the scheduler's existing collection lane and retrying;
 trace, heap limits and complete-root refresh stay with that owner. Retry adds
 no second setup debit. Successful direct and recipe decoding use the same
 pinned-OTP structural work: tags in each pass, charged tuple/list links,
-string characters and whole binary payload words. Inline identity, fun and
-record headers retain their size-pass charges. Physical continuation advances
+string characters and whole binary payload words. Identity headers retain
+their size-pass charges; the continuation also retains fun and record header
+work. Physical continuation advances
 add no logical work, and payload word fractions accumulate across slices.
 Inflation bills produced bytes, including slices that consume only framing
 and produce none. Input alignment copying is a separate runtime charge.

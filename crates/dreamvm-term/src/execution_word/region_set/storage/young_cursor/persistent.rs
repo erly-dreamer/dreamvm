@@ -4,7 +4,6 @@ use super::*;
 
 pub(crate) mod build;
 mod decoded_map;
-mod decoded_record;
 use build::BuildSource;
 
 pub(in crate::execution_word::region_set::storage) mod message;
@@ -78,14 +77,6 @@ enum CopyChildren<'a> {
 
 #[derive(Clone, Copy)]
 enum CopyDestination {
-    DecodedRecord {
-        word: ExecutionWord,
-        slot: usize,
-    },
-    DecodedRecordDefinition {
-        word: ExecutionWord,
-        first: usize,
-    },
     DecodedMap {
         first: usize,
         pairs: usize,
@@ -654,10 +645,6 @@ impl YoungCursor<'_> {
             return Err(invalid(()));
         }
         match frame.destination {
-            CopyDestination::DecodedRecordDefinition { first, .. } => {
-                self.core_mut().young.words[first + 2 + index] =
-                    ObjectStorageWord::execution(child);
-            }
             CopyDestination::List { first, length, .. } => {
                 let slot = if index == length {
                     first + 2 * length - 1
@@ -681,14 +668,12 @@ impl YoungCursor<'_> {
                 };
                 self.core_mut().young.words[slot] = ObjectStorageWord::execution(child);
             }
-            CopyDestination::DecodedRecord { slot, .. } | CopyDestination::Cold { slot, .. } => {
-                match &mut self.core_mut().cold[slot].record {
-                    ColdRecord::Fun(record) => record.children.slots[index] = child,
-                    ColdRecord::NativeRecord(record) => record.children.slots[index] = child,
-                    ColdRecord::MatchContext(record) if index == 0 => record.source = child,
-                    _ => return Err(invalid(())),
-                }
-            }
+            CopyDestination::Cold { slot, .. } => match &mut self.core_mut().cold[slot].record {
+                ColdRecord::Fun(record) => record.children.slots[index] = child,
+                ColdRecord::NativeRecord(record) => record.children.slots[index] = child,
+                ColdRecord::MatchContext(record) if index == 0 => record.source = child,
+                _ => return Err(invalid(())),
+            },
         }
         Ok(())
     }
@@ -702,11 +687,6 @@ impl YoungCursor<'_> {
             _ => None,
         };
         match frame.destination {
-            CopyDestination::DecodedRecord { word, slot } => {
-                self.finish_decoded_record(slot)?;
-                Ok(word)
-            }
-            CopyDestination::DecodedRecordDefinition { word, .. } => Ok(word),
             CopyDestination::DecodedMap { first, pairs } => {
                 self.finish_decoded_map(first, pairs, source.ok_or_else(|| invalid(()))?)
             }

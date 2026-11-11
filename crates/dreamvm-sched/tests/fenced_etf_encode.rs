@@ -798,7 +798,7 @@ fn actual_decode_work_boundaries_match_pinned_otp_exactly() {
 }
 
 #[test]
-fn borrowed_export_safe_admission_and_stub_visibility_match_pinned_otp() {
+fn export_safe_admission_and_stub_visibility_match_pinned_otp() {
     let values = [
         erly_etf::Export {
             module: erly_symbols::Atom::known("erlang"),

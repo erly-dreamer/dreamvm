@@ -617,16 +617,6 @@ impl<Node> WireExportFields<Node> {
     }
 }
 
-impl WireExportFields<WireAtomName<'_>> {
-    pub(super) fn with_names<R>(
-        &self,
-        read: impl FnOnce(&str, &str) -> R,
-    ) -> Result<R, SelectedEtfDecodeFailure> {
-        self.module
-            .with_utf8(|module| self.function.with_utf8(|function| read(module, function)))?
-    }
-}
-
 impl ReadCursor {
     pub(super) fn read_export_fields<'a>(
         &mut self,
