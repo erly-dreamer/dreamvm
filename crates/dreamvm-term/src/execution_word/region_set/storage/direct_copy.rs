@@ -1689,7 +1689,13 @@ impl RegionSetOwner {
                 .map_err(map_term_build_relocation_rejection)?
                 .decode_execution()
                 .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-            if !is_immediate_execution_word(field) {
+            if !matches!(
+                field.decode(),
+                Ok(DecodedExecutionWord::Small(_)
+                    | DecodedExecutionWord::Atom(_)
+                    | DecodedExecutionWord::EmptyTuple
+                    | DecodedExecutionWord::Nil)
+            ) {
                 return Ok(TupleCopyMeasure::OtherGraph);
             }
         }

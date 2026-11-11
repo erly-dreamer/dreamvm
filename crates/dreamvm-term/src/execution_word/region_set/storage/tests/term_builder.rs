@@ -844,11 +844,13 @@ fn same_owner_message_copy_preserves_occurrences_and_strict_fit() {
 fn scalar_tuple_copy_keeps_old_source_and_single_message_custody() {
     let domain = Domain::new();
     let build = || {
+        let mut old = direct_input_with_capacity(3, 20, DirectStartShape::Boxed);
+        old.words[1] = ObjectStorageWord::execution(ExecutionWord::empty_tuple());
         RegionSetOwner::build(
             &domain.lease,
             FreshB5Input {
                 young: direct_input_with_capacity(0, 16, DirectStartShape::Boxed),
-                old: direct_input_with_capacity(3, 20, DirectStartShape::Boxed),
+                old,
                 resident_descriptors: Box::new([]),
                 descriptor_capacity: 0,
             },
