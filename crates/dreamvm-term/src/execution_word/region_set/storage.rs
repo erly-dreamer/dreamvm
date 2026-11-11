@@ -122,7 +122,9 @@ pub use process_dictionary::{
 };
 mod segment;
 mod young_cursor;
-pub use young_cursor::{YoungAllocError, YoungCursor, YoungCursorCommit};
+pub use young_cursor::{
+    YoungAllocError, YoungBuildEvent, YoungBuildSource, YoungCursor, YoungCursorCommit,
+};
 mod semantic_pair;
 use segment::SegmentGeometry;
 pub use segment::{RegionSetSegment, RegionSetSegmentMut, RegionSetSegmentState};

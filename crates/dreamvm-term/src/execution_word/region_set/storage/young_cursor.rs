@@ -8,6 +8,7 @@ use super::*;
 mod hamt;
 mod maps;
 pub(super) mod persistent;
+pub use persistent::build::{YoungBuildEvent, YoungBuildSource};
 
 /// Why a nonmoving construction transaction cannot finish.
 #[derive(Debug)]

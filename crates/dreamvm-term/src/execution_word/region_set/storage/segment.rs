@@ -92,6 +92,37 @@ impl<'o> RegionSetSegment<'o> {
         RegionSetSegmentMut { segment: self }
     }
 
+    /// Admit measured additional cold records before a cursor opens.
+    /// Vacant reusable seats keep their original generations and LIFO order.
+    /// An owner without physical storage requires ordinary capacity service.
+    /// # Errors
+    /// Refuses directory bounds or fallible backing reservation.
+    #[doc(hidden)]
+    pub fn reserve_cold_slots(
+        &mut self,
+        slots: usize,
+    ) -> Result<bool, RegionSetTermBuildRejection> {
+        if self.geometry().is_none() {
+            return Ok(false);
+        }
+        let core = self
+            .owner
+            .core
+            .as_ref()
+            .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        let additional = slots.saturating_sub(core.free_cold_slots.len());
+        let extent = core
+            .cold
+            .len()
+            .checked_add(additional)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if extent <= core.descriptor.cold_capacity {
+            return Ok(true);
+        }
+        self.owner_mut().reserve_cold_capacity(extent)?;
+        Ok(true)
+    }
+
     /// A segment over the same owner and qualification for a nested borrower.
     ///
     /// The nested segment ends before this one is used again, and it shares

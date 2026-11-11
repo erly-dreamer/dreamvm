@@ -81,7 +81,8 @@ passes between decode, callback completion, and mailbox publication.
   retaining the original canonical init PID directly rather than converting
   it through wire identity. Its fallible storage and scalar admission finish
   before the runtime accepts the stop action; it owns only atoms and a PID.
-- The selected decoder BIF resumes plan construction one postfix recipe
+- When direct borrowed decoding declines, the selected decoder BIF resumes
+  plan construction one postfix recipe
   operation per slice. Its term-owned builder session retains only opaque
   portable handles across yields. Between resume slices its entire partial
   builder recipe stays in move-only inert transfer custody, including pending
@@ -119,13 +120,24 @@ limits. Completed asynchronous consumers can retain the unchanged source and
 retry allocation without repeating their host operation; permanent capacity
 and identity failures remain typed terminals.
 
-The selected decoder accepts copied host bytes or an immutable retained
+Borrowed direct decoding measures aligned input before filling the common
+YoungCursor from sequential construction events. Nil, Small integers, atoms,
+finite floats, byte binaries, strings, tuples and lists use this path. Tuple
+fields and list heads fill actual destination slots; an empty list prefix
+forwards its tail. The `used` tuple reports the exact first-term byte width.
+Fallible inline traversal storage supports deeper nesting without native
+recursion. Other typed forms retain the selected semantic recipe decoder.
+
+The selected fallback accepts copied host bytes or an immutable retained
 binary input. Both use the same parser, effect order, limits and continuation.
 Retained bytes remain independent of a resident heap borrow through parsing
 and inflation. The production BIF selects this input for supported aligned
 binaries within its direct-input envelope; other sources retain bounded byte
-copying. This removes the initial payload copy, while semantic recipe building
-and destination installation still use their existing owners.
+copying. Direct construction preadmits measured cold seats and publishes
+through the ordinary result partition. Direct-word capacity refusal rolls
+back before requesting the scheduler's existing collection lane and retrying;
+trace, heap limits and complete-root refresh stay with that owner. Retry adds
+no second setup debit.
 
 Checked scalar wire reads, atom decoding, signed integer fields and legacy
 float grammar share one internal reader. Reference parsing keeps its bounded

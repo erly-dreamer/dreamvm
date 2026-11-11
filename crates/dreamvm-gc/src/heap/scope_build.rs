@@ -838,6 +838,36 @@ impl ProcessTermScope<'_> {
         Ok(Some(built))
     }
 
+    /// Build one nonmoving result with the ordinary publication custody.
+    ///
+    /// # Errors
+    /// Rejects the same transaction and accounting failures as the cursor loan.
+    #[doc(hidden)]
+    pub fn with_young_built_term(
+        &mut self,
+        cold_slots: usize,
+        build: impl FnOnce(
+            &mut dreamvm_term::YoungCursor<'_>,
+        ) -> Result<ExecutionWord, dreamvm_term::YoungAllocError>,
+    ) -> Result<Option<ProcessBuiltTerm>, RegionSetTermBuildRejection> {
+        if self.is_encode_fenced() {
+            return Err(RegionSetTermBuildRejection::EncodeFenced);
+        }
+        if !self.region.reserve_cold_slots(cold_slots)? {
+            return Ok(None);
+        }
+        self.with_young_cursor(build).map(|word| {
+            word.map(|word| ProcessBuiltTerm {
+                word,
+                fragment_words: 0,
+                fragment_span: None,
+                cohort_outputs: None,
+                literal_area_admissions: None,
+                _thread_bound: core::marker::PhantomData,
+            })
+        })
+    }
+
     /// Try the existing nonmoving result writer before complete-root admission.
     ///
     /// # Errors

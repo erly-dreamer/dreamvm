@@ -468,6 +468,21 @@ pub struct YieldingEtfEncodeOptions {
     pub local: bool,
 }
 
+/// Result of the destination's borrowed direct ETF attempt.
+#[doc(hidden)]
+pub enum YieldingEtfCursorDecode {
+    /// Retain the existing selected decoder for this representation.
+    Unsupported,
+    /// The destination published its ordinary return partition.
+    Returned { work_charged: usize },
+    /// Input validation rejected before publishing a terminal.
+    Badarg,
+    /// A permanent representation or quota limit rejected the input.
+    SystemLimit,
+    /// Retry the original input after ordinary owner-side service.
+    Retry,
+}
+
 /// Scalar options retained by a selected yielding ETF decoder.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1146,6 +1161,16 @@ pub trait YieldingResumeDestination {
 
     /// Return the exact byte length of a whole-byte resident binary view.
     fn binary_len(&mut self, root: YieldingRootId) -> Result<Option<usize>, YieldingResumeFailure>;
+
+    /// Attempt one direct decode from byte custody independent of this heap.
+    fn try_decode_etf_in_young_cursor(
+        &mut self,
+        input: &dreamvm_term::RegionSetBinaryInput,
+        options: YieldingEtfDecodeOptions,
+    ) -> Result<YieldingEtfCursorDecode, YieldingResumeFailure> {
+        let _ = (input, options);
+        Ok(YieldingEtfCursorDecode::Unsupported)
+    }
 
     /// Retain immutable aligned bytes independent of the current heap loan.
     /// Unsupported representations leave the original source unchanged.
@@ -2215,6 +2240,25 @@ impl<'resume> YieldingResumeContext<'resume> {
     ) -> Result<Option<usize>, YieldingResumeFailure> {
         self.require_active()?;
         self.destination.binary_len(root)
+    }
+
+    /// Decode a borrowed immutable byte carrier under this exact destination.
+    /// Only an actual returned result commits this context's terminal latch.
+    /// # Errors
+    /// Rejects a terminal context or destination protocol failure.
+    pub fn try_decode_etf_in_young_cursor(
+        &mut self,
+        input: &dreamvm_term::RegionSetBinaryInput,
+        options: YieldingEtfDecodeOptions,
+    ) -> Result<YieldingEtfCursorDecode, YieldingResumeFailure> {
+        self.require_active()?;
+        let result = self
+            .destination
+            .try_decode_etf_in_young_cursor(input, options)?;
+        if matches!(result, YieldingEtfCursorDecode::Returned { .. }) {
+            self.terminal = YieldingResumeTerminal::Returned;
+        }
+        Ok(result)
     }
 
     /// Retain byte input without a resident borrow or a payload-sized copy.

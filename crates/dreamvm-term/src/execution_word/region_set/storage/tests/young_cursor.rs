@@ -798,3 +798,72 @@ fn young_cursor_persistent_copy_handles_deep_fun_and_native_nesting_iteratively(
         assert_persistent_cursor_copy(&domain, &persistent_from_fragment(source));
     }
 }
+
+#[test]
+fn young_cursor_measured_cold_admission_grows_empty_and_full_directories() {
+    let domain = Domain::new();
+    let mut owner = copy_destination(&domain, 16, 0);
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = owner.open_segment(&mut state);
+    assert!(segment.reserve_cold_slots(1).unwrap());
+    let first = build_young(&mut segment, |cursor| cursor.alloc_float(1.25))
+        .unwrap()
+        .unwrap();
+    let generation = segment.owner().core.as_ref().unwrap().cold[0].generation;
+    let before = segment.owner().heap_word_observation();
+    assert!(segment.reserve_cold_slots(1).unwrap());
+    assert_eq!(segment.owner().heap_word_observation(), before);
+    assert_eq!(
+        segment.owner().core.as_ref().unwrap().cold[0].generation,
+        generation
+    );
+    let second = build_young(&mut segment, |cursor| cursor.alloc_float(2.5))
+        .unwrap()
+        .unwrap();
+    assert_eq!(segment.owner().core.as_ref().unwrap().cold.len(), 2);
+    let retired_generation = segment.owner().core.as_ref().unwrap().cold[1].generation;
+    let mut roots = [first];
+    segment
+        .owner_mut()
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+        .unwrap();
+    let directory_capacity = segment
+        .owner()
+        .core
+        .as_ref()
+        .unwrap()
+        .descriptor
+        .cold_capacity;
+    assert_eq!(
+        segment.owner().core.as_ref().unwrap().free_cold_slots.len(),
+        1
+    );
+    assert!(segment.reserve_cold_slots(1).unwrap());
+    assert_eq!(
+        segment
+            .owner()
+            .core
+            .as_ref()
+            .unwrap()
+            .descriptor
+            .cold_capacity,
+        directory_capacity
+    );
+    let third = build_young(&mut segment, |cursor| cursor.alloc_float(3.75))
+        .unwrap()
+        .unwrap();
+    segment.with_term_ref(roots[0], |term| assert!(matches!(term.as_number().unwrap(), Some(RegionSetNumber::Float(value)) if value == 1.25))).unwrap();
+    segment.with_term_ref(third, |term| assert!(matches!(term.as_number().unwrap(), Some(RegionSetNumber::Float(value)) if value == 3.75))).unwrap();
+    let (DecodedExecutionWord::External(old), DecodedExecutionWord::External(new)) =
+        (second.decode().unwrap(), third.decode().unwrap())
+    else {
+        panic!("float shells use cold seats");
+    };
+    assert_eq!(old.owner_slot(), new.owner_slot());
+    assert_ne!(
+        segment.owner().core.as_ref().unwrap().cold[1].generation,
+        retired_generation
+    );
+    // Inert words carry no generation or retained-root authority. The typed
+    // seat generation advances when the discarded value is actually reclaimed.
+}

@@ -2364,6 +2364,123 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             .resident_yielding_binary_len(self.heap_scope, root)
     }
 
+    fn try_decode_etf_in_young_cursor(
+        &mut self,
+        input: &dreamvm_term::RegionSetBinaryInput,
+        options: dreamvm_error::YieldingEtfDecodeOptions,
+    ) -> Result<dreamvm_error::YieldingEtfCursorDecode, dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::YieldingEtfCursorDecode as Outcome;
+        use dreamvm_etf::{B2tBuildFailure, SelectedEtfDecodeFailure as DecodeFailure};
+        let limits = dreamvm_etf::DecodeLimits {
+            max_depth: options.max_term_depth,
+            max_size_bytes: options.max_term_size,
+        };
+        let measured = {
+            let table = self.resident.context.state.atom_table();
+            dreamvm_etf::b2t_measure_uncompressed(
+                input.as_bytes(),
+                options.used,
+                limits,
+                &mut |atom| {
+                    if options.safe && !table.contains_existing(atom.as_str()) {
+                        return Err(DecodeFailure::Badarg(
+                            dreamvm_etf::EtfError::UnsupportedTermShape {
+                                reason: "safe atom admission refused",
+                            },
+                        ));
+                    }
+                    Ok(dreamvm_term::atom_registry::intern_atom(atom))
+                },
+            )
+        };
+        let measure = match measured {
+            Ok(Some(measure)) => measure,
+            Ok(None) => return Ok(Outcome::Unsupported),
+            Err(DecodeFailure::Badarg(_)) => return Ok(Outcome::Badarg),
+            Err(DecodeFailure::SystemLimit | DecodeFailure::Capacity) => {
+                return Ok(Outcome::SystemLimit);
+            }
+        };
+        let needed = measure
+            .direct_words
+            .checked_add(measure.cold_slots.saturating_mul(2))
+            .ok_or(dreamvm_error::YieldingResumeFailure::Build)?;
+        // This running owner lends the actual heap throughout the transaction.
+        // A miss requests the ordinary collection lane, retaining trace,
+        // max-heap, complete-root and postcollection refresh authorities.
+        dreamvm_term::refresh_young_alloc_occupancy(
+            self.heap_scope
+                .collection_heap_words()
+                .contiguous_young_words(),
+        );
+        if !dreamvm_gc::request_young_capacity(needed) {
+            return Ok(Outcome::Retry);
+        }
+        let target = self
+            .task
+            .interp
+            .prepare_resident_yielding_build_target(dreamvm_error::YieldingBuildTarget::Return)?;
+        let mut decode_failure = None;
+        let mut required = needed;
+        let built = {
+            let table = self.resident.context.state.atom_table();
+            self.heap_scope
+                .with_young_built_term(measure.cold_slots, |cursor| {
+                    match dreamvm_etf::b2t_build_in_young_cursor(
+                        cursor,
+                        input.as_bytes(),
+                        options.used,
+                        limits,
+                        &measure,
+                        &mut |atom| {
+                            table.intern(atom.as_str()).map_err(|_| {
+                                DecodeFailure::Badarg(dreamvm_etf::EtfError::UnsupportedTermShape {
+                                    reason: "atom admission refused",
+                                })
+                            })
+                        },
+                    ) {
+                        Ok(word) => Ok(word),
+                        Err(B2tBuildFailure::Young(error)) => {
+                            if let dreamvm_term::YoungAllocError::OutOfSpace { needed_words } =
+                                &error
+                            {
+                                required = required.max(*needed_words);
+                            }
+                            Err(error)
+                        }
+                        Err(B2tBuildFailure::Decode(error)) => {
+                            decode_failure = Some(error);
+                            Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm.into())
+                        }
+                    }
+                })
+        };
+        if let Some(error) = decode_failure {
+            return Ok(match error {
+                DecodeFailure::Badarg(_) => Outcome::Badarg,
+                DecodeFailure::SystemLimit | DecodeFailure::Capacity => Outcome::SystemLimit,
+            });
+        }
+        match built {
+            Ok(Some(built)) => {
+                self.task
+                    .interp
+                    .resident_yielding_build_result_partition(target)
+                    .publish(built);
+                Ok(Outcome::Returned {
+                    work_charged: measure.work_charged,
+                })
+            }
+            Ok(None) => {
+                dreamvm_term::record_young_capacity_miss(required.max(1));
+                Ok(Outcome::Retry)
+            }
+            Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => Ok(Outcome::Retry),
+            Err(_) => Err(dreamvm_error::YieldingResumeFailure::Build),
+        }
+    }
+
     fn retain_binary_input(
         &mut self,
         root: dreamvm_error::YieldingRootId,

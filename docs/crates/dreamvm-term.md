@@ -80,7 +80,12 @@ drop restores initialized vacant words, packed starts, cold generations and
 free-list order. Tuple and map callbacks can construct completed children through the same
 cursor without a field buffer. Each outstanding reservation retains its own
 completion debt, so a caught fill failure cannot publish an unfinished child.
-A partially filled tuple cannot commit. The process heap owns
+A partially filled tuple cannot commit. Sequential decoded events use the same
+iterative field writer. Its reader supplies only the next event; unpublished
+reservation handles remain private. Measured cold admission reserves the
+existing directory, Young enumeration and free-seat backing before the cursor
+opens, accounting for reusable vacancies separately from directory extent.
+The segment requalifies geometry after that reservation. The process heap owns
 encode-fence admission and committed construction charging around that loan.
 Byte-aligned binary-part results use the same cursor with the existing backing
 qualification. Fresh heap binaries use inline words through the binary limit

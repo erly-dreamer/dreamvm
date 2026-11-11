@@ -201,3 +201,8 @@ pub use selected_encode::{
     SelectedOwnedEtfEncodeProgress, SelectedOwnedEtfEncodeSession, SelectedOwnedEtfTerm,
     selected_encode_scalar_body,
 };
+
+#[doc(hidden)]
+pub use selected_decode::{
+    B2tBuildFailure, B2tMeasure, b2t_build_in_young_cursor, b2t_measure_uncompressed,
+};

@@ -215,23 +215,22 @@ fn encode_fence_retains_unprepared_tail_before_atom_resolution() {
     let allocated = heap.committed_allocation_words();
     let serial = NonZeroU64::new(1).unwrap();
     let claim = heap.with_term_scope(|mut scope| scope.arm_encode_fence(&lease, serial).unwrap());
-    let attempt = heap.with_term_scope(|mut scope| {
-        scope.try_term_tail_build(
+    let retained = heap.with_term_scope(|mut scope| {
+        match scope.try_term_tail_build(
             &lease,
             plan,
             Vec::new(),
             |_| -> Result<AtomIndex, Infallible> {
                 panic!("fenced tail preparation cannot resolve an atom")
             },
-        )
+        ) {
+            Err(ProcessRegionTermTailBuildFailure::Unprepared {
+                plan,
+                failure: ProcessRegionTermBuildPreparationFailure::EncodeFenced,
+            }) => plan,
+            _ => panic!("fencing retains the exact unprepared recipe"),
+        }
     });
-    let retained = match attempt {
-        Err(ProcessRegionTermTailBuildFailure::Unprepared {
-            plan,
-            failure: ProcessRegionTermBuildPreparationFailure::EncodeFenced,
-        }) => plan,
-        _ => panic!("fencing retains the exact unprepared recipe"),
-    };
     assert_eq!(heap.observation(), before);
     assert_eq!(heap.committed_allocation_words(), allocated);
     heap.with_term_scope(|mut scope| scope.release_encode_fence(&lease, serial, &claim).unwrap());

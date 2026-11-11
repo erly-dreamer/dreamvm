@@ -264,6 +264,10 @@ pub enum SelectedEtfTermBuildOp {
     },
 }
 
+mod cursor;
+pub use cursor::{
+    B2tBuildFailure, B2tMeasure, b2t_build_in_young_cursor, b2t_measure_uncompressed,
+};
 mod wire;
 use wire::ReadCursor;
 

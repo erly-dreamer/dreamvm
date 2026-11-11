@@ -808,6 +808,25 @@ impl SelectedEtfContinuation {
                         return Ok(YieldingBifStep::Complete { reductions: 1 });
                     };
                     if let Some(input) = context.retain_binary_input(self.source, 64 * 1024)? {
+                        match context.try_decode_etf_in_young_cursor(&input, self.decode)? {
+                            dreamvm_error::YieldingEtfCursorDecode::Unsupported => {}
+                            dreamvm_error::YieldingEtfCursorDecode::Returned { work_charged } => {
+                                self.bill(work_charged);
+                                return Ok(YieldingBifStep::Complete { reductions: 1 });
+                            }
+                            dreamvm_error::YieldingEtfCursorDecode::Badarg => {
+                                context.raise_badarg()?;
+                                return Ok(YieldingBifStep::Complete { reductions: 1 });
+                            }
+                            dreamvm_error::YieldingEtfCursorDecode::SystemLimit => {
+                                context.raise_system_limit()?;
+                                return Ok(YieldingBifStep::Complete { reductions: 1 });
+                            }
+                            dreamvm_error::YieldingEtfCursorDecode::Retry => {
+                                self.runtime = SelectedEtfRuntime::New { budget: None };
+                                return Ok(YieldingBifStep::BudgetExhausted { reductions: 0 });
+                            }
+                        }
                         let options = dreamvm_etf::SelectedEtfDecodeOptions::new(
                             self.decode.safe,
                             self.decode.used,
@@ -2205,8 +2224,10 @@ impl SelectedEtfContinuation {
                 future,
                 reductions: reductions.saturating_add(extra),
             },
-            YieldingBifStep::BudgetExhausted { .. }
-            | YieldingBifStep::DisplayStringTrap { .. }
+            YieldingBifStep::BudgetExhausted { reductions } => YieldingBifStep::BudgetExhausted {
+                reductions: reductions.saturating_add(extra),
+            },
+            YieldingBifStep::DisplayStringTrap { .. }
             | YieldingBifStep::RegexTrap { .. }
             | YieldingBifStep::BeamTailCall { .. } => {
                 return Err(YieldingResumeFailure::BackendInvariant);

@@ -101,8 +101,8 @@ pub use storage::{
     SelectedSendCopyRole, SelectedSendLiteralAdmissionFailure, SelectedSendLiteralClaims,
     SelectedTermBuildProgress, SelectedTermBuildSession, SelectedTermBuildSessionTransfer,
     SelectedTermBuildStep, TermBuildPlanPreparationRejection, TermBuildRootCohort,
-    TermBuildRootMap, TermBuildRootMapRejection, TermBuilder, YoungAllocError, YoungCursor,
-    YoungCursorCommit,
+    TermBuildRootMap, TermBuildRootMapRejection, TermBuilder, YoungAllocError, YoungBuildEvent,
+    YoungBuildSource, YoungCursor, YoungCursorCommit,
 };
 pub use storage::{
     RegionSetWritableAppendMode, RegionSetWritableAppendRejection,

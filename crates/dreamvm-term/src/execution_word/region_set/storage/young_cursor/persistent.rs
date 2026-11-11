@@ -2,6 +2,9 @@
 
 use super::*;
 
+pub(crate) mod build;
+use build::BuildSource;
+
 pub(in crate::execution_word::region_set::storage) mod message;
 use crate::execution_word::fragment_lifecycle::{
     B5ExternalIdentityHandoff, JoinedFragmentBinaryProjection, SharedFragmentRoot,
@@ -22,6 +25,10 @@ fn invalid<T>(_: T) -> YoungAllocError {
 
 #[derive(Clone, Copy)]
 enum CopyValue<'a> {
+    Build {
+        source: BuildSource<'a>,
+        depth: u32,
+    },
     Message(message::MessageSource<'a>),
     Root(&'a PersistentRoot),
     Fragment {
@@ -42,6 +49,10 @@ enum CopyValue<'a> {
 }
 
 enum CopyChildren<'a> {
+    Build {
+        source: BuildSource<'a>,
+        depth: u32,
+    },
     Message {
         reader: message::MessageReader<'a>,
         fields: detach::RegionSetResidentFields,
@@ -65,6 +76,11 @@ enum CopyChildren<'a> {
 
 #[derive(Clone, Copy)]
 enum CopyDestination {
+    List {
+        word: ExecutionWord,
+        first: usize,
+        length: usize,
+    },
     FlatHead {
         word: ExecutionWord,
         first: usize,
@@ -115,6 +131,10 @@ impl<'a> CopyFrame<'a> {
             return Ok(None);
         }
         Ok(Some(match &self.children {
+            CopyChildren::Build { source, depth } => CopyValue::Build {
+                source,
+                depth: *depth,
+            },
             CopyChildren::Message { reader, fields } => {
                 CopyValue::Message(reader.child(cursor, *fields, index)?)
             }
@@ -240,6 +260,9 @@ impl YoungCursor<'_> {
     ) -> Result<CopyStep<'a>, YoungAllocError> {
         loop {
             match value {
+                CopyValue::Build { source, depth } => {
+                    return self.begin_stream_build(source, depth);
+                }
                 CopyValue::Message(source) => return source.begin(self),
                 CopyValue::Root(root) => {
                     let vm = self
@@ -617,6 +640,14 @@ impl YoungCursor<'_> {
             return Err(invalid(()));
         }
         match frame.destination {
+            CopyDestination::List { first, length, .. } => {
+                let slot = if index == length {
+                    first + 2 * length - 1
+                } else {
+                    first + 2 * index
+                };
+                self.core_mut().young.words[slot] = ObjectStorageWord::execution(child);
+            }
             CopyDestination::FlatHead { first, .. }
             | CopyDestination::Cons { first, .. }
             | CopyDestination::Direct { first, .. }
@@ -697,7 +728,8 @@ impl YoungCursor<'_> {
                 self.incomplete -= 1;
                 Ok(word)
             }
-            CopyDestination::Cons { word, .. }
+            CopyDestination::List { word, .. }
+            | CopyDestination::Cons { word, .. }
             | CopyDestination::Cold { word, .. }
             | CopyDestination::Direct { word, .. } => Ok(word),
         }

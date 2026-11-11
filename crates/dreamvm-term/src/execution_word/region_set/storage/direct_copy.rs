@@ -1683,7 +1683,7 @@ impl RegionSetOwner {
                 .len()
                 .checked_add(additional)
                 .ok_or(RegionSetTermBuildRejection::Capacity)?;
-            self.reserve_message_cold_capacity(extent)?;
+            self.reserve_cold_capacity(extent)?;
         }
         let placement = allocation.map_or(HeapObjectPlacement::Fragment, |allocation| {
             allocation.placement(Some(allocation_words))
@@ -2743,41 +2743,6 @@ impl RegionSetOwner {
     }
 
     /// Reserve the cold metadata vectors before copying an incoming message.
-    fn reserve_message_cold_capacity(
-        &mut self,
-        cold_len: usize,
-    ) -> Result<(), RegionSetTermBuildRejection> {
-        let core = self
-            .core
-            .as_deref_mut()
-            .expect("a live RegionSet owner retains one core");
-        let cold_capacity = Self::term_build_cold_capacity(core.descriptor, cold_len)?;
-        if cold_capacity <= core.descriptor.cold_capacity {
-            return Ok(());
-        }
-        let descriptor = CanonicalDescriptor {
-            cold_capacity,
-            ..core.descriptor
-        };
-        validate_canonical_descriptor_for_build(descriptor)
-            .map_err(map_term_build_build_rejection)?;
-
-        let cold_additional = cold_capacity.saturating_sub(core.cold.len());
-        core.cold
-            .try_reserve_exact(cold_additional)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        let young_additional = cold_capacity.saturating_sub(core.young_cold_slots.len());
-        core.young_cold_slots
-            .try_reserve_exact(young_additional)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        let free_additional = cold_capacity.saturating_sub(core.free_cold_slots.len());
-        core.free_cold_slots
-            .try_reserve_exact(free_additional)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        core.descriptor.cold_capacity = cold_capacity;
-        Ok(())
-    }
-
     /// Copy one incoming message in a single walk of its source graph.
     ///
     /// A message keeps no sharing: every occurrence of a child becomes its own

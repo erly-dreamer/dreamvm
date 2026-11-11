@@ -84,7 +84,11 @@ resident holder and detached cohort.
 The yielding byte-input projection returns immutable byte custody independent
 of its resident root and scope. A destination may decline unsupported sources;
 the continuation keeps its original root for the existing copying path. The
-carrier supplies no term projection or heap authority.
+carrier supplies no term projection or heap authority. The borrowed direct
+decode hook marks Returned only after destination publication. Validation
+errors leave the context active for its ordinary exception terminal. Capacity
+retry retains the original input role and requests scheduler service without
+claiming a return or introducing a second setup charge.
 
 The yielding ETF decode options retain explicit caller size and depth bounds
 as scalar metadata. Their defaults impose no policy ceiling; the decoder
