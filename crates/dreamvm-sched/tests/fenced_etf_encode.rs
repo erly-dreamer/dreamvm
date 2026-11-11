@@ -839,3 +839,32 @@ fn borrowed_export_safe_admission_and_stub_visibility_match_pinned_otp() {
         assert_eq!(actual, expected);
     }
 }
+
+#[test]
+fn local_wrapper_hash_selection_and_following_identity_match_pinned_otp() {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().unwrap();
+    otp.require_canonical_beam().unwrap();
+    let fixture = dreamvm_test_fixtures::fixture_path("fenced_etf_encode").with_extension("");
+    for size in [0, 1024, 1_048_576] {
+        let eval = format!(
+            r#"{{module,fenced_etf_encode}}=code:load_abs("{}"), Result=fenced_etf_encode:local_wrapper_edges({size}), ok=file:write_file("/dev/stdout",term_to_binary(Result)),halt()."#,
+            fixture.display()
+        );
+        let output = std::process::Command::new("timeout")
+            .env("ERL_CRASH_DUMP", "/dev/null")
+            .arg("20s")
+            .arg(otp.executable("erl").unwrap())
+            .args(["+S", "1:1", "+A", "1", "-noshell", "-eval"])
+            .arg(eval)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let expected = erly_etf::decode_with_prefix(&output.stdout).unwrap();
+        let (actual, _) = run_fixture("local_wrapper_edges", &[Term::Integer(size)]);
+        assert_eq!(actual, expected, "LOCAL payload bytes={size}");
+    }
+}

@@ -202,12 +202,17 @@ private destination transaction, then publishes both roles together.
 Successful structural and payload receipts have exact pinned-OTP boundary
 controls. Two existing recipe boundaries still need separate qualification.
 A malformed parse returns its error without the current resume's accumulated
-work. LOCAL hashing runs after the combined recipe parse, while OTP hashes at
-the end of its size pass and rounds a trapped hash quantum to complete block
-iterations. Correcting those receipts requires preserving the original
-size-pass allowance through error or hash completion; rounding a private
-physical slice alone cannot establish parity. These limits do not authorize
-changes to successful decode results or admission effects.
+work. Recipe LOCAL hashing follows the latest pending wrapper; an inner
+wrapper replaces its outer hash, and completing it closes the size pass's
+implicit-node permission. The hash still runs after combined recipe parsing,
+while OTP hashes at the end of sizing and rounds its quantum to block
+iterations. If that quantum ends at the final wire term, pinned OTP can enter
+decoding without finishing or verifying the hash. The current recipe still
+verifies it and rejects corruption in this case. Matching that behavior and
+its receipt requires the actual caller allowance, separate sizing and deferred
+decode units, and the completing tag's post-hash decrement. Rounding a private
+physical slice alone cannot establish parity. Other successful admission and
+value boundaries retain their independent qualification.
 
 ## Identity and resource rules
 

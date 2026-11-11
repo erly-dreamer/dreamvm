@@ -334,6 +334,7 @@ enum DirectDecodeFrame {
     Local {
         expected_hash: u32,
         body_start: usize,
+        generation: usize,
     },
     NewFun {
         remaining: usize,
@@ -426,7 +427,8 @@ struct DirectRecipeDecoder {
     input: ReadCursor,
     identity_domain: VmIdentityDomain,
     safe: bool,
-    local_depth: usize,
+    local_generation: usize,
+    local_hash_pending: bool,
     limits: SelectedEtfTermBuildLimits,
     decode_limits: DecodeLimits,
     frames: Vec<(DirectDecodeFrame, u32)>,
@@ -453,7 +455,8 @@ impl DirectRecipeDecoder {
             input: ReadCursor::new(start, maximum_payload_bytes),
             identity_domain,
             safe,
-            local_depth: 0,
+            local_generation: 0,
+            local_hash_pending: false,
             limits,
             decode_limits,
             frames: Vec::new(),
@@ -545,7 +548,7 @@ impl DirectRecipeDecoder {
     ) -> Result<dreamvm_term::YoungBuildEvent<'static>, SelectedEtfDecodeFailure> {
         let fields = self
             .input
-            .read_identity_fields(&self.bytes, tag, self.local_depth != 0)?;
+            .read_identity_fields(&self.bytes, tag, self.local_hash_pending)?;
         let fields = fields.map_node(wire::WireAtomName::into_atom)?;
         if let Some(node) = fields.node.as_ref() {
             self.retain_atom(node)?;
@@ -598,13 +601,18 @@ impl DirectRecipeDecoder {
         if tag == direct_tag::LOCAL {
             let expected_hash = self.input.read_u32(&self.bytes)?;
             let body_start = self.input.pos;
-            self.local_depth = self
-                .local_depth
+            // decoded_size retains only its most recent pending LOCAL hash.
+            // A nested wrapper replaces the earlier hash without restoring it
+            // when the inner value ends. Keep this O(1) across deep nesting.
+            self.local_generation = self
+                .local_generation
                 .checked_add(1)
                 .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
+            self.local_hash_pending = true;
             return Ok(DirectDecodeStep::Child(DirectDecodeFrame::Local {
                 expected_hash,
                 body_start,
+                generation: self.local_generation,
             }));
         }
         self.charge_term(1)?;
@@ -779,7 +787,7 @@ impl DirectRecipeDecoder {
             direct_tag::NEW_FUN => {
                 let fields = self
                     .input
-                    .read_new_fun_fields(&self.bytes, self.local_depth != 0)?
+                    .read_new_fun_fields(&self.bytes, self.local_hash_pending)?
                     .map_atoms(wire::WireAtomName::into_atom)?;
                 self.retain_atom(&fields.module)?;
                 if let Some(node) = fields.creator.node.as_ref() {
@@ -1048,7 +1056,9 @@ impl DirectRecipeDecoder {
                 EtfError::LocalExtHashMismatch,
             ));
         }
-        self.local_depth -= 1;
+        // Size-pass NIL node permission ends with the pending hash, even
+        // though dec_term's later INTERNAL_NC flag stays set across siblings.
+        self.local_hash_pending = false;
         Ok((DirectDecodePhase::Unwind, take))
     }
 
@@ -1149,7 +1159,8 @@ impl DirectRecipeDecoder {
             DirectDecodeFrame::Local {
                 expected_hash,
                 body_start,
-            } => {
+                generation,
+            } if generation == self.local_generation => {
                 return Ok(Some(DirectDecodePhase::LocalHash(DirectLocalHash {
                     expected: expected_hash,
                     at: body_start,
@@ -1160,6 +1171,7 @@ impl DirectRecipeDecoder {
                     ),
                 })));
             }
+            DirectDecodeFrame::Local { .. } => {}
             DirectDecodeFrame::NewFun {
                 environment_count,
                 module,

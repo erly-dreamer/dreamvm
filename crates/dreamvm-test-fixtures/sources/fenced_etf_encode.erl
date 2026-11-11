@@ -6,7 +6,7 @@
          iovec_subbinary_identity/1, iovec_partial_identity/1,
          iovec_unaligned/1, iovec_map_identity/2,
          iovec_literal_map_identity/0, suspend_then_resume/1,
-         encode_receive_order/2, encode_updated/4, encode_nested_literal/1, encode_updated_nested_literal/1, encode_roundtrip/2, encode_reductions/2, decode_reductions/2, decode_unaligned_reductions/2, encode_literal_lists/0, export_admission/1]).
+         encode_receive_order/2, encode_updated/4, encode_nested_literal/1, encode_updated_nested_literal/1, encode_roundtrip/2, encode_reductions/2, decode_reductions/2, decode_unaligned_reductions/2, encode_literal_lists/0, export_admission/1, local_wrapper_edges/1]).
 
 encode_literal_lists() ->
     {term_to_binary([42, 43]),
@@ -38,6 +38,28 @@ decode_reductions(Bytes, Options) ->
     Term = binary_to_term(Bytes, Options),
     {reductions, After} = process_info(self(), reductions),
     {After - Before, Term}.
+local_wrapper_edges(Size) ->
+    Value = {self(), binary:copy(<<7>>, Size)},
+    Local = term_to_binary(Value, [local]),
+    <<131, LocalTail/binary>> = Local,
+    %% decoded_size keeps the most recent LOCAL hash, replacing the outer one.
+    Nested = <<131, 121, 0:32, LocalTail/binary>>,
+    {Decoded, Used} = binary_to_term(<<Nested/binary, 42, 99>>, [used]),
+    <<131, NilTail/binary>> = term_to_binary([], [local]),
+    <<131, 121, _:32, PidBody/binary>> = term_to_binary(self(), [local]),
+    %% The size pass can reject the sibling after the pending hash closes.
+    SiblingResult = case decode_result(<<131, 104, 2, NilTail/binary, PidBody/binary>>, []) of
+        {ok, {[], Sibling}} -> Sibling =:= self();
+        {error, badarg} -> rejected
+    end,
+    <<131, 121, Hash:32, Body/binary>> = Local,
+    Corrupt = <<131, 121, (Hash bxor 1):32, Body/binary>>,
+    CorruptResult = case decode_result(Corrupt, []) of
+        {ok, CorruptValue} -> {ok, CorruptValue =:= Value};
+        Error -> Error
+    end,
+    {Decoded =:= Value, Used =:= byte_size(Nested), SiblingResult, CorruptResult}.
+
 export_admission(Bytes) ->
     %% Keep the target names admitted independently of export availability.
     {{fenced_etf_encode, export_stub_target},
