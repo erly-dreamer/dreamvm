@@ -88,8 +88,12 @@ insufficient direct or cold capacity before allocating the backing.
 Supported immediate-key FlatMap updates resolve a complete pair cohort on the
 stack and publish one keys/value result through the same writer. Exact missing
 keys publish no map, and capacity refusal rolls back the complete tail before
-instruction-boundary growth. Unsupported key and HAMT shapes retain the
-existing point-update owner while those consumers converge.
+instruction-boundary growth. Bounded HAMT key decisions use the same current route and direct point
+writer. Exact cohorts prove every key before writing, and a full small map
+promotes through a fixed bank of its original pairs plus the new association.
+The remaining pairs continue under the same unpublished transaction. Full-hash
+collisions keep canonical key order, including atom names. Unsupported or
+budget-exhausted key decisions retain the existing semantic point owner.
 Direct HAMT point preparation retains a validated logical route rather than
 word/start staging vectors. Its fitting commit replays one sink-backed writer
 under the exact publication and descriptor; replacement drafts use that same

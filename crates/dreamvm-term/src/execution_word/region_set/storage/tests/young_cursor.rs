@@ -251,3 +251,231 @@ fn young_cursor_caught_binary_capacity_error_cannot_publish_a_private_binref() {
     );
     assert_eq!(owner_projection_state(segment.owner()), before);
 }
+
+fn cursor_map_rows(owner: &RegionSetOwner, root: ExecutionWord) -> Vec<(i64, i64)> {
+    owner
+        .with_owner_term_ref(root, |term| {
+            let mut rows = Vec::new();
+            term.visit_map_entries(|key, value| {
+                rows.push((key.as_small().unwrap(), value.as_small().unwrap()));
+                true
+            })
+            .unwrap()
+            .unwrap();
+            rows.sort_unstable();
+            rows
+        })
+        .unwrap()
+}
+
+#[test]
+fn young_cursor_map_cohorts_keep_last_values_and_reject_missing_exact_keys_atomically() {
+    for size in [3, 32, 33] {
+        let domain = Domain::new();
+        let mut young = FreshDirectInput::empty();
+        young.capacity = 8192;
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap();
+        let original: Vec<_> = (0..size).map(|key| (key, key * 2)).collect();
+        let mut roots = Vec::new();
+        let index =
+            map_semantic::append_canonical_direct_map(&mut owner, &domain, &mut roots, &original);
+        let original_word = roots[index];
+        let small = |value| ExecutionWord::small(value).unwrap();
+        let before = owner_projection_state(&owner);
+        let mut state = RegionSetSegmentState::default();
+        let mut segment = owner.open_segment(&mut state);
+        let outcome = build_young(&mut segment, |cursor| {
+            cursor.update_map(
+                true,
+                original_word,
+                &[(small(0), small(17)), (small(77), small(19))],
+            )
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(outcome, RegionSetInlineMapUpdate::ExactKeyAbsent);
+        assert_eq!(owner_projection_state(segment.owner()), before);
+        let outcome = build_young(&mut segment, |cursor| {
+            cursor.update_map(
+                false,
+                original_word,
+                &[
+                    (small(0), small(17)),
+                    (small(77), small(19)),
+                    (small(77), small(23)),
+                ],
+            )
+        })
+        .unwrap()
+        .unwrap();
+        let RegionSetInlineMapUpdate::Updated { word } = outcome else {
+            panic!("association completes");
+        };
+        let mut expected = original.clone();
+        expected[0].1 = 17;
+        expected.push((77, 23));
+        assert_eq!(cursor_map_rows(segment.owner(), word), expected);
+        assert_eq!(cursor_map_rows(segment.owner(), original_word), original);
+        let mut roots = [original_word, word];
+        segment
+            .owner_mut()
+            .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+            .unwrap();
+        assert_eq!(cursor_map_rows(segment.owner(), roots[1]), expected);
+    }
+}
+
+#[test]
+fn young_cursor_hamt_capacity_refusal_rolls_back_for_collection_and_retry() {
+    let domain = Domain::new();
+    let mut young = FreshDirectInput::empty();
+    young.capacity = 8192;
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young,
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let original: Vec<_> = (0..33).map(|key| (key, key * 2)).collect();
+    let mut roots = Vec::new();
+    let index =
+        map_semantic::append_canonical_direct_map(&mut owner, &domain, &mut roots, &original);
+    let mut map = roots[index];
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = owner.open_segment(&mut state);
+    let core = segment.owner().core.as_ref().unwrap();
+    let arity = core.descriptor.young_capacity - core.descriptor.young_len - 2;
+    build_young(&mut segment, |cursor| {
+        cursor.alloc_tuple_with(arity, |_, _| Ok(nil_word()))
+    })
+    .unwrap()
+    .unwrap();
+    let before = owner_projection_state(segment.owner());
+    let pair = [(
+        ExecutionWord::small(0).unwrap(),
+        ExecutionWord::small(99).unwrap(),
+    )];
+    assert!(
+        build_young(&mut segment, |cursor| cursor.update_map(false, map, &pair))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(owner_projection_state(segment.owner()), before);
+    let mut roots = [map];
+    segment
+        .owner_mut()
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+        .unwrap();
+    map = roots[0];
+    let outcome = build_young(&mut segment, |cursor| cursor.update_map(false, map, &pair))
+        .unwrap()
+        .unwrap();
+    let RegionSetInlineMapUpdate::Updated { word } = outcome else {
+        panic!("retry completes");
+    };
+    let mut expected = original;
+    expected[0].1 = 99;
+    assert_eq!(cursor_map_rows(segment.owner(), word), expected);
+}
+
+#[test]
+fn young_cursor_promotion_matches_canonical_layout_through_full_hash_collisions() {
+    struct Capture<'a, 'owner> {
+        source: &'a LiveB5Source<'owner>,
+        rows: &'a mut Vec<(ObjectStorageWord, DirectStartMetadata)>,
+    }
+    impl map_allocation::DirectHamtPointSink for Capture<'_, '_> {
+        fn with_source<R>(
+            &self,
+            read: impl FnOnce(&LiveB5Source<'_>, &RegionSetCore) -> Result<R, B5RelocationRejection>,
+        ) -> Result<R, B5RelocationRejection> {
+            read(self.source, self.source.core)
+        }
+        fn pointer(
+            &self,
+            index: usize,
+        ) -> Result<NonNull<ObjectStorageWord>, B5RelocationRejection> {
+            self.source
+                .core
+                .young
+                .pointer(index)
+                .map_err(B5RelocationRejection::Source)
+        }
+        fn write_word(
+            &mut self,
+            index: usize,
+            word: ObjectStorageWord,
+            metadata: DirectStartMetadata,
+        ) -> Result<(), B5RelocationRejection> {
+            assert_eq!(index, self.rows.len());
+            self.rows.push((word, metadata));
+            Ok(())
+        }
+    }
+    let domain = Domain::new();
+    let mut young = FreshDirectInput::empty();
+    young.capacity = 8192;
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young,
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let source = LiveB5Source::open(&owner).unwrap();
+    for case in 0..3 {
+        let entries =
+            std::array::from_fn::<_, 33, _>(|index| map_allocation::DirectHamtBuildEntry {
+                hash: MapKeyHash64::from_raw(match case {
+                    0 => 0,
+                    1 => (index as u64) << 60,
+                    _ => (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                }),
+                key: ExecutionWord::small(index as i64).unwrap(),
+                value: ExecutionWord::small(index as i64 * 2).unwrap(),
+            });
+        let route = map_allocation::prepare_direct_hamt_route(&entries).unwrap();
+        let expected = map_allocation::build_direct_hamt(source.core, 0, &entries, &route).unwrap();
+        let mut rows = Vec::new();
+        let result = map_allocation::build_small_hamt_promotion(
+            Capture {
+                source: &source,
+                rows: &mut rows,
+            },
+            &entries,
+            &std::array::from_fn(|index| index),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            map_allocation::small_hamt_promotion_words(&entries),
+            expected.words.len()
+        );
+        assert_eq!(result.word_count, expected.words.len());
+        assert_eq!(result.semantic_words, expected.semantic_words);
+        assert_eq!(result.root, expected.root);
+        let expected_rows: Vec<_> = expected
+            .words
+            .iter()
+            .copied()
+            .zip(expected.starts.iter().copied())
+            .collect();
+        assert_eq!(rows, expected_rows);
+    }
+}

@@ -242,9 +242,9 @@ impl YoungCursor<'_> {
         source_word: ExecutionWord,
         pairs: &[(ExecutionWord, ExecutionWord)],
     ) -> Result<RegionSetInlineMapUpdate, YoungAllocError> {
-        let mut input = self
-            .read_flat_map(source_word)
-            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        let Some(mut input) = self.read_flat_map(source_word) else {
+            return self.update_hamt_cohort(exact, source_word, pairs);
+        };
         let mut previous = None;
         for key in &input.keys[..input.count] {
             let rank = immediate_rank(*key).ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
@@ -255,7 +255,7 @@ impl YoungCursor<'_> {
         }
         let mut keys_changed = false;
         let mut values_changed = false;
-        for &(key, value) in pairs {
+        for (pair_index, &(key, value)) in pairs.iter().enumerate() {
             self.qualify(&[key, value])?;
             let rank = immediate_rank(key).ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             if let Some(at) = input.keys[..input.count]
@@ -270,7 +270,8 @@ impl YoungCursor<'_> {
                 return Ok(RegionSetInlineMapUpdate::ExactKeyAbsent);
             }
             if input.count == 32 {
-                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+                let map = self.promote_small_map(&input.keys, &input.values, key, value)?;
+                return self.update_hamt_cohort(false, map, &pairs[pair_index + 1..]);
             }
             let at = input.keys[..input.count]
                 .iter()

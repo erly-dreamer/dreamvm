@@ -5,6 +5,7 @@
 
 use super::*;
 
+mod hamt;
 mod maps;
 
 /// Why a nonmoving construction transaction cannot finish.

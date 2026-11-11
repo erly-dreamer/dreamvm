@@ -284,10 +284,18 @@ impl RegionSetOwner {
         &self,
         source_word: ExecutionWord,
     ) -> Result<Option<(DirectHamtNodeRef, usize)>, PreparedMapUpdateSemanticPlanRejection> {
+        self.map_update_direct_hamt_shape_in(None, source_word)
+    }
+
+    pub(super) fn map_update_direct_hamt_shape_in(
+        &self,
+        geometry: Option<&SegmentGeometry>,
+        source_word: ExecutionWord,
+    ) -> Result<Option<(DirectHamtNodeRef, usize)>, PreparedMapUpdateSemanticPlanRejection> {
         let decoded = source_word
             .decode()
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
-        let source = LiveB5Source::open_region_set_detach(self)
+        let source = LiveB5Source::open_detach_in(self, geometry)
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
         match decoded {
             DecodedExecutionWord::Direct(reference) => {

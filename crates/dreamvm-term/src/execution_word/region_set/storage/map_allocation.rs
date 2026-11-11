@@ -1821,6 +1821,98 @@ impl<S: DirectHamtPointSink> DirectHamtPointBuilder<S> {
     }
 }
 
+// A FlatMap promotion has exactly one more pair than the representation's
+// small-map limit. Its fixed pair bank is semantic input, not a storage cap.
+fn promotion_group(
+    entries: &[DirectHamtBuildEntry; 33],
+    indices: &[usize],
+    depth: usize,
+    slot: usize,
+    output: &mut [usize; 33],
+) -> usize {
+    let mut len = 0;
+    for &index in indices {
+        if hamt_route_index(entries[index].hash.get(), depth) == slot {
+            output[len] = index;
+            len += 1;
+        }
+    }
+    len
+}
+
+fn promotion_words(entries: &[DirectHamtBuildEntry; 33], indices: &[usize], depth: usize) -> usize {
+    if depth != 0 && indices.len() == 1 {
+        return 2;
+    }
+    if depth == 16 {
+        return 2 * indices.len() + indices.len() + 1;
+    }
+    let mut words = if depth == 0 { 3 } else { 2 };
+    let mut group = [0; 33];
+    for slot in 0..16 {
+        let len = promotion_group(entries, indices, depth, slot, &mut group);
+        if len != 0 {
+            words += 1 + promotion_words(entries, &group[..len], depth + 1);
+        }
+    }
+    words
+}
+
+pub(super) fn small_hamt_promotion_words(entries: &[DirectHamtBuildEntry; 33]) -> usize {
+    promotion_words(entries, &std::array::from_fn::<_, 33, _>(|index| index), 0)
+}
+
+fn emit_promotion_group<S: DirectHamtPointSink>(
+    builder: &mut DirectHamtPointBuilder<S>,
+    entries: &[DirectHamtBuildEntry; 33],
+    indices: &[usize],
+    depth: usize,
+) -> Result<ExecutionWord, B5RelocationRejection> {
+    if depth != 0 && indices.len() == 1 {
+        let entry = entries[indices[0]];
+        return builder.append_leaf(entry.key, entry.value);
+    }
+    if depth == 16 {
+        let mut leaves = [ExecutionWord::nil(); 33];
+        for (output, &index) in leaves.iter_mut().zip(indices) {
+            let entry = entries[index];
+            *output = builder.append_leaf(entry.key, entry.value)?;
+        }
+        return builder.append_collision_with(indices.len(), |_, index| Ok(leaves[index]));
+    }
+    let mut children = [None; 16];
+    let mut bitmap = 0;
+    let mut group = [0; 33];
+    for (slot, child) in children.iter_mut().enumerate() {
+        let len = promotion_group(entries, indices, depth, slot, &mut group);
+        if len != 0 {
+            *child = Some(emit_promotion_group(
+                builder,
+                entries,
+                &group[..len],
+                depth + 1,
+            )?);
+            bitmap |= 1_u16 << slot;
+        }
+    }
+    if depth == 0 {
+        builder.append_hamt_head(bitmap, entries.len(), &children)
+    } else {
+        builder.append_bitmap(bitmap, &children)
+    }
+}
+
+pub(super) fn build_small_hamt_promotion<S: DirectHamtPointSink>(
+    sink: S,
+    entries: &[DirectHamtBuildEntry; 33],
+    order: &[usize; 33],
+    allocation_start: usize,
+) -> Result<DirectHamtPointBuild, B5RelocationRejection> {
+    let mut builder = DirectHamtPointBuilder::new(sink, allocation_start);
+    let root = emit_promotion_group(&mut builder, entries, order, 0)?;
+    builder.finish(root)
+}
+
 pub(super) fn direct_hamt_child(
     source: &LiveB5Source<'_>,
     node: DirectHamtNodeRef,
