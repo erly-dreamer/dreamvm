@@ -24,6 +24,19 @@ impl From<RegionSetTermBuildRejection> for YoungAllocError {
     }
 }
 
+/// Accounting published by one complete nonmoving construction cohort.
+#[doc(hidden)]
+pub struct YoungCursorCommit {
+    /// Committed BEAM-semantic construction, distinct from physical storage.
+    pub allocation_words: usize,
+    /// Direct storage and newly built cold-shell pressure.
+    pub physical_words: usize,
+    /// New lease credit to add to the heap owner's existing young policy.
+    pub young_binary_words_added: usize,
+    /// New lease credit to add to the heap owner's existing old policy.
+    pub old_binary_words_added: usize,
+}
+
 /// A rollback-capable writer for the initialized vacant young suffix.
 ///
 /// Only commit makes returned words available to resident root holders. Dropping
@@ -38,8 +51,11 @@ pub struct YoungCursor<'seg> {
     placement: HeapObjectPlacement,
     stock: RegionSetHeapWordObservation,
     allocation_words: usize,
+    physical_words: usize,
+    binary_credit: B5BinaryVHeapScan,
     committed: bool,
     incomplete: bool,
+    compound_incomplete: bool,
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
@@ -55,7 +71,7 @@ impl<'seg> YoungCursor<'seg> {
             .as_ref()
             .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
         if core.descriptor != geometry.descriptor {
-            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant.into());
         }
         debug_assert!(core.validate_geometry().is_ok());
         let initial = core.descriptor;
@@ -76,8 +92,11 @@ impl<'seg> YoungCursor<'seg> {
             placement,
             stock: RegionSetHeapWordObservation::default(),
             allocation_words: 0,
+            physical_words: 0,
+            binary_credit: B5BinaryVHeapScan::default(),
             committed: false,
             incomplete: false,
+            compound_incomplete: false,
             _thread_bound: PhantomData,
         })
     }
@@ -123,6 +142,10 @@ impl<'seg> YoungCursor<'seg> {
                 needed_words: end - self.initial.young_len,
             });
         }
+        self.physical_words = self
+            .physical_words
+            .checked_add(words)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
         self.incomplete = true;
         let placement = self.placement;
         let core = self.core_mut();
@@ -159,12 +182,20 @@ impl<'seg> YoungCursor<'seg> {
     }
 
     fn account(&mut self, words: usize) -> Result<(), YoungAllocError> {
+        self.account_as(words, words)
+    }
+
+    fn account_as(
+        &mut self,
+        stock_words: usize,
+        allocation_words: usize,
+    ) -> Result<(), YoungAllocError> {
         self.stock
-            .include_cold(HeapObjectAge::Fresh, self.placement, words)
+            .include_cold(HeapObjectAge::Fresh, self.placement, stock_words)
             .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
         self.allocation_words = self
             .allocation_words
-            .checked_add(words)
+            .checked_add(allocation_words)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         Ok(())
     }
@@ -300,6 +331,25 @@ impl<'seg> YoungCursor<'seg> {
         &mut self,
         record: ColdRecord,
     ) -> Result<ExecutionWord, YoungAllocError> {
+        let credit = if let ColdRecord::BinaryLease(record) = &record {
+            let mut credit = B5BinaryVHeapScan::default();
+            if !record.borrowed_immutable {
+                fold_binary_lease_charge(
+                    record.generation,
+                    record.policy_credited_words,
+                    1,
+                    &mut credit,
+                )
+                .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+            }
+            credit
+        } else {
+            B5BinaryVHeapScan::default()
+        };
+        let next_credit = self
+            .binary_credit
+            .checked_add(credit)
+            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
         let words = record
             .ordinary_heap_words()
             .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
@@ -338,13 +388,369 @@ impl<'seg> YoungCursor<'seg> {
         }
         core.descriptor.cold_len = core.cold.len();
         self.account(words)?;
+        self.physical_words = self
+            .physical_words
+            .checked_add(words)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        self.binary_credit = next_credit;
         Ok(word)
+    }
+
+    /// Copy a heap binary, admitting its payload backing only when needed.
+    ///
+    /// # Errors
+    /// Rejects unsupported extents, backing refusal or insufficient tail seats.
+    pub fn alloc_heap_binary(&mut self, bytes: &[u8]) -> Result<ExecutionWord, YoungAllocError> {
+        if self.compound_incomplete {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+        }
+        if bytes.len() <= 64 {
+            return self.alloc_inline_binary(bytes, 2 + bytes.len().div_ceil(8));
+        }
+        let bit_len = u64::try_from(bytes.len())
+            .ok()
+            .and_then(|len| len.checked_mul(8))
+            .filter(|len| crate::resident_binary_bit_extent_supported(*len))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let end = self
+            .core()
+            .descriptor
+            .young_len
+            .checked_add(6)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if end > self.young_limit
+            || (self.core().free_cold_slots.is_empty()
+                && self.core().cold.len() == self.core().descriptor.cold_capacity)
+        {
+            return Err(YoungAllocError::OutOfSpace {
+                needed_words: end - self.initial.young_len,
+            });
+        }
+        let mut owned = Vec::new();
+        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Binary, || {
+            owned.try_reserve_exact(bytes.len())
+        })
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        owned.extend_from_slice(bytes);
+        let lease = BinaryOwnerLease::try_from_prepared_bytes(owned)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        // From the first cold mutation through its complete public window,
+        // a caught error must not authorize publication of a private BinRef.
+        self.compound_incomplete = true;
+        let word = self.alloc_cold_record(ColdRecord::BinaryLease(
+            ResidentBinaryLeaseDescriptor::from_validated_owner(
+                BinaryLeaseGeneration::Young,
+                lease,
+            ),
+        ))?;
+        let generation = match word
+            .decode()
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+        {
+            DecodedExecutionWord::External(reference) => self.core().cold
+                [reference.owner_slot() as usize - 1]
+                .generation
+                .get(),
+            _ => unreachable!("the new lease has a cold seat"),
+        };
+        let result = self.alloc_leased_binary_window(bit_len, 0, word, generation)?;
+        self.compound_incomplete = false;
+        Ok(result)
+    }
+
+    fn alloc_inline_binary(
+        &mut self,
+        bytes: &[u8],
+        allocation_words: usize,
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        let data_words = bytes.len().div_ceil(8);
+        let header = ObjectStorageWord::header(ObjectKind::Binary, (2 + data_words) as u64)
+            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        let (start, word) = self.reserve(3 + data_words, DirectStartShape::Boxed)?;
+        let core = self.core_mut();
+        core.young.words[start] = header;
+        core.young.words[start + 1] = ObjectStorageWord::from_raw(BINARY_WINDOW_INLINE);
+        core.young.words[start + 2] = ObjectStorageWord::from_raw((bytes.len() * 8) as u64);
+        for (index, source) in bytes.chunks(8).enumerate() {
+            let mut chunk = [0; 8];
+            chunk[..source.len()].copy_from_slice(source);
+            core.young.words[start + 3 + index] =
+                ObjectStorageWord::from_raw(u64::from_be_bytes(chunk));
+        }
+        self.account_as(2 + data_words, allocation_words)?;
+        self.incomplete = false;
+        Ok(word)
+    }
+
+    fn alloc_leased_binary_window(
+        &mut self,
+        bit_len: u64,
+        bit_start: u64,
+        lease_word: ExecutionWord,
+        generation: u64,
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        // A BinRef is a private support word, never an ordinary BEAM root.
+        // Qualify its exact seat and incarnation at this internal seam.
+        let DecodedExecutionWord::External(reference) = lease_word
+            .decode()
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+        else {
+            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant.into());
+        };
+        let slot = reference
+            .owner_slot()
+            .checked_sub(1)
+            .and_then(|index| self.core().cold.get(index as usize))
+            .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        if reference.kind() != ExternalKind::Boxed
+            || reference.word_offset() != 0
+            || slot.generation.get() != generation
+            || !matches!(slot.record, ColdRecord::BinaryLease(_))
+        {
+            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant.into());
+        }
+        let header = ObjectStorageWord::header(ObjectKind::Binary, 5)
+            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        let (start, word) = self.reserve(6, DirectStartShape::Boxed)?;
+        self.core_mut().young.words[start..start + 6].copy_from_slice(&[
+            header,
+            ObjectStorageWord::from_raw(BINARY_WINDOW_LEASED),
+            ObjectStorageWord::from_raw(bit_len),
+            ObjectStorageWord::from_raw(bit_start),
+            ObjectStorageWord::execution(lease_word),
+            ObjectStorageWord::from_raw(generation),
+        ]);
+        self.account(ERL_SUB_BITS_WORDS)?;
+        self.incomplete = false;
+        Ok(word)
+    }
+
+    /// Build a byte-aligned subbinary under its original qualified backing.
+    ///
+    /// # Errors
+    /// Rejects invalid slices, unsupported writable/literal backing or capacity.
+    pub fn alloc_sub_binary(
+        &mut self,
+        subject_word: ExecutionWord,
+        byte_start: usize,
+        byte_len: usize,
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        enum PreparedPart {
+            Inline {
+                bytes: [u8; 64],
+                byte_len: usize,
+            },
+            Leased {
+                bit_len: u64,
+                absolute_bit_start: u64,
+                lease_word: ExecutionWord,
+                slot_generation: u64,
+            },
+        }
+
+        let Some(byte_end) = byte_start.checked_add(byte_len) else {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+        };
+        let prepared = {
+            let source = LiveB5Source::from_geometry(
+                self.owner,
+                &SegmentGeometry {
+                    descriptor: self.core().descriptor,
+                },
+            )
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            match subject_word
+                .decode()
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+            {
+                DecodedExecutionWord::Direct(reference)
+                    if reference.kind() == DirectKind::Boxed =>
+                {
+                    let (space, start, kind) = source
+                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    if kind != DirectKind::Boxed {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+                    }
+                    let ObjectStorageControl::Header(header) = source
+                        .word(space, start)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                        .decode_control()
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                    else {
+                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant.into());
+                    };
+                    if header.kind() != ObjectKind::Binary {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+                    }
+                    let window = source
+                        .validate_binary_window(space, start, header)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    if window.active_writable_epoch.is_some() || !window.bit_len.is_multiple_of(8) {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+                    }
+                    let total_bytes = usize::try_from(window.bit_len / 8)
+                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                    if byte_end > total_bytes {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+                    }
+                    if byte_len <= 64 {
+                        let mut bytes = [0_u8; 64];
+                        if let Some(lease) = window.lease {
+                            let Some(bit_start) = window.bit_start else {
+                                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+                            };
+                            if !bit_start.is_multiple_of(8) {
+                                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+                            }
+                            let (_, _, record) = source
+                                .record_pointer(lease.slot_index)
+                                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                            if record.binary_lease().writable_epoch != 0 {
+                                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+                            }
+                            let backing = record.binary_lease().owner.accessible_bytes();
+                            let base = usize::try_from(bit_start / 8)
+                                .ok()
+                                .and_then(|b| b.checked_add(byte_start))
+                                .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                            let slice = backing
+                                .get(base..base + byte_len)
+                                .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                            bytes[..byte_len].copy_from_slice(slice);
+                        } else {
+                            let mut all = [0_u8; 64];
+                            let src_words = total_bytes.div_ceil(8);
+                            for w in 0..src_words {
+                                let raw = source
+                                    .word(space, start + 3 + w)
+                                    .map_err(|_| {
+                                        RegionSetTermBuildRejection::OwnerStorageInvariant
+                                    })?
+                                    .raw()
+                                    .to_be_bytes();
+                                let dst_off = w * 8;
+                                let copy_n = (total_bytes - dst_off).min(8);
+                                all[dst_off..dst_off + copy_n].copy_from_slice(&raw[..copy_n]);
+                            }
+                            bytes[..byte_len].copy_from_slice(&all[byte_start..byte_end]);
+                        }
+                        PreparedPart::Inline { bytes, byte_len }
+                    } else {
+                        let (Some(lease), Some(window_bit_start)) =
+                            (window.lease, window.bit_start)
+                        else {
+                            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+                        };
+                        let (_, _, record) = source
+                            .record_pointer(lease.slot_index)
+                            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                        if record.binary_lease().writable_epoch != 0 {
+                            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+                        }
+                        let bit_offset = (byte_start as u64)
+                            .checked_mul(8)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                        let absolute_bit_start = window_bit_start
+                            .checked_add(bit_offset)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                        let bit_len = (byte_len as u64)
+                            .checked_mul(8)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                        let one_based_slot = u32::try_from(lease.slot_index)
+                            .ok()
+                            .and_then(|s| s.checked_add(1))
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                        let lease_word =
+                            ExecutionWord::external(ExternalKind::Boxed, one_based_slot, 0)
+                                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                        PreparedPart::Leased {
+                            bit_len,
+                            absolute_bit_start,
+                            lease_word,
+                            slot_generation: lease.slot_generation.get(),
+                        }
+                    }
+                }
+                DecodedExecutionWord::External(reference)
+                    if reference.kind() == ExternalKind::Boxed && byte_len <= 64 =>
+                {
+                    let Some(view) = term_ref::literal_area_object_view(
+                        self.owner,
+                        &source,
+                        reference,
+                        ExternalKind::Boxed,
+                    )
+                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                    else {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+                    };
+                    if view.shape() != FragmentObjectShape::Binary {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+                    }
+                    let binary = view
+                        .area()
+                        .joined_binary_semantic_view(view.root())
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    if binary.kind() != ObjectKind::Binary || !binary.bit_len().is_multiple_of(8) {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+                    }
+                    let total_bytes = usize::try_from(binary.bit_len() / 8)
+                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                    if byte_end > total_bytes {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+                    }
+                    let mut bytes = [0_u8; 64];
+                    let mut copied = 0_usize;
+                    while copied < byte_len {
+                        let bit_start = ((byte_start + copied) as u64) * 8;
+                        let (chunk, _) = binary
+                            .chunk_bits(bit_start)
+                            .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                        let raw = chunk.to_be_bytes();
+                        let copy_n = (byte_len - copied).min(8);
+                        bytes[copied..copied + copy_n].copy_from_slice(&raw[..copy_n]);
+                        copied += copy_n;
+                    }
+                    PreparedPart::Inline { bytes, byte_len }
+                }
+                _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into()),
+            }
+        };
+
+        match prepared {
+            PreparedPart::Inline { bytes, byte_len } => {
+                self.alloc_inline_binary(&bytes[..byte_len], ERL_SUB_BITS_WORDS)
+            }
+            PreparedPart::Leased {
+                bit_len,
+                absolute_bit_start,
+                lease_word,
+                slot_generation,
+            } => self.alloc_leased_binary_window(
+                bit_len,
+                absolute_bit_start,
+                lease_word,
+                slot_generation,
+            ),
+        }
+    }
+
+    /// Inspect pending scalar accounting before admitting final publication.
+    #[must_use]
+    pub fn allocation_report(&self) -> YoungCursorCommit {
+        YoungCursorCommit {
+            allocation_words: self.allocation_words,
+            physical_words: self.physical_words,
+            young_binary_words_added: self.binary_credit.young_words,
+            old_binary_words_added: self.binary_credit.old_words,
+        }
     }
 
     /// Publish the complete suffix and return committed semantic allocation.
     #[must_use]
-    pub fn commit(mut self) -> Result<usize, YoungAllocError> {
-        if self.incomplete {
+    pub fn commit(mut self) -> Result<YoungCursorCommit, YoungAllocError> {
+        if self.incomplete || self.compound_incomplete {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
         }
         let stock = self.stock;
@@ -358,7 +764,7 @@ impl<'seg> YoungCursor<'seg> {
                 .descriptor;
         }
         self.committed = true;
-        Ok(self.allocation_words)
+        Ok(self.allocation_report())
     }
 }
 

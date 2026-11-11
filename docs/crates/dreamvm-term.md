@@ -79,6 +79,12 @@ consumer-side reduction admission. Commit publishes the common suffix and occupa
 drop restores initialized vacant words, packed starts, cold generations and
 free-list order. A partially filled tuple cannot commit. The process heap owns
 encode-fence admission and committed construction charging around that loan.
+Byte-aligned binary-part results use the same cursor with the existing backing
+qualification. Fresh heap binaries use inline words through the binary limit
+and typed leased backing above it. The commit report separates construction,
+physical pressure and new binary-policy credit. Private lease admission and
+its complete public window form one compound transaction; preflight refuses
+insufficient direct or cold capacity before allocating the backing.
 Other construction families retain their existing writers during convergence.
 
 Fitting nonmoving construction validates the source cohort and prepares every

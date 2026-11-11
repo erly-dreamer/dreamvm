@@ -22210,7 +22210,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     return Ok(None);
                 };
                 let Some(word) = terms
-                    .try_binary_part(subject_word, byte_start, byte_len)
+                    .with_young_cursor(|cursor| {
+                        cursor.alloc_sub_binary(subject_word, byte_start, byte_len)
+                    })
                     .ok()
                     .flatten()
                 else {
@@ -22250,7 +22252,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     return Ok(None);
                 };
                 let Some(word) = terms
-                    .try_binary_part(subject_word, byte_start, byte_len)
+                    .with_young_cursor(|cursor| {
+                        cursor.alloc_sub_binary(subject_word, byte_start, byte_len)
+                    })
                     .ok()
                     .flatten()
                 else {
@@ -22509,7 +22513,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     return Ok(None);
                 };
                 let Some(word) = terms
-                    .try_binary_part(subject_word, byte_start, byte_len)
+                    .with_young_cursor(|cursor| {
+                        cursor.alloc_sub_binary(subject_word, byte_start, byte_len)
+                    })
                     .ok()
                     .flatten()
                 else {
@@ -22547,7 +22553,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     return Ok(None);
                 };
                 let Some(word) = terms
-                    .try_binary_part(subject_word, byte_start, byte_len)
+                    .with_young_cursor(|cursor| {
+                        cursor.alloc_sub_binary(subject_word, byte_start, byte_len)
+                    })
                     .ok()
                     .flatten()
                 else {

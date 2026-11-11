@@ -1290,7 +1290,10 @@ binary and construction accounting; the preadmitted Inbox carrier receives
 the copied cohort afterward without another fallible heap operation.
 
 `ProcessTermScope::with_young_cursor` serves nonmoving cons, tuple and float
-construction through the original `ProcessTermContext` lender. It checks the
+and byte-aligned binary construction through the original `ProcessTermContext`
+lender. It preserves existing binary-policy usage and admits new lease credit
+before publication, charging construction and physical pressure separately.
+It checks the
 encode fence before opening the segment writer, commits only a successful
 callback and charges the complete cohort once. Capacity refusal drops the
 unpublished suffix and retains the caller's original inputs for complete-root

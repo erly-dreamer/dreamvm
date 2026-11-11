@@ -95,18 +95,6 @@ impl<'scope> ProcessTermContext<'scope> {
             .try_put_flat_map_update(exact, source, key, value)
     }
 
-    /// Append a byte-aligned `binary:part` slice in vacant young capacity.
-    #[doc(hidden)]
-    pub fn try_binary_part(
-        &self,
-        subject: ExecutionWord,
-        byte_start: usize,
-        byte_len: usize,
-    ) -> Result<Option<ExecutionWord>, dreamvm_term::RegionSetTermBuildRejection> {
-        self.borrow_mut()
-            .try_binary_part(subject, byte_start, byte_len)
-    }
-
     /// Append an ETS candidate bucket into vacant young capacity via `build`.
     #[doc(hidden)]
     pub fn try_put_ets_bucket_with<E>(

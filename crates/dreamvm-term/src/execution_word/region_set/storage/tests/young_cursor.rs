@@ -126,3 +126,128 @@ fn young_cursor_panic_and_rejected_fill_cannot_publish_partial_tuple() {
     assert!(cursor.commit().is_err());
     assert_eq!(owner_projection_state(segment.owner()), before);
 }
+
+#[test]
+fn young_cursor_binary_windows_keep_distinct_construction_stock_and_pressure() {
+    let domain = Domain::new();
+    for len in [0_usize, 1, 64, 65, 257] {
+        let mut young = FreshDirectInput::empty();
+        young.capacity = 128;
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                descriptor_capacity: 2,
+            },
+        )
+        .unwrap();
+        let bytes: Vec<u8> = (0..len).map(|index| index as u8).collect();
+        let mut state = RegionSetSegmentState::default();
+        let mut segment = owner.open_segment(&mut state);
+        let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+        let binary = cursor.alloc_heap_binary(&bytes).unwrap();
+        let report = cursor.commit().unwrap();
+        let (stock, pressure) = if len <= 64 {
+            (2 + len.div_ceil(8), 3 + len.div_ceil(8))
+        } else {
+            (8, 9)
+        };
+        assert_eq!(report.allocation_words, stock);
+        assert_eq!(report.physical_words, pressure);
+        assert_eq!(
+            report.young_binary_words_added,
+            if len <= 64 { 0 } else { len / 8 }
+        );
+        assert_eq!(segment.heap_word_observation().young_words, stock);
+        let copied = segment
+            .with_term_ref(binary, |term| {
+                term.with_binary_bytes(|bytes| bytes.to_vec())
+            })
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(copied, bytes);
+        let part_len = len.min(3);
+        let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+        let part = cursor.alloc_sub_binary(binary, 0, part_len).unwrap();
+        let report = cursor.commit().unwrap();
+        assert_eq!(report.allocation_words, ERL_SUB_BITS_WORDS);
+        assert_eq!(report.physical_words, 3 + part_len.div_ceil(8));
+        assert_eq!(report.young_binary_words_added, 0);
+        assert_eq!(
+            segment.heap_word_observation().young_words,
+            stock + 2 + part_len.div_ceil(8)
+        );
+        let copied = segment
+            .with_term_ref(part, |term| term.with_binary_bytes(|bytes| bytes.to_vec()))
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(copied, bytes[..part_len]);
+        if len == 257 {
+            let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+            let part = cursor.alloc_sub_binary(binary, 8, 129).unwrap();
+            let report = cursor.commit().unwrap();
+            assert_eq!((report.allocation_words, report.physical_words), (5, 6));
+            assert_eq!(report.young_binary_words_added, 0);
+            let copied = segment
+                .with_term_ref(part, |term| term.with_binary_bytes(|bytes| bytes.to_vec()))
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(copied, bytes[8..137]);
+            let mut roots = [binary, part];
+            segment
+                .owner_mut()
+                .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+                .unwrap();
+            let copied = segment
+                .with_term_ref(roots[1], |term| {
+                    term.with_binary_bytes(|bytes| bytes.to_vec())
+                })
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(copied, bytes[8..137]);
+        }
+    }
+}
+
+#[test]
+fn young_cursor_caught_binary_capacity_error_cannot_publish_a_private_binref() {
+    let domain = Domain::new();
+    let mut young = FreshDirectInput::empty();
+    young.capacity = 5;
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young,
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 1,
+        },
+    )
+    .unwrap();
+    let before = owner_projection_state(&owner);
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = owner.open_segment(&mut state);
+    let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+    assert!(matches!(
+        cursor.alloc_heap_binary(&[0x35; 65]),
+        Err(YoungAllocError::OutOfSpace { .. })
+    ));
+    // Complete preflight refusal leaves no private mutation to publish, even
+    // when a caller deliberately catches it and commits the empty cohort.
+    let report = cursor.commit().unwrap();
+    assert_eq!(
+        (
+            report.allocation_words,
+            report.physical_words,
+            report.young_binary_words_added
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(owner_projection_state(segment.owner()), before);
+}

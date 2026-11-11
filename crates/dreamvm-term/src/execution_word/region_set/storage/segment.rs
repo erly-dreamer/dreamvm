@@ -256,32 +256,6 @@ impl<'o> RegionSetSegment<'o> {
         Some(update)
     }
 
-    /// Append a byte-aligned `binary:part` slice into vacant young capacity,
-    /// returning `(result_word, physical_words, policy_words)`.
-    #[doc(hidden)]
-    pub fn try_append_binary_part(
-        &mut self,
-        subject: ExecutionWord,
-        byte_start: usize,
-        byte_len: usize,
-    ) -> Result<Option<(ExecutionWord, usize, usize)>, RegionSetTermBuildRejection> {
-        if subject == ExecutionWord::non_value() {
-            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-        }
-        let Some(geometry) = self.geometry().copied() else {
-            return Ok(None);
-        };
-        self.owner.qualify_holders_in(&geometry, &[subject])?;
-        let Some((word, descriptor, physical_words, policy_words)) = self
-            .owner
-            .append_binary_part_in_geometry(&geometry, subject, byte_start, byte_len)?
-        else {
-            return Ok(None);
-        };
-        self.published(descriptor);
-        Ok(Some((word, physical_words, policy_words)))
-    }
-
     pub(in crate::execution_word) fn try_append_ets_roots_list(
         &mut self,
         roots: &[crate::execution_word::persistent_map::PersistentRoot],

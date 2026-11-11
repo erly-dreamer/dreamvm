@@ -931,13 +931,26 @@ impl ProcessTermScope<'_> {
             Err(YoungAllocError::OutOfSpace { .. }) => return Ok(None),
             Err(YoungAllocError::Rejected(error)) => return Err(error),
         };
+        let report = cursor.allocation_report();
+        let base = self.policy.region_set_binary_vheap_base();
+        let young_binary_words = base
+            .young_binary_words
+            .checked_add(report.young_binary_words_added)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let old_binary_words = base
+            .old_binary_words
+            .checked_add(report.old_binary_words_added)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
         let words = match cursor.commit() {
             Ok(words) => words,
             Err(YoungAllocError::OutOfSpace { .. }) => return Ok(None),
             Err(YoungAllocError::Rejected(error)) => return Err(error),
         };
-        self.policy.account_constructed_words(words);
-        dreamvm_term::commit_young_alloc_words(words);
+        self.policy
+            .account_constructed_words(words.allocation_words);
+        self.policy
+            .settle_region_set_binary_usage(young_binary_words, old_binary_words);
+        dreamvm_term::commit_young_alloc_words(words.physical_words);
         Ok(Some(built))
     }
 
@@ -966,32 +979,6 @@ impl ProcessTermScope<'_> {
             dreamvm_term::commit_young_alloc_words(allocated_words);
         }
         built
-    }
-
-    /// Append a byte-aligned `binary:part` slice in vacant young capacity.
-    #[doc(hidden)]
-    pub fn try_binary_part(
-        &mut self,
-        subject: ExecutionWord,
-        byte_start: usize,
-        byte_len: usize,
-    ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
-        if self.is_encode_fenced() {
-            return Err(RegionSetTermBuildRejection::EncodeFenced);
-        }
-        let Some((word, physical_words, policy_words)) = self
-            .region
-            .try_append_binary_part(subject, byte_start, byte_len)?
-        else {
-            return Ok(None);
-        };
-        if policy_words > 0 {
-            self.policy.account_constructed_words(policy_words);
-        }
-        if physical_words > 0 {
-            dreamvm_term::commit_young_alloc_words(physical_words);
-        }
-        Ok(Some(word))
     }
 
     /// Append an ETS candidate bucket into vacant young capacity via `build`.
