@@ -467,7 +467,10 @@ its original route owner to distinguish ready work from movement refusal. Succes
 and off-thread send phases advance without a timer sleep; a refused phase
 keeps its original source and retry backoff. A productive bounded detach slice
 prompts the next outer pass without extending the current slice. Completing a Rust-host operation
-can expose a queued apply in the same slot. Timer prompts reuse an already
+can expose a queued apply in the same slot. Off-thread local calls and bare
+sends publish through the same accepted arrival frontier, so a completed call
+cannot bypass earlier staged info or cast messages. A refused call retains its
+original monitored reply route and source until the same publication retries. Timer prompts reuse an already
 armed earlier deadline, while an earlier new deadline admits its own wake.
 
 

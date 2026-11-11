@@ -19833,14 +19833,8 @@ mod selected_apply_route_fail_close_tests {
         scheduler.drain_host_ops();
         assert_eq!(scheduler.io.pending_selected_device_apply_head, None);
         assert_eq!(scheduler.io.pending_selected_device_apply_tail, None);
-        assert!(matches!(
-            scheduler
-                .io
-                .pending_selected_native_apply_fun
-                .as_ref()
-                .map(|pending| &pending.state),
-            Some(crate::io::PendingSelectedNativeApplyFunState::Build { .. })
-        ));
+        assert!(scheduler.io.pending_selected_native_apply_fun.is_none(),
+            "after the device FIFO drains, the invalid fun completes its finite local phases");
         assert!(
             scheduler
                 .drive_one_pending_selected_device_apply_result()

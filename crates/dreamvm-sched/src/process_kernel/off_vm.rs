@@ -1130,54 +1130,65 @@ impl ProcessKernel {
         target: DreamPid,
         message: OwnedTerm,
     ) -> bool {
-        // The destination may belong to a sibling. Retain the same prepared
-        // arrival authority used by native host sends instead of mistaking a
-        // missing local Store row for a dead recipient.
-        let route = match self.state().prepare_resident_delivery_route(&target) {
-            Ok(Some(route)) => route,
-            Ok(None) => {
-                if let Some(incident) = retire_selected_send_values(message) {
-                    crate::host_attachment::retire_panic_contained(incident);
-                }
-                return true;
-            }
-            Err(()) => {
-                self.retry_selected_off_vm_local_send(from, target, message);
-                return true;
-            }
-        };
-        let mut roles = Vec::new();
-        if roles.try_reserve_exact(1).is_err() {
+        if self
+            .publish_selected_off_vm_local_message(&from, &target, &message)
+            .is_err()
+        {
             self.retry_selected_off_vm_local_send(from, target, message);
-            return true;
-        }
-        let payload =
-            dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message.clone());
-        let staged = payload.into_local_message_with_storage(
-            false,
-            dreamvm_resources::SelectedMessageFrom::Process(from.clone()),
-            roles,
-        );
-        let delivery = match route.prepare_user_message_recover(staged) {
-            Ok(delivery) => delivery,
-            Err((route, staged)) => {
-                if let Some(incident) = retire_selected_send_values((route, staged)) {
-                    crate::host_attachment::retire_panic_contained(incident);
-                }
-                self.retry_selected_off_vm_local_send(from, target, message);
-                return true;
-            }
-        };
-        let publication = self.with_resident_owner(|owner| {
-            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
-        });
-        if let Err(incident) = publication {
-            crate::host_attachment::retire_panic_contained(incident);
-        }
-        if let Some(incident) = retire_selected_send_values(message) {
+        } else if let Some(incident) = retire_selected_send_values(message) {
             crate::host_attachment::retire_panic_contained(incident);
         }
         true
+    }
+
+    /// Calls and bare sends join the same accepted arrival frontier. Direct
+    /// Inbox import here could let a call overtake older staged info or cast
+    /// messages when their HostOps complete in one scheduler pass.
+    #[cfg(feature = "beam")]
+    fn publish_selected_off_vm_local_message(
+        &mut self,
+        from: &DreamPid,
+        target: &DreamPid,
+        message: &OwnedTerm,
+    ) -> Result<bool, ()> {
+        let Some(route) = self.state().prepare_resident_delivery_route(target)? else {
+            return Ok(false);
+        };
+        let mut roles = Vec::new();
+        roles.try_reserve_exact(1).map_err(|_| ())?;
+        let staged = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message.clone())
+            .into_local_message_with_storage(
+                false,
+                dreamvm_resources::SelectedMessageFrom::Process(from.clone()),
+                roles,
+            );
+        let delivery = route
+            .prepare_user_message_recover(staged)
+            .map_err(|source| {
+                if let Some(incident) = retire_selected_send_values(source) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            })?;
+        match self.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_message_delivery_with(owner, delivery, || {
+                true
+            })
+        }) {
+            Ok(Ok(true)) => Ok(true),
+            Ok(Ok(false)) => Err(()),
+            Ok(Err(delivery)) => {
+                if let Some(incident) = retire_selected_send_values(delivery) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                Err(())
+            }
+            Err(incident) => {
+                // Publication incidents cannot return an accepted source for
+                // replay. The receiver's original owner contains the effect.
+                crate::host_attachment::retire_panic_contained(incident);
+                Ok(true)
+            }
+        }
     }
 
     #[cfg(feature = "beam")]
@@ -1713,23 +1724,9 @@ impl ProcessKernel {
                 return true;
             }
         }
-        let envelope = OwnedMessageEnvelope::new(
-            message.clone(),
-            StagedToken::Reset,
-            false,
-            dreamvm_resources::SelectedMessageFrom::Process(from.clone()),
-        );
-        match self.publish_selected_message_envelope(&target, envelope, true) {
-            Ok(Some(outcome)) => {
-                if outcome.retirement_incident {
-                    tracing::error!(
-                        target: "dreamvm_sched::off_vm_call",
-                        "selected local call import contained a source retirement panic"
-                    );
-                }
-                drop(message);
-            }
-            Ok(None) => {
+        match self.publish_selected_off_vm_local_message(&from, &target, &message) {
+            Ok(true) => drop(message),
+            Ok(false) => {
                 if let Some(sender) = self.state_mut().take_channel_alias(&alias) {
                     sender.server_down_owned(OwnedTerm::portable_atom(erly_symbols::Atom::known(
                         "noproc",
@@ -1738,17 +1735,19 @@ impl ProcessKernel {
                 drop(message);
             }
             Err(_) => {
-                let sender = self
-                    .state_mut()
-                    .take_channel_alias(&alias)
-                    .expect("a rejected local call retains its monitored reply route");
-                self.restore_pending_eval(alias.clone(), sender);
-                self.pending_selected_off_vm_call = Some(PendingSelectedOffVmCall {
-                    alias,
-                    from,
-                    dest: PendingSelectedOffVmCallDestination::Call(SendDest::LocalPid(target)),
-                    state: PendingSelectedOffVmCallState::Owned(message),
-                });
+                if let Some(sender) = self.state_mut().take_channel_alias(&alias) {
+                    self.restore_pending_eval(alias.clone(), sender);
+                    self.pending_selected_off_vm_call = Some(PendingSelectedOffVmCall {
+                        alias,
+                        from,
+                        dest: PendingSelectedOffVmCallDestination::Call(SendDest::LocalPid(target)),
+                        state: PendingSelectedOffVmCallState::Owned(message),
+                    });
+                } else {
+                    // A sibling can close the monitored target and complete
+                    // this exact alias while publication preparation refuses.
+                    drop(message);
+                }
             }
         }
         true
