@@ -2093,7 +2093,8 @@ fn snapshot_cons_tail_exact_fit_is_atomic_and_survives_collection() {
             .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
             .unwrap();
         let before = owner_projection_state(&owner);
-        let commit = owner.try_append_rooted_snapshot_cons(
+        let commit = append_snapshot_cons_for_test(
+            &mut owner,
             &[retained],
             0,
             ExecutionWord::small(17).unwrap(),

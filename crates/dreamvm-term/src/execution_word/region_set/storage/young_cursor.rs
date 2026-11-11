@@ -118,6 +118,22 @@ impl<'seg> YoungCursor<'seg> {
             .expect("the exclusive cursor retains its core")
     }
 
+    /// Lend the current physical source for source-specific preparation. No
+    /// view can outlive the callback or overlap a subsequent cursor write.
+    pub(super) fn with_source<R>(
+        &self,
+        read: impl FnOnce(&LiveB5Source<'_>) -> R,
+    ) -> Result<R, RegionSetTermBuildRejection> {
+        let source = LiveB5Source::from_geometry(
+            self.owner,
+            &SegmentGeometry {
+                descriptor: self.core().descriptor,
+            },
+        )
+        .map_err(map_term_build_relocation_rejection)?;
+        Ok(read(&source))
+    }
+
     fn qualify(&self, words: &[ExecutionWord]) -> Result<(), YoungAllocError> {
         self.owner.qualify_holders_in(
             &SegmentGeometry {
@@ -334,9 +350,9 @@ impl<'seg> YoungCursor<'seg> {
         &mut self,
         record: ColdRecord,
     ) -> Result<ExecutionWord, YoungAllocError> {
-        let credit = if let ColdRecord::BinaryLease(record) = &record {
-            let mut credit = B5BinaryVHeapScan::default();
-            if !record.borrowed_immutable {
+        let credit = match &record {
+            ColdRecord::BinaryLease(record) if !record.borrowed_immutable => {
+                let mut credit = B5BinaryVHeapScan::default();
                 fold_binary_lease_charge(
                     record.generation,
                     record.policy_credited_words,
@@ -344,39 +360,86 @@ impl<'seg> YoungCursor<'seg> {
                     &mut credit,
                 )
                 .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                credit
             }
-            credit
-        } else {
-            B5BinaryVHeapScan::default()
+            ColdRecord::MagicRef(record) => B5BinaryVHeapScan {
+                young_words: record.get().policy_credited_words(),
+                ..B5BinaryVHeapScan::default()
+            },
+            _ => B5BinaryVHeapScan::default(),
         };
+        let words = record
+            .ordinary_heap_words()
+            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        self.alloc_cold_with(words, credit, || record)
+    }
+
+    /// Observe the next admitted directory seat without withdrawing it. This
+    /// lets a prepared source admit its Fragment receipt before moving payload.
+    pub(super) fn next_cold_slot(
+        &self,
+    ) -> Result<(usize, DescriptorSlotGeneration), YoungAllocError> {
+        if self.core().descriptor.young_len > self.young_limit {
+            return Err(YoungAllocError::OutOfSpace { needed_words: 0 });
+        }
+        let core = self.core();
+        let index = if let Some(&index) = core.free_cold_slots.last() {
+            index as usize
+        } else if core.cold.len() < core.descriptor.cold_capacity {
+            core.cold.len()
+        } else {
+            return Err(YoungAllocError::OutOfSpace { needed_words: 0 });
+        };
+        Ok((
+            index,
+            core.cold
+                .get(index)
+                .map_or(DescriptorSlotGeneration::INITIAL, |slot| slot.generation),
+        ))
+    }
+
+    /// Preflight every scalar admission before invoking the payload move.
+    /// No fallible work remains after `build`, so prepared recipes retain large
+    /// integer and magic payloads on capacity or accounting refusal.
+    pub(super) fn alloc_cold_with(
+        &mut self,
+        words: usize,
+        credit: B5BinaryVHeapScan,
+        build: impl FnOnce() -> ColdRecord,
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        let (index, _) = self.next_cold_slot().map_err(|error| match error {
+            YoungAllocError::OutOfSpace { .. } => YoungAllocError::OutOfSpace {
+                needed_words: words,
+            },
+            error => error,
+        })?;
+        let one_based =
+            u32::try_from(index + 1).map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        let word = ExecutionWord::external(ExternalKind::Boxed, one_based, 0)
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
         let next_credit = self
             .binary_credit
             .checked_add(credit)
             .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-        let words = record
-            .ordinary_heap_words()
+        let mut next_stock = self.stock;
+        next_stock
+            .include_cold(HeapObjectAge::Fresh, self.placement, words)
             .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-        if self.core().descriptor.young_len > self.young_limit {
-            return Err(YoungAllocError::OutOfSpace {
-                needed_words: words,
-            });
-        }
-        let index = if let Some(&index) = self.core().free_cold_slots.last() {
-            index as usize
-        } else {
-            let core = self.core();
-            if core.cold.len() == core.descriptor.cold_capacity {
-                return Err(YoungAllocError::OutOfSpace {
-                    needed_words: words,
-                });
-            }
-            core.cold.len()
-        };
-        let one_based =
-            u32::try_from(index + 1).map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-        let word = ExecutionWord::external(ExternalKind::Boxed, one_based, 0)
+        self.core()
+            .heap_word_stock
+            .checked_add(next_stock)
             .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        let next_allocation = self
+            .allocation_words
+            .checked_add(words)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let next_physical = self
+            .physical_words
+            .checked_add(words)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
         let placement = self.placement;
+        let record = build();
+        debug_assert_eq!(record.ordinary_heap_words().ok(), Some(words));
         let core = self.core_mut();
         if index < core.cold.len() {
             assert!(core.reuse_vacant_record(index, record));
@@ -390,11 +453,9 @@ impl<'seg> YoungCursor<'seg> {
             });
         }
         core.descriptor.cold_len = core.cold.len();
-        self.account(words)?;
-        self.physical_words = self
-            .physical_words
-            .checked_add(words)
-            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        self.stock = next_stock;
+        self.allocation_words = next_allocation;
+        self.physical_words = next_physical;
         self.binary_credit = next_credit;
         Ok(word)
     }

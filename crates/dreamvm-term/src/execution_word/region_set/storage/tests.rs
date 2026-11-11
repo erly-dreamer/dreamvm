@@ -248,15 +248,15 @@ fn committed_heap_stock_tracks_float_direct_append_and_minor_promotion() {
     assert_eq!(owner.heap_word_observation().young_words, 2);
     assert_heap_stock_matches_census(&owner);
 
-    let appended = owner
-        .try_append_rooted_snapshot_cons(
-            &[float],
-            0,
-            ExecutionWord::small(9).unwrap(),
-            RegionSetFragmentInstallVHeapBase::default(),
-        )
-        .expect("the reserved direct tail fits")
-        .exported_root;
+    let appended = append_snapshot_cons_for_test(
+        &mut owner,
+        &[float],
+        0,
+        ExecutionWord::small(9).unwrap(),
+        RegionSetFragmentInstallVHeapBase::default(),
+    )
+    .expect("the reserved direct tail fits")
+    .exported_root;
     assert_eq!(owner.heap_word_observation().young_words, 4);
     assert_heap_stock_matches_census(&owner);
 
@@ -8819,4 +8819,30 @@ fn build_young<R>(
         .commit()
         .expect("a complete test transaction commits");
     Ok(Some(built))
+}
+
+fn append_snapshot_cons_for_test(
+    owner: &mut RegionSetOwner,
+    roots: &[ExecutionWord],
+    accumulator: usize,
+    head: ExecutionWord,
+    base: RegionSetFragmentInstallVHeapBase,
+) -> Option<RegionSetTermBuildCommit> {
+    let tail = *roots.get(accumulator)?;
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = owner.open_segment(&mut state);
+    let word = build_young(&mut segment, |cursor| cursor.alloc_cons(head, tail)).ok()??;
+    Some(RegionSetTermBuildCommit {
+        cohort_outputs: None,
+        rewritten_existing_roots: None,
+        exported_root: word,
+        constructed_objects: 1,
+        constructed_words: 2,
+        allocation_words: 2,
+        fragment_words: 0,
+        fragment_span: None,
+        replacement_young_binary_words: base.young_binary_words,
+        replacement_old_binary_words: base.old_binary_words,
+        retirement_incident: false,
+    })
 }

@@ -99,6 +99,13 @@ word/start staging vectors. Its fitting commit replays one sink-backed writer
 under the exact publication and descriptor; replacement drafts use that same
 algorithm directly. Collision children project on demand. Private node tags,
 semantic stock and draft word-fault checkpoints retain their existing roles.
+Prepared cold leaves, immediate map-snapshot batches and sealed cons recipes
+also use this cursor. A cold leaf preadmits its exact Fragment receipt, directory
+seat and accounting before moving a normalized integer magnitude or magic
+payload out of its original recipe. Scalar snapshots retain their semantic
+batch admission and complete-root growth, then publish the list cohort once.
+Cons dependencies resolve from their validated node offsets under the same
+writer; complete-root growth retains its original inventory and refresh rules.
 Other construction families retain their existing writers during convergence.
 
 Fitting nonmoving construction validates the source cohort and prepares every

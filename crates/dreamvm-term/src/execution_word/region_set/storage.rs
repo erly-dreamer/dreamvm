@@ -12287,34 +12287,6 @@ impl RegionSetOwner {
         Ok((bit_len, descriptor))
     }
 
-    fn try_append_rooted_snapshot_cons(
-        &mut self,
-        existing_roots: &[ExecutionWord],
-        accumulator_root_ordinal: usize,
-        item: ExecutionWord,
-        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
-    ) -> Option<RegionSetTermBuildCommit> {
-        let accumulator = *existing_roots.get(accumulator_root_ordinal)?;
-        let mut state = RegionSetSegmentState::default();
-        let mut segment = self.open_segment(&mut state);
-        let mut cursor = segment.open_young_cursor().ok()??;
-        let result = cursor.alloc_cons(item, accumulator).ok()?;
-        cursor.commit().ok()?;
-        Some(RegionSetTermBuildCommit {
-            cohort_outputs: None,
-            rewritten_existing_roots: None,
-            exported_root: result,
-            constructed_objects: 1,
-            constructed_words: 2,
-            allocation_words: 2,
-            fragment_words: 0,
-            fragment_span: None,
-            replacement_young_binary_words: binary_vheap_base.young_binary_words,
-            replacement_old_binary_words: binary_vheap_base.old_binary_words,
-            retirement_incident: false,
-        })
-    }
-
     fn visit_unread_descriptor_fields(
         source: &LiveB5Source<'_>,
         index: usize,

@@ -118,15 +118,15 @@ fn b5_minor_promotes_only_the_previous_young_survivors_after_growth() {
         .words
         .as_ptr()
         .addr();
-    let fresh = owner
-        .try_append_rooted_snapshot_cons(
-            &grown.roots,
-            0,
-            ExecutionWord::small(17).unwrap(),
-            RegionSetFragmentInstallVHeapBase::default(),
-        )
-        .expect("the fresh cons fits after the relocated survivor")
-        .exported_root;
+    let fresh = append_snapshot_cons_for_test(
+        &mut owner,
+        &grown.roots,
+        0,
+        ExecutionWord::small(17).unwrap(),
+        RegionSetFragmentInstallVHeapBase::default(),
+    )
+    .expect("the fresh cons fits after the relocated survivor")
+    .exported_root;
     let second = owner
         .collect_stopped_for(
             &domain.lease,
@@ -152,15 +152,15 @@ fn b5_minor_promotes_only_the_previous_young_survivors_after_growth() {
         .expect("full collection returns all retained cells to young space");
     assert_eq!(full.owner.generation_word_lens(), (4, 0));
     owner = full.owner;
-    let fresh = owner
-        .try_append_rooted_snapshot_cons(
-            &full.roots,
-            0,
-            ExecutionWord::small(23).unwrap(),
-            RegionSetFragmentInstallVHeapBase::default(),
-        )
-        .expect("a new cons fits after the full-collection survivors")
-        .exported_root;
+    let fresh = append_snapshot_cons_for_test(
+        &mut owner,
+        &full.roots,
+        0,
+        ExecutionWord::small(23).unwrap(),
+        RegionSetFragmentInstallVHeapBase::default(),
+    )
+    .expect("a new cons fits after the full-collection survivors")
+    .exported_root;
     let after_full = owner
         .collect_stopped_for(
             &domain.lease,
@@ -368,15 +368,15 @@ fn b5_minor_preserves_survivor_age_after_compacting_a_dead_prefix_object() {
         .ok()
         .expect("both original cons cells become young survivors");
     let mut owner = survivors.owner;
-    let fresh = owner
-        .try_append_rooted_snapshot_cons(
-            &survivors.roots,
-            1,
-            ExecutionWord::small(31).unwrap(),
-            RegionSetFragmentInstallVHeapBase::default(),
-        )
-        .unwrap()
-        .exported_root;
+    let fresh = append_snapshot_cons_for_test(
+        &mut owner,
+        &survivors.roots,
+        1,
+        ExecutionWord::small(31).unwrap(),
+        RegionSetFragmentInstallVHeapBase::default(),
+    )
+    .unwrap()
+    .exported_root;
     let compacted = owner
         .collect_stopped(Box::new([fresh]))
         .ok()
@@ -443,15 +443,15 @@ fn b5_minor_refusal_preserves_original_survivor_and_cold_ages() {
             .ok()
             .expect("the original graph establishes survivor metadata");
         let mut owner = first.owner;
-        let root = owner
-            .try_append_rooted_snapshot_cons(
-                &first.roots,
-                0,
-                ExecutionWord::small(37).unwrap(),
-                RegionSetFragmentInstallVHeapBase::default(),
-            )
-            .unwrap()
-            .exported_root;
+        let root = append_snapshot_cons_for_test(
+            &mut owner,
+            &first.roots,
+            0,
+            ExecutionWord::small(37).unwrap(),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_root;
         let before = owner_projection_state(&owner);
         assert_eq!(before.descriptor.young_survivor_words, 2);
         assert_eq!(before.cold_ages.as_ref(), [HeapObjectAge::Survivor]);

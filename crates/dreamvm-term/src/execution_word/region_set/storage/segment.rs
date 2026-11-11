@@ -232,10 +232,17 @@ impl<'o> RegionSetSegment<'o> {
     pub fn open_young_cursor(
         &mut self,
     ) -> Result<Option<YoungCursor<'_>>, RegionSetTermBuildRejection> {
+        self.open_young_cursor_in(HeapObjectPlacement::Heap)
+    }
+
+    pub(super) fn open_young_cursor_in(
+        &mut self,
+        placement: HeapObjectPlacement,
+    ) -> Result<Option<YoungCursor<'_>>, RegionSetTermBuildRejection> {
         let Some(geometry) = self.geometry().copied() else {
             return Ok(None);
         };
-        YoungCursor::open(self.owner, self.state, geometry, HeapObjectPlacement::Heap).map(Some)
+        YoungCursor::open(self.owner, self.state, geometry, placement).map(Some)
     }
 
     pub(in crate::execution_word) fn try_append_ets_roots_list(
