@@ -119,6 +119,9 @@ limits. Completed asynchronous consumers can retain the unchanged source and
 retry allocation without repeating their host operation; permanent capacity
 and identity failures remain typed terminals.
 
+Checked scalar wire reads, atom decoding, signed integer fields and legacy
+float grammar share one internal reader. Reference parsing keeps its bounded
+wire IDs in fixed storage before canonical receiving-domain classification.
 The selected decoder validates structure before destination admission. It
 preserves wire-order atom and export effects, rejects duplicate map keys,
 and stops after the first complete term when trailing bytes are present.

@@ -264,6 +264,9 @@ pub enum SelectedEtfTermBuildOp {
     },
 }
 
+mod wire;
+use wire::ReadCursor;
+
 use SelectedEtfTermBuildOp as BuildOp;
 
 mod direct_tag {
@@ -400,13 +403,12 @@ enum DirectRecipeProgress {
 
 struct DirectRecipeDecoder {
     bytes: Box<[u8]>,
-    pos: usize,
+    input: ReadCursor,
     identity_domain: VmIdentityDomain,
     safe: bool,
     local_depth: usize,
     limits: SelectedEtfTermBuildLimits,
     decode_limits: DecodeLimits,
-    maximum_payload_bytes: usize,
     frames: Vec<(DirectDecodeFrame, u32)>,
     phase: DirectDecodePhase,
     ops: Vec<BuildOp>,
@@ -428,13 +430,12 @@ impl DirectRecipeDecoder {
     ) -> Self {
         Self {
             bytes,
-            pos: start,
+            input: ReadCursor::new(start, maximum_payload_bytes),
             identity_domain,
             safe,
             local_depth: 0,
             limits,
             decode_limits,
-            maximum_payload_bytes,
             frames: Vec::new(),
             phase: DirectDecodePhase::Read { depth: 0 },
             ops: Vec::new(),
@@ -447,55 +448,6 @@ impl DirectRecipeDecoder {
 
     fn malformed(error: erly_etf::DecodeError) -> SelectedEtfDecodeFailure {
         SelectedEtfDecodeFailure::Badarg(EtfError::Decode(error))
-    }
-
-    fn read_u8(&mut self) -> Result<u8, SelectedEtfDecodeFailure> {
-        Ok(self.read_bytes(1)?[0])
-    }
-
-    fn read_u16(&mut self) -> Result<u16, SelectedEtfDecodeFailure> {
-        let bytes: [u8; 2] = self
-            .read_bytes(2)?
-            .try_into()
-            .expect("two requested ETF bytes have width two");
-        Ok(u16::from_be_bytes(bytes))
-    }
-
-    fn read_u32(&mut self) -> Result<u32, SelectedEtfDecodeFailure> {
-        let bytes: [u8; 4] = self
-            .read_bytes(4)?
-            .try_into()
-            .expect("four requested ETF bytes have width four");
-        Ok(u32::from_be_bytes(bytes))
-    }
-
-    fn read_u64(&mut self) -> Result<u64, SelectedEtfDecodeFailure> {
-        let bytes: [u8; 8] = self
-            .read_bytes(8)?
-            .try_into()
-            .expect("eight requested ETF bytes have width eight");
-        Ok(u64::from_be_bytes(bytes))
-    }
-
-    fn read_bytes(&mut self, len: usize) -> Result<&[u8], SelectedEtfDecodeFailure> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or_else(|| Self::malformed(erly_etf::DecodeError::Truncated))?;
-        if end > self.maximum_payload_bytes {
-            return Err(SelectedEtfDecodeFailure::Badarg(
-                EtfError::SizeLimitExceeded {
-                    size: end,
-                    max: self.maximum_payload_bytes,
-                },
-            ));
-        }
-        let bytes = self
-            .bytes
-            .get(self.pos..end)
-            .ok_or_else(|| Self::malformed(erly_etf::DecodeError::Truncated))?;
-        self.pos = end;
-        Ok(bytes)
     }
 
     fn charge_term(&mut self, count: usize) -> Result<(), SelectedEtfDecodeFailure> {
@@ -557,53 +509,18 @@ impl DirectRecipeDecoder {
     }
 
     fn read_atom_for_tag(&mut self, tag: u8) -> Result<Atom, SelectedEtfDecodeFailure> {
-        let invalid = || Self::malformed(erly_etf::DecodeError::InvalidAtom);
-        let atom = match tag {
-            direct_tag::ATOM_UTF8 => {
-                let len = usize::from(self.read_u16()?);
-                Atom::from_utf8(self.read_bytes(len)?).map_err(|_| invalid())?
-            }
-            direct_tag::SMALL_ATOM_UTF8 => {
-                let len = usize::from(self.read_u8()?);
-                Atom::from_utf8(self.read_bytes(len)?).map_err(|_| invalid())?
-            }
-            direct_tag::ATOM => {
-                let len = usize::from(self.read_u16()?);
-                Atom::from_latin1(self.read_bytes(len)?).map_err(|_| invalid())?
-            }
-            direct_tag::SMALL_ATOM => {
-                let len = usize::from(self.read_u8()?);
-                Atom::from_latin1(self.read_bytes(len)?).map_err(|_| invalid())?
-            }
-            direct_tag::ATOM_INTERNAL_REF2 => {
-                let index = u32::from(self.read_u16()?);
-                dreamvm_term::atom_registry::resolve(index)
-                    .map(|entry| entry.atom_index().atom().clone())
-                    .ok_or_else(invalid)?
-            }
-            direct_tag::ATOM_INTERNAL_REF3 => {
-                let index = (u32::from(self.read_u8()?) << 16) | u32::from(self.read_u16()?);
-                dreamvm_term::atom_registry::resolve(index)
-                    .map(|entry| entry.atom_index().atom().clone())
-                    .ok_or_else(invalid)?
-            }
-            direct_tag::ATOM_CACHE_REF => {
-                let _ = self.read_u8()?;
-                return Err(Self::malformed(erly_etf::DecodeError::AtomCacheRef));
-            }
-            other => return Err(Self::malformed(erly_etf::DecodeError::UnknownTag(other))),
-        };
+        let atom = self.input.read_atom_for_tag(&self.bytes, tag)?;
         self.retain_atom(&atom)?;
         Ok(atom)
     }
 
     fn read_atom(&mut self) -> Result<Atom, SelectedEtfDecodeFailure> {
-        let tag = self.read_u8()?;
+        let tag = self.input.read_u8(&self.bytes)?;
         self.read_atom_for_tag(tag)
     }
 
     fn read_identity_node(&mut self) -> Result<DirectIdentityNode, SelectedEtfDecodeFailure> {
-        let tag = self.read_u8()?;
+        let tag = self.input.read_u8(&self.bytes)?;
         if tag == direct_tag::NIL {
             if self.local_depth == 0 {
                 return Err(Self::malformed(erly_etf::DecodeError::UnknownTag(tag)));
@@ -616,7 +533,7 @@ impl DirectRecipeDecoder {
     }
 
     fn tiny_creation(&mut self, tag: u8) -> Result<u32, SelectedEtfDecodeFailure> {
-        let value = self.read_u8()?;
+        let value = self.input.read_u8(&self.bytes)?;
         if value > 3 {
             return Err(Self::malformed(erly_etf::DecodeError::InvalidCreation {
                 tag,
@@ -738,58 +655,12 @@ impl DirectRecipeDecoder {
         Ok(())
     }
 
-    fn read_integer_i64(&mut self) -> Result<i64, SelectedEtfDecodeFailure> {
-        let tag = self.read_u8()?;
-        match tag {
-            direct_tag::SMALL_INTEGER => Ok(i64::from(self.read_u8()?)),
-            direct_tag::INTEGER => Ok(i64::from(self.read_u32()? as i32)),
-            direct_tag::SMALL_BIG | direct_tag::LARGE_BIG => {
-                let digit_count = if tag == direct_tag::SMALL_BIG {
-                    usize::from(self.read_u8()?)
-                } else {
-                    usize::try_from(self.read_u32()?)
-                        .map_err(|_| SelectedEtfDecodeFailure::SystemLimit)?
-                };
-                let negative = self.read_u8()? != 0;
-                let digits = self.read_bytes(digit_count)?;
-                if digit_count > 8
-                    || digits
-                        .get(8..)
-                        .is_some_and(|rest| rest.iter().any(|b| *b != 0))
-                {
-                    return Err(Self::malformed(erly_etf::DecodeError::IntegerOutOfRangeI32));
-                }
-                let mut magnitude = [0_u8; 8];
-                magnitude[..digits.len().min(8)].copy_from_slice(&digits[..digits.len().min(8)]);
-                let magnitude = u64::from_le_bytes(magnitude);
-                if negative {
-                    i64::try_from(magnitude)
-                        .ok()
-                        .and_then(i64::checked_neg)
-                        .ok_or_else(|| Self::malformed(erly_etf::DecodeError::IntegerOutOfRangeI32))
-                } else {
-                    i64::try_from(magnitude)
-                        .map_err(|_| Self::malformed(erly_etf::DecodeError::IntegerOutOfRangeI32))
-                }
-            }
-            _ => Err(Self::malformed(erly_etf::DecodeError::IntegerOutOfRangeI32)),
-        }
-    }
-
-    fn read_new_fun_word(&mut self) -> Result<u32, SelectedEtfDecodeFailure> {
-        let value = self.read_integer_i64()?;
-        if !(-(1_i64 << 59)..=(1_i64 << 59) - 1).contains(&value) {
-            return Err(Self::malformed(erly_etf::DecodeError::IntegerOutOfRangeI32));
-        }
-        Ok(value as u32)
-    }
-
     fn read_pid_for_tag(&mut self, tag: u8) -> Result<dreamvm_term::Pid, SelectedEtfDecodeFailure> {
         let node = self.read_identity_node()?;
-        let id = self.read_u32()?;
-        let serial = self.read_u32()?;
+        let id = self.input.read_u32(&self.bytes)?;
+        let serial = self.input.read_u32(&self.bytes)?;
         let creation = match tag {
-            direct_tag::NEW_PID => self.read_u32()?,
+            direct_tag::NEW_PID => self.input.read_u32(&self.bytes)?,
             direct_tag::PID => self.tiny_creation(tag)?,
             _ => return Err(Self::malformed(erly_etf::DecodeError::UnknownTag(tag))),
         };
@@ -802,9 +673,18 @@ impl DirectRecipeDecoder {
     ) -> Result<dreamvm_term::Port, SelectedEtfDecodeFailure> {
         let node = self.read_identity_node()?;
         let (id, creation) = match tag {
-            direct_tag::V4_PORT => (self.read_u64()?, self.read_u32()?),
-            direct_tag::NEW_PORT => (u64::from(self.read_u32()?), self.read_u32()?),
-            direct_tag::PORT => (u64::from(self.read_u32()?), self.tiny_creation(tag)?),
+            direct_tag::V4_PORT => (
+                self.input.read_u64(&self.bytes)?,
+                self.input.read_u32(&self.bytes)?,
+            ),
+            direct_tag::NEW_PORT => (
+                u64::from(self.input.read_u32(&self.bytes)?),
+                self.input.read_u32(&self.bytes)?,
+            ),
+            direct_tag::PORT => (
+                u64::from(self.input.read_u32(&self.bytes)?),
+                self.tiny_creation(tag)?,
+            ),
             _ => return Err(Self::malformed(erly_etf::DecodeError::UnknownTag(tag))),
         };
         self.make_port(node, id, creation)
@@ -813,14 +693,18 @@ impl DirectRecipeDecoder {
     fn read_ref_for_tag(&mut self, tag: u8) -> Result<dreamvm_term::Ref, SelectedEtfDecodeFailure> {
         let (count, node, creation) = match tag {
             direct_tag::NEWER_REFERENCE => {
-                let count = usize::from(self.read_u16()?);
+                let count = usize::from(self.input.read_u16(&self.bytes)?);
                 if count > 5 {
                     return Err(Self::malformed(erly_etf::DecodeError::RefTooManyIds));
                 }
-                (count, self.read_identity_node()?, self.read_u32()?)
+                (
+                    count,
+                    self.read_identity_node()?,
+                    self.input.read_u32(&self.bytes)?,
+                )
             }
             direct_tag::NEW_REFERENCE => {
-                let count = usize::from(self.read_u16()?);
+                let count = usize::from(self.input.read_u16(&self.bytes)?);
                 if count > 5 {
                     return Err(Self::malformed(erly_etf::DecodeError::RefTooManyIds));
                 }
@@ -829,19 +713,17 @@ impl DirectRecipeDecoder {
             // REFERENCE_EXT is the one layout that carries its id before the creation.
             direct_tag::REFERENCE => {
                 let node = self.read_identity_node()?;
-                let id = self.read_u32()?;
+                let id = self.input.read_u32(&self.bytes)?;
                 let creation = self.tiny_creation(tag)?;
-                return self.finish_legacy_ref(tag, node, creation, vec![id]);
+                return self.finish_legacy_ref(tag, node, creation, &[id]);
             }
             _ => return Err(Self::malformed(erly_etf::DecodeError::UnknownTag(tag))),
         };
-        let mut ids = Vec::new();
-        ids.try_reserve_exact(count)
-            .map_err(|_| SelectedEtfDecodeFailure::Capacity)?;
-        for _ in 0..count {
-            ids.push(self.read_u32()?);
+        let mut ids = [0; 5];
+        for id in &mut ids[..count] {
+            *id = self.input.read_u32(&self.bytes)?;
         }
-        self.finish_legacy_ref(tag, node, creation, ids)
+        self.finish_legacy_ref(tag, node, creation, &ids[..count])
     }
 
     fn finish_legacy_ref(
@@ -849,7 +731,7 @@ impl DirectRecipeDecoder {
         tag: u8,
         node: DirectIdentityNode,
         creation: u32,
-        ids: Vec<u32>,
+        ids: &[u32],
     ) -> Result<dreamvm_term::Ref, SelectedEtfDecodeFailure> {
         if matches!(tag, direct_tag::NEW_REFERENCE | direct_tag::REFERENCE)
             && ids.first().is_some_and(|word| *word >= 1 << 18)
@@ -858,92 +740,14 @@ impl DirectRecipeDecoder {
                 EtfError::LegacyReferenceNumberOutOfRange,
             ));
         }
-        self.make_ref(node, creation, &ids)
-    }
-
-    fn parse_legacy_float_field(raw: &[u8]) -> Result<f64, erly_etf::DecodeError> {
-        let Some(end) = raw.iter().position(|&b| b == 0) else {
-            return Err(erly_etf::DecodeError::InvalidLegacyFloat);
-        };
-        let slice = &raw[..end];
-        if slice.is_empty() || slice.len() > 31 {
-            return Err(erly_etf::DecodeError::InvalidLegacyFloat);
-        }
-        let mut buf = [0_u8; 31];
-        let mut i = 0;
-
-        // 1. Optional '+' | '-'
-        if i < slice.len() && (slice[i] == b'+' || slice[i] == b'-') {
-            buf[i] = slice[i];
-            i += 1;
-        }
-
-        // 2. At least one ASCII digit
-        let start_digits = i;
-        while i < slice.len() && slice[i].is_ascii_digit() {
-            buf[i] = slice[i];
-            i += 1;
-        }
-        if i == start_digits {
-            return Err(erly_etf::DecodeError::InvalidLegacyFloat);
-        }
-
-        // 3. Required '.' or ',' (normalized to '.')
-        if i >= slice.len() || (slice[i] != b'.' && slice[i] != b',') {
-            return Err(erly_etf::DecodeError::InvalidLegacyFloat);
-        }
-        buf[i] = b'.';
-        i += 1;
-
-        // 4. At least one ASCII digit
-        let frac_digits = i;
-        while i < slice.len() && slice[i].is_ascii_digit() {
-            buf[i] = slice[i];
-            i += 1;
-        }
-        if i == frac_digits {
-            return Err(erly_etf::DecodeError::InvalidLegacyFloat);
-        }
-
-        // 5. Optional exponent: 'e' | 'E', optional '+' | '-', at least one ASCII digit
-        if i < slice.len() && (slice[i] == b'e' || slice[i] == b'E') {
-            buf[i] = slice[i];
-            i += 1;
-            if i < slice.len() && (slice[i] == b'+' || slice[i] == b'-') {
-                buf[i] = slice[i];
-                i += 1;
-            }
-            let exp_digits = i;
-            while i < slice.len() && slice[i].is_ascii_digit() {
-                buf[i] = slice[i];
-                i += 1;
-            }
-            if i == exp_digits {
-                return Err(erly_etf::DecodeError::InvalidLegacyFloat);
-            }
-        }
-
-        // 6. Must reach end (immediate NUL terminator, no trailing chars or whitespace)
-        if i != slice.len() {
-            return Err(erly_etf::DecodeError::InvalidLegacyFloat);
-        }
-
-        let text = core::str::from_utf8(&buf[..end])
-            .map_err(|_| erly_etf::DecodeError::InvalidLegacyFloat)?;
-        let value = text
-            .parse::<f64>()
-            .map_err(|_| erly_etf::DecodeError::InvalidLegacyFloat)?;
-        if !value.is_finite() {
-            return Err(erly_etf::DecodeError::InvalidLegacyFloat);
-        }
-        Ok(value)
+        self.make_ref(node, creation, ids)
     }
 
     fn read_step(&mut self) -> Result<DirectDecodeStep, SelectedEtfDecodeFailure> {
-        let tag = self.read_u8()?;
+        let tag = self.input.read_u8(&self.bytes)?;
         if tag == direct_tag::LOCAL {
-            let expected_hash = self.read_u32()?;
-            let body_start = self.pos;
+            let expected_hash = self.input.read_u32(&self.bytes)?;
+            let body_start = self.input.pos;
             self.local_depth = self
                 .local_depth
                 .checked_add(1)
@@ -958,23 +762,23 @@ impl DirectRecipeDecoder {
         // `begin_scalar` owns them.
         match tag {
             direct_tag::SMALL_INTEGER => {
-                let value = i64::from(self.read_u8()?);
+                let value = i64::from(self.input.read_u8(&self.bytes)?);
                 self.push_op(BuildOp::Small(value))?;
             }
             direct_tag::INTEGER => {
-                let value = i64::from(self.read_u32()? as i32);
+                let value = i64::from(self.input.read_u32(&self.bytes)? as i32);
                 self.push_op(BuildOp::Small(value))?;
             }
             direct_tag::NEW_FLOAT => {
-                let value = f64::from_bits(self.read_u64()?);
+                let value = f64::from_bits(self.input.read_u64(&self.bytes)?);
                 if !value.is_finite() {
                     return Err(Self::malformed(erly_etf::DecodeError::NonFiniteFloat));
                 }
                 self.push_op(BuildOp::Float(value))?;
             }
             direct_tag::FLOAT => {
-                let raw = self.read_bytes(31)?;
-                let value = Self::parse_legacy_float_field(raw).map_err(Self::malformed)?;
+                let raw = self.input.read_bytes(&self.bytes, 31)?;
+                let value = ReadCursor::parse_legacy_float_field(raw).map_err(Self::malformed)?;
                 self.push_op(BuildOp::Float(value))?;
             }
             direct_tag::ATOM
@@ -987,15 +791,15 @@ impl DirectRecipeDecoder {
                 self.push_op(BuildOp::Atom(atom))?;
             }
             direct_tag::ATOM_CACHE_REF => {
-                let _ = self.read_u8()?;
+                let _ = self.input.read_u8(&self.bytes)?;
                 return Err(Self::malformed(erly_etf::DecodeError::AtomCacheRef));
             }
             direct_tag::NIL => self.push_op(BuildOp::Nil)?,
             direct_tag::SMALL_TUPLE | direct_tag::LARGE_TUPLE => {
                 let arity = if tag == direct_tag::SMALL_TUPLE {
-                    usize::from(self.read_u8()?)
+                    usize::from(self.input.read_u8(&self.bytes)?)
                 } else {
-                    let arity = self.read_u32()?;
+                    let arity = self.input.read_u32(&self.bytes)?;
                     if arity > (1 << 24) - 1 {
                         return Err(Self::malformed(erly_etf::DecodeError::TupleArityTooLarge {
                             declared: arity,
@@ -1014,7 +818,7 @@ impl DirectRecipeDecoder {
                 }
             }
             direct_tag::LIST => {
-                let length = usize::try_from(self.read_u32()?)
+                let length = usize::try_from(self.input.read_u32(&self.bytes)?)
                     .map_err(|_| SelectedEtfDecodeFailure::SystemLimit)?;
                 return Ok(DirectDecodeStep::Child(DirectDecodeFrame::List {
                     remaining: length
@@ -1024,7 +828,7 @@ impl DirectRecipeDecoder {
                 }));
             }
             direct_tag::MAP => {
-                let pairs = usize::try_from(self.read_u32()?)
+                let pairs = usize::try_from(self.input.read_u32(&self.bytes)?)
                     .map_err(|_| SelectedEtfDecodeFailure::SystemLimit)?;
                 if pairs == 0 {
                     self.push_op(BuildOp::Map(0))?;
@@ -1038,9 +842,9 @@ impl DirectRecipeDecoder {
                 }
             }
             direct_tag::RECORD => {
-                let count = usize::try_from(self.read_u32()?)
+                let count = usize::try_from(self.input.read_u32(&self.bytes)?)
                     .map_err(|_| SelectedEtfDecodeFailure::SystemLimit)?;
-                let is_exported = match self.read_u8()? {
+                let is_exported = match self.input.read_u8(&self.bytes)? {
                     0 => false,
                     1 => true,
                     value => {
@@ -1091,7 +895,7 @@ impl DirectRecipeDecoder {
             direct_tag::EXPORT => {
                 let module = self.read_atom()?;
                 let function = self.read_atom()?;
-                let arity = self.read_integer_i64()?;
+                let arity = self.input.read_integer_i64(&self.bytes)?;
                 if !(0..=(1_i64 << 59) - 1).contains(&arity) {
                     return Err(Self::malformed(erly_etf::DecodeError::InvalidExportArity));
                 }
@@ -1122,14 +926,15 @@ impl DirectRecipeDecoder {
                 })?;
             }
             direct_tag::NEW_FUN => {
-                let _size = self.read_u32()?;
-                let arity = u32::from(self.read_u8()?);
+                let _size = self.input.read_u32(&self.bytes)?;
+                let arity = u32::from(self.input.read_u8(&self.bytes)?);
                 let new_uniq: [u8; 16] = self
-                    .read_bytes(16)?
+                    .input
+                    .read_bytes(&self.bytes, 16)?
                     .try_into()
                     .expect("sixteen requested ETF bytes have width sixteen");
-                let index = self.read_u32()?;
-                let remaining = usize::try_from(self.read_u32()?)
+                let index = self.input.read_u32(&self.bytes)?;
+                let remaining = usize::try_from(self.input.read_u32(&self.bytes)?)
                     .map_err(|_| SelectedEtfDecodeFailure::SystemLimit)?;
                 if remaining > 255 {
                     return Err(Self::malformed(
@@ -1139,9 +944,9 @@ impl DirectRecipeDecoder {
                     ));
                 }
                 let module = self.read_atom()?;
-                let old_index = self.read_new_fun_word()? as i32;
-                let old_uniq = self.read_new_fun_word()?;
-                let creator_tag = self.read_u8()?;
+                let old_index = self.input.read_new_fun_word(&self.bytes)? as i32;
+                let old_uniq = self.input.read_new_fun_word(&self.bytes)?;
+                let creator_tag = self.input.read_u8(&self.bytes)?;
                 if !matches!(creator_tag, direct_tag::NEW_PID | direct_tag::PID) {
                     return Err(Self::malformed(erly_etf::DecodeError::NewFunPidExpected {
                         observed_tag: creator_tag,
@@ -1188,7 +993,7 @@ impl DirectRecipeDecoder {
     }
 
     fn begin_scalar(&mut self) -> Result<Option<DirectScalar>, SelectedEtfDecodeFailure> {
-        let Some(tag) = self.bytes.get(self.pos).copied() else {
+        let Some(tag) = self.bytes.get(self.input.pos).copied() else {
             return Err(Self::malformed(erly_etf::DecodeError::Truncated));
         };
         if !matches!(
@@ -1201,14 +1006,14 @@ impl DirectRecipeDecoder {
         ) {
             return Ok(None);
         }
-        let _ = self.read_u8()?;
+        let _ = self.input.read_u8(&self.bytes)?;
         self.charge_term(1)?;
         match tag {
             direct_tag::SMALL_BIG | direct_tag::LARGE_BIG => {
                 let digit_count = if tag == direct_tag::SMALL_BIG {
-                    usize::from(self.read_u8()?)
+                    usize::from(self.input.read_u8(&self.bytes)?)
                 } else {
-                    usize::try_from(self.read_u32()?)
+                    usize::try_from(self.input.read_u32(&self.bytes)?)
                         .map_err(|_| SelectedEtfDecodeFailure::SystemLimit)?
                 };
                 if digit_count > 65535 * 8 {
@@ -1217,18 +1022,19 @@ impl DirectRecipeDecoder {
                         cap: 65535 * 8,
                     }));
                 }
-                let sign = if self.read_u8()? == 0 {
+                let sign = if self.input.read_u8(&self.bytes)? == 0 {
                     Sign::Positive
                 } else {
                     Sign::Negative
                 };
                 self.charge_scalar(digit_count)?;
                 let end = self
+                    .input
                     .pos
                     .checked_add(digit_count)
                     .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
-                if end > self.maximum_payload_bytes || end > self.bytes.len() {
-                    let _ = self.read_bytes(digit_count)?;
+                if end > self.input.maximum_payload_bytes || end > self.bytes.len() {
+                    let _ = self.input.read_bytes(&self.bytes, digit_count)?;
                     unreachable!("bounded read rejects before returning")
                 }
                 let mut digits = Vec::new();
@@ -1238,10 +1044,10 @@ impl DirectRecipeDecoder {
                 Ok(Some(DirectScalar::BigInt { sign, end, digits }))
             }
             direct_tag::BINARY | direct_tag::BIT_BINARY => {
-                let byte_count = usize::try_from(self.read_u32()?)
+                let byte_count = usize::try_from(self.input.read_u32(&self.bytes)?)
                     .map_err(|_| SelectedEtfDecodeFailure::SystemLimit)?;
                 let bit_len = if tag == direct_tag::BIT_BINARY {
-                    let tail_bits = self.read_u8()?;
+                    let tail_bits = self.input.read_u8(&self.bytes)?;
                     if byte_count == 0 || !(1..=8).contains(&tail_bits) {
                         return Err(Self::malformed(erly_etf::DecodeError::InvalidBitCount(
                             tail_bits,
@@ -1259,11 +1065,12 @@ impl DirectRecipeDecoder {
                 };
                 self.charge_scalar(byte_count)?;
                 let end = self
+                    .input
                     .pos
                     .checked_add(byte_count)
                     .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
-                if end > self.maximum_payload_bytes || end > self.bytes.len() {
-                    let _ = self.read_bytes(byte_count)?;
+                if end > self.input.maximum_payload_bytes || end > self.bytes.len() {
+                    let _ = self.input.read_bytes(&self.bytes, byte_count)?;
                     unreachable!("bounded read rejects before returning")
                 }
                 let mut bytes = Vec::new();
@@ -1277,14 +1084,15 @@ impl DirectRecipeDecoder {
                 }))
             }
             direct_tag::STRING => {
-                let length = usize::from(self.read_u16()?);
+                let length = usize::from(self.input.read_u16(&self.bytes)?);
                 self.charge_term(length.saturating_add(1))?;
                 let end = self
+                    .input
                     .pos
                     .checked_add(length)
                     .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
-                if end > self.maximum_payload_bytes || end > self.bytes.len() {
-                    let _ = self.read_bytes(length)?;
+                if end > self.input.maximum_payload_bytes || end > self.bytes.len() {
+                    let _ = self.input.read_bytes(&self.bytes, length)?;
                     unreachable!("bounded read rejects before returning")
                 }
                 self.ops
@@ -1300,11 +1108,11 @@ impl DirectRecipeDecoder {
         &mut self,
         depth: u32,
     ) -> Result<DirectDecodePhase, SelectedEtfDecodeFailure> {
-        let _ = self.read_u8()?;
+        let _ = self.input.read_u8(&self.bytes)?;
         self.charge_term(1)?;
-        let count =
-            usize::try_from(self.read_u32()?).map_err(|_| SelectedEtfDecodeFailure::SystemLimit)?;
-        let is_exported = match self.read_u8()? {
+        let count = usize::try_from(self.input.read_u32(&self.bytes)?)
+            .map_err(|_| SelectedEtfDecodeFailure::SystemLimit)?;
+        let is_exported = match self.input.read_u8(&self.bytes)? {
             0 => false,
             1 => true,
             value => {
@@ -1412,20 +1220,20 @@ impl DirectRecipeDecoder {
         let remaining = match &scalar {
             DirectScalar::BigInt { end, .. }
             | DirectScalar::Binary { end, .. }
-            | DirectScalar::String { end, .. } => end.saturating_sub(self.pos),
+            | DirectScalar::String { end, .. } => end.saturating_sub(self.input.pos),
         };
         let take = remaining.min(budget);
         match &mut scalar {
             DirectScalar::BigInt { digits, .. } | DirectScalar::Binary { bytes: digits, .. } => {
-                digits.extend_from_slice(&self.bytes[self.pos..self.pos + take]);
+                digits.extend_from_slice(&self.bytes[self.input.pos..self.input.pos + take]);
             }
             DirectScalar::String { .. } => {
-                for index in self.pos..self.pos + take {
+                for index in self.input.pos..self.input.pos + take {
                     self.ops.push(BuildOp::Small(i64::from(self.bytes[index])));
                 }
             }
         }
-        self.pos += take;
+        self.input.pos += take;
         if take < remaining {
             return Ok((Some(scalar), take));
         }
@@ -1499,10 +1307,10 @@ impl DirectRecipeDecoder {
                 return Ok(Some(DirectDecodePhase::LocalHash(DirectLocalHash {
                     expected: expected_hash,
                     at: body_start,
-                    end: self.pos,
+                    end: self.input.pos,
                     hash: crate::SelectedBlockHash::new(
                         self.identity_domain.local_ext_seed(),
-                        self.pos - body_start,
+                        self.input.pos - body_start,
                     ),
                 })));
             }
@@ -1545,7 +1353,7 @@ impl DirectRecipeDecoder {
             let phase = std::mem::replace(&mut self.phase, DirectDecodePhase::Complete);
             match phase {
                 DirectDecodePhase::Read { depth } => {
-                    if self.bytes.get(self.pos) == Some(&direct_tag::RECORD) {
+                    if self.bytes.get(self.input.pos) == Some(&direct_tag::RECORD) {
                         self.phase = self.begin_record_header(depth)?;
                     } else if let Some(scalar) = self.begin_scalar()? {
                         self.phase = DirectDecodePhase::Scalar(scalar);
@@ -1652,7 +1460,7 @@ impl DirectRecipeDecoder {
         std::collections::VecDeque<PendingSelectedEtfDecodeEffect>,
         usize,
     ) {
-        let used = self.pos;
+        let used = self.input.pos;
         (
             SelectedEtfTermBuildRecipe {
                 ops: self.ops.into_boxed_slice(),
@@ -4060,7 +3868,7 @@ mod tests {
         let parse = |bytes: &[u8]| -> Result<f64, erly_etf::DecodeError> {
             let mut field = [0u8; 31];
             field[..bytes.len()].copy_from_slice(bytes);
-            DirectRecipeDecoder::parse_legacy_float_field(&field)
+            ReadCursor::parse_legacy_float_field(&field)
         };
 
         // Whitespace rejected
@@ -4092,7 +3900,7 @@ mod tests {
         // Missing NUL terminator in 31 bytes rejected
         let no_nul = [b'1'; 31];
         assert_eq!(
-            DirectRecipeDecoder::parse_legacy_float_field(&no_nul).unwrap_err(),
+            ReadCursor::parse_legacy_float_field(&no_nul).unwrap_err(),
             erly_etf::DecodeError::InvalidLegacyFloat
         );
 
