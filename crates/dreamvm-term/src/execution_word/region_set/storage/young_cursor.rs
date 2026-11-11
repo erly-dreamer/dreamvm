@@ -5,6 +5,8 @@
 
 use super::*;
 
+mod maps;
+
 /// Why a nonmoving construction transaction cannot finish.
 #[derive(Debug)]
 #[doc(hidden)]

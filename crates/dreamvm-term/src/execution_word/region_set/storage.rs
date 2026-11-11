@@ -80,8 +80,8 @@ pub use etf_read::{
 mod inline_exact;
 mod persistent_literal_copy;
 pub use inline_exact::{
-    ActivatedInlineMapQuery, ActivatedInlineMapValue, RegionSetInlineFlatMapUpdate,
-    RegionSetInlineMapKey, RegionSetInlineMapQuery,
+    ActivatedInlineMapQuery, ActivatedInlineMapValue, RegionSetInlineMapKey,
+    RegionSetInlineMapQuery, RegionSetInlineMapUpdate,
 };
 mod map_allocation;
 use map_allocation::{

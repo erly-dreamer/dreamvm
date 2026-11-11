@@ -1,0 +1,333 @@
+//! Nonmoving map construction under the original cursor loan.
+
+use super::*;
+
+struct FlatInput {
+    count: usize,
+    keys_tuple: ExecutionWord,
+    keys: [ExecutionWord; 32],
+    values: [ExecutionWord; 32],
+}
+
+fn immediate_rank(word: ExecutionWord) -> Option<(u8, i64)> {
+    match word.decode().ok()? {
+        DecodedExecutionWord::Small(value) => Some((0, value)),
+        DecodedExecutionWord::Atom(index) => Some((2, i64::from(index))),
+        DecodedExecutionWord::EmptyTuple => Some((7, 0)),
+        DecodedExecutionWord::Nil => Some((10, 0)),
+        _ => None,
+    }
+}
+
+impl YoungCursor<'_> {
+    fn read_flat_map(&self, source_word: ExecutionWord) -> Option<FlatInput> {
+        let geometry = SegmentGeometry {
+            descriptor: self.core().descriptor,
+        };
+        let (pair_count, keys_tuple, keys, values) = {
+            let source = LiveB5Source::from_geometry(self.owner, &geometry).ok()?;
+            let mut keys = [ExecutionWord::nil(); 32];
+            let mut values = [ExecutionWord::nil(); 32];
+            let (pair_count, keys_tuple, keys_decoded) = match source_word.decode().ok()? {
+                DecodedExecutionWord::Direct(reference)
+                    if reference.kind() == DirectKind::Boxed =>
+                {
+                    let (space, start, kind) = source
+                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                        .ok()?;
+                    if kind != DirectKind::Boxed
+                        || source.start(space, start).ok() != Some(DirectStartShape::Boxed)
+                    {
+                        return None;
+                    }
+                    let view = DirectMapAllocationView::at(&source, space, start).ok()??;
+                    if view.is_private() {
+                        return None;
+                    }
+                    let DirectMapAllocationKind::FlatMap { pair_count } = view.kind() else {
+                        return None;
+                    };
+                    if pair_count > 32 {
+                        return None;
+                    }
+                    if source.word(space, start + 1).ok()?.raw() != pair_count as u64 {
+                        return None;
+                    }
+                    let keys_tuple = source
+                        .word(space, start + 2)
+                        .ok()?
+                        .decode_execution()
+                        .ok()?;
+                    for (slot, offset) in values[..pair_count].iter_mut().zip(0..pair_count) {
+                        *slot = source
+                            .word(space, start + 3 + offset)
+                            .ok()?
+                            .decode_execution()
+                            .ok()?;
+                    }
+                    (pair_count, keys_tuple, false)
+                }
+                DecodedExecutionWord::External(reference)
+                    if reference.kind() == ExternalKind::Boxed =>
+                {
+                    let slot_idx = usize::try_from(reference.owner_slot().checked_sub(1)?).ok()?;
+                    let (_, plan, record) = source.record_pointer(slot_idx).ok()?;
+                    if plan.kind != DescriptorRecordKind::ResidentLiteralArea {
+                        return None;
+                    }
+                    let area = record.literal_area();
+                    let (root, map_words) =
+                        area.resolve_public_external_root_and_words(reference)?;
+                    if root.shape() != FragmentObjectShape::FlatMap {
+                        return None;
+                    }
+                    let Some(DecodedFragmentStorageWord::Header(header)) =
+                        map_words.first().and_then(|w| w.decode().ok())
+                    else {
+                        return None;
+                    };
+                    if header.kind() != ObjectKind::FlatMap {
+                        return None;
+                    }
+                    let pair_count =
+                        usize::try_from(map_words.get(1)?.scalar_payload_bits()).ok()?;
+                    if pair_count > 32
+                        || usize::try_from(header.payload_words()).ok() != Some(pair_count + 2)
+                        || map_words.len() != pair_count + 3
+                    {
+                        return None;
+                    }
+                    let binding_slot = reference.owner_slot();
+                    let keys_tuple = match map_words[2].decode().ok()? {
+                        DecodedFragmentStorageWord::EmptyTuple if pair_count == 0 => {
+                            ExecutionWord::empty_tuple()
+                        }
+                        DecodedFragmentStorageWord::Local(keys_ref)
+                            if pair_count > 0 && keys_ref.segment() == area.segment() =>
+                        {
+                            let (keys_root, keys_words) = area
+                                .fragment_storage()
+                                .resolve_public_reference_and_words(keys_ref)
+                                .ok()?;
+                            if keys_root.shape() != FragmentObjectShape::Tuple
+                                || keys_words.len() != pair_count + 1
+                            {
+                                return None;
+                            }
+                            let Some(DecodedFragmentStorageWord::Header(keys_header)) =
+                                keys_words.first().and_then(|w| w.decode().ok())
+                            else {
+                                return None;
+                            };
+                            if keys_header.kind() != ObjectKind::Tuple
+                                || usize::try_from(keys_header.payload_words()).ok()
+                                    != Some(pair_count)
+                            {
+                                return None;
+                            }
+                            for (slot, word) in keys[..pair_count].iter_mut().zip(&keys_words[1..])
+                            {
+                                *slot = match word.decode().ok()? {
+                                    DecodedFragmentStorageWord::Small(v) => {
+                                        ExecutionWord::small(v).ok()?
+                                    }
+                                    DecodedFragmentStorageWord::Atom(idx) => {
+                                        ExecutionWord::atom(idx).ok()?
+                                    }
+                                    DecodedFragmentStorageWord::Nil => ExecutionWord::nil(),
+                                    DecodedFragmentStorageWord::EmptyTuple => {
+                                        ExecutionWord::empty_tuple()
+                                    }
+                                    _ => return None,
+                                };
+                            }
+                            area.external_word_for_root(binding_slot, keys_root)?
+                        }
+                        _ => return None,
+                    };
+                    for (slot, word) in values[..pair_count].iter_mut().zip(&map_words[3..]) {
+                        *slot = match word.decode().ok()? {
+                            DecodedFragmentStorageWord::Small(v) => ExecutionWord::small(v).ok()?,
+                            DecodedFragmentStorageWord::Atom(idx) => {
+                                ExecutionWord::atom(idx).ok()?
+                            }
+                            DecodedFragmentStorageWord::Nil => ExecutionWord::nil(),
+                            DecodedFragmentStorageWord::EmptyTuple => ExecutionWord::empty_tuple(),
+                            DecodedFragmentStorageWord::Local(val_ref)
+                                if val_ref.segment() == area.segment() =>
+                            {
+                                let val_root = area
+                                    .fragment_storage()
+                                    .resolve_public_reference(val_ref)
+                                    .ok()?;
+                                area.external_word_for_root(binding_slot, val_root)?
+                            }
+                            _ => return None,
+                        };
+                    }
+                    (pair_count, keys_tuple, true)
+                }
+                _ => return None,
+            };
+            if !keys_decoded {
+                match keys_tuple.decode().ok()? {
+                    DecodedExecutionWord::EmptyTuple if pair_count == 0 => {}
+                    DecodedExecutionWord::Direct(keys_ref)
+                        if pair_count > 0 && keys_ref.kind() == DirectKind::Boxed =>
+                    {
+                        let (keys_space, keys_start, keys_kind) = source
+                            .direct_coordinate(keys_ref, RelocationWordLocation::Root(0))
+                            .ok()?;
+                        if keys_kind != DirectKind::Boxed
+                            || source.start(keys_space, keys_start).ok()
+                                != Some(DirectStartShape::Boxed)
+                        {
+                            return None;
+                        }
+                        let Ok(ObjectStorageControl::Header(keys_header)) =
+                            source.word(keys_space, keys_start).ok()?.decode_control()
+                        else {
+                            return None;
+                        };
+                        if keys_header.kind() != ObjectKind::Tuple
+                            || usize::try_from(keys_header.payload_words()).ok() != Some(pair_count)
+                        {
+                            return None;
+                        }
+                        for (slot, offset) in keys[..pair_count].iter_mut().zip(0..pair_count) {
+                            *slot = source
+                                .word(keys_space, keys_start + 1 + offset)
+                                .ok()?
+                                .decode_execution()
+                                .ok()?;
+                        }
+                    }
+                    DecodedExecutionWord::External(keys_ref)
+                        if pair_count > 0 && keys_ref.kind() == ExternalKind::Boxed =>
+                    {
+                        let location =
+                            RelocationWordLocation::Root(keys_ref.word_offset() as usize);
+                        let view = LiteralAreaObjectView::at(&source, keys_ref, location).ok()?;
+                        if view.root().shape() != FragmentObjectShape::Tuple
+                            || view.physical_words() != pair_count + 1
+                        {
+                            return None;
+                        }
+                        for (slot, offset) in keys[..pair_count].iter_mut().zip(0..pair_count) {
+                            *slot = view.public_value_at(1 + offset, location).ok()??;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            (pair_count, keys_tuple, keys, values)
+        };
+
+        Some(FlatInput {
+            count: pair_count,
+            keys_tuple,
+            keys,
+            values,
+        })
+    }
+
+    /// Apply one complete map-update cohort without moving existing roots.
+    ///
+    /// # Errors
+    /// Unsupported key or map shapes retain the ordinary semantic fallback.
+    /// Capacity refusal leaves the cohort unpublished until the cursor drops.
+    pub fn update_map(
+        &mut self,
+        exact: bool,
+        source_word: ExecutionWord,
+        pairs: &[(ExecutionWord, ExecutionWord)],
+    ) -> Result<RegionSetInlineMapUpdate, YoungAllocError> {
+        let mut input = self
+            .read_flat_map(source_word)
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        let mut previous = None;
+        for key in &input.keys[..input.count] {
+            let rank = immediate_rank(*key).ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            if previous.is_some_and(|previous| previous >= rank) {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+            }
+            previous = Some(rank);
+        }
+        let mut keys_changed = false;
+        let mut values_changed = false;
+        for &(key, value) in pairs {
+            self.qualify(&[key, value])?;
+            let rank = immediate_rank(key).ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            if let Some(at) = input.keys[..input.count]
+                .iter()
+                .position(|candidate| *candidate == key)
+            {
+                values_changed |= input.values[at] != value;
+                input.values[at] = value;
+                continue;
+            }
+            if exact {
+                return Ok(RegionSetInlineMapUpdate::ExactKeyAbsent);
+            }
+            if input.count == 32 {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+            }
+            let at = input.keys[..input.count]
+                .iter()
+                .position(|candidate| {
+                    immediate_rank(*candidate).is_some_and(|stored| stored > rank)
+                })
+                .unwrap_or(input.count);
+            input.keys.copy_within(at..input.count, at + 1);
+            input.values.copy_within(at..input.count, at + 1);
+            input.keys[at] = key;
+            input.values[at] = value;
+            input.count += 1;
+            keys_changed = true;
+        }
+        if !keys_changed && !values_changed {
+            return Ok(RegionSetInlineMapUpdate::Updated { word: source_word });
+        }
+        let keys = if keys_changed {
+            self.alloc_tuple_from_slice(&input.keys[..input.count])?
+        } else {
+            input.keys_tuple
+        };
+        let word = self.alloc_flat_map(keys, input.count, |_, index| Ok(input.values[index]))?;
+        Ok(RegionSetInlineMapUpdate::Updated { word })
+    }
+
+    /// Append a FlatMap using an already ordered, qualified keys tuple.
+    ///
+    /// # Errors
+    /// Rejects a mismatched tuple extent, invalid value or insufficient tail.
+    pub fn alloc_flat_map(
+        &mut self,
+        keys: ExecutionWord,
+        values_len: usize,
+        mut fill: impl FnMut(&Self, usize) -> Result<ExecutionWord, YoungAllocError>,
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        let arity = self
+            .with_term_ref(keys, |term| term.tuple_arity())?
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        if values_len > 32 || arity != Some(values_len) {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+        }
+        let header = ObjectStorageWord::header(ObjectKind::FlatMap, (values_len + 2) as u64)
+            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        let (start, word) = self.reserve(values_len + 3, DirectStartShape::Boxed)?;
+        self.core_mut().young.words[start..start + 3].copy_from_slice(&[
+            header,
+            ObjectStorageWord::from_raw(values_len as u64),
+            ObjectStorageWord::execution(keys),
+        ]);
+        for index in 0..values_len {
+            let value = fill(self, index)?;
+            self.qualify(&[value])?;
+            self.core_mut().young.words[start + 3 + index] = ObjectStorageWord::execution(value);
+        }
+        self.account(values_len + 3)?;
+        self.incomplete = false;
+        Ok(word)
+    }
+}

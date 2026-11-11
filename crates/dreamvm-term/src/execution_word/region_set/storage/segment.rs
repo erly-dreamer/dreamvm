@@ -238,24 +238,6 @@ impl<'o> RegionSetSegment<'o> {
         YoungCursor::open(self.owner, self.state, geometry, HeapObjectPlacement::Heap).map(Some)
     }
 
-    /// Append one single-pair FlatMap update into vacant young capacity, if it
-    /// is decided by immediate keys and fits in the young tail.
-    #[doc(hidden)]
-    pub fn try_append_flat_map_update(
-        &mut self,
-        exact: bool,
-        source: ExecutionWord,
-        key: ExecutionWord,
-        value: ExecutionWord,
-    ) -> Option<RegionSetInlineFlatMapUpdate> {
-        let geometry = *self.geometry()?;
-        let (update, descriptor) = self
-            .owner
-            .append_flat_map_update_in_geometry(&geometry, exact, source, key, value)?;
-        self.published(descriptor);
-        Some(update)
-    }
-
     pub(in crate::execution_word) fn try_append_ets_roots_list(
         &mut self,
         roots: &[crate::execution_word::persistent_map::PersistentRoot],

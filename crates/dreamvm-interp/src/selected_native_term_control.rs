@@ -309,9 +309,9 @@ impl NativeLocalCallLoan<'_, '_> {
                         } else {
                             ResidentMapUpdateOperation::Exact
                         };
-                        match process.put_flat_map_in_place(
-                            operation, *fail, src, *dst, pairs, owner, terms,
-                        )? {
+                        match process
+                            .put_map_in_place(operation, *fail, src, *dst, pairs, owner, terms)?
+                        {
                             Some(0) => {}
                             Some(needed_words) => {
                                 process.record_gc_live(*live);

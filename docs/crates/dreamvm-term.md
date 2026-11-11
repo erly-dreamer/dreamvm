@@ -85,6 +85,11 @@ and typed leased backing above it. The commit report separates construction,
 physical pressure and new binary-policy credit. Private lease admission and
 its complete public window form one compound transaction; preflight refuses
 insufficient direct or cold capacity before allocating the backing.
+Supported immediate-key FlatMap updates resolve a complete pair cohort on the
+stack and publish one keys/value result through the same writer. Exact missing
+keys publish no map, and capacity refusal rolls back the complete tail before
+instruction-boundary growth. Unsupported key and HAMT shapes retain the
+existing point-update owner while those consumers converge.
 Other construction families retain their existing writers during convergence.
 
 Fitting nonmoving construction validates the source cohort and prepares every

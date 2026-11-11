@@ -872,7 +872,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             && ctx.lexical_semantics.as_ref().is_none_or(|semantic| {
                 semantic.workspace.is_clear() && !semantic.workspace.has_instruction_barrier()
             })
-            && let Some(needed_words) = self.process.put_flat_map_in_place(
+            && let Some(needed_words) = self.process.put_map_in_place(
                 operation,
                 fail,
                 source,

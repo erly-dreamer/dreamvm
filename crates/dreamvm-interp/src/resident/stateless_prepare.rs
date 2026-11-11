@@ -587,7 +587,7 @@ impl ProcessImpl {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn put_flat_map_in_place(
+    pub(crate) fn put_map_in_place(
         &mut self,
         operation: ResidentMapUpdateOperation,
         fail: Label,
@@ -599,7 +599,6 @@ impl ProcessImpl {
     ) -> Result<Option<usize>, InterpError> {
         if self.resident_map_update.is_some()
             || self.pending_resident_exception_materialization.is_some()
-            || pairs.len() != 1
             || !matches!(
                 operation,
                 ResidentMapUpdateOperation::Assoc | ResidentMapUpdateOperation::Exact
@@ -625,19 +624,41 @@ impl ProcessImpl {
         let Some(source_word) = self.construction_word(activated, heap, source)? else {
             return Ok(None);
         };
-        let (key_op, val_op) = &pairs[0];
-        let Some(key_word) = self.construction_word(activated, heap, key_op)? else {
+        let mut resolved = smallvec::SmallVec::<[(ExecutionWord, ExecutionWord); 8]>::new();
+        if resolved.try_reserve(pairs.len()).is_err() {
             return Ok(None);
-        };
-        let Some(val_word) = self.construction_word(activated, heap, val_op)? else {
-            return Ok(None);
-        };
+        }
+        for (key, value) in pairs {
+            let Some(key) = self.construction_word(activated, heap, key)? else {
+                return Ok(None);
+            };
+            let Some(value) = self.construction_word(activated, heap, value)? else {
+                return Ok(None);
+            };
+            resolved.push((key, value));
+        }
         let Ok(destination_slot) = self.reserve_operand_destination(destination) else {
             return Ok(None);
         };
         let exact = operation == ResidentMapUpdateOperation::Exact;
-        match heap.try_put_flat_map_update(exact, source_word, key_word, val_word) {
-            Some(dreamvm_term::RegionSetInlineFlatMapUpdate::Updated { word, .. }) => {
+        let mut needed_words = 0;
+        let result = heap
+            .with_young_cursor(|cursor| {
+                cursor
+                    .update_map(exact, source_word, &resolved)
+                    .inspect_err(|error| {
+                        if let dreamvm_term::YoungAllocError::OutOfSpace {
+                            needed_words: needed,
+                        } = error
+                        {
+                            needed_words = *needed;
+                        }
+                    })
+            })
+            .ok()
+            .flatten();
+        match result {
+            Some(dreamvm_term::RegionSetInlineMapUpdate::Updated { word, .. }) => {
                 *self.prepared_operand_destination_slot(destination_slot) = word;
                 self.next_map_update_generation = generation
                     .get()
@@ -646,7 +667,7 @@ impl ProcessImpl {
                 self.ip = next_ip;
                 Ok(Some(0))
             }
-            Some(dreamvm_term::RegionSetInlineFlatMapUpdate::ExactKeyAbsent) => {
+            Some(dreamvm_term::RegionSetInlineMapUpdate::ExactKeyAbsent) => {
                 let Some(fail_ip) = fail_ip else {
                     return Ok(None);
                 };
@@ -657,9 +678,7 @@ impl ProcessImpl {
                 self.ip = fail_ip;
                 Ok(Some(0))
             }
-            Some(dreamvm_term::RegionSetInlineFlatMapUpdate::NeedYoungCapacity {
-                needed_words,
-            }) => Ok(Some(needed_words.max(1))),
+            None if needed_words != 0 => Ok(Some(needed_words.max(1))),
             None => Ok(None),
         }
     }
@@ -716,6 +735,9 @@ impl ProcessImpl {
         destination: Register,
     ) -> Result<bool, InterpError> {
         let mut words = smallvec::SmallVec::<[ExecutionWord; 8]>::new();
+        if words.try_reserve(elements.len()).is_err() {
+            return Ok(false);
+        }
         for operand in elements {
             let Some(resolved) = self.construction_word(owner, heap, operand)? else {
                 return Ok(false);

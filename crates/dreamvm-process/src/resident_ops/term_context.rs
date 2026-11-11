@@ -81,20 +81,6 @@ impl<'scope> ProcessTermContext<'scope> {
         self.borrow_mut().with_young_cursor(build)
     }
 
-    /// Append one single-pair FlatMap update through this exact current heap
-    /// lender, if it is decided by immediate keys and fits in the young tail.
-    #[doc(hidden)]
-    pub fn try_put_flat_map_update(
-        &self,
-        exact: bool,
-        source: ExecutionWord,
-        key: ExecutionWord,
-        value: ExecutionWord,
-    ) -> Option<dreamvm_term::RegionSetInlineFlatMapUpdate> {
-        self.borrow_mut()
-            .try_put_flat_map_update(exact, source, key, value)
-    }
-
     /// Append an ETS candidate bucket into vacant young capacity via `build`.
     #[doc(hidden)]
     pub fn try_put_ets_bucket_with<E>(
