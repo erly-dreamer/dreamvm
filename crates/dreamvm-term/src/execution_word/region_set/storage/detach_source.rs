@@ -3,6 +3,7 @@
 //! Original coordinates name real owners and loci. They never become execution
 //! words or receiver seats, and the caller's forest loan retains their owners.
 
+use super::detach::RegionSetResidentFields;
 use super::*;
 use crate::execution_word::UniqueFragmentIdentity;
 use crate::execution_word::persistent_map_store::PersistentNestedStoreIdentity;
@@ -616,12 +617,10 @@ impl RegionSetDetachSource<'_, '_> {
             return Err(invalid());
         }
         match (self, node.selection) {
-            (Self::Resident(source), RegionSetDetachSelection::Resident(_)) => {
-                resident_detach_field(source, node, index)
-            }
-            (Self::Resident(source), RegionSetDetachSelection::PrivateMap(link)) => {
-                private_map_detach_field(source, link, index)
-            }
+            (
+                Self::Resident(source),
+                RegionSetDetachSelection::Resident(_) | RegionSetDetachSelection::PrivateMap(_),
+            ) => RegionSetResidentFields::from(node).field(source, index),
             (
                 Self::Original(forest),
                 RegionSetDetachSelection::Fragment {
@@ -736,9 +735,9 @@ impl RegionSetDetachSource<'_, '_> {
     }
 }
 
-fn resident_detach_field(
+pub(super) fn resident_detach_field(
     source: &LiveB5Source<'_>,
-    node: &RegionSetDetachNode,
+    node: &RegionSetResidentFields,
     index: usize,
 ) -> Result<(RegionSetDetachSelection, RelocationWordLocation), RegionSetFragmentDetachRejection> {
     let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
@@ -839,7 +838,7 @@ fn map_field_offset(
         .ok_or(RegionSetFragmentDetachRejection::Capacity)
 }
 
-fn private_map_detach_field(
+pub(super) fn private_map_detach_field(
     source: &LiveB5Source<'_>,
     link: DirectMapAllocationLink,
     index: usize,

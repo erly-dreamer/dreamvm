@@ -16,48 +16,47 @@ impl RegionSetDetachManifestMode {
     }
 }
 
-impl RegionSetDetachNode {
-    pub(super) fn is_literal(
+/// The original source fields needed by nonowning traversal. This view holds
+/// only source selections and coordinates, without detach progress or output.
+/// The original lender retains publication qualification; this is no receipt.
+#[derive(Clone, Copy)]
+pub(super) struct RegionSetResidentFields {
+    pub(super) selection: RegionSetDetachSelection,
+    pub(super) coordinate: RegionSetDetachCoordinate,
+    pub(super) shape: FragmentObjectShape,
+    pub(super) field_count: usize,
+}
+
+impl From<&RegionSetDetachNode> for RegionSetResidentFields {
+    fn from(node: &RegionSetDetachNode) -> Self {
+        Self {
+            selection: node.selection,
+            coordinate: node.coordinate,
+            shape: node.shape,
+            field_count: node.field_count,
+        }
+    }
+}
+
+impl RegionSetResidentFields {
+    pub(super) fn field(
         &self,
         source: &LiveB5Source<'_>,
-    ) -> Result<bool, RegionSetFragmentDetachRejection> {
-        let RegionSetDetachCoordinate::Descriptor {
-            slot_index,
-            slot_generation,
-            ..
-        } = self.coordinate
-        else {
-            return Ok(false);
-        };
-        let (slot, plan, record) = source
-            .record_pointer(slot_index)
-            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        if slot.generation != slot_generation {
+        index: usize,
+    ) -> Result<(RegionSetDetachSelection, RelocationWordLocation), RegionSetFragmentDetachRejection>
+    {
+        if index >= self.field_count {
             return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
         }
-        if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
-            let DecodedExecutionWord::External(reference) = self
-                .selection
-                .resident_word()?
-                .decode()
-                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
-            else {
-                return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
-            };
-            source
-                .literal_area_binding(reference, RelocationWordLocation::Root(0))
-                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-            return Ok(true);
+        match self.selection {
+            RegionSetDetachSelection::Resident(_) => {
+                super::detach_source::resident_detach_field(source, self, index)
+            }
+            RegionSetDetachSelection::PrivateMap(link) => {
+                super::detach_source::private_map_detach_field(source, link, index)
+            }
+            _ => Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant),
         }
-        if plan.kind == DescriptorRecordKind::ResidentFun {
-            let fun = record.fun();
-            fun.validate_marker(source.marker())
-                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-            // OTP exports are global literals. Persistent insertion copies
-            // each encountered shell even though ordinary creation costs zero.
-            return Ok(fun.carrier == FunCarrier::GlobalExport);
-        }
-        Ok(false)
     }
 
     /// Read one actual owning field without reconstructing an intermediate
@@ -156,6 +155,51 @@ impl RegionSetDetachNode {
             RegionSetDetachCoordinate::Fragment { .. }
             | RegionSetDetachCoordinate::OriginalMap(_) => Err(invalid()),
         }
+    }
+}
+
+impl RegionSetDetachNode {
+    pub(super) fn is_literal(
+        &self,
+        source: &LiveB5Source<'_>,
+    ) -> Result<bool, RegionSetFragmentDetachRejection> {
+        let RegionSetDetachCoordinate::Descriptor {
+            slot_index,
+            slot_generation,
+            ..
+        } = self.coordinate
+        else {
+            return Ok(false);
+        };
+        let (slot, plan, record) = source
+            .record_pointer(slot_index)
+            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+        if slot.generation != slot_generation {
+            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+        }
+        if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
+            let DecodedExecutionWord::External(reference) = self
+                .selection
+                .resident_word()?
+                .decode()
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
+            else {
+                return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+            };
+            source
+                .literal_area_binding(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            return Ok(true);
+        }
+        if plan.kind == DescriptorRecordKind::ResidentFun {
+            let fun = record.fun();
+            fun.validate_marker(source.marker())
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            // OTP exports are global literals. Persistent insertion copies
+            // each encountered shell even though ordinary creation costs zero.
+            return Ok(fun.carrier == FunCarrier::GlobalExport);
+        }
+        Ok(false)
     }
 
     pub(super) fn direct_coordinate(
