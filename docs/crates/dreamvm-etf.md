@@ -155,8 +155,13 @@ existing export registry. Stub admission does not promote an inactive export;
 retry preserves that registry's idempotent publication. The resulting value
 retains canonical MFA identity and zero global-export heap stock. Measurement
 keeps its original `used` and depth/size options for construction, so the
-build cannot select a different envelope. VM-local forms retain the selected
-semantic recipe decoder.
+build cannot select a different envelope. LOCAL wrappers use the owning VM's
+exact seed and one latest pending hash boundary. Real unread wire terms close
+that boundary after native-record metadata, without counting synthetic writer
+events as wire children. Combined work and inspected-prefix bounds precede
+hashing. Admitted LOCAL values fit the original caller allowance; larger or
+corrupt inputs retain the budgeted recipe decoder and its logical hash behavior.
+Compression and potential MagicRef recovery also retain that decoder.
 
 The selected fallback accepts copied host bytes or an immutable retained
 binary input. Both use the same parser, effect order, limits and continuation.

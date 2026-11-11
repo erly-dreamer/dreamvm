@@ -2386,6 +2386,11 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             let table = self.resident.context.state.atom_table();
             let lookup = self.resident.context.state.export_lookup();
             dreamvm_etf::b2t_measure_uncompressed(
+                self.resident
+                    .context
+                    .state
+                    .identity_domain()
+                    .local_ext_seed(),
                 input.as_bytes(),
                 options.used,
                 limits,

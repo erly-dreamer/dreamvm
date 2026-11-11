@@ -50,6 +50,12 @@ struct RecordPrefix {
     next: usize,
 }
 
+struct PendingLocal {
+    expected: u32,
+    body_start: usize,
+    term_end: usize,
+}
+
 struct Source<'a> {
     bytes: &'a [u8],
     read: ReadCursor,
@@ -57,6 +63,10 @@ struct Source<'a> {
     unsupported: bool,
     work: usize,
     record_prefix: Option<RecordPrefix>,
+    wire_pending: usize,
+    local: Option<PendingLocal>,
+    local_ext_seed: u32,
+    work_limit: usize,
 }
 
 fn malformed(error: erly_etf::DecodeError) -> SelectedEtfDecodeFailure {
@@ -64,7 +74,12 @@ fn malformed(error: erly_etf::DecodeError) -> SelectedEtfDecodeFailure {
 }
 
 impl<'a> Source<'a> {
-    fn new(bytes: &'a [u8], limits: DecodeLimits) -> Result<Self, SelectedEtfDecodeFailure> {
+    fn new(
+        bytes: &'a [u8],
+        limits: DecodeLimits,
+        local_ext_seed: u32,
+        work_limit: usize,
+    ) -> Result<Self, SelectedEtfDecodeFailure> {
         if bytes.first() != Some(&131) {
             return Err(malformed(erly_etf::DecodeError::Truncated));
         }
@@ -75,10 +90,77 @@ impl<'a> Source<'a> {
             unsupported: false,
             work: 0,
             record_prefix: None,
+            wire_pending: 1,
+            local: None,
+            local_ext_seed,
+            work_limit,
         })
     }
 
+    fn finish_local(&mut self) -> Result<(), SelectedEtfDecodeFailure> {
+        let Some(local) = &self.local else {
+            return Ok(());
+        };
+        if self.wire_pending != local.term_end || self.record_prefix.is_some() {
+            return Ok(());
+        }
+        let bytes = &self.bytes[local.body_start..self.read.pos];
+        let work = self
+            .work
+            .checked_add(bytes.len())
+            .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
+        // Bound the prospective hash walk before touching payload bytes.
+        // Combined admitted work fits the caller's conservative allowance,
+        // so this synchronous path cannot encounter a logical hash trap.
+        if work > self.work_limit || self.read.pos > self.work_limit {
+            self.unsupported = true;
+            return Err(malformed(erly_etf::DecodeError::UnknownTag(
+                direct_tag::LOCAL,
+            )));
+        }
+        let mut hash = crate::SelectedBlockHash::new(self.local_ext_seed, bytes.len());
+        hash.push(bytes);
+        if hash.finish() != Some(local.expected) {
+            // Keep malformed LOCAL on the original logical-budget session,
+            // which owns its error settlement and possible unfinished hash.
+            self.unsupported = true;
+            return Err(SelectedEtfDecodeFailure::Badarg(
+                EtfError::LocalExtHashMismatch,
+            ));
+        }
+        self.work = work;
+        self.local = None;
+        Ok(())
+    }
+
     fn event(&mut self, depth: u32) -> Result<ParsedEvent<'a>, SelectedEtfDecodeFailure> {
+        let metadata = self.record_prefix.is_some();
+        let event = self.read_event(depth)?;
+        if !metadata {
+            let children = match &event {
+                ParsedEvent::Build(
+                    YoungBuildEvent::Tuple(n) | YoungBuildEvent::NativeRecord(n),
+                ) => *n,
+                ParsedEvent::Build(YoungBuildEvent::List(n)) => n
+                    .checked_add(1)
+                    .ok_or(SelectedEtfDecodeFailure::SystemLimit)?,
+                ParsedEvent::Build(YoungBuildEvent::Map(n)) => n
+                    .checked_mul(2)
+                    .ok_or(SelectedEtfDecodeFailure::SystemLimit)?,
+                ParsedEvent::LocalFun(fields) => fields.environment,
+                _ => 0,
+            };
+            self.wire_pending = self
+                .wire_pending
+                .checked_sub(1)
+                .and_then(|pending| pending.checked_add(children))
+                .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
+        }
+        self.finish_local()?;
+        Ok(event)
+    }
+
+    fn read_event(&mut self, depth: u32) -> Result<ParsedEvent<'a>, SelectedEtfDecodeFailure> {
         if let Some(mut prefix) = self.record_prefix.take() {
             // Metadata atoms cost one size-pass unit without adding wire
             // nesting. The synthetic export flag is not a wire atom.
@@ -249,7 +331,9 @@ impl<'a> Source<'a> {
             | direct_tag::NEWER_REFERENCE
             | direct_tag::NEW_REFERENCE
             | direct_tag::REFERENCE => {
-                let fields = self.read.read_identity_fields(self.bytes, tag, false)?;
+                let fields =
+                    self.read
+                        .read_identity_fields(self.bytes, tag, self.local.is_some())?;
                 if fields.may_recover_magic() {
                     // The recipe retains a recovered payload across moving
                     // installation retry. A rejected direct transaction must
@@ -264,7 +348,9 @@ impl<'a> Source<'a> {
                 return Ok(ParsedEvent::Identity(fields));
             }
             direct_tag::NEW_FUN => {
-                let fields = self.read.read_new_fun_fields(self.bytes, false)?;
+                let fields = self
+                    .read
+                    .read_new_fun_fields(self.bytes, self.local.is_some())?;
                 self.work = self
                     .work
                     .checked_add(5)
@@ -279,8 +365,22 @@ impl<'a> Source<'a> {
                     .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
                 return Ok(ParsedEvent::Export(fields));
             }
-            // VM-local and compressed forms retain the existing parser.
-            direct_tag::LOCAL | direct_tag::COMPRESSED => {
+            direct_tag::LOCAL => {
+                let expected = self.read.read_u32(self.bytes)?;
+                self.local = Some(PendingLocal {
+                    expected,
+                    body_start: self.read.pos,
+                    term_end: self
+                        .wire_pending
+                        .checked_sub(1)
+                        .ok_or(SelectedEtfDecodeFailure::SystemLimit)?,
+                });
+                // A zero-length list prefix forwards its sole child unchanged.
+                // LOCAL itself has only a size-pass tag and adds wire depth.
+                self.work -= 1;
+                YoungBuildEvent::List(0)
+            }
+            direct_tag::COMPRESSED => {
                 self.unsupported = true;
                 return Err(malformed(erly_etf::DecodeError::UnknownTag(tag)));
             }
@@ -367,6 +467,7 @@ impl YoungBuildSource for CursorSource<'_, '_> {
 
 /// Validate and size a supported uncompressed byte prefix without a term plan.
 /// The callbacks perform noncreating destination atom and export checks.
+/// `local_ext_seed` is read from the receiving VM's identity domain.
 /// The slice limit independently bounds logical decoder units and input-prefix
 /// bytes inspected. Neither physical limit adds an OTP fee. Unsupported typed
 /// events or either exhausted bound return `None` before mutation.
@@ -374,6 +475,7 @@ impl YoungBuildSource for CursorSource<'_, '_> {
 /// Rejects malformed input, configured limits or atom/export admission.
 #[doc(hidden)]
 pub fn b2t_measure_uncompressed(
+    local_ext_seed: u32,
     bytes: &[u8],
     used: bool,
     limits: DecodeLimits,
@@ -384,7 +486,7 @@ pub fn b2t_measure_uncompressed(
     if slice_limit == 0 {
         return Ok(None);
     }
-    let mut source = Source::new(bytes, limits)?;
+    let mut source = Source::new(bytes, limits, local_ext_seed, slice_limit)?;
     let mut pending = SmallVec::<[(usize, u32); 16]>::new();
     pending.push((1, 0));
     let mut direct_words = usize::from(used) * 3;
@@ -494,7 +596,13 @@ pub fn b2t_build_in_young_cursor(
     export: &mut dyn FnMut(&AtomIndex, &AtomIndex, u32) -> Result<(), SelectedEtfDecodeFailure>,
 ) -> Result<ExecutionWord, B2tBuildFailure> {
     let mut source = CursorSource {
-        source: Source::new(bytes, measure.limits).map_err(B2tBuildFailure::Decode)?,
+        source: Source::new(
+            bytes,
+            measure.limits,
+            identity_domain.local_ext_seed(),
+            measure.work_charged.max(measure.bytes_used),
+        )
+        .map_err(B2tBuildFailure::Decode)?,
         atom,
         identity_domain,
         export,
@@ -541,6 +649,124 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_local_wrappers_use_latest_hash_and_exact_prefix() {
+        let domain = VmIdentityDomain::new();
+        let runtime = VmIdentityRuntimeOwner::new(domain.clone());
+        let (_domain_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut heap = ProcessHeap::with_capacity_in_term_domain(&lease, 256).unwrap();
+        let wrap = |body: &[u8]| {
+            let mut hash = crate::SelectedBlockHash::new(domain.local_ext_seed(), body.len());
+            hash.push(body);
+            [
+                vec![131, direct_tag::LOCAL],
+                hash.finish().unwrap().to_be_bytes().to_vec(),
+                body.to_vec(),
+            ]
+            .concat()
+        };
+        let nil = wrap(&[direct_tag::NIL]);
+        let nested = [vec![131, direct_tag::LOCAL, 0, 0, 0, 0], nil[1..].to_vec()].concat();
+        let tuple = [vec![131, direct_tag::SMALL_TUPLE, 1], nil[1..].to_vec()].concat();
+        let record =
+            erly_etf::encode_with_prefix(&erly_etf::Term::native_record(erly_etf::NativeRecord {
+                module: erly_symbols::Atom::known("fixture"),
+                name: erly_symbols::Atom::known("empty"),
+                is_exported: true,
+                fields: Vec::new(),
+            }));
+        let local_record = wrap(&record[1..]);
+        for (mut bytes, expected_work) in [
+            (nil, 4),
+            (nested, 5),
+            (tuple, 7),
+            (local_record, 5 + record.len() - 1),
+        ] {
+            let width = bytes.len();
+            bytes.extend_from_slice(&[42, 99]);
+            let measure = b2t_measure_uncompressed(
+                domain.local_ext_seed(),
+                &bytes,
+                false,
+                DecodeLimits::default(),
+                usize::MAX,
+                &mut check_atom,
+                &mut |_, _, _| Ok(()),
+            )
+            .unwrap()
+            .expect("bounded LOCAL should use the borrowed cursor");
+            assert_eq!(measure.bytes_used, width);
+            assert_eq!(measure.work_charged, expected_work);
+            heap.with_term_scope(|mut scope| {
+                scope
+                    .collect_with_region_root_inventory_and_min_heap_size(
+                        &lease,
+                        dreamvm_term::RegionSetCollectionKind::Full,
+                        256,
+                        |_| {
+                            Ok::<_, core::convert::Infallible>((
+                                dreamvm_gc::Rootset::with_capacity(0),
+                                dreamvm_gc::ProcessRegionPostCollection::none(),
+                            ))
+                        },
+                    )
+                    .unwrap();
+                let built = scope
+                    .with_young_built_term(measure.cold_slots, |cursor| {
+                        b2t_build_in_young_cursor(
+                            cursor,
+                            &domain,
+                            &bytes,
+                            &measure,
+                            &mut atom,
+                            &mut |_, _, _| Ok(()),
+                        )
+                        .map_err(|error| match error {
+                            B2tBuildFailure::Young(error) => error,
+                            B2tBuildFailure::Decode(error) => {
+                                panic!("measured LOCAL failed: {error:?}")
+                            }
+                        })
+                    })
+                    .unwrap()
+                    .unwrap();
+                drop(built);
+            });
+        }
+        let mut corrupt = wrap(&[direct_tag::NIL]);
+        corrupt[2] ^= 1;
+        assert!(
+            b2t_measure_uncompressed(
+                domain.local_ext_seed(),
+                &corrupt,
+                false,
+                DecodeLimits::default(),
+                usize::MAX,
+                &mut check_atom,
+                &mut |_, _, _| Ok(())
+            )
+            .unwrap()
+            .is_none(),
+            "corrupt LOCAL retains original error settlement"
+        );
+        let mut binary = vec![direct_tag::BINARY, 0, 0, 1, 0];
+        binary.extend_from_slice(&[7; 256]);
+        assert!(
+            b2t_measure_uncompressed(
+                domain.local_ext_seed(),
+                &wrap(&binary),
+                false,
+                DecodeLimits::default(),
+                64,
+                &mut check_atom,
+                &mut |_, _, _| Ok(())
+            )
+            .unwrap()
+            .is_none(),
+            "prospective LOCAL hashing is bounded before its payload walk"
+        );
+    }
+
+    #[test]
     fn native_record_definition_metadata_has_no_wire_depth_or_safe_boolean_check() {
         let value = erly_etf::Term::native_record(erly_etf::NativeRecord {
             module: erly_symbols::Atom::known("fixture"),
@@ -551,6 +777,7 @@ mod tests {
         let bytes = erly_etf::encode_with_prefix(&value);
         let mut names = Vec::new();
         let measured = b2t_measure_uncompressed(
+            0,
             &bytes,
             false,
             DecodeLimits {
@@ -584,6 +811,7 @@ mod tests {
         }
         assert!(
             b2t_measure_uncompressed(
+                0,
                 &bytes,
                 false,
                 DecodeLimits::default(),
@@ -602,6 +830,7 @@ mod tests {
         bytes.extend_from_slice(&85_316_u32.to_be_bytes());
         bytes.resize(bytes.len() + 85_316, 7);
         let measure = b2t_measure_uncompressed(
+            0,
             &bytes,
             false,
             DecodeLimits::default(),
@@ -614,6 +843,7 @@ mod tests {
         assert_eq!(measure.bytes_used, bytes.len());
         assert!(
             b2t_measure_uncompressed(
+                0,
                 &bytes,
                 false,
                 DecodeLimits::default(),
@@ -626,6 +856,7 @@ mod tests {
         );
         assert!(
             b2t_measure_uncompressed(
+                0,
                 &bytes,
                 false,
                 DecodeLimits::default(),
@@ -639,6 +870,7 @@ mod tests {
         // The later atom is left for the ordinary continuation after work refusal.
         assert!(
             b2t_measure_uncompressed(
+                0,
                 &[131, 104, 2, 97, 1, 119, 1, b'a'],
                 false,
                 DecodeLimits::default(),
@@ -658,6 +890,7 @@ mod tests {
         for bytes in [&utf8[..], &latin1[..]] {
             let mut checks = 0;
             let measure = b2t_measure_uncompressed(
+                0,
                 bytes,
                 false,
                 DecodeLimits::default(),
@@ -682,6 +915,7 @@ mod tests {
         }
         assert!(
             b2t_measure_uncompressed(
+                0,
                 &long,
                 false,
                 DecodeLimits::default(),
@@ -696,6 +930,7 @@ mod tests {
         long.extend_from_slice(&[0xc3, 0xa9]);
         assert!(
             b2t_measure_uncompressed(
+                0,
                 &long,
                 false,
                 DecodeLimits::default(),
@@ -707,6 +942,7 @@ mod tests {
         );
         assert!(
             b2t_measure_uncompressed(
+                0,
                 &[131, 119, 1, 0xff],
                 false,
                 DecodeLimits::default(),
@@ -726,6 +962,7 @@ mod tests {
         ];
         let limits = DecodeLimits::default();
         let measure = b2t_measure_uncompressed(
+            0,
             &bytes,
             true,
             limits,
@@ -809,6 +1046,7 @@ mod tests {
         bytes.push(106);
         let limits = DecodeLimits::default();
         let measure = b2t_measure_uncompressed(
+            0,
             &bytes,
             false,
             limits,
@@ -860,6 +1098,7 @@ mod tests {
         });
         assert!(
             b2t_measure_uncompressed(
+                0,
                 &bytes,
                 false,
                 DecodeLimits {
@@ -971,6 +1210,7 @@ mod scalar_tests {
             let actual_words = value.layout().unwrap().physical_words;
             let limits = DecodeLimits::default();
             let measure = b2t_measure_uncompressed(
+                0,
                 &bytes,
                 false,
                 limits,
@@ -1058,6 +1298,7 @@ mod scalar_tests {
             };
             let mut names = Vec::new();
             let measure = b2t_measure_uncompressed(
+                0,
                 &bytes,
                 false,
                 limits,
@@ -1128,6 +1369,7 @@ mod scalar_tests {
         }));
         let calls = std::cell::RefCell::new(Vec::new());
         let measure = b2t_measure_uncompressed(
+            0,
             &bytes,
             false,
             DecodeLimits::default(),
@@ -1215,6 +1457,7 @@ mod scalar_tests {
         });
         assert!(matches!(
             b2t_measure_uncompressed(
+                0,
                 &bytes,
                 false,
                 DecodeLimits::default(),
@@ -1237,6 +1480,7 @@ mod scalar_tests {
         let bytes = erly_etf::encode_with_prefix(&erly_etf::Term::Reference(reference.to_erly()));
         assert!(
             b2t_measure_uncompressed(
+                0,
                 &bytes,
                 false,
                 DecodeLimits::default(),
@@ -1259,6 +1503,7 @@ mod scalar_tests {
             }
             let limits = DecodeLimits::default();
             let measure = b2t_measure_uncompressed(
+                0,
                 &bytes,
                 false,
                 limits,
@@ -1338,6 +1583,7 @@ mod scalar_tests {
             bytes.extend_from_slice(&digits);
             let limits = DecodeLimits::default();
             let measure = b2t_measure_uncompressed(
+                0,
                 &bytes,
                 false,
                 limits,
@@ -1401,6 +1647,7 @@ mod scalar_tests {
             *expected.last_mut().unwrap() &= u8::MAX << (8 - last_bits);
             let limits = DecodeLimits::default();
             let measure = b2t_measure_uncompressed(
+                0,
                 &bytes,
                 false,
                 limits,
@@ -1452,6 +1699,7 @@ mod scalar_tests {
         }
         assert!(
             b2t_measure_uncompressed(
+                0,
                 &[131, 77, 0, 0, 0, 0, 0],
                 false,
                 DecodeLimits::default(),
