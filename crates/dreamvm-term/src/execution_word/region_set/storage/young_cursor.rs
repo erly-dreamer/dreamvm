@@ -134,6 +134,49 @@ impl<'seg> YoungCursor<'seg> {
         Ok(read(&source))
     }
 
+    pub(super) fn validate_publication(
+        &self,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        self.owner
+            .validate_term_publication(lease)
+            .map_err(RegionSetTermBuildRejection::TermDomain)
+    }
+
+    /// Admit the exact Fragment custody before its publication callback. The
+    /// actual cold suffix supplies reused generations without another plan.
+    pub(super) fn prepare_fragment_span(
+        &self,
+    ) -> Result<Option<RegionSetLiteralAreaFragmentSpan>, RegionSetTermBuildRejection> {
+        if self.placement != HeapObjectPlacement::Fragment {
+            return Ok(None);
+        }
+        let core = self.core();
+        let slots = &core.young_cold_slots[self.initial_young_cold_len..];
+        if slots.is_empty() && core.descriptor.young_len == self.initial.young_len {
+            return Ok(None);
+        }
+        let mut loci = BuildVec::new_in(capture_allocator());
+        loci.try_reserve_exact(slots.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        if !has_exact_build_capacity(&loci, slots.len()) {
+            return Err(RegionSetTermBuildRejection::Allocation);
+        }
+        for &index in slots {
+            loci.push((index as usize, core.cold[index as usize].generation))
+        }
+        let loci = finish_exact_build_box(loci, slots.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        RegionSetLiteralAreaFragmentSpan::from_committed_tail(
+            core.marker.generation(),
+            core.layout_generation,
+            self.initial.young_len,
+            core.descriptor.young_len,
+            loci,
+        )
+        .map(Some)
+    }
+
     fn qualify(&self, words: &[ExecutionWord]) -> Result<(), YoungAllocError> {
         self.owner.qualify_holders_in(
             &SegmentGeometry {
@@ -161,6 +204,16 @@ impl<'seg> YoungCursor<'seg> {
                 needed_words: end - self.initial.young_len,
             });
         }
+        let fragment_words = self
+            .core()
+            .descriptor
+            .young_fragment_words
+            .checked_add(if self.placement == HeapObjectPlacement::Fragment {
+                words
+            } else {
+                0
+            })
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
         self.physical_words = self
             .physical_words
             .checked_add(words)
@@ -182,6 +235,7 @@ impl<'seg> YoungCursor<'seg> {
         // Advance before writes, so panic in a fill callback rolls back the
         // entire reserved extent, including its not-yet-written suffix.
         core.descriptor.young_len = end;
+        core.descriptor.young_fragment_words = fragment_words;
         for index in start..end {
             core.young
                 .set_start(

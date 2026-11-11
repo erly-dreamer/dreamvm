@@ -9504,14 +9504,6 @@ impl PreparedTermTailStarts<'_> {
     }
 }
 
-struct PreparedSingleTupleTail {
-    placement: HeapObjectPlacement,
-    publication: PublicationTargetReceipt,
-    descriptor: CanonicalDescriptor,
-    end: usize,
-    result: ExecutionWord,
-}
-
 type PreparedTermTailRecord = (
     DescriptorRecordPlan,
     Option<PreparedTermBuildTailRecord>,
