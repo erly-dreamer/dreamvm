@@ -61,6 +61,13 @@ pub(crate) enum ResidentBinaryMatchOperation {
 // Canonical admission owns Vec storage.
 pub(crate) type BinaryMatchDestinations = Vec<Register>;
 
+/// Outcome of a bounded scalar attempt before its cursor or bank publishes.
+pub(crate) enum ScalarMatchEvaluation {
+    Matched(usize),
+    Mismatch,
+    BeforeInstruction,
+}
+
 pub(crate) struct ResidentBinaryMatchAnswer {
     pub(crate) operation: ResidentBinaryMatchOperation,
     pub(crate) input_count: usize,
@@ -479,7 +486,7 @@ impl ResidentBinaryMatchAnswer {
         resume_ip: usize,
         source: &mut dreamvm_term::ResidentBinaryMatchSource<'_>,
         scratch: &mut [ProcessWord],
-    ) -> Result<Option<usize>, ResidentStatelessBifFailure> {
+    ) -> Result<ScalarMatchEvaluation, ResidentStatelessBifFailure> {
         let ResidentBinaryMatchOperation::Match { instruction_ip, .. } = &self.operation else {
             return Err(ResidentStatelessBifFailure::Dispatch);
         };
@@ -508,16 +515,20 @@ impl ResidentBinaryMatchAnswer {
                     if flags.signed || flags.little || flags.native || count >= scratch.len() {
                         return Err(ResidentStatelessBifFailure::Dispatch);
                     }
-                    if let Some(bits) = Self::fixed_bits(*size, *unit)
-                        && let Some(value) = source.get_unsigned_small_be(bits)
-                    {
-                        scratch[count] = proof
-                            .small(value)
-                            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
-                        count += 1;
-                        true
-                    } else {
-                        false
+                    match Self::fixed_bits(*size, *unit) {
+                        Some(bits) if bits <= source.bits_remaining() => {
+                            let Some(value) = source.get_unsigned_small_be(bits) else {
+                                // A valid non-Small value is an execution
+                                // frontier, not the pattern's fail label.
+                                return Ok(ScalarMatchEvaluation::BeforeInstruction);
+                            };
+                            scratch[count] = proof
+                                .small(value)
+                                .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+                            count += 1;
+                            true
+                        }
+                        _ => false,
                     }
                 }
                 BsMatchCommand::Eq { bits, value } => source.match_integer(*bits, *value),
@@ -525,13 +536,13 @@ impl ResidentBinaryMatchAnswer {
                 _ => return Err(ResidentStatelessBifFailure::Dispatch),
             };
             if !matched {
-                return Ok(None);
+                return Ok(ScalarMatchEvaluation::Mismatch);
             }
         }
         if count + 1 != self.destinations.len() {
             return Err(ResidentStatelessBifFailure::Dispatch);
         }
-        Ok(Some(count))
+        Ok(ScalarMatchEvaluation::Matched(count))
     }
 
     pub(crate) fn plan_from_evaluation(

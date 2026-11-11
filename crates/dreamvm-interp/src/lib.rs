@@ -163,7 +163,7 @@ mod resident;
 pub use dispatch::bit_syntax::ResidentBinaryMatchRequest;
 use dispatch::bit_syntax::{
     BinaryMatchDestinations, PreparedResidentBinaryMatchPlan, ResidentBinaryMatchAnswer,
-    ResidentBinaryMatchOperation, publish_vm_match_cursor,
+    ResidentBinaryMatchOperation, ScalarMatchEvaluation, publish_vm_match_cursor,
 };
 pub use error::InterpError;
 use intercept::decode::{

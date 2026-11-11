@@ -38,6 +38,18 @@ Status key:
 
 ---
 
+## Binary integer fields
+
+Unsigned binary fields preserve their complete Erlang integer value:
+
+```erlang
+<<Value:60>> = <<(1 bsl 59):60>>,
+Value =:= (1 bsl 59). % true
+```
+
+A value that needs a larger integer representation remains a successful match.
+Representation limits do not select a pattern's failure clause.
+
 ## Stdlib modules
 
 ### Core language / runtime

@@ -4276,11 +4276,13 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
                     .map_err(|_| {
                         dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed
                     })?;
-                if evaluated.is_some() {
-                    Ok((NativeScalarBinaryOutcome::Success, true))
-                } else {
-                    Ok((NativeScalarBinaryOutcome::Mismatch, false))
-                }
+                Ok(match evaluated {
+                    ScalarMatchEvaluation::Matched(_) => (NativeScalarBinaryOutcome::Success, true),
+                    ScalarMatchEvaluation::Mismatch => (NativeScalarBinaryOutcome::Mismatch, false),
+                    ScalarMatchEvaluation::BeforeInstruction => {
+                        (NativeScalarBinaryOutcome::BeforeInstruction, false)
+                    }
+                })
             })
             .map_err(|_| NativeLocalCallEntryRefusal::Publication)
     }
@@ -4445,10 +4447,14 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
                     let evaluated = answer.evaluate_scalar_match_into_scratch(
                         owner, ip, source, &mut scratch,
                     ).map_err(|_| dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    let Some(count) = evaluated else {
-                        return Ok((mismatch.map(|successor| NativeBinaryStep {
-                            successor, writes: [(*ctx, word); INTEGER_RUNNING_X_WORDS], write_count: 0,
-                        }), false));
+                    let count = match evaluated {
+                        ScalarMatchEvaluation::Matched(count) => count,
+                        ScalarMatchEvaluation::Mismatch => {
+                            return Ok((mismatch.map(|successor| NativeBinaryStep {
+                                successor, writes: [(*ctx, word); INTEGER_RUNNING_X_WORDS], write_count: 0,
+                            }), false));
+                        }
+                        ScalarMatchEvaluation::BeforeInstruction => return Ok((None, false)),
                     };
                     let mut writes = [(*ctx, word); INTEGER_RUNNING_X_WORDS];
                     let mut write_count = 1;

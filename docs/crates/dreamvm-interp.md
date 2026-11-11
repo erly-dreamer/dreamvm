@@ -440,6 +440,11 @@ writes on failure. Match-size rejection follows the fail label, while
 construction preserves OTP's `badarg` versus `system_limit` distinction.
 Impossible combined-match sizes fail before suffix commands, including checked
 size/unit overflow for defensive hand-built IR.
+The selected native scalar callback separates a true mismatch from a valid
+result outside the canonical Small range. Leading-zero fields up to its
+admitted width can continue as Small values. A larger result returns before
+the instruction without committing its cursor or any staged register writes;
+the original interpreter then performs the complete match.
 
 Fitting selected binary-split batches prepend parts through the common young
 writer and publish one retained accumulator result. The interpreter qualifies
