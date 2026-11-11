@@ -1,4 +1,4 @@
-# Young cursor ETF screen, 2026-11-11
+# Young cursor codec screens, 2026-11-11
 
 Borrowed decoding now constructs supported ETF scalars, lists, tuples and maps
 through the transactional young writer. It retains aligned input independently
@@ -53,6 +53,29 @@ projection remain substantial costs. A decode-only improvement therefore does
 not establish that round-trip target. Encoding continuation work retains its
 separate owner in the performance plan.
 
+## Binary-split consumer
+
+A separate matched comparison isolates fitting split batches against the same
+construction implementation using prepared-plan split output. It uses the
+ordinary defaults and the same controls as the round-trip comparison above,
+with three samples per arm and exact live pinned-OTP stdout. The workload
+retains its original 1 MiB input and verifies field sum, matches, parts and
+part bytes.
+
+| Iterations | Prepared output instructions M | Cursor output instructions M | Change | Prepared CPU ms | Cursor CPU ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 20 | 7988.3 | 7659.9 | -4.11% | 377.7 | 360.6 |
+| 200 | 72230.4 | 69310.7 | -4.04% | 3192.4 | 2988.0 |
+
+CPU ranges separate in these samples. The larger A/A CPU medians differ by
+0.09%; instruction medians differ by less than 0.001%. This comparison isolates
+the split consumer and is not a historical recovery comparison.
+
+The result remains above the proposed 48,000-56,000 M instruction target.
+The sampled ordinary candidate is dominated by scalar binary native readers,
+match evaluators and callback dispatch. Those actual consumers retain further
+work; the split-output change alone does not establish the target.
+
 ## Replay
 
 Build the ordinary release:
@@ -66,6 +89,7 @@ complete expected stdout, and the same logical core for both arms.
 
 Run `subsys_etf:run/1` at 10 and 500 iterations from the committed fixture.
 Use `subsys_etf:encode_only/1` and `subsys_etf:decode_only/1` at the same inputs
-for phase controls. Generate expected stdout with the pinned OTP and load
-fixtures with `-pz`; retain exact complete-output checks. Keep captures outside
-the repository.
+for phase controls. The separate split comparison runs `subsys_binparse:run/2`
+with 1,048,576 bytes and 20 or 200 iterations. Generate expected stdout with the
+pinned OTP and load fixtures with `-pz`; retain exact complete-output checks.
+Keep captures outside the repository.
