@@ -381,6 +381,9 @@ becomes visible in the mailbox, before it crosses to the async task, thread,
 fiber, or typed gen server. A message skipped by selective receive is therefore
 traced once when it arrives, not again when it is later selected. Sequential
 trace tokens are applied when the matched message is removed.
+The receive event is published before the native body can remove that message
+or resume with it. A temporary trace-publication delay leaves the message
+unread until tracing completes.
 
 Send tracing is attached to the sender, not the destination. A traced BEAM
 sender reports the ordinary event when it sends to a native pid:

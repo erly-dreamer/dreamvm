@@ -16759,6 +16759,31 @@ impl Scheduler {
             return;
         }
 
+        // Enqueue tracing still owns its exact mailbox entry. Complete the
+        // original trace cohort before a receive can remove that entry or the
+        // opaque body can resume. Refusal retains both owners for Service.
+        match self.kernel.service_selected_receive_trace(
+            pid,
+            Some(&mut self.io.port_table),
+            Some(&crate::selected_tracer_event::SelectedTracerEventContext::new(&self.env)),
+            Some(self.id.0),
+        ) {
+            crate::process_kernel::SelectedReceiveTraceService::None
+            | crate::process_kernel::SelectedReceiveTraceService::Completed => {}
+            crate::process_kernel::SelectedReceiveTraceService::Pending => {
+                assert!(
+                    self.kernel.publish_pending_trap(pid),
+                    "a pending receive trace retains its original fiber notification"
+                );
+                self.nominate_selected_resident_service(pid, 0);
+                return;
+            }
+            crate::process_kernel::SelectedReceiveTraceService::Fatal(fatal) => {
+                self.kernel.finish_resident_staged_fatal(pid, fatal);
+                return;
+            }
+        }
+
         if self
             .kernel
             .with_resident(pid, |process| {

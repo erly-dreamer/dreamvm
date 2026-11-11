@@ -336,6 +336,10 @@ lost arrival. Source preparation retains the unread entry and complete roots
 until independent payload, trace, sequence and result ownership are prepared.
 Commit removes it once and updates counts and cursor atomically with terminal
 arbitration against cancellation/close. Notifications never own unread mail.
+Fiber trap polling also settles the original enqueue receive-trace cohort
+before removing a mailbox entry or resuming Rust. Trace preparation or
+publication refusal retains the trap notification and schedules the existing
+general Service; it cannot consume the trace's bookmarked source first.
 The detailed endpoint and timeout contracts live in
 [ProcessHome receive](../design/process/process-home-mailbox.md).
 
