@@ -189,12 +189,16 @@ fn assert_all_call_shapes(module: &DreamModule) {
 }
 
 fn run_pinned_otp(function: &str) -> Option<EtfTerm> {
+    run_pinned_otp_call(&format!("{function}()"))
+}
+
+fn run_pinned_otp_call(call: &str) -> Option<EtfTerm> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().ok()?;
     let erl = otp.root().join("bin/erl");
     erl.is_file().then_some(())?;
     let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
     let eval = format!(
-        "{{module,{FIXTURE}}}=code:load_abs(\"{}\"), Result={FIXTURE}:{function}(), ok=file:write_file(\"/dev/stdout\",term_to_binary(Result)), halt().",
+        "{{module,{FIXTURE}}}=code:load_abs(\"{}\"), Result={FIXTURE}:{call}, ok=file:write_file(\"/dev/stdout\",term_to_binary(Result)), halt().",
         fixture.display(),
     );
     let output = Command::new(erl)
@@ -318,6 +322,36 @@ fn complete_etf_family_matches_pinned_otp() {
         return;
     };
     assert_eq!(dream, otp);
+}
+
+#[test]
+fn raw_scalar_wire_normalization_matches_pinned_otp() {
+    let mut inputs = vec![
+        vec![131, 110, 3, 1, 0, 0, 0],                       // Negative zero.
+        vec![131, 110, 10, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0], // 2^64 + 3.
+    ];
+    for len in [1u32, 64, 65] {
+        let mut bytes = vec![131, 77];
+        bytes.extend_from_slice(&len.to_be_bytes());
+        bytes.push(1);
+        bytes.resize(bytes.len() + len as usize, 255);
+        inputs.push(bytes);
+    }
+    let mut scenario = Scenario::new();
+    for bytes in inputs {
+        let wire = bytes
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let Some(otp) = run_pinned_otp_call(&format!("decode1_call(<<{wire}>>)")) else {
+            eprintln!("pinned OTP unavailable; raw scalar differential excluded precisely");
+            return;
+        };
+        let pid = scenario.spawn("decode1_call", &[EtfTerm::Binary(bytes)]);
+        let dream = scenario.drive_until_exit(&pid);
+        assert_eq!(dream, otp, "wire input <<{wire}>>");
+    }
 }
 
 #[test]

@@ -14,6 +14,8 @@ pub struct B2tMeasure {
     pub direct_words: usize,
     /// Required typed cold seats.
     pub cold_slots: usize,
+    /// Actual direct and cold-shell construction pressure.
+    pub physical_words: usize,
     /// First term width, including its version prefix.
     pub bytes_used: usize,
     /// Logical OTP decoder work, independent of scratch construction.
@@ -141,12 +143,39 @@ impl<'a> Source<'a> {
                     .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
                 YoungBuildEvent::Binary(bytes)
             }
+            direct_tag::SMALL_BIG | direct_tag::LARGE_BIG => {
+                let len = if tag == direct_tag::SMALL_BIG {
+                    usize::from(self.read.read_u8(self.bytes)?)
+                } else {
+                    self.read.read_u32(self.bytes)? as usize
+                };
+                if len > 65535 * 8 {
+                    return Err(malformed(erly_etf::DecodeError::BigIntTooLarge {
+                        declared: len,
+                        cap: 65535 * 8,
+                    }));
+                }
+                let negative = self.read.read_u8(self.bytes)? != 0;
+                let digits = self.read.read_bytes(self.bytes, len)?;
+                YoungBuildEvent::Integer { negative, digits }
+            }
+            direct_tag::BIT_BINARY => {
+                let len = self.read.read_u32(self.bytes)? as usize;
+                let last_bits = self.read.read_u8(self.bytes)?;
+                if len == 0 || !(1..=8).contains(&last_bits) {
+                    return Err(malformed(erly_etf::DecodeError::InvalidBitCount(last_bits)));
+                }
+                let bytes = self.read.read_bytes(self.bytes, len)?;
+                let bit_len = ((len - 1) as u64) * 8 + u64::from(last_bits);
+                self.work = self
+                    .work
+                    .checked_add(len / 8)
+                    .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
+                YoungBuildEvent::BitBinary { bytes, bit_len }
+            }
             // These retain the existing parser until their typed cursor events
             // and complete map-finalization boundary are implemented.
-            direct_tag::BIT_BINARY
-            | direct_tag::SMALL_BIG
-            | direct_tag::LARGE_BIG
-            | direct_tag::MAP
+            direct_tag::MAP
             | direct_tag::NEW_PID
             | direct_tag::PID
             | direct_tag::V4_PORT
@@ -217,6 +246,7 @@ pub fn b2t_measure_uncompressed(
     pending.push((1, 0));
     let mut direct_words = usize::from(used) * 3;
     let mut cold_slots = 0usize;
+    let mut physical_words = direct_words;
     while let Some((remaining, depth)) = pending.last_mut() {
         if *remaining == 0 {
             pending.pop();
@@ -229,47 +259,30 @@ pub fn b2t_measure_uncompressed(
             Err(_) if source.unsupported => return Ok(None),
             Err(error) => return Err(error),
         };
-        let (words, slots, children) = match event {
+        let layout = match event {
             ParsedEvent::Atom(name) => {
                 name.with_utf8(&mut *atom)??;
-                (0, 0, 0)
+                dreamvm_term::YoungBuildLayout::default()
             }
-            ParsedEvent::Build(event) => match event {
-                YoungBuildEvent::Nil
-                | YoungBuildEvent::Small(_)
-                | YoungBuildEvent::Atom(_)
-                | YoungBuildEvent::Word(_) => (0, 0, 0),
-                YoungBuildEvent::Float(_) => (0, 1, 0),
-                YoungBuildEvent::Binary(bytes) => {
-                    if bytes.len() <= 64 {
-                        (3 + bytes.len().div_ceil(8), 0, 0)
-                    } else {
-                        (6, 1, 0)
-                    }
-                }
-                YoungBuildEvent::String(bytes) => (2 * bytes.len(), 0, 0),
-                YoungBuildEvent::Tuple(arity) => (if arity == 0 { 0 } else { arity + 1 }, 0, arity),
-                YoungBuildEvent::List(length) => (
-                    2 * length,
-                    0,
-                    length
-                        .checked_add(1)
-                        .ok_or(SelectedEtfDecodeFailure::SystemLimit)?,
-                ),
-            },
+            ParsedEvent::Build(event) => event
+                .layout()
+                .map_err(|_| SelectedEtfDecodeFailure::SystemLimit)?,
         };
         direct_words = direct_words
-            .checked_add(words)
+            .checked_add(layout.direct_words)
             .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
         cold_slots = cold_slots
-            .checked_add(slots)
+            .checked_add(layout.cold_slots)
             .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
-        if children != 0 {
+        physical_words = physical_words
+            .checked_add(layout.physical_words)
+            .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
+        if layout.children != 0 {
             pending
                 .try_reserve(1)
                 .map_err(|_| SelectedEtfDecodeFailure::Capacity)?;
             pending.push((
-                children,
+                layout.children,
                 depth
                     .checked_add(1)
                     .ok_or(SelectedEtfDecodeFailure::SystemLimit)?,
@@ -279,6 +292,7 @@ pub fn b2t_measure_uncompressed(
     Ok(Some(B2tMeasure {
         direct_words,
         cold_slots,
+        physical_words,
         bytes_used: source.read.pos,
         work_charged: source.work,
     }))
@@ -509,6 +523,209 @@ mod tests {
                     ..limits
                 },
                 &mut check_atom
+            )
+            .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod scalar_tests {
+    use super::*;
+    use dreamvm_gc::{ProcessHeap, ProcessRegionPostCollection, Rootset};
+    use dreamvm_term::{RegionSetNumber, VmIdentityDomain, VmIdentityRuntimeOwner};
+    use num_bigint::BigInt;
+
+    #[test]
+    fn raw_bitbinary_padding_is_ignored_before_recipe_construction() {
+        let mut session = SelectedEtfDecodeSession::new(
+            Box::from([131, 77, 0, 0, 0, 1, 1, 255]),
+            SelectedEtfDecodeOptions::new(false, false),
+            VmIdentityDomain::new(),
+            SelectedEtfTermBuildLimits::unlimited(),
+        );
+        loop {
+            match session.resume(4096) {
+                SelectedEtfDecodeProgress::Pending { session: next, .. } => session = next,
+                SelectedEtfDecodeProgress::Ready { decoded, .. } => {
+                    assert!(
+                        decoded.into_parts().0.prepare_plan().is_ok(),
+                        "unused wire padding has no bitstring value, as in pinned OTP"
+                    );
+                    break;
+                }
+                _ => panic!("a structurally valid one-bit payload needs no external effects"),
+            }
+        }
+    }
+
+    fn heap(lease: &dreamvm_term::SchedulerTermLease) -> ProcessHeap {
+        let mut heap = ProcessHeap::with_capacity_in_term_domain(lease, 64).unwrap();
+        heap.with_term_scope(|mut scope| {
+            scope.collect_with_region_root_inventory_and_min_heap_size(
+                lease,
+                dreamvm_term::RegionSetCollectionKind::Full,
+                64,
+                |_| {
+                    Ok::<_, core::convert::Infallible>((
+                        Rootset::with_capacity(0),
+                        ProcessRegionPostCollection::none(),
+                    ))
+                },
+            )
+        })
+        .unwrap();
+        heap
+    }
+
+    #[test]
+    fn borrowed_integer_layout_matches_normalized_values_and_cold_pressure() {
+        let cases = [
+            (true, vec![0, 0, 0], BigInt::from(0), 0),
+            (
+                false,
+                ((1_u64 << 59) - 1).to_le_bytes().to_vec(),
+                BigInt::from((1_i64 << 59) - 1),
+                0,
+            ),
+            (
+                true,
+                (1_u64 << 59).to_le_bytes().to_vec(),
+                BigInt::from(-(1_i64 << 59)),
+                0,
+            ),
+            (
+                false,
+                (1_u64 << 59).to_le_bytes().to_vec(),
+                BigInt::from(1_u64 << 59),
+                2,
+            ),
+            (
+                true,
+                ((1_u64 << 59) + 1).to_le_bytes().to_vec(),
+                -BigInt::from((1_u64 << 59) + 1),
+                2,
+            ),
+            (
+                true,
+                (1_u64 << 63).to_le_bytes().to_vec(),
+                BigInt::from(i64::MIN),
+                2,
+            ),
+            (
+                false,
+                vec![3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0],
+                (BigInt::from(1) << 64) + 3,
+                3,
+            ),
+        ];
+        for (negative, digits, expected, words) in cases {
+            let mut bytes = vec![131, 110, digits.len() as u8, u8::from(negative)];
+            bytes.extend_from_slice(&digits);
+            let limits = DecodeLimits::default();
+            let measure = b2t_measure_uncompressed(&bytes, false, limits, &mut |_| Ok(()))
+                .unwrap()
+                .unwrap();
+            assert_eq!(measure.direct_words, 0);
+            assert_eq!(measure.physical_words, words);
+            assert_eq!(measure.cold_slots, usize::from(words != 0));
+            let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+            let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+            let mut heap = heap(&lease);
+            heap.with_term_scope(|mut scope| {
+                let result = scope
+                    .with_young_built_term(measure.cold_slots, |cursor| {
+                        let root = b2t_build_in_young_cursor(
+                            cursor,
+                            &bytes,
+                            false,
+                            limits,
+                            &measure,
+                            &mut |_| unreachable!(),
+                        )
+                        .unwrap();
+                        let actual = cursor
+                            .with_term_ref(root, |term| term.as_number())?
+                            .unwrap()
+                            .unwrap();
+                        let actual = match actual {
+                            RegionSetNumber::Small(value) => BigInt::from(value),
+                            RegionSetNumber::BigInt(value) => value,
+                            _ => panic!("an integer payload remains an integer"),
+                        };
+                        assert_eq!(actual, expected);
+                        assert_eq!(
+                            cursor.allocation_report().physical_words,
+                            measure.physical_words
+                        );
+                        Ok(root)
+                    })
+                    .unwrap()
+                    .unwrap();
+                drop(result);
+            });
+        }
+    }
+
+    #[test]
+    fn borrowed_bitbinary_layout_keeps_threshold_and_normalizes_padding() {
+        for (len, last_bits) in [(1, 1_u8), (64, 7), (64, 8), (65, 1), (65, 8)] {
+            let mut bytes = vec![131, 77];
+            bytes.extend_from_slice(&(len as u32).to_be_bytes());
+            bytes.push(last_bits);
+            bytes.resize(bytes.len() + len, 0xff);
+            let bit_len = ((len - 1) as u64) * 8 + u64::from(last_bits);
+            let mut expected = vec![0xff; len];
+            *expected.last_mut().unwrap() &= u8::MAX << (8 - last_bits);
+            let limits = DecodeLimits::default();
+            let measure = b2t_measure_uncompressed(&bytes, false, limits, &mut |_| Ok(()))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                measure.direct_words,
+                if len <= 64 { 3 + len.div_ceil(8) } else { 6 }
+            );
+            assert_eq!(
+                measure.physical_words,
+                if len <= 64 { measure.direct_words } else { 9 }
+            );
+            let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+            let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+            let mut heap = heap(&lease);
+            heap.with_term_scope(|mut scope| {
+                let result = scope
+                    .with_young_built_term(measure.cold_slots, |cursor| {
+                        let root = b2t_build_in_young_cursor(
+                            cursor,
+                            &bytes,
+                            false,
+                            limits,
+                            &measure,
+                            &mut |_| unreachable!(),
+                        )
+                        .unwrap();
+                        cursor.with_term_ref(root, |term| {
+                            assert_eq!(term.bitstring_bit_len().unwrap(), Some(bit_len));
+                            let mut source = term.prepare_binary_match_source().unwrap().unwrap();
+                            assert!(source.match_bytes(bit_len, &expected));
+                        })?;
+                        assert_eq!(
+                            cursor.allocation_report().physical_words,
+                            measure.physical_words
+                        );
+                        Ok(root)
+                    })
+                    .unwrap()
+                    .unwrap();
+                drop(result);
+            });
+        }
+        assert!(
+            b2t_measure_uncompressed(
+                &[131, 77, 0, 0, 0, 0, 0],
+                false,
+                DecodeLimits::default(),
+                &mut |_| Ok(())
             )
             .is_err()
         );

@@ -8,7 +8,7 @@ use super::*;
 mod hamt;
 mod maps;
 pub(super) mod persistent;
-pub use persistent::build::{YoungBuildEvent, YoungBuildSource};
+pub use persistent::build::{YoungBuildEvent, YoungBuildLayout, YoungBuildSource};
 
 /// Why a nonmoving construction transaction cannot finish.
 #[derive(Debug)]
@@ -531,17 +531,53 @@ impl<'seg> YoungCursor<'seg> {
     /// # Errors
     /// Rejects unsupported extents, backing refusal or insufficient tail seats.
     pub fn alloc_heap_binary(&mut self, bytes: &[u8]) -> Result<ExecutionWord, YoungAllocError> {
+        let bit_len = u64::try_from(bytes.len())
+            .ok()
+            .and_then(|len| len.checked_mul(8))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        self.alloc_heap_bitstring(bytes, bit_len)
+    }
+
+    /// Copy an exact bit extent, normalizing unused trailing payload bits.
+    /// # Errors
+    /// Rejects a mismatched byte extent, capacity or backing admission.
+    pub fn alloc_heap_bitstring(
+        &mut self,
+        bytes: &[u8],
+        bit_len: u64,
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        if usize::try_from(bit_len.div_ceil(8)).ok() != Some(bytes.len())
+            || !crate::resident_binary_bit_extent_supported(bit_len)
+        {
+            return Err(RegionSetTermBuildRejection::Capacity.into());
+        }
         if self.compound_incomplete {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
         }
         if bytes.len() <= 64 {
-            return self.alloc_inline_binary(bytes, 2 + bytes.len().div_ceil(8));
+            let kind = if bit_len.is_multiple_of(8) {
+                ObjectKind::Binary
+            } else {
+                ObjectKind::BitBinary
+            };
+            return self.alloc_inline_binary_words(
+                kind,
+                bit_len,
+                2 + bytes.len().div_ceil(8),
+                |index| {
+                    let start = index * 8;
+                    let mut chunk = [0; 8];
+                    let data = &bytes[start..bytes.len().min(start + 8)];
+                    chunk[..data.len()].copy_from_slice(data);
+                    let mut value = u64::from_be_bytes(chunk);
+                    let remaining = bit_len - (index as u64) * 64;
+                    if remaining < 64 {
+                        value &= u64::MAX << (64 - remaining);
+                    }
+                    value
+                },
+            );
         }
-        let bit_len = u64::try_from(bytes.len())
-            .ok()
-            .and_then(|len| len.checked_mul(8))
-            .filter(|len| crate::resident_binary_bit_extent_supported(*len))
-            .ok_or(RegionSetTermBuildRejection::Capacity)?;
         let end = self
             .core()
             .descriptor
@@ -562,6 +598,12 @@ impl<'seg> YoungCursor<'seg> {
         })
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         owned.extend_from_slice(bytes);
+        if !bit_len.is_multiple_of(8) {
+            let mask = u8::MAX << (8 - bit_len % 8);
+            *owned
+                .last_mut()
+                .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)? &= mask;
+        }
         let lease = BinaryOwnerLease::try_from_prepared_bytes(owned)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         // From the first cold mutation through its complete public window,

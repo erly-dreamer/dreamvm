@@ -123,7 +123,8 @@ pub use process_dictionary::{
 mod segment;
 mod young_cursor;
 pub use young_cursor::{
-    YoungAllocError, YoungBuildEvent, YoungBuildSource, YoungCursor, YoungCursorCommit,
+    YoungAllocError, YoungBuildEvent, YoungBuildLayout, YoungBuildSource, YoungCursor,
+    YoungCursorCommit,
 };
 mod semantic_pair;
 use segment::SegmentGeometry;
@@ -506,6 +507,8 @@ fn normalized_bigint_heap_words(limbs: usize) -> Option<usize> {
 // OTP-29.0.5 erl_term.h FLOAT_SIZE_OBJECT on the selected 64-bit BEAM:
 // one header followed by one IEEE-754 payload word. B5 record bytes stay separate.
 const FLOAT_HEAP_WORDS: usize = 2;
+
+const ORDINARY_BINARY_LEASE_HEAP_WORDS: usize = 3;
 
 // OTP-29.0.5 erl_bits.h ERL_SUB_BITS_SIZE on 64-bit BEAM:
 // size in words of an ErlSubBits (5 words).

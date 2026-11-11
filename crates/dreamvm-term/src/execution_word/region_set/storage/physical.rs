@@ -120,7 +120,7 @@ impl ColdRecord {
             Self::BinaryLease(record)
                 if !record.borrowed_immutable && record.purpose == BinaryLeasePurpose::Ordinary =>
             {
-                3
+                ORDINARY_BINARY_LEASE_HEAP_WORDS
             }
             Self::MagicRef(_) | Self::Resource(_) => ERTS_MAGIC_REF_WORDS,
             Self::MatchContext(_) => ERL_SUB_BITS_WORDS,

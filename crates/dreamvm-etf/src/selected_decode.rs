@@ -1266,8 +1266,14 @@ impl DirectRecipeDecoder {
             DirectScalar::BigInt { sign, digits, .. } => {
                 self.push_op(BuildOp::BigInt(sign, digits.into_boxed_slice()))?;
             }
-            DirectScalar::Binary { bytes, bit_len, .. } => match bit_len {
+            DirectScalar::Binary {
+                mut bytes, bit_len, ..
+            } => match bit_len {
                 Some(bit_len) => {
+                    if !bit_len.is_multiple_of(8) {
+                        let mask = u8::MAX << (8 - bit_len % 8);
+                        *bytes.last_mut().expect("a partial binary has a final byte") &= mask;
+                    }
                     self.push_op(BuildOp::BitBinary(bytes.into_boxed_slice(), bit_len))?
                 }
                 None => self.push_op(BuildOp::Binary(bytes.into_boxed_slice()))?,

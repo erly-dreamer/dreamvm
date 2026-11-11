@@ -2401,10 +2401,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 return Ok(Outcome::SystemLimit);
             }
         };
-        let needed = measure
-            .direct_words
-            .checked_add(measure.cold_slots.saturating_mul(2))
-            .ok_or(dreamvm_error::YieldingResumeFailure::Build)?;
+        let needed = measure.physical_words;
         // This running owner lends the actual heap throughout the transaction.
         // A miss requests the ordinary collection lane, retaining trace,
         // max-heap, complete-root and postcollection refresh authorities.

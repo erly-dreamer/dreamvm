@@ -209,8 +209,8 @@ pub use execution_word::{
     TermBuildPlanPreparationRejection, TermBuildRootCohort, TermBuildRootMap,
     TermBuildRootMapRejection, TermBuilder, TermDomainClockRejection, TermDomainLifecycleSnapshot,
     TermDomainOwner, TermPublicationPhase, ValidatedFragmentStorageProof, WordCount, WordOffset,
-    YoungAllocError, YoungBuildEvent, YoungBuildSource, YoungCursor, YoungCursorCommit,
-    execution_word_proof,
+    YoungAllocError, YoungBuildEvent, YoungBuildLayout, YoungBuildSource, YoungCursor,
+    YoungCursorCommit, execution_word_proof,
 };
 #[cfg(test)]
 pub(crate) use execution_word::{DecodedFragmentStorageWord, StructuralFragmentSegment};

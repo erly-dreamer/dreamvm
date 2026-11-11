@@ -82,7 +82,11 @@ cursor without a field buffer. Each outstanding reservation retains its own
 completion debt, so a caught fill failure cannot publish an unfinished child.
 A partially filled tuple cannot commit. Sequential decoded events use the same
 iterative field writer. Its reader supplies only the next event; unpublished
-reservation handles remain private. Measured cold admission reserves the
+reservation handles remain private. Event layout reports direct extent, cold
+seats and actual physical pressure from the writer's representation, including
+normalized integer limbs and ordinary binary lease records. Integer events
+write their final normalized magnitude directly; bitstring events preserve the
+exact visible extent and clear unused padding bits. Measured cold admission reserves the
 existing directory, Young enumeration and free-seat backing before the cursor
 opens, accounting for reusable vacancies separately from directory extent.
 The segment requalifies geometry after that reservation. The process heap owns

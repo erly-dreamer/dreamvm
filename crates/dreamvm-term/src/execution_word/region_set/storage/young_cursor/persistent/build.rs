@@ -17,6 +17,13 @@ pub enum YoungBuildEvent<'bytes> {
     Word(ExecutionWord),
     /// One finite float.
     Float(f64),
+    /// Little-endian integer magnitude with an independent sign.
+    Integer {
+        negative: bool,
+        digits: &'bytes [u8],
+    },
+    /// Exact visible bits copied from the supplied byte extent.
+    BitBinary { bytes: &'bytes [u8], bit_len: u64 },
     /// Whole-byte payload copied into its final binary representation.
     Binary(&'bytes [u8]),
     /// Byte characters encoded as a proper list.
@@ -25,6 +32,115 @@ pub enum YoungBuildEvent<'bytes> {
     Tuple(usize),
     /// List heads follow, then one tail, including for an empty prefix.
     List(usize),
+}
+
+/// Physical admission for one event, excluding its following children.
+#[derive(Clone, Copy, Debug, Default)]
+#[doc(hidden)]
+pub struct YoungBuildLayout {
+    /// Initialized direct words appended by this event.
+    pub direct_words: usize,
+    /// New typed cold record seats.
+    pub cold_slots: usize,
+    /// Direct words plus actual cold-shell construction pressure.
+    pub physical_words: usize,
+    /// Following child events in source order.
+    pub children: usize,
+}
+
+struct IntegerLayout {
+    bytes: usize,
+    limbs: usize,
+    small: Option<i64>,
+}
+
+fn integer_layout(negative: bool, digits: &[u8]) -> IntegerLayout {
+    let bytes = digits
+        .iter()
+        .rposition(|byte| *byte != 0)
+        .map_or(0, |last| last + 1);
+    let limbs = bytes.div_ceil(8);
+    let small = if bytes <= 8 {
+        let mut raw = [0; 8];
+        raw[..bytes].copy_from_slice(&digits[..bytes]);
+        let magnitude = u64::from_le_bytes(raw);
+        let value = if negative && magnitude == 1 << 63 {
+            Some(i64::MIN)
+        } else {
+            i64::try_from(magnitude)
+                .ok()
+                .map(|value| if negative { -value } else { value })
+        };
+        value.filter(|value| ExecutionWord::small(*value).is_ok())
+    } else {
+        None
+    };
+    IntegerLayout {
+        bytes,
+        limbs,
+        small,
+    }
+}
+
+impl YoungBuildEvent<'_> {
+    /// Compute admission using the writer's current representation.
+    /// # Errors
+    /// Rejects invalid extents or overflowing construction counts.
+    pub fn layout(&self) -> Result<YoungBuildLayout, RegionSetTermBuildRejection> {
+        let capacity = || RegionSetTermBuildRejection::Capacity;
+        let (direct_words, cold_slots, cold_words, children) = match self {
+            Self::Nil | Self::Small(_) | Self::Atom(_) | Self::Word(_) => (0, 0, 0, 0),
+            Self::Float(_) => (0, 1, FLOAT_HEAP_WORDS, 0),
+            Self::Integer { negative, digits } => {
+                let layout = integer_layout(*negative, digits);
+                if layout.small.is_some() {
+                    (0, 0, 0, 0)
+                } else {
+                    (
+                        0,
+                        1,
+                        normalized_bigint_heap_words(layout.limbs).ok_or_else(capacity)?,
+                        0,
+                    )
+                }
+            }
+            Self::Binary(bytes) | Self::BitBinary { bytes, .. } => {
+                if let Self::BitBinary { bit_len, .. } = self
+                    && usize::try_from(bit_len.div_ceil(8)).ok() != Some(bytes.len())
+                {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                if bytes.len() <= 64 {
+                    (3 + bytes.len().div_ceil(8), 0, 0, 0)
+                } else {
+                    (6, 1, ORDINARY_BINARY_LEASE_HEAP_WORDS, 0)
+                }
+            }
+            Self::String(bytes) => (bytes.len().checked_mul(2).ok_or_else(capacity)?, 0, 0, 0),
+            Self::Tuple(arity) => (
+                if *arity == 0 {
+                    0
+                } else {
+                    arity.checked_add(1).ok_or_else(capacity)?
+                },
+                0,
+                0,
+                *arity,
+            ),
+            Self::List(length) => (
+                length.checked_mul(2).ok_or_else(capacity)?,
+                0,
+                0,
+                length.checked_add(1).ok_or_else(capacity)?,
+            ),
+        };
+        Ok(YoungBuildLayout {
+            direct_words,
+            cold_slots,
+            physical_words: direct_words.checked_add(cold_words).ok_or_else(capacity)?,
+            children,
+        })
+    }
 }
 
 /// Source of one synchronous construction transaction.
@@ -64,6 +180,36 @@ impl YoungCursor<'_> {
         })
     }
 
+    fn alloc_integer_bytes(
+        &mut self,
+        negative: bool,
+        digits: &[u8],
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        let layout = integer_layout(negative, digits);
+        if let Some(value) = layout.small {
+            return self.small(value);
+        }
+        self.next_cold_slot()?;
+        let mut limbs = Vec::new();
+        limbs
+            .try_reserve_exact(layout.limbs)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        for bytes in digits[..layout.bytes].chunks(8) {
+            let mut limb = [0; 8];
+            limb[..bytes.len()].copy_from_slice(bytes);
+            limbs.push(u64::from_le_bytes(limb));
+        }
+        let limbs = finish_exact_box(limbs, layout.limbs)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let sign = if negative {
+            ResidentBigIntSign::Negative
+        } else {
+            ResidentBigIntSign::Positive
+        };
+        let record = ResidentBigIntDescriptor::new(sign, limbs).map_err(invalid)?;
+        self.alloc_cold_record(ColdRecord::BigInt(record))
+    }
+
     pub(super) fn begin_stream_build<'a>(
         &mut self,
         source: BuildSource<'a>,
@@ -93,6 +239,16 @@ impl YoungCursor<'_> {
                 }
                 YoungBuildEvent::Float(value) => {
                     return self.alloc_float(value).map(CopyStep::Value);
+                }
+                YoungBuildEvent::Integer { negative, digits } => {
+                    return self
+                        .alloc_integer_bytes(negative, digits)
+                        .map(CopyStep::Value);
+                }
+                YoungBuildEvent::BitBinary { bytes, bit_len } => {
+                    return self
+                        .alloc_heap_bitstring(bytes, bit_len)
+                        .map(CopyStep::Value);
                 }
                 YoungBuildEvent::Binary(bytes) => {
                     return self.alloc_heap_binary(bytes).map(CopyStep::Value);

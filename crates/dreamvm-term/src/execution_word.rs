@@ -275,7 +275,7 @@ pub use region_set::{
     SelectedTermBuildProgress, SelectedTermBuildSession, SelectedTermBuildSessionTransfer,
     SelectedTermBuildStep, TermBuildPlanPreparationRejection, TermBuildRootCohort,
     TermBuildRootMap, TermBuildRootMapRejection, TermBuilder, YoungAllocError, YoungBuildEvent,
-    YoungBuildSource, YoungCursor, YoungCursorCommit,
+    YoungBuildLayout, YoungBuildSource, YoungCursor, YoungCursorCommit,
 };
 pub use region_set::{
     RegionSetWritableAppendMode, RegionSetWritableAppendRejection,

@@ -122,7 +122,8 @@ and identity failures remain typed terminals.
 
 Borrowed direct decoding measures aligned input before filling the common
 YoungCursor from sequential construction events. Nil, Small integers, atoms,
-finite floats, byte binaries, strings, tuples and lists use this path. Tuple
+finite floats, normalized integers, binaries, bitstrings, strings, tuples and
+lists use this path. Tuple
 fields and list heads fill actual destination slots; an empty list prefix
 forwards its tail. The `used` tuple reports the exact first-term byte width.
 Fallible inline traversal storage supports deeper nesting without native
@@ -145,6 +146,11 @@ spellings and normalizes Latin-1 names in fixed storage; it creates no
 canonical atom owner. The destination admits the original name only when
 building the validated result. Reference parsing keeps its bounded
 wire IDs in fixed storage before canonical receiving-domain classification.
+Wire bitstrings ignore unused trailing padding bits, as pinned OTP does.
+Both direct and recipe construction normalize those bits before the term
+owner seals its exact payload. Empty BIT_BINARY_EXT remains malformed;
+BINARY_EXT represents an empty binary.
+
 The selected decoder validates structure before destination admission. It
 preserves wire-order atom and export effects, rejects duplicate map keys,
 and stops after the first complete term when trailing bytes are present.
