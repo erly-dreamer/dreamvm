@@ -400,6 +400,11 @@ port tables stay local. Applied-ingress fences repeat when settling one home
 routes work after another has arrived; a consumed marker alone is not a
 quiescence proof. Stopped workers fail their waiter rather than strand it.
 
+Selected binary-split output first attempts one nonmoving cursor cohort under
+the original interpreter root owner. A miss retains its existing prepared-plan
+and complete-inventory installation route. The scheduler does not build a
+second root holder or advance split progress before accumulator publication.
+
 ## Traps, fibers, and same-pid application
 
 Async BIFs park in TrapWaiting and resume through indexed completion service;

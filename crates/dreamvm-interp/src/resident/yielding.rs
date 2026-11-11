@@ -1316,6 +1316,55 @@ impl ProcessImpl {
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
     }
 
+    /// Prepend one fitting binary-part cohort without a moving root build.
+    ///
+    /// Source words remain private to the original retained root owner. A
+    /// capacity miss or unsupported backing drops the complete unpublished
+    /// suffix before the scheduler selects its existing plan fallback.
+    /// # Errors
+    /// Rejects invalid retained roots or an inconsistent destination owner.
+    #[doc(hidden)]
+    pub fn try_prepend_resident_yielding_binary_parts(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        subject: dreamvm_error::YieldingRootId,
+        parts: dreamvm_error::YieldingRootId,
+        ranges: &[(u64, u64)],
+    ) -> Result<bool, dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_term::{RegionSetTermBuildRejection as Rejected, YoungAllocError};
+        let target = self.prepare_resident_yielding_build_target(
+            dreamvm_error::YieldingBuildTarget::Retained(parts),
+        )?;
+        let (subject_word, parts_word) = {
+            let roots = &self
+                .yielding_bif
+                .as_ref()
+                .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+                .roots;
+            (roots.word(subject)?, roots.word(parts)?)
+        };
+        let built = scope.with_young_built_term(0, |cursor| {
+            let mut list = parts_word;
+            for &(start, len) in ranges {
+                let start = usize::try_from(start).map_err(|_| Rejected::InvalidBuiltTerm)?;
+                let len = usize::try_from(len).map_err(|_| Rejected::InvalidBuiltTerm)?;
+                let head = cursor.alloc_sub_binary(subject_word, start, len)?;
+                list = cursor.alloc_cons(head, list)?;
+            }
+            Ok::<_, YoungAllocError>(list)
+        });
+        match built {
+            Ok(Some(built)) => {
+                self.resident_yielding_build_result_partition(target)
+                    .publish(built);
+                Ok(true)
+            }
+            Ok(None) | Err(Rejected::InvalidBuiltTerm) => Ok(false),
+            Err(Rejected::Allocation) => Err(dreamvm_error::YieldingResumeFailure::Allocation),
+            Err(_) => Err(dreamvm_error::YieldingResumeFailure::Build),
+        }
+    }
+
     /// Reproject a retained binary root into one exact source-relative part.
     ///
     /// The source keeps its typed backing lease until the scheduler's complete

@@ -2505,34 +2505,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         byte_start: u64,
         byte_len: u64,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
-        let Some((source, part)) = self.task.interp.resident_yielding_binary_part_source(
-            self.heap_scope,
-            subject,
-            byte_start,
-            byte_len,
-        )?
-        else {
-            return Err(dreamvm_error::YieldingResumeFailure::Projection);
-        };
-        let plan = PreparedTermBuildPlan::build(2, move |builder, roots| {
-            let tail = builder.existing(
-                roots
-                    .last()
-                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-            )?;
-            let source_root = roots
-                .first()
-                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-            let head = builder.binary_match_value_from_root(source_root, &source, &part)?;
-            let result = builder.cons(head, tail)?;
-            builder.select_result(result)
-        })
-        .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
-        self.install_term_plan(
-            plan,
-            &[subject, parts],
-            dreamvm_error::YieldingBuildTarget::Retained(parts),
-        )
+        self.prepend_binary_parts(subject, parts, &[(byte_start, byte_len)])
     }
 
     fn prepend_binary_parts(
@@ -2542,6 +2515,13 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         ranges: &[(u64, u64)],
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         if ranges.is_empty() {
+            return Ok(());
+        }
+        if self
+            .task
+            .interp
+            .try_prepend_resident_yielding_binary_parts(self.heap_scope, subject, parts, ranges)?
+        {
             return Ok(());
         }
         let mut resolved = Vec::new();

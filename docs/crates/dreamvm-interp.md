@@ -441,6 +441,14 @@ construction preserves OTP's `badarg` versus `system_limit` distinction.
 Impossible combined-match sizes fail before suffix commands, including checked
 size/unit overflow for defensive hand-built IR.
 
+Fitting selected binary-split batches prepend parts through the common young
+writer and publish one retained accumulator result. The interpreter qualifies
+original source and accumulator roots without exposing their words to the
+scheduler. Capacity refusal or unsupported backing leaves the accumulator
+unchanged for its existing complete-root plan fallback. The single-part
+request uses that same batch consumer; order and reduction receipts remain
+with the original continuation.
+
 Binary construction first validates sizing and reserves the complete append
 tail, then performs ordered writes. Successful earlier append effects survive
 a later put failure, but the destination and IP do not publish success.
