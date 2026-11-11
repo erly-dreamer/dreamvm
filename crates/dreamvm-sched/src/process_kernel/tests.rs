@@ -1522,9 +1522,8 @@ fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
                                 .rare_opt()
                                 .and_then(|rare| rare.name_monitors_in.get(&reference));
                             assert_eq!(installed_name, matches!(case, Case::Name).then_some(&name));
-                            assert_eq!(
-                                process.has_pending_signals(),
-                                false,
+                            assert!(
+                                !process.has_pending_signals(),
                                 "quiet copies publish directly, while matching alias misses retain their source: {case:?}"
                             );
                             assert_eq!(

@@ -85,7 +85,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             key,
             self.cur_module.activated_module(),
             terms,
-            Some(&ctx.atom_table),
+            Some(ctx.atom_table),
         )
     }
 
@@ -922,7 +922,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 pairs,
                 &owner,
                 terms,
-                Some(&ctx.atom_table),
+                Some(ctx.atom_table),
             )?
         {
             return Ok(());
