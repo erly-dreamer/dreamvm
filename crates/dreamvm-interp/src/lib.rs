@@ -22668,10 +22668,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         dispatch_trace::trace_selected_send(site, u64::from(self.process.pid.id()), args);
     }
 
-    fn finish_or_request_selected_send(
-        &mut self,
-        request: SelectedSendRequest,
-    ) -> Result<DispatchStep, InterpError> {
+    fn force_selected_send_request(&self) -> bool {
         #[cfg(all(feature = "scoped-transaction-jit", feature = "test-observability"))]
         if let Some(function) = self.cur_module.function_at_ip(self.process.ip) {
             let source = dreamvm_ir::InstructionSource {
@@ -22690,8 +22687,18 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 }
             });
             if force {
-                return Err(InterpError::SelectedSendRequested { request });
+                return true;
             }
+        }
+        false
+    }
+
+    fn finish_or_request_selected_send(
+        &mut self,
+        request: SelectedSendRequest,
+    ) -> Result<DispatchStep, InterpError> {
+        if self.force_selected_send_request() {
+            return Err(InterpError::SelectedSendRequested { request });
         }
         let (target, priority) = {
             let holder = self.process.validate_selected_send_request(&request)?;
@@ -22842,28 +22849,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .get()
             .checked_add(1)
             .and_then(core::num::NonZeroU64::new);
-        self.process.selected_send = Some(SelectedSendState::Ready(SelectedSendHolder::new_boxed(
-            SelectedSendHolderInner {
-                generation,
-                resume_ip: self.process.ip,
-                site,
-                target,
-                routes,
-                detach: None,
-                owned_send_preparation: None,
-                badarg_prepared: false,
-                copy_settled: false,
-                copy_acceptance: None,
-                copy_token_accepted: false,
-                saved_call_recorded: false,
-                copy_retirement: Vec::new(),
-                policy,
-            },
-        )));
         match site {
             SelectedSendSite::Opcode => {
-                // Route snapshot refusal may yield before this holder exists.
-                // The admitted original holder now owns every retry.
+                // Route snapshot refusal precedes both direct admission and
+                // retained ownership, so this event is emitted once.
                 if self.process.save_calls_depth.is_some()
                     && let Some(ctx) = self.proc_ctx.as_deref_mut()
                 {
@@ -22888,11 +22877,106 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             }
             _ => {}
         }
-        self.finish_or_request_selected_send(SelectedSendRequest {
+        let force_request = self.force_selected_send_request();
+        let mut attempted_fitting = false;
+        let mut stopped_without_receipt = false;
+        if !force_request
+            && routes.is_empty()
+            && matches!(
+                site,
+                SelectedSendSite::Opcode | SelectedSendSite::External { tail: false, .. }
+            )
+        {
+            let fitting_target = match &target {
+                SelectedSendTarget::Pid(pid) => {
+                    Some(dreamvm_process::FittingOwnerLocalSendTarget::Pid(pid))
+                }
+                SelectedSendTarget::Alias(alias) => {
+                    Some(dreamvm_process::FittingOwnerLocalSendTarget::Alias(alias))
+                }
+                _ => None,
+            };
+            if let Some(fitting_target) = fitting_target {
+                self.process.validate_selected_send_site_completion(site)?;
+                let ctx = self
+                    .proc_ctx
+                    .as_deref_mut()
+                    .ok_or(SelectedSendFailure::StaleRequest)?;
+                let terms = ctx.term_context.ok_or(SelectedSendFailure::StaleRequest)?;
+                let result = self.process.prepare_selected_send_site_completion(
+                    site,
+                    terms,
+                    ctx.atom_table,
+                )?;
+                let message = self.process.x_regs[1];
+                let (outcome, debit) = ctx.resident_ops.try_fitting_owner_local_send(
+                    fitting_target,
+                    message,
+                    policy.priority,
+                );
+                attempted_fitting = true;
+                match (outcome, debit) {
+                    (
+                        dreamvm_process::FittingOwnerLocalEffectResult::Published
+                        | dreamvm_process::FittingOwnerLocalEffectResult::PublishedStop,
+                        Some(debit),
+                    ) => {
+                        self.process.charge_reductions(debit);
+                        ctx.resident_ops.record_actor_saved_call(
+                            &self.process.pid,
+                            dreamvm_process::SavedCallEvent::Send,
+                        );
+                        self.process.complete_selected_send_site(site, result);
+                        return if outcome
+                            == dreamvm_process::FittingOwnerLocalEffectResult::PublishedStop
+                        {
+                            Err(InterpError::Yielded {
+                                resume_ip: self.process.ip,
+                            })
+                        } else {
+                            Ok(DispatchStep::Continue)
+                        };
+                    }
+                    (dreamvm_process::FittingOwnerLocalEffectResult::Miss, None) => {}
+                    (dreamvm_process::FittingOwnerLocalEffectResult::PublishedStop, None) => {
+                        stopped_without_receipt = true;
+                    }
+                    _ => unreachable!("a fitting send receipt matches its publication"),
+                }
+            }
+        }
+        self.process.selected_send = Some(SelectedSendState::Ready(SelectedSendHolder::new_boxed(
+            SelectedSendHolderInner {
+                generation,
+                resume_ip: self.process.ip,
+                site,
+                target,
+                routes,
+                detach: None,
+                owned_send_preparation: None,
+                badarg_prepared: false,
+                copy_settled: false,
+                copy_acceptance: None,
+                copy_token_accepted: false,
+                saved_call_recorded: false,
+                copy_retirement: Vec::new(),
+                policy,
+            },
+        )));
+        let request = SelectedSendRequest {
             generation,
             resume_ip: self.process.ip,
             _thread_bound: core::marker::PhantomData,
-        })
+        };
+        if stopped_without_receipt {
+            Err(InterpError::Yielded {
+                resume_ip: self.process.ip,
+            })
+        } else if force_request || attempted_fitting {
+            Err(InterpError::SelectedSendRequested { request })
+        } else {
+            self.finish_or_request_selected_send(request)
+        }
     }
 
     /// send -- send X[1] to X[0]; requires ProcessBifCtx.

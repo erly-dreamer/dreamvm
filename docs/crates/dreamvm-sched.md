@@ -278,10 +278,14 @@ prefix remains. A new local monitor with no older parked monitor publishes its
 origin without probing the target heap; the later target half remains ordered.
 Aliases retain the queued cohort for a matching monitor at the shared alias
 copy boundary, including owning settlement after Dispatcher declines.
-An alias reply on a local shared route can use the same signal copy while
-the original ingress is quiet. Its producer lock stays held through Inbox
-publication, and the stopped receiver must also have an empty arrival-owner
-frontier. An outstanding arrival or wake keeps the ordered staged path.
+An alias reply on a local shared route can copy directly into a quiet stopped
+receiver's Inbox. The producer lock stays held through publication, and the
+receiver must have an empty arrival-owner frontier with no prior signals.
+Alias liveness, effective priority, copy debit and signal units settle under
+the same transaction. Reply-demonitor teardown retains its ordered signal
+fold; an outstanding arrival, wake or unsupported receiver keeps the staged
+path. Accepted direct publication consumes a one-shot reply alias even if
+postpublication containment reports an incident.
 An unrelated pending monitor does not disable copying to another target.
 An untraced self-alias send can copy through the running owner's fitting
 message writer while the exact ingress frontier is quiet. It publishes an
@@ -457,9 +461,12 @@ shows the supported owned callback boundary.
 
 Before parking, the scheduler checks accepted host, bounded external and child
 spawn ingress as well as its I/O queues. Trusted channel lookahead retains the
-original FIFO head through admission and shutdown. Successful selected apply
+original FIFO head through admission and shutdown. A queued suffix behind a
+refused operation does not make the scheduler executable; child ingress uses
+its original route owner to distinguish ready work from movement refusal. Successful selected apply
 and off-thread send phases advance without a timer sleep; a refused phase
-keeps its original source and retry backoff. Completing a Rust-host operation
+keeps its original source and retry backoff. A productive bounded detach slice
+prompts the next outer pass without extending the current slice. Completing a Rust-host operation
 can expose a queued apply in the same slot. Timer prompts reuse an already
 armed earlier deadline, while an earlier new deadline admits its own wake.
 

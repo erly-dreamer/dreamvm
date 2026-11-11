@@ -210,7 +210,13 @@ impl ProcessKernel {
                 crate::host_attachment::retire_panic_contained(incident);
             }
         }
-        while let Ok(request) = spawn_child_rx.try_recv() {
+        while let Some(request) = {
+            #[cfg(feature = "beam")]
+            let retained = self.retained_spawn_child_request.take();
+            #[cfg(not(feature = "beam"))]
+            let retained = None;
+            retained.or_else(|| spawn_child_rx.try_recv().ok())
+        } {
             let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 request.reject_scheduler_stopped();
             }));

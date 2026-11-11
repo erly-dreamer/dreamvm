@@ -359,6 +359,7 @@ impl ProcessKernel {
         let atom_table = state_owner.atom_table();
         let term_lease = state_owner.term_domain_lease();
         let mut phase_advanced = false;
+        let mut detach_progressed = false;
         let mut detach_retirement = None;
         let mut paid_source_retirement = None;
         let mut paid_session_retirement = None;
@@ -428,6 +429,7 @@ impl ProcessKernel {
                     }
                     match step.result {
                         Ok(dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending) => {
+                            detach_progressed = step.work_performed != 0;
                             return RustHostSourceBuildPass::Retry(
                                 PendingSelectedRustHostSendState::PaidProgress {
                                     preflight,
@@ -552,7 +554,6 @@ impl ProcessKernel {
                         Err(error) => {
                             let sources = paid.restore(roles);
                             if crate::root_inventory::cohort_detach_allocation_failure(&error) {
-                                phase_advanced = true;
                                 return RustHostSourceBuildPass::Retry(
                                     PendingSelectedRustHostSendState::PaidStart {
                                         preflight,
@@ -684,6 +685,7 @@ impl ProcessKernel {
                     }
                     return match step.result {
                         Ok(RustHostResidentSendDetachOutcome::Retry) => {
+                            detach_progressed = step.work_performed != 0;
                             RustHostSourceBuildPass::Retry(
                                 PendingSelectedRustHostSendState::Detaching {
                                     preflight,
@@ -705,6 +707,7 @@ impl ProcessKernel {
                                         None,
                                         None,
                                     );
+                                phase_advanced = true;
                                 return RustHostSourceBuildPass::Retry(
                                     PendingSelectedRustHostSendState::PaidStart {
                                         preflight,
@@ -830,6 +833,11 @@ impl ProcessKernel {
                 RustHostSendSourceSettlement::Ready(pending)
             }
             Ok(RustHostSourceBuildPass::Retry(state)) => {
+                if detach_progressed {
+                    // Preserve the bounded detach slice, but prompt the next
+                    // outer pass now. Zero-work storage refusal keeps backoff.
+                    self.external_ingress_notify.notify_one();
+                }
                 let pending = PendingSelectedRustHostSend::from_state_for(purpose, state);
                 if phase_advanced {
                     RustHostSendSourceSettlement::PhaseAdvanced(pending)

@@ -11,8 +11,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         &mut self,
         site: SelectedSendSite,
     ) -> Result<SelectedSendOptionsStep, InterpError> {
-        const OPTIONS_PER_SLICE: usize = 32;
-
         let state = self
             .process
             .selected_send
@@ -25,6 +23,18 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         if holder.resume_ip != self.process.ip || holder.site != site {
             return Err(SelectedSendFailure::StaleRequest.into());
         }
+        let step = self.scan_selected_send_options(&mut holder)?;
+        if matches!(step, SelectedSendOptionsStep::Pending) {
+            self.process.selected_send = Some(SelectedSendState::Options(holder));
+        }
+        Ok(step)
+    }
+
+    fn scan_selected_send_options(
+        &mut self,
+        holder: &mut SelectedSendOptionsHolder,
+    ) -> Result<SelectedSendOptionsStep, InterpError> {
+        const OPTIONS_PER_SLICE: usize = 32;
         let context = self
             .proc_ctx
             .as_deref()
@@ -66,7 +76,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             }
         }
         self.process.charge_raw_reductions(work);
-        self.process.selected_send = Some(SelectedSendState::Options(holder));
         Ok(SelectedSendOptionsStep::Pending)
     }
 
@@ -101,24 +110,31 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             ) {
                 return Some(self.selected_process_send_opcode(None, site, None));
             }
-            if self.process.selected_send.is_none() {
+            let step = if self.process.selected_send.is_none() {
                 let cursor = match self.process.x_regs.get(2).copied() {
                     Some(cursor) => cursor,
                     None => return Some(Err(SelectedSendFailure::StaleRequest.into())),
                 };
-                self.process.selected_send = Some(SelectedSendState::Options(
-                    SelectedSendOptionsOwner::new_boxed(SelectedSendOptionsHolder {
-                        resume_ip: self.process.ip,
-                        site,
-                        cursor,
-                        policy: SelectedSendPolicy::default(),
-                    }),
-                ));
                 if function == "send" {
                     self.trace_selected_send_roles(dispatch_site.trace_label());
                 }
-            }
-            match self.advance_selected_send_options(site) {
+                let mut holder = SelectedSendOptionsHolder {
+                    resume_ip: self.process.ip,
+                    site,
+                    cursor,
+                    policy: SelectedSendPolicy::default(),
+                };
+                let step = self.scan_selected_send_options(&mut holder);
+                if matches!(step, Ok(SelectedSendOptionsStep::Pending)) {
+                    self.process.selected_send = Some(SelectedSendState::Options(
+                        SelectedSendOptionsOwner::new_boxed(holder),
+                    ));
+                }
+                step
+            } else {
+                self.advance_selected_send_options(site)
+            };
+            match step {
                 Ok(SelectedSendOptionsStep::Pending) => {
                     return Some(Err(InterpError::SelectedSendOptionsPending {
                         resume_ip: self.process.ip,

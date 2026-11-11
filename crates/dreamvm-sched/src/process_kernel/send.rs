@@ -567,6 +567,7 @@ pub(crate) fn try_dispatcher_owner_local_send(
             message,
             sender,
             copy_debit,
+            vm,
         )
     } else {
         let (target, action) = owner_local.expect("a PID send retains its prepared Action");
@@ -1059,9 +1060,9 @@ fn take_fitting_relationship_commit_fault() -> FittingRelationshipCommitFault {
         .with(|fault| fault.replace(FittingRelationshipCommitFault::None))
 }
 
-// Publish the original AliasMsg through the same guarded peer transaction
-// for Dispatcher admission and owning settlement. Alias conversion remains
-// with the receiver's signal Action.
+// Publish through the same guarded peer transaction for Dispatcher admission
+// and owning settlement. A quiet ordinary alias can join direct Inbox delivery;
+// reply-demonitor teardown and ordered signal work retain the signal Action.
 #[cfg(feature = "beam")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn commit_owner_local_alias_copy(
@@ -1074,9 +1075,11 @@ pub(crate) fn commit_owner_local_alias_copy(
     message: dreamvm_term::ExecutionWord,
     sender: &DreamPid,
     copy_debit: &mut Option<u32>,
+    vm: Option<&dreamvm_bif_erlang::VmRegistries>,
 ) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
     let mut published = false;
     let mut published_action = None;
+    let mut direct_target = None;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         route.with_quiet_owner_local_message_copy(context, |context, target_pid, action| {
             if target_pid == *sender || context.pending_local_monitor_for(&target_pid).is_some() {
@@ -1084,6 +1087,8 @@ pub(crate) fn commit_owner_local_alias_copy(
                 // receiver's signal fold still owns alias validation.
                 return;
             }
+            let alias_active = context.state.resolve_alias(alias).as_ref() == Some(&target_pid);
+            let effective_priority = priority && context.state.is_priority_alias(alias);
             let lease = context.state.term_domain_lease();
             let result = context.residents.with_stopped_send_peer_terms(
                 &target_pid,
@@ -1109,6 +1114,33 @@ pub(crate) fn commit_owner_local_alias_copy(
                     if !ready {
                         return (false, false);
                     }
+                    let placeholder = target.nil();
+                    let direct = if alias_active
+                        && peer.rare_opt().and_then(|rare| rare.alias_monitors_out.get(alias))
+                            != Some(&dreamvm_process::AliasMonitorMode::ReplyDemonitor)
+                        && peer.try_prepare_signal_count_units().is_ok()
+                    {
+                        // Retain the target before publication so containment can
+                        // finish one-shot alias consumption after an incident.
+                        direct_target = Some(target_pid.clone());
+                        published_action = Some(action);
+                        peer.with_empty_owner_local_arrival_frontier(|peer| {
+                            match try_commit_owner_local_direct_message(
+                                peer, &mut target, source, lease, message,
+                                effective_priority, placeholder, incoming, ready,
+                                sender, vm, None, Some(alias), &mut published, copy_debit,
+                            ) {
+                                OwnerLocalDirectMessageAttempt::Published(completed) => Some(completed),
+                                OwnerLocalDirectMessageAttempt::Ineligible
+                                | OwnerLocalDirectMessageAttempt::CopyDeclined => None,
+                            }
+                        })
+                    } else { None };
+                    if let Some(completed) = direct {
+                        return (true, completed);
+                    }
+                    direct_target = None;
+                    published_action = None;
                     let accepted = peer
                         .with_empty_owner_local_arrival_frontier(|peer| {
                             let pending_fragment_spans =
@@ -1166,7 +1198,13 @@ pub(crate) fn commit_owner_local_alias_copy(
                 },
             );
             if published {
-                context.residents.commit_pending(action);
+                if direct_target.is_some() {
+                    context.state.consume_selected_reply_alias(alias, &target_pid);
+                    direct_target = None;
+                }
+                if !matches!(&result, Ok(Some((true, true)))) {
+                    context.residents.commit_pending(action);
+                }
             }
             drop(result);
         });
@@ -1175,6 +1213,9 @@ pub(crate) fn commit_owner_local_alias_copy(
         Ok(()) if published => Err(()),
         Ok(()) => Ok(route),
         Err(incident) => {
+            if published && let Some(target) = direct_target.take() {
+                context.state.consume_selected_reply_alias(alias, &target);
+            }
             if let Some(action) = published_action {
                 context.residents.commit_pending(action);
             }
@@ -1351,6 +1392,7 @@ pub(crate) fn commit_owner_local_send_copy(
                         sender,
                         receive_vm,
                         pending_monitor.as_ref(),
+                        None,
                         &mut published,
                         copy_debit,
                     ) {
@@ -1528,6 +1570,7 @@ pub(crate) fn try_commit_owner_local_direct_message(
     sender: &DreamPid,
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
     pending_monitor: Option<&(DreamRef, DreamPid, Option<AtomIndex>)>,
+    alias: Option<&DreamRef>,
     published: &mut bool,
     copy_debit: &mut Option<u32>,
 ) -> OwnerLocalDirectMessageAttempt {
@@ -1596,7 +1639,7 @@ pub(crate) fn try_commit_owner_local_direct_message(
         let copy = copy?;
         let debit = selected_message_copy_debit(
             copy.message_copy_words(0)?,
-            None,
+            alias,
             priority,
             process.effective_message_queue_data_off_heap(),
             copy.requires_fragment_slot(),
@@ -1625,7 +1668,7 @@ pub(crate) fn try_commit_owner_local_direct_message(
         }
         // The following publication tail allocates no new storage.
         let (_, marker_units) = process.inbox.publish_owner_local_direct_message(prepared);
-        process.add_signal_count_units(marker_units);
+        process.add_signal_count_units(marker_units + if alias.is_some() { 2 } else { 0 });
         if let Some(receive_trace) = receive_trace {
             process.install_selected_receive_trace_holder(receive_trace);
         }

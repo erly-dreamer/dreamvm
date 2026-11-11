@@ -148,11 +148,18 @@ impl ProcessImpl {
         &self,
         request: &SelectedSendRequest,
     ) -> Result<(), SelectedSendFailure> {
-        let holder = self.validate_selected_send_request(request)?;
+        let site = self.validate_selected_send_request(request)?.site;
+        self.validate_selected_send_site_completion(site)
+    }
+
+    pub(crate) fn validate_selected_send_site_completion(
+        &self,
+        site: SelectedSendSite,
+    ) -> Result<(), SelectedSendFailure> {
         self.x_regs
             .get(1)
             .ok_or(SelectedSendFailure::StaleRequest)?;
-        match holder.site {
+        match site {
             SelectedSendSite::Opcode | SelectedSendSite::External { tail: false, .. } => {
                 self.ip
                     .checked_add(1)
@@ -177,8 +184,17 @@ impl ProcessImpl {
         terms: &dreamvm_process::ProcessTermContext<'_>,
         atom_table: &dreamvm_atom_table::AtomTable,
     ) -> Result<ExecutionWord, SelectedSendFailure> {
-        let holder = self.validate_selected_send_request(request)?;
-        let role = match holder.site {
+        let site = self.validate_selected_send_request(request)?.site;
+        self.prepare_selected_send_site_completion(site, terms, atom_table)
+    }
+
+    pub(crate) fn prepare_selected_send_site_completion(
+        &self,
+        site: SelectedSendSite,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        atom_table: &dreamvm_atom_table::AtomTable,
+    ) -> Result<ExecutionWord, SelectedSendFailure> {
+        let role = match site {
             SelectedSendSite::Opcode => SelectedSendReturnRole::Message,
             SelectedSendSite::External { return_role, .. } => return_role,
         };
@@ -755,6 +771,16 @@ impl ProcessImpl {
             .and_then(SelectedSendState::ready)
             .expect("a validated selected send retains its holder")
             .site;
+        self.complete_selected_send_site(site, result);
+        self.retire_selected_owned_send_preparation();
+        self.selected_send = None;
+    }
+
+    pub(crate) fn complete_selected_send_site(
+        &mut self,
+        site: SelectedSendSite,
+        result: ExecutionWord,
+    ) {
         self.x_regs[0] = result;
         self.charge_virtual_reductions(match site {
             SelectedSendSite::External { arity: 3, .. } => dreamvm_bif_erlang::SEND3_COST,
@@ -773,8 +799,6 @@ impl ProcessImpl {
                 self.direct_tail_return_pending = true;
             }
         }
-        self.retire_selected_owned_send_preparation();
-        self.selected_send = None;
     }
 
     /// Qualify a drain-only port wait without consuming its resident arguments.

@@ -638,8 +638,8 @@ fn queued_host_work_probe_preserves_fifo_and_shutdown_custody() {
             .send(HostOp::QuiescenceFence { ack: ack.clone() })
             .unwrap_or_else(|_| panic!("live host ingress"));
     }
-    assert!(kernel.has_queued_host_work());
-    assert!(kernel.has_queued_host_work());
+    assert!(kernel.has_queued_host_work(true));
+    assert!(kernel.has_queued_host_work(true));
     drop(
         kernel
             .take_one_trusted_host_op()
@@ -653,13 +653,13 @@ fn queued_host_work_probe_preserves_fifo_and_shutdown_custody() {
         second.wait_timeout(Duration::ZERO),
         QuiescenceWaitOutcome::TimedOut
     );
-    assert!(kernel.has_queued_host_work());
+    assert!(kernel.has_queued_host_work(true));
     kernel.retire_selected_shutdown_ingress();
     assert_eq!(
         second.wait_timeout(Duration::ZERO),
         QuiescenceWaitOutcome::ParticipantDropped
     );
-    assert!(!kernel.has_queued_host_work());
+    assert!(!kernel.has_queued_host_work(true));
 }
 
 #[cfg(feature = "beam")]
@@ -1507,7 +1507,7 @@ fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
                         .with_stopped_peer_terms(&receiver, |process, _, _, _| {
                             assert_eq!(
                                 process.inbox.message_len(),
-                                usize::from(expected && !is_alias),
+                                usize::from(expected),
                                 "{case:?}"
                             );
                             let installed = process
@@ -1524,8 +1524,8 @@ fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
                             assert_eq!(installed_name, matches!(case, Case::Name).then_some(&name));
                             assert_eq!(
                                 process.has_pending_signals(),
-                                matches!(case, Case::AliasUnrelated),
-                                "only an unrelated alias may publish its signal: {case:?}"
+                                false,
+                                "quiet copies publish directly, while matching alias misses retain their source: {case:?}"
                             );
                             assert_eq!(
                                 process.has_staged_arrival(),
@@ -1547,9 +1547,10 @@ fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
 #[cfg(feature = "beam")]
 #[test]
 fn accepted_stopped_send_panic_keeps_one_message_and_wakes_receiver() {
-    std::thread::Builder::new()
+    for is_alias in [false, true] {
+        std::thread::Builder::new()
         .stack_size(crate::BEAM_INTERP_STACK_SIZE)
-        .spawn(|| {
+        .spawn(move || {
             let mut bifs = dreamvm_bif_erlang::BifTable::new();
             bifs.extend_process_bif_resolver();
             let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
@@ -1589,6 +1590,10 @@ fn accepted_stopped_send_panic_keeps_one_message_and_wakes_receiver() {
                 },
                 SpawnOpts::default(),
             );
+            let alias = scheduler.kernel.state.mint_ref();
+            if is_alias {
+                assert!(scheduler.kernel.state.insert_alias(alias.clone(), receiver.clone()));
+            }
             let address = scheduler.kernel.residents.observe(&sender).unwrap().unwrap();
             let limit = std::sync::atomic::AtomicU64::new(0);
             let driven = scheduler
@@ -1615,19 +1620,22 @@ fn accepted_stopped_send_panic_keeps_one_message_and_wakes_receiver() {
                             .unwrap();
                         let mut debit = None;
                         super::send::panic_after_next_direct_send_publication();
-                        assert!(
-                            resident
-                                .try_running_same_owner_send_copy(
-                                    &mut containment,
-                                    &mut source,
-                                    route,
-                                    false,
-                                    message,
-                                    &mut debit,
-                                )
-                                .is_err(),
-                            "accepted send cannot return for replay"
-                        );
+                        let outcome = if is_alias {
+                            resident.try_running_same_owner_alias_copy(
+                                &mut containment, &mut source, route, &alias, false,
+                                message, 0, usize::MAX, &mut 0, &mut debit,
+                            )
+                        } else {
+                            resident.try_running_same_owner_send_copy(
+                                &mut containment, &mut source, route, false,
+                                message, &mut debit,
+                            )
+                        };
+                        assert!(outcome.is_err(), "accepted send cannot return for replay");
+                        if is_alias {
+                            assert_eq!(resident.context.state.resolve_alias(&alias), Some(receiver.clone()),
+                                "an explicit alias remains active after its accepted message");
+                        }
                         assert!(containment.terminal.holder_drop_panic.is_some());
                         assert!(debit.is_some());
                         resident
@@ -1669,6 +1677,7 @@ fn accepted_stopped_send_panic_keeps_one_message_and_wakes_receiver() {
         .unwrap()
         .join()
         .unwrap();
+    }
 }
 
 #[cfg(feature = "beam")]

@@ -6588,17 +6588,22 @@ impl Scheduler {
                         self.drain_dist_inbox();
                         // A retained host send precedes later HostOps. Finish
                         // its local phases before selecting that FIFO head.
-                        if self.kernel.selected_host_op_cutoff_active() {
+                        let host_pending = self.kernel.selected_rust_host_operation_pending();
+                        if host_pending {
                             self.drive_rust_hosts();
                         }
+                        let host_retry = host_pending
+                            && self.kernel.selected_rust_host_operation_pending();
                         self.drain_host_ops();
-                        let host_cutoff = self.kernel.selected_host_op_cutoff_active();
-                        self.drive_rust_hosts();
-                        if host_cutoff && !self.kernel.selected_host_op_cutoff_active() {
-                            // Clearing the cutoff can expose an already queued
-                            // apply while its Rust caller awaits completion.
-                            self.drain_host_ops();
+                        if !host_retry {
+                            let host_cutoff = self.kernel.selected_rust_host_operation_pending();
                             self.drive_rust_hosts();
+                            if host_cutoff && !self.kernel.selected_rust_host_operation_pending() {
+                                // Completing the original host operation can
+                                // expose a distinct deferred relationship head.
+                                self.drain_host_ops();
+                                self.drive_rust_hosts();
+                            }
                         }
                         self.drain_substrate_queries();
                         self.drain_spawn_child_requests();
@@ -6689,7 +6694,7 @@ impl Scheduler {
                     // Each cross-home lane takes a bounded FIFO prefix. Keep
                     // a remaining suffix visible to the next quiet poll and
                     // ordinary slot even when its producers have gone idle.
-                    if self.io.has_queued_external_work() || self.kernel.has_queued_host_work() {
+                    if self.io.has_queued_external_work() || self.has_queued_host_work() {
                         self.io.doorbell.ring();
                     }
 
@@ -13678,6 +13683,14 @@ impl Scheduler {
         self.io.schedule_timer_wake(timeout_ms);
     }
 
+    fn has_queued_host_work(&mut self) -> bool {
+        let host_ops_admissible = self.io.pending_selected_apply_mfa.is_none()
+            && self.io.pending_selected_native_apply_fun.is_none()
+            && self.io.pending_selected_native_apply_result_head.is_none()
+            && self.io.pending_selected_device_apply_head.is_none();
+        self.kernel.has_queued_host_work(host_ops_admissible)
+    }
+
     /// The actual park body for [`park_until_next_timer`]: sleep until
     /// `deadline` (bounded), waking early on port data. Split out so the msacc
     /// `sleep` span can be timed around it without threading a guard through
@@ -13904,7 +13917,13 @@ impl Scheduler {
     /// msacc `sleep` span can be timed around it without threading a guard
     /// through the early return.
     fn do_park_for_io(&mut self, max_wait_ms: u64) {
-        if self.io.has_queued_external_work() || self.kernel.has_queued_host_work() {
+        use futures_util::FutureExt;
+        // A completed bounded native slice can prompt another pass without
+        // queueing external work. Consume that permit even without Tokio.
+        if self.kernel.external_ingress_notify().notified().now_or_never().is_some() {
+            return;
+        }
+        if self.io.has_queued_external_work() || self.has_queued_host_work() {
             return;
         }
         // Pillar-3 timeout compression: if this VM's virtual clock is in

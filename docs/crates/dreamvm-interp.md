@@ -294,6 +294,13 @@ Ordinary Continue uses the successful-instruction postlude; other steps and
 owned errors retain their original source-specific settlement. Canonical IP,
 reduction reconciliation and source retirement keep their existing order.
 
+Fitting PID and alias sends attempt local publication before allocating a
+retained send holder. Completion uses the same prevalidated result, copy debit,
+saved-call event and instruction terminal as owning settlement. A miss keeps
+the original lexical arguments in a retained request, and accepted publication
+is never replayed. Short send-option lists use the bounded scanner on stack;
+only a scan that needs another slice retains boxed option custody.
+
 A local message copy settles its selected copy receipt once before the
 successful send's virtual scheduling debit. A copied extent greater than 64
 words adds one public reduction per 64 words, capped at one scheduling

@@ -2449,6 +2449,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             message,
             &sender,
             copy_debit,
+            self.vm_registries,
         )
     }
 

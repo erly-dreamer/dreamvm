@@ -4283,7 +4283,10 @@ impl Scheduler {
                     continue;
                 }
                 if self.kernel.selected_host_op_cutoff_active() {
-                    continue;
+                    if self.kernel.selected_off_vm_operation_pending() {
+                        continue;
+                    }
+                    break;
                 }
                 if external_taken < crate::process_kernel::EXTERNAL_INGRESS_BOUND
                     && let Some(op) = self.kernel.take_one_bounded_host_op()
@@ -4302,7 +4305,8 @@ impl Scheduler {
                 if self.io.pending_selected_native_apply_fun.is_some() {
                     continue;
                 }
-                if !progressed {
+                if !progressed || (self.kernel.selected_host_op_cutoff_active()
+                    && !self.kernel.selected_off_vm_operation_pending()) {
                     break;
                 }
             }
@@ -10384,7 +10388,8 @@ impl Scheduler {
             }
             PendingSelectedApplyMfaState::Spawn(request) => {
                 self.admit_selected_apply_mfa(request, route, true);
-                progressed = self.io.pending_selected_apply_mfa.is_none();
+                progressed = self.io.pending_selected_apply_mfa.as_ref()
+                    .is_none_or(|pending| !matches!(&pending.state, PendingSelectedApplyMfaState::Spawn(_)));
             }
             PendingSelectedApplyMfaState::Unresolved => {
                 if let Some(route) = self.finish_selected_unresolved_apply(route) {
@@ -10648,7 +10653,8 @@ impl Scheduler {
             }
             PendingSelectedNativeApplyFunState::Spawn(request) => {
                 self.admit_selected_native_apply_fun(request, route);
-                progressed = self.io.pending_selected_native_apply_fun.is_none();
+                progressed = self.io.pending_selected_native_apply_fun.as_ref()
+                    .is_none_or(|pending| !matches!(&pending.state, PendingSelectedNativeApplyFunState::Spawn(_)));
             }
             PendingSelectedNativeApplyFunState::Unresolved => {
                 if let Some(route) = self.finish_selected_unresolved_apply(route) {
@@ -19386,6 +19392,28 @@ mod selected_apply_route_fail_close_tests {
                 .unwrap(),
             "the settled noproc leaves no stale source half"
         );
+    }
+
+    #[test]
+    fn refused_apply_head_keeps_queued_suffix_out_of_park_readiness() {
+        let mut scheduler = scheduler();
+        let fence = dreamvm_node_substrate::QuiescenceAck::new();
+        scheduler.host_op_sender().send(HostOp::QuiescenceFence { ack: fence.clone() })
+            .unwrap_or_else(|_| panic!("live host ingress"));
+        assert!(scheduler.has_queued_host_work());
+        let source = dreamvm_node_substrate::SelectedApplyMfaSource::from_etf(
+            Atom::known("sample"), Atom::known("run"), &[], scheduler.vm_identity_domain(),
+        ).expect("rootless apply source");
+        scheduler.io.pending_selected_apply_mfa = Some(crate::io::PendingSelectedApplyMfa {
+            state: crate::io::PendingSelectedApplyMfaState::Source(source),
+            route: crate::io::ApplyResultRoute::Discard,
+        });
+        scheduler.io.selected_apply_mfa_capacity_fault = true;
+        scheduler.drain_host_ops();
+        assert!(!scheduler.has_queued_host_work(), "a refused head needs retry backoff");
+        assert!(!fence.is_acknowledged(), "the suffix cannot pass its refused head");
+        scheduler.io.pending_selected_apply_mfa = None;
+        assert!(scheduler.has_queued_host_work(), "the original suffix remains ready after cancellation");
     }
 
     #[test]

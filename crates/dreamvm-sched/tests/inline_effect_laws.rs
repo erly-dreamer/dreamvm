@@ -488,12 +488,18 @@ fn fitting_alias_signals_preserve_receiver_priority_and_fifo() {
                 tail: Box::new(erly_etf::Term::Nil),
             };
             let run = run_checked_probe("eep76_priority_msg_test", "across", &[], expected);
-            // The first AliasMsg retains receiver Action custody until its
-            // signal fold. Later sends encounter that pending frontier and
-            // keep owning settlement instead of overtaking the alias signal.
+            // Each priority reply publishes directly into the quiet receiver,
+            // leaving no AliasMsg frontier for the next authored send.
             assert_eq!(
-                run.counts.fitting_alias_sends_published, 1,
-                "only the initially quiet alias frontier fits: {:?}",
+                run.counts.fitting_alias_sends_published, 3,
+                "{:?}",
+                run.counts
+            );
+            assert_eq!(run.counts.fitting_sends_published, 9, "{:?}", run.counts);
+            assert_eq!(
+                run.counts.stops_of("SelectedSendRequested"),
+                0,
+                "{:?}",
                 run.counts
             );
         })

@@ -2084,21 +2084,44 @@ impl ProcessKernel {
             }
     }
 
-    /// Take at most one trusted HostOp without crossing the selected cutoff.
-    /// Inspect channel heads without consuming or reordering accepted work.
     #[cfg(feature = "beam")]
-    pub(crate) fn has_queued_host_work(&mut self) -> bool {
-        if !self.selected_host_op_cutoff_active() && self.peeked_trusted_host_op.is_none() {
-            self.peeked_trusted_host_op = self.host_op_rx.try_recv().ok();
-        }
-        if self.retained_spawn_child_request.is_none() {
-            self.retained_spawn_child_request = self.spawn_child_rx.try_recv().ok();
-        }
-        self.peeked_trusted_host_op.is_some()
-            || self.retained_spawn_child_request.is_some()
-            || (self.external_ingress_active.load(Ordering::Relaxed) && !self.bounded_rx.is_empty())
+    pub(crate) fn selected_off_vm_operation_pending(&self) -> bool {
+        self.pending_selected_off_vm_call.is_some()
+            || self.pending_selected_off_vm_send.is_some()
+            || self.pending_selected_off_vm_eval.is_some()
     }
 
+    /// Inspect executable channel heads without crossing a refused cutoff.
+    #[cfg(feature = "beam")]
+    pub(crate) fn has_queued_host_work(&mut self, host_ops_admissible: bool) -> bool {
+        let host_ready = if !host_ops_admissible || self.selected_host_op_cutoff_active() {
+            false
+        } else {
+            if self.peeked_trusted_host_op.is_none() {
+                self.peeked_trusted_host_op = self.host_op_rx.try_recv().ok();
+            }
+            self.peeked_trusted_host_op.is_some()
+                || (self.external_ingress_active.load(Ordering::Relaxed)
+                    && !self.bounded_rx.is_empty())
+        };
+        // Reuse the child owner to distinguish a ready local head from a
+        // retained Moving/unavailable route. Forwarding keeps its ordinary
+        // destination ingress; only a ready local head prevents parking.
+        let child_ready = if let Some(request) = self.take_one_spawn_child_request() {
+            self.retained_spawn_child_request = Some(request);
+            true
+        } else {
+            false
+        };
+        host_ready || child_ready
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn selected_rust_host_operation_pending(&self) -> bool {
+        self.host_attachments.selected_operation_pending()
+    }
+
+    /// Take at most one trusted HostOp without crossing the selected cutoff.
     pub(crate) fn take_one_trusted_host_op(&mut self) -> Option<HostOp> {
         if self.selected_host_op_cutoff_active() {
             return None;
