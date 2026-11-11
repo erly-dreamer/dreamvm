@@ -1610,12 +1610,14 @@ impl RegionSetOwner {
         let mut constructed_objects = 0usize;
         let mut prices_send = true;
         let mut measured_fees = [0usize; 1];
+        // The peer remains immutably borrowed through both passes. Only the
+        // destination changes, so its source needs one qualification.
+        let peer = source_owner
+            .map(LiveB5Source::open_region_set_detach)
+            .transpose()
+            .map_err(map_term_build_relocation_rejection)?;
         {
             let target = LiveB5Source::open_region_set_detach(self)
-                .map_err(map_term_build_relocation_rejection)?;
-            let peer = source_owner
-                .map(LiveB5Source::open_region_set_detach)
-                .transpose()
                 .map_err(map_term_build_relocation_rejection)?;
             let source = peer.as_ref().unwrap_or(&target);
             let descriptor = target.descriptor;
@@ -1688,10 +1690,6 @@ impl RegionSetOwner {
         let placement = allocation.map_or(HeapObjectPlacement::Fragment, |allocation| {
             allocation.placement(Some(allocation_words))
         });
-        let peer = source_owner
-            .map(LiveB5Source::open_region_set_detach)
-            .transpose()
-            .map_err(map_term_build_relocation_rejection)?;
         let mut state = RegionSetSegmentState::default();
         let mut segment = self.open_segment(&mut state);
         let Some(mut cursor) = segment.open_young_cursor_in(placement)? else {
