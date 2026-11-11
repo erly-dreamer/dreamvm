@@ -507,6 +507,10 @@ impl InlineWork {
         }
     }
 
+    pub(in crate::execution_word) const fn remaining(&self) -> usize {
+        self.remaining
+    }
+
     /// Spend `units`; false means the bound is exhausted.
     pub(in crate::execution_word) fn charge(&mut self, units: usize) -> bool {
         match self.remaining.checked_sub(units) {

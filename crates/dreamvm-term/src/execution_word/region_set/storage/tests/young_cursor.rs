@@ -1025,3 +1025,245 @@ fn young_cursor_decoded_map_route_capacity_miss_rolls_back_final_leaves() {
         .is_some()
     );
 }
+
+fn cursor_map_small_value(owner: &RegionSetOwner, map: ExecutionWord, key: ExecutionWord) -> i64 {
+    owner
+        .with_owner_term_ref_pair(map, key, |map, key| {
+            let super::super::inline_exact::RegionSetInlineMapQuery::Present(Some(word)) = map
+                .exact_map_query_bounded(
+                    super::super::inline_exact::RegionSetInlineMapKey::Resident(&key),
+                )
+            else {
+                panic!("the completed map retains the exact key");
+            };
+            let DecodedExecutionWord::Small(value) = word.decode().unwrap() else {
+                panic!("the selected value is a Small");
+            };
+            value
+        })
+        .unwrap()
+}
+
+#[test]
+fn young_cursor_flat_compound_keys_keep_identity_and_semantics_through_promotion() {
+    let domain = Domain::new();
+    let mut owner = copy_destination(&domain, 8192, 0);
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = owner.open_segment(&mut state);
+    let small = |value| ExecutionWord::small(value).unwrap();
+    let (original, binary, equal_binary, tuple, equal_tuple, missing) =
+        build_young(&mut segment, |cursor| {
+            let binary = cursor.alloc_heap_binary(b"id")?;
+            let equal_binary = cursor.alloc_heap_binary(b"id")?;
+            let tuple = cursor.alloc_tuple_from_slice(&[small(3), small(5)])?;
+            let equal_tuple = cursor.alloc_tuple_from_slice(&[small(3), small(5)])?;
+            let missing = cursor.alloc_heap_binary(b"name")?;
+            let keys = cursor.alloc_tuple_from_slice(&[tuple, binary])?;
+            let map = cursor.alloc_flat_map(keys, 2, |_, index| Ok(small(index as i64)))?;
+            Ok((map, binary, equal_binary, tuple, equal_tuple, missing))
+        })
+        .unwrap()
+        .unwrap();
+    assert_ne!(binary, equal_binary);
+    assert_ne!(tuple, equal_tuple);
+    let before = owner_projection_state(segment.owner());
+    let missing_result = build_young(&mut segment, |cursor| {
+        cursor.update_map(
+            true,
+            original,
+            &[(equal_binary, small(9)), (missing, small(11))],
+        )
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(missing_result, RegionSetInlineMapUpdate::ExactKeyAbsent);
+    assert_eq!(owner_projection_state(segment.owner()), before);
+    let no_op = build_young(&mut segment, |cursor| {
+        cursor.update_map(
+            true,
+            original,
+            &[(equal_binary, small(1)), (equal_tuple, small(0))],
+        )
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(no_op, RegionSetInlineMapUpdate::Updated { word: original });
+    assert_eq!(owner_projection_state(segment.owner()), before);
+    let updated = build_young(&mut segment, |cursor| {
+        cursor.update_map(
+            true,
+            original,
+            &[(equal_binary, small(9)), (equal_tuple, small(7))],
+        )
+    })
+    .unwrap()
+    .unwrap();
+    let RegionSetInlineMapUpdate::Updated { word: updated } = updated else {
+        panic!()
+    };
+    assert_eq!(cursor_map_small_value(segment.owner(), updated, binary), 9);
+    assert_eq!(cursor_map_small_value(segment.owner(), updated, tuple), 7);
+    assert_eq!(cursor_map_small_value(segment.owner(), original, binary), 1);
+    let pairs: Vec<_> = (0..31).map(|key| (small(key), small(key))).collect();
+    let promoted = build_young(&mut segment, |cursor| {
+        cursor.update_map(false, updated, &pairs)
+    })
+    .unwrap()
+    .unwrap();
+    let RegionSetInlineMapUpdate::Updated { word: promoted } = promoted else {
+        panic!()
+    };
+    assert_eq!(
+        cursor_map_small_value(segment.owner(), promoted, equal_binary),
+        9
+    );
+    assert_eq!(
+        cursor_map_small_value(segment.owner(), promoted, equal_tuple),
+        7
+    );
+    let mut roots = [original, promoted, equal_binary, equal_tuple];
+    segment
+        .owner_mut()
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+        .unwrap();
+    assert_eq!(
+        cursor_map_small_value(segment.owner(), roots[1], roots[2]),
+        9
+    );
+    assert_eq!(
+        cursor_map_small_value(segment.owner(), roots[1], roots[3]),
+        7
+    );
+}
+
+#[test]
+fn young_cursor_flat_binary_comparison_budget_refuses_without_publication() {
+    let domain = Domain::new();
+    let mut owner = copy_destination(&domain, 64, 4);
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = owner.open_segment(&mut state);
+    let bytes = vec![0x5a; 40_000];
+    let (map, other) = build_young(&mut segment, |cursor| {
+        let binary = cursor.alloc_heap_binary(&bytes)?;
+        let other = cursor.alloc_heap_binary(&bytes)?;
+        let keys = cursor.alloc_tuple_from_slice(&[binary])?;
+        let map = cursor.alloc_flat_map(keys, 1, |_, _| Ok(nil_word()))?;
+        Ok((map, other))
+    })
+    .unwrap()
+    .unwrap();
+    let before = owner_projection_state(segment.owner());
+    assert!(matches!(
+        build_young(&mut segment, |cursor| {
+            cursor.update_map(false, map, &[(other, ExecutionWord::small(19).unwrap())])
+        }),
+        Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
+    ));
+    assert_eq!(owner_projection_state(segment.owner()), before);
+    assert!(
+        segment
+            .owner()
+            .core
+            .as_ref()
+            .unwrap()
+            .validate_geometry()
+            .is_ok()
+    );
+}
+
+#[test]
+fn young_cursor_flat_compound_literal_keys_keep_the_original_area() {
+    let domain = Domain::new();
+    let input = EtfTerm::Map(vec![
+        (
+            EtfTerm::Tuple(vec![EtfTerm::SmallInteger(3), EtfTerm::SmallInteger(5)]),
+            EtfTerm::SmallInteger(7),
+        ),
+        (EtfTerm::Binary(b"id".to_vec()), EtfTerm::SmallInteger(9)),
+    ]);
+    let qualification = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&input)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    qualification
+        .resident_literal_area()
+        .unwrap()
+        .enable_admission()
+        .unwrap();
+    let mut owner = copy_destination(&domain, 256, 4);
+    let installed = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&qualification, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let original = installed.exported_roots[0];
+    assert!(matches!(
+        original.decode(),
+        Ok(DecodedExecutionWord::External(_))
+    ));
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = owner.open_segment(&mut state);
+    let small = |value| ExecutionWord::small(value).unwrap();
+    let (binary, tuple) = build_young(&mut segment, |cursor| {
+        Ok((
+            cursor.alloc_heap_binary(b"id")?,
+            cursor.alloc_tuple_from_slice(&[small(3), small(5)])?,
+        ))
+    })
+    .unwrap()
+    .unwrap();
+    let updated = build_young(&mut segment, |cursor| {
+        cursor.update_map(true, original, &[(binary, small(17)), (tuple, small(19))])
+    })
+    .unwrap()
+    .unwrap();
+    let RegionSetInlineMapUpdate::Updated { word } = updated else {
+        panic!()
+    };
+    assert_eq!(cursor_map_small_value(segment.owner(), word, binary), 17);
+    assert_eq!(cursor_map_small_value(segment.owner(), word, tuple), 19);
+    assert_eq!(cursor_map_small_value(segment.owner(), original, binary), 9);
+    assert_eq!(cursor_map_small_value(segment.owner(), original, tuple), 7);
+}
+
+#[test]
+fn young_cursor_flat_promotion_retains_the_cohort_comparison_debit() {
+    let domain = Domain::new();
+    let mut owner = copy_destination(&domain, 8192, 0);
+    let mut roots = Vec::new();
+    let original: Vec<_> = (0..32).map(|key| (key, key)).collect();
+    let index =
+        map_semantic::append_canonical_direct_map(&mut owner, &domain, &mut roots, &original);
+    let map = roots[index];
+    let small = |value| ExecutionWord::small(value).unwrap();
+    // Flat validation and these no-ops fit. Promotion must keep their debit
+    // when admitting hashes and canonical order for the final new key.
+    let mut pairs = vec![(small(0), small(0)); 4000];
+    pairs.push((small(32), small(99)));
+    let before = owner_projection_state(&owner);
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = owner.open_segment(&mut state);
+    assert!(matches!(
+        build_young(&mut segment, |cursor| {
+            cursor.update_map(false, map, &pairs)
+        }),
+        Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
+    ));
+    assert_eq!(owner_projection_state(segment.owner()), before);
+    let promoted = build_young(&mut segment, |cursor| {
+        cursor.update_map(false, map, &pairs[4000..])
+    })
+    .unwrap()
+    .unwrap();
+    let RegionSetInlineMapUpdate::Updated { word } = promoted else {
+        panic!()
+    };
+    assert_eq!(cursor_map_small_value(segment.owner(), word, small(32)), 99);
+}

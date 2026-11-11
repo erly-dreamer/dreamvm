@@ -115,10 +115,18 @@ and typed leased backing above it. The commit report separates construction,
 physical pressure and new binary-policy credit. Private lease admission and
 its complete public window form one compound transaction; preflight refuses
 insufficient direct or cold capacity before allocating the backing.
-Supported immediate-key FlatMap updates resolve a complete pair cohort on the
-stack and publish one keys/value result through the same writer. Exact missing
-keys publish no map, and capacity refusal rolls back the complete tail before
-instruction-boundary growth. Bounded HAMT key decisions use the same current route and direct point
+FlatMap updates resolve a complete pair cohort on the stack and publish one
+keys/value result through the same writer. Immediate keys, binary keys and
+tuples with immediate fields share a bounded comparison loan. Top-level atoms
+retain physical registry order; tuple descendants use canonical atom names.
+Separately allocated equal keys replace the original association, retaining
+its keys tuple when no key is added. Exact missing keys publish no map, and
+capacity refusal rolls back the complete tail before instruction-boundary
+growth. Binary comparison admits its possible chunk work before reading the
+payload. One comparison/hash work receipt covers the complete cohort, including
+promotion and the remaining HAMT updates. Unsupported or exhausted comparisons
+keep the yielding owner.
+Bounded HAMT key decisions use the same current route and direct point
 writer. Exact cohorts prove every key before writing, and a full small map
 promotes through a fixed bank of its original pairs plus the new association.
 The remaining pairs continue under the same unpublished transaction. Full-hash

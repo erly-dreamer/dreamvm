@@ -463,6 +463,9 @@ append still validates zero-sized fields; fresh construction finalizes an
 ordinary exact-extent binary. Writable initialization is a separate rootless
 transaction with typed capacity rejection.
 
+Fitting FlatMap updates admit binary and immediate-field tuple keys through
+the same cursor cohort as immediate keys. Exact equality, bounded ordering and
+small-map promotion preserve the existing fallback for unsupported work.
 Bounded map updates preserve source/destination alias order and keep partial
 work in the original holder. Only a complete update publishes the destination
 and successor IP. Semantic child requests retain exact rooted roles through

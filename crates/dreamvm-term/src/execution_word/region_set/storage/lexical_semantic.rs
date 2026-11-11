@@ -1090,11 +1090,7 @@ pub(super) fn compare_flat_point_immediate_tuple_order(
     remaining: usize,
     work: &mut usize,
 ) -> Result<Option<Ordering>, PersistentMapRejection> {
-    if ![left_word, right_word].into_iter().all(|word| {
-        matches!(word.decode(), Ok(DecodedExecutionWord::Direct(reference))
-            if reference.kind() == DirectKind::Boxed)
-    }) || remaining < 2
-    {
+    if remaining < 2 {
         return Ok(None);
     }
     let initial_work = *work;

@@ -100,7 +100,13 @@ fn run_pinned_otp() -> Option<String> {
              map_ops_test:tail_map_bif_replay(#{{tail_key=>original}},tail_key), \
              {{map_ops_test:term_control_replay(#{{key=>{{type,41}}}},key), \
                map_ops_test:term_control_replay(#{{}},key), \
-               map_ops_test:term_control_replay(#{{Make()=>{{type,47}}}},Make())}} \
+               map_ops_test:term_control_replay(#{{Make()=>{{type,47}}}},Make())}}, \
+             map_ops_test:flat_gc_replace(#{{<<\"id\">>=>first}},binary:copy(<<\"id\">>,1)), \
+             map_ops_test:flat_gc_replace(#{{{{zz_map_loader_first,7}}=>first}}, \
+               list_to_tuple([zz_map_loader_first,7])), \
+             map_ops_test:flat_promote( \
+               maps:from_list([{{<<I:16>>,I}} || I <- lists:seq(0,31)]), \
+               {{zz_map_loader_first,7}},list_to_tuple([zz_map_loader_first,7])) \
          }}, \
          LoaderOrder = [ \
              Index(zz_map_loader_first), \
@@ -559,7 +565,7 @@ fn selected_map_update_flat_promotion_and_gc_match_pinned_otp() {
     };
     assert_eq!(
         otp,
-        "{{{4,updated,2,3,4},{second,33},{second,1},{second,34},{literal_value,31,47},{first,second,original,true},{{{updated,41},1,true},{{inserted,none},1,true},{{updated,47},1,true}}},[11,15,16,17]}\n",
+        "{{{4,updated,2,3,4},{second,33},{second,1},{second,34},{literal_value,31,47},{first,second,original,true},{{{updated,41},1,true},{{inserted,none},1,true},{{updated,47},1,true}},{second,1},{second,1},{second,33}},[11,15,16,17]}\n",
     );
 
     let (mut scheduler, owner) = configured_scheduler();
@@ -659,6 +665,43 @@ fn selected_map_update_flat_promotion_and_gc_match_pinned_otp() {
             Token::Small(47),
             Token::End,
         ],
+    );
+    // Separately admitted equal keys must replace instead of adding a pair.
+    // The binary-key promotion also retains those original keys across the
+    // Flat-to-HAMT boundary before the equal tuple key is updated again.
+    for key in [
+        EtfTerm::Binary(b"id".to_vec()),
+        EtfTerm::Tuple(vec![atom("zz_map_loader_first"), integer(7)]),
+    ] {
+        assert_eq!(
+            run_to_exit(
+                &mut scheduler,
+                &owner,
+                "flat_gc_replace",
+                vec![compound_flat_map(key.clone()), key]
+            ),
+            pair_result("second", 1),
+        );
+    }
+    let tuple_key = EtfTerm::Tuple(vec![atom("zz_map_loader_first"), integer(7)]);
+    let binary_map = EtfTerm::Map(
+        (0_u16..32)
+            .map(|key| {
+                (
+                    EtfTerm::Binary(key.to_be_bytes().to_vec()),
+                    integer(i64::from(key)),
+                )
+            })
+            .collect(),
+    );
+    assert_eq!(
+        run_to_exit(
+            &mut scheduler,
+            &owner,
+            "flat_promote",
+            vec![binary_map, tuple_key.clone(), tuple_key]
+        ),
+        pair_result("second", 33)
     );
     let first_key = compound_key();
     assert_eq!(

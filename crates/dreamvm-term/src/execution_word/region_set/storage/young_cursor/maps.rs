@@ -1,6 +1,7 @@
 //! Nonmoving map construction under the original cursor loan.
 
 use super::*;
+use crate::execution_word::persistent_map_store::{INLINE_EXACT_WORK, InlineWork};
 
 struct FlatInput {
     count: usize,
@@ -20,6 +21,113 @@ fn immediate_rank(word: ExecutionWord) -> Option<(u8, i64)> {
 }
 
 impl YoungCursor<'_> {
+    // Flat storage orders only top-level atoms by registry index. Tuple
+    // descendants retain ordinary exact order under the existing bounded
+    // reader; binary comparison charges every possible machine-word chunk.
+    pub(super) fn flat_key_order(
+        &self,
+        left: ExecutionWord,
+        right: ExecutionWord,
+        work: &mut InlineWork,
+    ) -> Result<core::cmp::Ordering, YoungAllocError> {
+        let undecided = || RegionSetTermBuildRejection::InvalidBuiltTerm;
+        if !work.charge(1) {
+            return Err(undecided().into());
+        }
+        if left == right {
+            return Ok(core::cmp::Ordering::Equal);
+        }
+        if let (Some(left), Some(right)) = (immediate_rank(left), immediate_rank(right)) {
+            return Ok(left.cmp(&right));
+        }
+        self.with_source(|source| {
+            let live = LiveRegionSemanticSource::from_open_source(self.owner, source, left)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            let left_value = live
+                .root_value()
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            let right_value = live
+                .word_value(right)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            let rank = |value: &SemanticValue<'_, LiveSemanticObject>| match value {
+                SemanticValue::Scalar(scalar) => match scalar {
+                    SemanticScalar::Small(_)
+                    | SemanticScalar::Atom(_)
+                    | SemanticScalar::EmptyTuple
+                    | SemanticScalar::Nil
+                    | SemanticScalar::Binary(_) => Ok(scalar_rank(scalar)),
+                    _ => Err(undecided()),
+                },
+                SemanticValue::Object(object) => match live
+                    .object_header(*object)
+                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                {
+                    SemanticObjectHeader::Tuple { .. } => Ok(7),
+                    _ => Err(undecided()),
+                },
+            };
+            let order = rank(&left_value)?.cmp(&rank(&right_value)?);
+            if !order.is_eq() {
+                return Ok(order);
+            }
+            match (&left_value, &right_value) {
+                (
+                    SemanticValue::Scalar(left @ SemanticScalar::Binary(left_binary)),
+                    SemanticValue::Scalar(right @ SemanticScalar::Binary(right_binary)),
+                ) => {
+                    let chunks = usize::try_from(
+                        left_binary
+                            .bit_len()
+                            .min(right_binary.bit_len())
+                            .div_ceil(64),
+                    )
+                    .map_err(|_| undecided())?;
+                    if !work.charge(chunks) {
+                        return Err(undecided().into());
+                    }
+                    Ok(compare_scalars(left, right))
+                }
+                (SemanticValue::Object(_), SemanticValue::Object(_)) => {
+                    let mut used = 0;
+                    let order = compare_flat_point_immediate_tuple_order(
+                        self.owner,
+                        source,
+                        left,
+                        right,
+                        work.remaining(),
+                        &mut used,
+                    )
+                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    if !work.charge(used) {
+                        return Err(undecided().into());
+                    }
+                    order.ok_or_else(|| undecided().into())
+                }
+                (
+                    SemanticValue::Scalar(SemanticScalar::EmptyTuple),
+                    SemanticValue::Object(object),
+                ) => match live
+                    .object_header(*object)
+                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                {
+                    SemanticObjectHeader::Tuple { arity } => Ok(0.cmp(&arity)),
+                    _ => Err(undecided().into()),
+                },
+                (
+                    SemanticValue::Object(object),
+                    SemanticValue::Scalar(SemanticScalar::EmptyTuple),
+                ) => match live
+                    .object_header(*object)
+                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                {
+                    SemanticObjectHeader::Tuple { arity } => Ok(arity.cmp(&0)),
+                    _ => Err(undecided().into()),
+                },
+                _ => Err(undecided().into()),
+            }
+        })?
+    }
+
     fn read_flat_map(&self, source_word: ExecutionWord) -> Option<FlatInput> {
         let geometry = SegmentGeometry {
             descriptor: self.core().descriptor,
@@ -138,6 +246,15 @@ impl YoungCursor<'_> {
                                     DecodedFragmentStorageWord::EmptyTuple => {
                                         ExecutionWord::empty_tuple()
                                     }
+                                    DecodedFragmentStorageWord::Local(key_ref)
+                                        if key_ref.segment() == area.segment() =>
+                                    {
+                                        let key_root = area
+                                            .fragment_storage()
+                                            .resolve_public_reference(key_ref)
+                                            .ok()?;
+                                        area.external_word_for_root(binding_slot, key_root)?
+                                    }
                                     _ => return None,
                                 };
                             }
@@ -242,26 +359,32 @@ impl YoungCursor<'_> {
         source_word: ExecutionWord,
         pairs: &[(ExecutionWord, ExecutionWord)],
     ) -> Result<RegionSetInlineMapUpdate, YoungAllocError> {
+        let mut work = InlineWork::without_nested_maps(INLINE_EXACT_WORK);
         let Some(mut input) = self.read_flat_map(source_word) else {
-            return self.update_hamt_cohort(exact, source_word, pairs);
+            return self.update_hamt_cohort(exact, source_word, pairs, &mut work);
         };
-        let mut previous = None;
-        for key in &input.keys[..input.count] {
-            let rank = immediate_rank(*key).ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-            if previous.is_some_and(|previous| previous >= rank) {
+        for keys in input.keys[..input.count].windows(2) {
+            if !self.flat_key_order(keys[0], keys[1], &mut work)?.is_lt() {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
             }
-            previous = Some(rank);
         }
         let mut keys_changed = false;
         let mut values_changed = false;
         for (pair_index, &(key, value)) in pairs.iter().enumerate() {
             self.qualify(&[key, value])?;
-            let rank = immediate_rank(key).ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-            if let Some(at) = input.keys[..input.count]
-                .iter()
-                .position(|candidate| *candidate == key)
-            {
+            let mut at = 0;
+            let mut present = false;
+            while at < input.count {
+                match self.flat_key_order(input.keys[at], key, &mut work)? {
+                    core::cmp::Ordering::Less => at += 1,
+                    core::cmp::Ordering::Equal => {
+                        present = true;
+                        break;
+                    }
+                    core::cmp::Ordering::Greater => break,
+                }
+            }
+            if present {
                 values_changed |= input.values[at] != value;
                 input.values[at] = value;
                 continue;
@@ -270,15 +393,10 @@ impl YoungCursor<'_> {
                 return Ok(RegionSetInlineMapUpdate::ExactKeyAbsent);
             }
             if input.count == 32 {
-                let map = self.promote_small_map(&input.keys, &input.values, key, value)?;
-                return self.update_hamt_cohort(false, map, &pairs[pair_index + 1..]);
+                let map =
+                    self.promote_small_map(&input.keys, &input.values, key, value, &mut work)?;
+                return self.update_hamt_cohort(false, map, &pairs[pair_index + 1..], &mut work);
             }
-            let at = input.keys[..input.count]
-                .iter()
-                .position(|candidate| {
-                    immediate_rank(*candidate).is_some_and(|stored| stored > rank)
-                })
-                .unwrap_or(input.count);
             input.keys.copy_within(at..input.count, at + 1);
             input.values.copy_within(at..input.count, at + 1);
             input.keys[at] = key;

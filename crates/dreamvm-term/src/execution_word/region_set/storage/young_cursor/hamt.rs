@@ -5,7 +5,7 @@ use super::super::map_allocation::{
 };
 use super::*;
 use crate::execution_word::persistent_map_store::{
-    ExactMapKeySemanticSource, INLINE_EXACT_WORK, InlineWork, semantic_values_equal_bounded,
+    ExactMapKeySemanticSource, InlineWork, semantic_values_equal_bounded,
 };
 
 struct Selection {
@@ -22,7 +22,9 @@ impl YoungCursor<'_> {
         work: &mut InlineWork,
     ) -> Result<MapKeyHash64, YoungAllocError> {
         let (hash, used) = self
-            .with_term_ref(key, |key| key.try_exact_hash_bounded(64))?
+            .with_term_ref(key, |key| {
+                key.try_exact_hash_bounded(work.remaining().min(64))
+            })?
             .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
             .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
         if !work.charge(used) {
@@ -195,15 +197,39 @@ impl YoungCursor<'_> {
         }
     }
 
+    fn bounded_promotion_key_order(
+        &self,
+        left: ExecutionWord,
+        right: ExecutionWord,
+        work: &mut InlineWork,
+    ) -> Result<std::cmp::Ordering, YoungAllocError> {
+        if let (
+            Ok(DecodedExecutionWord::Atom(left_index)),
+            Ok(DecodedExecutionWord::Atom(right_index)),
+        ) = (left.decode(), right.decode())
+        {
+            let left_name = crate::atom_registry::resolve(left_index)
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let right_name = crate::atom_registry::resolve(right_index)
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let chunks = left_name.name().len().min(right_name.name().len()) / 32 + 1;
+            if !work.charge(chunks) {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+            }
+            return Ok(left_name.name().cmp(right_name.name()));
+        }
+        self.flat_key_order(left, right, work)
+    }
+
     pub(super) fn promote_small_map(
         &mut self,
         keys: &[ExecutionWord; 32],
         values: &[ExecutionWord; 32],
         key: ExecutionWord,
         value: ExecutionWord,
+        work: &mut InlineWork,
     ) -> Result<ExecutionWord, YoungAllocError> {
         use map_allocation::DirectHamtBuildEntry;
-        let mut work = InlineWork::without_nested_maps(INLINE_EXACT_WORK);
         let mut entries = [DirectHamtBuildEntry {
             hash: MapKeyHash64::from_raw(0),
             key: ExecutionWord::nil(),
@@ -217,7 +243,7 @@ impl YoungCursor<'_> {
             };
             self.qualify(&[key, value])?;
             *entry = DirectHamtBuildEntry {
-                hash: self.bounded_key_hash(key, &mut work)?,
+                hash: self.bounded_key_hash(key, work)?,
                 key,
                 value,
             };
@@ -228,9 +254,11 @@ impl YoungCursor<'_> {
         for index in 1..order.len() {
             let mut at = index;
             while at != 0 {
-                let comparison = self
-                    .immediate_key_order(entries[order[at - 1]].key, entries[order[at]].key)
-                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let comparison = self.bounded_promotion_key_order(
+                    entries[order[at - 1]].key,
+                    entries[order[at]].key,
+                    work,
+                )?;
                 if comparison != std::cmp::Ordering::Greater {
                     break;
                 }
@@ -259,14 +287,14 @@ impl YoungCursor<'_> {
         exact: bool,
         source_word: ExecutionWord,
         pairs: &[(ExecutionWord, ExecutionWord)],
+        work: &mut InlineWork,
     ) -> Result<RegionSetInlineMapUpdate, YoungAllocError> {
-        let mut work = InlineWork::without_nested_maps(INLINE_EXACT_WORK);
         // Exact cohorts prove every key against the original map before the
         // first physical write. A missing later key cannot commit earlier work.
         if exact {
             for &(key, _) in pairs {
                 if self
-                    .hamt_selection(source_word, key, &mut work)?
+                    .hamt_selection(source_word, key, work)?
                     .candidate
                     .is_none()
                 {
@@ -288,7 +316,7 @@ impl YoungCursor<'_> {
         let mut map = source_word;
         for &(key, value) in pairs {
             self.qualify(&[key, value])?;
-            let selection = self.hamt_selection(map, key, &mut work)?;
+            let selection = self.hamt_selection(map, key, work)?;
             let (count, change) = if let Some(candidate) = selection.candidate {
                 let stored = {
                     let source = LiveB5Source::from_geometry(
@@ -322,7 +350,7 @@ impl YoungCursor<'_> {
                     .count
                     .checked_add(1)
                     .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                let route = self.hamt_insert_route(&selection, key, &mut work)?;
+                let route = self.hamt_insert_route(&selection, key, work)?;
                 (count, DirectHamtPointChange::Insert { key, value, route })
             };
             let words = map_allocation::direct_hamt_point_change_words(
