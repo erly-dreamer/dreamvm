@@ -4434,15 +4434,17 @@ impl RegionSetOwner {
         };
         debug_assert_eq!(first_direct, descriptor.young_len);
         debug_assert_eq!(first_descriptor, descriptor.cold_len);
-        for index in descriptor.young_len..descriptor.young_capacity {
-            write_relocated_direct_word(
-                &mut draft,
-                DirectSpace::Young,
-                index,
-                ObjectStorageWord::uninitialized(),
-                &RelocationFaultSelector::default(),
-            )
-            .map_err(map_fragment_relocation_rejection)?;
+        if copy_faults.has_any_fault() {
+            for index in descriptor.young_len..descriptor.young_capacity {
+                write_relocated_direct_word(
+                    &mut draft,
+                    DirectSpace::Young,
+                    index,
+                    ObjectStorageWord::uninitialized(),
+                    &RelocationFaultSelector::default(),
+                )
+                .map_err(map_fragment_relocation_rejection)?;
+            }
         }
         initialize_multi_fragment_starts(
             &mut draft,

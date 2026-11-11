@@ -663,15 +663,17 @@ impl RegionSetOwner {
                 record,
                 &faults,
             )?;
-            for index in descriptor.young_len..descriptor.young_capacity {
-                write_relocated_direct_word(
-                    &mut draft,
-                    DirectSpace::Young,
-                    index,
-                    ObjectStorageWord::uninitialized(),
-                    &faults,
-                )
-                .map_err(map_term_build_relocation_rejection)?;
+            if faults.has_any_fault() {
+                for index in descriptor.young_len..descriptor.young_capacity {
+                    write_relocated_direct_word(
+                        &mut draft,
+                        DirectSpace::Young,
+                        index,
+                        ObjectStorageWord::uninitialized(),
+                        &faults,
+                    )
+                    .map_err(map_term_build_relocation_rejection)?;
+                }
             }
             initialize_term_build_starts(
                 &mut draft,

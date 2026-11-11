@@ -80,7 +80,13 @@ drop restores initialized vacant words, packed starts, cold generations and
 free-list order. Tuple and map callbacks can construct completed children through the same
 cursor without a field buffer. Each outstanding reservation retains its own
 completion debt, so a caught fill failure cannot publish an unfinished child.
-A partially filled tuple cannot commit. Sequential decoded events use the same
+A partially filled tuple cannot commit. An original tuple-field slice is
+qualified as one cohort after reservation; callbacks retain per-field checks
+before invoking the next fill. Packed starts use bulk interior and vacant
+bytes, preserving boundary nibbles, private heads and Fragment placement.
+Fresh moving drafts initialize only their live start prefix in ordinary work;
+armed fault selectors retain the original full-capacity checkpoints.
+Sequential decoded events use the same
 iterative field writer. Its reader supplies only the next event; unpublished
 reservation handles remain private. Event layout reports known direct extent, cold
 seats and physical pressure from the writer's representation, including

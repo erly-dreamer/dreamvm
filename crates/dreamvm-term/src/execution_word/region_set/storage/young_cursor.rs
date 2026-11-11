@@ -239,21 +239,16 @@ impl<'seg> YoungCursor<'seg> {
         // entire reserved extent, including its not-yet-written suffix.
         core.descriptor.young_len = end;
         core.descriptor.young_fragment_words = fragment_words;
-        for index in start..end {
-            core.young
-                .set_start(
-                    index,
-                    DirectStartMetadata::allocated(
-                        if index == start {
-                            shape
-                        } else {
-                            DirectStartShape::Interior
-                        },
-                        placement,
-                    ),
-                )
-                .expect("the cursor writes only its admitted suffix");
-        }
+        core.young
+            .set_start(start, DirectStartMetadata::allocated(shape, placement))
+            .expect("the cursor writes only its admitted head");
+        core.young
+            .fill_starts(
+                start + 1,
+                end,
+                DirectStartMetadata::heap(DirectStartShape::Interior),
+            )
+            .expect("the cursor writes only its admitted suffix");
         Ok((start, word))
     }
 
@@ -358,7 +353,30 @@ impl<'seg> YoungCursor<'seg> {
         &mut self,
         fields: &[ExecutionWord],
     ) -> Result<ExecutionWord, YoungAllocError> {
-        self.alloc_tuple_with(fields.len(), |_, index| Ok(fields[index]))
+        if fields.is_empty() {
+            return Ok(ExecutionWord::empty_tuple());
+        }
+        let arity = fields.len();
+        let words = arity
+            .checked_add(1)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let header = ObjectStorageWord::header(
+            ObjectKind::Tuple,
+            u64::try_from(arity).map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+        )
+        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        let (start, word) = self.reserve(words, DirectStartShape::Boxed)?;
+        self.core_mut().young.words[start] = header;
+        self.qualify(fields)?;
+        for (slot, field) in self.core_mut().young.words[start + 1..start + words]
+            .iter_mut()
+            .zip(fields)
+        {
+            *slot = ObjectStorageWord::execution(*field);
+        }
+        self.account(words)?;
+        self.incomplete -= 1;
+        Ok(word)
     }
 
     /// Fill tuple fields in order under the original exclusive owner loan.
@@ -987,11 +1005,13 @@ impl Drop for YoungCursor<'_> {
         let core = self.core_mut();
         core.young.words[initial.young_len..core.descriptor.young_len]
             .fill(ObjectStorageWord::uninitialized());
-        for index in initial.young_len..core.descriptor.young_len {
-            core.young
-                .set_start(index, DirectStartMetadata::heap(DirectStartShape::Vacant))
-                .expect("rollback retains the admitted packed starts");
-        }
+        core.young
+            .fill_starts(
+                initial.young_len,
+                core.descriptor.young_len,
+                DirectStartMetadata::heap(DirectStartShape::Vacant),
+            )
+            .expect("rollback retains the admitted packed starts");
         core.descriptor = initial;
         core.rollback_young_cold(initial.cold_len, initial_young_cold_len);
     }

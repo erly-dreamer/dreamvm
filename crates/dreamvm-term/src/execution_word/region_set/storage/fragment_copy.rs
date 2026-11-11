@@ -5798,6 +5798,17 @@ pub(super) struct FragmentHeapCopyFaultSelector {
 }
 
 impl FragmentHeapCopyFaultSelector {
+    pub(super) fn has_any_fault(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.selected.is_some()
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
     #[cfg(test)]
     pub(super) const fn selected(point: FragmentHeapCopyFaultPoint) -> Self {
         Self {

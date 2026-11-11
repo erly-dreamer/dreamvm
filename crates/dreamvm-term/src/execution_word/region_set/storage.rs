@@ -13923,15 +13923,17 @@ impl RegionSetOwner {
         }) {
             return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
         }
-        for index in young_len..descriptor.young_capacity {
-            write_relocated_direct_word(
-                &mut draft,
-                DirectSpace::Young,
-                index,
-                ObjectStorageWord::uninitialized(),
-                &faults,
-            )
-            .map_err(map_term_build_relocation_rejection)?;
+        if faults.has_any_fault() {
+            for index in young_len..descriptor.young_capacity {
+                write_relocated_direct_word(
+                    &mut draft,
+                    DirectSpace::Young,
+                    index,
+                    ObjectStorageWord::uninitialized(),
+                    &faults,
+                )
+                .map_err(map_term_build_relocation_rejection)?;
+            }
         }
         initialize_term_build_starts(
             &mut draft,
@@ -15831,20 +15833,27 @@ fn initialize_collected_direct_tails_and_starts(
     collection: &B5CollectionPlan,
     faults: &RelocationFaultSelector,
 ) -> Result<(), B5RelocationRejection> {
+    let faulted = faults.has_any_fault();
     for space in [DirectSpace::Young, DirectSpace::Old] {
         let (live_len, capacity) = match space {
             DirectSpace::Young => (descriptor.young_len, descriptor.young_capacity),
             DirectSpace::Old => (descriptor.old_len, descriptor.old_capacity),
         };
-        let bytes = draft.core().direct(space).starts.len();
-        for index in live_len..capacity {
-            write_relocated_direct_word(
-                draft,
-                space,
-                index,
-                ObjectStorageWord::uninitialized(),
-                faults,
-            )?;
+        let bytes = if faulted {
+            draft.core().direct(space).starts.len()
+        } else {
+            live_len.div_ceil(STARTS_PER_BYTE)
+        };
+        if faulted {
+            for index in live_len..capacity {
+                write_relocated_direct_word(
+                    draft,
+                    space,
+                    index,
+                    ObjectStorageWord::uninitialized(),
+                    faults,
+                )?;
+            }
         }
         for byte_index in 0..bytes {
             let packed = pack_start_byte(byte_index, |index| {
@@ -18892,7 +18901,12 @@ fn initialize_term_build_starts(
     young_len: usize,
     faults: &RelocationFaultSelector,
 ) -> Result<(), RegionSetTermBuildRejection> {
-    for byte_index in 0..draft.core().young.starts.len() {
+    let bytes = if faults.has_any_fault() {
+        draft.core().young.starts.len()
+    } else {
+        young_len.div_ceil(STARTS_PER_BYTE)
+    };
+    for byte_index in 0..bytes {
         let packed = pack_start_byte(byte_index, |index| {
             if index >= young_capacity {
                 return Ok(None);
@@ -19463,7 +19477,12 @@ fn initialize_multi_fragment_starts(
                 .copied()
                 .map(|start| (start.shape(), start.is_private())),
         );
-    for byte_index in 0..draft.core().young.starts.len() {
+    let bytes = if copy_faults.has_any_fault() {
+        draft.core().young.starts.len()
+    } else {
+        imported_end_byte
+    };
+    for byte_index in 0..bytes {
         let packed = pack_start_byte(byte_index, |index| {
             if index >= young_capacity {
                 return Ok(None);

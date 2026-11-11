@@ -393,6 +393,33 @@ impl DirectBuffer {
         Ok(())
     }
 
+    /// Fill packed metadata without touching either neighboring nibble.
+    pub(super) fn fill_starts(
+        &mut self,
+        start: usize,
+        end: usize,
+        metadata: DirectStartMetadata,
+    ) -> Result<(), B5ProjectionRejection> {
+        if start > end || end > self.words.len() {
+            return Err(B5ProjectionRejection::IndexOutOfBounds);
+        }
+        if start == end {
+            return Ok(());
+        }
+        let mut first = start;
+        if !first.is_multiple_of(STARTS_PER_BYTE) {
+            self.set_start(first, metadata)?;
+            first += 1;
+        }
+        let bits = metadata.bits();
+        self.starts[first / STARTS_PER_BYTE..end / STARTS_PER_BYTE]
+            .fill(bits | (bits << START_BITS));
+        if !end.is_multiple_of(STARTS_PER_BYTE) {
+            self.set_start(end - 1, metadata)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn byte_offset(&self, address: usize) -> Option<usize> {
         let delta = address.checked_sub(self.words.as_ptr().addr())?;
         (delta / size_of::<ObjectStorageWord>() < self.words.len()).then_some(delta)
@@ -827,5 +854,51 @@ impl RegionSetOwner {
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         core.descriptor.cold_capacity = cold_capacity;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod packed_start_tests {
+    use super::*;
+
+    #[test]
+    fn packed_range_fill_preserves_boundary_nibbles_and_padding() {
+        let allocator = capture_allocator();
+        let metadata = [
+            DirectStartMetadata::heap(DirectStartShape::Vacant),
+            DirectStartMetadata::heap(DirectStartShape::Interior),
+            DirectStartMetadata::allocated(DirectStartShape::Cons, HeapObjectPlacement::Fragment),
+            DirectStartMetadata::private_map_allocation(
+                DirectStartShape::Boxed,
+                HeapObjectPlacement::Fragment,
+            ),
+        ];
+        for capacity in 0..34 {
+            let mut actual = DirectBuffer::prepare(capacity, &allocator).unwrap();
+            let mut expected = DirectBuffer::prepare(capacity, &allocator).unwrap();
+            let mut original = vec![0x23; actual.starts.len()];
+            if !capacity.is_multiple_of(STARTS_PER_BYTE) {
+                *original.last_mut().unwrap() &= 0x0f;
+            }
+            for start in 0..=capacity {
+                for end in start..=capacity {
+                    for metadata in metadata {
+                        actual.starts.copy_from_slice(&original);
+                        expected.starts.copy_from_slice(&original);
+                        for index in start..end {
+                            expected.set_start(index, metadata).unwrap();
+                        }
+                        actual.fill_starts(start, end, metadata).unwrap();
+                        assert_eq!(
+                            actual.starts, expected.starts,
+                            "capacity={capacity}, range={start}..{end}"
+                        );
+                    }
+                }
+            }
+            let before = actual.starts.to_vec();
+            assert!(actual.fill_starts(0, capacity + 1, metadata[0]).is_err());
+            assert_eq!(actual.starts.as_slice(), before);
+        }
     }
 }

@@ -1617,10 +1617,25 @@ impl RegionSetOwner {
             .transpose()
             .map_err(map_term_build_relocation_rejection)?;
         {
-            let target = LiveB5Source::open_region_set_detach(self)
-                .map_err(map_term_build_relocation_rejection)?;
-            let source = peer.as_ref().unwrap_or(&target);
-            let descriptor = target.descriptor;
+            // A peer supplies every source projection. Destination metadata
+            // only bounds reservation and is requalified by cursor admission.
+            let target = if peer.is_none() {
+                Some(
+                    LiveB5Source::open_region_set_detach(self)
+                        .map_err(map_term_build_relocation_rejection)?,
+                )
+            } else {
+                None
+            };
+            let source = peer
+                .as_ref()
+                .or(target.as_ref())
+                .expect("the original peer or same-owner source remains borrowed");
+            let core = self
+                .core
+                .as_ref()
+                .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            let descriptor = core.descriptor;
             let limit = if descriptor.old_capacity == 0 {
                 descriptor.young_capacity
             } else {
@@ -1635,8 +1650,8 @@ impl RegionSetOwner {
                 descriptor.cold_capacity
             };
             let cold_limit = cold_bound
-                .saturating_sub(target.core.cold.len())
-                .saturating_add(target.core.free_cold_slots.len());
+                .saturating_sub(core.cold.len())
+                .saturating_add(core.free_cold_slots.len());
             for (role, root) in roots.iter().copied().enumerate() {
                 let measured = match YoungCursor::measure_message_root(
                     source,
