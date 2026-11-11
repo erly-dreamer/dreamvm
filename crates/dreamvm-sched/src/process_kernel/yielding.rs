@@ -2408,7 +2408,11 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                         .existing(module)
                         .zip(table.existing(function))
                         .is_some_and(|(module, function)| {
-                            lookup.is_some_and(|lookup| {
+                            dreamvm_bif_erlang::process::is_builtin_atoms(
+                                module.atom(),
+                                function.atom(),
+                                arity,
+                            ) || lookup.is_some_and(|lookup| {
                                 lookup.is_etf_export_entry_active(
                                     module.atom(),
                                     function.atom(),
@@ -2473,6 +2477,15 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                             })
                         },
                         &mut |module, function, arity| {
+                            // The ordinary BIF controller admits public builtins
+                            // independently of a loaded code-index entry.
+                            if dreamvm_bif_erlang::process::is_builtin_atoms(
+                                module.atom(),
+                                function.atom(),
+                                arity,
+                            ) {
+                                return Ok(());
+                            }
                             if options.safe {
                                 if !lookup.is_some_and(|lookup| {
                                     lookup.is_etf_export_entry_active(

@@ -325,6 +325,34 @@ fn complete_etf_family_matches_pinned_otp() {
 }
 
 #[test]
+fn borrowed_safe_builtin_export_without_code_index_matches_pinned_otp() {
+    let mut scenario = Scenario::new();
+    for name in ["erlang", "abs"] {
+        scenario.scheduler.atom_table().intern(name).unwrap();
+    }
+    let bytes = erly_etf::encode_with_prefix(&EtfTerm::Export(erly_etf::Export {
+        module: Atom::known("erlang"),
+        function: Atom::known("abs"),
+        arity: 1,
+    }));
+    let wire = bytes
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let Some(otp) = run_pinned_otp_call(&format!("decode2_call(<<{wire}>>, [safe])")) else {
+        eprintln!("pinned OTP unavailable; bare builtin export differential excluded precisely");
+        return;
+    };
+    let options = EtfTerm::List {
+        elements: vec![atom("safe")],
+        tail: Box::new(EtfTerm::Nil),
+    };
+    let pid = scenario.spawn("decode2_call", &[EtfTerm::Binary(bytes), options]);
+    assert_eq!(scenario.drive_until_exit(&pid), otp);
+}
+
+#[test]
 fn raw_scalar_wire_normalization_matches_pinned_otp() {
     let mut inputs = vec![
         vec![131, 110, 3, 1, 0, 0, 0],                       // Negative zero.

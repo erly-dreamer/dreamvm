@@ -1089,6 +1089,10 @@ and shared state only while the original allocation remains live; expired or
 foreign shells remain ordinary references. The selected ETF MFAs are
 ordinary lexical stateless BIF entries that return a process-owned
 `YieldingBifStart`; they never enter the selected process-BIF registry.
+The shared builtin-inventory query also serves VM-side ETF admission. A
+public builtin can be decoded with `safe` before its code-index entry exists;
+that admission uses the same capability-filtered BIF inventory as ordinary
+function introspection and native fun validation.
 The selected `erlang:term_to_binary/{1,2}` callbacks are the sole BEAM
 encoder route; the old owning-term callbacks are retired.
 List traversal rejoins the original fenced source once per cons to capture both
