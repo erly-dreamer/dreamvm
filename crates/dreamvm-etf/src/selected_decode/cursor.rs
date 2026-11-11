@@ -30,12 +30,15 @@ pub enum B2tBuildFailure {
     Young(YoungAllocError),
 }
 
+enum ParsedEvent<'a> {
+    Build(YoungBuildEvent<'a>),
+    Atom(super::wire::WireAtomName<'a>),
+}
+
 struct Source<'a> {
     bytes: &'a [u8],
     read: ReadCursor,
     limits: DecodeLimits,
-    atom: &'a mut dyn FnMut(&Atom) -> Result<AtomIndex, SelectedEtfDecodeFailure>,
-    failure: Option<SelectedEtfDecodeFailure>,
     unsupported: bool,
     work: usize,
 }
@@ -45,11 +48,7 @@ fn malformed(error: erly_etf::DecodeError) -> SelectedEtfDecodeFailure {
 }
 
 impl<'a> Source<'a> {
-    fn new(
-        bytes: &'a [u8],
-        limits: DecodeLimits,
-        atom: &'a mut dyn FnMut(&Atom) -> Result<AtomIndex, SelectedEtfDecodeFailure>,
-    ) -> Result<Self, SelectedEtfDecodeFailure> {
+    fn new(bytes: &'a [u8], limits: DecodeLimits) -> Result<Self, SelectedEtfDecodeFailure> {
         if bytes.first() != Some(&131) {
             return Err(malformed(erly_etf::DecodeError::Truncated));
         }
@@ -57,14 +56,12 @@ impl<'a> Source<'a> {
             bytes,
             read: ReadCursor::new(1, limits.max_size_bytes),
             limits,
-            atom,
-            failure: None,
             unsupported: false,
             work: 1,
         })
     }
 
-    fn event(&mut self, depth: u32) -> Result<YoungBuildEvent<'a>, SelectedEtfDecodeFailure> {
+    fn event(&mut self, depth: u32) -> Result<ParsedEvent<'a>, SelectedEtfDecodeFailure> {
         if depth > self.limits.max_depth {
             return Err(SelectedEtfDecodeFailure::Badarg(
                 EtfError::DepthLimitExceeded {
@@ -78,7 +75,7 @@ impl<'a> Source<'a> {
             .work
             .checked_add(3)
             .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
-        Ok(match tag {
+        let event = match tag {
             direct_tag::NIL => YoungBuildEvent::Nil,
             direct_tag::SMALL_INTEGER => {
                 YoungBuildEvent::Small(i64::from(self.read.read_u8(self.bytes)?))
@@ -105,8 +102,10 @@ impl<'a> Source<'a> {
             | direct_tag::SMALL_ATOM_UTF8
             | direct_tag::ATOM_INTERNAL_REF2
             | direct_tag::ATOM_INTERNAL_REF3 => {
-                let atom = self.read.read_atom_for_tag(self.bytes, tag)?;
-                YoungBuildEvent::Atom((self.atom)(&atom)?)
+                return self
+                    .read
+                    .read_atom_name_for_tag(self.bytes, tag)
+                    .map(ParsedEvent::Atom);
             }
             direct_tag::SMALL_TUPLE | direct_tag::LARGE_TUPLE => {
                 let count = if tag == direct_tag::SMALL_TUPLE {
@@ -170,13 +169,28 @@ impl<'a> Source<'a> {
             }
             direct_tag::FUN => return Err(malformed(erly_etf::DecodeError::RemovedFunExt)),
             _ => return Err(malformed(erly_etf::DecodeError::UnknownTag(tag))),
-        })
+        };
+        Ok(ParsedEvent::Build(event))
     }
 }
 
-impl YoungBuildSource for Source<'_> {
+struct CursorSource<'a, 'input> {
+    source: Source<'input>,
+    atom: &'a mut dyn FnMut(&str) -> Result<AtomIndex, SelectedEtfDecodeFailure>,
+    failure: Option<SelectedEtfDecodeFailure>,
+}
+
+impl YoungBuildSource for CursorSource<'_, '_> {
     fn next(&mut self, depth: u32) -> Result<YoungBuildEvent<'_>, YoungAllocError> {
-        match self.event(depth) {
+        let event = match self.source.event(depth) {
+            Ok(ParsedEvent::Build(event)) => Ok(event),
+            Ok(ParsedEvent::Atom(name)) => name
+                .with_utf8(|name| (self.atom)(name))
+                .and_then(|result| result)
+                .map(YoungBuildEvent::Atom),
+            Err(error) => Err(error),
+        };
+        match event {
             Ok(event) => Ok(event),
             Err(error) => {
                 self.failure = Some(error);
@@ -196,9 +210,9 @@ pub fn b2t_measure_uncompressed(
     bytes: &[u8],
     used: bool,
     limits: DecodeLimits,
-    atom: &mut dyn FnMut(&Atom) -> Result<AtomIndex, SelectedEtfDecodeFailure>,
+    atom: &mut dyn FnMut(&str) -> Result<(), SelectedEtfDecodeFailure>,
 ) -> Result<Option<B2tMeasure>, SelectedEtfDecodeFailure> {
-    let mut source = Source::new(bytes, limits, atom)?;
+    let mut source = Source::new(bytes, limits)?;
     let mut pending = SmallVec::<[(usize, u32); 16]>::new();
     pending.push((1, 0));
     let mut direct_words = usize::from(used) * 3;
@@ -216,27 +230,33 @@ pub fn b2t_measure_uncompressed(
             Err(error) => return Err(error),
         };
         let (words, slots, children) = match event {
-            YoungBuildEvent::Nil
-            | YoungBuildEvent::Small(_)
-            | YoungBuildEvent::Atom(_)
-            | YoungBuildEvent::Word(_) => (0, 0, 0),
-            YoungBuildEvent::Float(_) => (0, 1, 0),
-            YoungBuildEvent::Binary(bytes) => {
-                if bytes.len() <= 64 {
-                    (3 + bytes.len().div_ceil(8), 0, 0)
-                } else {
-                    (6, 1, 0)
-                }
+            ParsedEvent::Atom(name) => {
+                name.with_utf8(&mut *atom)??;
+                (0, 0, 0)
             }
-            YoungBuildEvent::String(bytes) => (2 * bytes.len(), 0, 0),
-            YoungBuildEvent::Tuple(arity) => (if arity == 0 { 0 } else { arity + 1 }, 0, arity),
-            YoungBuildEvent::List(length) => (
-                2 * length,
-                0,
-                length
-                    .checked_add(1)
-                    .ok_or(SelectedEtfDecodeFailure::SystemLimit)?,
-            ),
+            ParsedEvent::Build(event) => match event {
+                YoungBuildEvent::Nil
+                | YoungBuildEvent::Small(_)
+                | YoungBuildEvent::Atom(_)
+                | YoungBuildEvent::Word(_) => (0, 0, 0),
+                YoungBuildEvent::Float(_) => (0, 1, 0),
+                YoungBuildEvent::Binary(bytes) => {
+                    if bytes.len() <= 64 {
+                        (3 + bytes.len().div_ceil(8), 0, 0)
+                    } else {
+                        (6, 1, 0)
+                    }
+                }
+                YoungBuildEvent::String(bytes) => (2 * bytes.len(), 0, 0),
+                YoungBuildEvent::Tuple(arity) => (if arity == 0 { 0 } else { arity + 1 }, 0, arity),
+                YoungBuildEvent::List(length) => (
+                    2 * length,
+                    0,
+                    length
+                        .checked_add(1)
+                        .ok_or(SelectedEtfDecodeFailure::SystemLimit)?,
+                ),
+            },
         };
         direct_words = direct_words
             .checked_add(words)
@@ -274,9 +294,13 @@ pub fn b2t_build_in_young_cursor(
     used: bool,
     limits: DecodeLimits,
     measure: &B2tMeasure,
-    atom: &mut dyn FnMut(&Atom) -> Result<AtomIndex, SelectedEtfDecodeFailure>,
+    atom: &mut dyn FnMut(&str) -> Result<AtomIndex, SelectedEtfDecodeFailure>,
 ) -> Result<ExecutionWord, B2tBuildFailure> {
-    let mut source = Source::new(bytes, limits, atom).map_err(B2tBuildFailure::Decode)?;
+    let mut source = CursorSource {
+        source: Source::new(bytes, limits).map_err(B2tBuildFailure::Decode)?,
+        atom,
+        failure: None,
+    };
     let root = match cursor.build_from_source(&mut source) {
         Ok(root) => root,
         Err(error) => {
@@ -286,7 +310,7 @@ pub fn b2t_build_in_young_cursor(
             });
         }
     };
-    if source.read.pos != measure.bytes_used || source.work != measure.work_charged {
+    if source.source.read.pos != measure.bytes_used || source.source.work != measure.work_charged {
         return Err(B2tBuildFailure::Young(
             RegionSetTermBuildRejection::InvalidBuiltTerm.into(),
         ));
@@ -309,8 +333,57 @@ mod tests {
     use dreamvm_gc::ProcessHeap;
     use dreamvm_term::{VmIdentityDomain, VmIdentityRuntimeOwner};
 
-    fn atom(atom: &Atom) -> Result<AtomIndex, SelectedEtfDecodeFailure> {
-        Ok(dreamvm_term::atom_registry::intern_atom(atom))
+    fn atom(name: &str) -> Result<AtomIndex, SelectedEtfDecodeFailure> {
+        Ok(dreamvm_term::atom_registry::intern(name))
+    }
+
+    fn check_atom(_: &str) -> Result<(), SelectedEtfDecodeFailure> {
+        Ok(())
+    }
+
+    #[test]
+    fn borrowed_atom_names_share_utf8_and_latin1_validation() {
+        let utf8 = [131, 119, 2, 0xc3, 0xa9];
+        let latin1 = [131, 115, 1, 0xe9];
+        for bytes in [&utf8[..], &latin1[..]] {
+            let mut checks = 0;
+            let measure =
+                b2t_measure_uncompressed(bytes, false, DecodeLimits::default(), &mut |name| {
+                    assert_eq!(name, "\u{00e9}");
+                    checks += 1;
+                    Ok(())
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(checks, 1);
+            assert_eq!(measure.direct_words, 0);
+            assert_eq!(measure.cold_slots, 0);
+            assert_eq!(measure.bytes_used, bytes.len());
+        }
+        let mut long = vec![131, 118, 1, 254];
+        for _ in 0..255 {
+            long.extend_from_slice(&[0xc3, 0xa9]);
+        }
+        assert!(
+            b2t_measure_uncompressed(&long, false, DecodeLimits::default(), &mut check_atom)
+                .unwrap()
+                .is_some()
+        );
+        long[2..4].copy_from_slice(&512_u16.to_be_bytes());
+        long.extend_from_slice(&[0xc3, 0xa9]);
+        assert!(
+            b2t_measure_uncompressed(&long, false, DecodeLimits::default(), &mut check_atom)
+                .is_err()
+        );
+        assert!(
+            b2t_measure_uncompressed(
+                &[131, 119, 1, 0xff],
+                false,
+                DecodeLimits::default(),
+                &mut |_| { panic!("malformed UTF-8 rejects before destination atom checks") }
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -320,7 +393,7 @@ mod tests {
             131, 104, 3, 108, 0, 0, 0, 0, 97, 9, 104, 0, 109, 0, 0, 0, 0, 42,
         ];
         let limits = DecodeLimits::default();
-        let measure = b2t_measure_uncompressed(&bytes, true, limits, &mut atom)
+        let measure = b2t_measure_uncompressed(&bytes, true, limits, &mut check_atom)
             .unwrap()
             .unwrap();
         assert_eq!(measure.bytes_used, bytes.len() - 1);
@@ -390,7 +463,7 @@ mod tests {
         }
         bytes.push(106);
         let limits = DecodeLimits::default();
-        let measure = b2t_measure_uncompressed(&bytes, false, limits, &mut atom)
+        let measure = b2t_measure_uncompressed(&bytes, false, limits, &mut check_atom)
             .unwrap()
             .unwrap();
         assert_eq!(measure.direct_words, 2048);
@@ -435,7 +508,7 @@ mod tests {
                     max_depth: 1023,
                     ..limits
                 },
-                &mut atom
+                &mut check_atom
             )
             .is_err()
         );

@@ -6,6 +6,53 @@ fn malformed(error: erly_etf::DecodeError) -> SelectedEtfDecodeFailure {
     SelectedEtfDecodeFailure::Badarg(EtfError::Decode(error))
 }
 
+/// A validated wire spelling, without an allocated canonical atom owner.
+/// Internal references still resolve through the original global registry.
+#[derive(Clone, Copy)]
+pub(super) enum WireAtomName<'a> {
+    Utf8(&'a str),
+    Latin1(&'a [u8]),
+    Internal(u32),
+}
+
+impl WireAtomName<'_> {
+    pub(super) fn with_utf8<R>(
+        self,
+        read: impl FnOnce(&str) -> R,
+    ) -> Result<R, SelectedEtfDecodeFailure> {
+        match self {
+            Self::Utf8(name) => Ok(read(name)),
+            Self::Internal(index) => {
+                let entry = dreamvm_term::atom_registry::resolve(index)
+                    .ok_or_else(|| malformed(erly_etf::DecodeError::InvalidAtom))?;
+                Ok(read(entry.name()))
+            }
+            Self::Latin1(bytes) => {
+                if bytes.is_ascii() {
+                    let name = core::str::from_utf8(bytes)
+                        .map_err(|_| malformed(erly_etf::DecodeError::InvalidAtom))?;
+                    return Ok(read(name));
+                }
+                let mut utf8 = [0; 510];
+                let mut len = 0;
+                for byte in bytes.iter().copied() {
+                    if byte.is_ascii() {
+                        utf8[len] = byte;
+                        len += 1;
+                    } else {
+                        utf8[len] = 0xc0 | byte >> 6;
+                        utf8[len + 1] = 0x80 | byte & 0x3f;
+                        len += 2;
+                    }
+                }
+                let name = core::str::from_utf8(&utf8[..len])
+                    .map_err(|_| malformed(erly_etf::DecodeError::InvalidAtom))?;
+                Ok(read(name))
+            }
+        }
+    }
+}
+
 pub(super) struct ReadCursor {
     pub(super) pos: usize,
     pub(super) maximum_payload_bytes: usize,
@@ -70,49 +117,70 @@ impl ReadCursor {
         Ok(bytes)
     }
 
-    pub(super) fn read_atom_for_tag(
+    pub(super) fn read_atom_name_for_tag<'a>(
         &mut self,
-        bytes: &[u8],
+        bytes: &'a [u8],
         tag: u8,
-    ) -> Result<Atom, SelectedEtfDecodeFailure> {
+    ) -> Result<WireAtomName<'a>, SelectedEtfDecodeFailure> {
         let invalid = || malformed(erly_etf::DecodeError::InvalidAtom);
-        let atom = match tag {
-            direct_tag::ATOM_UTF8 => {
-                let len = usize::from(self.read_u16(bytes)?);
-                Atom::from_utf8(self.read_bytes(bytes, len)?).map_err(|_| invalid())?
+        Ok(match tag {
+            direct_tag::ATOM_UTF8 | direct_tag::SMALL_ATOM_UTF8 => {
+                let len = if tag == direct_tag::ATOM_UTF8 {
+                    usize::from(self.read_u16(bytes)?)
+                } else {
+                    usize::from(self.read_u8(bytes)?)
+                };
+                let name =
+                    core::str::from_utf8(self.read_bytes(bytes, len)?).map_err(|_| invalid())?;
+                if name.len() > 255 && name.chars().count() > 255 {
+                    return Err(invalid());
+                }
+                WireAtomName::Utf8(name)
             }
-            direct_tag::SMALL_ATOM_UTF8 => {
-                let len = usize::from(self.read_u8(bytes)?);
-                Atom::from_utf8(self.read_bytes(bytes, len)?).map_err(|_| invalid())?
+            direct_tag::ATOM | direct_tag::SMALL_ATOM => {
+                let len = if tag == direct_tag::ATOM {
+                    usize::from(self.read_u16(bytes)?)
+                } else {
+                    usize::from(self.read_u8(bytes)?)
+                };
+                let name = self.read_bytes(bytes, len)?;
+                if name.len() > 255 {
+                    return Err(invalid());
+                }
+                WireAtomName::Latin1(name)
             }
-            direct_tag::ATOM => {
-                let len = usize::from(self.read_u16(bytes)?);
-                Atom::from_latin1(self.read_bytes(bytes, len)?).map_err(|_| invalid())?
-            }
-            direct_tag::SMALL_ATOM => {
-                let len = usize::from(self.read_u8(bytes)?);
-                Atom::from_latin1(self.read_bytes(bytes, len)?).map_err(|_| invalid())?
-            }
-            direct_tag::ATOM_INTERNAL_REF2 => {
-                let index = u32::from(self.read_u16(bytes)?);
-                dreamvm_term::atom_registry::resolve(index)
-                    .map(|entry| entry.atom_index().atom().clone())
-                    .ok_or_else(invalid)?
-            }
-            direct_tag::ATOM_INTERNAL_REF3 => {
-                let index =
-                    (u32::from(self.read_u8(bytes)?) << 16) | u32::from(self.read_u16(bytes)?);
-                dreamvm_term::atom_registry::resolve(index)
-                    .map(|entry| entry.atom_index().atom().clone())
-                    .ok_or_else(invalid)?
+            direct_tag::ATOM_INTERNAL_REF2 | direct_tag::ATOM_INTERNAL_REF3 => {
+                let index = if tag == direct_tag::ATOM_INTERNAL_REF2 {
+                    u32::from(self.read_u16(bytes)?)
+                } else {
+                    (u32::from(self.read_u8(bytes)?) << 16) | u32::from(self.read_u16(bytes)?)
+                };
+                if dreamvm_term::atom_registry::resolve(index).is_none() {
+                    return Err(invalid());
+                }
+                WireAtomName::Internal(index)
             }
             direct_tag::ATOM_CACHE_REF => {
                 let _ = self.read_u8(bytes)?;
                 return Err(malformed(erly_etf::DecodeError::AtomCacheRef));
             }
             other => return Err(malformed(erly_etf::DecodeError::UnknownTag(other))),
-        };
-        Ok(atom)
+        })
+    }
+
+    pub(super) fn read_atom_for_tag(
+        &mut self,
+        bytes: &[u8],
+        tag: u8,
+    ) -> Result<Atom, SelectedEtfDecodeFailure> {
+        let name = self.read_atom_name_for_tag(bytes, tag)?;
+        if let WireAtomName::Internal(index) = name {
+            return dreamvm_term::atom_registry::resolve(index)
+                .map(|entry| entry.atom_index().atom().clone())
+                .ok_or_else(|| malformed(erly_etf::DecodeError::InvalidAtom));
+        }
+        name.with_utf8(|name| Atom::from_utf8(name.as_bytes()))?
+            .map_err(|_| malformed(erly_etf::DecodeError::InvalidAtom))
     }
 
     pub(super) fn parse_legacy_float_field(raw: &[u8]) -> Result<f64, erly_etf::DecodeError> {

@@ -140,7 +140,10 @@ trace, heap limits and complete-root refresh stay with that owner. Retry adds
 no second setup debit.
 
 Checked scalar wire reads, atom decoding, signed integer fields and legacy
-float grammar share one internal reader. Reference parsing keeps its bounded
+float grammar share one internal reader. Measurement borrows UTF-8 atom
+spellings and normalizes Latin-1 names in fixed storage; it creates no
+canonical atom owner. The destination admits the original name only when
+building the validated result. Reference parsing keeps its bounded
 wire IDs in fixed storage before canonical receiving-domain classification.
 The selected decoder validates structure before destination admission. It
 preserves wire-order atom and export effects, rejects duplicate map keys,

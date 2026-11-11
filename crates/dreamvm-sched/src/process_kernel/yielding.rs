@@ -2382,14 +2382,14 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 options.used,
                 limits,
                 &mut |atom| {
-                    if options.safe && !table.contains_existing(atom.as_str()) {
+                    if options.safe && !table.contains_existing(atom) {
                         return Err(DecodeFailure::Badarg(
                             dreamvm_etf::EtfError::UnsupportedTermShape {
                                 reason: "safe atom admission refused",
                             },
                         ));
                     }
-                    Ok(dreamvm_term::atom_registry::intern_atom(atom))
+                    Ok(())
                 },
             )
         };
@@ -2433,7 +2433,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                         limits,
                         &measure,
                         &mut |atom| {
-                            table.intern(atom.as_str()).map_err(|_| {
+                            table.intern(atom).map_err(|_| {
                                 DecodeFailure::Badarg(dreamvm_etf::EtfError::UnsupportedTermShape {
                                     reason: "atom admission refused",
                                 })
