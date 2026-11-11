@@ -30,15 +30,18 @@ pub enum YoungBuildEvent<'bytes> {
     String(&'bytes [u8]),
     /// Tuple fields follow in ascending ordinal order.
     Tuple(usize),
+    /// Map keys and values follow in alternating wire order.
+    Map(usize),
     /// List heads follow, then one tail, including for an empty prefix.
     List(usize),
 }
 
-/// Physical admission for one event, excluding its following children.
+/// Minimum physical admission for one event, excluding its children.
+/// Large maps add their inner routing nodes after their keys are complete.
 #[derive(Clone, Copy, Debug, Default)]
 #[doc(hidden)]
 pub struct YoungBuildLayout {
-    /// Initialized direct words appended by this event.
+    /// Direct words known before child values determine map topology.
     pub direct_words: usize,
     /// New typed cold record seats.
     pub cold_slots: usize,
@@ -127,6 +130,23 @@ impl YoungBuildEvent<'_> {
                 0,
                 *arity,
             ),
+            Self::Map(pairs) => (
+                if *pairs <= 32 {
+                    if *pairs == 0 {
+                        3
+                    } else {
+                        pairs
+                            .checked_mul(2)
+                            .and_then(|n| n.checked_add(4))
+                            .ok_or_else(capacity)?
+                    }
+                } else {
+                    pairs.checked_mul(2).ok_or_else(capacity)?
+                },
+                0,
+                0,
+                pairs.checked_mul(2).ok_or_else(capacity)?,
+            ),
             Self::List(length) => (
                 length.checked_mul(2).ok_or_else(capacity)?,
                 0,
@@ -150,6 +170,11 @@ pub trait YoungBuildSource {
     /// # Errors
     /// Rejects malformed input or refused source admission.
     fn next(&mut self, depth: u32) -> Result<YoungBuildEvent<'_>, YoungAllocError>;
+
+    /// Report a duplicate map key after the completed children are ordered.
+    fn duplicate_map_key(&mut self) -> YoungAllocError {
+        RegionSetTermBuildRejection::InvalidBuiltTerm.into()
+    }
 }
 
 pub(super) type BuildSource<'a> = &'a RefCell<dyn YoungBuildSource + 'a>;
@@ -158,6 +183,10 @@ struct SourceLoan<'a>(&'a mut dyn YoungBuildSource);
 impl YoungBuildSource for SourceLoan<'_> {
     fn next(&mut self, depth: u32) -> Result<YoungBuildEvent<'_>, YoungAllocError> {
         self.0.next(depth)
+    }
+
+    fn duplicate_map_key(&mut self) -> YoungAllocError {
+        self.0.duplicate_map_key()
     }
 }
 
@@ -272,6 +301,19 @@ impl YoungCursor<'_> {
                             first: self.fresh_copy_index(word)? + 1,
                         },
                         arity,
+                    )
+                }
+                YoungBuildEvent::Map(pairs) => {
+                    let destination = if pairs <= 32 {
+                        self.begin_copied_flat_map(pairs, true)?
+                    } else {
+                        self.begin_decoded_map_leaves(pairs)?
+                    };
+                    (
+                        destination,
+                        pairs
+                            .checked_mul(2)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?,
                     )
                 }
                 YoungBuildEvent::List(length) => {

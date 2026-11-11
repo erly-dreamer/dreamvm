@@ -82,11 +82,17 @@ cursor without a field buffer. Each outstanding reservation retains its own
 completion debt, so a caught fill failure cannot publish an unfinished child.
 A partially filled tuple cannot commit. Sequential decoded events use the same
 iterative field writer. Its reader supplies only the next event; unpublished
-reservation handles remain private. Event layout reports direct extent, cold
-seats and actual physical pressure from the writer's representation, including
+reservation handles remain private. Event layout reports known direct extent, cold
+seats and physical pressure from the writer's representation, including
 normalized integer limbs and ordinary binary lease records. Integer events
 write their final normalized magnitude directly; bitstring events preserve the
-exact visible extent and clear unused padding bits. Measured cold admission reserves the
+exact visible extent and clear unused padding bits. Decoded maps fill final
+Flat fields or private HAMT leaves before canonical ordering and routing.
+Inner routing depth is bounded by the hash width; nested keys finish through
+the iterative child writer first. Large-map layout initially counts leaves,
+with additional inner nodes admitted by the same transactional capacity
+check. Duplicate keys reject the complete unpublished result. Measured cold
+admission reserves the
 existing directory, Young enumeration and free-seat backing before the cursor
 opens, accounting for reusable vacancies separately from directory extent.
 The segment requalifies geometry after that reservation. The process heap owns

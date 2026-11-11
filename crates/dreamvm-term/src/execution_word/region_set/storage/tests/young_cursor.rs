@@ -867,3 +867,113 @@ fn young_cursor_measured_cold_admission_grows_empty_and_full_directories() {
     // Inert words carry no generation or retained-root authority. The typed
     // seat generation advances when the discarded value is actually reclaimed.
 }
+
+struct DecodedMapEvents(std::vec::IntoIter<YoungBuildEvent<'static>>);
+impl YoungBuildSource for DecodedMapEvents {
+    fn next(&mut self, _: u32) -> Result<YoungBuildEvent<'_>, YoungAllocError> {
+        self.0
+            .next()
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm.into())
+    }
+}
+
+fn decoded_small_map_events(pairs: usize) -> DecodedMapEvents {
+    let mut events = vec![YoungBuildEvent::Map(pairs)];
+    for key in (0..pairs).rev() {
+        events.push(YoungBuildEvent::Small(key as i64));
+        events.push(YoungBuildEvent::Small(key as i64 * 2));
+    }
+    DecodedMapEvents(events.into_iter())
+}
+
+#[test]
+fn young_cursor_decoded_maps_keep_private_routes_and_survive_collection() {
+    for pairs in [0, 1, 32, 33, 128] {
+        let domain = Domain::new();
+        let mut young = FreshDirectInput::empty();
+        young.capacity = 4096;
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap();
+        let mut state = RegionSetSegmentState::default();
+        let mut segment = owner.open_segment(&mut state);
+        let word = build_young(&mut segment, |cursor| {
+            cursor.build_from_source(&mut decoded_small_map_events(pairs))
+        })
+        .unwrap()
+        .unwrap();
+        let expected: Vec<_> = (0..pairs).map(|key| (key as i64, key as i64 * 2)).collect();
+        assert_eq!(cursor_map_rows(segment.owner(), word), expected);
+        let mut roots = [word];
+        for kind in [
+            RegionSetCollectionKind::Minor,
+            RegionSetCollectionKind::Full,
+        ] {
+            segment
+                .owner_mut()
+                .compact_stopped_roots(&domain.lease, kind, &mut roots)
+                .unwrap();
+            assert_eq!(cursor_map_rows(segment.owner(), roots[0]), expected);
+            assert!(
+                segment
+                    .owner()
+                    .core
+                    .as_ref()
+                    .unwrap()
+                    .validate_geometry()
+                    .is_ok()
+            );
+        }
+    }
+}
+
+#[test]
+fn young_cursor_decoded_map_route_capacity_miss_rolls_back_final_leaves() {
+    let domain = Domain::new();
+    let mut young = FreshDirectInput::empty();
+    // Exact leaf capacity leaves no room for the first inner routing node.
+    young.capacity = 66;
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young,
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let before = owner_projection_state(&owner);
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = owner.open_segment(&mut state);
+    assert!(
+        build_young(&mut segment, |cursor| {
+            cursor.build_from_source(&mut decoded_small_map_events(33))
+        })
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(owner_projection_state(segment.owner()), before);
+    assert!(
+        segment
+            .owner()
+            .core
+            .as_ref()
+            .unwrap()
+            .validate_geometry()
+            .is_ok()
+    );
+    assert!(
+        build_young(&mut segment, |cursor| cursor
+            .alloc_cons(nil_word(), nil_word()))
+        .unwrap()
+        .is_some()
+    );
+}

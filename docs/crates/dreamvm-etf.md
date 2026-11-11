@@ -122,12 +122,19 @@ and identity failures remain typed terminals.
 
 Borrowed direct decoding measures aligned input before filling the common
 YoungCursor from sequential construction events. Nil, Small integers, atoms,
-finite floats, normalized integers, binaries, bitstrings, strings, tuples and
-lists use this path. Tuple
-fields and list heads fill actual destination slots; an empty list prefix
+finite floats, normalized integers, binaries, bitstrings, strings, tuples,
+lists and maps use this path. Tuple fields and list heads fill actual destination slots; an empty list prefix
 forwards its tail. The `used` tuple reports the exact first-term byte width.
 Fallible inline traversal storage supports deeper nesting without native
-recursion. Other typed forms retain the selected semantic recipe decoder.
+recursion. Flat maps fill and sort actual paired fields. Large maps fill
+private final leaves, partition them by the existing OTP routing hash and
+construct inner nodes after all nested keys are complete. Duplicate keys
+reject the unpublished result. Their initial measurement counts known leaves;
+inner topology can require ordinary rollback, heap service and retry. This
+matches pinned OTP `external.c`'s bottom-up map fixup, whose first size pass
+also excludes inner HAMT nodes. General key hashing and ordering retain their
+existing fallible semantic workspace; no separate pair or route graph is
+staged. Other typed forms retain the selected semantic recipe decoder.
 
 The selected fallback accepts copied host bytes or an immutable retained
 binary input. Both use the same parser, effect order, limits and continuation.

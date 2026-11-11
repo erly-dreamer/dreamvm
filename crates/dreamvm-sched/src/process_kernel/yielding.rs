@@ -2474,6 +2474,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 Ok(Outcome::Retry)
             }
             Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => Ok(Outcome::Retry),
+            Err(dreamvm_term::RegionSetTermBuildRejection::Capacity) => Ok(Outcome::SystemLimit),
             Err(_) => Err(dreamvm_error::YieldingResumeFailure::Build),
         }
     }

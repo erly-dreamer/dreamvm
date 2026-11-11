@@ -355,6 +355,63 @@ fn raw_scalar_wire_normalization_matches_pinned_otp() {
 }
 
 #[test]
+fn borrowed_flat_and_hamt_map_decoding_matches_pinned_otp() {
+    let mut scenario = Scenario::new();
+    let mut inputs = Vec::new();
+    for count in [0, 1, 32, 33, 128] {
+        let pairs = (0..count)
+            .rev()
+            .map(|key| {
+                (
+                    EtfTerm::Integer(key),
+                    EtfTerm::Tuple(vec![EtfTerm::Integer(key * 2)]),
+                )
+            })
+            .collect();
+        inputs.push(EtfTerm::Map(pairs));
+    }
+    // A map key must be sealed before the containing map hashes it. A wide
+    // tuple key also exercises hashing beyond the bounded scalar shortcut.
+    let nested = EtfTerm::Map(
+        (0..33)
+            .map(|key| (EtfTerm::Integer(key), EtfTerm::Integer(key)))
+            .collect(),
+    );
+    let wide = EtfTerm::Tuple((0..100).map(EtfTerm::Integer).collect());
+    let mut pairs = vec![
+        (nested, EtfTerm::Integer(777)),
+        (wide, EtfTerm::Integer(888)),
+    ];
+    pairs.extend((0..33).map(|key| (EtfTerm::Integer(key), EtfTerm::Integer(key))));
+    inputs.push(EtfTerm::Map(pairs));
+    for input in inputs {
+        let bytes = erly_etf::encode_with_prefix(&input);
+        let wire = bytes
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        // ETF map pair order is representation-dependent. Compare the
+        // decoded values through each VM's deterministic encoder instead.
+        let Some(otp) = run_pinned_otp_call(&format!(
+            "encode2_tail({FIXTURE}:decode1_call(<<{wire}>>), [deterministic])"
+        )) else {
+            eprintln!("pinned OTP unavailable; borrowed map differential excluded precisely");
+            return;
+        };
+        let pid = scenario.spawn("decode1_call", &[EtfTerm::Binary(bytes)]);
+        let decoded = scenario.drive_until_exit(&pid);
+        let options = EtfTerm::List {
+            elements: vec![atom("deterministic")],
+            tail: Box::new(EtfTerm::Nil),
+        };
+        let encoder = scenario.spawn("encode2_tail", &[decoded, options]);
+        let dream = scenario.drive_until_exit(&encoder);
+        assert_eq!(dream, otp, "decoded map input {input:?}");
+    }
+}
+
+#[test]
 fn expired_magic_refs_fall_back_to_ordinary_references() {
     for (backend, otp_function) in [
         ("atomics", "expired_atomics"),

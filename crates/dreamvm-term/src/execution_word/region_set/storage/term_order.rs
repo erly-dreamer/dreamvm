@@ -571,22 +571,34 @@ impl RegionSetTermRef<'_> {
         other: &RegionSetTermRef<'_>,
         mode: OrderMode,
     ) -> Result<Ordering, RegionSetTermProjectionRejection> {
+        self.borrowed_order_typed(other, mode)
+            .map_err(term_ref::map_live_semantic_rejection)
+    }
+
+    pub(in crate::execution_word::region_set::storage) fn compare_map_build_key(
+        &self,
+        other: &RegionSetTermRef<'_>,
+    ) -> Result<Ordering, PersistentMapRejection> {
+        self.borrowed_order_typed(other, OrderMode::Total)
+    }
+
+    fn borrowed_order_typed(
+        &self,
+        other: &RegionSetTermRef<'_>,
+        mode: OrderMode,
+    ) -> Result<Ordering, PersistentMapRejection> {
         if core::ptr::eq(self.owner, other.owner) && self.word == other.word {
             return Ok(Ordering::Equal);
         }
         let left_source = SocketMessageSource {
-            live: self
-                .semantic_source()
-                .map_err(term_ref::map_live_semantic_rejection)?,
+            live: self.semantic_source()?,
         };
         let right_source = SocketMessageSource {
-            live: other
-                .semantic_source()
-                .map_err(term_ref::map_live_semantic_rejection)?,
+            live: other.semantic_source()?,
         };
         let left = ExactSource::Resident(&left_source);
         let right = ExactSource::Resident(&right_source);
-        order(&left, &right, mode).map_err(term_ref::map_live_semantic_rejection)
+        order(&left, &right, mode)
     }
 
     fn borrowed_order_activated(

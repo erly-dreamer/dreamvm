@@ -10,11 +10,11 @@ use smallvec::SmallVec;
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct B2tMeasure {
-    /// Exact direct extent of the supported primitive and structural events.
+    /// Direct extent known before large-map keys determine inner routing nodes.
     pub direct_words: usize,
     /// Required typed cold seats.
     pub cold_slots: usize,
-    /// Actual direct and cold-shell construction pressure.
+    /// Known direct and cold-shell pressure, excluding pending map topology.
     pub physical_words: usize,
     /// First term width, including its version prefix.
     pub bytes_used: usize,
@@ -124,6 +124,7 @@ impl<'a> Source<'a> {
                 };
                 YoungBuildEvent::Tuple(count)
             }
+            direct_tag::MAP => YoungBuildEvent::Map(self.read.read_u32(self.bytes)? as usize),
             direct_tag::LIST => YoungBuildEvent::List(self.read.read_u32(self.bytes)? as usize),
             direct_tag::STRING => {
                 let len = usize::from(self.read.read_u16(self.bytes)?);
@@ -175,8 +176,7 @@ impl<'a> Source<'a> {
             }
             // These retain the existing parser until their typed cursor events
             // and complete map-finalization boundary are implemented.
-            direct_tag::MAP
-            | direct_tag::NEW_PID
+            direct_tag::NEW_PID
             | direct_tag::PID
             | direct_tag::V4_PORT
             | direct_tag::NEW_PORT
@@ -226,6 +226,15 @@ impl YoungBuildSource for CursorSource<'_, '_> {
                 Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into())
             }
         }
+    }
+
+    fn duplicate_map_key(&mut self) -> YoungAllocError {
+        self.failure = Some(SelectedEtfDecodeFailure::Badarg(
+            EtfError::UnsupportedTermShape {
+                reason: "duplicate map key",
+            },
+        ));
+        RegionSetTermBuildRejection::InvalidBuiltTerm.into()
     }
 }
 
@@ -560,12 +569,16 @@ mod scalar_tests {
     }
 
     fn heap(lease: &dreamvm_term::SchedulerTermLease) -> ProcessHeap {
-        let mut heap = ProcessHeap::with_capacity_in_term_domain(lease, 64).unwrap();
+        heap_with_min(lease, 64)
+    }
+
+    fn heap_with_min(lease: &dreamvm_term::SchedulerTermLease, min: usize) -> ProcessHeap {
+        let mut heap = ProcessHeap::with_capacity_in_term_domain(lease, min).unwrap();
         heap.with_term_scope(|mut scope| {
             scope.collect_with_region_root_inventory_and_min_heap_size(
                 lease,
                 dreamvm_term::RegionSetCollectionKind::Full,
-                64,
+                min,
                 |_| {
                     Ok::<_, core::convert::Infallible>((
                         Rootset::with_capacity(0),
@@ -576,6 +589,41 @@ mod scalar_tests {
         })
         .unwrap();
         heap
+    }
+
+    #[test]
+    fn borrowed_map_duplicates_are_badarg_after_unpublished_children_finish() {
+        for pairs in [2_u32, 33] {
+            let mut bytes = vec![131, 116];
+            bytes.extend_from_slice(&pairs.to_be_bytes());
+            for _ in 0..pairs {
+                bytes.extend_from_slice(&[97, 1, 97, 2]);
+            }
+            let limits = DecodeLimits::default();
+            let measure = b2t_measure_uncompressed(&bytes, false, limits, &mut |_| Ok(()))
+                .unwrap()
+                .unwrap();
+            let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+            let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+            let mut heap = heap_with_min(&lease, 4096);
+            heap.with_term_scope(|mut scope| {
+                let result = scope.with_young_built_term(measure.cold_slots, |cursor| {
+                    assert!(matches!(
+                        b2t_build_in_young_cursor(
+                            cursor,
+                            &bytes,
+                            false,
+                            limits,
+                            &measure,
+                            &mut |_| unreachable!()
+                        ),
+                        Err(B2tBuildFailure::Decode(SelectedEtfDecodeFailure::Badarg(_)))
+                    ));
+                    Err::<ExecutionWord, _>(RegionSetTermBuildRejection::InvalidBuiltTerm.into())
+                });
+                assert!(result.is_err());
+            });
+        }
     }
 
     #[test]

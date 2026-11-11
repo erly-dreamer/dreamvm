@@ -3,6 +3,7 @@
 use super::*;
 
 pub(crate) mod build;
+mod decoded_map;
 use build::BuildSource;
 
 pub(in crate::execution_word::region_set::storage) mod message;
@@ -76,6 +77,10 @@ enum CopyChildren<'a> {
 
 #[derive(Clone, Copy)]
 enum CopyDestination {
+    DecodedMap {
+        first: usize,
+        pairs: usize,
+    },
     List {
         word: ExecutionWord,
         first: usize,
@@ -648,7 +653,8 @@ impl YoungCursor<'_> {
                 };
                 self.core_mut().young.words[slot] = ObjectStorageWord::execution(child);
             }
-            CopyDestination::FlatHead { first, .. }
+            CopyDestination::DecodedMap { first, .. }
+            | CopyDestination::FlatHead { first, .. }
             | CopyDestination::Cons { first, .. }
             | CopyDestination::Direct { first, .. }
             | CopyDestination::Hamt { first, .. } => {
@@ -676,7 +682,14 @@ impl YoungCursor<'_> {
         &mut self,
         frame: CopyFrame<'_>,
     ) -> Result<ExecutionWord, YoungAllocError> {
+        let source = match frame.children {
+            CopyChildren::Build { source, .. } => Some(source),
+            _ => None,
+        };
         match frame.destination {
+            CopyDestination::DecodedMap { first, pairs } => {
+                self.finish_decoded_map(first, pairs, source.ok_or_else(|| invalid(()))?)
+            }
             CopyDestination::FlatHead {
                 word, pair_count, ..
             } => {
@@ -717,6 +730,19 @@ impl YoungCursor<'_> {
                         }
                     }
                 }
+                if let (Some(keys), Some(source)) = (keys, source) {
+                    for index in 1..frame.count / 2 {
+                        let left = self.core().young.words[keys + index - 1]
+                            .decode_execution()
+                            .map_err(invalid)?;
+                        let right = self.core().young.words[keys + index]
+                            .decode_execution()
+                            .map_err(invalid)?;
+                        if self.copied_flat_key_order(left, right)?.is_eq() {
+                            return Err(source.borrow_mut().duplicate_map_key());
+                        }
+                    }
+                }
                 Ok(word)
             }
             CopyDestination::Hamt {
@@ -745,15 +771,7 @@ impl YoungCursor<'_> {
         {
             return Ok(left.cmp(&right));
         }
-        let geometry = SegmentGeometry {
-            descriptor: self.core().descriptor,
-        };
-        self.owner
-            .with_owner_term_ref_pair_in(Some(&geometry), left, right, |left, right| {
-                left.total_cmp(&right)
-            })
-            .map_err(invalid)?
-            .map_err(invalid)
+        self.decoded_key_order(left, right)
     }
 
     fn begin_copied_hamt_node(
