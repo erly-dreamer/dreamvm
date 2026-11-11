@@ -455,6 +455,15 @@ shows the supported owned callback boundary.
 
 ## I/O, distribution, and host effects
 
+Before parking, the scheduler checks accepted host, bounded external and child
+spawn ingress as well as its I/O queues. Trusted channel lookahead retains the
+original FIFO head through admission and shutdown. Successful selected apply
+and off-thread send phases advance without a timer sleep; a refused phase
+keeps its original source and retry backoff. Completing a Rust-host operation
+can expose a queued apply in the same slot. Timer prompts reuse an already
+armed earlier deadline, while an earlier new deadline admits its own wake.
+
+
 Distribution adapters and Rust hosts produce owned effects. Only the scheduler
 consumer mutates resident state. `DistInbox` handles delivery, relationships,
 exit, spawn and node events; wire output returns to the outer node driver.

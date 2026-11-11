@@ -694,7 +694,7 @@ pub struct SchedulerIo {
     /// `sched_inbox_tx` signals this `Notify` so an idle target scheduler
     /// unblocks and drains. At N=1 nothing signals it.
     pub sched_inbox_notify: Arc<tokio::sync::Notify>,
-    last_timer_wake_target_ms: std::sync::atomic::AtomicU64,
+    earliest_armed_wake_ms: Arc<std::sync::atomic::AtomicU64>,
 
     /// Allocation-complete selected trace-barrier starts committed only after
     /// the lexical BIF return becomes visible.
@@ -1286,7 +1286,7 @@ impl SchedulerIo {
 
             arrival_inbox_rx,
             sched_inbox_notify,
-            last_timer_wake_target_ms: std::sync::atomic::AtomicU64::new(0),
+            earliest_armed_wake_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
 
             trace_delivered_start_tx,
 
@@ -1384,16 +1384,26 @@ impl SchedulerIo {
         let base = *WAKE_BASE.get_or_init(std::time::Instant::now);
         let now_ms = u64::try_from(base.elapsed().as_millis()).unwrap_or(u64::MAX);
         let target_ms = now_ms.saturating_add(timeout_ms).max(1);
-        if self
-            .last_timer_wake_target_ms
-            .swap(target_ms, Ordering::Relaxed)
-            == target_ms
-        {
-            return;
+        let mut armed = self.earliest_armed_wake_ms.load(Ordering::Acquire);
+        loop {
+            if armed != 0 && armed > now_ms && armed <= target_ms {
+                return;
+            }
+            match self.earliest_armed_wake_ms.compare_exchange_weak(
+                armed, target_ms, Ordering::AcqRel, Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(current) => armed = current,
+            }
         }
+        let armed_wake = Arc::clone(&self.earliest_armed_wake_ms);
         let notify = Arc::clone(&self.sched_inbox_notify);
         handle.spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)).await;
+            // An older wake must not retire a newer, earlier deadline.
+            let _ = armed_wake.compare_exchange(
+                target_ms, 0, Ordering::AcqRel, Ordering::Relaxed,
+            );
             notify.notify_one();
         });
     }

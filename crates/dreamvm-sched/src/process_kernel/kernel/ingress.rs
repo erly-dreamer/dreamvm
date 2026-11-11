@@ -2085,11 +2085,28 @@ impl ProcessKernel {
     }
 
     /// Take at most one trusted HostOp without crossing the selected cutoff.
+    /// Inspect channel heads without consuming or reordering accepted work.
+    #[cfg(feature = "beam")]
+    pub(crate) fn has_queued_host_work(&mut self) -> bool {
+        if !self.selected_host_op_cutoff_active() && self.peeked_trusted_host_op.is_none() {
+            self.peeked_trusted_host_op = self.host_op_rx.try_recv().ok();
+        }
+        if self.retained_spawn_child_request.is_none() {
+            self.retained_spawn_child_request = self.spawn_child_rx.try_recv().ok();
+        }
+        self.peeked_trusted_host_op.is_some()
+            || self.retained_spawn_child_request.is_some()
+            || (self.external_ingress_active.load(Ordering::Relaxed) && !self.bounded_rx.is_empty())
+    }
+
     pub(crate) fn take_one_trusted_host_op(&mut self) -> Option<HostOp> {
         if self.selected_host_op_cutoff_active() {
             return None;
         }
-        let operation = self.host_op_rx.try_recv().ok()?;
+        let operation = self
+            .peeked_trusted_host_op
+            .take()
+            .or_else(|| self.host_op_rx.try_recv().ok())?;
         #[cfg(feature = "beam")]
         let mut operation = operation;
         // Channel acceptance establishes queued execution. Same-head retries

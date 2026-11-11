@@ -188,7 +188,11 @@ impl ProcessKernel {
             }
         }
 
-        while let Ok(op) = host_op_rx.try_recv() {
+        while let Some(op) = self
+            .peeked_trusted_host_op
+            .take()
+            .or_else(|| host_op_rx.try_recv().ok())
+        {
             let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op {
                 HostOp::Resident { op, .. } => op.reject_process_gone(),
                 other => drop(other),

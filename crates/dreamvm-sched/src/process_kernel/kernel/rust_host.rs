@@ -61,6 +61,7 @@ impl ProcessKernel {
             atom_table: _,
             host_op_tx: _,
             host_op_rx: _,
+            peeked_trusted_host_op: _,
             host_op_router: _,
             bounded_tx: _,
             bounded_rx: _,
@@ -357,7 +358,7 @@ impl ProcessKernel {
         drop(admitted);
         let atom_table = state_owner.atom_table();
         let term_lease = state_owner.term_domain_lease();
-        let mut detach_started = false;
+        let mut phase_advanced = false;
         let mut detach_retirement = None;
         let mut paid_source_retirement = None;
         let mut paid_session_retirement = None;
@@ -384,7 +385,7 @@ impl ProcessKernel {
                     detach_retirement = Some(cancellation);
                     let sources = sources.restore(roles);
                     if crate::root_inventory::cohort_detach_allocation_failure(&error) {
-                        detach_started = true;
+                        phase_advanced = true;
                         return RustHostSourceBuildPass::Retry(
                             PendingSelectedRustHostSendState::PaidStart {
                                 preflight,
@@ -538,7 +539,7 @@ impl ProcessKernel {
                                     session.install_native_owned_preparation(preparation)
                                 })
                                 .expect("the native source retains its exact Process slot");
-                            detach_started = true;
+                            phase_advanced = true;
                             return RustHostSourceBuildPass::Retry(
                                 PendingSelectedRustHostSendState::PaidProgress {
                                     preflight,
@@ -551,6 +552,7 @@ impl ProcessKernel {
                         Err(error) => {
                             let sources = paid.restore(roles);
                             if crate::root_inventory::cohort_detach_allocation_failure(&error) {
+                                phase_advanced = true;
                                 return RustHostSourceBuildPass::Retry(
                                     PendingSelectedRustHostSendState::PaidStart {
                                         preflight,
@@ -770,7 +772,7 @@ impl ProcessKernel {
                 },
             ) {
                 Ok(request) => {
-                    detach_started = true;
+                    phase_advanced = true;
                     RustHostSourceBuildPass::Retry(PendingSelectedRustHostSendState::Detaching {
                         preflight,
                         request,
@@ -829,7 +831,7 @@ impl ProcessKernel {
             }
             Ok(RustHostSourceBuildPass::Retry(state)) => {
                 let pending = PendingSelectedRustHostSend::from_state_for(purpose, state);
-                if detach_started {
+                if phase_advanced {
                     RustHostSendSourceSettlement::PhaseAdvanced(pending)
                 } else {
                     RustHostSendSourceSettlement::Retry(pending)

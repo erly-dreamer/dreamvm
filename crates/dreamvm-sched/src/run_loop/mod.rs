@@ -6586,8 +6586,20 @@ impl Scheduler {
                         // throttle with the other feature-specific drains.
                         self.drain_autoload_preparations();
                         self.drain_dist_inbox();
+                        // A retained host send precedes later HostOps. Finish
+                        // its local phases before selecting that FIFO head.
+                        if self.kernel.selected_host_op_cutoff_active() {
+                            self.drive_rust_hosts();
+                        }
                         self.drain_host_ops();
+                        let host_cutoff = self.kernel.selected_host_op_cutoff_active();
                         self.drive_rust_hosts();
+                        if host_cutoff && !self.kernel.selected_host_op_cutoff_active() {
+                            // Clearing the cutoff can expose an already queued
+                            // apply while its Rust caller awaits completion.
+                            self.drain_host_ops();
+                            self.drive_rust_hosts();
+                        }
                         self.drain_substrate_queries();
                         self.drain_spawn_child_requests();
                     }
@@ -6677,7 +6689,7 @@ impl Scheduler {
                     // Each cross-home lane takes a bounded FIFO prefix. Keep
                     // a remaining suffix visible to the next quiet poll and
                     // ordinary slot even when its producers have gone idle.
-                    if external_work && self.io.has_queued_external_work() {
+                    if self.io.has_queued_external_work() || self.kernel.has_queued_host_work() {
                         self.io.doorbell.ring();
                     }
 
@@ -13892,6 +13904,9 @@ impl Scheduler {
     /// msacc `sleep` span can be timed around it without threading a guard
     /// through the early return.
     fn do_park_for_io(&mut self, max_wait_ms: u64) {
+        if self.io.has_queued_external_work() || self.kernel.has_queued_host_work() {
+            return;
+        }
         // Pillar-3 timeout compression: if this VM's virtual clock is in
         // compression mode and a future timer is the only thing keeping the
         // scheduler idle, jump virtual now to that deadline and return at once

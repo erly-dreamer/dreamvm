@@ -4238,14 +4238,18 @@ impl Scheduler {
                     progressed = true;
                 }
                 if self.io.pending_selected_apply_mfa.is_some() {
-                    self.drive_pending_selected_apply_mfa();
+                    if self.drive_pending_selected_apply_mfa() {
+                        continue;
+                    }
                     if self.io.pending_selected_apply_mfa.is_some() {
                         self.arm_selected_native_continuation_retry();
                     }
                     break;
                 }
                 if self.io.pending_selected_native_apply_fun.is_some() {
-                    self.drive_pending_selected_native_apply_fun();
+                    if self.drive_pending_selected_native_apply_fun() {
+                        continue;
+                    }
                     if self.io.pending_selected_native_apply_fun.is_some() {
                         self.arm_selected_native_continuation_retry();
                     }
@@ -4273,15 +4277,13 @@ impl Scheduler {
                     progressed = true;
                 }
                 if self.io.pending_selected_apply_mfa.is_some() {
-                    self.arm_selected_native_continuation_retry();
-                    break;
+                    continue;
                 }
                 if self.io.pending_selected_native_apply_fun.is_some() {
-                    self.arm_selected_native_continuation_retry();
-                    break;
+                    continue;
                 }
                 if self.kernel.selected_host_op_cutoff_active() {
-                    break;
+                    continue;
                 }
                 if external_taken < crate::process_kernel::EXTERNAL_INGRESS_BOUND
                     && let Some(op) = self.kernel.take_one_bounded_host_op()
@@ -4295,14 +4297,12 @@ impl Scheduler {
                     progressed = true;
                 }
                 if self.io.pending_selected_apply_mfa.is_some() {
-                    self.arm_selected_native_continuation_retry();
-                    break;
+                    continue;
                 }
                 if self.io.pending_selected_native_apply_fun.is_some() {
-                    self.arm_selected_native_continuation_retry();
-                    break;
+                    continue;
                 }
-                if self.kernel.selected_host_op_cutoff_active() || !progressed {
+                if !progressed {
                     break;
                 }
             }
@@ -10232,13 +10232,14 @@ impl Scheduler {
     }
 
     /// Advance one selected MFA state transition without admitting later work.
-    fn drive_pending_selected_apply_mfa(&mut self) {
+    fn drive_pending_selected_apply_mfa(&mut self) -> bool {
         use crate::io::{PendingSelectedApplyMfa, PendingSelectedApplyMfaState};
 
         let Some(pending) = self.io.pending_selected_apply_mfa.take() else {
-            return;
+            return false;
         };
         let PendingSelectedApplyMfa { state, route } = pending;
+        let mut progressed = true;
         match state {
             PendingSelectedApplyMfaState::Source(source) => {
                 #[cfg(test)]
@@ -10247,7 +10248,7 @@ impl Scheduler {
                         state: PendingSelectedApplyMfaState::Source(source),
                         route,
                     });
-                    return;
+                    return false;
                 }
                 let mut arguments = Vec::new();
                 if arguments.try_reserve_exact(source.value_count()).is_err() {
@@ -10255,7 +10256,7 @@ impl Scheduler {
                         state: PendingSelectedApplyMfaState::Source(source),
                         route,
                     });
-                    return;
+                    return false;
                 }
                 let (module, function, mut remaining) = source.into_parts();
                 remaining.reverse();
@@ -10287,7 +10288,7 @@ impl Scheduler {
                             },
                             route,
                         });
-                        return;
+                        return true;
                     };
                     match source.prepare_plan() {
                         Ok(plan) => current = Some((Vec::new(), plan)),
@@ -10303,12 +10304,12 @@ impl Scheduler {
                                 },
                                 route,
                             });
-                            return;
+                            return false;
                         }
                         Err(_) => {
                             drop((source, remaining, arguments));
                             self.fail_selected_apply_result_route(route);
-                            return;
+                            return false;
                         }
                     }
                 }
@@ -10335,7 +10336,10 @@ impl Scheduler {
                     Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry {
                         owned,
                         plan,
-                    }) => current = Some((owned, plan)),
+                    }) => {
+                        current = Some((owned, plan));
+                        progressed = false;
+                    },
                     Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
                         retirement_incident,
                     }) => {
@@ -10347,7 +10351,7 @@ impl Scheduler {
                         }
                         drop((remaining, arguments));
                         self.fail_selected_apply_result_route(route);
-                        return;
+                        return false;
                     }
                 }
                 self.io.pending_selected_apply_mfa = Some(PendingSelectedApplyMfa {
@@ -10380,6 +10384,7 @@ impl Scheduler {
             }
             PendingSelectedApplyMfaState::Spawn(request) => {
                 self.admit_selected_apply_mfa(request, route, true);
+                progressed = self.io.pending_selected_apply_mfa.is_none();
             }
             PendingSelectedApplyMfaState::Unresolved => {
                 if let Some(route) = self.finish_selected_unresolved_apply(route) {
@@ -10388,8 +10393,10 @@ impl Scheduler {
                         route,
                     });
                 }
+                progressed = self.io.pending_selected_apply_mfa.is_none();
             }
         }
+        progressed
     }
 
     /// Publish one selected MFA runner only after reserving its result route.
@@ -10516,13 +10523,14 @@ impl Scheduler {
 
     /// Advance one selected native fun state transition without allowing a
     /// later HostOp to overtake a recoverable preparation or admission retry.
-    fn drive_pending_selected_native_apply_fun(&mut self) {
+    fn drive_pending_selected_native_apply_fun(&mut self) -> bool {
         use crate::io::{PendingSelectedNativeApplyFun, PendingSelectedNativeApplyFunState};
 
         let Some(pending) = self.io.pending_selected_native_apply_fun.take() else {
-            return;
+            return false;
         };
         let PendingSelectedNativeApplyFun { state, route } = pending;
+        let mut progressed = true;
         match state {
             PendingSelectedNativeApplyFunState::Source(source) => {
                 let mut values = Vec::new();
@@ -10532,7 +10540,7 @@ impl Scheduler {
                             state: PendingSelectedNativeApplyFunState::Source(source),
                             route,
                         });
-                    return;
+                    return false;
                 }
                 let (target, mut remaining) = source.into_parts();
                 remaining.reverse();
@@ -10559,7 +10567,7 @@ impl Scheduler {
                                 state: PendingSelectedNativeApplyFunState::Ready { target, values },
                                 route,
                             });
-                        return;
+                        return true;
                     };
                     match source.prepare_plan() {
                         Ok(plan) => current = Some((Vec::new(), plan)),
@@ -10575,12 +10583,12 @@ impl Scheduler {
                                     },
                                     route,
                                 });
-                            return;
+                            return false;
                         }
                         Err(_) => {
                             drop((source, target, remaining, values));
                             self.fail_selected_apply_result_route(route);
-                            return;
+                            return false;
                         }
                     }
                 }
@@ -10607,7 +10615,10 @@ impl Scheduler {
                     Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry {
                         owned,
                         plan,
-                    }) => current = Some((owned, plan)),
+                    }) => {
+                        current = Some((owned, plan));
+                        progressed = false;
+                    },
                     Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
                         retirement_incident,
                     }) => {
@@ -10619,7 +10630,7 @@ impl Scheduler {
                         }
                         drop((target, remaining, values));
                         self.fail_selected_apply_result_route(route);
-                        return;
+                        return false;
                     }
                 }
                 self.io.pending_selected_native_apply_fun = Some(PendingSelectedNativeApplyFun {
@@ -10637,6 +10648,7 @@ impl Scheduler {
             }
             PendingSelectedNativeApplyFunState::Spawn(request) => {
                 self.admit_selected_native_apply_fun(request, route);
+                progressed = self.io.pending_selected_native_apply_fun.is_none();
             }
             PendingSelectedNativeApplyFunState::Unresolved => {
                 if let Some(route) = self.finish_selected_unresolved_apply(route) {
@@ -10646,8 +10658,10 @@ impl Scheduler {
                             route,
                         });
                 }
+                progressed = self.io.pending_selected_native_apply_fun.is_none();
             }
         }
+        progressed
     }
 
     /// Resolve or autoload one fully owner-built selected native fun target.
@@ -19032,6 +19046,27 @@ mod immediate_service_wake_tests {
             .expect("a wake issued before polling is retained as a permit");
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn timer_wakes_coalesce_later_deadlines_and_admit_earlier_wakes() {
+        let scheduler = scheduler();
+        let notify = Arc::clone(&scheduler.io.sched_inbox_notify);
+        let owners = Arc::strong_count(&notify);
+        scheduler.schedule_timer_wake(10_000);
+        assert_eq!(Arc::strong_count(&notify), owners + 1);
+        scheduler.schedule_timer_wake(20_000);
+        scheduler.schedule_timer_wake(30_000);
+        assert_eq!(Arc::strong_count(&notify), owners + 1,
+            "later timers reuse the existing wake task");
+        scheduler.schedule_timer_wake(1);
+        assert_eq!(Arc::strong_count(&notify), owners + 2,
+            "an earlier deadline must get its own wake");
+        tokio::time::timeout(std::time::Duration::from_secs(1), notify.notified())
+            .await.expect("the earlier deadline wakes the owner");
+        scheduler.schedule_timer_wake(1);
+        tokio::time::timeout(std::time::Duration::from_secs(1), notify.notified())
+            .await.expect("a fired earliest wake permits the next timer to arm");
+    }
+
     #[test]
     fn immediate_service_wake_remains_a_noop_without_runtime() {
         let scheduler = scheduler();
@@ -19372,7 +19407,7 @@ mod selected_apply_route_fail_close_tests {
         });
 
         scheduler.io.selected_apply_mfa_capacity_fault = true;
-        scheduler.drive_pending_selected_apply_mfa();
+        assert!(!scheduler.drive_pending_selected_apply_mfa());
         assert!(matches!(
             scheduler
                 .io
@@ -19383,7 +19418,7 @@ mod selected_apply_route_fail_close_tests {
                 if source.value_count() == 2
         ));
 
-        scheduler.drive_pending_selected_apply_mfa();
+        assert!(scheduler.drive_pending_selected_apply_mfa());
         let Some(crate::io::PendingSelectedApplyMfa {
             state:
                 crate::io::PendingSelectedApplyMfaState::Build {

@@ -611,187 +611,89 @@ impl ProcessKernel {
 
     /// Advance one bounded selected fire-and-forget send state transition.
     pub(crate) fn drive_selected_off_vm_send(&mut self) -> bool {
-        let Some(mut pending) = self.pending_selected_off_vm_send.take() else {
-            return false;
-        };
-        #[cfg(not(feature = "beam"))]
-        let stale_native_send = match &pending.purpose {
-            PendingSelectedHostPublicationPurpose::NativeSend {
-                generation,
-                purpose,
-                ..
-            } => match purpose {
-                RustHostEffectPurpose::Live => generation.is_some_and(|generation| {
-                    self.state()
-                        .pid_directory_handle()
-                        .directory_generation(&pending.from)
-                        != Some(generation)
-                        || !self.contains_resident(&pending.from)
-                        || self
-                            .host_attachments
-                            .selected_native_effect_identity(&pending.from)
-                            .map(|(active, _)| active)
-                            != Some(generation)
-                }),
-                RustHostEffectPurpose::TerminalCallback => !generation.is_some_and(|generation| {
-                    self.hosted_callback_close_matches(&pending.from, generation)
-                }),
-            },
-            _ => false,
-        };
-        #[cfg(not(feature = "beam"))]
-        if stale_native_send {
-            let incident = match pending.state {
-                PendingSelectedOffVmSendState::Semantic(source) => source.retire_with_incident(),
-                PendingSelectedOffVmSendState::Build { owned, plan, .. } => {
-                    retire_selected_send_values((owned, plan))
-                }
-                PendingSelectedOffVmSendState::Owned(message)
-                | PendingSelectedOffVmSendState::NativeTimerWrap(message) => {
-                    retire_selected_send_values(message)
-                }
+        loop {
+            let Some(mut pending) = self.pending_selected_off_vm_send.take() else {
+                return false;
             };
-            if let Some(incident) = incident {
-                crate::host_attachment::retire_panic_contained(incident);
+            #[cfg(not(feature = "beam"))]
+            let stale_native_send = match &pending.purpose {
+                PendingSelectedHostPublicationPurpose::NativeSend {
+                    generation,
+                    purpose,
+                    ..
+                } => match purpose {
+                    RustHostEffectPurpose::Live => generation.is_some_and(|generation| {
+                        self.state()
+                            .pid_directory_handle()
+                            .directory_generation(&pending.from)
+                            != Some(generation)
+                            || !self.contains_resident(&pending.from)
+                            || self
+                                .host_attachments
+                                .selected_native_effect_identity(&pending.from)
+                                .map(|(active, _)| active)
+                                != Some(generation)
+                    }),
+                    RustHostEffectPurpose::TerminalCallback => {
+                        !generation.is_some_and(|generation| {
+                            self.hosted_callback_close_matches(&pending.from, generation)
+                        })
+                    }
+                },
+                _ => false,
+            };
+            #[cfg(not(feature = "beam"))]
+            if stale_native_send {
+                let incident = match pending.state {
+                    PendingSelectedOffVmSendState::Semantic(source) => {
+                        source.retire_with_incident()
+                    }
+                    PendingSelectedOffVmSendState::Build { owned, plan, .. } => {
+                        retire_selected_send_values((owned, plan))
+                    }
+                    PendingSelectedOffVmSendState::Owned(message)
+                    | PendingSelectedOffVmSendState::NativeTimerWrap(message) => {
+                        retire_selected_send_values(message)
+                    }
+                };
+                if let Some(incident) = incident {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return true;
             }
-            return true;
-        }
-        pending.state = match pending.state {
-            PendingSelectedOffVmSendState::Semantic(mut source) => {
-                match source.prepare_in(self.state().identity_domain()) {
-                    dreamvm_node_substrate::SelectedHostSendPreparation::Ready {
-                        owned,
-                        plan,
-                        retirement_incident,
-                    } => {
-                        if let Some(incident) = source.retire_with_incident() {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
-                        PendingSelectedOffVmSendState::Build {
+            let phase = std::mem::discriminant(&pending.state);
+            pending.state = match pending.state {
+                PendingSelectedOffVmSendState::Semantic(mut source) => {
+                    match source.prepare_in(self.state().identity_domain()) {
+                        dreamvm_node_substrate::SelectedHostSendPreparation::Ready {
                             owned,
                             plan,
                             retirement_incident,
-                            wrap_native_timer: matches!(
-                                &pending.purpose,
-                                PendingSelectedHostPublicationPurpose::NativeTimer {
-                                    kind: dreamvm_timer::DeliveryKind::Wrapped,
-                                    ..
-                                }
-                            ),
-                        }
-                    }
-                    dreamvm_node_substrate::SelectedHostSendPreparation::Retry => {
-                        PendingSelectedOffVmSendState::Semantic(source)
-                    }
-                    dreamvm_node_substrate::SelectedHostSendPreparation::Fatal { incident } => {
-                        if let Some(incident) = incident {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
-                        if let Some(incident) = source.retire_with_incident() {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
-                        self.complete_selected_host_publication_failure(
-                            pending.from,
-                            pending.purpose,
-                            ProcessEffectError::EncodingUnavailable,
-                        );
-                        return true;
-                    }
-                }
-            }
-            PendingSelectedOffVmSendState::Build {
-                owned,
-                plan,
-                retirement_incident,
-                wrap_native_timer,
-            } => match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
-                self.state.term_domain_lease(),
-                owned,
-                plan,
-                |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
-            ) {
-                Ok((message, build_retirement_incident)) => {
-                    if retirement_incident || build_retirement_incident {
-                        tracing::error!(
-                            target: "dreamvm_sched::off_vm_send",
-                            "selected send source retirement contained a panic"
-                        );
-                    }
-                    if wrap_native_timer {
-                        PendingSelectedOffVmSendState::NativeTimerWrap(message)
-                    } else {
-                        PendingSelectedOffVmSendState::Owned(message)
-                    }
-                }
-                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
-                    PendingSelectedOffVmSendState::Build {
-                        owned,
-                        plan,
-                        retirement_incident,
-                        wrap_native_timer,
-                    }
-                }
-                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
-                    retirement_incident: build_retirement_incident,
-                }) => {
-                    if retirement_incident || build_retirement_incident {
-                        tracing::error!(
-                            target: "dreamvm_sched::off_vm_send",
-                            "selected send owner construction contained a panic"
-                        );
-                    }
-                    self.complete_selected_host_publication_failure(
-                        pending.from,
-                        pending.purpose,
-                        ProcessEffectError::EncodingUnavailable,
-                    );
-                    return true;
-                }
-            },
-            PendingSelectedOffVmSendState::NativeTimerWrap(message) => {
-                let PendingSelectedHostPublicationPurpose::NativeTimer { timer_ref, .. } =
-                    &pending.purpose
-                else {
-                    unreachable!("only a wrapped native timer retains its application payload")
-                };
-                // The first build has released its lease. Seal the enclosing
-                // result separately and retain the exact payload on refusal.
-                match dreamvm_nif::EncodeRecipe::try_from_owned((
-                    erly_symbols::Atom::known("timeout"),
-                    timer_ref,
-                    message,
-                )) {
-                    Ok(recipe) => {
-                        let (owned, plan) = recipe.into_parts();
-                        PendingSelectedOffVmSendState::Build {
-                            owned,
-                            plan,
-                            retirement_incident: false,
-                            wrap_native_timer: false,
-                        }
-                    }
-                    Err(failure) => {
-                        let dreamvm_nif::EncodeFailure {
-                            source: (_, _, message),
-                            owned_roles,
-                            rejection,
-                        } = failure;
-                        for role in owned_roles {
-                            if let Some(incident) = retire_selected_send_values(role) {
+                        } => {
+                            if let Some(incident) = source.retire_with_incident() {
                                 crate::host_attachment::retire_panic_contained(incident);
                             }
+                            PendingSelectedOffVmSendState::Build {
+                                owned,
+                                plan,
+                                retirement_incident,
+                                wrap_native_timer: matches!(
+                                    &pending.purpose,
+                                    PendingSelectedHostPublicationPurpose::NativeTimer {
+                                        kind: dreamvm_timer::DeliveryKind::Wrapped,
+                                        ..
+                                    }
+                                ),
+                            }
                         }
-                        if matches!(
-                            rejection,
-                            dreamvm_nif::EncodeRejection::Storage
-                                | dreamvm_nif::EncodeRejection::Plan(
-                                    RegionSetTermBuildRejection::Allocation
-                                        | RegionSetTermBuildRejection::Capacity
-                                )
-                        ) {
-                            PendingSelectedOffVmSendState::NativeTimerWrap(message)
-                        } else {
-                            if let Some(incident) = retire_selected_send_values(message) {
+                        dreamvm_node_substrate::SelectedHostSendPreparation::Retry => {
+                            PendingSelectedOffVmSendState::Semantic(source)
+                        }
+                        dreamvm_node_substrate::SelectedHostSendPreparation::Fatal { incident } => {
+                            if let Some(incident) = incident {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            if let Some(incident) = source.retire_with_incident() {
                                 crate::host_attachment::retire_panic_contained(incident);
                             }
                             self.complete_selected_host_publication_failure(
@@ -803,72 +705,187 @@ impl ProcessKernel {
                         }
                     }
                 }
-            }
-            PendingSelectedOffVmSendState::Owned(message) => {
-                return match pending.purpose {
-                    #[cfg(feature = "beam")]
-                    PendingSelectedHostPublicationPurpose::Send { dest } => {
-                        self.settle_selected_off_vm_send(pending.from, dest, message)
+                PendingSelectedOffVmSendState::Build {
+                    owned,
+                    plan,
+                    retirement_incident,
+                    wrap_native_timer,
+                } => match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                    self.state.term_domain_lease(),
+                    owned,
+                    plan,
+                    |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+                ) {
+                    Ok((message, build_retirement_incident)) => {
+                        if retirement_incident || build_retirement_incident {
+                            tracing::error!(
+                                target: "dreamvm_sched::off_vm_send",
+                                "selected send source retirement contained a panic"
+                            );
+                        }
+                        if wrap_native_timer {
+                            PendingSelectedOffVmSendState::NativeTimerWrap(message)
+                        } else {
+                            PendingSelectedOffVmSendState::Owned(message)
+                        }
                     }
-                    #[cfg(not(feature = "beam"))]
-                    PendingSelectedHostPublicationPurpose::NativeSend {
-                        generation,
-                        dest,
-                        purpose,
-                    } => {
-                        let caller = pending.from.clone();
-                        let progressed = self.settle_selected_native_host_send(
+                    Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry {
+                        owned,
+                        plan,
+                    }) => PendingSelectedOffVmSendState::Build {
+                        owned,
+                        plan,
+                        retirement_incident,
+                        wrap_native_timer,
+                    },
+                    Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                        retirement_incident: build_retirement_incident,
+                    }) => {
+                        if retirement_incident || build_retirement_incident {
+                            tracing::error!(
+                                target: "dreamvm_sched::off_vm_send",
+                                "selected send owner construction contained a panic"
+                            );
+                        }
+                        self.complete_selected_host_publication_failure(
                             pending.from,
+                            pending.purpose,
+                            ProcessEffectError::EncodingUnavailable,
+                        );
+                        return true;
+                    }
+                },
+                PendingSelectedOffVmSendState::NativeTimerWrap(message) => {
+                    let PendingSelectedHostPublicationPurpose::NativeTimer { timer_ref, .. } =
+                        &pending.purpose
+                    else {
+                        unreachable!("only a wrapped native timer retains its application payload")
+                    };
+                    // The first build has released its lease. Seal the enclosing
+                    // result separately and retain the exact payload on refusal.
+                    match dreamvm_nif::EncodeRecipe::try_from_owned((
+                        erly_symbols::Atom::known("timeout"),
+                        timer_ref,
+                        message,
+                    )) {
+                        Ok(recipe) => {
+                            let (owned, plan) = recipe.into_parts();
+                            PendingSelectedOffVmSendState::Build {
+                                owned,
+                                plan,
+                                retirement_incident: false,
+                                wrap_native_timer: false,
+                            }
+                        }
+                        Err(failure) => {
+                            let dreamvm_nif::EncodeFailure {
+                                source: (_, _, message),
+                                owned_roles,
+                                rejection,
+                            } = failure;
+                            for role in owned_roles {
+                                if let Some(incident) = retire_selected_send_values(role) {
+                                    crate::host_attachment::retire_panic_contained(incident);
+                                }
+                            }
+                            if matches!(
+                                rejection,
+                                dreamvm_nif::EncodeRejection::Storage
+                                    | dreamvm_nif::EncodeRejection::Plan(
+                                        RegionSetTermBuildRejection::Allocation
+                                            | RegionSetTermBuildRejection::Capacity
+                                    )
+                            ) {
+                                PendingSelectedOffVmSendState::NativeTimerWrap(message)
+                            } else {
+                                if let Some(incident) = retire_selected_send_values(message) {
+                                    crate::host_attachment::retire_panic_contained(incident);
+                                }
+                                self.complete_selected_host_publication_failure(
+                                    pending.from,
+                                    pending.purpose,
+                                    ProcessEffectError::EncodingUnavailable,
+                                );
+                                return true;
+                            }
+                        }
+                    }
+                }
+                PendingSelectedOffVmSendState::Owned(message) => {
+                    return match pending.purpose {
+                        #[cfg(feature = "beam")]
+                        PendingSelectedHostPublicationPurpose::Send { dest } => {
+                            self.settle_selected_off_vm_send(pending.from, dest, message)
+                        }
+                        #[cfg(not(feature = "beam"))]
+                        PendingSelectedHostPublicationPurpose::NativeSend {
                             generation,
                             dest,
-                            message,
                             purpose,
-                        );
-                        if self.pending_selected_off_vm_send.is_none() {
-                            self.finish_process_request_send(&caller);
+                        } => {
+                            let caller = pending.from.clone();
+                            let progressed = self.settle_selected_native_host_send(
+                                pending.from,
+                                generation,
+                                dest,
+                                message,
+                                purpose,
+                            );
+                            if self.pending_selected_off_vm_send.is_none() {
+                                self.finish_process_request_send(&caller);
+                            }
+                            progressed
                         }
-                        progressed
-                    }
-                    PendingSelectedHostPublicationPurpose::Exit {
-                        to,
-                        generation,
-                        ack,
-                    } => self.settle_selected_host_exit(pending.from, generation, to, message, ack),
-                    PendingSelectedHostPublicationPurpose::NativeExit {
-                        generation,
-                        disposition,
-                        startup,
-                    } => self.settle_selected_native_exit(
-                        pending.from,
-                        generation,
-                        disposition,
-                        startup,
-                        message,
-                    ),
-                    PendingSelectedHostPublicationPurpose::NativeTimer {
-                        generation,
-                        timer_ref,
-                        destination,
-                        deadline,
-                        kind,
-                        deferred,
-                        ack,
-                    } => self.settle_selected_native_timer(
-                        pending.from,
-                        generation,
-                        timer_ref,
-                        destination,
-                        deadline,
-                        kind,
-                        deferred,
-                        ack,
-                        message,
-                    ),
-                };
+                        PendingSelectedHostPublicationPurpose::Exit {
+                            to,
+                            generation,
+                            ack,
+                        } => self.settle_selected_host_exit(
+                            pending.from,
+                            generation,
+                            to,
+                            message,
+                            ack,
+                        ),
+                        PendingSelectedHostPublicationPurpose::NativeExit {
+                            generation,
+                            disposition,
+                            startup,
+                        } => self.settle_selected_native_exit(
+                            pending.from,
+                            generation,
+                            disposition,
+                            startup,
+                            message,
+                        ),
+                        PendingSelectedHostPublicationPurpose::NativeTimer {
+                            generation,
+                            timer_ref,
+                            destination,
+                            deadline,
+                            kind,
+                            deferred,
+                            ack,
+                        } => self.settle_selected_native_timer(
+                            pending.from,
+                            generation,
+                            timer_ref,
+                            destination,
+                            deadline,
+                            kind,
+                            deferred,
+                            ack,
+                            message,
+                        ),
+                    };
+                }
+            };
+            let advanced = std::mem::discriminant(&pending.state) != phase;
+            self.pending_selected_off_vm_send = Some(pending);
+            if !advanced {
+                return true;
             }
-        };
-        self.pending_selected_off_vm_send = Some(pending);
-        true
+        }
     }
 
     /// Prepare an alias-directed message without erasing its receiver-side

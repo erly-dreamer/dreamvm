@@ -626,6 +626,43 @@ fn claimed_kernel() -> ProcessKernel {
 }
 
 #[cfg(feature = "beam")]
+#[test]
+fn queued_host_work_probe_preserves_fifo_and_shutdown_custody() {
+    use dreamvm_node_substrate::{QuiescenceAck, QuiescenceWaitOutcome};
+    let mut kernel = claimed_kernel();
+    let first = QuiescenceAck::new();
+    let second = QuiescenceAck::new();
+    for ack in [&first, &second] {
+        kernel
+            .host_op_tx
+            .send(HostOp::QuiescenceFence { ack: ack.clone() })
+            .unwrap_or_else(|_| panic!("live host ingress"));
+    }
+    assert!(kernel.has_queued_host_work());
+    assert!(kernel.has_queued_host_work());
+    drop(
+        kernel
+            .take_one_trusted_host_op()
+            .expect("the probed head remains queued"),
+    );
+    assert_eq!(
+        first.wait_timeout(Duration::ZERO),
+        QuiescenceWaitOutcome::ParticipantDropped
+    );
+    assert_eq!(
+        second.wait_timeout(Duration::ZERO),
+        QuiescenceWaitOutcome::TimedOut
+    );
+    assert!(kernel.has_queued_host_work());
+    kernel.retire_selected_shutdown_ingress();
+    assert_eq!(
+        second.wait_timeout(Duration::ZERO),
+        QuiescenceWaitOutcome::ParticipantDropped
+    );
+    assert!(!kernel.has_queued_host_work());
+}
+
+#[cfg(feature = "beam")]
 fn runtime_persistent_term_table(
     kernel: &mut ProcessKernel,
     publication: dreamvm_term::FragmentVmDomain,
