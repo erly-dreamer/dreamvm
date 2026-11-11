@@ -6508,7 +6508,7 @@ impl<'owner> RegionSetTermRef<'owner> {
         })
     }
 
-    fn cons_words(
+    pub(super) fn cons_words(
         &self,
     ) -> Result<Option<(ExecutionWord, ExecutionWord)>, RegionSetTermProjectionRejection> {
         self.with_cons(|head, tail| (head.word, tail.word))

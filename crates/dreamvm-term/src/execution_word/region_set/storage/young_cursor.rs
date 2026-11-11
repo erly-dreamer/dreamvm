@@ -10,7 +10,10 @@ use super::*;
 #[doc(hidden)]
 pub enum YoungAllocError {
     /// The current young or cold reserve cannot hold the transaction.
-    OutOfSpace { needed_words: usize },
+    OutOfSpace {
+        /// Direct or semantic words needed by the refused construction.
+        needed_words: usize,
+    },
     /// An operand or owner fails its existing construction contract.
     Rejected(RegionSetTermBuildRejection),
 }
@@ -37,6 +40,7 @@ pub struct YoungCursor<'seg> {
     allocation_words: usize,
     committed: bool,
     incomplete: bool,
+    _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
 impl<'seg> YoungCursor<'seg> {
@@ -74,6 +78,7 @@ impl<'seg> YoungCursor<'seg> {
             allocation_words: 0,
             committed: false,
             incomplete: false,
+            _thread_bound: PhantomData,
         })
     }
 
@@ -162,6 +167,61 @@ impl<'seg> YoungCursor<'seg> {
             .checked_add(words)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         Ok(())
+    }
+
+    /// Construct an immediate integer under the current owner domain.
+    ///
+    /// # Errors
+    /// Rejects integers outside the canonical Small range.
+    pub fn small(&self, value: i64) -> Result<ExecutionWord, YoungAllocError> {
+        self.owner
+            .small_word(value)
+            .map_err(|_| RegionSetTermBuildRejection::Capacity.into())
+    }
+
+    /// Read an original or completed transaction value without escaping a view.
+    ///
+    /// # Errors
+    /// Rejects a word outside this owner or a malformed projection.
+    pub fn with_term_ref<R>(
+        &self,
+        word: ExecutionWord,
+        read: impl for<'view> FnOnce(RegionSetTermRef<'view>) -> R,
+    ) -> Result<R, YoungAllocError> {
+        self.owner
+            .with_owner_term_ref_in(
+                Some(&SegmentGeometry {
+                    descriptor: self.core().descriptor,
+                }),
+                word,
+                read,
+            )
+            .map_err(|error| RegionSetTermBuildRejection::ExistingValue(error).into())
+    }
+
+    /// Project the qualified words of one cons, retaining their original owner.
+    ///
+    /// # Errors
+    /// Rejects malformed storage; non-cons values return `None`.
+    pub fn cons_fields(
+        &self,
+        word: ExecutionWord,
+    ) -> Result<Option<(ExecutionWord, ExecutionWord)>, YoungAllocError> {
+        self.with_term_ref(word, |term| term.cons_words())?
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant.into())
+    }
+
+    /// Project one tuple field for a subsequent write in this transaction.
+    ///
+    /// # Errors
+    /// Rejects malformed storage; an absent field returns `None`.
+    pub fn tuple_field(
+        &self,
+        word: ExecutionWord,
+        index: usize,
+    ) -> Result<Option<ExecutionWord>, YoungAllocError> {
+        self.with_term_ref(word, |term| term.tuple_element_word(index))?
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant.into())
     }
 
     /// Append a cons from qualified resident or earlier transaction words.

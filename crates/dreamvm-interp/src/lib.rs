@@ -22277,7 +22277,26 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     return Ok(None);
                 };
                 let Some(word) = terms
-                    .try_setelement(index, tuple_word, value_word)
+                    .with_young_cursor(|cursor| {
+                        let arity = cursor
+                            .with_term_ref(tuple_word, |term| term.tuple_arity())?
+                            .map_err(|_| {
+                                dreamvm_term::RegionSetTermBuildRejection::OwnerStorageInvariant
+                            })?
+                            .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        let selected = usize::try_from(index - 1)
+                            .ok()
+                            .filter(|selected| index > 0 && *selected < arity)
+                            .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        cursor.alloc_tuple_with(arity, |source, field| {
+                            if field == selected {
+                                return Ok(value_word);
+                            }
+                            source.tuple_field(tuple_word, field)?.ok_or(
+                                dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm.into(),
+                            )
+                        })
+                    })
                     .ok()
                     .flatten()
                 else {
@@ -22344,8 +22363,30 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 (word, raw, true)
             }
             (Inline::ListsReverse2, &[list_word, tail_word]) => {
+                // The existing reverse continuation charges per forty cells.
+                // Keep this one-body-debit admission below that boundary; the
+                // storage cursor itself has no fixed list-length cap.
+                let Some(_) = with_selected_resident_term(terms, list_word, |term| {
+                    term.proper_list_len_bounded(39).map_err(|_| ())
+                })
+                .ok()
+                .flatten() else {
+                    return Ok(None);
+                };
                 let Some(word) = terms
-                    .try_reverse_proper_list_onto_tail(list_word, tail_word, 39)
+                    .with_young_cursor(|cursor| {
+                        cursor.with_term_ref(tail_word, |_| ())?;
+                        let mut list = list_word;
+                        let mut acc = tail_word;
+                        while list != self.process.nil_word {
+                            let (head, tail) = cursor.cons_fields(list)?.ok_or(
+                                dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                            )?;
+                            acc = cursor.alloc_cons(head, acc)?;
+                            list = tail;
+                        }
+                        Ok(acc)
+                    })
                     .ok()
                     .flatten()
                 else {
@@ -22519,7 +22560,25 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 )
             }
             (Inline::AtomToList1, &[atom_word]) => {
-                let Some(word) = terms.try_atom_to_list(atom_word).ok().flatten() else {
+                let Some(atom) = with_selected_resident_term(terms, atom_word, |term| {
+                    term.as_atom().map_err(|_| ())
+                })
+                .ok()
+                .flatten() else {
+                    return Ok(None);
+                };
+                let Some(word) = terms
+                    .with_young_cursor(|cursor| {
+                        let mut list = self.process.nil_word;
+                        for character in atom.as_str().chars().rev() {
+                            let head = cursor.small(i64::from(u32::from(character)))?;
+                            list = cursor.alloc_cons(head, list)?;
+                        }
+                        Ok(list)
+                    })
+                    .ok()
+                    .flatten()
+                else {
                     return Ok(None);
                 };
                 (
@@ -22537,7 +22596,26 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     return Ok(None);
                 };
                 let Some(word) = terms
-                    .try_setelement(index, tuple_word, value_word)
+                    .with_young_cursor(|cursor| {
+                        let arity = cursor
+                            .with_term_ref(tuple_word, |term| term.tuple_arity())?
+                            .map_err(|_| {
+                                dreamvm_term::RegionSetTermBuildRejection::OwnerStorageInvariant
+                            })?
+                            .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        let selected = usize::try_from(index - 1)
+                            .ok()
+                            .filter(|selected| index > 0 && *selected < arity)
+                            .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        cursor.alloc_tuple_with(arity, |source, field| {
+                            if field == selected {
+                                return Ok(value_word);
+                            }
+                            source.tuple_field(tuple_word, field)?.ok_or(
+                                dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm.into(),
+                            )
+                        })
+                    })
                     .ok()
                     .flatten()
                 else {

@@ -72,7 +72,10 @@ changed bucket roots and entry count after the same cohort build has produced
 the BIF result and rewritten the complete inventory.
 
 `YoungCursor` writes cons, arbitrary-arity tuples and finite floats under one
-exclusive segment loan. Commit publishes their common suffix and occupancy;
+exclusive segment loan. Inline atom-list, bounded reverse and tuple-update
+consumers compose the same primitives with qualified source reads, without
+separate physical writers or storage caps. Reverse keeps its existing
+consumer-side reduction admission. Commit publishes the common suffix and occupancy;
 drop restores initialized vacant words, packed starts, cold generations and
 free-list order. A partially filled tuple cannot commit. The process heap owns
 encode-fence admission and committed construction charging around that loan.

@@ -95,40 +95,6 @@ impl<'scope> ProcessTermContext<'scope> {
             .try_put_flat_map_update(exact, source, key, value)
     }
 
-    /// Append a reversed proper list (`<= max_cells`) onto `tail` in vacant
-    /// young capacity.
-    #[doc(hidden)]
-    pub fn try_reverse_proper_list_onto_tail(
-        &self,
-        list: ExecutionWord,
-        tail: ExecutionWord,
-        max_cells: usize,
-    ) -> Result<Option<ExecutionWord>, dreamvm_term::RegionSetTermBuildRejection> {
-        self.borrow_mut()
-            .try_reverse_proper_list_onto_tail(list, tail, max_cells)
-    }
-
-    /// Append the UTF-8 codepoint list of `atom` in vacant young capacity.
-    #[doc(hidden)]
-    pub fn try_atom_to_list(
-        &self,
-        atom: ExecutionWord,
-    ) -> Result<Option<ExecutionWord>, dreamvm_term::RegionSetTermBuildRejection> {
-        self.borrow_mut().try_atom_to_list(atom)
-    }
-
-    /// Append a replaced-element tuple (`arity <= 16`) in vacant young capacity.
-    #[doc(hidden)]
-    pub fn try_setelement(
-        &self,
-        index_one_based: i64,
-        tuple: ExecutionWord,
-        value: ExecutionWord,
-    ) -> Result<Option<ExecutionWord>, dreamvm_term::RegionSetTermBuildRejection> {
-        self.borrow_mut()
-            .try_setelement(index_one_based, tuple, value)
-    }
-
     /// Append a byte-aligned `binary:part` slice in vacant young capacity.
     #[doc(hidden)]
     pub fn try_binary_part(
