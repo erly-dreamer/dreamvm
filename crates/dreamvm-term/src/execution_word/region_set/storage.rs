@@ -1842,6 +1842,10 @@ enum MapUpdatePointRootCoverage {
     Complete,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the bounded HAMT route stays inline in its unpublished fitting receipt; boxing adds a fallible staging allocation"
+)]
 enum PreparedRegionSetMapUpdatePoint {
     NeedsInventory,
     NoOp,

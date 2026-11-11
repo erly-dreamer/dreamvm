@@ -81,17 +81,6 @@ impl<'scope> ProcessTermContext<'scope> {
         self.borrow_mut().with_young_cursor(build)
     }
 
-    /// Append an ETS candidate bucket into vacant young capacity via `build`.
-    #[doc(hidden)]
-    pub fn try_put_ets_bucket_with<E>(
-        &self,
-        build: impl FnOnce(
-            &mut dreamvm_term::RegionSetSegment<'_>,
-        ) -> Result<Option<(ExecutionWord, usize, usize)>, E>,
-    ) -> Result<Option<ExecutionWord>, E> {
-        self.borrow_mut().try_put_ets_bucket_with(build)
-    }
-
     /// Attempt the canonical nonmoving stateless result transaction through this
     /// exact lender. A miss retains its original prepared plan and local roots.
     ///

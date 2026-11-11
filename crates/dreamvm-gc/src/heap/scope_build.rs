@@ -838,29 +838,6 @@ impl ProcessTermScope<'_> {
         Ok(Some(built))
     }
 
-    /// Append an ETS candidate bucket into vacant young capacity via `build`.
-    #[doc(hidden)]
-    pub fn try_put_ets_bucket_with<E>(
-        &mut self,
-        build: impl FnOnce(
-            &mut dreamvm_term::RegionSetSegment<'_>,
-        ) -> Result<Option<(ExecutionWord, usize, usize)>, E>,
-    ) -> Result<Option<ExecutionWord>, E> {
-        if self.is_encode_fenced() {
-            return Ok(None);
-        }
-        let Some((word, physical_words, policy_words)) = build(&mut self.region)? else {
-            return Ok(None);
-        };
-        if policy_words > 0 {
-            self.policy.account_constructed_words(policy_words);
-        }
-        if physical_words > 0 {
-            dreamvm_term::commit_young_alloc_words(physical_words);
-        }
-        Ok(Some(word))
-    }
-
     /// Try the existing nonmoving result writer before complete-root admission.
     ///
     /// # Errors

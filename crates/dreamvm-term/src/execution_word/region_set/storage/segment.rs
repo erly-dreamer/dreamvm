@@ -245,40 +245,6 @@ impl<'o> RegionSetSegment<'o> {
         YoungCursor::open(self.owner, self.state, geometry, placement).map(Some)
     }
 
-    pub(in crate::execution_word) fn try_append_ets_roots_list(
-        &mut self,
-        roots: &[crate::execution_word::persistent_map::PersistentRoot],
-    ) -> Result<Option<(ExecutionWord, usize, usize)>, RegionSetTermBuildRejection> {
-        let Some(geometry) = self.geometry().copied() else {
-            return Ok(None);
-        };
-        let Some((word, published_descriptor, physical_words, policy_words)) = self
-            .owner
-            .append_ets_roots_list_in_geometry(&geometry, roots)?
-        else {
-            return Ok(None);
-        };
-        self.published(published_descriptor);
-        Ok(Some((word, physical_words, policy_words)))
-    }
-
-    /// Record the descriptor an append published, so the next read need not
-    /// qualify the owner again.
-    fn published(&mut self, descriptor: CanonicalDescriptor) {
-        if let Some(Some(geometry)) = self.state.geometry.get_mut() {
-            geometry.descriptor = descriptor;
-        }
-        debug_assert_eq!(
-            self.state
-                .geometry
-                .get()
-                .and_then(|geometry| geometry.as_ref())
-                .map(|geometry| geometry.descriptor),
-            self.owner.current_descriptor().ok(),
-            "an append publishes the descriptor the segment now holds"
-        );
-    }
-
     /// Qualified semantic occupancy and the original mature prefix.
     #[doc(hidden)]
     #[must_use]

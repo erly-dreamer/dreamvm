@@ -1298,7 +1298,9 @@ It checks the
 encode fence before opening the segment writer, commits only a successful
 callback and charges the complete cohort once. Capacity refusal drops the
 unpublished suffix and retains the caller's original inputs for complete-root
-fallback. No collection occurs within the writer loan.
+fallback. No collection occurs within the writer loan. Selected ETS bucket copying
+uses this same admission and charging boundary, including new binary credit;
+there is no separate ETS writer or accounting callback.
 
 An unpublished map-point receipt can lend its original local root slots to
 the owning interpreter holder's complete inventory. Root visitation changes

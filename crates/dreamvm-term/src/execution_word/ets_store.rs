@@ -1192,29 +1192,26 @@ impl ResidentEtsHashBorrowedCandidates<'_> {
         }
     }
 
-    /// Copy the live objects of candidate `index` directly into `segment`'s
-    /// vacant young tail as a proper list, returning
-    /// `Some((list_word, physical_words, policy_words))` when all objects fit.
+    /// Copy one candidate bucket under the caller's original cursor loan.
+    ///
+    /// # Errors
+    /// Refuses an unavailable candidate, unsupported graph or insufficient tail.
     #[doc(hidden)]
-    pub fn try_append_candidate_bucket_to_segment(
+    pub fn copy_candidate_bucket_in_young_cursor(
         &self,
         index: usize,
-        segment: &mut crate::RegionSetSegment<'_>,
-    ) -> Result<Option<(crate::ExecutionWord, usize, usize)>, ResidentEtsSetStoreRejection> {
-        let Some(candidate) = self.candidates.get(index) else {
-            return Ok(None);
-        };
-        segment
-            .try_append_ets_roots_list(candidate.value().objects())
-            .map_err(|rejection| match rejection {
-                crate::RegionSetTermBuildRejection::Allocation => {
-                    ResidentEtsSetStoreRejection::Allocation
-                }
-                crate::RegionSetTermBuildRejection::Capacity => {
-                    ResidentEtsSetStoreRejection::SystemLimit
-                }
-                _ => ResidentEtsSetStoreRejection::Invariant,
-            })
+        cursor: &mut crate::YoungCursor<'_>,
+    ) -> Result<crate::ExecutionWord, crate::YoungAllocError> {
+        let candidate = self
+            .candidates
+            .get(index)
+            .ok_or(crate::RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        let mut list = crate::ExecutionWord::nil();
+        for object in candidate.value().objects().iter().rev() {
+            let word = cursor.copy_persistent_root(object)?;
+            list = cursor.alloc_cons(word, list)?;
+        }
+        Ok(list)
     }
 }
 

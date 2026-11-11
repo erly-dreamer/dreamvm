@@ -114,6 +114,16 @@ an initialized word buffer. Binary-match context admission retains only its
 qualified cold record and necessary output cohort before the shared writer
 claims the observed seat. Source window, cursor and backing identity checks
 remain under the original immutable loan.
+ETS candidate buckets compose the same cursor with borrowed immutable roots.
+Tuple arity, object count and complete direct extent have no ETS-specific
+storage cap. List spines copy iteratively; recursive compound nesting retains
+a bounded lexical attempt and the existing resumable importer on refusal.
+Numeric shells, canonical identities, resource and magic owners, binary
+windows, fun environments and native-record definitions keep their original
+source custody through copying. Store maps use their actual HAMT topology;
+small Store maps restore physical Flat key order. Typed private children remain
+private through publication and collection. A logical copy reservation covers
+fresh cons-tail links, so a caught copy failure cannot publish a partial list.
 Other construction families retain their existing writers during convergence.
 
 Fitting nonmoving construction validates the source cohort and prepares every

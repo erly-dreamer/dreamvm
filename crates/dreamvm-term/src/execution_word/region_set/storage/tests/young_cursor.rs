@@ -565,3 +565,223 @@ fn young_cursor_caught_nested_failure_survives_later_completed_children() {
             .is_ok()
     );
 }
+
+fn persistent_from_fragment(fragment: SealedUniqueFragment) -> PersistentRoot {
+    let shared = fragment.into_shared().unwrap();
+    PersistentRoot::from_fragment_group(shared.publish_roots().unwrap(), 0).unwrap()
+}
+
+fn copy_destination(domain: &Domain, words: usize, slots: usize) -> RegionSetOwner {
+    let mut young = FreshDirectInput::empty();
+    young.capacity = words;
+    RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young,
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: slots,
+        },
+    )
+    .unwrap()
+}
+
+fn assert_persistent_cursor_copy(domain: &Domain, source: &PersistentRoot) {
+    let prepared = crate::OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![source.clone().into_persistent_term_owned().unwrap()],
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+    )
+    .unwrap();
+    let mut baseline = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let expected = baseline
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_roots[0];
+    let mut owner = copy_destination(domain, 16_384, 128);
+    let mut state = RegionSetSegmentState::default();
+    let copied = {
+        let mut segment = owner.open_segment(&mut state);
+        build_young(&mut segment, |cursor| cursor.copy_persistent_root(source))
+            .unwrap()
+            .unwrap()
+    };
+    assert_heap_stock_matches_census(&owner);
+    let mut roots = [copied];
+    for kind in [
+        None,
+        Some(RegionSetCollectionKind::Minor),
+        Some(RegionSetCollectionKind::Full),
+    ] {
+        if let Some(kind) = kind {
+            owner
+                .compact_stopped_roots(&domain.lease, kind, &mut roots)
+                .unwrap();
+            assert_heap_stock_matches_census(&owner);
+        }
+        let equal = owner
+            .with_owner_term_ref(roots[0], |actual| {
+                baseline
+                    .with_owner_term_ref(expected, |expected| actual.exact_equal(&expected))
+                    .unwrap()
+                    .unwrap()
+            })
+            .unwrap();
+        assert!(
+            equal,
+            "cursor copy must match the canonical immutable import"
+        );
+    }
+    baseline.close();
+    owner.close();
+}
+
+#[test]
+fn young_cursor_persistent_cold_and_structural_copies_match_the_canonical_import() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let (resource, _, _) = resource_fixture(None);
+    let sources = [
+        fragments.sealed_alias_numeric_graph(),
+        fragments.sealed_local_identity_graph(),
+        fragments.sealed_external_identity_graph().0,
+        fragments.sealed_fun_with_aliased_tuple().0,
+        fragments.sealed_native_record_graph(),
+        fragments.sealed_inline_binary(
+            ObjectKind::BitBinary,
+            511,
+            &[u64::MAX; 7]
+                .into_iter()
+                .chain([u64::MAX << 1])
+                .collect::<Vec<_>>(),
+        ),
+        fragments.sealed_resource(resource, 1),
+        fragments.sealed_magic(
+            domain.vm.mint_ref([13, 17, 19]).unwrap(),
+            MagicPayload::new(Arc::new(7_u64)),
+            1,
+        ),
+        fragments.sealed_deep_cons_chain(1_024),
+    ];
+    for source in sources {
+        assert_persistent_cursor_copy(&domain, &persistent_from_fragment(source));
+    }
+    let binary = fragments.leased_binary_root(
+        BinaryStorage::ordinary(Arc::from(vec![0xa5; 192])),
+        ObjectKind::BitBinary,
+        513,
+        3,
+    );
+    assert_persistent_cursor_copy(&domain, &binary);
+}
+
+#[test]
+fn young_cursor_persistent_flat_and_hamt_maps_keep_typed_private_children() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    for len in [0, 1, 32, 33, 65] {
+        let pairs = (0..len)
+            .rev()
+            .map(|key| (persistent_small(key), persistent_small(key * 7)))
+            .collect();
+        let store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), pairs).unwrap(),
+        );
+        let root =
+            PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(store));
+        assert_persistent_cursor_copy(&domain, &root);
+    }
+    let pairs = (0..65).map(|key| (key, key * 11)).collect::<Vec<_>>();
+    assert_persistent_cursor_copy(
+        &domain,
+        &persistent_from_fragment(fragments.sealed_hamt_map(&pairs).0),
+    );
+}
+
+#[test]
+fn young_cursor_ets_bucket_lifts_object_tuple_and_total_word_caps() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let (row, _) = fragments.tuple_root(&(0..65).collect::<Vec<_>>());
+    let objects = (0..17)
+        .map(|_| row.clone().into_persistent_term_owned().unwrap())
+        .collect();
+    let empty = crate::ResidentEtsHashStoreVersion::new(domain.vm.clone());
+    let key = persistent_small(1).into_persistent_term_owned().unwrap();
+    let store = empty
+        .query(0x84)
+        .unwrap()
+        .prepare_missing_insert(key, objects, 0)
+        .unwrap_or_else(|_| panic!("the source bucket must prepare"))
+        .into_version();
+    let candidates = store.borrowed_candidates(0x84).unwrap();
+    let mut owner = copy_destination(&domain, 2_048, 0);
+    let mut state = RegionSetSegmentState::default();
+    let list = {
+        let mut segment = owner.open_segment(&mut state);
+        build_young(&mut segment, |cursor| {
+            candidates.copy_candidate_bucket_in_young_cursor(0, cursor)
+        })
+        .unwrap()
+        .unwrap()
+    };
+    assert_heap_stock_matches_census(&owner);
+    let mut roots = [list];
+    owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+        .unwrap();
+    let mut current = roots[0];
+    for _ in 0..17 {
+        let (head, tail) = owner
+            .with_owner_term_ref(current, |term| term.cons_words())
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        owner
+            .with_owner_term_ref(head, |tuple| {
+                assert_eq!(tuple.tuple_arity().unwrap(), Some(65));
+                assert_eq!(
+                    tuple.tuple_element_word(64).unwrap(),
+                    Some(ExecutionWord::small(64).unwrap())
+                );
+            })
+            .unwrap();
+        current = tail;
+    }
+    assert_eq!(current, ExecutionWord::nil());
+    owner.close();
+}
+
+#[test]
+fn young_cursor_persistent_copy_failure_keeps_fresh_chain_unpublished() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let source = persistent_from_fragment(fragments.sealed_deep_cons_chain(20));
+    let mut owner = copy_destination(&domain, 16, 2);
+    let before = owner_projection_state(&owner);
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = owner.open_segment(&mut state);
+    let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+    assert!(matches!(
+        cursor.copy_persistent_root(&source),
+        Err(YoungAllocError::OutOfSpace { .. })
+    ));
+    cursor.alloc_float(1.0).unwrap();
+    assert!(cursor.commit().is_err());
+    assert_eq!(owner_projection_state(segment.owner()), before);
+    drop(segment);
+    owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut [])
+        .unwrap();
+    let foreign_domain = Domain::new();
+    let mut foreign = copy_destination(&foreign_domain, 64, 2);
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = foreign.open_segment(&mut state);
+    let before = owner_projection_state(segment.owner());
+    assert!(build_young(&mut segment, |cursor| cursor.copy_persistent_root(&source)).is_err());
+    assert_eq!(owner_projection_state(segment.owner()), before);
+}

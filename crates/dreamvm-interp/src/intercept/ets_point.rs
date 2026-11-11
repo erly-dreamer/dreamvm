@@ -2497,7 +2497,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         ResidentEtsOperation::Lookup => match matched {
                             None => Some(LookupRead::LookupEmpty),
                             Some((candidate_idx, live_objects)) => {
-                                if live_objects == 0 || live_objects > 8 {
+                                if live_objects == 0 {
                                     return None;
                                 }
                                 let obj_reds = i32::try_from(live_objects).ok()?;
@@ -2505,10 +2505,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                     return None;
                                 }
                                 let word = terms
-                                    .try_put_ets_bucket_with(|segment| {
-                                        candidates.try_append_candidate_bucket_to_segment(
+                                    .with_young_cursor(|cursor| {
+                                        candidates.copy_candidate_bucket_in_young_cursor(
                                             candidate_idx,
-                                            segment,
+                                            cursor,
                                         )
                                     })
                                     .ok()??;

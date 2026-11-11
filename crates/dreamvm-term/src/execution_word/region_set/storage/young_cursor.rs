@@ -7,6 +7,7 @@ use super::*;
 
 mod hamt;
 mod maps;
+mod persistent;
 
 /// Why a nonmoving construction transaction cannot finish.
 #[derive(Debug)]
@@ -74,7 +75,7 @@ impl<'seg> YoungCursor<'seg> {
             .as_ref()
             .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
         if core.descriptor != geometry.descriptor {
-            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant.into());
+            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
         }
         debug_assert!(core.validate_geometry().is_ok());
         let initial = core.descriptor;
@@ -591,19 +592,38 @@ impl<'seg> YoungCursor<'seg> {
         bytes: &[u8],
         allocation_words: usize,
     ) -> Result<ExecutionWord, YoungAllocError> {
-        let data_words = bytes.len().div_ceil(8);
-        let header = ObjectStorageWord::header(ObjectKind::Binary, (2 + data_words) as u64)
+        self.alloc_inline_binary_words(
+            ObjectKind::Binary,
+            (bytes.len() * 8) as u64,
+            allocation_words,
+            |index| {
+                let start = index * 8;
+                let source = &bytes[start..bytes.len().min(start + 8)];
+                let mut chunk = [0; 8];
+                chunk[..source.len()].copy_from_slice(source);
+                u64::from_be_bytes(chunk)
+            },
+        )
+    }
+
+    fn alloc_inline_binary_words(
+        &mut self,
+        kind: ObjectKind,
+        bit_len: u64,
+        allocation_words: usize,
+        mut data: impl FnMut(usize) -> u64,
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        let data_words = usize::try_from(bit_len.div_ceil(64))
+            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        let header = ObjectStorageWord::header(kind, (2 + data_words) as u64)
             .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
         let (start, word) = self.reserve(3 + data_words, DirectStartShape::Boxed)?;
         let core = self.core_mut();
         core.young.words[start] = header;
         core.young.words[start + 1] = ObjectStorageWord::from_raw(BINARY_WINDOW_INLINE);
-        core.young.words[start + 2] = ObjectStorageWord::from_raw((bytes.len() * 8) as u64);
-        for (index, source) in bytes.chunks(8).enumerate() {
-            let mut chunk = [0; 8];
-            chunk[..source.len()].copy_from_slice(source);
-            core.young.words[start + 3 + index] =
-                ObjectStorageWord::from_raw(u64::from_be_bytes(chunk));
+        core.young.words[start + 2] = ObjectStorageWord::from_raw(bit_len);
+        for index in 0..data_words {
+            core.young.words[start + 3 + index] = ObjectStorageWord::from_raw(data(index));
         }
         self.account_as(2 + data_words, allocation_words)?;
         self.incomplete -= 1;
@@ -637,7 +657,12 @@ impl<'seg> YoungCursor<'seg> {
         {
             return Err(RegionSetTermBuildRejection::OwnerStorageInvariant.into());
         }
-        let header = ObjectStorageWord::header(ObjectKind::Binary, 5)
+        let kind = if bit_len.is_multiple_of(8) {
+            ObjectKind::Binary
+        } else {
+            ObjectKind::BitBinary
+        };
+        let header = ObjectStorageWord::header(kind, 5)
             .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
         let (start, word) = self.reserve(6, DirectStartShape::Boxed)?;
         self.core_mut().young.words[start..start + 6].copy_from_slice(&[
@@ -876,20 +901,18 @@ impl<'seg> YoungCursor<'seg> {
     }
 
     /// Publish the complete suffix and return committed semantic allocation.
-    #[must_use]
+    ///
+    /// # Errors
+    /// Rejects an incomplete construction, including a caught fill failure.
     pub fn commit(mut self) -> Result<YoungCursorCommit, YoungAllocError> {
         if self.incomplete != 0 || self.compound_incomplete {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
         }
         let stock = self.stock;
+        let descriptor = self.core().descriptor;
         self.core_mut().add_heap_word_stock(stock);
         if let Some(Some(geometry)) = self.state.geometry.get_mut() {
-            geometry.descriptor = self
-                .owner
-                .core
-                .as_ref()
-                .expect("the cursor retains its core")
-                .descriptor;
+            geometry.descriptor = descriptor;
         }
         self.committed = true;
         Ok(self.allocation_report())
