@@ -241,6 +241,12 @@ a second decode tag. Input alignment adds one unit per complete input word;
 inflation adds produced bytes. Private physical slices and zero-output zlib
 framing do not add fees, and partial payload words carry across slices. Call
 entry, collection and actual scheduler exhaustion remain separate boundaries.
+The original decode receipt retains actual remaining units across physical
+handoffs. Sizing work stays unsettled until sizing succeeds or logically traps;
+a sizing error drops the current invocation's sizing units while preserving
+preparation and prior traps. LOCAL hashing uses that same logical allowance
+and OTP's block quantum, before the completing tag's decrement. A partial
+final hash can therefore reach decoding without verification, as in pinned OTP.
 
 The channel is thread-local because one synchronous BIF body runs on a
 scheduler thread at a time. Every accounted exit drains it, including error

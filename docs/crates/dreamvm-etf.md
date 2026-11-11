@@ -197,22 +197,33 @@ and stops after the first complete term when trailing bytes are present.
 A token-carrying distribution message builds its payload and label in one
 private destination transaction, then publishes both roles together.
 
-## Accounting qualification
+## Decode accounting
 
-Successful structural and payload receipts have exact pinned-OTP boundary
-controls. Two existing recipe boundaries still need separate qualification.
-A malformed parse returns its error without the current resume's accumulated
-work. Recipe LOCAL hashing follows the latest pending wrapper; an inner
-wrapper replaces its outer hash, and completing it closes the size pass's
-implicit-node permission. The hash still runs after combined recipe parsing,
-while OTP hashes at the end of sizing and rounds its quantum to block
-iterations. If that quantum ends at the final wire term, pinned OTP can enter
-decoding without finishing or verifying the hash. The current recipe still
-verifies it and rejects corruption in this case. Matching that behavior and
-its receipt requires the actual caller allowance, separate sizing and deferred
-decode units, and the completing tag's post-hash decrement. Rounding a private
-physical slice alone cannot establish parity. Other successful admission and
-value boundaries retain their independent qualification.
+The BEAM continuation lends one scalar receipt for its actual caller allowance.
+Sizing retains unsettled units across physical slices, and decode work remains
+deferred until sizing succeeds. A logical trap settles that invocation's work;
+sizing success settles its remaining units before decoding. A sizing error
+preserves preparation and earlier traps but discards the current invocation's
+unsettled sizing units, matching `decoded_size`'s error label. Context-free
+format consumers use the same engine without a trapping caller budget.
+
+LOCAL hashing follows the latest pending wrapper. An inner wrapper replaces
+its outer hash, and completing it closes the size pass's implicit-node
+permission. Its quantum follows pinned OTP's twelve-byte block rounding and
+precedes the completing wire tag's decrement. If a partial hash exhausts the
+actual allowance at the final wire term, OTP enters decoding without finishing
+or verifying it. The selected BEAM decoder preserves that behavior, including
+acceptance of a corrupt final hash in that case. A nonfinal hash retains its
+original state through the logical trap. Postfix parent frames do not change
+whether the wire term is final. Private physical slice sizes do not select hash
+acceptance or replenish the original allowance.
+
+Successful structural receipts, malformed tuple sizing, corrupt LOCAL hashes,
+and logical versus physical hash boundaries have separate regression controls.
+Inline typed metadata readers still accept their bounded wire forms rather
+than all recursive LOCAL-wrapped metadata forms that OTP's context-free
+`dec_term` calls can accept. That existing format limitation remains separate
+from the qualified value and receipt boundaries.
 
 ## Identity and resource rules
 

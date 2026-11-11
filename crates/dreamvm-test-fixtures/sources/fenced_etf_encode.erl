@@ -6,7 +6,7 @@
          iovec_subbinary_identity/1, iovec_partial_identity/1,
          iovec_unaligned/1, iovec_map_identity/2,
          iovec_literal_map_identity/0, suspend_then_resume/1,
-         encode_receive_order/2, encode_updated/4, encode_nested_literal/1, encode_updated_nested_literal/1, encode_roundtrip/2, encode_reductions/2, decode_reductions/2, decode_unaligned_reductions/2, encode_literal_lists/0, export_admission/1, local_wrapper_edges/1]).
+         encode_receive_order/2, encode_updated/4, encode_nested_literal/1, encode_updated_nested_literal/1, encode_roundtrip/2, encode_reductions/2, decode_reductions/2, decode_unaligned_reductions/2, encode_literal_lists/0, export_admission/1, local_wrapper_edges/1, decode_error_reductions/2]).
 
 encode_literal_lists() ->
     {term_to_binary([42, 43]),
@@ -38,6 +38,23 @@ decode_reductions(Bytes, Options) ->
     Term = binary_to_term(Bytes, Options),
     {reductions, After} = process_info(self(), reductions),
     {After - Before, Term}.
+decode_error_reductions(Kind, Size) ->
+    Bytes = case Kind of
+        tuple ->
+            Prefix = binary:copy(<<106>>, Size),
+            <<131, 105, (Size + 1):32, Prefix/binary, 0>>;
+        local ->
+            Value = binary:copy(<<7>>, Size),
+            <<131, 121, Hash:32, Body/binary>> = term_to_binary(Value, [local]),
+            <<131, 121, (Hash bxor 1):32, Body/binary>>
+    end,
+    true = erlang:garbage_collect(),
+    true = erlang:yield(),
+    {reductions, Before} = process_info(self(), reductions),
+    Result = decode_result(Bytes, []),
+    {reductions, After} = process_info(self(), reductions),
+    {After - Before, Result}.
+
 local_wrapper_edges(Size) ->
     Value = {self(), binary:copy(<<7>>, Size)},
     Local = term_to_binary(Value, [local]),

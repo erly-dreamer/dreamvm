@@ -186,11 +186,12 @@ pub use erly_etf::MinorVersion;
 pub use error::EtfError;
 #[doc(hidden)]
 pub use selected_decode::{
-    SelectedEtfDecodeAdmission, SelectedEtfDecodeEffect, SelectedEtfDecodeEffectRequest,
-    SelectedEtfDecodeEffectResolution, SelectedEtfDecodeFailure, SelectedEtfDecodeOptions,
-    SelectedEtfDecodeProgress, SelectedEtfDecodeProtocolFailure, SelectedEtfDecodeSession,
-    SelectedEtfDecodedTerm, SelectedEtfPlanSession, SelectedEtfTermBuildLimits,
-    SelectedEtfTermBuildOp, SelectedEtfTermBuildRecipe, SelectedEtfTermBuildRecipeFailure,
+    SelectedEtfDecodeAdmission, SelectedEtfDecodeBudget, SelectedEtfDecodeEffect,
+    SelectedEtfDecodeEffectRequest, SelectedEtfDecodeEffectResolution, SelectedEtfDecodeFailure,
+    SelectedEtfDecodeOptions, SelectedEtfDecodeProgress, SelectedEtfDecodeProtocolFailure,
+    SelectedEtfDecodeSession, SelectedEtfDecodedTerm, SelectedEtfPlanSession,
+    SelectedEtfTermBuildLimits, SelectedEtfTermBuildOp, SelectedEtfTermBuildRecipe,
+    SelectedEtfTermBuildRecipeFailure,
 };
 pub use selected_encode::{
     SelectedEtfCompression, SelectedEtfEncodeEvent, SelectedEtfEncodeFailure,

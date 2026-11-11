@@ -1147,7 +1147,14 @@ none. Successful windows accumulate that fee once across retry. Structural
 decode and produced inflation bytes retain the lower codec's receipt across
 physical slices. Exact boundary controls cover successful uncompressed
 structures, unaligned copies and compressed framing independently of call
-entry and GC work.
+entry and GC work. One original scalar receipt carries actual caller units
+through alignment copying, inflation, sizing and decode charges. Physical
+handoffs cap that allowance without refilling it. Sizing fees remain unsettled
+until successful sizing or a logical trap, so a sizing error discards only the
+current invocation's fees. The ordinary fallback completion debit occurs at
+result installation rather than source setup. LOCAL hash verification follows
+the lower decoder's actual logical budget, including pinned OTP's unfinished
+final-hash behavior.
 The selected decoder derives its term-count envelope from the first term's
 byte limit. This admits compact graphs beyond 65,536 terms while keeping
 checked allocation and the scalar-byte limit.

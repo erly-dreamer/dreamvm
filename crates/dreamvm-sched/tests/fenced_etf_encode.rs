@@ -37,7 +37,10 @@ fn run_fixture(function: &str, arguments: &[Term]) -> (Term, StorageAccessCounts
         .unwrap();
     let options = if matches!(
         function,
-        "encode_reductions" | "decode_reductions" | "decode_unaligned_reductions"
+        "encode_reductions"
+            | "decode_reductions"
+            | "decode_unaligned_reductions"
+            | "decode_error_reductions"
     ) {
         SpawnOpts {
             min_heap_size: Some(100_000),
@@ -867,4 +870,81 @@ fn local_wrapper_hash_selection_and_following_identity_match_pinned_otp() {
         let (actual, _) = run_fixture("local_wrapper_edges", &[Term::Integer(size)]);
         assert_eq!(actual, expected, "LOCAL payload bytes={size}");
     }
+}
+
+#[test]
+fn failed_sizing_does_not_bill_private_physical_slices() {
+    let cases = [
+        ("tuple", 0),
+        ("tuple", 1000),
+        ("tuple", 100_000),
+        ("local", 0),
+        ("local", 1024),
+        ("local", 65_536),
+    ];
+    let wire_cases = cases
+        .iter()
+        .map(|(kind, size)| format!("{{{kind},{size}}}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().unwrap();
+    otp.require_canonical_beam().unwrap();
+    let fixture = dreamvm_test_fixtures::fixture_path("fenced_etf_encode").with_extension("");
+    let eval = format!(
+        "{{module,fenced_etf_encode}}=code:load_abs(\"{}\"), P=self(), \
+         Rows=[begin Child=spawn_opt(fun()->P!{{self(),fenced_etf_encode:decode_error_reductions(K,N)}} end, \
+         [{{min_heap_size,100000}}]), receive {{Child,Row}}->Row end end || {{K,N}}<-[{wire_cases}]], \
+         ok=file:write_file(\"/dev/stdout\",term_to_binary(Rows)),halt().",
+        fixture.display()
+    );
+    let output = std::process::Command::new("timeout")
+        .env("ERL_CRASH_DUMP", "/dev/null")
+        .arg("20s")
+        .arg(otp.executable("erl").unwrap())
+        .args(["+S", "1:1", "+A", "1", "-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected = erly_etf::decode_with_prefix(&output.stdout).unwrap();
+    let Term::List {
+        elements: expected, ..
+    } = &expected
+    else {
+        panic!("error receipt rows");
+    };
+    let mut actual = Vec::new();
+    for (kind, size) in cases {
+        actual.push(
+            run_fixture(
+                "decode_error_reductions",
+                &[
+                    Term::Atom(erly_symbols::Atom::known(kind)),
+                    Term::Integer(size),
+                ],
+            )
+            .0,
+        );
+    }
+    fn normalized(rows: &[Term]) -> Vec<(i64, Term)> {
+        let mut baseline = None;
+        rows.iter()
+            .map(|row| {
+                let Term::Tuple(fields) = row else {
+                    panic!("error receipt row");
+                };
+                let cost = match fields[0] {
+                    Term::SmallInteger(n) => i64::from(n),
+                    Term::Integer(n) => i64::from(n),
+                    _ => panic!("error receipt cost"),
+                };
+                (cost - *baseline.get_or_insert(cost), fields[1].clone())
+            })
+            .collect()
+    }
+    assert_eq!(normalized(&actual), normalized(expected));
 }

@@ -609,3 +609,32 @@ Two table layout defects exist in `optLevelSCTP`:
 
 DREAM maps these options faithfully to match OTP 29.0.5 observable behavior: `rtoinfo` is refused as an invalid socket option matching OTP's collision behavior, and `peer_addr_params` is deduplicated and marked unsupported in modern socket option capabilities.
 
+
+### Final LOCAL hash can be abandoned at a sizing trap
+
+- **Project / module:** `erlang/otp`, `erts/emulator/beam/external.c`
+- **Found while:** qualifying selected ETF decoding and actual caller budgets.
+- **Status:** noted, not yet reported
+- **Reference release:** OTP 29.0.5
+
+`decoded_size` sets its local reduction counter to zero when
+`erts_block_hash` returns partial progress. Its common post-tag decrement then
+crosses zero, but saves the pending hash only when wire terms remain. At the
+final wire term it selects `B2TDecodeInit` instead. The next trapped invocation
+starts decoding and never resumes or verifies that hash. The threshold depends
+on actual caller reductions and twelve-byte block rounding, not a fixed input
+size. A nested LOCAL wrapper also replaces the earlier pending hash.
+
+In a fresh pinned VM, encode `{self(), binary:copy(<<7>>, 1048576)}` with
+`term_to_binary(Value, [local])`, flip one bit of its four-byte LOCAL hash,
+and decode the result. The existing real-BEAM fixture's
+`local_wrapper_edges/1` reproduces acceptance of the original value at that
+size, while its small corrupt inputs raise `badarg`. The test
+`local_wrapper_hash_selection_and_following_identity_match_pinned_otp` checks
+both engines with each VM's own seed. DREAM preserves the pinned behavior;
+LOCAL bytes do not establish a hostile-input security boundary.
+
+The source authority is `decoded_size`'s LOCAL completion and trap branches,
+`binary_to_term_trap`'s DecodeInit transition, and `erts_block_hash` in
+`erl_term_hashing.c`. Any upstream change needs a deliberate pinned-version
+update and renewed behavioral qualification.

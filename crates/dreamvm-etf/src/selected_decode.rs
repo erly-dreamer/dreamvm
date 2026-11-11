@@ -311,6 +311,88 @@ mod direct_tag {
     pub const ATOM_INTERNAL_REF3: u8 = 75;
 }
 
+/// Scalar allowance for one actual binary_to_term invocation.
+/// Physical continuation slices never replenish this receipt.
+#[doc(hidden)]
+pub struct SelectedEtfDecodeBudget {
+    remaining: Option<usize>,
+    refill: bool,
+    pending_sizing: usize,
+}
+
+impl SelectedEtfDecodeBudget {
+    /// Begin with actual caller units after any unsettled entry fraction.
+    #[must_use]
+    pub fn new(units: usize) -> Self {
+        Self {
+            remaining: Some(units),
+            refill: false,
+            pending_sizing: 0,
+        }
+    }
+
+    fn unbounded() -> Self {
+        Self {
+            remaining: None,
+            refill: false,
+            pending_sizing: 0,
+        }
+    }
+
+    /// Rejoin actual fcalls. Only an explicit logical trap opens a new quota.
+    pub fn rejoin(&mut self, units: usize) {
+        if self.refill {
+            self.remaining = Some(units);
+            self.refill = false;
+        } else if let Some(remaining) = &mut self.remaining {
+            *remaining = (*remaining).min(units.saturating_sub(self.pending_sizing));
+        }
+    }
+
+    /// Whether the caller must surrender its logical invocation.
+    #[must_use]
+    pub fn needs_refill(&self) -> bool {
+        self.refill
+    }
+
+    /// Whether all units in the current invocation have been spent.
+    #[must_use]
+    pub fn is_spent(&self) -> bool {
+        self.available() == 0
+    }
+
+    fn available(&self) -> usize {
+        self.remaining.unwrap_or(usize::MAX)
+    }
+
+    /// Debit completed work, capped by the invocation's original allowance.
+    pub fn consume(&mut self, units: usize) -> usize {
+        let charged = units.min(self.available());
+        if let Some(remaining) = &mut self.remaining {
+            *remaining -= charged;
+        }
+        charged
+    }
+
+    fn bill_sizing(&mut self, charged: usize) -> usize {
+        if self.remaining.is_none() {
+            charged
+        } else {
+            self.pending_sizing += charged;
+            0
+        }
+    }
+
+    fn settle_sizing(&mut self) -> usize {
+        std::mem::take(&mut self.pending_sizing)
+    }
+
+    /// Request the existing caller's budget-exhaustion boundary.
+    pub fn request_refill(&mut self) {
+        self.refill = true;
+    }
+}
+
 enum DirectDecodeFrame {
     Tuple {
         remaining: usize,
@@ -376,6 +458,7 @@ struct DirectLocalHash {
     at: usize,
     end: usize,
     hash: crate::SelectedBlockHash,
+    quantum: Option<usize>,
 }
 
 enum DirectDecodePhase {
@@ -438,6 +521,11 @@ struct DirectRecipeDecoder {
     effects: std::collections::VecDeque<PendingSelectedEtfDecodeEffect>,
     semantic_work: usize,
     scalar_bytes: usize,
+    wire_pending: usize,
+    size_debt: usize,
+    owed_size_tag: bool,
+    size_tag_entered: bool,
+    decode_debt: usize,
 }
 
 impl DirectRecipeDecoder {
@@ -466,6 +554,11 @@ impl DirectRecipeDecoder {
             effects: std::collections::VecDeque::new(),
             semantic_work: 0,
             scalar_bytes: 0,
+            wire_pending: 1,
+            size_debt: 0,
+            owed_size_tag: false,
+            size_tag_entered: false,
+            decode_debt: 0,
         }
     }
 
@@ -1044,22 +1137,55 @@ impl DirectRecipeDecoder {
         &mut self,
         mut local: DirectLocalHash,
         budget: usize,
-    ) -> Result<(DirectDecodePhase, usize), SelectedEtfDecodeFailure> {
-        let take = local.end.saturating_sub(local.at).min(budget);
+        receipt: &mut SelectedEtfDecodeBudget,
+    ) -> Result<(DirectDecodePhase, usize, usize), (SelectedEtfDecodeFailure, usize)> {
+        // erts_block_hash checks its quantum after a twelve-byte block. Keep
+        // that logical quantum across physical slices, including its rounded
+        // overshoot. decoded_size decrements the completing tag afterwards.
+        let remaining = local.end - local.at;
+        let quantum = *local.quantum.get_or_insert_with(|| {
+            if receipt.remaining.is_none() {
+                remaining
+            } else {
+                (receipt.available() / 12)
+                    .saturating_add(1)
+                    .saturating_mul(12)
+                    .min(remaining)
+            }
+        });
+        let take = remaining.min(quantum).min(budget);
         local.hash.push(&self.bytes[local.at..local.at + take]);
         local.at += take;
+        local.quantum = Some(quantum - take);
+        let charged = receipt.consume(take);
         if local.at < local.end {
-            return Ok((DirectDecodePhase::LocalHash(local), take));
+            if quantum == take {
+                local.quantum = None;
+                receipt.request_refill();
+                if self.wire_pending == 0 {
+                    // Pinned decoded_size advances to DecodeInit rather than
+                    // saving a partial final hash. That hash is never verified.
+                    self.local_hash_pending = false;
+                    self.owed_size_tag = false;
+                    return Ok((DirectDecodePhase::Unwind, take, charged));
+                }
+            }
+            return Ok((DirectDecodePhase::LocalHash(local), take, charged));
         }
         if local.hash.finish() != Some(local.expected) {
-            return Err(SelectedEtfDecodeFailure::Badarg(
-                EtfError::LocalExtHashMismatch,
+            return Err((
+                SelectedEtfDecodeFailure::Badarg(EtfError::LocalExtHashMismatch),
+                charged,
             ));
         }
-        // Size-pass NIL node permission ends with the pending hash, even
-        // though dec_term's later INTERNAL_NC flag stays set across siblings.
         self.local_hash_pending = false;
-        Ok((DirectDecodePhase::Unwind, take))
+        if receipt.available() == 0 {
+            // The common post-hash decrement can cross zero. BUMP_ALL_REDS
+            // settles the actual quota, without carrying overshoot forward.
+            self.owed_size_tag = false;
+            receipt.request_refill();
+        }
+        Ok((DirectDecodePhase::Unwind, take, charged))
     }
 
     fn advance_scalar(
@@ -1163,6 +1289,7 @@ impl DirectRecipeDecoder {
             } if generation == self.local_generation => {
                 return Ok(Some(DirectDecodePhase::LocalHash(DirectLocalHash {
                     expected: expected_hash,
+                    quantum: None,
                     at: body_start,
                     end: self.input.pos,
                     hash: crate::SelectedBlockHash::new(
@@ -1198,145 +1325,267 @@ impl DirectRecipeDecoder {
         Ok(None)
     }
 
-    fn resume(&mut self, budget: usize) -> Result<DirectRecipeProgress, SelectedEtfDecodeFailure> {
-        // Physical reads, scalar copies and continuation advances bound this
-        // slice. Logical OTP work is separate: tags cost one unit in each
-        // pass; only the structures that initialize charged links add them.
-        // Inline identity/fun metadata has size-pass work but no second tag
-        // traversal. See pinned external.c decoded_size and dec_term.
-        let mut work_charged = 0usize;
+    fn resume(
+        &mut self,
+        budget: usize,
+        receipt: &mut SelectedEtfDecodeBudget,
+    ) -> Result<DirectRecipeProgress, (SelectedEtfDecodeFailure, usize)> {
+        let mut physical = 0usize;
         let mut billed = 0usize;
-        while work_charged < budget {
-            let phase = std::mem::replace(&mut self.phase, DirectDecodePhase::Complete);
-            match phase {
-                DirectDecodePhase::Read { depth } => {
-                    let tag = self.bytes.get(self.input.pos).copied();
-                    if self.bytes.get(self.input.pos) == Some(&direct_tag::RECORD) {
-                        self.phase = self.begin_record_header(depth)?;
-                    } else if let Some(scalar) = self.begin_scalar()? {
-                        self.phase = DirectDecodePhase::Scalar(scalar);
-                    } else {
-                        match self.read_step()? {
-                            DirectDecodeStep::Child(frame) => {
-                                let child_depth = depth.saturating_add(1);
-                                if child_depth > self.decode_limits.max_depth {
-                                    return Err(SelectedEtfDecodeFailure::Badarg(
-                                        EtfError::DepthLimitExceeded {
-                                            depth: child_depth,
-                                            max: self.decode_limits.max_depth,
-                                        },
-                                    ));
+        let result = (|| -> Result<(), SelectedEtfDecodeFailure> {
+            while physical < budget && !receipt.needs_refill() {
+                // Inline metadata precedes its final tag. Hold that final debit
+                // until all postfix work and a possible LOCAL hash have finished.
+                if self.size_debt != 0 {
+                    let take = self
+                        .size_debt
+                        .min(budget - physical)
+                        .min(receipt.available());
+                    self.size_debt -= take;
+                    let charged = receipt.consume(take);
+                    billed += receipt.bill_sizing(charged);
+                    physical += take;
+                    if self.size_debt != 0 || receipt.available() == 0 {
+                        if receipt.available() == 0 {
+                            receipt.request_refill();
+                        }
+                        continue;
+                    }
+                }
+                if physical == budget {
+                    break;
+                }
+                if self.owed_size_tag && !self.size_tag_entered {
+                    if receipt.available() == 0 {
+                        receipt.request_refill();
+                        break;
+                    }
+                    self.size_tag_entered = true;
+                }
+                let next_tag = matches!(self.phase, DirectDecodePhase::Read { .. })
+                    || matches!(&self.phase, DirectDecodePhase::RecordHeader { count, field_names, .. }
+                    if field_names.len() < *count);
+                let complete = matches!(self.phase, DirectDecodePhase::Complete);
+                if self.owed_size_tag && (next_tag || complete) {
+                    let charged = receipt.consume(1);
+                    billed += receipt.bill_sizing(charged);
+                    self.owed_size_tag = false;
+                    physical += 1;
+                    if receipt.available() == 0 && !complete {
+                        receipt.request_refill();
+                        break;
+                    }
+                    if physical == budget {
+                        break;
+                    }
+                }
+                if complete {
+                    billed += receipt.settle_sizing();
+                    let take = self
+                        .decode_debt
+                        .min(budget - physical)
+                        .min(receipt.available());
+                    self.decode_debt -= take;
+                    billed += receipt.consume(take);
+                    physical += take;
+                    if self.decode_debt == 0 {
+                        break;
+                    }
+                    if receipt.available() == 0 {
+                        receipt.request_refill();
+                    }
+                    continue;
+                }
+                if next_tag && receipt.available() == 0 {
+                    receipt.request_refill();
+                    break;
+                }
+                let phase = std::mem::replace(&mut self.phase, DirectDecodePhase::Complete);
+                match phase {
+                    DirectDecodePhase::Read { depth } => {
+                        let tag = self.bytes.get(self.input.pos).copied();
+                        if self.bytes.get(self.input.pos) == Some(&direct_tag::RECORD) {
+                            self.phase = self.begin_record_header(depth)?;
+                        } else if let Some(scalar) = self.begin_scalar()? {
+                            self.phase = DirectDecodePhase::Scalar(scalar);
+                        } else {
+                            match self.read_step()? {
+                                DirectDecodeStep::Child(frame) => {
+                                    let child_depth = depth.saturating_add(1);
+                                    if child_depth > self.decode_limits.max_depth {
+                                        return Err(SelectedEtfDecodeFailure::Badarg(
+                                            EtfError::DepthLimitExceeded {
+                                                depth: child_depth,
+                                                max: self.decode_limits.max_depth,
+                                            },
+                                        ));
+                                    }
+                                    self.frames
+                                        .try_reserve(1)
+                                        .map_err(|_| SelectedEtfDecodeFailure::Capacity)?;
+                                    self.frames.push((frame, child_depth));
+                                    self.phase = DirectDecodePhase::Read { depth: child_depth };
                                 }
-                                self.frames
-                                    .try_reserve(1)
-                                    .map_err(|_| SelectedEtfDecodeFailure::Capacity)?;
-                                self.frames.push((frame, child_depth));
-                                self.phase = DirectDecodePhase::Read { depth: child_depth };
-                            }
-                            DirectDecodeStep::Complete => {
-                                self.phase = DirectDecodePhase::Unwind;
+                                DirectDecodeStep::Complete => {
+                                    self.phase = DirectDecodePhase::Unwind;
+                                }
                             }
                         }
+                        let children = match &self.phase {
+                            DirectDecodePhase::Read { .. } => match self.frames.last() {
+                                Some((
+                                    DirectDecodeFrame::Tuple { remaining, .. }
+                                    | DirectDecodeFrame::List { remaining, .. }
+                                    | DirectDecodeFrame::Map { remaining, .. }
+                                    | DirectDecodeFrame::NewFun { remaining, .. },
+                                    _,
+                                )) => *remaining,
+                                Some((DirectDecodeFrame::Local { .. }, _)) => 1,
+                                _ => unreachable!("read phase follows a child frame"),
+                            },
+                            DirectDecodePhase::RecordHeader { count, .. } => *count,
+                            _ => 0,
+                        };
+                        self.wire_pending = self
+                            .wire_pending
+                            .checked_sub(1)
+                            .and_then(|pending| pending.checked_add(children))
+                            .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
+                        let size_units = match tag {
+                            Some(
+                                direct_tag::PID
+                                | direct_tag::NEW_PID
+                                | direct_tag::PORT
+                                | direct_tag::NEW_PORT
+                                | direct_tag::V4_PORT
+                                | direct_tag::REFERENCE
+                                | direct_tag::NEW_REFERENCE
+                                | direct_tag::NEWER_REFERENCE,
+                            ) => 2,
+                            Some(direct_tag::EXPORT) => 4,
+                            Some(direct_tag::NEW_FUN) => 6,
+                            Some(direct_tag::RECORD) => 3,
+                            _ => 1,
+                        };
+                        self.size_debt = size_units - 1;
+                        self.owed_size_tag = true;
+                        self.size_tag_entered = false;
+                        self.decode_debt = self
+                            .decode_debt
+                            .checked_add(usize::from(tag != Some(direct_tag::LOCAL)))
+                            .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
+                        physical += 1;
                     }
-                    work_charged += 1;
-                    billed += match tag {
-                        Some(direct_tag::LOCAL) => 1,
-                        Some(
-                            direct_tag::PID
-                            | direct_tag::NEW_PID
-                            | direct_tag::PORT
-                            | direct_tag::NEW_PORT
-                            | direct_tag::V4_PORT
-                            | direct_tag::REFERENCE
-                            | direct_tag::NEW_REFERENCE
-                            | direct_tag::NEWER_REFERENCE,
-                        ) => 3,
-                        Some(direct_tag::EXPORT) => 5,
-                        Some(direct_tag::NEW_FUN) => 7,
-                        Some(direct_tag::RECORD) => 4,
-                        _ => 2,
-                    };
-                }
-                DirectDecodePhase::RecordHeader {
-                    depth,
-                    count,
-                    module,
-                    name,
-                    is_exported,
-                    field_names,
-                } => {
-                    let reads_name = field_names.len() < count;
-                    self.phase = self.advance_record_header(
+                    DirectDecodePhase::RecordHeader {
                         depth,
                         count,
                         module,
                         name,
                         is_exported,
                         field_names,
-                    )?;
-                    work_charged += 1;
-                    billed += usize::from(reads_name);
-                }
-                DirectDecodePhase::LocalHash(hash) => {
-                    let (phase, charged) = self.advance_local_hash(hash, budget - work_charged)?;
-                    self.phase = phase;
-                    work_charged += charged;
-                    billed += charged;
-                }
-                DirectDecodePhase::Scalar(scalar) => {
-                    let rate = match &scalar {
-                        DirectScalar::BigInt { .. } => 0,
-                        DirectScalar::Binary { .. } => 8,
-                        DirectScalar::String { .. } => 1,
-                    };
-                    let previous_bytes = match &scalar {
-                        DirectScalar::Binary { bytes, .. } => bytes.len(),
-                        _ => 0,
-                    };
-                    let (pending, charged) = self.advance_scalar(scalar, budget - work_charged)?;
-                    work_charged += charged;
-                    billed += if rate == 8 {
-                        (previous_bytes + charged) / 8 - previous_bytes / 8
-                    } else {
-                        charged.checked_div(rate).unwrap_or(0)
-                    };
-                    let remains_pending = pending.is_some();
-                    self.phase = match pending {
-                        Some(scalar) => DirectDecodePhase::Scalar(scalar),
-                        None => DirectDecodePhase::Unwind,
-                    };
-                    if charged == 0 && remains_pending {
-                        break;
+                    } => {
+                        let reads_name = field_names.len() < count;
+                        self.phase = self.advance_record_header(
+                            depth,
+                            count,
+                            module,
+                            name,
+                            is_exported,
+                            field_names,
+                        )?;
+                        if reads_name {
+                            self.owed_size_tag = true;
+                            self.size_tag_entered = false;
+                        }
+                        physical += 1;
                     }
-                }
-                DirectDecodePhase::Unwind => {
-                    let link_work = match self.frames.last() {
-                        Some((DirectDecodeFrame::Tuple { .. }, _)) => 1,
-                        Some((DirectDecodeFrame::List { remaining, .. }, _)) if *remaining > 2 => 1,
-                        _ => 0,
-                    };
-                    self.phase = self.unwind_one()?.unwrap_or(DirectDecodePhase::Unwind);
-                    work_charged += 1;
-                    billed += link_work;
-                }
-                DirectDecodePhase::Complete => {
-                    self.phase = DirectDecodePhase::Complete;
-                    return Ok(DirectRecipeProgress::Complete {
-                        work_charged: billed,
-                    });
+                    DirectDecodePhase::LocalHash(hash) => {
+                        match self.advance_local_hash(hash, budget - physical, receipt) {
+                            Ok((phase, advanced, charged)) => {
+                                self.phase = phase;
+                                physical += advanced;
+                                billed += receipt.bill_sizing(charged);
+                            }
+                            Err((error, charged)) => {
+                                billed += receipt.bill_sizing(charged);
+                                return Err(error);
+                            }
+                        }
+                    }
+                    DirectDecodePhase::Scalar(scalar) => {
+                        let rate = match &scalar {
+                            DirectScalar::BigInt { .. } => 0,
+                            DirectScalar::Binary { .. } => 8,
+                            DirectScalar::String { .. } => 1,
+                        };
+                        let previous_bytes = match &scalar {
+                            DirectScalar::Binary { bytes, .. } => bytes.len(),
+                            _ => 0,
+                        };
+                        let (pending, charged) = self.advance_scalar(scalar, budget - physical)?;
+                        physical += charged;
+                        let debt = if rate == 8 {
+                            (previous_bytes + charged) / 8 - previous_bytes / 8
+                        } else {
+                            charged.checked_div(rate).unwrap_or(0)
+                        };
+                        self.decode_debt = self
+                            .decode_debt
+                            .checked_add(debt)
+                            .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
+                        let remains_pending = pending.is_some();
+                        self.phase = match pending {
+                            Some(scalar) => DirectDecodePhase::Scalar(scalar),
+                            None => DirectDecodePhase::Unwind,
+                        };
+                        if charged == 0 && remains_pending {
+                            break;
+                        }
+                    }
+                    DirectDecodePhase::Unwind => {
+                        let link_work = match self.frames.last() {
+                            Some((DirectDecodeFrame::Tuple { .. }, _)) => 1,
+                            Some((DirectDecodeFrame::List { remaining, .. }, _))
+                                if *remaining > 2 =>
+                            {
+                                1
+                            }
+                            _ => 0,
+                        };
+                        self.phase = self.unwind_one()?.unwrap_or(DirectDecodePhase::Unwind);
+                        physical += 1;
+                        self.decode_debt = self
+                            .decode_debt
+                            .checked_add(link_work)
+                            .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
+                    }
+                    DirectDecodePhase::Complete => unreachable!("completion handled above"),
                 }
             }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            // decoded_size's error label does not publish its local reds.
+            // Earlier logical invocations and preparation remain charged.
+            receipt.pending_sizing = 0;
+            return Err((error, billed));
         }
-        let progress = if matches!(self.phase, DirectDecodePhase::Complete) {
-            DirectRecipeProgress::Complete {
+        if receipt.needs_refill() {
+            billed += receipt.settle_sizing();
+        }
+        if matches!(self.phase, DirectDecodePhase::Complete)
+            && !self.owed_size_tag
+            && self.size_debt == 0
+            && self.decode_debt == 0
+        {
+            Ok(DirectRecipeProgress::Complete {
                 work_charged: billed,
-            }
+            })
         } else {
-            DirectRecipeProgress::Pending {
+            Ok(DirectRecipeProgress::Pending {
                 work_charged: billed,
-            }
-        };
-        Ok(progress)
+            })
+        }
     }
 
     fn into_parts(
@@ -2415,7 +2664,17 @@ impl SelectedEtfDecodeSession {
 
     /// Advance at most `byte_budget` raw preparation bytes or one effect edge.
     #[must_use]
-    pub fn resume(mut self, byte_budget: usize) -> SelectedEtfDecodeProgress {
+    pub fn resume(self, byte_budget: usize) -> SelectedEtfDecodeProgress {
+        self.resume_with_budget(byte_budget, &mut SelectedEtfDecodeBudget::unbounded())
+    }
+
+    /// Advance the same session under the original BEAM caller allowance.
+    #[must_use]
+    pub fn resume_with_budget(
+        mut self,
+        byte_budget: usize,
+        receipt: &mut SelectedEtfDecodeBudget,
+    ) -> SelectedEtfDecodeProgress {
         if byte_budget == 0 {
             return SelectedEtfDecodeProgress::Pending {
                 session: self,
@@ -2429,14 +2688,18 @@ impl SelectedEtfDecodeSession {
                 declared,
                 inflater,
                 inflated,
-            } => self.resume_inflate(declared, inflater, inflated, byte_budget),
+            } => self.resume_inflate(declared, inflater, inflated, byte_budget, receipt),
             SelectedEtfDecodeState::Decode {
                 decoder,
                 compressed_used,
                 require_full_width,
-            } => {
-                self.resume_direct_decode(decoder, compressed_used, require_full_width, byte_budget)
-            }
+            } => self.resume_direct_decode(
+                decoder,
+                compressed_used,
+                require_full_width,
+                byte_budget,
+                receipt,
+            ),
             state @ SelectedEtfDecodeState::Effects { .. } => {
                 self.state = state;
                 self.resume_effect_or_ready(0)
@@ -2524,7 +2787,21 @@ impl SelectedEtfDecodeSession {
         mut inflater: flate2::Decompress,
         mut inflated: Vec<u8>,
         byte_budget: usize,
+        receipt: &mut SelectedEtfDecodeBudget,
     ) -> SelectedEtfDecodeProgress {
+        if receipt.available() == 0 {
+            receipt.request_refill();
+            self.state = SelectedEtfDecodeState::Inflate {
+                declared,
+                inflater,
+                inflated,
+            };
+            return SelectedEtfDecodeProgress::Pending {
+                session: self,
+                work_charged: 0,
+            };
+        }
+        let byte_budget = byte_budget.min(receipt.available());
         let input_at = match usize::try_from(inflater.total_in())
             .ok()
             .and_then(|consumed| consumed.checked_add(6))
@@ -2570,7 +2847,10 @@ impl SelectedEtfDecodeSession {
         inflated.truncate(old_len + produced.min(output_capacity));
         // B2TUncompressChunk debits produced output. Zlib framing can
         // consume an entire physical input slice without codec work.
-        let work_charged = produced;
+        let work_charged = receipt.consume(produced);
+        if receipt.available() == 0 {
+            receipt.request_refill();
+        }
         if inflated.len() > declared {
             return SelectedEtfDecodeProgress::Failed {
                 error: SelectedEtfDecodeFailure::Badarg(EtfError::Decode(
@@ -2662,13 +2942,14 @@ impl SelectedEtfDecodeSession {
         compressed_used: Option<usize>,
         require_full_width: Option<usize>,
         byte_budget: usize,
+        receipt: &mut SelectedEtfDecodeBudget,
     ) -> SelectedEtfDecodeProgress {
-        let progress = match decoder.resume(byte_budget) {
+        let progress = match decoder.resume(byte_budget, receipt) {
             Ok(progress) => progress,
-            Err(error) => {
+            Err((error, work_charged)) => {
                 return SelectedEtfDecodeProgress::Failed {
                     error,
-                    work_charged: 0,
+                    work_charged,
                 };
             }
         };
@@ -3407,6 +3688,141 @@ mod tests {
             "sixteen bytes cost two units"
         );
         assert_eq!(total(&string), term + 100, "a unit per character");
+    }
+
+    #[test]
+    fn local_hash_uses_original_logical_quota_across_physical_slices() {
+        let domain = VmIdentityDomain::new();
+        let mut body = vec![direct_tag::BINARY, 0, 0, 0, 20];
+        body.extend_from_slice(&[7; 20]);
+        let mut hash = crate::SelectedBlockHash::new(domain.local_ext_seed(), body.len());
+        hash.push(&body);
+        let corrupt = hash.finish().unwrap() ^ 1;
+        let mut local = vec![direct_tag::LOCAL];
+        local.extend_from_slice(&corrupt.to_be_bytes());
+        local.extend_from_slice(&body);
+
+        // The twenty-five-byte hash exceeds the rounded target of twenty-four
+        // when twelve sizing units remain. A final wire child abandons it,
+        // even while its enclosing tuple still has a postfix frame to finish.
+        let cases = [
+            (local.clone(), 13, true),
+            (local.clone(), 25, false),
+            (
+                [vec![direct_tag::SMALL_TUPLE, 1], local.clone()].concat(),
+                14,
+                true,
+            ),
+            (
+                [
+                    vec![direct_tag::SMALL_TUPLE, 2],
+                    local,
+                    vec![direct_tag::NIL],
+                ]
+                .concat(),
+                14,
+                false,
+            ),
+        ];
+        for (bytes, initial, accepted) in cases {
+            let mut observations = Vec::new();
+            for physical in [1, 7, 1000] {
+                let mut decoder = DirectRecipeDecoder::new(
+                    DecodeInput::Copied(bytes.clone().into_boxed_slice()),
+                    0,
+                    domain.clone(),
+                    false,
+                    limits(),
+                    DecodeLimits::default(),
+                    bytes.len(),
+                );
+                let mut receipt = SelectedEtfDecodeBudget::new(initial);
+                let mut total = 0;
+                let mut traps = 0;
+                let mut complete = false;
+                for _ in 0..1000 {
+                    match decoder.resume(physical, &mut receipt) {
+                        Ok(DirectRecipeProgress::Complete { work_charged }) => {
+                            total += work_charged;
+                            complete = true;
+                            break;
+                        }
+                        Ok(DirectRecipeProgress::Pending { work_charged }) => total += work_charged,
+                        Err((
+                            SelectedEtfDecodeFailure::Badarg(EtfError::LocalExtHashMismatch),
+                            charged,
+                        )) => {
+                            total += charged;
+                            break;
+                        }
+                        Err((error, _)) => panic!("unexpected decode failure: {error:?}"),
+                    }
+                    if receipt.needs_refill() {
+                        traps += 1;
+                        receipt.rejoin(100);
+                    }
+                }
+                assert_eq!(complete, accepted, "initial={initial}, physical={physical}");
+                observations.push((total, traps));
+            }
+            assert!(
+                observations.windows(2).all(|pair| pair[0] == pair[1]),
+                "{observations:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sizing_error_discards_only_its_unsettled_logical_invocation() {
+        let mut bytes = vec![direct_tag::SMALL_TUPLE, 21];
+        bytes.extend_from_slice(&[direct_tag::NIL; 20]);
+        bytes.push(0);
+        for physical in [1, 7, 1000] {
+            let mut decoder = DirectRecipeDecoder::new(
+                DecodeInput::Copied(bytes.clone().into_boxed_slice()),
+                0,
+                VmIdentityDomain::new(),
+                false,
+                limits(),
+                DecodeLimits::default(),
+                bytes.len(),
+            );
+            let mut receipt = SelectedEtfDecodeBudget::new(13);
+            let mut total = 0;
+            let mut failed = false;
+            for _ in 0..1000 {
+                match decoder.resume(physical, &mut receipt) {
+                    Ok(DirectRecipeProgress::Pending { work_charged }) => total += work_charged,
+                    Err((SelectedEtfDecodeFailure::Badarg(_), charged)) => {
+                        total += charged;
+                        failed = true;
+                        break;
+                    }
+                    _ => panic!("malformed tuple must fail"),
+                }
+                if receipt.needs_refill() {
+                    receipt.rejoin(100);
+                }
+            }
+            assert!(failed);
+            assert_eq!(total, 13, "physical={physical}");
+        }
+    }
+
+    #[test]
+    fn decode_budget_replenishes_only_after_explicit_logical_trap() {
+        let mut receipt = SelectedEtfDecodeBudget::new(130);
+        assert_eq!(receipt.consume(129), 129);
+        receipt.rejoin(4000 * 128);
+        assert_eq!(receipt.available(), 1);
+        assert_eq!(receipt.consume(100), 1);
+        receipt.rejoin(4000 * 128);
+        assert!(receipt.is_spent());
+        receipt.request_refill();
+        receipt.rejoin(7 * 128);
+        assert_eq!(receipt.available(), 7 * 128);
+        receipt.rejoin(3 * 128 - 9);
+        assert_eq!(receipt.available(), 3 * 128 - 9);
     }
 
     #[test]
