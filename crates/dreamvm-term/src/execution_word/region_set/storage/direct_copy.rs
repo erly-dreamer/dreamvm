@@ -86,7 +86,7 @@ enum PreparedResidentGraphCopy<'a> {
     },
     Unchanged {
         destination: &'a mut RegionSetOwner,
-        outputs: Box<[ExecutionWord]>,
+        outputs: RegionSetTermBuildOutputs,
     },
 }
 
@@ -938,7 +938,7 @@ fn finish_message_array<T: Copy>(
 fn unchanged_message_outputs(
     plan: &PreparedGraphTermBuild,
     existing_roots: &[ExecutionWord],
-) -> Result<Box<[ExecutionWord]>, RegionSetTermBuildRejection> {
+) -> Result<RegionSetTermBuildOutputs, RegionSetTermBuildRejection> {
     let invalid = || RegionSetTermBuildRejection::InvalidBuiltTerm;
     if !plan.nodes.is_empty() {
         return Err(invalid());
@@ -948,7 +948,7 @@ fn unchanged_message_outputs(
         .as_ref()
         .map(|outputs| outputs.values.as_ref())
         .unwrap_or(core::slice::from_ref(&plan.root));
-    let mut outputs = Vec::new();
+    let mut outputs = RegionSetTermBuildOutputs::new();
     outputs
         .try_reserve_exact(selected.len())
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -964,10 +964,7 @@ fn unchanged_message_outputs(
         };
         outputs.push(word);
     }
-    if outputs.len() != outputs.capacity() {
-        return Err(RegionSetTermBuildRejection::Allocation);
-    }
-    finish_exact_box(outputs, selected.len()).map_err(|_| RegionSetTermBuildRejection::Allocation)
+    Ok(outputs)
 }
 
 // Expand a message graph into the destination plan in one walk. Each reachable
@@ -1582,15 +1579,12 @@ impl RegionSetOwner {
             return Ok(CursorMessageAttempt::Unsupported(callback_state));
         }
         let mut outputs = {
-            let mut words = Vec::new();
+            let mut words = RegionSetTermBuildOutputs::new();
             words
                 .try_reserve_exact(roots.len())
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
             words.resize(roots.len(), ExecutionWord::nil());
-            Some(
-                finish_exact_box(words, roots.len())
-                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
-            )
+            Some(words)
         };
         let mut fees = if roots.len() > 1 {
             let mut fees = Vec::new();
@@ -1957,12 +1951,7 @@ impl RegionSetOwner {
                 }),
         };
         let mut outputs = if matches!(purpose, ResidentGraphCopyPurpose::Ordinary) {
-            let mut words = Vec::new();
-            words
-                .try_reserve_exact(1)
-                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-            words.push(ExecutionWord::nil());
-            Some(finish_exact_box(words, 1).map_err(|_| RegionSetTermBuildRejection::Allocation)?)
+            Some(RegionSetTermBuildOutputs::from_buf([ExecutionWord::nil()]))
         } else {
             None
         };
@@ -2471,7 +2460,7 @@ impl RegionSetOwner {
                 stage: PreparedTermBuildTailStage,
                 copy_words: Option<Box<[usize]>>,
             },
-            Unchanged(Box<[ExecutionWord]>),
+            Unchanged(RegionSetTermBuildOutputs),
         }
 
         let prepared = {

@@ -1334,7 +1334,7 @@ impl ProcessTermScope<'_> {
             .try_install_resident_get_map_elements_selection(lease, selection)
             .map(|result| {
                 result.map(|words| ProcessBuiltTermCohort {
-                    words,
+                    words: dreamvm_term::RegionSetTermBuildOutputs::from_vec(words.into_vec()),
                     literal_area_admissions: None,
                     _thread_bound: core::marker::PhantomData,
                 })
@@ -1409,7 +1409,9 @@ impl ProcessTermScope<'_> {
         }
         self.policy.settle_region_set_install_report(&commit.report);
         Ok(ProcessBuiltTermCohort {
-            words: commit.exported_roots,
+            words: dreamvm_term::RegionSetTermBuildOutputs::from_vec(
+                commit.exported_roots.into_vec(),
+            ),
             literal_area_admissions: None,
             _thread_bound: core::marker::PhantomData,
         })

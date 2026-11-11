@@ -194,17 +194,39 @@ impl YoungCursor<'_> {
         self.copy_cursor_value(CopyValue::Root(root))
     }
 
+    #[inline]
     fn copy_cursor_value(
         &mut self,
-        mut value: CopyValue<'_>,
+        value: CopyValue<'_>,
     ) -> Result<ExecutionWord, YoungAllocError> {
-        // Every placeholder and private link belongs to this logical build.
-        // Caught errors cannot make its partially filled output committable.
+        // A rejected child keeps the original logical build uncommittable.
         self.incomplete = self
             .incomplete
             .checked_add(1)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        match self.begin_persistent_copy(value)? {
+            CopyStep::Value(word) => {
+                self.incomplete -= 1;
+                Ok(word)
+            }
+            CopyStep::Frame(frame) => self.copy_cursor_frame(frame),
+        }
+    }
+
+    // Keep the traversal bank out of leaf-only copying without changing its
+    // inline capacity or the shared compound writer.
+    #[inline(never)]
+    fn copy_cursor_frame(
+        &mut self,
+        frame: CopyFrame<'_>,
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        let Some(mut value) = frame.child(self)? else {
+            let word = self.finish_persistent_frame(frame)?;
+            self.incomplete -= 1;
+            return Ok(word);
+        };
         let mut frames = SmallVec::<[CopyFrame<'_>; 16]>::new();
+        frames.push(frame);
         loop {
             let mut word = match self.begin_persistent_copy(value)? {
                 CopyStep::Value(word) => word,

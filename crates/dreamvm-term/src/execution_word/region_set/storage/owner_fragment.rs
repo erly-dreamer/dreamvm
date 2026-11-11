@@ -2665,9 +2665,11 @@ impl RegionSetOwner {
             }
         };
         let cohort_outputs = match &mut output_plan {
-            MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } => {
-                plan.cohort_outputs.take().and_then(|outputs| outputs.words)
-            }
+            MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } => plan
+                .cohort_outputs
+                .take()
+                .and_then(|outputs| outputs.words)
+                .map(|words| RegionSetTermBuildOutputs::from_vec(words.into_vec())),
             _ => None,
         };
         #[cfg(test)]

@@ -866,7 +866,7 @@ impl RegionSetOwner {
                 for (slot, value) in words.iter_mut().zip(outputs.values.iter().copied()) {
                     *slot = resolve_immediate_term_build_value(&plan, value, &existing_roots)?;
                 }
-                Some(words)
+                Some(RegionSetTermBuildOutputs::from_vec(words.into_vec()))
             } else {
                 None
             };
@@ -1449,6 +1449,11 @@ impl RegionSetOwner {
                 .take()
                 .expect("a checked magic node retains its payload until final handoff");
         }
+        let cohort_outputs = plan
+            .cohort_outputs
+            .take()
+            .and_then(|outputs| outputs.words)
+            .map(|words| RegionSetTermBuildOutputs::from_vec(words.into_vec()));
         self.pin_active_writable_slots(&match_lease_pins);
         self.commit_prepared_term_tail(PreparedTermBuildTail {
             placement,
@@ -1460,7 +1465,6 @@ impl RegionSetOwner {
             starts: PreparedTermTailStarts::Planned(&plan.direct_starts),
             records,
         });
-        let cohort_outputs = plan.cohort_outputs.take().and_then(|outputs| outputs.words);
         RegionSetTermBuildCommit {
             cohort_outputs,
             rewritten_existing_roots: None,
@@ -2586,7 +2590,7 @@ impl RegionSetOwner {
             0,
         )
         .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-        let mut outputs = Vec::new();
+        let mut outputs = RegionSetTermBuildOutputs::new();
         outputs
             .try_reserve_exact(cohort.values.len())
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -2614,7 +2618,7 @@ impl RegionSetOwner {
             ColdRecord::MatchContext(record),
             context_word,
             RegionSetTermBuildCommit {
-                cohort_outputs: Some(outputs.into_boxed_slice()),
+                cohort_outputs: Some(outputs),
                 rewritten_existing_roots: None,
                 exported_root,
                 constructed_objects: 1,

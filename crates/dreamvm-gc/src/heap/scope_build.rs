@@ -2158,7 +2158,7 @@ pub struct ProcessBuiltTerm {
     pub(super) fragment_words: usize,
     /// Source-qualified allocations retained by this attached fragment.
     pub(super) fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
-    pub(super) cohort_outputs: Option<Box<[ExecutionWord]>>,
+    pub(super) cohort_outputs: Option<dreamvm_term::RegionSetTermBuildOutputs>,
     pub(super) literal_area_admissions:
         Option<triomphe::Arc<std::cell::OnceCell<Vec<dreamvm_term::ResidentLiteralAreaAdmission>>>>,
     pub(super) _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
@@ -2401,7 +2401,7 @@ impl ProcessBuiltTerm {
 #[doc(hidden)]
 #[must_use = "a built process term cohort must publish every ordered role"]
 pub struct ProcessBuiltTermCohort {
-    pub(super) words: Box<[ExecutionWord]>,
+    pub(super) words: dreamvm_term::RegionSetTermBuildOutputs,
     pub(super) literal_area_admissions: Option<SharedLiteralAreaAdmissions>,
     pub(super) _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -2409,7 +2409,7 @@ pub struct ProcessBuiltTermCohort {
 /// Allocation-free consuming traversal of one built process-term cohort.
 #[doc(hidden)]
 pub struct ProcessBuiltTermCohortIter {
-    words: std::vec::IntoIter<ExecutionWord>,
+    words: <dreamvm_term::RegionSetTermBuildOutputs as IntoIterator>::IntoIter,
     literal_area_admissions: Option<SharedLiteralAreaAdmissions>,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -2432,7 +2432,7 @@ impl ProcessBuiltTermCohort {
     #[must_use]
     pub fn into_values(self) -> ProcessBuiltTermCohortIter {
         ProcessBuiltTermCohortIter {
-            words: self.words.into_vec().into_iter(),
+            words: self.words.into_iter(),
             literal_area_admissions: self.literal_area_admissions,
             _thread_bound: core::marker::PhantomData,
         }
@@ -3588,7 +3588,8 @@ mod single_publication_tests {
             word: seven,
             fragment_words: 0,
             fragment_span: None,
-            cohort_outputs: outputs,
+            cohort_outputs: outputs
+                .map(|words| dreamvm_term::RegionSetTermBuildOutputs::from_vec(words.into_vec())),
             literal_area_admissions: Some(triomphe::Arc::new(std::cell::OnceCell::new())),
             _thread_bound: core::marker::PhantomData,
         };

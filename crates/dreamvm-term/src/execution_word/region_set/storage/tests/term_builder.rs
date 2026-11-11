@@ -1096,7 +1096,7 @@ fn lexical_peer_message_copy_uses_repeated_edges_and_strict_fit() {
         assert_eq!(owner_projection_state(&sender), source_before);
         let grown = receiver
             .grow_stopped(
-                outputs,
+                outputs.into_boxed_slice(),
                 B5Growth {
                     young_capacity: 256,
                     old_capacity: 0,

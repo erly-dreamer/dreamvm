@@ -622,7 +622,7 @@ impl RegionSetTermBuildCommit {
     /// Transfer only the ordered output scratch of a cohort transaction.
     /// Ordinary single-result commits return `None`.
     #[doc(hidden)]
-    pub fn take_cohort_outputs(&mut self) -> Option<Box<[ExecutionWord]>> {
+    pub fn take_cohort_outputs(&mut self) -> Option<RegionSetTermBuildOutputs> {
         self.cohort_outputs.take()
     }
 }

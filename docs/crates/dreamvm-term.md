@@ -146,14 +146,14 @@ Tuple arity, object count and complete direct extent have no ETS-specific
 storage cap. A fallible traversal stack retains only source views and write
 positions while filling actual destination fields. Ordinary nesting uses its
 inline reserve; deep compound graphs grow that scratch without native
-recursion. List spines reuse one continuation instead of growing the stack.
+recursion. Leaf copies complete before entering that traversal bank. List
+spines reuse one continuation instead of growing the stack.
 Numeric shells, canonical identities, resource and magic owners, binary
 windows, fun environments and native-record definitions keep their original
 source custody through copying. Store maps use their actual HAMT topology;
 small Store maps restore physical Flat key order. Typed private children remain
 private through publication and collection. A logical copy reservation covers
 fresh cons-tail links, so a caught copy failure cannot publish a partial list.
-Other construction families retain their existing writers during convergence.
 
 Fitting nonmoving construction validates the source cohort and prepares every
 word, typed record, output and fallible reservation before publishing the tail.
@@ -162,6 +162,13 @@ miss retains the original prepared source for complete-root moving
 installation. Moving builds, imports and collections validate and rewrite all
 required roots before swapping owners. No independently reusable root map or
 unpublished staging coordinate becomes a current resident root.
+
+Completed root outputs retain an inline singleton through the same cohort
+carrier used by process publication. Wider output storage is admitted before
+publication. Cohort presence is independent of length and heap stock: nil and
+empty tuples remain one-role outputs, and an empty cohort remains distinct
+from an ordinary single-result transaction. Consuming traversal uses that
+carrier directly while retaining its original admission and Fragment custody.
 
 Fused owned-result builds admit imported and generated cold records as one
 cohort before preparing their shared tail. Vacant directory seats retain their
@@ -177,8 +184,9 @@ Source-free single scalar and cold-leaf builds retain a compact semantic
 recipe through resolution, refusal and transfer. They do not allocate graph
 value, node or placement tables. A second value, structural construction or
 cohort selection promotes to the graph builder with fallible admission under
-the originally captured allocator. Sourceful builds and bounded decoding use
-the graph builder directly; admitted unused values still resolve normally.
+the originally captured allocator. Sourceful sealed builds and suspended
+recipe construction use the graph builder directly; admitted unused values
+still resolve normally.
 Fitting cold leaves enter the same checked tail writer with one prepared
 record. A capacity miss retains that leaf for complete-root installation,
 without reconstructing graph tables. Normalized integer payloads and contained

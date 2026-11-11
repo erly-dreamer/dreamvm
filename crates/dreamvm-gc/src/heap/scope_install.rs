@@ -131,7 +131,7 @@ impl ProcessTermScope<'_> {
             .try_install_prepared_inline_module_literal_batch(lease, prepared)
             .map(|result| {
                 result.map(|words| ProcessBuiltTermCohort {
-                    words,
+                    words: dreamvm_term::RegionSetTermBuildOutputs::from_vec(words.into_vec()),
                     literal_area_admissions: None,
                     _thread_bound: core::marker::PhantomData,
                 })
@@ -162,7 +162,7 @@ impl ProcessTermScope<'_> {
             .try_reuse_activated_module_literals(lease, count, select, charge)
             .map(|words| {
                 words.map(|words| ProcessBuiltTermCohort {
-                    words,
+                    words: dreamvm_term::RegionSetTermBuildOutputs::from_vec(words.into_vec()),
                     literal_area_admissions: None,
                     _thread_bound: core::marker::PhantomData,
                 })
@@ -208,7 +208,9 @@ impl ProcessTermScope<'_> {
                 debug_assert!(commit.rewritten_existing_roots.is_none());
                 self.policy.settle_region_set_install_report(&commit.report);
                 Ok(Ok(ProcessBuiltTermCohort {
-                    words: commit.exported_roots,
+                    words: dreamvm_term::RegionSetTermBuildOutputs::from_vec(
+                        commit.exported_roots.into_vec(),
+                    ),
                     literal_area_admissions: commit_shared_literal_area_admissions(
                         literal_area_admission_cell,
                         commit.literal_area_admissions,
@@ -1018,7 +1020,9 @@ impl ProcessRegionModuleLiteralBatchInstaller<'_, '_> {
             .settle_region_set_install_report(&commit.report);
         Ok(ProcessRegionModuleLiteralBatchInstallCommit {
             built_results: ProcessBuiltTermCohort {
-                words: commit.exported_roots,
+                words: dreamvm_term::RegionSetTermBuildOutputs::from_vec(
+                    commit.exported_roots.into_vec(),
+                ),
                 literal_area_admissions: commit_shared_literal_area_admissions(
                     literal_area_admission_cell,
                     commit.literal_area_admissions,

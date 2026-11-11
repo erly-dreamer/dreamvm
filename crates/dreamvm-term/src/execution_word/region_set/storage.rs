@@ -4105,13 +4105,18 @@ pub struct RegionSetWritableAppendCommit {
     pub allocation_words: usize,
 }
 
+/// Ordered completed roots with an inline singleton and preadmitted wider storage.
+/// Cohort presence remains separate from its length or heap stock.
+#[doc(hidden)]
+pub type RegionSetTermBuildOutputs = smallvec::SmallVec<[ExecutionWord; 1]>;
+
 /// Successful atomic destination build.
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct RegionSetTermBuildCommit {
     /// Ordered transaction outputs, present only for a cohort plan.
     #[doc(hidden)]
-    pub cohort_outputs: Option<Box<[ExecutionWord]>>,
+    pub cohort_outputs: Option<RegionSetTermBuildOutputs>,
     /// Rewritten complete preexisting roots when the owner was replaced.
     pub rewritten_existing_roots: Option<Box<[ExecutionWord]>>,
     /// Exact destination-owned result root.
@@ -4142,7 +4147,7 @@ pub struct RegionSetTermBuildCommit {
 #[doc(hidden)]
 pub struct RegionSetImportedTermBuildCommit {
     /// Ordered transaction outputs, present only for a cohort plan.
-    pub cohort_outputs: Option<Box<[ExecutionWord]>>,
+    pub cohort_outputs: Option<RegionSetTermBuildOutputs>,
     /// Rewritten complete preexisting roots after the sole owner replacement.
     pub rewritten_existing_roots: Box<[ExecutionWord]>,
     /// Exact destination-owned enclosing result root.
@@ -6667,7 +6672,7 @@ struct MultiFragmentHeapCopySuccess {
     owner: RegionSetOwner,
     existing_roots: Box<[ExecutionWord]>,
     exported_roots: Box<[ExecutionWord]>,
-    cohort_outputs: Option<Box<[ExecutionWord]>>,
+    cohort_outputs: Option<RegionSetTermBuildOutputs>,
     source_root_counts: Box<[usize]>,
     imported_binary_vheap: B5BinaryVHeapScan,
     replacement_young_binary_words: usize,
@@ -6778,7 +6783,7 @@ impl OwnedTermImportBatchFaultSelector {
 }
 
 struct PreparedRegionSetTermBuild {
-    cohort_outputs: Option<Box<[ExecutionWord]>>,
+    cohort_outputs: Option<RegionSetTermBuildOutputs>,
     candidate: RegionSetOwner,
     existing_roots: Box<[ExecutionWord]>,
     exported_root: ExecutionWord,
@@ -14039,7 +14044,11 @@ impl RegionSetOwner {
             }
         }
         let active_writable_alias = plan.active_writable_alias.take();
-        let cohort_outputs = plan.cohort_outputs.take().and_then(|outputs| outputs.words);
+        let cohort_outputs = plan
+            .cohort_outputs
+            .take()
+            .and_then(|outputs| outputs.words)
+            .map(|words| RegionSetTermBuildOutputs::from_vec(words.into_vec()));
         let fragment_span = if new_placement == HeapObjectPlacement::Fragment
             && (candidate_source.descriptor.young_len > source.descriptor.young_len
                 || candidate_source.descriptor.cold_len > source.descriptor.cold_len)

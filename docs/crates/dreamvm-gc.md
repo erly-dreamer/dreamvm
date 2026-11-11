@@ -113,6 +113,10 @@ thread-bound cohort and preserve resident roots and binary accounting. Shape
 and capacity misses retain the exact prepared batch for the ordinary
 complete-root installer. Refusal returns its source ownership for contained
 retirement; no empty inventory is manufactured for this path.
+One-role completed cohorts use inline output storage through their consuming
+iterator. Nil and empty tuples retain their one-role cohort even with zero
+heap stock. Wider outputs keep their preadmitted storage. Literal-area claims,
+attached Fragment handoff and thread-bound publication keep the same owners.
 
 Selected literal imports preserve aliases through actual Area bindings and
 same-VM Fragment transfer. Detached provenance remains qualified by its exact
