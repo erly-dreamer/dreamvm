@@ -394,6 +394,7 @@ impl DirectBuffer {
     }
 
     /// Fill packed metadata without touching either neighboring nibble.
+    #[inline]
     pub(super) fn fill_starts(
         &mut self,
         start: usize,
