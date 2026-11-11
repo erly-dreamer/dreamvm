@@ -602,7 +602,7 @@ fn assert_persistent_cursor_copy(domain: &Domain, source: &PersistentRoot) {
         )
         .unwrap()
         .exported_roots[0];
-    let mut owner = copy_destination(domain, 16_384, 128);
+    let mut owner = copy_destination(domain, 32_768, 2_048);
     let mut state = RegionSetSegmentState::default();
     let copied = {
         let mut segment = owner.open_segment(&mut state);
@@ -764,16 +764,17 @@ fn young_cursor_persistent_copy_failure_keeps_fresh_chain_unpublished() {
     let mut owner = copy_destination(&domain, 16, 2);
     let before = owner_projection_state(&owner);
     let mut state = RegionSetSegmentState::default();
-    let mut segment = owner.open_segment(&mut state);
-    let mut cursor = segment.open_young_cursor().unwrap().unwrap();
-    assert!(matches!(
-        cursor.copy_persistent_root(&source),
-        Err(YoungAllocError::OutOfSpace { .. })
-    ));
-    cursor.alloc_float(1.0).unwrap();
-    assert!(cursor.commit().is_err());
-    assert_eq!(owner_projection_state(segment.owner()), before);
-    drop(segment);
+    {
+        let mut segment = owner.open_segment(&mut state);
+        let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+        assert!(matches!(
+            cursor.copy_persistent_root(&source),
+            Err(YoungAllocError::OutOfSpace { .. })
+        ));
+        cursor.alloc_float(1.0).unwrap();
+        assert!(cursor.commit().is_err());
+        assert_eq!(owner_projection_state(segment.owner()), before);
+    }
     owner
         .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut [])
         .unwrap();
@@ -784,4 +785,16 @@ fn young_cursor_persistent_copy_failure_keeps_fresh_chain_unpublished() {
     let before = owner_projection_state(segment.owner());
     assert!(build_young(&mut segment, |cursor| cursor.copy_persistent_root(&source)).is_err());
     assert_eq!(owner_projection_state(segment.owner()), before);
+}
+
+#[test]
+fn young_cursor_persistent_copy_handles_deep_fun_and_native_nesting_iteratively() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    for source in [
+        fragments.sealed_nested_fun_chain(1_024).0,
+        fragments.sealed_native_record_chain(1_024),
+    ] {
+        assert_persistent_cursor_copy(&domain, &persistent_from_fragment(source));
+    }
 }

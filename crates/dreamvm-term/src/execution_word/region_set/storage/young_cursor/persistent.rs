@@ -5,17 +5,145 @@ use crate::execution_word::fragment_lifecycle::{
     B5ExternalIdentityHandoff, JoinedFragmentBinaryProjection, SharedFragmentRoot,
 };
 use crate::execution_word::persistent_map::{PersistentRoot, PersistentRootProjection};
+use crate::execution_word::persistent_map_store::PersistentMapStore;
 use crate::execution_word::structural_fragment::{
     FragmentBigIntSign, FragmentNumericProjection, FragmentStructuralHamtNodeKind,
-    ResolvedFragmentRoot,
+    FragmentStructuralMapProjection, ResolvedFragmentRoot,
 };
+use crate::otp_hamt::{Entry, OtpHamtHashChild, OtpHamtHashNode, OtpHamtHashNodeTag};
 use crate::vm_identity::LocalIdentityMaterialization;
-
-use crate::execution_word::persistent_map_store::PersistentMapStore;
-use crate::otp_hamt::{OtpHamtHashChild, OtpHamtHashNode, OtpHamtHashNodeTag};
+use smallvec::SmallVec;
 
 fn invalid<T>(_: T) -> YoungAllocError {
     RegionSetTermBuildRejection::OwnerStorageInvariant.into()
+}
+
+#[derive(Clone, Copy)]
+enum CopyValue<'a> {
+    Root(&'a PersistentRoot),
+    Fragment {
+        source: &'a SharedFragmentRoot,
+        root: ResolvedFragmentRoot,
+    },
+    Word {
+        source: &'a SharedFragmentRoot,
+        word: FragmentStorageWord,
+    },
+    Map(&'a PersistentMapStore),
+    Hamt(OtpHamtHashNode<'a, PersistentRoot, PersistentRoot>),
+    Entry(&'a Entry<PersistentRoot, PersistentRoot>),
+    RawHamt {
+        source: &'a SharedFragmentRoot,
+        root: ResolvedFragmentRoot,
+    },
+}
+
+enum CopyChildren<'a> {
+    Fragment {
+        source: &'a SharedFragmentRoot,
+        fields: &'a [FragmentStorageWord],
+    },
+    FragmentMap {
+        source: &'a SharedFragmentRoot,
+        map: FragmentStructuralMapProjection<'a>,
+    },
+    RawHamt {
+        source: &'a SharedFragmentRoot,
+        root: ResolvedFragmentRoot,
+    },
+    Flat(&'a PersistentMapStore),
+    Hamt(OtpHamtHashNode<'a, PersistentRoot, PersistentRoot>),
+    Entry(&'a Entry<PersistentRoot, PersistentRoot>),
+}
+
+#[derive(Clone, Copy)]
+enum CopyDestination {
+    Cons {
+        word: ExecutionWord,
+        first: usize,
+    },
+    Direct {
+        word: ExecutionWord,
+        first: usize,
+    },
+    Flat {
+        word: ExecutionWord,
+        keys: Option<usize>,
+        values: usize,
+        sort: bool,
+    },
+    Hamt {
+        word: ExecutionWord,
+        first: usize,
+        kind: DirectMapAllocationKind,
+        semantic_words: usize,
+    },
+    Cold {
+        word: ExecutionWord,
+        slot: usize,
+    },
+}
+
+struct CopyFrame<'a> {
+    children: CopyChildren<'a>,
+    destination: CopyDestination,
+    count: usize,
+    next: usize,
+}
+
+enum CopyStep<'a> {
+    Value(ExecutionWord),
+    Frame(CopyFrame<'a>),
+}
+
+impl<'a> CopyFrame<'a> {
+    fn child(&self) -> Result<Option<CopyValue<'a>>, YoungAllocError> {
+        let index = self.next;
+        if index == self.count {
+            return Ok(None);
+        }
+        Ok(Some(match &self.children {
+            CopyChildren::Fragment { source, fields } => CopyValue::Word {
+                source,
+                word: fields[index],
+            },
+            CopyChildren::FragmentMap { source, map } => {
+                let (key, value) = map.pair(index / 2).ok_or_else(|| invalid(()))?;
+                CopyValue::Word {
+                    source,
+                    word: if index.is_multiple_of(2) { key } else { value },
+                }
+            }
+            CopyChildren::RawHamt { source, root } => {
+                let (backing, _) = source.projection().map_err(invalid)?;
+                let root = backing
+                    .structural_hamt_child(*root, index)
+                    .map_err(invalid)?
+                    .ok_or_else(|| invalid(()))?;
+                CopyValue::RawHamt { source, root }
+            }
+            CopyChildren::Flat(store) => {
+                let entry = store
+                    .borrowed_entries()
+                    .nth(index / 2)
+                    .ok_or_else(|| invalid(()))?;
+                CopyValue::Root(if index.is_multiple_of(2) {
+                    entry.key()
+                } else {
+                    entry.value()
+                })
+            }
+            CopyChildren::Hamt(node) => match node.child(index).ok_or_else(|| invalid(()))? {
+                OtpHamtHashChild::Entry(entry) => CopyValue::Entry(entry),
+                OtpHamtHashChild::Node(node) => CopyValue::Hamt(node),
+            },
+            CopyChildren::Entry(entry) => CopyValue::Root(if index == 0 {
+                entry.key()
+            } else {
+                entry.value()
+            }),
+        }))
+    }
 }
 
 impl YoungCursor<'_> {
@@ -23,132 +151,622 @@ impl YoungCursor<'_> {
         &mut self,
         root: &PersistentRoot,
     ) -> Result<ExecutionWord, YoungAllocError> {
-        self.copy_persistent_root_at(root, 0)
-    }
-
-    fn copy_persistent_root_at(
-        &mut self,
-        root: &PersistentRoot,
-        depth: usize,
-    ) -> Result<ExecutionWord, YoungAllocError> {
-        if depth == 128 {
-            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
-        }
-        let vm = self
-            .core()
-            .marker
-            .current_encode_identity_domain()
-            .map_err(RegionSetTermBuildRejection::TermDomain)?;
-        if !root.belongs_to_vm(&vm) {
-            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
-        }
-        // Logical construction includes fresh cons-tail links. Its completion
-        // debt survives a caught error even if each individual cell is filled.
+        // Every placeholder and private link belongs to this logical build.
+        // Caught errors cannot make its partially filled output committable.
         self.incomplete = self
             .incomplete
             .checked_add(1)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        let word = match root.project().map_err(invalid)? {
-            PersistentRootProjection::Inline(immediate) => {
-                if let Some(value) = immediate.as_small() {
-                    self.small(value)?
-                } else if let Some(atom) = immediate.as_atom() {
-                    ExecutionWord::atom(crate::atom_registry::intern(atom.as_str()).index())
-                        .map_err(invalid)?
-                } else if immediate.is_nil() {
-                    ExecutionWord::nil()
-                } else if immediate.is_empty_tuple() {
-                    ExecutionWord::empty_tuple()
-                } else {
-                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+        let mut frames = SmallVec::<[CopyFrame<'_>; 16]>::new();
+        let mut value = CopyValue::Root(root);
+        loop {
+            let mut word = match self.begin_persistent_copy(value)? {
+                CopyStep::Value(word) => word,
+                CopyStep::Frame(frame) => {
+                    // Reuse the same continuation along a list spine. Only
+                    // nested heads need another frame or traversal allocation.
+                    if let Some(parent) = frames.last_mut()
+                        && parent.next == 1
+                        && let CopyDestination::Cons {
+                            word: original,
+                            first: previous,
+                        } = parent.destination
+                        && let CopyDestination::Cons { word: next, first } = frame.destination
+                    {
+                        self.qualify(&[next])?;
+                        self.core_mut().young.words[previous + 1] =
+                            ObjectStorageWord::execution(next);
+                        parent.children = frame.children;
+                        parent.destination = CopyDestination::Cons {
+                            word: original,
+                            first,
+                        };
+                        parent.next = 0;
+                        value = parent.child()?.ok_or_else(|| invalid(()))?;
+                        continue;
+                    }
+                    if let Some(child) = frame.child()? {
+                        frames
+                            .try_reserve(1)
+                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                        frames.push(frame);
+                        value = child;
+                        continue;
+                    }
+                    self.finish_persistent_frame(frame)?
                 }
+            };
+            loop {
+                let Some(parent) = frames.last_mut() else {
+                    self.incomplete -= 1;
+                    return Ok(word);
+                };
+                self.write_persistent_child(parent, word)?;
+                parent.next += 1;
+                if let Some(child) = parent.child()? {
+                    value = child;
+                    break;
+                }
+                let frame = frames.pop().expect("the original frame remains present");
+                word = self.finish_persistent_frame(frame)?;
             }
-            PersistentRootProjection::Fragment { resolved, .. } => {
-                let source = root
-                    .fragment_root()
-                    .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-                self.copy_fragment_object(source, resolved, depth)?
-            }
-            PersistentRootProjection::NestedMap => {
-                let edge = root
-                    .nested_store_edge()
-                    .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-                self.copy_persistent_map(edge.store(), depth)?
-            }
-        };
-        self.incomplete -= 1;
-        Ok(word)
-    }
-
-    fn copy_fragment_word(
-        &mut self,
-        source: &SharedFragmentRoot,
-        word: FragmentStorageWord,
-        depth: usize,
-    ) -> Result<ExecutionWord, YoungAllocError> {
-        match word.decode().map_err(invalid)? {
-            DecodedFragmentStorageWord::Small(value) => self.small(value),
-            DecodedFragmentStorageWord::Atom(index) => ExecutionWord::atom(index).map_err(invalid),
-            DecodedFragmentStorageWord::Nil => Ok(ExecutionWord::nil()),
-            DecodedFragmentStorageWord::EmptyTuple => Ok(ExecutionWord::empty_tuple()),
-            DecodedFragmentStorageWord::Local(reference) => {
-                let (backing, _) = source.projection().map_err(invalid)?;
-                let resolved = backing.resolve_reference(reference).map_err(invalid)?;
-                self.copy_fragment_object(source, resolved, depth)
-            }
-            DecodedFragmentStorageWord::Header(_) => Err(invalid(())),
         }
     }
 
-    fn copy_fragment_object(
+    fn begin_persistent_copy<'a>(
+        &mut self,
+        mut value: CopyValue<'a>,
+    ) -> Result<CopyStep<'a>, YoungAllocError> {
+        loop {
+            match value {
+                CopyValue::Root(root) => {
+                    let vm = self
+                        .core()
+                        .marker
+                        .current_encode_identity_domain()
+                        .map_err(RegionSetTermBuildRejection::TermDomain)?;
+                    if !root.belongs_to_vm(&vm) {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+                    }
+                    match root.project().map_err(invalid)? {
+                        PersistentRootProjection::Inline(immediate) => {
+                            let word = if let Some(value) = immediate.as_small() {
+                                self.small(value)?
+                            } else if let Some(atom) = immediate.as_atom() {
+                                ExecutionWord::atom(
+                                    crate::atom_registry::intern(atom.as_str()).index(),
+                                )
+                                .map_err(invalid)?
+                            } else if immediate.is_nil() {
+                                ExecutionWord::nil()
+                            } else if immediate.is_empty_tuple() {
+                                ExecutionWord::empty_tuple()
+                            } else {
+                                return Err(invalid(()));
+                            };
+                            return Ok(CopyStep::Value(word));
+                        }
+                        PersistentRootProjection::Fragment { resolved, .. } => {
+                            value = CopyValue::Fragment {
+                                source: root.fragment_root().ok_or_else(|| invalid(()))?,
+                                root: resolved,
+                            };
+                        }
+                        PersistentRootProjection::NestedMap => {
+                            value = CopyValue::Map(
+                                root.nested_store_edge().ok_or_else(|| invalid(()))?.store(),
+                            );
+                        }
+                    }
+                }
+                CopyValue::Word { source, word } => match word.decode().map_err(invalid)? {
+                    DecodedFragmentStorageWord::Small(value) => {
+                        return self.small(value).map(CopyStep::Value);
+                    }
+                    DecodedFragmentStorageWord::Atom(index) => {
+                        return ExecutionWord::atom(index)
+                            .map(CopyStep::Value)
+                            .map_err(invalid);
+                    }
+                    DecodedFragmentStorageWord::Nil => {
+                        return Ok(CopyStep::Value(ExecutionWord::nil()));
+                    }
+                    DecodedFragmentStorageWord::EmptyTuple => {
+                        return Ok(CopyStep::Value(ExecutionWord::empty_tuple()));
+                    }
+                    DecodedFragmentStorageWord::Local(reference) => {
+                        let (backing, _) = source.projection().map_err(invalid)?;
+                        value = CopyValue::Fragment {
+                            source,
+                            root: backing.resolve_reference(reference).map_err(invalid)?,
+                        };
+                    }
+                    DecodedFragmentStorageWord::Header(_) => return Err(invalid(())),
+                },
+                CopyValue::Fragment { source, root } => {
+                    let (backing, _) = source.projection().map_err(invalid)?;
+                    let (children, destination, count) = match root.shape() {
+                        FragmentObjectShape::Tuple | FragmentObjectShape::Cons => {
+                            let fields = backing.object_fields(root).map_err(invalid)?;
+                            let word = if root.shape() == FragmentObjectShape::Tuple {
+                                self.alloc_tuple_with(
+                                    fields.len(),
+                                    |_, _| Ok(ExecutionWord::nil()),
+                                )?
+                            } else {
+                                if fields.len() != 2 {
+                                    return Err(invalid(()));
+                                }
+                                self.alloc_cons(ExecutionWord::nil(), ExecutionWord::nil())?
+                            };
+                            if fields.is_empty() {
+                                return Ok(CopyStep::Value(word));
+                            }
+                            let start = self.fresh_copy_index(word)?;
+                            let first =
+                                start + usize::from(root.shape() == FragmentObjectShape::Tuple);
+                            (
+                                CopyChildren::Fragment { source, fields },
+                                if root.shape() == FragmentObjectShape::Cons {
+                                    CopyDestination::Cons { word, first }
+                                } else {
+                                    CopyDestination::Direct { word, first }
+                                },
+                                fields.len(),
+                            )
+                        }
+                        FragmentObjectShape::FlatMap => {
+                            let map = backing.structural_map_projection(root).map_err(invalid)?;
+                            let count = map.pair_count();
+                            let destination = self.begin_copied_flat_map(count, false)?;
+                            (
+                                CopyChildren::FragmentMap { source, map },
+                                destination,
+                                2 * count,
+                            )
+                        }
+                        FragmentObjectShape::HamtMap => {
+                            value = match source
+                                .borrow_persistent_map_for_lexical(root)
+                                .map_err(invalid)?
+                            {
+                                Some(store) => CopyValue::Map(store),
+                                None => CopyValue::RawHamt { source, root },
+                            };
+                            continue;
+                        }
+                        FragmentObjectShape::Fun => {
+                            let fun = backing.fun_projection(root).map_err(invalid)?;
+                            let creator = match fun.creator {
+                                Some(creator) => match creator.materialize(source.vm()) {
+                                    LocalIdentityMaterialization::Pid(pid) => Some(pid),
+                                    _ => return Err(invalid(())),
+                                },
+                                None => None,
+                            };
+                            let children = self.copied_children_payload(fun.env.len())?;
+                            let record = ResidentFunDescriptor {
+                                module: fun.module,
+                                function: fun.function,
+                                creator,
+                                children: ResidentChildren::new(children),
+                                new_uniq: fun.new_uniq,
+                                arity: fun.arity,
+                                fun_label: fun.fun_label,
+                                index: fun.index,
+                                old_index: fun.old_index,
+                                old_uniq: fun.old_uniq,
+                                carrier: fun.carrier,
+                            };
+                            record
+                                .validate_marker(&self.core().marker)
+                                .map_err(invalid)?;
+                            let record = ColdRecord::prepare(
+                                ResidentDescriptorInput::Fun(record),
+                                &capture_allocator(),
+                            )
+                            .map_err(invalid)?;
+                            let word = self.alloc_cold_record(record)?;
+                            (
+                                CopyChildren::Fragment {
+                                    source,
+                                    fields: fun.env,
+                                },
+                                self.copied_cold_destination(word)?,
+                                fun.env.len(),
+                            )
+                        }
+                        FragmentObjectShape::NativeRecord => {
+                            let record = backing.native_record_projection(root).map_err(invalid)?;
+                            let fields = record.physical_children;
+                            let children = self.copied_children_payload(fields.len())?;
+                            let record =
+                                ResidentNativeRecordDescriptor::new(children).map_err(invalid)?;
+                            let word = self.alloc_cold_record(ColdRecord::NativeRecord(record))?;
+                            (
+                                CopyChildren::Fragment { source, fields },
+                                self.copied_cold_destination(word)?,
+                                fields.len(),
+                            )
+                        }
+                        _ => return self.copy_fragment_leaf(source, root).map(CopyStep::Value),
+                    };
+                    return Ok(CopyStep::Frame(CopyFrame {
+                        children,
+                        destination,
+                        count,
+                        next: 0,
+                    }));
+                }
+                CopyValue::Map(store) => {
+                    if let Some(node) = store.semantic_hash_root_node() {
+                        value = CopyValue::Hamt(node);
+                        continue;
+                    }
+                    let destination = self.begin_copied_flat_map(store.len(), true)?;
+                    return Ok(CopyStep::Frame(CopyFrame {
+                        children: CopyChildren::Flat(store),
+                        destination,
+                        count: 2 * store.len(),
+                        next: 0,
+                    }));
+                }
+                CopyValue::Hamt(node) => {
+                    let kind = match node.tag() {
+                        OtpHamtHashNodeTag::HeadBitmap { size }
+                        | OtpHamtHashNodeTag::HeadArray16 { size } => {
+                            DirectMapAllocationKind::HamtHead {
+                                bitmap: node.physical_bitmap().ok_or_else(|| invalid(()))?,
+                                map_size: size,
+                            }
+                        }
+                        OtpHamtHashNodeTag::Bitmap => DirectMapAllocationKind::Bitmap {
+                            bitmap: node.physical_bitmap().ok_or_else(|| invalid(()))?,
+                        },
+                        OtpHamtHashNodeTag::Collision { len } => {
+                            DirectMapAllocationKind::Collision { entry_count: len }
+                        }
+                    };
+                    let destination = self.begin_copied_hamt_node(kind)?;
+                    return Ok(CopyStep::Frame(CopyFrame {
+                        children: CopyChildren::Hamt(node),
+                        destination,
+                        count: node.child_count(),
+                        next: 0,
+                    }));
+                }
+                CopyValue::Entry(entry) => {
+                    let destination = self.begin_copied_hamt_node(DirectMapAllocationKind::Leaf)?;
+                    return Ok(CopyStep::Frame(CopyFrame {
+                        children: CopyChildren::Entry(entry),
+                        destination,
+                        count: 2,
+                        next: 0,
+                    }));
+                }
+                CopyValue::RawHamt { source, root } => {
+                    let (backing, _) = source.projection().map_err(invalid)?;
+                    let node = backing.structural_hamt_node(root).map_err(invalid)?;
+                    let kind = match node.kind {
+                        FragmentStructuralHamtNodeKind::Head { bitmap, map_size } => {
+                            DirectMapAllocationKind::HamtHead { bitmap, map_size }
+                        }
+                        FragmentStructuralHamtNodeKind::Bitmap { bitmap } => {
+                            DirectMapAllocationKind::Bitmap { bitmap }
+                        }
+                        FragmentStructuralHamtNodeKind::Collision { pair_count } => {
+                            DirectMapAllocationKind::Collision {
+                                entry_count: pair_count,
+                            }
+                        }
+                        FragmentStructuralHamtNodeKind::Leaf => DirectMapAllocationKind::Leaf,
+                    };
+                    let destination = self.begin_copied_hamt_node(kind)?;
+                    let children = if matches!(kind, DirectMapAllocationKind::Leaf) {
+                        CopyChildren::Fragment {
+                            source,
+                            fields: node.children,
+                        }
+                    } else {
+                        CopyChildren::RawHamt { source, root }
+                    };
+                    return Ok(CopyStep::Frame(CopyFrame {
+                        children,
+                        destination,
+                        count: node.children.len(),
+                        next: 0,
+                    }));
+                }
+            }
+        }
+    }
+
+    fn fresh_copy_index(&self, word: ExecutionWord) -> Result<usize, YoungAllocError> {
+        self.with_source(|source| {
+            let DecodedExecutionWord::Direct(reference) = word.decode().map_err(invalid)? else {
+                return Err(invalid(()));
+            };
+            let coordinate = source
+                .direct_allocation_coordinate(reference, RelocationWordLocation::Root(0))
+                .map_err(invalid)?;
+            if coordinate.space != DirectSpace::Young || coordinate.index < self.initial.young_len {
+                return Err(invalid(()));
+            }
+            Ok(coordinate.index)
+        })?
+    }
+
+    fn begin_copied_flat_map(
+        &mut self,
+        len: usize,
+        sort: bool,
+    ) -> Result<CopyDestination, YoungAllocError> {
+        if len > 32 {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+        }
+        let keys = self.alloc_tuple_with(len, |_, _| Ok(ExecutionWord::nil()))?;
+        let word = self.alloc_flat_map(keys, len, |_, _| Ok(ExecutionWord::nil()))?;
+        Ok(CopyDestination::Flat {
+            word,
+            keys: if len == 0 {
+                None
+            } else {
+                Some(self.fresh_copy_index(keys)? + 1)
+            },
+            values: self.fresh_copy_index(word)? + 3,
+            sort,
+        })
+    }
+
+    // This allocation is the actual cold descriptor payload. Children replace
+    // initialized nils in place, under the complete logical copy reservation.
+    fn copied_children_payload(&self, len: usize) -> Result<Box<[ExecutionWord]>, YoungAllocError> {
+        let mut children = Vec::new();
+        children
+            .try_reserve_exact(len)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        children.resize(len, ExecutionWord::nil());
+        finish_exact_box(children, len).map_err(|_| RegionSetTermBuildRejection::Allocation.into())
+    }
+
+    fn copied_cold_destination(
+        &self,
+        word: ExecutionWord,
+    ) -> Result<CopyDestination, YoungAllocError> {
+        let DecodedExecutionWord::External(reference) = word.decode().map_err(invalid)? else {
+            return Err(invalid(()));
+        };
+        Ok(CopyDestination::Cold {
+            word,
+            slot: reference.owner_slot() as usize - 1,
+        })
+    }
+
+    fn write_persistent_child(
+        &mut self,
+        frame: &CopyFrame<'_>,
+        child: ExecutionWord,
+    ) -> Result<(), YoungAllocError> {
+        if let CopyDestination::Hamt { kind, .. } = frame.destination
+            && !matches!(kind, DirectMapAllocationKind::Leaf)
+        {
+            self.with_source(|source| {
+                let DecodedExecutionWord::Direct(reference) = child.decode().map_err(invalid)?
+                else {
+                    return Err(invalid(()));
+                };
+                let coordinate = source
+                    .direct_allocation_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map_err(invalid)?;
+                let view = DirectMapAllocationView::at(source, coordinate.space, coordinate.index)
+                    .map_err(invalid)?
+                    .ok_or_else(|| invalid(()))?;
+                if coordinate.space != DirectSpace::Young
+                    || coordinate.index < self.initial.young_len
+                    || !view.is_private()
+                    || (matches!(kind, DirectMapAllocationKind::Collision { .. })
+                        && view.kind() != DirectMapAllocationKind::Leaf)
+                {
+                    return Err(invalid(()));
+                }
+                Ok(())
+            })??;
+        } else {
+            self.qualify(&[child])?;
+        }
+        let index = frame.next;
+        match frame.destination {
+            CopyDestination::Cons { first, .. }
+            | CopyDestination::Direct { first, .. }
+            | CopyDestination::Hamt { first, .. } => {
+                self.core_mut().young.words[first + index] = ObjectStorageWord::execution(child);
+            }
+            CopyDestination::Flat { keys, values, .. } => {
+                let slot = if index.is_multiple_of(2) {
+                    keys.ok_or_else(|| invalid(()))? + index / 2
+                } else {
+                    values + index / 2
+                };
+                self.core_mut().young.words[slot] = ObjectStorageWord::execution(child);
+            }
+            CopyDestination::Cold { slot, .. } => match &mut self.core_mut().cold[slot].record {
+                ColdRecord::Fun(record) => record.children.slots[index] = child,
+                ColdRecord::NativeRecord(record) => record.children.slots[index] = child,
+                _ => return Err(invalid(())),
+            },
+        }
+        Ok(())
+    }
+
+    fn finish_persistent_frame(
+        &mut self,
+        frame: CopyFrame<'_>,
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        match frame.destination {
+            CopyDestination::Flat {
+                word,
+                keys,
+                values,
+                sort,
+            } => {
+                if let Some(keys) = keys
+                    && sort
+                {
+                    for index in 1..frame.count / 2 {
+                        let mut slot = index;
+                        while slot > 0 {
+                            let left = self.core().young.words[keys + slot - 1]
+                                .decode_execution()
+                                .map_err(invalid)?;
+                            let right = self.core().young.words[keys + slot]
+                                .decode_execution()
+                                .map_err(invalid)?;
+                            if !self.copied_flat_key_order(left, right)?.is_gt() {
+                                break;
+                            }
+                            self.core_mut()
+                                .young
+                                .words
+                                .swap(keys + slot - 1, keys + slot);
+                            self.core_mut()
+                                .young
+                                .words
+                                .swap(values + slot - 1, values + slot);
+                            slot -= 1;
+                        }
+                    }
+                }
+                Ok(word)
+            }
+            CopyDestination::Hamt {
+                word,
+                semantic_words,
+                ..
+            } => {
+                self.account(semantic_words)?;
+                self.incomplete -= 1;
+                Ok(word)
+            }
+            CopyDestination::Cons { word, .. }
+            | CopyDestination::Cold { word, .. }
+            | CopyDestination::Direct { word, .. } => Ok(word),
+        }
+    }
+
+    fn copied_flat_key_order(
+        &self,
+        left: ExecutionWord,
+        right: ExecutionWord,
+    ) -> Result<core::cmp::Ordering, YoungAllocError> {
+        if let (Ok(DecodedExecutionWord::Atom(left)), Ok(DecodedExecutionWord::Atom(right))) =
+            (left.decode(), right.decode())
+        {
+            return Ok(left.cmp(&right));
+        }
+        let geometry = SegmentGeometry {
+            descriptor: self.core().descriptor,
+        };
+        self.owner
+            .with_owner_term_ref_pair_in(Some(&geometry), left, right, |left, right| {
+                left.total_cmp(&right)
+            })
+            .map_err(invalid)?
+            .map_err(invalid)
+    }
+
+    fn begin_copied_hamt_node(
+        &mut self,
+        kind: DirectMapAllocationKind,
+    ) -> Result<CopyDestination, YoungAllocError> {
+        let (controls, count, semantic_words, shape, private): (
+            usize,
+            usize,
+            usize,
+            DirectStartShape,
+            bool,
+        ) = match kind {
+            DirectMapAllocationKind::HamtHead { bitmap, map_size }
+                if map_size > 0 && bitmap != 0 =>
+            {
+                (
+                    3,
+                    bitmap.count_ones() as usize,
+                    2 + bitmap.count_ones() as usize,
+                    DirectStartShape::Boxed,
+                    false,
+                )
+            }
+            DirectMapAllocationKind::Bitmap { bitmap } if bitmap != 0 => (
+                2,
+                bitmap.count_ones() as usize,
+                1 + bitmap.count_ones() as usize,
+                DirectStartShape::Boxed,
+                true,
+            ),
+            DirectMapAllocationKind::Collision { entry_count } if entry_count >= 2 => (
+                1,
+                entry_count,
+                1 + entry_count,
+                DirectStartShape::Boxed,
+                true,
+            ),
+            DirectMapAllocationKind::Leaf => (0, 2, 2, DirectStartShape::Cons, true),
+            _ => return Err(invalid(())),
+        };
+        let words = controls
+            .checked_add(count)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let header = match kind {
+            DirectMapAllocationKind::HamtHead { .. } | DirectMapAllocationKind::Bitmap { .. } => {
+                Some(
+                    ObjectStorageWord::header(ObjectKind::HamtMap, (words - 1) as u64)
+                        .map_err(invalid)?,
+                )
+            }
+            DirectMapAllocationKind::Collision { .. } => {
+                Some(ObjectStorageWord::header(ObjectKind::Tuple, count as u64).map_err(invalid)?)
+            }
+            _ => None,
+        };
+        let (start, word) = self.reserve(words, shape)?;
+        if private {
+            let metadata = DirectStartMetadata::private_map_allocation(shape, self.placement);
+            self.core_mut()
+                .young
+                .set_start(start, metadata)
+                .map_err(invalid)?;
+        }
+        if let Some(header) = header {
+            self.core_mut().young.words[start] = header;
+        }
+        match kind {
+            DirectMapAllocationKind::HamtHead { bitmap, map_size } => {
+                self.core_mut().young.words[start + 1] =
+                    ObjectStorageWord::from_raw(u64::from(bitmap));
+                self.core_mut().young.words[start + 2] =
+                    ObjectStorageWord::from_raw(map_size as u64);
+            }
+            DirectMapAllocationKind::Bitmap { bitmap } => {
+                self.core_mut().young.words[start + 1] =
+                    ObjectStorageWord::from_raw(u64::from(bitmap))
+            }
+            _ => {}
+        }
+        Ok(CopyDestination::Hamt {
+            word,
+            first: start + controls,
+            kind,
+            semantic_words,
+        })
+    }
+
+    fn copy_fragment_leaf(
         &mut self,
         source: &SharedFragmentRoot,
         resolved: ResolvedFragmentRoot,
-        depth: usize,
     ) -> Result<ExecutionWord, YoungAllocError> {
-        // Only recursive nesting consumes the host stack. List spines below
-        // are iterative. Deeper values keep the existing resumable importer.
-        if depth == 128 {
-            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
-        }
         let (backing, _) = source.projection().map_err(invalid)?;
         match resolved.shape() {
-            FragmentObjectShape::Tuple => {
-                let fields = backing.object_fields(resolved).map_err(invalid)?;
-                self.alloc_tuple_with(fields.len(), |cursor, index| {
-                    cursor.copy_fragment_word(source, fields[index], depth + 1)
-                })
-            }
-            FragmentObjectShape::Cons => {
-                let mut current = resolved;
-                let mut result = ExecutionWord::nil();
-                let mut previous = None;
-                loop {
-                    let [head, tail] = *backing.object_fields(current).map_err(invalid)? else {
-                        return Err(invalid(()));
-                    };
-                    let head = self.copy_fragment_word(source, head, depth + 1)?;
-                    let cell = self.alloc_cons(head, ExecutionWord::nil())?;
-                    if let Some(previous) = previous {
-                        self.link_fresh_cons_tail(previous, cell)?;
-                    } else {
-                        result = cell;
-                    }
-                    previous = Some(cell);
-                    if let DecodedFragmentStorageWord::Local(reference) =
-                        tail.decode().map_err(invalid)?
-                    {
-                        let next = backing.resolve_reference(reference).map_err(invalid)?;
-                        if next.shape() == FragmentObjectShape::Cons {
-                            current = next;
-                            continue;
-                        }
-                    }
-                    let tail = self.copy_fragment_word(source, tail, depth + 1)?;
-                    self.link_fresh_cons_tail(cell, tail)?;
-                    return Ok(result);
-                }
-            }
             FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
                 let record = match backing.numeric_projection(resolved).map_err(invalid)? {
                     FragmentNumericProjection::FloatBits(bits) => {
@@ -258,357 +876,7 @@ impl YoungCursor<'_> {
                     }
                 }
             }
-            FragmentObjectShape::FlatMap => {
-                let fields = backing.object_fields(resolved).map_err(invalid)?;
-                let (keys, values) = fields.split_first().ok_or_else(|| invalid(()))?;
-                let keys = self.copy_fragment_word(source, *keys, depth + 1)?;
-                self.alloc_flat_map(keys, values.len(), |cursor, index| {
-                    cursor.copy_fragment_word(source, values[index], depth + 1)
-                })
-            }
-            FragmentObjectShape::HamtMap => {
-                if let Some(store) = source
-                    .borrow_persistent_map_for_lexical(resolved)
-                    .map_err(invalid)?
-                {
-                    self.copy_persistent_map(store, depth)
-                } else {
-                    self.copy_fragment_hamt(source, resolved, depth)
-                }
-            }
-            FragmentObjectShape::Fun => {
-                let fun = backing.fun_projection(resolved).map_err(invalid)?;
-                let creator = match fun.creator {
-                    Some(creator) => match creator.materialize(source.vm()) {
-                        LocalIdentityMaterialization::Pid(pid) => Some(pid),
-                        _ => return Err(invalid(())),
-                    },
-                    None => None,
-                };
-                let children = self.copy_fragment_children(source, fun.env, depth + 1)?;
-                let fun = ResidentFunDescriptor {
-                    module: fun.module,
-                    function: fun.function,
-                    creator,
-                    children: ResidentChildren::new(children),
-                    new_uniq: fun.new_uniq,
-                    arity: fun.arity,
-                    fun_label: fun.fun_label,
-                    index: fun.index,
-                    old_index: fun.old_index,
-                    old_uniq: fun.old_uniq,
-                    carrier: fun.carrier,
-                };
-                fun.validate_marker(&self.core().marker).map_err(invalid)?;
-                let record =
-                    ColdRecord::prepare(ResidentDescriptorInput::Fun(fun), &capture_allocator())
-                        .map_err(invalid)?;
-                self.alloc_cold_record(record)
-            }
-            FragmentObjectShape::NativeRecord => {
-                let record = backing
-                    .native_record_projection(resolved)
-                    .map_err(invalid)?;
-                let children =
-                    self.copy_fragment_children(source, record.physical_children, depth + 1)?;
-                let record = ResidentNativeRecordDescriptor::new(children).map_err(invalid)?;
-                self.alloc_cold_record(ColdRecord::NativeRecord(record))
-            }
+            _ => Err(invalid(())),
         }
-    }
-
-    // This is the actual typed cold payload, not an intermediate graph plan.
-    fn copy_fragment_children(
-        &mut self,
-        source: &SharedFragmentRoot,
-        fields: &[FragmentStorageWord],
-        depth: usize,
-    ) -> Result<Box<[ExecutionWord]>, YoungAllocError> {
-        let mut children = Vec::new();
-        children
-            .try_reserve_exact(fields.len())
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        for field in fields {
-            children.push(self.copy_fragment_word(source, *field, depth)?);
-        }
-        finish_exact_box(children, fields.len())
-            .map_err(|_| RegionSetTermBuildRejection::Allocation.into())
-    }
-
-    fn copy_fragment_hamt(
-        &mut self,
-        source: &SharedFragmentRoot,
-        root: ResolvedFragmentRoot,
-        depth: usize,
-    ) -> Result<ExecutionWord, YoungAllocError> {
-        let (backing, _) = source.projection().map_err(invalid)?;
-        let node = backing.structural_hamt_node(root).map_err(invalid)?;
-        let kind = match node.kind {
-            FragmentStructuralHamtNodeKind::Head { bitmap, map_size } => {
-                DirectMapAllocationKind::HamtHead { bitmap, map_size }
-            }
-            FragmentStructuralHamtNodeKind::Bitmap { bitmap } => {
-                DirectMapAllocationKind::Bitmap { bitmap }
-            }
-            FragmentStructuralHamtNodeKind::Collision { pair_count } => {
-                DirectMapAllocationKind::Collision {
-                    entry_count: pair_count,
-                }
-            }
-            FragmentStructuralHamtNodeKind::Leaf => DirectMapAllocationKind::Leaf,
-        };
-        self.alloc_copied_hamt_node(kind, |cursor, index| {
-            if matches!(kind, DirectMapAllocationKind::Leaf) {
-                cursor.copy_fragment_word(source, node.children[index], depth + 1)
-            } else {
-                let child = backing
-                    .structural_hamt_child(root, index)
-                    .map_err(invalid)?
-                    .ok_or_else(|| invalid(()))?;
-                cursor.copy_fragment_hamt(source, child, depth)
-            }
-        })
-    }
-
-    fn copy_persistent_map(
-        &mut self,
-        store: &PersistentMapStore,
-        depth: usize,
-    ) -> Result<ExecutionWord, YoungAllocError> {
-        if let Some(root) = store.semantic_hash_root_node() {
-            return self.copy_store_hamt(root, depth);
-        }
-        let len = store.len();
-        if len > 32 {
-            return Err(invalid(()));
-        }
-        let mut rows = [(ExecutionWord::nil(), ExecutionWord::nil()); 32];
-        for (index, entry) in store.borrowed_entries().enumerate() {
-            rows[index] = (
-                self.copy_persistent_root_at(entry.key(), depth + 1)?,
-                self.copy_persistent_root_at(entry.value(), depth + 1)?,
-            );
-        }
-        // A Store enumerates hash order. Physical Flat order uses registry
-        // order for its atom run and exact term order for all other keys.
-        for index in 1..len {
-            let mut slot = index;
-            while slot > 0
-                && self
-                    .copied_flat_key_order(rows[slot - 1].0, rows[slot].0)?
-                    .is_gt()
-            {
-                rows.swap(slot - 1, slot);
-                slot -= 1;
-            }
-        }
-        let keys = self.alloc_tuple_with(len, |_, index| Ok(rows[index].0))?;
-        self.alloc_flat_map(keys, len, |_, index| Ok(rows[index].1))
-    }
-
-    fn copied_flat_key_order(
-        &self,
-        left: ExecutionWord,
-        right: ExecutionWord,
-    ) -> Result<core::cmp::Ordering, YoungAllocError> {
-        if let (Ok(DecodedExecutionWord::Atom(left)), Ok(DecodedExecutionWord::Atom(right))) =
-            (left.decode(), right.decode())
-        {
-            return Ok(left.cmp(&right));
-        }
-        let geometry = SegmentGeometry {
-            descriptor: self.core().descriptor,
-        };
-        self.owner
-            .with_owner_term_ref_pair_in(Some(&geometry), left, right, |left, right| {
-                left.total_cmp(&right)
-            })
-            .map_err(invalid)?
-            .map_err(invalid)
-    }
-
-    fn copy_store_hamt(
-        &mut self,
-        node: OtpHamtHashNode<'_, PersistentRoot, PersistentRoot>,
-        depth: usize,
-    ) -> Result<ExecutionWord, YoungAllocError> {
-        let kind = match node.tag() {
-            OtpHamtHashNodeTag::HeadBitmap { size } | OtpHamtHashNodeTag::HeadArray16 { size } => {
-                DirectMapAllocationKind::HamtHead {
-                    bitmap: node.physical_bitmap().ok_or_else(|| invalid(()))?,
-                    map_size: size,
-                }
-            }
-            OtpHamtHashNodeTag::Bitmap => DirectMapAllocationKind::Bitmap {
-                bitmap: node.physical_bitmap().ok_or_else(|| invalid(()))?,
-            },
-            OtpHamtHashNodeTag::Collision { len } => {
-                DirectMapAllocationKind::Collision { entry_count: len }
-            }
-        };
-        self.alloc_copied_hamt_node(kind, |cursor, index| {
-            match node.child(index).ok_or_else(|| invalid(()))? {
-                OtpHamtHashChild::Entry(entry) => {
-                    cursor.alloc_copied_hamt_node(DirectMapAllocationKind::Leaf, |cursor, index| {
-                        cursor.copy_persistent_root_at(
-                            if index == 0 {
-                                entry.key()
-                            } else {
-                                entry.value()
-                            },
-                            depth + 1,
-                        )
-                    })
-                }
-                OtpHamtHashChild::Node(node) => cursor.copy_store_hamt(node, depth),
-            }
-        })
-    }
-
-    fn alloc_copied_hamt_node(
-        &mut self,
-        kind: DirectMapAllocationKind,
-        mut fill: impl FnMut(&mut Self, usize) -> Result<ExecutionWord, YoungAllocError>,
-    ) -> Result<ExecutionWord, YoungAllocError> {
-        let (controls, count, semantic_words, shape, private): (
-            usize,
-            usize,
-            usize,
-            DirectStartShape,
-            bool,
-        ) = match kind {
-            DirectMapAllocationKind::HamtHead { bitmap, map_size }
-                if map_size > 0 && bitmap != 0 =>
-            {
-                (
-                    3,
-                    bitmap.count_ones() as usize,
-                    2 + bitmap.count_ones() as usize,
-                    DirectStartShape::Boxed,
-                    false,
-                )
-            }
-            DirectMapAllocationKind::Bitmap { bitmap } if bitmap != 0 => (
-                2,
-                bitmap.count_ones() as usize,
-                1 + bitmap.count_ones() as usize,
-                DirectStartShape::Boxed,
-                true,
-            ),
-            DirectMapAllocationKind::Collision { entry_count } if entry_count >= 2 => (
-                1,
-                entry_count,
-                1 + entry_count,
-                DirectStartShape::Boxed,
-                true,
-            ),
-            DirectMapAllocationKind::Leaf => (0, 2, 2, DirectStartShape::Cons, true),
-            _ => return Err(invalid(())),
-        };
-        let words = controls
-            .checked_add(count)
-            .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        let header = match kind {
-            DirectMapAllocationKind::HamtHead { .. } | DirectMapAllocationKind::Bitmap { .. } => {
-                Some(
-                    ObjectStorageWord::header(ObjectKind::HamtMap, (words - 1) as u64)
-                        .map_err(invalid)?,
-                )
-            }
-            DirectMapAllocationKind::Collision { .. } => {
-                Some(ObjectStorageWord::header(ObjectKind::Tuple, count as u64).map_err(invalid)?)
-            }
-            _ => None,
-        };
-        let (start, word) = self.reserve(words, shape)?;
-        if private {
-            let metadata = DirectStartMetadata::private_map_allocation(shape, self.placement);
-            self.core_mut()
-                .young
-                .set_start(start, metadata)
-                .map_err(invalid)?;
-        }
-        if let Some(header) = header {
-            self.core_mut().young.words[start] = header;
-        }
-        match kind {
-            DirectMapAllocationKind::HamtHead { bitmap, map_size } => {
-                self.core_mut().young.words[start + 1] =
-                    ObjectStorageWord::from_raw(u64::from(bitmap));
-                self.core_mut().young.words[start + 2] =
-                    ObjectStorageWord::from_raw(map_size as u64);
-            }
-            DirectMapAllocationKind::Bitmap { bitmap } => {
-                self.core_mut().young.words[start + 1] =
-                    ObjectStorageWord::from_raw(u64::from(bitmap))
-            }
-            _ => {}
-        }
-        for index in 0..count {
-            let child = fill(self, index)?;
-            if matches!(kind, DirectMapAllocationKind::Leaf) {
-                self.qualify(&[child])?;
-            } else {
-                self.with_source(|source| {
-                    let DecodedExecutionWord::Direct(reference) =
-                        child.decode().map_err(invalid)?
-                    else {
-                        return Err(invalid(()));
-                    };
-                    let coordinate = source
-                        .direct_allocation_coordinate(reference, RelocationWordLocation::Root(0))
-                        .map_err(invalid)?;
-                    let view =
-                        DirectMapAllocationView::at(source, coordinate.space, coordinate.index)
-                            .map_err(invalid)?
-                            .ok_or_else(|| invalid(()))?;
-                    if coordinate.space != DirectSpace::Young
-                        || coordinate.index < self.initial.young_len
-                        || !view.is_private()
-                        || (matches!(kind, DirectMapAllocationKind::Collision { .. })
-                            && view.kind() != DirectMapAllocationKind::Leaf)
-                    {
-                        return Err(invalid(()));
-                    }
-                    Ok(())
-                })??;
-            }
-            self.core_mut().young.words[start + controls + index] =
-                ObjectStorageWord::execution(child);
-        }
-        self.account(semantic_words)?;
-        self.incomplete -= 1;
-        Ok(word)
-    }
-
-    fn link_fresh_cons_tail(
-        &mut self,
-        cons: ExecutionWord,
-        tail: ExecutionWord,
-    ) -> Result<(), YoungAllocError> {
-        self.qualify(&[tail])?;
-        let DecodedExecutionWord::Direct(reference) = cons.decode().map_err(invalid)? else {
-            return Err(invalid(()));
-        };
-        let (space, start, kind) = self
-            .with_source(|source| {
-                source.direct_coordinate(reference, RelocationWordLocation::Root(0))
-            })?
-            .map_err(invalid)?;
-        if space != DirectSpace::Young
-            || kind != DirectKind::Cons
-            || start < self.initial.young_len
-            || self
-                .core()
-                .young
-                .start(start)
-                .map_err(invalid)?
-                .private_map_allocation
-            || start + 2 > self.core().descriptor.young_len
-        {
-            return Err(invalid(()));
-        }
-        self.core_mut().young.words[start + 1] = ObjectStorageWord::execution(tail);
-        Ok(())
     }
 }

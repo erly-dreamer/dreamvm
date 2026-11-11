@@ -116,8 +116,10 @@ claims the observed seat. Source window, cursor and backing identity checks
 remain under the original immutable loan.
 ETS candidate buckets compose the same cursor with borrowed immutable roots.
 Tuple arity, object count and complete direct extent have no ETS-specific
-storage cap. List spines copy iteratively; recursive compound nesting retains
-a bounded lexical attempt and the existing resumable importer on refusal.
+storage cap. A fallible traversal stack retains only source views and write
+positions while filling actual destination fields. Ordinary nesting uses its
+inline reserve; deep compound graphs grow that scratch without native
+recursion. List spines reuse one continuation instead of growing the stack.
 Numeric shells, canonical identities, resource and magic owners, binary
 windows, fun environments and native-record definitions keep their original
 source custody through copying. Store maps use their actual HAMT topology;
