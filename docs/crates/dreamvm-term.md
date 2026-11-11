@@ -77,7 +77,10 @@ consumers compose the same primitives with qualified source reads, without
 separate physical writers or storage caps. Reverse keeps its existing
 consumer-side reduction admission. Commit publishes the common suffix and occupancy;
 drop restores initialized vacant words, packed starts, cold generations and
-free-list order. A partially filled tuple cannot commit. The process heap owns
+free-list order. Tuple and map callbacks can construct completed children through the same
+cursor without a field buffer. Each outstanding reservation retains its own
+completion debt, so a caught fill failure cannot publish an unfinished child.
+A partially filled tuple cannot commit. The process heap owns
 encode-fence admission and committed construction charging around that loan.
 Byte-aligned binary-part results use the same cursor with the existing backing
 qualification. Fresh heap binaries use inline words through the binary limit

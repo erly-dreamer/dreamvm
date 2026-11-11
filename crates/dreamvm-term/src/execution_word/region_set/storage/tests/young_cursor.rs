@@ -479,3 +479,89 @@ fn young_cursor_promotion_matches_canonical_layout_through_full_hash_collisions(
         assert_eq!(rows, expected_rows);
     }
 }
+
+#[test]
+fn young_cursor_nested_fields_build_forward_children_and_survive_collection() {
+    let domain = Domain::new();
+    let mut owner = owner(&domain);
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = owner.open_segment(&mut state);
+    let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+    let result = cursor
+        .alloc_tuple_with(3, |cursor, index| match index {
+            0 => cursor.alloc_tuple_with(1, |cursor, _| {
+                let head = cursor.small(7)?;
+                cursor.alloc_cons(head, nil_word())
+            }),
+            1 => cursor.alloc_heap_binary(&[9, 11, 13]),
+            _ => cursor.alloc_float(7.5),
+        })
+        .unwrap();
+    let report = cursor.commit().unwrap();
+    assert_eq!(report.allocation_words, 13);
+    assert_eq!(report.physical_words, 14);
+    let mut roots = [result];
+    segment
+        .owner_mut()
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+        .unwrap();
+    segment.with_term_ref(roots[0], |tuple| {
+        tuple.with_tuple_element(0, |inner| {
+            inner.with_tuple_element(0, |list| {
+                let mut heads = Vec::new();
+                assert_eq!(list.visit_list(1, |item| {
+                    match item {
+                        RegionSetListItem::Element(head) => heads.push(head.as_small()),
+                        RegionSetListItem::ImproperTail(_) => panic!("the nested cons has a nil tail"),
+                    }
+                    true
+                }).unwrap(),
+                    RegionSetListVisit::Proper { elements: 1 });
+                assert_eq!(heads, [Some(7)]);
+            }).unwrap().unwrap();
+        }).unwrap().unwrap();
+        tuple.with_tuple_element(1, |binary| {
+            assert_eq!(binary.with_binary_bytes(|bytes| bytes.to_vec()).unwrap(), Some(vec![9, 11, 13]));
+        }).unwrap().unwrap();
+        tuple.with_tuple_element(2, |float| {
+            assert!(matches!(float.as_number().unwrap(), Some(RegionSetNumber::Float(value)) if value == 7.5));
+        }).unwrap().unwrap();
+    }).unwrap();
+}
+
+#[test]
+fn young_cursor_caught_nested_failure_survives_later_completed_children() {
+    let domain = Domain::new();
+    let mut owner = owner(&domain);
+    let before = owner_projection_state(&owner);
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = owner.open_segment(&mut state);
+    let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+    cursor
+        .alloc_tuple_with(2, |cursor, index| {
+            if index == 0 {
+                assert!(
+                    cursor
+                        .alloc_tuple_with(2, |_, _| {
+                            Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into())
+                        })
+                        .is_err()
+                );
+                cursor.alloc_tuple_from_slice(&[nil_word()])
+            } else {
+                cursor.alloc_cons(nil_word(), nil_word())
+            }
+        })
+        .unwrap();
+    assert!(cursor.commit().is_err());
+    assert_eq!(owner_projection_state(segment.owner()), before);
+    assert!(
+        segment
+            .owner()
+            .core
+            .as_ref()
+            .unwrap()
+            .validate_geometry()
+            .is_ok()
+    );
+}

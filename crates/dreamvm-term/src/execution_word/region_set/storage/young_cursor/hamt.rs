@@ -250,7 +250,7 @@ impl YoungCursor<'_> {
             usize::try_from(build.semantic_words)
                 .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
         )?;
-        self.incomplete = false;
+        self.incomplete -= 1;
         Ok(build.root)
     }
 

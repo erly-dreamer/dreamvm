@@ -306,7 +306,7 @@ impl YoungCursor<'_> {
         &mut self,
         keys: ExecutionWord,
         values_len: usize,
-        mut fill: impl FnMut(&Self, usize) -> Result<ExecutionWord, YoungAllocError>,
+        mut fill: impl FnMut(&mut Self, usize) -> Result<ExecutionWord, YoungAllocError>,
     ) -> Result<ExecutionWord, YoungAllocError> {
         let arity = self
             .with_term_ref(keys, |term| term.tuple_arity())?
@@ -328,7 +328,7 @@ impl YoungCursor<'_> {
             self.core_mut().young.words[start + 3 + index] = ObjectStorageWord::execution(value);
         }
         self.account(values_len + 3)?;
-        self.incomplete = false;
+        self.incomplete -= 1;
         Ok(word)
     }
 }
@@ -393,7 +393,7 @@ impl YoungCursor<'_> {
         let semantic_words = usize::try_from(build.semantic_words)
             .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
         self.account(semantic_words)?;
-        self.incomplete = false;
+        self.incomplete -= 1;
         Ok(build)
     }
 }

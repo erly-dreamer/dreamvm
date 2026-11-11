@@ -57,7 +57,7 @@ pub struct YoungCursor<'seg> {
     physical_words: usize,
     binary_credit: B5BinaryVHeapScan,
     committed: bool,
-    incomplete: bool,
+    incomplete: usize,
     compound_incomplete: bool,
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
@@ -98,7 +98,7 @@ impl<'seg> YoungCursor<'seg> {
             physical_words: 0,
             binary_credit: B5BinaryVHeapScan::default(),
             committed: false,
-            incomplete: false,
+            incomplete: 0,
             compound_incomplete: false,
             _thread_bound: PhantomData,
         })
@@ -192,9 +192,6 @@ impl<'seg> YoungCursor<'seg> {
         words: usize,
         shape: DirectStartShape,
     ) -> Result<(usize, ExecutionWord), YoungAllocError> {
-        if self.incomplete {
-            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
-        }
         let start = self.core().descriptor.young_len;
         let end = start
             .checked_add(words)
@@ -214,11 +211,15 @@ impl<'seg> YoungCursor<'seg> {
                 0
             })
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let incomplete = self
+            .incomplete
+            .checked_add(1)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
         self.physical_words = self
             .physical_words
             .checked_add(words)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        self.incomplete = true;
+        self.incomplete = incomplete;
         let placement = self.placement;
         let core = self.core_mut();
         let pointer = core
@@ -343,7 +344,7 @@ impl<'seg> YoungCursor<'seg> {
         core.young.words[start] = ObjectStorageWord::execution(head);
         core.young.words[start + 1] = ObjectStorageWord::execution(tail);
         self.account(2)?;
-        self.incomplete = false;
+        self.incomplete -= 1;
         Ok(word)
     }
 
@@ -359,13 +360,15 @@ impl<'seg> YoungCursor<'seg> {
     }
 
     /// Fill tuple fields in order under the original exclusive owner loan.
+    /// The callback may construct completed children through the same cursor.
+    /// A failure after reservation keeps the whole cohort uncommittable.
     ///
     /// # Errors
     /// A fill rejection or capacity miss rolls back when the cursor is dropped.
     pub fn alloc_tuple_with(
         &mut self,
         arity: usize,
-        mut fill: impl FnMut(&Self, usize) -> Result<ExecutionWord, YoungAllocError>,
+        mut fill: impl FnMut(&mut Self, usize) -> Result<ExecutionWord, YoungAllocError>,
     ) -> Result<ExecutionWord, YoungAllocError> {
         if arity == 0 {
             return Ok(ExecutionWord::empty_tuple());
@@ -386,7 +389,7 @@ impl<'seg> YoungCursor<'seg> {
             self.core_mut().young.words[start + 1 + index] = ObjectStorageWord::execution(field);
         }
         self.account(words)?;
-        self.incomplete = false;
+        self.incomplete -= 1;
         Ok(word)
     }
 
@@ -603,7 +606,7 @@ impl<'seg> YoungCursor<'seg> {
                 ObjectStorageWord::from_raw(u64::from_be_bytes(chunk));
         }
         self.account_as(2 + data_words, allocation_words)?;
-        self.incomplete = false;
+        self.incomplete -= 1;
         Ok(word)
     }
 
@@ -646,7 +649,7 @@ impl<'seg> YoungCursor<'seg> {
             ObjectStorageWord::from_raw(generation),
         ]);
         self.account(ERL_SUB_BITS_WORDS)?;
-        self.incomplete = false;
+        self.incomplete -= 1;
         Ok(word)
     }
 
@@ -875,7 +878,7 @@ impl<'seg> YoungCursor<'seg> {
     /// Publish the complete suffix and return committed semantic allocation.
     #[must_use]
     pub fn commit(mut self) -> Result<YoungCursorCommit, YoungAllocError> {
-        if self.incomplete || self.compound_incomplete {
+        if self.incomplete != 0 || self.compound_incomplete {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
         }
         let stock = self.stock;
