@@ -6694,7 +6694,9 @@ impl Scheduler {
                     // Each cross-home lane takes a bounded FIFO prefix. Keep
                     // a remaining suffix visible to the next quiet poll and
                     // ordinary slot even when its producers have gone idle.
-                    if self.io.has_queued_external_work() || self.has_queued_host_work() {
+                    if (external_work || drive_native_services)
+                        && (self.io.has_queued_external_work() || self.has_queued_host_work())
+                    {
                         self.io.doorbell.ring();
                     }
 
