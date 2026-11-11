@@ -320,6 +320,12 @@ impl ResidentBinaryMatchSource<'_> {
         self.bit_end - self.bit_position
     }
 
+    /// Whether the current view begins on a backing byte boundary.
+    #[must_use]
+    pub fn is_byte_aligned(&self) -> bool {
+        (self.backing_bit_start() % 8 + self.bit_position % 8).is_multiple_of(8)
+    }
+
     /// Whether OTP's iovec encoder references this view's whole-byte payload.
     ///
     /// `external.c::enc_term_int` copies binaries at or below the 64-byte
@@ -333,10 +339,7 @@ impl ResidentBinaryMatchSource<'_> {
                 &self.backing,
                 PreparedResidentBinaryMatchBacking::Leased { .. }
             )
-            && self
-                .backing_bit_start()
-                .checked_add(self.bit_position)
-                .is_some_and(|start| start.is_multiple_of(8))
+            && self.is_byte_aligned()
     }
 
     /// Copy the remaining whole-byte view, aligning an unaligned backing

@@ -6,7 +6,7 @@
          iovec_subbinary_identity/1, iovec_partial_identity/1,
          iovec_unaligned/1, iovec_map_identity/2,
          iovec_literal_map_identity/0, suspend_then_resume/1,
-         encode_receive_order/2, encode_updated/4, encode_nested_literal/1, encode_updated_nested_literal/1, encode_roundtrip/2, encode_reductions/2, encode_literal_lists/0]).
+         encode_receive_order/2, encode_updated/4, encode_nested_literal/1, encode_updated_nested_literal/1, encode_roundtrip/2, encode_reductions/2, decode_reductions/2, decode_unaligned_reductions/2, encode_literal_lists/0]).
 
 encode_literal_lists() ->
     {term_to_binary([42, 43]),
@@ -27,6 +27,17 @@ encode_reductions(Term, Options) ->
     Bytes = term_to_binary(Term, Options),
     {reductions, After} = process_info(self(), reductions),
     {After - Before, Bytes}.
+decode_unaligned_reductions(Bytes, Options) ->
+    Length = byte_size(Bytes),
+    <<_:3, Unaligned:Length/binary, _:5>> = <<0:3, Bytes/binary, 0:5>>,
+    decode_reductions(Unaligned, Options).
+decode_reductions(Bytes, Options) ->
+    %% Materialize the configured heap before measuring codec work.
+    true = erlang:garbage_collect(),
+    {reductions, Before} = process_info(self(), reductions),
+    Term = binary_to_term(Bytes, Options),
+    {reductions, After} = process_info(self(), reductions),
+    {After - Before, Term}.
 iovec(Term) -> term_to_iovec(Term).
 iovec(Term, Options) -> term_to_iovec(Term, Options).
 

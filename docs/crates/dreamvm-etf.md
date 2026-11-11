@@ -123,7 +123,8 @@ and identity failures remain typed terminals.
 Borrowed direct decoding measures aligned input before filling the common
 YoungCursor from sequential construction events. Nil, Small integers, atoms,
 finite floats, normalized integers, binaries, bitstrings, strings, tuples,
-lists and maps use this path. Tuple fields and list heads fill actual destination slots; an empty list prefix
+lists, maps and native records use this path. Tuple fields and list heads
+fill actual destination slots; an empty list prefix
 forwards its tail. The `used` tuple reports the exact first-term byte width.
 Fallible inline traversal storage supports deeper nesting without native
 recursion. Flat maps fill and sort actual paired fields. Large maps fill
@@ -134,7 +135,10 @@ inner topology can require ordinary rollback, heap service and retry. This
 matches pinned OTP `external.c`'s bottom-up map fixup, whose first size pass
 also excludes inner HAMT nodes. General key hashing and ordering retain their
 existing fallible semantic workspace; no separate pair or route graph is
-staged. Other typed forms retain the selected semantic recipe decoder.
+staged. Native records fill their final cold values, definition and declaration
+ordinal tuple, then canonicalize those fields in place. Synthetic definition
+metadata adds no wire depth, safe-atom admission or codec work. Other typed
+forms retain the selected semantic recipe decoder.
 
 The selected fallback accepts copied host bytes or an immutable retained
 binary input. Both use the same parser, effect order, limits and continuation.
@@ -150,7 +154,13 @@ rate rather than a byte-length cutoff. Direct construction preadmits measured co
 through the ordinary result partition. Direct-word capacity refusal rolls
 back before requesting the scheduler's existing collection lane and retrying;
 trace, heap limits and complete-root refresh stay with that owner. Retry adds
-no second setup debit.
+no second setup debit. Successful direct and recipe decoding use the same
+pinned-OTP structural work: tags in each pass, charged tuple/list links,
+string characters and whole binary payload words. Inline identity, fun and
+record headers retain their size-pass charges. Physical continuation advances
+add no logical work, and payload word fractions accumulate across slices.
+Inflation bills produced bytes, including slices that consume only framing
+and produce none. Input alignment copying is a separate runtime charge.
 
 Checked scalar wire reads, atom decoding, signed integer fields and legacy
 float grammar share one internal reader. Measurement borrows UTF-8 atom
@@ -168,6 +178,18 @@ preserves wire-order atom and export effects, rejects duplicate map keys,
 and stops after the first complete term when trailing bytes are present.
 A token-carrying distribution message builds its payload and label in one
 private destination transaction, then publishes both roles together.
+
+## Accounting qualification
+
+Successful structural and payload receipts have exact pinned-OTP boundary
+controls. Two existing recipe boundaries still need separate qualification.
+A malformed parse returns its error without the current resume's accumulated
+work. LOCAL hashing runs after the combined recipe parse, while OTP hashes at
+the end of its size pass and rounds a trapped hash quantum to complete block
+iterations. Correcting those receipts requires preserving the original
+size-pass allowance through error or hash completion; rounding a private
+physical slice alone cannot establish parity. These limits do not authorize
+changes to successful decode results or admission effects.
 
 ## Identity and resource rules
 

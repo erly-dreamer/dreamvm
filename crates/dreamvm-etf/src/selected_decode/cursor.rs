@@ -35,6 +35,13 @@ pub enum B2tBuildFailure {
 enum ParsedEvent<'a> {
     Build(YoungBuildEvent<'a>),
     Atom(super::wire::WireAtomName<'a>),
+    SyntheticAtom(&'static str),
+}
+
+struct RecordPrefix {
+    fields: usize,
+    exported: bool,
+    next: usize,
 }
 
 struct Source<'a> {
@@ -43,6 +50,7 @@ struct Source<'a> {
     limits: DecodeLimits,
     unsupported: bool,
     work: usize,
+    record_prefix: Option<RecordPrefix>,
 }
 
 fn malformed(error: erly_etf::DecodeError) -> SelectedEtfDecodeFailure {
@@ -59,11 +67,34 @@ impl<'a> Source<'a> {
             read: ReadCursor::new(1, limits.max_size_bytes),
             limits,
             unsupported: false,
-            work: 1,
+            work: 0,
+            record_prefix: None,
         })
     }
 
     fn event(&mut self, depth: u32) -> Result<ParsedEvent<'a>, SelectedEtfDecodeFailure> {
+        if let Some(mut prefix) = self.record_prefix.take() {
+            // Metadata atoms cost one size-pass unit without adding wire
+            // nesting. The synthetic export flag is not a wire atom.
+            let event = match prefix.next {
+                0 => ParsedEvent::Build(YoungBuildEvent::NativeRecordDefinition(prefix.fields)),
+                3 => ParsedEvent::SyntheticAtom(if prefix.exported { "true" } else { "false" }),
+                _ => {
+                    let tag = self.read.read_u8(self.bytes)?;
+                    let name = self.read.read_atom_name_for_tag(self.bytes, tag)?;
+                    self.work = self
+                        .work
+                        .checked_add(1)
+                        .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
+                    ParsedEvent::Atom(name)
+                }
+            };
+            prefix.next += 1;
+            if prefix.next <= prefix.fields + 3 {
+                self.record_prefix = Some(prefix);
+            }
+            return Ok(event);
+        }
         if depth > self.limits.max_depth {
             return Err(SelectedEtfDecodeFailure::Badarg(
                 EtfError::DepthLimitExceeded {
@@ -75,7 +106,7 @@ impl<'a> Source<'a> {
         let tag = self.read.read_u8(self.bytes)?;
         self.work = self
             .work
-            .checked_add(3)
+            .checked_add(2)
             .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
         let event = match tag {
             direct_tag::NIL => YoungBuildEvent::Nil,
@@ -122,10 +153,40 @@ impl<'a> Source<'a> {
                     }
                     count as usize
                 };
+                self.work = self
+                    .work
+                    .checked_add(count)
+                    .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
                 YoungBuildEvent::Tuple(count)
             }
+            direct_tag::RECORD => {
+                let fields = self.read.read_u32(self.bytes)? as usize;
+                fields
+                    .checked_add(3)
+                    .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
+                let exported = match self.read.read_u8(self.bytes)? {
+                    0 => false,
+                    1 => true,
+                    flags => {
+                        return Err(malformed(erly_etf::DecodeError::InvalidRecordFlags(flags)));
+                    }
+                };
+                self.record_prefix = Some(RecordPrefix {
+                    fields,
+                    exported,
+                    next: 0,
+                });
+                YoungBuildEvent::NativeRecord(fields)
+            }
             direct_tag::MAP => YoungBuildEvent::Map(self.read.read_u32(self.bytes)? as usize),
-            direct_tag::LIST => YoungBuildEvent::List(self.read.read_u32(self.bytes)? as usize),
+            direct_tag::LIST => {
+                let length = self.read.read_u32(self.bytes)? as usize;
+                self.work = self
+                    .work
+                    .checked_add(length.saturating_sub(1))
+                    .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
+                YoungBuildEvent::List(length)
+            }
             direct_tag::STRING => {
                 let len = usize::from(self.read.read_u16(self.bytes)?);
                 let bytes = self.read.read_bytes(self.bytes, len)?;
@@ -174,8 +235,8 @@ impl<'a> Source<'a> {
                     .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
                 YoungBuildEvent::BitBinary { bytes, bit_len }
             }
-            // These retain the existing parser until their typed cursor events
-            // and complete map-finalization boundary are implemented.
+            // These retain the existing parser until their typed identity,
+            // executable or VM-local admission joins the cursor boundary.
             direct_tag::NEW_PID
             | direct_tag::PID
             | direct_tag::V4_PORT
@@ -186,7 +247,6 @@ impl<'a> Source<'a> {
             | direct_tag::REFERENCE
             | direct_tag::NEW_FUN
             | direct_tag::EXPORT
-            | direct_tag::RECORD
             | direct_tag::LOCAL
             | direct_tag::COMPRESSED => {
                 self.unsupported = true;
@@ -213,6 +273,7 @@ impl YoungBuildSource for CursorSource<'_, '_> {
     fn next(&mut self, depth: u32) -> Result<YoungBuildEvent<'_>, YoungAllocError> {
         let event = match self.source.event(depth) {
             Ok(ParsedEvent::Build(event)) => Ok(event),
+            Ok(ParsedEvent::SyntheticAtom(name)) => (self.atom)(name).map(YoungBuildEvent::Atom),
             Ok(ParsedEvent::Atom(name)) => name
                 .with_utf8(|name| (self.atom)(name))
                 .and_then(|result| result)
@@ -253,6 +314,9 @@ pub fn b2t_measure_uncompressed(
     slice_limit: usize,
     atom: &mut dyn FnMut(&str) -> Result<(), SelectedEtfDecodeFailure>,
 ) -> Result<Option<B2tMeasure>, SelectedEtfDecodeFailure> {
+    if slice_limit == 0 {
+        return Ok(None);
+    }
     let mut source = Source::new(bytes, limits)?;
     let mut pending = SmallVec::<[(usize, u32); 16]>::new();
     pending.push((1, 0));
@@ -280,6 +344,7 @@ pub fn b2t_measure_uncompressed(
             return Ok(None);
         }
         let layout = match event {
+            ParsedEvent::SyntheticAtom(_) => dreamvm_term::YoungBuildLayout::default(),
             ParsedEvent::Atom(name) => {
                 name.with_utf8(&mut *atom)??;
                 dreamvm_term::YoungBuildLayout::default()
@@ -373,6 +438,38 @@ mod tests {
 
     fn check_atom(_: &str) -> Result<(), SelectedEtfDecodeFailure> {
         Ok(())
+    }
+
+    #[test]
+    fn native_record_definition_metadata_has_no_wire_depth_or_safe_boolean_check() {
+        let value = erly_etf::Term::native_record(erly_etf::NativeRecord {
+            module: erly_symbols::Atom::known("fixture"),
+            name: erly_symbols::Atom::known("empty"),
+            is_exported: true,
+            fields: Vec::new(),
+        });
+        let bytes = erly_etf::encode_with_prefix(&value);
+        let mut names = Vec::new();
+        let measured = b2t_measure_uncompressed(
+            &bytes,
+            false,
+            DecodeLimits {
+                max_depth: 0,
+                ..DecodeLimits::default()
+            },
+            usize::MAX,
+            &mut |name| {
+                assert_ne!(name, "true", "the flag is not a safe wire-atom effect");
+                names.push(name.to_owned());
+                Ok(())
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(names, ["fixture", "empty"]);
+        assert_eq!(measured.bytes_used, bytes.len());
+        assert_eq!(measured.physical_words, 8);
+        assert_eq!(measured.cold_slots, 1);
     }
 
     #[test]

@@ -35,7 +35,10 @@ fn run_fixture(function: &str, arguments: &[Term]) -> (Term, StorageAccessCounts
     let entry = scheduler
         .prepare_selected_direct_entry(scheduler.atom_table().intern(function).unwrap(), arguments)
         .unwrap();
-    let options = if function == "encode_reductions" {
+    let options = if matches!(
+        function,
+        "encode_reductions" | "decode_reductions" | "decode_unaligned_reductions"
+    ) {
         SpawnOpts {
             min_heap_size: Some(100_000),
             ..SpawnOpts::default()
@@ -620,4 +623,141 @@ fn nonbyte_prefix_and_improper_tail_debit_match_pinned_otp() {
         }
     }
     assert!(rows.next().is_none());
+}
+
+#[test]
+fn actual_decode_work_boundaries_match_pinned_otp_exactly() {
+    fn tuple(arity: u8) -> Vec<u8> {
+        let mut bytes = vec![131, 104, arity];
+        for _ in 0..arity {
+            bytes.extend_from_slice(&[97, 1]);
+        }
+        bytes
+    }
+    fn map(pairs: u8) -> Vec<u8> {
+        let mut bytes = vec![131, 116, 0, 0, 0, pairs];
+        for key in 0..pairs {
+            bytes.extend_from_slice(&[97, key, 97, 1]);
+        }
+        bytes
+    }
+    fn native_chain(depth: usize) -> Vec<u8> {
+        let mut term = Term::SmallInteger(1);
+        for _ in 0..depth {
+            term = Term::native_record(erly_etf::NativeRecord {
+                module: erly_symbols::Atom::known("fixture"),
+                name: erly_symbols::Atom::known("chain"),
+                is_exported: true,
+                fields: vec![(erly_symbols::Atom::known("field"), term)],
+            });
+        }
+        erly_etf::encode_with_prefix(&term)
+    }
+    let mut cases = vec![
+        vec![131, 106],
+        tuple(41),
+        tuple(42),
+        tuple(83),
+        tuple(84),
+        map(0),
+        map(31),
+        map(32),
+        native_chain(1),
+        native_chain(64),
+    ];
+    for len in [125_u16, 126] {
+        let mut bytes = vec![131, 107];
+        bytes.extend_from_slice(&len.to_be_bytes());
+        bytes.resize(bytes.len() + usize::from(len), 7);
+        cases.push(bytes);
+    }
+    for len in [1007_u32, 1008] {
+        let mut bytes = vec![131, 109];
+        bytes.extend_from_slice(&len.to_be_bytes());
+        bytes.resize(bytes.len() + len as usize, 7);
+        cases.push(bytes);
+    }
+    let mut compressed = vec![131, 80, 0, 0, 0, 1, 0x78, 0x01];
+    for _ in 0..30 {
+        compressed.extend_from_slice(&[0, 0, 0, 255, 255]);
+    }
+    compressed.extend_from_slice(&[1, 1, 0, 254, 255, 106, 0, 107, 0, 107]);
+    cases.push(compressed);
+    let unaligned = [cases[12].clone(), cases[13].clone()];
+    let cases: Vec<_> = cases
+        .into_iter()
+        .map(|bytes| ("decode_reductions", bytes))
+        .chain(
+            unaligned
+                .into_iter()
+                .map(|bytes| ("decode_unaligned_reductions", bytes)),
+        )
+        .collect();
+    let wire_cases = cases
+        .iter()
+        .map(|(function, bytes)| {
+            format!(
+                "{{{function},<<{}>>}}",
+                bytes
+                    .iter()
+                    .map(u8::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().unwrap();
+    otp.require_canonical_beam().unwrap();
+    let fixture = dreamvm_test_fixtures::fixture_path("fenced_etf_encode").with_extension("");
+    let eval = format!(
+        "{{module,fenced_etf_encode}}=code:load_abs(\"{}\"), P=self(), \
+        Rows=[begin Child=spawn_opt(fun()->P!{{self(),apply(fenced_etf_encode,F,[B,[]])}} end, \
+            [{{min_heap_size,100000}}]), receive {{Child,{{Cost,_}}}}->Cost end end || {{F,B}}<-[{wire_cases}]], \
+        ok=file:write_file(\"/dev/stdout\",term_to_binary(Rows)),halt().",
+        fixture.display(),
+    );
+    let output = std::process::Command::new("timeout")
+        .arg("20s")
+        .arg(otp.executable("erl").unwrap())
+        .args(["+S", "1:1", "+A", "1", "-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let oracle = erly_etf::decode_with_prefix(&output.stdout).unwrap();
+    let Term::List {
+        elements: oracle, ..
+    } = &oracle
+    else {
+        panic!("codec reduction rows");
+    };
+    fn integer(term: &Term) -> i64 {
+        match term {
+            Term::SmallInteger(n) => i64::from(*n),
+            Term::Integer(n) => i64::from(*n),
+            _ => panic!("reduction count {term:?}"),
+        }
+    }
+    let mut actual = Vec::new();
+    for (function, bytes) in cases {
+        let (result, _) = run_fixture(function, &[Term::Binary(bytes), Term::Nil]);
+        let Term::Tuple(fields) = &result else {
+            panic!("decode reduction bracket");
+        };
+        actual.push(integer(&fields[0]));
+    }
+    let expected: Vec<_> = oracle.iter().map(integer).collect();
+    // The same bytecode brackets cancel fixed process_info and BIF ingress.
+    // No tolerance hides a whole reduction at an exact /128 boundary.
+    let actual_delta: Vec<_> = actual.iter().map(|cost| cost - actual[0]).collect();
+    let expected_delta: Vec<_> = expected.iter().map(|cost| cost - expected[0]).collect();
+    assert_eq!(
+        actual_delta, expected_delta,
+        "structure, payload, inflation and alignment codec fees"
+    );
 }

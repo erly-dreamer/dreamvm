@@ -868,8 +868,8 @@ fn young_cursor_measured_cold_admission_grows_empty_and_full_directories() {
     // seat generation advances when the discarded value is actually reclaimed.
 }
 
-struct DecodedMapEvents(std::vec::IntoIter<YoungBuildEvent<'static>>);
-impl YoungBuildSource for DecodedMapEvents {
+struct CursorBuildEvents(std::vec::IntoIter<YoungBuildEvent<'static>>);
+impl YoungBuildSource for CursorBuildEvents {
     fn next(&mut self, _: u32) -> Result<YoungBuildEvent<'_>, YoungAllocError> {
         self.0
             .next()
@@ -877,13 +877,13 @@ impl YoungBuildSource for DecodedMapEvents {
     }
 }
 
-fn decoded_small_map_events(pairs: usize) -> DecodedMapEvents {
+fn decoded_small_map_events(pairs: usize) -> CursorBuildEvents {
     let mut events = vec![YoungBuildEvent::Map(pairs)];
     for key in (0..pairs).rev() {
         events.push(YoungBuildEvent::Small(key as i64));
         events.push(YoungBuildEvent::Small(key as i64 * 2));
     }
-    DecodedMapEvents(events.into_iter())
+    CursorBuildEvents(events.into_iter())
 }
 
 #[test]
@@ -976,4 +976,86 @@ fn young_cursor_decoded_map_route_capacity_miss_rolls_back_final_leaves() {
         .unwrap()
         .is_some()
     );
+}
+
+#[test]
+fn young_cursor_decoded_records_preserve_declaration_order_and_physical_stock() {
+    for fields in [0, 1, 3, 65] {
+        let domain = Domain::new();
+        let mut owner = copy_destination(&domain, 8192, 1);
+        let module = crate::atom_registry::intern("cursor_native_module");
+        let name = crate::atom_registry::intern("cursor_native_record");
+        let mut names: Vec<_> = (0..fields)
+            .map(|index| {
+                crate::atom_registry::intern(&format!("cursor_native_{fields}_field_{index}"))
+            })
+            .collect();
+        if fields > 1 {
+            names.rotate_left(1);
+        }
+        let mut events = vec![
+            YoungBuildEvent::NativeRecord(fields),
+            YoungBuildEvent::NativeRecordDefinition(fields),
+            YoungBuildEvent::Atom(module.clone()),
+            YoungBuildEvent::Atom(name.clone()),
+            YoungBuildEvent::Atom(crate::atom_registry::intern("true")),
+        ];
+        events.extend(names.iter().cloned().map(YoungBuildEvent::Atom));
+        events.extend((0..fields).map(|index| YoungBuildEvent::Small(index as i64)));
+        let mut state = RegionSetSegmentState::default();
+        let mut segment = owner.open_segment(&mut state);
+        let word = build_young(&mut segment, |cursor| {
+            let word = cursor.build_from_source(&mut CursorBuildEvents(events.into_iter()))?;
+            let expected = if fields == 0 { 8 } else { fields * 3 + 9 };
+            assert_eq!(cursor.allocation_report().physical_words, expected);
+            assert_eq!(cursor.allocation_report().allocation_words, expected);
+            Ok(word)
+        })
+        .unwrap()
+        .unwrap();
+        let mut roots = [word];
+        for kind in [
+            None,
+            Some(RegionSetCollectionKind::Minor),
+            Some(RegionSetCollectionKind::Full),
+        ] {
+            if let Some(kind) = kind {
+                segment
+                    .owner_mut()
+                    .compact_stopped_roots(&domain.lease, kind, &mut roots)
+                    .unwrap();
+            }
+            segment
+                .with_term_ref(roots[0], |term| {
+                    term.with_native_record(|record| {
+                        assert_eq!(record.module(), module.atom());
+                        assert_eq!(record.name(), name.atom());
+                        assert!(record.is_exported());
+                        assert_eq!(record.field_count(), fields);
+                        for (index, name) in names.iter().enumerate() {
+                            assert_eq!(record.field_name(index), Some(name.atom()));
+                        }
+                    })
+                    .unwrap()
+                    .unwrap();
+                    for index in 0..fields {
+                        assert_eq!(
+                            term.with_native_record_field_at(index, |value| value.as_small())
+                                .unwrap(),
+                            Some(Some(index as i64))
+                        );
+                    }
+                })
+                .unwrap();
+            assert!(
+                segment
+                    .owner()
+                    .core
+                    .as_ref()
+                    .unwrap()
+                    .validate_geometry()
+                    .is_ok()
+            );
+        }
+    }
 }

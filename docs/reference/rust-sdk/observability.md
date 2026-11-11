@@ -58,6 +58,11 @@ including when ordinary send tracing is enabled. Trace work and message copy
 work are accounted separately. Other yielding BIF semantic paths retain their
 current accounting.
 
+`binary_to_term/1,2` adds codec work for the decoded structure and payload.
+Unaligned input also adds copying work; compressed input adds produced
+inflation bytes. Private runtime slices do not each add a codec charge.
+Call entry and any collection remain visible separately.
+
 `erts_internal:term_to_string/2` and `erlang:display/1` each pay their
 ordinary call entry. Their bounded diagnostic rendering, map-key ordering,
 and output construction do not add reductions. They can still yield while

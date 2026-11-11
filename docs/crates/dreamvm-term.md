@@ -91,8 +91,11 @@ Flat fields or private HAMT leaves before canonical ordering and routing.
 Inner routing depth is bounded by the hash width; nested keys finish through
 the iterative child writer first. Large-map layout initially counts leaves,
 with additional inner nodes admitted by the same transactional capacity
-check. Duplicate keys reject the complete unpublished result. Measured cold
-admission reserves the
+check. Duplicate keys reject the complete unpublished result. Decoded native
+records fill their final definition, ordinal tuple and cold child array.
+Canonical hashing precedes in-place field/value sorting; permutation inversion
+preserves declaration ordinals without a separate name or value bank.
+Measured cold admission reserves the
 existing directory, Young enumeration and free-seat backing before the cursor
 opens, accounting for reusable vacancies separately from directory extent.
 The segment requalifies geometry after that reservation. The process heap owns

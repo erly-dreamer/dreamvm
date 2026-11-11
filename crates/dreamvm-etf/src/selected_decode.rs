@@ -1372,18 +1372,18 @@ impl DirectRecipeDecoder {
     }
 
     fn resume(&mut self, budget: usize) -> Result<DirectRecipeProgress, SelectedEtfDecodeFailure> {
-        // `work_charged` bounds the slice. `billed` is the same walk in OTP's
-        // units: one per term read and unwound, one per string character, an
-        // eighth per binary byte, and nothing for the digits of a bignum, as
-        // `dec_term` bills them (`external.c`), plus the term's unit in the size
-        // pass (`decoded_size`). The caller bills what is returned, so a call
-        // reports up to two units for each unit of slice work.
+        // Physical reads, scalar copies and continuation advances bound this
+        // slice. Logical OTP work is separate: tags cost one unit in each
+        // pass; only the structures that initialize charged links add them.
+        // Inline identity/fun metadata has size-pass work but no second tag
+        // traversal. See pinned external.c decoded_size and dec_term.
         let mut work_charged = 0usize;
         let mut billed = 0usize;
         while work_charged < budget {
             let phase = std::mem::replace(&mut self.phase, DirectDecodePhase::Complete);
             match phase {
                 DirectDecodePhase::Read { depth } => {
+                    let tag = self.bytes.get(self.input.pos).copied();
                     if self.bytes.get(self.input.pos) == Some(&direct_tag::RECORD) {
                         self.phase = self.begin_record_header(depth)?;
                     } else if let Some(scalar) = self.begin_scalar()? {
@@ -1412,9 +1412,23 @@ impl DirectRecipeDecoder {
                         }
                     }
                     work_charged += 1;
-                    // The term's unit in OTP's size pass, then its unit in the
-                    // decode pass.
-                    billed += 2;
+                    billed += match tag {
+                        Some(direct_tag::LOCAL) => 1,
+                        Some(
+                            direct_tag::PID
+                            | direct_tag::NEW_PID
+                            | direct_tag::PORT
+                            | direct_tag::NEW_PORT
+                            | direct_tag::V4_PORT
+                            | direct_tag::REFERENCE
+                            | direct_tag::NEW_REFERENCE
+                            | direct_tag::NEWER_REFERENCE,
+                        ) => 3,
+                        Some(direct_tag::EXPORT) => 5,
+                        Some(direct_tag::NEW_FUN) => 7,
+                        Some(direct_tag::RECORD) => 4,
+                        _ => 2,
+                    };
                 }
                 DirectDecodePhase::RecordHeader {
                     depth,
@@ -1424,6 +1438,7 @@ impl DirectRecipeDecoder {
                     is_exported,
                     field_names,
                 } => {
+                    let reads_name = field_names.len() < count;
                     self.phase = self.advance_record_header(
                         depth,
                         count,
@@ -1433,7 +1448,7 @@ impl DirectRecipeDecoder {
                         field_names,
                     )?;
                     work_charged += 1;
-                    billed += 1;
+                    billed += usize::from(reads_name);
                 }
                 DirectDecodePhase::LocalHash(hash) => {
                     let (phase, charged) = self.advance_local_hash(hash, budget - work_charged)?;
@@ -1447,9 +1462,17 @@ impl DirectRecipeDecoder {
                         DirectScalar::Binary { .. } => 8,
                         DirectScalar::String { .. } => 1,
                     };
+                    let previous_bytes = match &scalar {
+                        DirectScalar::Binary { bytes, .. } => bytes.len(),
+                        _ => 0,
+                    };
                     let (pending, charged) = self.advance_scalar(scalar, budget - work_charged)?;
                     work_charged += charged;
-                    billed += charged.checked_div(rate).unwrap_or(0);
+                    billed += if rate == 8 {
+                        (previous_bytes + charged) / 8 - previous_bytes / 8
+                    } else {
+                        charged.checked_div(rate).unwrap_or(0)
+                    };
                     let remains_pending = pending.is_some();
                     self.phase = match pending {
                         Some(scalar) => DirectDecodePhase::Scalar(scalar),
@@ -1460,9 +1483,14 @@ impl DirectRecipeDecoder {
                     }
                 }
                 DirectDecodePhase::Unwind => {
+                    let link_work = match self.frames.last() {
+                        Some((DirectDecodeFrame::Tuple { .. }, _)) => 1,
+                        Some((DirectDecodeFrame::List { remaining, .. }, _)) if *remaining > 2 => 1,
+                        _ => 0,
+                    };
                     self.phase = self.unwind_one()?.unwrap_or(DirectDecodePhase::Unwind);
                     work_charged += 1;
-                    billed += 1;
+                    billed += link_work;
                 }
                 DirectDecodePhase::Complete => {
                     self.phase = DirectDecodePhase::Complete;
@@ -2601,7 +2629,7 @@ impl SelectedEtfDecodeSession {
                 error: SelectedEtfDecodeFailure::Badarg(EtfError::Decode(
                     erly_etf::DecodeError::Truncated,
                 )),
-                work_charged: 1,
+                work_charged: 0,
             };
         }
         if self.raw.get(1) == Some(&direct_tag::COMPRESSED) {
@@ -2610,7 +2638,7 @@ impl SelectedEtfDecodeSession {
                     error: SelectedEtfDecodeFailure::Badarg(EtfError::Decode(
                         erly_etf::DecodeError::Truncated,
                     )),
-                    work_charged: 1,
+                    work_charged: 0,
                 };
             };
             let declared = usize::try_from(u32::from_be_bytes(
@@ -2625,14 +2653,14 @@ impl SelectedEtfDecodeSession {
                         size: declared,
                         max: self.decode_limits.max_size_bytes,
                     }),
-                    work_charged: 1,
+                    work_charged: 0,
                 };
             }
             let mut inflated = Vec::new();
             if inflated.try_reserve_exact(declared).is_err() {
                 return SelectedEtfDecodeProgress::Failed {
                     error: SelectedEtfDecodeFailure::Capacity,
-                    work_charged: 1,
+                    work_charged: 0,
                 };
             }
             self.state = SelectedEtfDecodeState::Inflate {
@@ -2659,7 +2687,7 @@ impl SelectedEtfDecodeSession {
         }
         SelectedEtfDecodeProgress::Pending {
             session: self,
-            work_charged: 1,
+            work_charged: 0,
         }
     }
 
@@ -2713,7 +2741,9 @@ impl SelectedEtfDecodeSession {
         let consumed = usize::try_from(inflater.total_in() - before_in).unwrap_or(usize::MAX);
         let produced = usize::try_from(inflater.total_out() - before_out).unwrap_or(usize::MAX);
         inflated.truncate(old_len + produced.min(output_capacity));
-        let work_charged = consumed.max(produced).min(byte_budget);
+        // B2TUncompressChunk debits produced output. Zlib framing can
+        // consume an entire physical input slice without codec work.
+        let work_charged = produced;
         if inflated.len() > declared {
             return SelectedEtfDecodeProgress::Failed {
                 error: SelectedEtfDecodeFailure::Badarg(EtfError::Decode(
@@ -3404,7 +3434,7 @@ mod tests {
                     session: next,
                     work_charged,
                 } => {
-                    assert!(work_charged <= budget * 2);
+                    assert!(work_charged <= budget * 7);
                     charges.push(work_charged);
                     session = next;
                 }
@@ -3412,7 +3442,7 @@ mod tests {
                     request,
                     work_charged,
                 } => {
-                    assert!(work_charged <= budget * 2);
+                    assert!(work_charged <= budget * 7);
                     charges.push(work_charged);
                     let resolution = match request.effect() {
                         SelectedEtfDecodeEffect::RecoverMagic { reference } => {
@@ -3431,7 +3461,7 @@ mod tests {
                     decoded,
                     work_charged,
                 } => {
-                    assert!(work_charged <= budget * 2);
+                    assert!(work_charged <= budget * 7);
                     charges.push(work_charged);
                     return (decoded, charges);
                 }
@@ -3539,20 +3569,104 @@ mod tests {
         binary.extend_from_slice(&[9; 16]);
         let mut string = vec![131, 107, 0, 100];
         string.extend_from_slice(&[b'a'; 100]);
-        // A term costs two units when read, one when unwound, and finishing
-        // costs one more. Payload is billed on top of that.
+        // Scalar tags cost one size-pass and one decode-pass unit. Root
+        // completion and version preparation add no codec work.
         let term = total(&[131, 97, 5]);
-        assert_eq!(term, 4, "small integer");
+        assert_eq!(term, 2, "small integer");
         assert_eq!(total(&bignum), term, "ten digits are free");
         assert_eq!(
             total(&binary),
             term + 16 / 8,
             "sixteen bytes cost two units"
         );
-        assert!(
-            (term + 100..=term + 102).contains(&total(&string)),
-            "a unit per character"
-        );
+        assert_eq!(total(&string), term + 100, "a unit per character");
+    }
+
+    #[test]
+    fn successful_decode_work_is_invariant_across_physical_slice_sizes() {
+        let domain = VmIdentityDomain::new();
+        let mut tuple = vec![131, 104, 84];
+        for _ in 0..84 {
+            tuple.extend_from_slice(&[97, 1]);
+        }
+        let mut map = vec![131, 116, 0, 0, 0, 31];
+        for key in 0..31 {
+            map.extend_from_slice(&[97, key, 97, 1]);
+        }
+        let mut list = vec![131, 108, 0, 0, 0, 84];
+        for _ in 0..84 {
+            list.extend_from_slice(&[97, 1]);
+        }
+        list.push(106);
+        let mut binary = vec![131, 109, 0, 0, 0, 17];
+        binary.extend_from_slice(&[7; 17]);
+        let mut string = vec![131, 107, 0, 125];
+        string.extend_from_slice(&[7; 125]);
+        let node = Atom::known("nonode@nohost");
+        let creator = Pid::new(node, 0, 0, 0);
+        let pid = erly_etf::encode_with_prefix(&Term::Pid(creator.clone()));
+        let export = erly_etf::encode_with_prefix(&Term::Export(Export {
+            module: Atom::known("erlang"),
+            function: Atom::known("length"),
+            arity: 1,
+        }));
+        let fun = erly_etf::encode_with_prefix(&Term::new_fun(NewFun {
+            size: 0,
+            arity: 0,
+            uniq: [3; 16],
+            index: 1,
+            module: Atom::known("fixture"),
+            old_index: 1,
+            old_uniq: 2,
+            pid: creator,
+            free_vars: vec![Term::SmallInteger(7)],
+        }));
+        let mut record = Term::SmallInteger(1);
+        for _ in 0..64 {
+            record = Term::native_record(erly_etf::NativeRecord {
+                module: Atom::known("fixture"),
+                name: Atom::known("chain"),
+                is_exported: true,
+                fields: vec![(Atom::known("field"), record)],
+            });
+        }
+        let record = erly_etf::encode_with_prefix(&record);
+        // Empty stored DEFLATE blocks consume framing without producing
+        // bytes. OTP bills inflation output, independently of physical slices.
+        let mut compressed = vec![131, 80, 0, 0, 0, 1, 0x78, 0x01];
+        for _ in 0..30 {
+            compressed.extend_from_slice(&[0, 0, 0, 255, 255]);
+        }
+        compressed.extend_from_slice(&[1, 1, 0, 254, 255, 106, 0, 107, 0, 107]);
+        for (bytes, expected) in [
+            (vec![131, 106], 2),
+            (tuple, 254),
+            (map, 126),
+            (list, 255),
+            (binary, 4),
+            (string, 127),
+            (pid, 3),
+            (export, 5),
+            (fun, 9),
+            (record, 322),
+            (compressed, 3),
+        ] {
+            for budget in [1, 7, 31, 32768] {
+                let session = SelectedEtfDecodeSession::new(
+                    bytes.clone().into_boxed_slice(),
+                    SelectedEtfDecodeOptions::new(false, false),
+                    domain.clone(),
+                    SelectedEtfTermBuildLimits::unlimited(),
+                );
+                let (_, charges) = drive_decode_with_budget(session, &domain, budget);
+                assert_eq!(
+                    charges.iter().sum::<usize>(),
+                    expected,
+                    "codec work differs for budget={budget}, wire tag={}",
+                    bytes[1]
+                );
+            }
+        }
     }
 
     /// Malformed input is an error value, never a panic: every truncation and

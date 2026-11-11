@@ -397,6 +397,7 @@ enum SelectedEtfRuntime {
         bytes: Vec<u8>,
         copied: usize,
         target_len: usize,
+        charge_alignment: bool,
     },
     Decoding(dreamvm_etf::SelectedEtfDecodeSession),
     DecodeReady {
@@ -850,6 +851,12 @@ impl SelectedEtfContinuation {
                         );
                         return Ok(YieldingBifStep::Yielded { reductions: 1 });
                     }
+                    // OTP B2TPrepare bills a copy only for an unaligned
+                    // source. Other reasons to decline retained input do not
+                    // authorize that fee. Keep only the qualified scalar.
+                    let charge_alignment = context
+                        .etf_iovec_binary_source(self.source)?
+                        .is_some_and(|source| !source.is_byte_aligned());
                     let mut bytes = Vec::new();
                     if bytes.try_reserve_exact(len).is_err() {
                         self.runtime = SelectedEtfRuntime::New { budget: None };
@@ -861,6 +868,7 @@ impl SelectedEtfContinuation {
                         bytes,
                         copied: 0,
                         target_len: len,
+                        charge_alignment,
                     };
                     Ok(YieldingBifStep::Yielded { reductions: 1 })
                 }
@@ -1882,6 +1890,7 @@ impl SelectedEtfContinuation {
                 mut bytes,
                 copied,
                 target_len,
+                charge_alignment,
             } => {
                 let take = (target_len - copied).min(SELECTED_ETF_WORK_PER_SLICE as usize * 128);
                 let end = copied + take;
@@ -1911,6 +1920,7 @@ impl SelectedEtfContinuation {
                                 bytes,
                                 copied,
                                 target_len,
+                                charge_alignment,
                             };
                             return Ok(YieldingBifStep::Yielded { reductions: 1 });
                         }
@@ -1919,12 +1929,16 @@ impl SelectedEtfContinuation {
                         }
                     }
                 }
+                if charge_alignment {
+                    self.bill(end / 8 - copied / 8);
+                }
                 let reductions = 0;
                 if end < target_len {
                     self.runtime = SelectedEtfRuntime::DecodeCopy {
                         bytes,
                         copied: end,
                         target_len,
+                        charge_alignment,
                     };
                     return Ok(YieldingBifStep::Yielded { reductions });
                 }

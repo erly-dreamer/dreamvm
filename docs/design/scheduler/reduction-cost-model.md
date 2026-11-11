@@ -194,8 +194,8 @@ Current source-backed dynamic charges include:
 | `maps:from_list/1` | `len(arg1) / 40` |
 | `maps:keys/1`, `maps:values/1` | `len(arg1) / 15` |
 
-`setelement/3`, `make_tuple/2,3`, `term_to_binary/1,2`, and the checked crypto
-hash path remain baseline-only because the pinned OTP implementation does not
+`setelement/3`, `make_tuple/2,3`, and the checked crypto hash path remain
+baseline-only because the pinned OTP implementation does not
 apply a matching proportional charge on the common path.
 
 ### Work reported by the body
@@ -209,7 +209,6 @@ returns.
 This path covers, among other operations:
 
 - `phash2/1,2`, using the nodes visited by the hash walk;
-- `binary_to_term/1,2`, using the bytes decoded;
 - `iolist_to_binary/1` and `iolist_size/1`, using the cons cells the walk
   visited, at OTP's `ERTS_IOLIST_SIZE_YIELDS_COUNT_PER_RED` of eight cells per
   reduction with a one-reduction floor. A `len(argN)` descriptor cannot serve
@@ -232,6 +231,16 @@ many slices it took, and yields between slices. Only lists past the descriptor's
 old 160,000-cell scan cap change what they are charged: they used to be capped
 at 10,000 reductions regardless of length, and are now charged for the cells
 actually walked.
+
+Selected ETF continuations retain their own codec receipt. Encoding charges
+its semantic traversal at OTP's loop factor of 32. Successful decoding charges
+size-pass and decode-pass tags plus the actual structure-specific link work,
+string characters and whole binary payload words, at a loop factor of 128.
+Inline identity, fun and record header atoms contribute size-pass work without
+a second decode tag. Input alignment adds one unit per complete input word;
+inflation adds produced bytes. Private physical slices and zero-output zlib
+framing do not add fees, and partial payload words carry across slices. Call
+entry, collection and actual scheduler exhaustion remain separate boundaries.
 
 The channel is thread-local because one synchronous BIF body runs on a
 scheduler thread at a time. Every accounted exit drains it, including error

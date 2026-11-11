@@ -1137,8 +1137,13 @@ allowance after base and completion admission. The physical byte bound adds
 no semantic fee. Larger work retains the bounded selected continuation. Other input sources reserve their final buffer
 once, then append bounded borrowed windows before advancing the cursor. Recoverable source, build, or root
 refusals retain the byte prefix and cursor for retry; a missing source remains
-`badarg`. The original roots and per-window reduction contract remain
-unchanged.
+`badarg`. Qualified source alignment determines whether copying adds OTP's
+whole-input-word fee; aligned sources that need another copying fallback add
+none. Successful windows accumulate that fee once across retry. Structural
+decode and produced inflation bytes retain the lower codec's receipt across
+physical slices. Exact boundary controls cover successful uncompressed
+structures, unaligned copies and compressed framing independently of call
+entry and GC work.
 The selected decoder derives its term-count envelope from the first term's
 byte limit. This admits compact graphs beyond 65,536 terms while keeping
 checked allocation and the scalar-byte limit.

@@ -412,6 +412,53 @@ fn borrowed_flat_and_hamt_map_decoding_matches_pinned_otp() {
 }
 
 #[test]
+fn borrowed_native_record_wire_preserves_definition_order_on_pinned_otp() {
+    let mut scenario = Scenario::new();
+    for fields in [0, 1, 3, 65] {
+        let mut names: Vec<_> = (0..fields)
+            .map(|index| Atom::from_utf8(format!("native_wire_field_{index}").as_bytes()).unwrap())
+            .collect();
+        if fields > 1 {
+            names.rotate_left(1);
+        }
+        let record = EtfTerm::native_record(erly_etf::NativeRecord {
+            module: Atom::known("fixture"),
+            name: Atom::known("native_wire"),
+            is_exported: true,
+            fields: names
+                .into_iter()
+                .enumerate()
+                .map(|(index, name)| (name, EtfTerm::Integer(index as i32)))
+                .collect(),
+        });
+        let bytes = erly_etf::encode_with_prefix(&record);
+        let wire = bytes
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let Some(otp) = run_pinned_otp_call(&format!(
+            "encode2_tail({FIXTURE}:decode1_call(<<{wire}>>), [deterministic])"
+        )) else {
+            eprintln!("pinned OTP unavailable; native record differential excluded precisely");
+            return;
+        };
+        let pid = scenario.spawn("decode1_call", &[EtfTerm::Binary(bytes)]);
+        let decoded = scenario.drive_until_exit(&pid);
+        let options = EtfTerm::List {
+            elements: vec![atom("deterministic")],
+            tail: Box::new(EtfTerm::Nil),
+        };
+        let encoder = scenario.spawn("encode2_tail", &[decoded, options]);
+        assert_eq!(
+            scenario.drive_until_exit(&encoder),
+            otp,
+            "native record fields={fields}"
+        );
+    }
+}
+
+#[test]
 fn expired_magic_refs_fall_back_to_ordinary_references() {
     for (backend, otp_function) in [
         ("atomics", "expired_atomics"),

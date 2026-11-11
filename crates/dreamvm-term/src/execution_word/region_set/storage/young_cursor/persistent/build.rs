@@ -30,6 +30,10 @@ pub enum YoungBuildEvent<'bytes> {
     String(&'bytes [u8]),
     /// Tuple fields follow in ascending ordinal order.
     Tuple(usize),
+    /// A fresh declaration-order definition, followed by its field values.
+    NativeRecord(usize),
+    /// Module, name, export atom and declaration-order field names follow.
+    NativeRecordDefinition(usize),
     /// Map keys and values follow in alternating wire order.
     Map(usize),
     /// List heads follow, then one tail, including for an empty prefix.
@@ -129,6 +133,29 @@ impl YoungBuildEvent<'_> {
                 0,
                 0,
                 *arity,
+            ),
+            Self::NativeRecord(fields) => (
+                0,
+                1,
+                fields
+                    .checked_add(RECORD_INST_HEADER_WORDS)
+                    .ok_or_else(capacity)?,
+                fields.checked_add(1).ok_or_else(capacity)?,
+            ),
+            Self::NativeRecordDefinition(fields) => (
+                fields
+                    .checked_add(6)
+                    .and_then(|words| {
+                        if *fields == 0 {
+                            Some(words)
+                        } else {
+                            words.checked_add(fields.checked_add(1)?)
+                        }
+                    })
+                    .ok_or_else(capacity)?,
+                0,
+                0,
+                fields.checked_add(3).ok_or_else(capacity)?,
             ),
             Self::Map(pairs) => (
                 if *pairs <= 32 {
@@ -301,6 +328,28 @@ impl YoungCursor<'_> {
                             first: self.fresh_copy_index(word)? + 1,
                         },
                         arity,
+                    )
+                }
+                YoungBuildEvent::NativeRecord(fields) => {
+                    let count = fields
+                        .checked_add(1)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let children = self.copied_children_payload(count)?;
+                    let record = ResidentNativeRecordDescriptor::new(children).map_err(invalid)?;
+                    let word = self.alloc_cold_record(ColdRecord::NativeRecord(record))?;
+                    let CopyDestination::Cold { slot, .. } = self.copied_cold_destination(word)?
+                    else {
+                        return Err(invalid(()));
+                    };
+                    (CopyDestination::DecodedRecord { word, slot }, count)
+                }
+                YoungBuildEvent::NativeRecordDefinition(fields) => {
+                    let destination = self.begin_decoded_record_definition(fields)?;
+                    (
+                        destination,
+                        fields
+                            .checked_add(3)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?,
                     )
                 }
                 YoungBuildEvent::Map(pairs) => {
