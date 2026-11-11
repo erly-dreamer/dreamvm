@@ -582,10 +582,12 @@ that public root through the current source-qualified Area binding. The Area
 leaf participates in the same on-heap fit decision without forcing Fragment placement. Source exports that
 feed one Message recipe retain this purpose; independently exported trace
 labels keep their separate `copy_struct` rules.
-Payload-bearing references and other cold or literal
-graphs outside the supported capability retain copying gaps. Across distinct
-owners, complete message-purpose fit and copying for empty tuples and
-remaining unqualified cold graphs are unfinished.
+Fitting resident copies also preserve resource and magic-reference custody,
+fun environments, native-record definitions and match-context source edges.
+Binary windows keep their exact extent and writer epoch; each copied lease
+occurrence retains its original backing independently. This does not qualify
+every detached recipe or cross-owner literal admission. Legacy physically
+Flat maps above the small-map limit retain their existing fallback.
 
 The same-owner queue-mode transition expands its payload with literal-aware
 Message purpose. Its optional label is copied independently with OTP's
@@ -594,8 +596,17 @@ not reused.
 Qualified payload literal leaves retain their original backing. A label rooted
 in a retained literal area is copied through the area's checked object and
 map readers, including its structured children. Activated direct literals
-follow the same separate label copy purpose. A fitting copy stages
-the existing tail writer without a complete-root scan. Peer message copies
+follow the same separate label copy purpose. A fitting copy measures each occurrence through the current source and writes
+it through YoungCursor without graph-value or word-staging tables or a
+complete-root scan. The source reader lends one field or scalar at a time;
+no same-owner source projection survives a cursor mutation. Measurement uses
+fixed inline continuations, reusing one along a list spine. Excessive compound
+nesting declines this lexical attempt before writing. Output cohorts, copied
+cold payloads and final Fragment custody retain their necessary allocations.
+Both ordinary and private HAMT children use the shared typed field reader;
+a same-owner payload may retain a checked private literal child, while a label
+copies it into fresh private nodes. The copy loan owns the unpublished cursor
+until commit or rollback, including zero-word singleton cohorts. Peer message copies
 that encounter a literal Area or retained origin use detached delivery to
 preserve source qualification across owners. A capacity miss retains
 the expanded recipe privately, checks the original message roots against the

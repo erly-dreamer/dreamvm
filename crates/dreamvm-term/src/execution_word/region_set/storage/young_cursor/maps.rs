@@ -298,6 +298,21 @@ impl YoungCursor<'_> {
         Ok(RegionSetInlineMapUpdate::Updated { word })
     }
 
+    pub(super) fn reserve_flat_map(
+        &mut self,
+        values_len: usize,
+    ) -> Result<(usize, ExecutionWord), YoungAllocError> {
+        if values_len > 32 {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+        }
+        let header = ObjectStorageWord::header(ObjectKind::FlatMap, (values_len + 2) as u64)
+            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        let (start, word) = self.reserve(values_len + 3, DirectStartShape::Boxed)?;
+        self.core_mut().young.words[start] = header;
+        self.core_mut().young.words[start + 1] = ObjectStorageWord::from_raw(values_len as u64);
+        Ok((start, word))
+    }
+
     /// Append a FlatMap using an already ordered, qualified keys tuple.
     ///
     /// # Errors
@@ -314,14 +329,8 @@ impl YoungCursor<'_> {
         if values_len > 32 || arity != Some(values_len) {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
         }
-        let header = ObjectStorageWord::header(ObjectKind::FlatMap, (values_len + 2) as u64)
-            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-        let (start, word) = self.reserve(values_len + 3, DirectStartShape::Boxed)?;
-        self.core_mut().young.words[start..start + 3].copy_from_slice(&[
-            header,
-            ObjectStorageWord::from_raw(values_len as u64),
-            ObjectStorageWord::execution(keys),
-        ]);
+        let (start, word) = self.reserve_flat_map(values_len)?;
+        self.core_mut().young.words[start + 2] = ObjectStorageWord::execution(keys);
         for index in 0..values_len {
             let value = fill(self, index)?;
             self.qualify(&[value])?;

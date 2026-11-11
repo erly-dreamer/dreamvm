@@ -1,6 +1,8 @@
 //! Borrowed immutable values copied through the common nonmoving writer.
 
 use super::*;
+
+pub(in crate::execution_word::region_set::storage) mod message;
 use crate::execution_word::fragment_lifecycle::{
     B5ExternalIdentityHandoff, JoinedFragmentBinaryProjection, SharedFragmentRoot,
 };
@@ -20,6 +22,7 @@ fn invalid<T>(_: T) -> YoungAllocError {
 
 #[derive(Clone, Copy)]
 enum CopyValue<'a> {
+    Message(message::MessageSource<'a>),
     Root(&'a PersistentRoot),
     Fragment {
         source: &'a SharedFragmentRoot,
@@ -39,6 +42,10 @@ enum CopyValue<'a> {
 }
 
 enum CopyChildren<'a> {
+    Message {
+        reader: message::MessageReader<'a>,
+        fields: detach::RegionSetResidentFields,
+    },
     Fragment {
         source: &'a SharedFragmentRoot,
         fields: &'a [FragmentStorageWord],
@@ -58,6 +65,11 @@ enum CopyChildren<'a> {
 
 #[derive(Clone, Copy)]
 enum CopyDestination {
+    FlatHead {
+        word: ExecutionWord,
+        first: usize,
+        pair_count: usize,
+    },
     Cons {
         word: ExecutionWord,
         first: usize,
@@ -97,12 +109,15 @@ enum CopyStep<'a> {
 }
 
 impl<'a> CopyFrame<'a> {
-    fn child(&self) -> Result<Option<CopyValue<'a>>, YoungAllocError> {
+    fn child(&self, cursor: &YoungCursor<'_>) -> Result<Option<CopyValue<'a>>, YoungAllocError> {
         let index = self.next;
         if index == self.count {
             return Ok(None);
         }
         Ok(Some(match &self.children {
+            CopyChildren::Message { reader, fields } => {
+                CopyValue::Message(reader.child(cursor, *fields, index)?)
+            }
             CopyChildren::Fragment { source, fields } => CopyValue::Word {
                 source,
                 word: fields[index],
@@ -151,6 +166,13 @@ impl YoungCursor<'_> {
         &mut self,
         root: &PersistentRoot,
     ) -> Result<ExecutionWord, YoungAllocError> {
+        self.copy_cursor_value(CopyValue::Root(root))
+    }
+
+    fn copy_cursor_value(
+        &mut self,
+        mut value: CopyValue<'_>,
+    ) -> Result<ExecutionWord, YoungAllocError> {
         // Every placeholder and private link belongs to this logical build.
         // Caught errors cannot make its partially filled output committable.
         self.incomplete = self
@@ -158,7 +180,6 @@ impl YoungCursor<'_> {
             .checked_add(1)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         let mut frames = SmallVec::<[CopyFrame<'_>; 16]>::new();
-        let mut value = CopyValue::Root(root);
         loop {
             let mut word = match self.begin_persistent_copy(value)? {
                 CopyStep::Value(word) => word,
@@ -182,10 +203,10 @@ impl YoungCursor<'_> {
                             first,
                         };
                         parent.next = 0;
-                        value = parent.child()?.ok_or_else(|| invalid(()))?;
+                        value = parent.child(self)?.ok_or_else(|| invalid(()))?;
                         continue;
                     }
-                    if let Some(child) = frame.child()? {
+                    if let Some(child) = frame.child(self)? {
                         frames
                             .try_reserve(1)
                             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -203,7 +224,7 @@ impl YoungCursor<'_> {
                 };
                 self.write_persistent_child(parent, word)?;
                 parent.next += 1;
-                if let Some(child) = parent.child()? {
+                if let Some(child) = parent.child(self)? {
                     value = child;
                     break;
                 }
@@ -219,6 +240,7 @@ impl YoungCursor<'_> {
     ) -> Result<CopyStep<'a>, YoungAllocError> {
         loop {
             match value {
+                CopyValue::Message(source) => return source.begin(self),
                 CopyValue::Root(root) => {
                     let vm = self
                         .core()
@@ -550,33 +572,53 @@ impl YoungCursor<'_> {
         if let CopyDestination::Hamt { kind, .. } = frame.destination
             && !matches!(kind, DirectMapAllocationKind::Leaf)
         {
-            self.with_source(|source| {
-                let DecodedExecutionWord::Direct(reference) = child.decode().map_err(invalid)?
-                else {
-                    return Err(invalid(()));
-                };
-                let coordinate = source
-                    .direct_allocation_coordinate(reference, RelocationWordLocation::Root(0))
-                    .map_err(invalid)?;
-                let view = DirectMapAllocationView::at(source, coordinate.space, coordinate.index)
-                    .map_err(invalid)?
-                    .ok_or_else(|| invalid(()))?;
-                if coordinate.space != DirectSpace::Young
-                    || coordinate.index < self.initial.young_len
-                    || !view.is_private()
-                    || (matches!(kind, DirectMapAllocationKind::Collision { .. })
-                        && view.kind() != DirectMapAllocationKind::Leaf)
-                {
-                    return Err(invalid(()));
+            let retained = match &frame.children {
+                CopyChildren::Message { reader, fields } => {
+                    reader.retains_private_child(self, *fields, frame.next, child)?
                 }
-                Ok(())
-            })??;
+                _ => false,
+            };
+            if !retained {
+                self.with_source(|source| {
+                    let DecodedExecutionWord::Direct(reference) =
+                        child.decode().map_err(invalid)?
+                    else {
+                        return Err(invalid(()));
+                    };
+                    let coordinate = source
+                        .direct_allocation_coordinate(reference, RelocationWordLocation::Root(0))
+                        .map_err(invalid)?;
+                    let view =
+                        DirectMapAllocationView::at(source, coordinate.space, coordinate.index)
+                            .map_err(invalid)?
+                            .ok_or_else(|| invalid(()))?;
+                    if coordinate.space != DirectSpace::Young
+                        || coordinate.index < self.initial.young_len
+                        || !view.is_private()
+                        || (matches!(kind, DirectMapAllocationKind::Collision { .. })
+                            && view.kind() != DirectMapAllocationKind::Leaf)
+                    {
+                        return Err(invalid(()));
+                    }
+                    Ok(())
+                })??;
+            }
         } else {
             self.qualify(&[child])?;
         }
         let index = frame.next;
+        if let CopyDestination::FlatHead { pair_count, .. } = frame.destination
+            && index == 0
+            && self
+                .with_term_ref(child, |term| term.tuple_arity())?
+                .map_err(invalid)?
+                != Some(pair_count)
+        {
+            return Err(invalid(()));
+        }
         match frame.destination {
-            CopyDestination::Cons { first, .. }
+            CopyDestination::FlatHead { first, .. }
+            | CopyDestination::Cons { first, .. }
             | CopyDestination::Direct { first, .. }
             | CopyDestination::Hamt { first, .. } => {
                 self.core_mut().young.words[first + index] = ObjectStorageWord::execution(child);
@@ -592,6 +634,7 @@ impl YoungCursor<'_> {
             CopyDestination::Cold { slot, .. } => match &mut self.core_mut().cold[slot].record {
                 ColdRecord::Fun(record) => record.children.slots[index] = child,
                 ColdRecord::NativeRecord(record) => record.children.slots[index] = child,
+                ColdRecord::MatchContext(record) if index == 0 => record.source = child,
                 _ => return Err(invalid(())),
             },
         }
@@ -603,6 +646,13 @@ impl YoungCursor<'_> {
         frame: CopyFrame<'_>,
     ) -> Result<ExecutionWord, YoungAllocError> {
         match frame.destination {
+            CopyDestination::FlatHead {
+                word, pair_count, ..
+            } => {
+                self.account(pair_count + 3)?;
+                self.incomplete -= 1;
+                Ok(word)
+            }
             CopyDestination::Flat {
                 word,
                 keys,

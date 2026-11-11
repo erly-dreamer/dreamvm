@@ -1472,31 +1472,41 @@ fn same_owner_message_conversion_keeps_zero_word_cohort_without_carrier() {
     let domain = Domain::new();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let before = owner_projection_state(&owner);
-    let root = ExecutionWord::empty_tuple();
-    let mut commit = owner
-        .with_prepared_same_owner_message_conversion(
-            &domain.lease,
-            root,
-            Some(root),
-            RegionSetFragmentInstallVHeapBase::default(),
-            |attempt| match attempt {
-                RegionSetSameOwnerMessageConversionAttempt::Fit(loan) => {
-                    assert_eq!(loan.fragment_words(), 0);
-                    assert!(!loan.requires_fragment_slot());
-                    loan.commit_with_fragment_slot(|| panic!("zero-word copy has no carrier"))
-                        .unwrap()
-                }
-                RegionSetSameOwnerMessageConversionAttempt::NeedsInventory(_) => {
-                    panic!("zero-word copy cannot require growth")
-                }
-            },
-        )
-        .unwrap();
-    assert_eq!(
-        commit.take_cohort_outputs().unwrap().as_ref(),
-        &[root, root]
-    );
-    assert_eq!(owner_projection_state(&owner), before);
+    for (root, label) in [
+        (
+            ExecutionWord::empty_tuple(),
+            Some(ExecutionWord::empty_tuple()),
+        ),
+        (ExecutionWord::empty_tuple(), None),
+        (ExecutionWord::nil(), None),
+    ] {
+        let mut commit = owner
+            .with_prepared_same_owner_message_conversion(
+                &domain.lease,
+                root,
+                label,
+                RegionSetFragmentInstallVHeapBase::default(),
+                |attempt| match attempt {
+                    RegionSetSameOwnerMessageConversionAttempt::Fit(loan) => {
+                        assert_eq!(loan.fragment_words(), 0);
+                        assert!(!loan.requires_fragment_slot());
+                        loan.commit_with_fragment_slot(|| panic!("zero-word copy has no carrier"))
+                            .unwrap()
+                    }
+                    RegionSetSameOwnerMessageConversionAttempt::NeedsInventory(_) => {
+                        panic!("zero-word copy cannot require growth")
+                    }
+                },
+            )
+            .unwrap();
+        let outputs = commit.take_cohort_outputs().unwrap();
+        assert_eq!(outputs.len(), if label.is_some() { 2 } else { 1 });
+        assert_eq!(outputs[0], root);
+        if let Some(label) = label {
+            assert_eq!(outputs[1], label);
+        }
+        assert_eq!(owner_projection_state(&owner), before);
+    }
     owner.close();
 }
 

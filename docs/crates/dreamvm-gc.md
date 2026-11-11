@@ -1276,11 +1276,15 @@ Off-heap message purpose remains explicit without an on-heap fit receipt.
 Unsupported message families retain the original detached path. This boundary
 does not establish complete cold, literal or zero-word identity copy geometry.
 
-Fitting same-owner sends reuse the same graph expansion and vacant-tail writer,
-with placement selected from the actual incoming allocation budget. The
-original Task allowance bounds this lexical attempt. Large maps and variable
-cold records retain the bounded send-detach fallback, as do unsupported graphs
-and capacity misses.
+Fitting same-owner sends measure the qualified source without graph staging,
+then fill the shared YoungCursor with placement selected from the actual
+incoming allocation budget. Measurement has an inline continuation bound and
+reuses one continuation along a list spine. The original Task allowance bounds
+this lexical attempt. Unsupported graphs, deeper compound nesting and capacity
+misses retain the bounded send-detach fallback. The cursor loan publishes only
+after actual arrival custody is admitted; dropping it restores the private
+tail. A zero-word queue conversion still returns its ordered output cohort,
+including a singleton payload, without creating a Fragment carrier.
 
 Queued same-owner on-heap to Fragment conversion uses that lexical copy on a
 fit. On a miss, its already expanded payload and separate label stay in an

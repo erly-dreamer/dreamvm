@@ -140,6 +140,12 @@ impl RegionSetResidentFields {
                     index: field,
                 };
                 let word = {
+                    if plan.kind == DescriptorRecordKind::ResidentMatchContext {
+                        if field != 0 {
+                            return Err(invalid());
+                        }
+                        return Ok((record.match_context().source, location));
+                    }
                     let children = match plan.kind {
                         DescriptorRecordKind::ResidentFun => &record.fun().children.slots,
                         DescriptorRecordKind::ResidentFlatMap => &record.flat_map().children.slots,

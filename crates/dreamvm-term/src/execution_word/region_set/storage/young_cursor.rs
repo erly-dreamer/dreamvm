@@ -7,7 +7,7 @@ use super::*;
 
 mod hamt;
 mod maps;
-mod persistent;
+pub(super) mod persistent;
 
 /// Why a nonmoving construction transaction cannot finish.
 #[derive(Debug)]
@@ -613,6 +613,16 @@ impl<'seg> YoungCursor<'seg> {
         allocation_words: usize,
         mut data: impl FnMut(usize) -> u64,
     ) -> Result<ExecutionWord, YoungAllocError> {
+        self.alloc_inline_binary_from(kind, bit_len, allocation_words, |_, index| Ok(data(index)))
+    }
+
+    fn alloc_inline_binary_from(
+        &mut self,
+        kind: ObjectKind,
+        bit_len: u64,
+        allocation_words: usize,
+        mut data: impl FnMut(&Self, usize) -> Result<u64, YoungAllocError>,
+    ) -> Result<ExecutionWord, YoungAllocError> {
         let data_words = usize::try_from(bit_len.div_ceil(64))
             .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
         let header = ObjectStorageWord::header(kind, (2 + data_words) as u64)
@@ -623,7 +633,8 @@ impl<'seg> YoungCursor<'seg> {
         core.young.words[start + 1] = ObjectStorageWord::from_raw(BINARY_WINDOW_INLINE);
         core.young.words[start + 2] = ObjectStorageWord::from_raw(bit_len);
         for index in 0..data_words {
-            core.young.words[start + 3 + index] = ObjectStorageWord::from_raw(data(index));
+            let value = data(self, index)?;
+            self.core_mut().young.words[start + 3 + index] = ObjectStorageWord::from_raw(value);
         }
         self.account_as(2 + data_words, allocation_words)?;
         self.incomplete -= 1;
@@ -898,6 +909,10 @@ impl<'seg> YoungCursor<'seg> {
             young_binary_words_added: self.binary_credit.young_words,
             old_binary_words_added: self.binary_credit.old_words,
         }
+    }
+
+    pub(super) fn direct_words_written(&self) -> usize {
+        self.core().descriptor.young_len - self.initial.young_len
     }
 
     /// Publish the complete suffix and return committed semantic allocation.

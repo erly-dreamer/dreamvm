@@ -1,5 +1,12 @@
 //! Lexical graph copy into the original canonical nonmoving tail writer.
+use super::young_cursor::persistent::message::MessageMeasure;
 use super::*;
+
+enum CursorMessageAttempt<R, State> {
+    Completed(R),
+    Miss(State),
+    Unsupported(State),
+}
 
 /// One staged copy lent only while both original graph owners remain borrowed.
 /// Dropping this loan leaves the destination unchanged.
@@ -75,6 +82,7 @@ enum PreparedResidentGraphCopy<'a> {
     Cursor {
         cursor: YoungCursor<'a>,
         commit: RegionSetTermBuildCommit,
+        single_copy_words: Option<usize>,
     },
     Unchanged {
         destination: &'a mut RegionSetOwner,
@@ -110,8 +118,10 @@ impl RegionSetGraphCopyCommitLoan<'_> {
     #[doc(hidden)]
     pub fn message_copy_words(&self, role: usize) -> Option<usize> {
         match &self.prepared {
-            PreparedResidentGraphCopy::Cursor { commit, .. } if role == 0 => {
-                Some(commit.allocation_words.min(256_000))
+            PreparedResidentGraphCopy::Cursor {
+                single_copy_words, ..
+            } if self.message_copy_words.is_none() => {
+                (role == 0).then_some(*single_copy_words).flatten()
             }
             PreparedResidentGraphCopy::Unchanged { outputs, .. } if role < outputs.len() => Some(0),
             _ => self.message_copy_words.as_ref()?.get(role).copied(),
@@ -175,7 +185,7 @@ impl RegionSetGraphCopyCommitLoan<'_> {
                     .map_err(RegionSetTermBuildRejection::TermDomain)?;
                 Ok(destination.finish_prepared_term_tail_stage(&mut plan, self.binary_base, stage))
             }
-            PreparedResidentGraphCopy::Cursor { cursor, commit } => {
+            PreparedResidentGraphCopy::Cursor { cursor, commit, .. } => {
                 cursor.validate_publication(self.lease)?;
                 let report = cursor.commit().map_err(|error| match error {
                     YoungAllocError::Rejected(error) => error,
@@ -1552,6 +1562,209 @@ fn expand_message_graph(
 }
 
 impl RegionSetOwner {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the original source, placement, work receipt and callback state remain independent"
+    )]
+    fn try_cursor_message_copy<R, State>(
+        &mut self,
+        source_owner: Option<&Self>,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+        binary_base: RegionSetFragmentInstallVHeapBase,
+        allocation: Option<RegionSetIncomingMessageAllocation>,
+        work_budget: Option<usize>,
+        work_performed: &mut usize,
+        callback_state: State,
+        finish: impl for<'loan> FnOnce(State, RegionSetGraphCopyCommitLoan<'loan>) -> R,
+    ) -> Result<CursorMessageAttempt<R, State>, RegionSetTermBuildRejection> {
+        if roots.is_empty() {
+            return Ok(CursorMessageAttempt::Unsupported(callback_state));
+        }
+        let mut outputs = {
+            let mut words = Vec::new();
+            words
+                .try_reserve_exact(roots.len())
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            words.resize(roots.len(), ExecutionWord::nil());
+            Some(
+                finish_exact_box(words, roots.len())
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+            )
+        };
+        let mut fees = if roots.len() > 1 {
+            let mut fees = Vec::new();
+            fees.try_reserve_exact(roots.len())
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            fees.resize(roots.len(), 0usize);
+            Some(
+                finish_exact_box(fees, roots.len())
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+            )
+        } else {
+            None
+        };
+        let mut direct_words = 0usize;
+        let mut cold_slots = 0usize;
+        let mut allocation_words = 0usize;
+        let mut constructed_objects = 0usize;
+        let mut prices_send = true;
+        let mut measured_fees = [0usize; 1];
+        {
+            let target = LiveB5Source::open_region_set_detach(self)
+                .map_err(map_term_build_relocation_rejection)?;
+            let peer = source_owner
+                .map(LiveB5Source::open_region_set_detach)
+                .transpose()
+                .map_err(map_term_build_relocation_rejection)?;
+            let source = peer.as_ref().unwrap_or(&target);
+            let descriptor = target.descriptor;
+            let limit = if descriptor.old_capacity == 0 {
+                descriptor.young_capacity
+            } else {
+                descriptor
+                    .young_capacity
+                    .min(descriptor.old_capacity.saturating_sub(descriptor.old_len))
+            };
+            let direct_limit = limit.saturating_sub(descriptor.young_len);
+            let cold_bound = if source_owner.is_some() {
+                MAX_EXECUTION_EXTERNAL_OWNER_SLOT as usize
+            } else {
+                descriptor.cold_capacity
+            };
+            let cold_limit = cold_bound
+                .saturating_sub(target.core.cold.len())
+                .saturating_add(target.core.free_cold_slots.len());
+            for (role, root) in roots.iter().copied().enumerate() {
+                let measured = match YoungCursor::measure_message_root(
+                    source,
+                    root,
+                    source_owner.is_none(),
+                    role == 0,
+                    direct_limit.saturating_sub(direct_words),
+                    cold_limit.saturating_sub(cold_slots),
+                    work_budget,
+                    work_performed,
+                )? {
+                    MessageMeasure::Ready(measured) => measured,
+                    MessageMeasure::Miss => return Ok(CursorMessageAttempt::Miss(callback_state)),
+                    MessageMeasure::Unsupported => {
+                        return Ok(CursorMessageAttempt::Unsupported(callback_state));
+                    }
+                };
+                direct_words = direct_words
+                    .checked_add(measured.direct_words)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                cold_slots = cold_slots
+                    .checked_add(measured.cold_slots)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                allocation_words = allocation_words
+                    .checked_add(measured.allocation_words)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                constructed_objects = constructed_objects
+                    .checked_add(measured.constructed_objects)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                prices_send &= measured.prices_send;
+                if let Some(fees) = &mut fees {
+                    fees[role] = measured.allocation_words.min(256_000);
+                } else {
+                    measured_fees[0] = measured.allocation_words.min(256_000);
+                }
+            }
+        }
+        if source_owner.is_some() {
+            let core = self
+                .core
+                .as_ref()
+                .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            let additional = cold_slots.saturating_sub(core.free_cold_slots.len());
+            let extent = core
+                .cold
+                .len()
+                .checked_add(additional)
+                .ok_or(RegionSetTermBuildRejection::Capacity)?;
+            self.reserve_message_cold_capacity(extent)?;
+        }
+        let placement = allocation.map_or(HeapObjectPlacement::Fragment, |allocation| {
+            allocation.placement(Some(allocation_words))
+        });
+        let peer = source_owner
+            .map(LiveB5Source::open_region_set_detach)
+            .transpose()
+            .map_err(map_term_build_relocation_rejection)?;
+        let mut state = RegionSetSegmentState::default();
+        let mut segment = self.open_segment(&mut state);
+        let Some(mut cursor) = segment.open_young_cursor_in(placement)? else {
+            return Ok(CursorMessageAttempt::Miss(callback_state));
+        };
+        let mut exported_root = ExecutionWord::nil();
+        for (role, root) in roots.iter().copied().enumerate() {
+            let word = match cursor.copy_message_root(peer.as_ref(), root, role == 0) {
+                Ok(word) => word,
+                Err(YoungAllocError::OutOfSpace { .. }) => {
+                    return Ok(CursorMessageAttempt::Miss(callback_state));
+                }
+                Err(YoungAllocError::Rejected(error)) => return Err(error),
+            };
+            if role == 0 {
+                exported_root = word;
+            }
+            if let Some(outputs) = &mut outputs {
+                outputs[role] = word;
+            }
+        }
+        let report = cursor.allocation_report();
+        if report.allocation_words != allocation_words
+            || cursor.direct_words_written() != direct_words
+        {
+            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+        }
+        let young_binary_words = binary_base
+            .young_binary_words
+            .checked_add(report.young_binary_words_added)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let old_binary_words = binary_base
+            .old_binary_words
+            .checked_add(report.old_binary_words_added)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let fragment_span = cursor.prepare_fragment_span()?;
+        let commit = RegionSetTermBuildCommit {
+            cohort_outputs: outputs,
+            rewritten_existing_roots: None,
+            exported_root,
+            constructed_objects,
+            constructed_words: direct_words,
+            allocation_words,
+            fragment_words: if placement == HeapObjectPlacement::Fragment {
+                allocation_words
+            } else {
+                0
+            },
+            fragment_span,
+            replacement_young_binary_words: young_binary_words,
+            replacement_old_binary_words: old_binary_words,
+            retirement_incident: false,
+        };
+        if !prices_send {
+            fees = None;
+        }
+        let single_copy_words = (prices_send && roots.len() == 1).then_some(measured_fees[0]);
+        Ok(CursorMessageAttempt::Completed(finish(
+            callback_state,
+            RegionSetGraphCopyCommitLoan {
+                _source: source_owner,
+                lease,
+                prepared: PreparedResidentGraphCopy::Cursor {
+                    cursor,
+                    commit,
+                    single_copy_words,
+                },
+                binary_base,
+                message_copy_words: fees,
+            },
+        )))
+    }
+
     /// Prepare a fitting message copy within its original owner.
     #[doc(hidden)]
     #[allow(
@@ -1791,7 +2004,12 @@ impl RegionSetOwner {
         Ok(callback(Some(RegionSetGraphCopyCommitLoan {
             _source: source_owner,
             lease,
-            prepared: PreparedResidentGraphCopy::Cursor { cursor, commit },
+            prepared: PreparedResidentGraphCopy::Cursor {
+                cursor,
+                commit,
+                single_copy_words: matches!(purpose, ResidentGraphCopyPurpose::Message(_))
+                    .then_some(copy.words.min(256_000)),
+            },
             binary_base,
             message_copy_words: None,
         })))
@@ -1894,7 +2112,6 @@ impl RegionSetOwner {
         }
         if let ResidentGraphCopyPurpose::Message(allocation) = purpose {
             return self.with_prepared_message_copy(
-                source,
                 source_owner,
                 lease,
                 roots,
@@ -2214,6 +2431,25 @@ impl RegionSetOwner {
             self.shallow_validate_root_word(&source_identity, label)
                 .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
         }
+
+        let roots = [payload, label.unwrap_or(ExecutionWord::non_value())];
+        let roots = &roots[..if label.is_some() { 2 } else { 1 }];
+        let callback = match self.try_cursor_message_copy(
+            None,
+            lease,
+            roots,
+            binary_base,
+            incoming.flatten(),
+            work_budget,
+            work_performed,
+            callback,
+            |callback, loan| callback(RegionSetSameOwnerMessageConversionAttempt::Fit(loan)),
+        )? {
+            CursorMessageAttempt::Completed(result) => return Ok(result),
+            CursorMessageAttempt::Miss(callback) | CursorMessageAttempt::Unsupported(callback) => {
+                callback
+            }
+        };
 
         enum PreparedConversion {
             NeedsInventory(PreparedRegionSetSameOwnerMessageConversion),
@@ -2551,7 +2787,6 @@ impl RegionSetOwner {
     #[allow(clippy::too_many_arguments)]
     fn with_prepared_message_copy<R>(
         &mut self,
-        source: LiveB5Source<'_>,
         source_owner: &Self,
         lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
@@ -2591,107 +2826,24 @@ impl RegionSetOwner {
             }
             Ok(words)
         };
-        let (mut plan, copy_words, existing_roots, target_descriptor) = {
-            let target = LiveB5Source::open_region_set_detach(self)
-                .map_err(map_term_build_relocation_rejection)?;
-            let target_descriptor = target.descriptor;
-            let reader = RegionSetTermReadLoan {
-                owner: source_owner,
-                geometry: None,
-                source: std::cell::OnceCell::from(source),
-                _thread_bound: PhantomData,
-            };
-            let source = reader
-                .source
-                .get()
-                .expect("the graph source is already open");
-            let mut existing_roots = BuildVec::new_in(capture_allocator());
-            let (plan, copy_words) = match expand_message_graph(
-                source,
-                &reader,
-                roots,
-                target_descriptor.young_capacity - target_descriptor.young_len,
-                (MAX_EXECUTION_EXTERNAL_OWNER_SLOT as usize)
-                    .saturating_sub(target_descriptor.cold_len),
-                false,
-                &mut existing_roots,
-                None,
-                &mut 0,
-            )? {
-                MessageExpansion::Ready { plan, copy_words } => (plan, copy_words),
-                MessageExpansion::Overflow => {
-                    flat_words()?;
-                    return Ok(callback(None));
-                }
-                MessageExpansion::Unsupported => {
-                    return Ok(callback(None));
-                }
-            };
-            (plan, copy_words, existing_roots, target_descriptor)
-        };
-        let words = plan.allocation_words;
-        let cold_len = target_descriptor
-            .cold_len
-            .checked_add(plan.cold_descriptors)
-            .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        self.reserve_message_cold_capacity(cold_len)?;
-        let target = LiveB5Source::open_region_set_detach(self)
-            .map_err(map_term_build_relocation_rejection)?;
-        // An off-heap queue never receives its message on the heap.
-        let placement = allocation.map_or(HeapObjectPlacement::Fragment, |allocation| {
-            allocation.placement(Some(words))
-        });
-        let mut stage = Self::prepare_term_tail_in_source(
+        match self.try_cursor_message_copy(
+            Some(source_owner),
             lease,
-            &existing_roots,
-            &mut plan,
+            roots,
             binary_base,
-            &target,
+            allocation,
             None,
-            None,
-        )?;
-        if let Some(stage) = &mut stage {
-            stage.placement = placement;
-            if placement != HeapObjectPlacement::Fragment {
-                stage.fragment_span = None;
-            } else if stage.fragment_span.is_none()
-                && (stage.young_end > stage.descriptor.young_len || !stage.records.is_empty())
-            {
-                let mut cold_loci = BuildVec::new_in(capture_allocator());
-                cold_loci
-                    .try_reserve_exact(stage.records.len())
-                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                if !has_exact_build_capacity(&cold_loci, stage.records.len()) {
-                    return Err(RegionSetTermBuildRejection::Allocation);
-                }
-                cold_loci.extend(
-                    stage
-                        .records
-                        .iter()
-                        .map(|(record, _, slot)| (record.index, slot.generation)),
-                );
-                let cold_loci = finish_exact_build_box(cold_loci, stage.records.len())
-                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                stage.fragment_span = Some(RegionSetLiteralAreaFragmentSpan::from_committed_tail(
-                    target.marker().generation(),
-                    target.core.layout_generation,
-                    stage.descriptor.young_len,
-                    stage.young_end,
-                    cold_loci,
-                )?);
+            &mut 0,
+            callback,
+            |callback, loan| callback(Some(loan)),
+        )? {
+            CursorMessageAttempt::Completed(result) => Ok(result),
+            CursorMessageAttempt::Unsupported(callback) => Ok(callback(None)),
+            CursorMessageAttempt::Miss(callback) => {
+                flat_words()?;
+                Ok(callback(None))
             }
         }
-        Ok(callback(stage.map(|stage| RegionSetGraphCopyCommitLoan {
-            _source: Some(source_owner),
-            lease,
-            prepared: PreparedResidentGraphCopy::Graph {
-                destination: self,
-                plan,
-                stage,
-            },
-            binary_base,
-            message_copy_words: copy_words,
-        })))
     }
 
     /// Copy a lexical cohort immediately using the same staged commit.
