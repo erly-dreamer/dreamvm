@@ -8840,6 +8840,7 @@ enum B5BuildRejection {
     },
     MissingDescriptorInput,
     InternalPidDescriptor,
+    InternalRefDescriptor,
     InvalidAllocationLayout,
     AllocationFailure,
     #[cfg(test)]
@@ -14613,6 +14614,7 @@ fn map_empty_build_rejection(rejection: B5BuildRejection) -> RegionSetOwnerBuild
         | B5BuildRejection::ColdSlotLimitExceeded(_)
         | B5BuildRejection::ForeignInternalMagicRef { .. }
         | B5BuildRejection::MissingDescriptorInput
+        | B5BuildRejection::InternalRefDescriptor
         | B5BuildRejection::InternalPidDescriptor
         | B5BuildRejection::InvalidAllocationLayout => {
             RegionSetOwnerBuildRejection::EmptyLayoutInvariant

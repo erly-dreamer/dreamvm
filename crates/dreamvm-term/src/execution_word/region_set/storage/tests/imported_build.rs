@@ -9716,6 +9716,12 @@ fn incoming_identity_message_copies_shells_and_strict_fit() {
     for identity in identities {
         let immediate_pid =
             matches!(&identity, LocalIdentityMaterialization::Pid(pid) if pid.is_internal());
+        let direct_leaf_words = match &identity {
+            LocalIdentityMaterialization::Ref(value) if value.is_internal() => {
+                if value.ids().len() > 3 { 4 } else { 3 }
+            }
+            _ => 0,
+        };
         let leaf_words = match &identity {
             LocalIdentityMaterialization::Pid(value) => value.beam_heap_words(),
             LocalIdentityMaterialization::Port(value) => value.beam_heap_words(),
@@ -9797,8 +9803,8 @@ fn incoming_identity_message_copies_shells_and_strict_fit() {
             );
             assert_eq!(
                 receiver.generation_word_lens().0,
-                3,
-                "no physical filler words"
+                3 + direct_leaf_words * if message { 2 } else { 1 },
+                "only actual direct objects occupy physical words"
             );
             let (first, second) = receiver
                 .with_term_ref(&domain.lease, commit.exported_roots[0], |term| {

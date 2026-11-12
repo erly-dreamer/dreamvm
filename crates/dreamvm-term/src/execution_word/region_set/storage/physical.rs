@@ -13,7 +13,7 @@ use super::*;
 pub(super) enum ColdRecord {
     Vacant,
     BigInt(ResidentBigIntDescriptor),
-    Ref(ResidentRefDescriptor),
+    ExternalRef(ControlBox<ResidentRefDescriptor, OriginAllocator>),
     MagicRef(ControlBox<ContainedMagicRefDescriptor, OriginAllocator>),
     Port(ResidentPortDescriptor),
     Resource(ContainedResourceDescriptor),
@@ -37,7 +37,15 @@ impl ColdRecord {
     ) -> Result<Self, B5BuildRejection> {
         Ok(match input {
             ResidentDescriptorInput::BigInt(record) => Self::BigInt(record),
-            ResidentDescriptorInput::Ref(record) => Self::Ref(record),
+            ResidentDescriptorInput::Ref(record) => {
+                if record.identity.is_internal() {
+                    return Err(B5BuildRejection::InternalRefDescriptor);
+                }
+                Self::ExternalRef(
+                    ControlBox::try_new_in(record, allocator.clone())
+                        .map_err(|_| B5BuildRejection::AllocationFailure)?,
+                )
+            }
             ResidentDescriptorInput::MagicRef(record) => Self::MagicRef(
                 ControlBox::try_new_in(record, allocator.clone())
                     .map_err(|_| B5BuildRejection::AllocationFailure)?,
@@ -66,7 +74,7 @@ impl ColdRecord {
         match self {
             Self::Vacant => DescriptorRecordKind::Vacant,
             Self::BigInt(_) => DescriptorRecordKind::ResidentBigInt,
-            Self::Ref(_) => DescriptorRecordKind::ResidentRef,
+            Self::ExternalRef(_) => DescriptorRecordKind::ResidentRef,
             Self::MagicRef(_) => DescriptorRecordKind::ResidentMagicRef,
             Self::Port(_) => DescriptorRecordKind::ResidentPort,
             Self::Resource(_) => DescriptorRecordKind::ResidentResource,
@@ -81,12 +89,15 @@ impl ColdRecord {
     }
 
     fn maximum_boxed_bytes() -> usize {
-        size_of::<ResidentFunDescriptor>().max(size_of::<ContainedMagicRefDescriptor>())
+        size_of::<ResidentFunDescriptor>()
+            .max(size_of::<ContainedMagicRefDescriptor>())
+            .max(size_of::<ResidentRefDescriptor>())
     }
 
     pub(super) fn boxed_requested_bytes(&self) -> usize {
         match self {
             Self::Vacant => 0,
+            Self::ExternalRef(_) => size_of::<ResidentRefDescriptor>(),
             Self::MagicRef(_) => size_of::<ContainedMagicRefDescriptor>(),
             Self::Fun(_) => size_of::<ResidentFunDescriptor>(),
             _ => 0,
@@ -98,7 +109,7 @@ impl ColdRecord {
             Self::Vacant => 0,
             Self::BigInt(record) => normalized_bigint_heap_words(record.limbs.len())
                 .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
-            Self::Ref(record) => usize::try_from(record.identity.beam_heap_words())
+            Self::ExternalRef(record) => usize::try_from(record.identity.beam_heap_words())
                 .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
             Self::Port(record) => usize::try_from(record.identity.beam_heap_words())
                 .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
@@ -142,7 +153,7 @@ impl ColdRecord {
 
     pub(super) fn reference(&self) -> &ResidentRefDescriptor {
         match self {
-            Self::Ref(record) => record,
+            Self::ExternalRef(record) => record,
             _ => panic!("a qualified record retains its Ref kind"),
         }
     }

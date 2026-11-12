@@ -1209,7 +1209,16 @@ fn flat_merge_young_scan_keeps_progress_through_ingress_and_resets_at_gc() {
     }
     roots.push(installed.exported_roots[0]);
     let references = (0..200)
-        .map(|index| domain.vm.mint_ref_words(&[index + 1000, 1, 1]).unwrap())
+        .map(|index| {
+            Ref::external(
+                erly_symbols::Ref::new(
+                    Atom::known("young-scan@identity.test"),
+                    0,
+                    &[index + 1000, 1, 1],
+                )
+                .unwrap(),
+            )
+        })
         .collect::<Vec<_>>();
     let plan = PreparedTermBuildPlan::build(0, |builder, _| {
         let mut fields = Vec::new();

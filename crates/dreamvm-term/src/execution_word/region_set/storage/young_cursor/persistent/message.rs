@@ -689,11 +689,13 @@ impl<'a> MessageSource<'a> {
                                 .map_err(invalid)?,
                             )
                         }
-                        DescriptorRecordKind::ResidentRef => {
-                            ColdRecord::Ref(ResidentRefDescriptor {
+                        DescriptorRecordKind::ResidentRef => ColdRecord::prepare(
+                            ResidentDescriptorInput::Ref(ResidentRefDescriptor {
                                 identity: record.reference().identity.clone(),
-                            })
-                        }
+                            }),
+                            &capture_allocator(),
+                        )
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
                         DescriptorRecordKind::ResidentPid => {
                             ColdRecord::ExternalPid(ResidentPidDescriptor {
                                 identity: record.pid().identity.clone(),

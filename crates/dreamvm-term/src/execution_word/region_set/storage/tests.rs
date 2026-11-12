@@ -3433,6 +3433,23 @@ fn assert_resident_pid(owner: &RegionSetOwner, root: ExecutionWord, expected: &P
 }
 
 fn assert_resident_ref(owner: &RegionSetOwner, root: ExecutionWord, expected: &Ref) {
+    if expected.is_internal() {
+        assert!(matches!(
+            root.decode().unwrap(),
+            DecodedExecutionWord::Direct(_)
+        ));
+        owner
+            .with_owner_term_ref(root, |term| {
+                term.with_ordinary_ref(|reference| {
+                    assert_eq!(reference, expected);
+                    assert_eq!(reference.ids(), expected.ids());
+                })
+                .unwrap()
+                .unwrap();
+            })
+            .unwrap();
+        return;
+    }
     let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
         panic!("a built reference must be one resident descriptor");
     };
@@ -3890,9 +3907,19 @@ fn direct_float_owner(domain: &Domain, values: &[f64]) -> (RegionSetOwner, Vec<E
     (owner, roots)
 }
 
-fn reference(domain: &Domain, ids: [u32; 3]) -> ResidentDescriptorInput {
+fn direct_local_ref_words(domain: &Domain, ids: &[u32]) -> Vec<ObjectStorageWord> {
+    let identity = domain.vm.mint_ref_words(ids).unwrap();
+    let payload = LocalRefPayload::for_owner(&identity, &domain.vm)
+        .unwrap()
+        .unwrap();
+    payload.object_words().unwrap()[..payload.physical_words()].to_vec()
+}
+
+fn reference(_domain: &Domain, ids: [u32; 3]) -> ResidentDescriptorInput {
     ResidentDescriptorInput::Ref(ResidentRefDescriptor {
-        identity: domain.vm.mint_ref(ids).unwrap(),
+        identity: Ref::external(
+            erly_symbols::Ref::new(Atom::known("cold-ref@identity.test"), 0, &ids).unwrap(),
+        ),
     })
 }
 

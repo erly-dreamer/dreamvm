@@ -3159,15 +3159,15 @@ pub(super) fn fragment_heap_copy_faults_preserve_destination_and_retire_source()
 pub(super) fn fragment_heap_copy_identity_faults_are_import_relative_on_inhabited_owner() {
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);
-    let faults = (1..=8)
+    let faults = (1..=12)
         .map(FragmentHeapCopyFaultPoint::AfterImportedWord)
-        .chain((1..=2).flat_map(|ordinal| {
+        .chain((1..=1).flat_map(|ordinal| {
             [
                 FragmentHeapCopyFaultPoint::AfterImportedRecord(ordinal),
                 FragmentHeapCopyFaultPoint::AfterImportedSlot(ordinal),
             ]
         }))
-        .chain((1..=3).map(FragmentHeapCopyFaultPoint::AfterImportedStartByte));
+        .chain((1..=7).map(FragmentHeapCopyFaultPoint::AfterImportedStartByte));
     for fault in faults {
         let owner = RegionSetOwner::build(
             &domain.lease,
@@ -3221,17 +3221,18 @@ pub(super) fn fragment_heap_copy_identity_faults_are_import_relative_on_inhabite
             physical_after.deallocations - physical_before.deallocations
         );
         let expected_record_drops = match fault {
-            FragmentHeapCopyFaultPoint::AfterImportedWord(1..=6) => 1,
-            FragmentHeapCopyFaultPoint::AfterImportedRecord(ordinal)
-            | FragmentHeapCopyFaultPoint::AfterImportedSlot(ordinal) => 1 + ordinal,
-            FragmentHeapCopyFaultPoint::AfterImportedWord(7..=8)
-            | FragmentHeapCopyFaultPoint::AfterImportedStartByte(_) => 3,
+            FragmentHeapCopyFaultPoint::AfterImportedWord(1..=10) => 1,
+            FragmentHeapCopyFaultPoint::AfterImportedWord(11..=12)
+            | FragmentHeapCopyFaultPoint::AfterImportedRecord(1)
+            | FragmentHeapCopyFaultPoint::AfterImportedSlot(1)
+            | FragmentHeapCopyFaultPoint::AfterImportedStartByte(_) => 2,
             _ => unreachable!("the inhabited identity fault cohort is closed"),
         };
         assert_eq!(
             physical_after.initialized_records_dropped
                 - physical_before.initialized_records_dropped,
-            expected_record_drops
+            expected_record_drops,
+            "fault {fault:?}"
         );
         failure.owner.close();
     }
@@ -3427,8 +3428,9 @@ fn fragment_heap_copy_cold_only_import_has_no_start_byte_fault_seam() {
         },
     )
     .unwrap();
+    let (resource, _, _) = resource_fixture(None);
     let transit = owner
-        .prepare_fragment_heap_copy_transit(&domain.lease, fragments.sealed_identity_roots())
+        .prepare_fragment_heap_copy_transit(&domain.lease, fragments.sealed_resource(resource, 3))
         .unwrap();
     let success = match owner.install_fragment_copy_with_fault(
         &domain.lease,
@@ -3440,6 +3442,12 @@ fn fragment_heap_copy_cold_only_import_has_no_start_byte_fault_seam() {
         Err(_) => panic!("a cold-only import has no imported start-byte seam"),
     };
     assert_eq!(success.exported_roots.len(), 3);
+    let source = LiveB5Source::open(&success.owner).unwrap();
+    assert_eq!(source.descriptor.cold_len, 1);
+    assert_eq!(
+        source.core.cold[0].record.kind(),
+        DescriptorRecordKind::ResidentResource
+    );
     assert_eq!(
         LiveB5Source::open(&success.owner)
             .unwrap()
@@ -4395,7 +4403,7 @@ pub(super) fn fragment_heap_copy_preserves_vm_local_identity_semantics_and_alias
     assert_ne!(success.exported_roots[0], success.exported_roots[3]);
 
     let source = LiveB5Source::open(&success.owner).unwrap();
-    assert_eq!(source.descriptor.cold_len, 2);
+    assert_eq!(source.descriptor.cold_len, 1);
     let DecodedExecutionWord::Direct(tuple) = success.exported_roots[0].decode().unwrap() else {
         panic!("the first-segment tuple must remain direct");
     };
@@ -4417,52 +4425,31 @@ pub(super) fn fragment_heap_copy_preserves_vm_local_identity_semantics_and_alias
     assert_eq!(tuple_fields[3], success.exported_roots[4]);
     assert_eq!(tuple_fields[4], success.exported_roots[5]);
 
-    for (index, expected_kind) in [
-        DescriptorRecordKind::ResidentRef,
-        DescriptorRecordKind::ResidentPort,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let slot = NonZeroU32::new(u32::try_from(index + 1).unwrap()).unwrap();
-        let reference = success.owner.descriptor_reference(slot).unwrap();
-        assert_eq!(reference.generation, DescriptorSlotGeneration::INITIAL);
-        assert_eq!(reference.kind, expected_kind);
-        let DecodedExecutionWord::External(exported) =
-            success.exported_roots[index + 2].decode().unwrap()
-        else {
-            panic!("each VM-local identity must be a cold descriptor");
-        };
-        assert_eq!(exported.owner_slot(), slot.get());
-        assert_eq!(exported.word_offset(), 0);
-    }
-
-    let reference = match success
-        .owner
-        .project_descriptor(
-            success
-                .owner
-                .descriptor_reference(NonZeroU32::new(1).unwrap())
-                .unwrap(),
-        )
-        .unwrap()
-    {
-        ResidentDescriptorView::Ref(value) => value.identity.clone(),
-        _ => panic!("slot one must retain the reference"),
+    let slot = NonZeroU32::new(1).unwrap();
+    let descriptor = success.owner.descriptor_reference(slot).unwrap();
+    assert_eq!(descriptor.generation, DescriptorSlotGeneration::INITIAL);
+    assert_eq!(descriptor.kind, DescriptorRecordKind::ResidentPort);
+    let DecodedExecutionWord::External(exported) = success.exported_roots[3].decode().unwrap()
+    else {
+        panic!("the local Port keeps its cold descriptor");
     };
-    let port = match success
+    assert_eq!(exported.owner_slot(), 1);
+    assert_eq!(exported.word_offset(), 0);
+    assert!(matches!(
+        success.exported_roots[2].decode().unwrap(),
+        DecodedExecutionWord::Direct(_)
+    ));
+    let reference = success
         .owner
-        .project_descriptor(
-            success
-                .owner
-                .descriptor_reference(NonZeroU32::new(2).unwrap())
-                .unwrap(),
-        )
-        .unwrap()
-    {
-        ResidentDescriptorView::Port(value) => value.identity.clone(),
-        _ => panic!("slot two must retain the port"),
+        .with_owner_term_ref(success.exported_roots[2], |term| {
+            term.with_ordinary_ref(Clone::clone).unwrap().unwrap()
+        })
+        .unwrap();
+    let ResidentDescriptorView::Port(port) = success.owner.project_descriptor(descriptor).unwrap()
+    else {
+        panic!("slot one must retain the port");
     };
+    let port = port.identity.clone();
     let pid = success
         .owner
         .with_owner_term_ref(success.exported_roots[4], |term| {
@@ -4906,20 +4893,11 @@ pub(super) fn fragment_heap_copy_preserves_exact_reference_shells_through_reloca
     }
 
     fn projected_ref(owner: &RegionSetOwner, root: ExecutionWord) -> Ref {
-        let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
-            panic!("a copied reference must remain cold");
-        };
-        match owner
-            .project_descriptor(
-                owner
-                    .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
-                    .unwrap(),
-            )
+        owner
+            .with_owner_term_ref(root, |term| {
+                term.with_ordinary_ref(Clone::clone).unwrap().unwrap()
+            })
             .unwrap()
-        {
-            ResidentDescriptorView::Ref(value) => value.identity.clone(),
-            _ => panic!("the copied reference must retain its descriptor kind"),
-        }
     }
 
     let domain = Domain::new();
@@ -5232,7 +5210,7 @@ fn ordinary_owned_inbox_pid_ref_fit_preserves_identity_and_aliases() {
             |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
             base,
             OwnedTermImportBatchFaultSelector::selected(OwnedTermImportBatchFaultPoint::Copy(
-                FragmentHeapCopyFaultPoint::AfterImportedRecord(1),
+                FragmentHeapCopyFaultPoint::AfterImportedWord(1),
             )),
         )
         .unwrap()
@@ -5309,18 +5287,7 @@ fn ordinary_owned_inbox_pid_ref_fit_preserves_identity_and_aliases() {
             DecodedExecutionWord::LocalPid { .. }
         ));
         assert_resident_pid(&owner, graph[2], &domain.vm.mint_pid(17, 19).unwrap());
-        let DecodedExecutionWord::External(reference) = graph[3].decode().unwrap() else {
-            panic!("the imported ref retains its qualified descriptor");
-        };
-        let descriptor = owner
-            .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
-            .unwrap();
-        match owner.project_descriptor(descriptor).unwrap() {
-            ResidentDescriptorView::Ref(value) => {
-                assert_eq!(value.identity.local_parts(&domain.vm), Some(&[23][..]));
-            }
-            _ => panic!("the imported ref keeps its original identity"),
-        }
+        assert_resident_ref(&owner, graph[3], &domain.vm.mint_ref_words(&[23]).unwrap());
     }
     trace_b5_reachability(&source, exported).unwrap();
     owner.close();
@@ -5457,18 +5424,7 @@ fn fragment_heap_copy_pid_ref_fits_preserve_owner_roots_and_aliases() {
                 DecodedExecutionWord::LocalPid { .. }
             ));
             assert_resident_pid(&owner, graph[2], &domain.vm.mint_pid(17, 19).unwrap());
-            let DecodedExecutionWord::External(reference) = graph[3].decode().unwrap() else {
-                panic!("the imported ref retains its qualified descriptor");
-            };
-            let descriptor = owner
-                .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
-                .unwrap();
-            match owner.project_descriptor(descriptor).unwrap() {
-                ResidentDescriptorView::Ref(value) => {
-                    assert_eq!(value.identity.local_parts(&domain.vm), Some(&[23][..]));
-                }
-                _ => panic!("the imported ref keeps its original identity"),
-            }
+            assert_resident_ref(&owner, graph[3], &domain.vm.mint_ref_words(&[23]).unwrap());
         }
         trace_b5_reachability(&source, &exported).unwrap();
         owner.close();
@@ -5476,13 +5432,13 @@ fn fragment_heap_copy_pid_ref_fits_preserve_owner_roots_and_aliases() {
 }
 
 #[test]
-fn fragment_heap_copy_pid_ref_cold_slot_miss_uses_replacement() {
+fn fragment_heap_copy_pid_ref_direct_capacity_miss_uses_replacement() {
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);
     let owner = RegionSetOwner::build(
         &domain.lease,
         FreshB5Input {
-            young: direct_input_with_capacity(2, 64, DirectStartShape::Cons),
+            young: direct_input_with_capacity(2, 2, DirectStartShape::Cons),
             old: direct_input(0, DirectStartShape::Cons),
             resident_descriptors: Box::new([]),
             descriptor_capacity: 0,
@@ -5499,7 +5455,7 @@ fn fragment_heap_copy_pid_ref_cold_slot_miss_uses_replacement() {
         .unwrap();
     let result = owner
         .install_fragment_copy(&domain.lease, vec![retained].into_boxed_slice(), transit)
-        .unwrap_or_else(|failure| panic!("cold slot miss: {:?}", failure.rejection));
+        .unwrap_or_else(|failure| panic!("direct capacity miss: {:?}", failure.rejection));
     assert_ne!(result.owner.owner_identity().unwrap(), identity);
     assert_eq!(result.existing_roots.len(), 1);
     let source = LiveB5Source::open(&result.owner).unwrap();
@@ -5511,8 +5467,9 @@ fn fragment_heap_copy_pid_ref_cold_slot_miss_uses_replacement() {
 #[test]
 fn fragment_heap_copy_pid_ref_fitting_faults_preserve_original_owner() {
     for fault in [
-        FragmentHeapCopyFaultPoint::AfterImportedRecord(1),
-        FragmentHeapCopyFaultPoint::AfterImportedSlot(1),
+        FragmentHeapCopyFaultPoint::AfterImportedWord(1),
+        FragmentHeapCopyFaultPoint::AfterImportedWord(5),
+        FragmentHeapCopyFaultPoint::AfterImportedStartByte(1),
         FragmentHeapCopyFaultPoint::BeforeSwap,
     ] {
         let domain = Domain::new();

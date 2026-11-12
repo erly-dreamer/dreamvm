@@ -2724,31 +2724,31 @@ fn collection_exclusion_counts_identity_shells_once_per_original_object() {
     let mut owner = RegionSetOwner::build(
         &domain.lease,
         FreshB5Input {
-            young: FreshDirectInput::empty(),
+            young: {
+                let mut young = FreshDirectInput::empty();
+                append_direct_object(&mut young, direct_local_ref_words(&domain, &[17, 19, 23]));
+                young
+            },
             old: FreshDirectInput::empty(),
-            resident_descriptors: vec![
-                Some(ResidentDescriptorInput::Ref(ResidentRefDescriptor {
-                    identity: domain.vm.mint_ref_words(&[17, 19, 23]).unwrap(),
-                })),
-                Some(ResidentDescriptorInput::Ref(ResidentRefDescriptor {
-                    identity: Ref::external(
-                        erly_symbols::Ref::new(node, 41, &[29, 31, 37]).unwrap(),
-                    ),
-                })),
-            ]
+            resident_descriptors: vec![Some(ResidentDescriptorInput::Ref(ResidentRefDescriptor {
+                identity: Ref::external(erly_symbols::Ref::new(node, 41, &[29, 31, 37]).unwrap()),
+            }))]
             .into_boxed_slice(),
-            descriptor_capacity: 2,
+            descriptor_capacity: 1,
         },
     )
     .unwrap();
     assert_eq!(owner.heap_word_observation().young_words, 8);
     // The ordinary root shares the first reference. Only the external
     // reference is exclusive to the duplicated mailbox range; PID costs zero.
+    let local_ref = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
     let mut roots = [
+        local_ref,
+        local_ref,
         external_word(1),
         external_word(1),
-        external_word(2),
-        external_word(2),
         ExecutionWord::local_pid(43, 3).unwrap(),
     ];
     let commit = owner
@@ -3024,10 +3024,8 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
     }
     match owner.project_descriptor(references[2]).unwrap() {
         ResidentDescriptorView::Ref(descriptor) => {
-            assert_eq!(
-                descriptor.identity.local_parts(&domain.vm),
-                Some(&[7, 8, 9][..])
-            );
+            assert_eq!(descriptor.identity.ids(), &[7, 8, 9]);
+            assert!(!descriptor.identity.is_internal());
         }
         ResidentDescriptorView::BigInt(_)
         | ResidentDescriptorView::MagicRef(_)
@@ -5190,11 +5188,6 @@ fn b5_direct_scanner_rejects_descriptor_only_families_typed() {
             ObjectKind::BigInt,
             TermFamily::BigInt,
             DescriptorRecordKind::ResidentBigInt,
-        ),
-        (
-            ObjectKind::Ref,
-            TermFamily::Ref,
-            DescriptorRecordKind::ResidentRef,
         ),
         (
             ObjectKind::MagicRef,

@@ -117,6 +117,7 @@ fn physical_boxed_requested_bytes(owner: &RegionSetOwner) -> usize {
         .iter()
         .map(|slot| match &slot.record {
             physical::ColdRecord::Fun(record) => size_of_val(&**record),
+            physical::ColdRecord::ExternalRef(record) => size_of_val(&**record),
 
             physical::ColdRecord::MagicRef(record) => size_of_val(&**record),
             _ => 0,
@@ -160,6 +161,7 @@ fn fresh_requested_bytes(plan: &B5LayoutPlan) -> usize {
             .iter()
             .map(|record| match record.kind {
                 DescriptorRecordKind::ResidentFun => size_of::<ResidentFunDescriptor>(),
+                DescriptorRecordKind::ResidentRef => size_of::<ResidentRefDescriptor>(),
                 DescriptorRecordKind::ResidentMagicRef => size_of::<ContainedMagicRefDescriptor>(),
                 _ => 0,
             })
@@ -179,13 +181,14 @@ fn b5_boxed_extent_accounting_withdraws_before_contained_retirement() {
                 resident_descriptors: vec![
                     Some(fun(&domain, Box::new([]))),
                     Some(native_record(2)),
+                    Some(reference(&domain, [17, 19, 23])),
                 ]
                 .into_boxed_slice(),
                 descriptor_capacity: 7,
             },
         )
         .unwrap();
-        let expected = size_of::<ResidentFunDescriptor>();
+        let expected = size_of::<ResidentFunDescriptor>() + size_of::<ResidentRefDescriptor>();
         assert_eq!(physical_boxed_requested_bytes(&owner), expected);
         if hostile {
             arm_draft_record_drop_panic(DescriptorRecordKind::ResidentFun);
@@ -201,7 +204,7 @@ fn b5_boxed_extent_accounting_withdraws_before_contained_retirement() {
         assert_eq!(core.retire_records(), None);
         assert_eq!(
             test_lifecycle().initialized_records_dropped - before.initialized_records_dropped,
-            2
+            3
         );
         assert_eq!(
             test_lifecycle().hostile_panic_payload_drops - before.hostile_panic_payload_drops,
@@ -343,7 +346,14 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
             )
             .unwrap();
             assert_eq!(small.core.as_ref().unwrap().cold.capacity(), capacity);
-            assert_eq!(physical_boxed_requested_bytes(&small), 0);
+            assert_eq!(
+                physical_boxed_requested_bytes(&small),
+                if name == "ref" {
+                    size_of::<ResidentRefDescriptor>()
+                } else {
+                    0
+                }
+            );
             report(name, &small);
             small.close();
         }
@@ -521,7 +531,7 @@ fn b5_family_admission_is_exhaustive_and_fresh_input_covers_available_records() 
             B5FamilyAdmission::DirectCons,
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentBigInt,),
             B5FamilyAdmission::DirectFloat,
-            B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentRef),
+            B5FamilyAdmission::DirectRef,
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentMagicRef,),
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFun),
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentPort),
@@ -2147,4 +2157,28 @@ fn snapshot_cons_tail_exact_fit_is_atomic_and_survives_collection() {
         assert_eq!(head, ExecutionWord::small(17).unwrap());
         collected.owner.close();
     }
+}
+
+#[test]
+fn b5_cold_ref_admission_rejects_internal_identity() {
+    let domain = Domain::new();
+    for len in 1..=5 {
+        let identity = domain.vm.mint_ref_words(&vec![8; len]).unwrap();
+        assert!(matches!(
+            ColdRecord::prepare(
+                ResidentDescriptorInput::Ref(ResidentRefDescriptor { identity }),
+                &capture_allocator(),
+            ),
+            Err(B5BuildRejection::InternalRefDescriptor)
+        ));
+    }
+    let record =
+        ColdRecord::prepare(reference(&domain, [17, 19, 23]), &capture_allocator()).unwrap();
+    assert!(matches!(&record, ColdRecord::ExternalRef(_)));
+    assert!(!record.reference().identity.is_internal());
+    assert_eq!(
+        record.boxed_requested_bytes(),
+        size_of::<ResidentRefDescriptor>()
+    );
+    drop_cold_record(record);
 }

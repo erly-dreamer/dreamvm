@@ -687,6 +687,7 @@ fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
         before_bytes
             + size_of::<ResidentFunDescriptor>()
             + size_of::<ContainedMagicRefDescriptor>()
+            + size_of::<ResidentRefDescriptor>()
     );
     assert_eq!(
         owner.requested_bytes().unwrap(),

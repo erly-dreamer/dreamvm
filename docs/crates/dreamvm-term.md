@@ -47,6 +47,9 @@ independent of canonical heap accounting, including four-ID references.
 Fragment import and literal retirement translate the unchanged Fragment shell
 into that leaf; message copies expand ordinary occurrences and retain literal
 identity. External references and actual magic payload leases keep cold custody.
+Cold reference admission rejects Internal carriers. Rare external reference
+shells use allocator-attributed boxes whose exact bytes are withdrawn before
+retirement or unpublished-tail rollback.
 
 Projection validates the exact live owner, publication, domain and selected
 coordinate. Direct values require a valid range, exact start and object shape;

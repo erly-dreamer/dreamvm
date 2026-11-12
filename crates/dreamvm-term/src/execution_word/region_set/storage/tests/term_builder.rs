@@ -3392,11 +3392,11 @@ fn direct_term_builder_preserves_local_and_external_pid_identity_with_root_reloc
         )
         .unwrap();
     assert_eq!(commit.constructed_objects, 5);
-    assert_eq!(commit.constructed_words, 7);
+    assert_eq!(commit.constructed_words, 14);
     assert_eq!(commit.allocation_words, 7 + 4 + 3 + 4);
     assert_eq!(
         owner_projection_state(&owner).descriptor.cold_len,
-        before.descriptor.cold_len + 4
+        before.descriptor.cold_len + 2
     );
     let rewritten = commit.rewritten_existing_roots.as_ref().unwrap()[0];
     let identity = owner.root_scan_identity(&domain.lease).unwrap();
@@ -3574,7 +3574,7 @@ fn direct_identity_builders_preserve_otp_shapes_aliases_and_resource_identity() 
             plan,
         )
         .unwrap();
-    assert_eq!(commit.constructed_words, 19);
+    assert_eq!(commit.constructed_words, 26);
     assert_eq!(commit.allocation_words, 19 + 3 + 4 + 6 + 4 + 3);
     assert_eq!(commit.replacement_young_binary_words, 71);
     assert_eq!(commit.replacement_old_binary_words, 73);
@@ -4738,7 +4738,7 @@ fn lexical_peer_message_copy_materializes_identity_records_per_occurrence() {
                 commit.allocation_words as u64, flat,
                 "OTP flat size, shape {shape}"
             );
-            let occurrences = [0, 1, 0, 2, 1, 0, 2, 1][usize::try_from(shape).unwrap()];
+            let occurrences = [0, 0, 0, 0, 0, 0, 2, 1][usize::try_from(shape).unwrap()];
             assert_eq!(
                 receiver.occupied_cold_record_words() - cold_before,
                 occurrences * size_of::<physical::ColdRecord>().div_ceil(BEAM_WORD_BYTES),
@@ -4750,7 +4750,7 @@ fn lexical_peer_message_copy_materializes_identity_records_per_occurrence() {
         }
         sender.close();
     }
-    // Internal PID occurrences allocate no cold records.
+    // Internal PID and ordinary Ref occurrences allocate no cold records.
     let words = |shape: i32| {
         records_by_shape
             .iter()
@@ -4758,7 +4758,10 @@ fn lexical_peer_message_copy_materializes_identity_records_per_occurrence() {
             .unwrap()
             .1
     };
-    assert_eq!((words(0), words(2)), (0, 0));
+    assert_eq!(
+        (words(0), words(1), words(2), words(3), words(4)),
+        (0, 0, 0, 0, 0)
+    );
     // Floats use direct words; each bignum occurrence retains a cold seat.
     assert_eq!(words(5), 0);
     assert!(words(6) > 0 && words(7) > 0);

@@ -1594,20 +1594,26 @@ fn selected_inline_io_reply_retires_compound_fragment_before_exact_atom_install(
     young.words[1] = ObjectStorageWord::execution(
         ExecutionWord::atom(io_reply.index()).expect("canonical io_reply index fits"),
     );
-    young.words[2] = ObjectStorageWord::execution(external_word(1));
+    young.words[2] = ObjectStorageWord::execution(nil_word());
     young.words[3] = ObjectStorageWord::execution(
         ExecutionWord::atom(ok.index()).expect("canonical ok index fits"),
     );
+    let reference_index =
+        append_direct_object(&mut young, direct_local_ref_words(&domain, &[71, 73, 79]));
     let mut source = RegionSetOwner::build(
         &domain.lease,
         FreshB5Input {
             young,
             old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(reference(&domain, [71, 73, 79]))].into_boxed_slice(),
-            descriptor_capacity: 1,
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 0,
         },
     )
     .unwrap();
+    let reference = source
+        .direct_execution_word_for_test(DirectSpace::Young, reference_index, DirectKind::Boxed)
+        .unwrap();
+    source.core.as_mut().unwrap().young.words[2] = ObjectStorageWord::execution(reference);
     let payload = source
         .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
         .unwrap();
@@ -1707,18 +1713,24 @@ fn io_reply_classifier_distinguishes_positive_integer_before_detach() {
         young.words[1] = ObjectStorageWord::execution(
             ExecutionWord::atom(io_reply.index()).expect("canonical io_reply index fits"),
         );
-        young.words[2] = ObjectStorageWord::execution(external_word(1));
+        young.words[2] = ObjectStorageWord::execution(nil_word());
         young.words[3] = ObjectStorageWord::execution(reply);
+        let reference_index =
+            append_direct_object(&mut young, direct_local_ref_words(domain, &ids));
         let mut source = RegionSetOwner::build(
             &domain.lease,
             FreshB5Input {
                 young,
                 old: FreshDirectInput::empty(),
-                resident_descriptors: vec![Some(reference(domain, ids))].into_boxed_slice(),
-                descriptor_capacity: 1,
+                resident_descriptors: Box::new([]),
+                descriptor_capacity: 0,
             },
         )
         .unwrap();
+        let reference = source
+            .direct_execution_word_for_test(DirectSpace::Young, reference_index, DirectKind::Boxed)
+            .unwrap();
+        source.core.as_mut().unwrap().young.words[2] = ObjectStorageWord::execution(reference);
         let payload = source
             .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
             .unwrap();

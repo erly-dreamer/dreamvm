@@ -206,7 +206,12 @@ impl<'seg> YoungCursor<'seg> {
         let identity = identity
             .retained_in(&self.core().vm)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        self.alloc_cold_record(ColdRecord::Ref(ResidentRefDescriptor { identity }))
+        let record = ColdRecord::prepare(
+            ResidentDescriptorInput::Ref(ResidentRefDescriptor { identity }),
+            &capture_allocator(),
+        )
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        self.alloc_cold_record(record)
     }
 
     fn alloc_local_ref(
