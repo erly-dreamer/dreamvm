@@ -4461,8 +4461,11 @@ pub struct SchedulerDriveContext<'drive> {
 }
 
 impl SchedulerDriveContext<'_> {
-    #[cfg(test)]
-    pub(crate) fn drain_host_ops_for_test(&mut self) {
+    /// Drain admitted host operations without driving their nominated residents.
+    /// Ownership tests use this production phase before inspecting bounded work.
+    #[cfg(any(test, feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn drain_host_ops_for_test(&mut self) {
         self.scheduler
             .kernel
             .claim_resident_home()

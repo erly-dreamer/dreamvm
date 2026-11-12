@@ -222,6 +222,8 @@ fn canceled_bounded_detach_retires_before_a_new_receive_generation() {
                 dreamvm_bif_erlang::BifTable::new(),
             )
             .expect("test scheduler");
+            let clock = scheduler.enable_virtual_clock();
+            clock.freeze();
             let mailbox = Arc::new(NativeMailbox::default());
             let pid = scheduler
                 .admit_root_rust_host(
@@ -240,8 +242,34 @@ fn canceled_bounded_detach_retires_before_a_new_receive_generation() {
                 )
                 .expect("bind original resident generation"),
             );
-            assert!(
-                scheduler.test_deliver_owned_message(&pid, OwnedTerm::portable_small(11).unwrap())
+            // Scalars now complete in their first owner pass. Use actual
+            // compound work beyond that bounded slice so cancellation still
+            // intersects a retained detach rather than an invented pause.
+            const ELEMENTS: usize = 512;
+            effects
+                .send_selected_host_source(
+                    pid.clone(),
+                    dreamvm_node_substrate::SendDest::LocalPid(pid.clone()),
+                    dreamvm_node_substrate::SelectedHostSendSource::from_typed(vec![
+                        11_u64;
+                        ELEMENTS
+                    ]),
+                )
+                .unwrap_or_else(|_| panic!("the original source enters live resident ingress"));
+            for _ in 0..100 {
+                scheduler.run_one();
+                if let Some(delay) = scheduler.time_until_next_timer() {
+                    clock.advance(delay);
+                }
+                if scheduler.test_with_resident(&pid, |process| process.pending_message_len())
+                    == Some(1)
+                {
+                    break;
+                }
+            }
+            assert_eq!(
+                scheduler.test_with_resident(&pid, |process| process.pending_message_len()),
+                Some(1)
             );
             let mut context = Context::from_waker(Waker::noop());
             let mut first = Box::pin(mailbox.receive(&effects, None, false));
@@ -250,7 +278,14 @@ fn canceled_bounded_detach_retires_before_a_new_receive_generation() {
             for _ in 0..100 {
                 // One pass exposes the retained Pending generation. `run_one`
                 // keeps servicing its due nomination until the receive ends.
-                scheduler.drive_rust_hosts_for_bench();
+                {
+                    let mut drive = scheduler.drive_context();
+                    drive.drain_host_ops_for_test();
+                    if let Some(delay) = drive.time_until_next_timer() {
+                        clock.advance(delay);
+                    }
+                    drive.drive_rust_hosts_for_bench();
+                }
                 original = scheduler
                     .test_with_resident(&pid, |process| {
                         process.resident_native_mailbox_detach_request()
@@ -286,7 +321,14 @@ fn canceled_bounded_detach_retires_before_a_new_receive_generation() {
             assert!(next.as_mut().poll(&mut context).is_pending());
             let mut current = Some(original);
             for _ in 0..100 {
-                scheduler.drive_rust_hosts_for_bench();
+                {
+                    let mut drive = scheduler.drive_context();
+                    drive.drain_host_ops_for_test();
+                    if let Some(delay) = drive.time_until_next_timer() {
+                        clock.advance(delay);
+                    }
+                    drive.drive_rust_hosts_for_bench();
+                }
                 current = scheduler
                     .test_with_resident(&pid, |process| {
                         process.resident_native_mailbox_detach_request()
@@ -308,16 +350,21 @@ fn canceled_bounded_detach_retires_before_a_new_receive_generation() {
             let mut result = None;
             for _ in 0..100 {
                 scheduler.run_one();
+                if let Some(delay) = scheduler.time_until_next_timer() {
+                    clock.advance(delay);
+                }
                 if let Poll::Ready(value) = next.as_mut().poll(&mut context) {
                     result = Some(value.expect("bounded receive succeeds"));
                     break;
                 }
             }
             assert_eq!(
-                result
-                    .expect("bounded receive completes")
-                    .as_portable_small(),
-                Some(11)
+                dreamvm_etf::owned_to_etf(result.expect("bounded receive completes")).unwrap(),
+                erly_etf::Term::List {
+                    elements: vec![erly_etf::Term::SmallInteger(11); ELEMENTS],
+                    tail: Box::new(erly_etf::Term::Nil),
+                },
+                "the new generation receives the complete unchanged original compound",
             );
             assert_eq!(
                 scheduler.test_with_resident(&pid, |process| process.pending_message_len()),

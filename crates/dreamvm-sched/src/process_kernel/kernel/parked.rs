@@ -2170,8 +2170,9 @@ impl ProcessKernel {
                             process.status,
                             ProcessStatus::Exiting(_) | ProcessStatus::Exited
                         )
-                        || (!literal_release
-                            && process.ready_persistent_literal_release().is_some())
+                        // Admission already gives this front release priority,
+                        // even before its original dependency becomes ready.
+                        || (!literal_release && process.has_pending_persistent_literal_release())
                     {
                         return Some(None);
                     }

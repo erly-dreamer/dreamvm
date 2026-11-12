@@ -173,8 +173,8 @@ fn nodeup_refusal_retains_fifo_then_precedes_regsend_without_action() {
             == 2
     });
     assert!(
-        matches!(regsend_dispatch_turn, Some(2..=4)),
-        "the retained RegSend dispatches after its selected service handoff",
+        matches!(regsend_dispatch_turn, Some(1)),
+        "the retained scalar RegSend completes in its first selected owner pass",
     );
     assert_eq!(
         *seen

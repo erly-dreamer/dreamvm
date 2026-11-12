@@ -638,6 +638,10 @@ occupied Old space select a stronger request, while explicit Major requests
 retain precedence. These constant-time hints do not replace the collector's
 exact root-qualified max-heap admission.
 
+An admitted literal release precedes new ordinary native GC, even before its
+original dependency is ready. Canonical release service advances that dependency
+and its Major can subsume an already queued Minor. An existing retained GC
+continuation keeps its original progress and purpose.
 Unread messages do not postpone an admitted RustHost collection. Both runtime
 compositions preserve the complete Inbox and its exact off-heap exclusion.
 Native-only builds retain process visitation ordinals; its collector alone

@@ -1,9 +1,10 @@
-//! Native Rust host traffic stays outside BEAM process heap residency.
+//! Native Rust host traffic retains bounded resident heap occupancy.
 //!
-//! Compound semantic messages pass through selected owner ingress and the
-//! actual owned callback. A Rust host runs no bytecode collection boundary;
-//! consumed messages must leave its resident heap empty and unchanged. Native
-//! admission also forces off-heap mailbox residency regardless of SpawnOpts.
+//! Compound messages pass through selected ingress and the actual callback.
+//! Consumed fragments may await pressure collection. Ordinary traffic stays
+//! within the pressure window, and explicit Major collection reclaims every
+//! dead cell and restores the empty resident footprint. Native admission forces
+//! off-heap mailbox residency regardless of SpawnOpts.
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
@@ -86,9 +87,45 @@ fn a_native_hosts_heap_does_not_grow_with_message_traffic() {
         let heap = sched
             .test_selected_process_heap_observation(&pid)
             .expect("the native host remains resident");
+        // Each list contributes eighty semantic words. A completed callback
+        // can leave one final message beyond the three-quarter pressure gate.
+        let pressure_window = (heap.heap_size - heap.heap_size.div_ceil(4)).max(2048);
+        assert!(
+            heap.live_words <= pressure_window + 80,
+            "automatic collection must bound consumed traffic: {heap:?}"
+        );
+        sched.test_with_resident_ops(|residents| {
+            residents.request_self_gc(&pid, dreamvm_process::GcRequest::Major);
+        });
+        assert!(
+            dreamvm_node_substrate::ResidentHostEffects::try_bind_current(
+                sched.host_op_sender(),
+                pid.clone(),
+            )
+            .unwrap()
+            .wake_scheduler(),
+            "the original owner receives its collection prompt"
+        );
+        let mut collected = false;
+        for _ in 0..100 {
+            sched.run_one();
+            if sched.test_with_resident(&pid, |process| process.flags.gc_request.is_none())
+                == Some(true)
+                && sched
+                    .test_selected_process_heap_observation(&pid)
+                    .unwrap()
+                    .live_words
+                    == 0
+            {
+                collected = true;
+                break;
+            }
+        }
+        assert!(collected, "the original owner completes the explicit Major");
+        let heap = sched.test_selected_process_heap_observation(&pid).unwrap();
         assert_eq!(
             heap.live_words, 0,
-            "native message traffic must retain no heap cells"
+            "completed Major leaves no consumed message cells"
         );
         assert_eq!(
             heap.total_heap_size, initial.total_heap_size,
@@ -98,7 +135,7 @@ fn a_native_hosts_heap_does_not_grow_with_message_traffic() {
 }
 
 /// The residency is forced at the mint point, not left to the caller's
-/// `SpawnOpts` -- a native host spawned with a plain `SpawnOpts::default()`
+/// `SpawnOpts`: a native host spawned with a plain `SpawnOpts::default()`
 /// (which is `on_heap`) still comes up `off_heap`.
 #[test]
 fn spawn_rust_process_forces_off_heap_message_residency() {
