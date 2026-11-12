@@ -1,5 +1,26 @@
 # Rejected term performance candidates
 
+## Incoming graph-tail admission for native binary calls
+
+**Idea:** Admit non-priority incoming graph plans to the existing prepared
+term tail, reserving Fragment custody before its final move-only publication.
+
+**Verdict:** reject this performance cut. Matched native C8 binary estimates
+remain effectively unchanged: Async +0.30%, Thread -0.08%, typed +0.24%.
+Typed control costs +21.87% in both candidate repeats. The change does not
+remove the measured replacement boundary and does not pay for the added
+admission branch. Retain the independently proven incoming tuple placement
+correction; remove the graph admission and its preparation wrapper.
+
+**Evidence:** The [native boundary report](../runs/native-binary-and-sibling-send-2026-11-12.md)
+records the interleaved screen and residual profile. Host calls build in
+private scratch and publish Owned messages, reaching the owned Fragment
+importer instead of this graph installer. Candidate typed instruction samples
+still attribute 26.32% self to vacant-record append. Reopen graph admission
+only for an actual incoming-Build consumer with matched gains. The
+[owned binary tail plan](../../plans/term-preparation-and-ownership.md#incoming-owned-binary-tails)
+owns the distinct binary writer, reused-seat and credit boundary.
+
 ## Bounded stable merge for Hybrid schedules
 
 **Idea:** Merge source-relative indices while nested comparisons seat roles in

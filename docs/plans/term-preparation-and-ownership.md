@@ -45,6 +45,33 @@ consumers, with a fresh review of each coherent implementation chunk.
 Documentation is maintainer-only for private algorithms; update public
 rustdoc, guides or references if an accepted change alters a user contract.
 
+## Incoming owned binary tails
+
+Off-VM calls build their source-free recipe in private scratch and publish an
+owned message. Their receiver enters `owner_fragment.rs` with
+`ExportSelectedRoots`, rather than the incoming graph-plan installer. Binary
+messages currently replace the receiver because the existing direct append
+supports a narrower set of cold records. Minor collection leaves vacant
+slots, so a long-lived owner can repeatedly copy an expanding directory.
+
+Complete the existing `DirectGraphAppend` consumer for qualified binary plans
+before claiming this cost removed. Its current record layout and preparation
+helpers omit leased binaries; the direct word writer accepts only inline
+binary inputs. Preserve one canonical window writer, remap actual reused
+cold slots and generations, initialize shared carriers once, and retain
+borrowed-literal policy. The append commit must precompute exact new binary
+credit with overflow refusal, rather than return its current zero-credit scan.
+Keep original occurrence expansion, writable exclusions, literal claims,
+reference-observer timing, fault points and Fragment-seat admission before
+publication. Compare cold-directory length over repeated Minor collections,
+full binary contents, ordinary control traffic, C8 service costs and sustained
+RSS. Directory compaction and peak backing reclamation remain distinct sizing
+choices; forcing Full alone does not promise physical memory shrink.
+
+The [native boundary comparison](../perf/runs/native-binary-and-sibling-send-2026-11-12.md)
+records the measured current cost. Changing the separate incoming graph guard
+does not reach this owned call path and is not evidence of its recovery.
+
 ## Map, literal and snapshot preparation
 
 The joined map/literal candidate now has Direct, Area and Store/Hybrid

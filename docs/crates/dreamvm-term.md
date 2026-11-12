@@ -201,14 +201,13 @@ fresh cons-tail links, so a caught copy failure cannot publish a partial list.
 
 Fitting nonmoving construction validates the source cohort and prepares every
 word, typed record, output and fallible reservation before publishing the tail.
-Existing roots and publication identity remain unchanged. Incoming graph
-builds share this staging when no reference-event observer is required. The
-publisher reserves any Fragment carrier after staging and before payloads or
-cohort outputs move into the commit. Strict on-heap fit, Fragment spans and
-reused cold-slot generations retain their ordinary copy contracts. The scalar
-tuple cursor accepts only ordinary Heap builds. A capacity or shape miss
-retains the original prepared source for complete-root moving installation.
-Moving builds, imports and collections validate and rewrite all required roots before swapping owners. A moving scalar result retains its
+Existing roots and publication identity remain unchanged. The scalar tuple
+cursor accepts only ordinary Heap builds. Incoming tuples retain their
+strict original Heap/Fragment placement through generic tail staging, including
+when entered through the public fitting-build operation. A capacity or shape
+miss retains the original prepared source for complete-root moving
+installation. Moving builds, imports and collections validate and rewrite all
+required roots before swapping owners. A moving scalar result retains its
 complete rewrite receipt in the commit until the process consumer publishes
 those roots. Auxiliary unchanged-root storage cannot replace that receipt. No independently reusable root map or
 unpublished staging coordinate becomes a current resident root.

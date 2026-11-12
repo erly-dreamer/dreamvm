@@ -71,6 +71,66 @@ not met. Both owned-send candidates fall below their forecasts, but the matched
 shared-binary predecessor already does too. No delivered-latency claim follows
 from these queue-facing send times.
 
+## Review follow-up: incoming graph admission is rejected
+
+A committed prototype at 0bb9a20a6 admits incoming graph plans to the existing
+prepared tail and reserves a Fragment carrier before final publication. It
+also corrects a separate public fitting-build tuple helper that previously
+returned Heap placement for an incoming Fragment tuple. Direct regressions
+reproduce both pre-change behaviors and cover owner/refusal, generation and
+exact binary contents through repeated Minor collections with a retained Old
+root. The proposed graph admission does not reach the measured host-call
+boundary, however, and is withdrawn after this screen.
+
+The ordinary prototype bench hash is
+e7beca8b80c8f13990c3c564cec02495f55afdb8808d0fa02aee6021a6514836.
+Its comparator is the frozen candidate bench above, not the original
+pre-stage product. Same cores, governor, parameters and fresh six-row
+A/A/B/A/B estimates apply. Hardware siblings stay below 0.25% busy.
+
+| C8 row, us | Saved candidate | Graph prototype | Change |
+| --- | ---: | ---: | ---: |
+| Async control | 942.390 | 1046.405 | +11.04% |
+| Async binary | 1402.377 | 1406.611 | +0.30% |
+| Thread control | 911.763 | 910.310 | -0.16% |
+| Thread binary | 1383.027 | 1381.953 | -0.08% |
+| Typed control | 881.071 | 1073.718 | +21.87% |
+| Typed binary | 2459.666 | 2465.682 | +0.24% |
+
+Typed control predecessor means span 878.457-886.868 us, while both prototype
+means are slower at 1046.741-1100.694 us. Async control has a larger candidate
+drift; its reported median does not qualify a precise penalty. No binary gain
+is established. A phase-isolated prototype profile has 41471 instruction
+samples and none lost; vacancy append remains 26.32% self, ColdRecord drop
+11.95%, semantic observation 8.44% and traversal bound 7.32%.
+
+Actual off-VM calls seal their recipe, build it in private scratch, and publish
+an Owned message. The receiver uses the owned Fragment importer's
+ExportSelectedRoots path. Its tail record helpers omit leased binaries, its
+direct binary writer accepts only inline inputs, and its append commit reports
+zero new binary credit. A guard-only change cannot complete that consumer.
+The [term preparation plan](../../plans/term-preparation-and-ownership.md#incoming-owned-binary-tails)
+owns canonical leased-window writing, actual reused slot/generation mapping,
+shared-carrier and borrowed-literal policy, exact credit overflow and the
+existing fault/observer/Fragment-seat boundary. A separate mostly vacant
+cold-directory collection policy belongs to collection sizing. Full compaction
+of directory length does not itself promise release of peak backing capacity.
+
+The codec control and binary rows are different request shapes. Their
+10.811 us difference is not isolated binary work or proof of optimality.
+The codec source does build two fresh out-of-VM owners; that source fact does
+not establish an equal fixed floor across different shapes. The whole-row
+forecast remains unmet. Shared-binary owned send above is 0.513 us, not a
+delivered-message latency estimate.
+
+The prototype's affected sweep reports 4234 passes, one failure and 12 skips.
+The external process-scope terminal test fails once, then passes twenty exact
+isolated repetitions unchanged. Its returned apply error and failure-time
+close/ack/body-poll ordering are unknown. No direct incoming path is identified
+for that apply setup, and no causal or baseline attribution is claimed.
+The [existing lifecycle follow-up](../../process/backlog.md) keeps the original
+no-body-resumption assertion and requires deterministic ordering evidence.
+
 ## Original fixed-work scaling probe
 
 The retained blindspot_probe.beam hash is
