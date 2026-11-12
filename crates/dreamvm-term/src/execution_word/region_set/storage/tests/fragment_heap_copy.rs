@@ -3163,7 +3163,7 @@ pub(super) fn fragment_heap_copy_identity_faults_are_import_relative_on_inhabite
     let fragments = HamtFragmentDomain::new(&domain.vm);
     let faults = (1..=8)
         .map(FragmentHeapCopyFaultPoint::AfterImportedWord)
-        .chain((1..=3).flat_map(|ordinal| {
+        .chain((1..=2).flat_map(|ordinal| {
             [
                 FragmentHeapCopyFaultPoint::AfterImportedRecord(ordinal),
                 FragmentHeapCopyFaultPoint::AfterImportedSlot(ordinal),
@@ -3227,7 +3227,7 @@ pub(super) fn fragment_heap_copy_identity_faults_are_import_relative_on_inhabite
             FragmentHeapCopyFaultPoint::AfterImportedRecord(ordinal)
             | FragmentHeapCopyFaultPoint::AfterImportedSlot(ordinal) => 1 + ordinal,
             FragmentHeapCopyFaultPoint::AfterImportedWord(7..=8)
-            | FragmentHeapCopyFaultPoint::AfterImportedStartByte(_) => 4,
+            | FragmentHeapCopyFaultPoint::AfterImportedStartByte(_) => 3,
             _ => unreachable!("the inhabited identity fault cohort is closed"),
         };
         assert_eq!(
@@ -4402,7 +4402,7 @@ pub(super) fn fragment_heap_copy_preserves_vm_local_identity_semantics_and_alias
     assert_ne!(success.exported_roots[0], success.exported_roots[3]);
 
     let source = LiveB5Source::open(&success.owner).unwrap();
-    assert_eq!(source.descriptor.cold_len, 3);
+    assert_eq!(source.descriptor.cold_len, 2);
     let DecodedExecutionWord::Direct(tuple) = success.exported_roots[0].decode().unwrap() else {
         panic!("the first-segment tuple must remain direct");
     };
@@ -4427,7 +4427,6 @@ pub(super) fn fragment_heap_copy_preserves_vm_local_identity_semantics_and_alias
     for (index, expected_kind) in [
         DescriptorRecordKind::ResidentRef,
         DescriptorRecordKind::ResidentPort,
-        DescriptorRecordKind::ResidentPid,
     ]
     .into_iter()
     .enumerate()
@@ -4471,19 +4470,14 @@ pub(super) fn fragment_heap_copy_preserves_vm_local_identity_semantics_and_alias
         ResidentDescriptorView::Port(value) => value.identity.clone(),
         _ => panic!("slot two must retain the port"),
     };
-    let pid = match success
+    let pid = success
         .owner
-        .project_descriptor(
-            success
-                .owner
-                .descriptor_reference(NonZeroU32::new(3).unwrap())
-                .unwrap(),
-        )
-        .unwrap()
-    {
-        ResidentDescriptorView::Pid(value) => value.identity.clone(),
-        _ => panic!("slot three must retain the pid"),
-    };
+        .with_owner_term_ref(success.exported_roots[4], |term| {
+            term.with_pid(Clone::clone).unwrap().unwrap()
+        })
+        .unwrap();
+    assert!(matches!(success.exported_roots[4].decode().unwrap(),
+        DecodedExecutionWord::LocalPid { id, serial } if id == (1 << 28) - 1 && serial == u32::MAX));
     let expected_reference = Ref::from_internal(
         domain.vm.clone(),
         &[(1 << 18) - 1, (1 << 16) | (1 << 17), u32::MAX, 0x43, 0],
@@ -5317,16 +5311,11 @@ fn ordinary_owned_inbox_pid_ref_fit_preserves_identity_and_aliases() {
                 .unwrap(),
             graph[2]
         );
-        let DecodedExecutionWord::External(pid) = graph[2].decode().unwrap() else {
-            panic!("the imported PID retains its qualified descriptor");
-        };
-        assert_eq!(
-            owner
-                .descriptor_reference(NonZeroU32::new(pid.owner_slot()).unwrap())
-                .unwrap()
-                .kind,
-            DescriptorRecordKind::ResidentPid,
-        );
+        assert!(matches!(
+            graph[2].decode().unwrap(),
+            DecodedExecutionWord::LocalPid { .. }
+        ));
+        assert_resident_pid(&owner, graph[2], &domain.vm.mint_pid(17, 19).unwrap());
         let DecodedExecutionWord::External(reference) = graph[3].decode().unwrap() else {
             panic!("the imported ref retains its qualified descriptor");
         };
@@ -5470,16 +5459,11 @@ fn fragment_heap_copy_pid_ref_fits_preserve_owner_roots_and_aliases() {
                     .unwrap(),
                 graph[2]
             );
-            let DecodedExecutionWord::External(pid) = graph[2].decode().unwrap() else {
-                panic!("the imported PID retains its qualified descriptor");
-            };
-            assert_eq!(
-                owner
-                    .descriptor_reference(NonZeroU32::new(pid.owner_slot()).unwrap())
-                    .unwrap()
-                    .kind,
-                DescriptorRecordKind::ResidentPid,
-            );
+            assert!(matches!(
+                graph[2].decode().unwrap(),
+                DecodedExecutionWord::LocalPid { .. }
+            ));
+            assert_resident_pid(&owner, graph[2], &domain.vm.mint_pid(17, 19).unwrap());
             let DecodedExecutionWord::External(reference) = graph[3].decode().unwrap() else {
                 panic!("the imported ref retains its qualified descriptor");
             };
@@ -5535,7 +5519,7 @@ fn fragment_heap_copy_pid_ref_cold_slot_miss_uses_replacement() {
 fn fragment_heap_copy_pid_ref_fitting_faults_preserve_original_owner() {
     for fault in [
         FragmentHeapCopyFaultPoint::AfterImportedRecord(1),
-        FragmentHeapCopyFaultPoint::AfterImportedSlot(2),
+        FragmentHeapCopyFaultPoint::AfterImportedSlot(1),
         FragmentHeapCopyFaultPoint::BeforeSwap,
     ] {
         let domain = Domain::new();

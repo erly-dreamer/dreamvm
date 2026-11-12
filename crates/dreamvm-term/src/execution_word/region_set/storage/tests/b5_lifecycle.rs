@@ -2766,12 +2766,9 @@ fn collection_exclusion_counts_identity_shells_once_per_original_object() {
                         erly_symbols::Ref::new(node, 41, &[29, 31, 37]).unwrap(),
                     ),
                 })),
-                Some(ResidentDescriptorInput::Pid(ResidentPidDescriptor {
-                    identity: domain.vm.mint_pid(43, 3).unwrap(),
-                })),
             ]
             .into_boxed_slice(),
-            descriptor_capacity: 3,
+            descriptor_capacity: 2,
         },
     )
     .unwrap();
@@ -2783,7 +2780,7 @@ fn collection_exclusion_counts_identity_shells_once_per_original_object() {
         external_word(1),
         external_word(2),
         external_word(2),
-        external_word(3),
+        ExecutionWord::local_pid(43, 3).unwrap(),
     ];
     let commit = owner
         .compact_stopped_roots_with_excluded_range(

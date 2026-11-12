@@ -1942,6 +1942,9 @@ impl RegionSetOwner {
                                 || !matches!(
                                     (object.root.shape(), object.placement),
                                     (
+                                        FragmentObjectShape::Pid,
+                                        FragmentCopyPlacement::LocalPid { .. }
+                                    ) | (
                                         FragmentObjectShape::Tuple,
                                         FragmentCopyPlacement::Direct {
                                             kind: DirectKind::Boxed,
@@ -2792,7 +2795,12 @@ impl RegionSetOwner {
         let constructed_objects = plan
             .node_placements
             .iter()
-            .filter(|placement| !matches!(placement, TermBuildNodePlacement::EmptyTuple))
+            .filter(|placement| {
+                !matches!(
+                    placement,
+                    TermBuildNodePlacement::EmptyTuple | TermBuildNodePlacement::LocalPid { .. }
+                )
+            })
             .count();
         let constructed_words = plan.direct_words;
         let allocation_words = plan.allocation_words;
@@ -3300,6 +3308,9 @@ impl RegionSetOwner {
                                 || !matches!(
                                     (object.root.shape(), object.placement),
                                     (
+                                        FragmentObjectShape::Pid,
+                                        FragmentCopyPlacement::LocalPid { .. }
+                                    ) | (
                                         FragmentObjectShape::Tuple,
                                         FragmentCopyPlacement::Direct {
                                             kind: DirectKind::Boxed,

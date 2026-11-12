@@ -3391,12 +3391,12 @@ fn direct_term_builder_preserves_local_and_external_pid_identity_with_root_reloc
             plan,
         )
         .unwrap();
-    assert_eq!(commit.constructed_objects, 6);
+    assert_eq!(commit.constructed_objects, 5);
     assert_eq!(commit.constructed_words, 7);
     assert_eq!(commit.allocation_words, 7 + 4 + 3 + 4);
     assert_eq!(
         owner_projection_state(&owner).descriptor.cold_len,
-        before.descriptor.cold_len + 5
+        before.descriptor.cold_len + 4
     );
     let rewritten = commit.rewritten_existing_roots.as_ref().unwrap()[0];
     let identity = owner.root_scan_identity(&domain.lease).unwrap();
@@ -3485,6 +3485,13 @@ fn direct_term_builder_preserves_local_and_external_pid_identity_with_root_reloc
     let foreign_owner = RegionSetOwner::build_empty(&foreign.lease).unwrap();
     assert!(
         foreign_owner
+            .with_term_ref(&foreign.lease, commit.exported_root, |_| callbacks
+                .set(callbacks.get() + 1))
+            .is_err()
+    );
+    assert_eq!(callbacks.get(), before);
+    assert!(
+        owner
             .with_term_ref(&foreign.lease, local_root, |_| callbacks
                 .set(callbacks.get() + 1))
             .is_err()
@@ -4737,11 +4744,7 @@ fn lexical_peer_message_copy_materializes_identity_records_per_occurrence() {
                 commit.allocation_words as u64, flat,
                 "OTP flat size, shape {shape}"
             );
-            assert!(
-                receiver.occupied_cold_record_words() > cold_before,
-                "identity records are cold descriptors"
-            );
-            let occurrences = [1, 1, 2, 3, 3, 2, 2, 3][usize::try_from(shape).unwrap()];
+            let occurrences = [0, 1, 0, 2, 1, 2, 2, 2][usize::try_from(shape).unwrap()];
             assert_eq!(
                 receiver.occupied_cold_record_words() - cold_before,
                 occurrences * size_of::<physical::ColdRecord>().div_ceil(BEAM_WORD_BYTES),
@@ -4753,7 +4756,7 @@ fn lexical_peer_message_copy_materializes_identity_records_per_occurrence() {
         }
         sender.close();
     }
-    // Per-occurrence: {p, p} holds twice the records of p alone.
+    // Internal PID occurrences allocate no cold records.
     let words = |shape: i32| {
         records_by_shape
             .iter()
@@ -4761,7 +4764,7 @@ fn lexical_peer_message_copy_materializes_identity_records_per_occurrence() {
             .unwrap()
             .1
     };
-    assert_eq!(words(2), 2 * words(0));
+    assert_eq!((words(0), words(2)), (0, 0));
     // A float shared by two fields is two descriptors, and a bignum repeated in
     // a list is one per occurrence.
     assert!(words(5) > 0 && words(6) > 0 && words(7) > 0);

@@ -2799,9 +2799,9 @@ fn fitting_imported_flat_map_pid_and_resource_share_reserved_cold_seats() {
     let after = owner_projection_state(&owner);
     assert_eq!(after.base_address, before.base_address);
     // The imported FlatMap, generated singleton map, and enclosing tuple use
-    // 6, 6, and 4 direct words. Only the PID and resource use cold records.
+    // 6, 6, and 4 direct words. Only the resource uses a cold record.
     assert_eq!(after.descriptor.young_len, before.descriptor.young_len + 16);
-    assert_eq!(after.descriptor.cold_len, before.descriptor.cold_len + 2);
+    assert_eq!(after.descriptor.cold_len, before.descriptor.cold_len + 1);
     assert_eq!(commit.rewritten_existing_roots.as_ref(), &[retained]);
     let identity = owner.root_scan_identity(&domain.lease).unwrap();
     owner
@@ -2809,7 +2809,7 @@ fn fitting_imported_flat_map_pid_and_resource_share_reserved_cold_seats() {
         .unwrap();
 
     let first_new_slot = before.descriptor.cold_len + 1;
-    let kinds: Vec<_> = (first_new_slot..=first_new_slot + 1)
+    let kinds: Vec<_> = (first_new_slot..=first_new_slot)
         .map(|slot| {
             owner
                 .descriptor_reference(NonZeroU32::new(slot as u32).unwrap())
@@ -2817,13 +2817,7 @@ fn fitting_imported_flat_map_pid_and_resource_share_reserved_cold_seats() {
                 .kind
         })
         .collect();
-    assert_eq!(
-        kinds,
-        [
-            DescriptorRecordKind::ResidentPid,
-            DescriptorRecordKind::ResidentResource,
-        ]
-    );
+    assert_eq!(kinds, [DescriptorRecordKind::ResidentResource,]);
 
     let mut generated_map = ExecutionWord::nil();
     let mut built_pid = ExecutionWord::nil();
@@ -9683,6 +9677,8 @@ fn incoming_identity_message_copies_shells_and_strict_fit() {
     ];
     let base = RegionSetFragmentInstallVHeapBase::default();
     for identity in identities {
+        let immediate_pid =
+            matches!(&identity, LocalIdentityMaterialization::Pid(pid) if pid.is_internal());
         let leaf_words = match &identity {
             LocalIdentityMaterialization::Pid(value) => value.beam_heap_words(),
             LocalIdentityMaterialization::Port(value) => value.beam_heap_words(),
@@ -9772,8 +9768,8 @@ fn incoming_identity_message_copies_shells_and_strict_fit() {
                     assert_eq!(term.flat_copy_words(), Ok(copied as u64));
                     let first = term.tuple_element_word(0).unwrap().unwrap();
                     let second = term.tuple_element_word(1).unwrap().unwrap();
-                    // These are private descriptor coordinates, not BEAM immediates.
-                    assert_eq!(first == second, !message);
+                    // Local PIDs have one immediate value even across copied occurrences.
+                    assert_eq!(first == second, !message || immediate_pid);
                     (first, second)
                 })
                 .unwrap();
@@ -11273,4 +11269,106 @@ fn imported_mixed_cold_shells_keep_extent_and_refusal_across_copy_purposes() {
         receiver.close();
     }
     sender.close();
+}
+
+#[test]
+fn retired_literal_area_forwards_local_pid_without_a_cold_record() {
+    use crate::ResidentPersistentTermStoreVersion;
+    let domain = Domain::new();
+    let local = domain.vm.mint_pid(17, u32::MAX).unwrap();
+    let remote = Pid::external(erly_symbols::Pid::new(
+        Atom::known("literal-release-pid@identity.test"),
+        29,
+        31,
+        37,
+    ));
+    let mut seed = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let local = builder.pid(local.clone())?;
+        let remote = builder.pid(remote.clone())?;
+        let tuple = builder.tuple(&[local, local, remote, remote])?;
+        builder.select_result(tuple)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        0,
+        0,
+    )
+    .unwrap();
+    let built = seed
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+    let value = seed
+        .detach_fragment_root_batch_for_test(&domain.lease, &[built.exported_root])
+        .result
+        .unwrap()
+        .fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    seed.close();
+    let key = || OwnedTerm::portable_small(1).unwrap();
+    let version = publish_persistent_term_mutation(
+        ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
+            .put(key(), value)
+            .unwrap(),
+    );
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![version.lookup(key()).unwrap().unwrap()],
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+    )
+    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let mut imported = owner
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let mut roots = imported.exported_roots.into_vec();
+    drop(core::mem::take(&mut imported.literal_area_admissions));
+    let (_, release) = version.erase(key()).unwrap().into_parts();
+    let release = release.unwrap();
+    release.retire();
+    owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+        .unwrap();
+    owner
+        .copy_retired_persistent_literals(&domain.lease, &mut roots, &release)
+        .unwrap();
+    assert!(!owner.may_reference_literal_area(release.area().unwrap()));
+    let fields = owner
+        .with_owner_term_ref(roots[0], |term| {
+            (0..4)
+                .map(|index| term.tuple_element_word(index).unwrap().unwrap())
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+    assert_eq!(fields[0], fields[1]);
+    assert_eq!(fields[2], fields[3]);
+    assert_resident_pid(&owner, fields[0], &local);
+    assert_resident_pid(&owner, fields[2], &remote);
+    assert!(matches!(
+        fields[0].decode().unwrap(),
+        DecodedExecutionWord::LocalPid {
+            id: 17,
+            serial: u32::MAX
+        }
+    ));
+    let source = LiveB5Source::open(&owner).unwrap();
+    assert_eq!(source.descriptor.cold_len, 1);
+    assert_eq!(
+        source.core.cold[0].record.kind(),
+        DescriptorRecordKind::ResidentPid
+    );
 }

@@ -2863,6 +2863,9 @@ impl RegionSetOwner {
                         && matches!(
                             (object.root.shape(), object.placement),
                             (
+                                FragmentObjectShape::Pid,
+                                FragmentCopyPlacement::LocalPid { .. }
+                            ) | (
                                 FragmentObjectShape::Tuple,
                                 FragmentCopyPlacement::Direct {
                                     kind: DirectKind::Boxed,
@@ -2909,6 +2912,9 @@ impl RegionSetOwner {
                         && matches!(
                             (object.root.shape(), object.placement),
                             (
+                                FragmentObjectShape::Pid,
+                                FragmentCopyPlacement::LocalPid { .. }
+                            ) | (
                                 FragmentObjectShape::Tuple,
                                 FragmentCopyPlacement::Direct {
                                     kind: DirectKind::Boxed,
@@ -2959,6 +2965,9 @@ impl RegionSetOwner {
                         && (matches!(
                             (object.root.shape(), object.placement),
                             (
+                                FragmentObjectShape::Pid,
+                                FragmentCopyPlacement::LocalPid { .. }
+                            ) | (
                                 FragmentObjectShape::Tuple,
                                 FragmentCopyPlacement::Direct {
                                     kind: DirectKind::Boxed,
@@ -3056,6 +3065,14 @@ impl RegionSetOwner {
                 // An admitted public root needs its checked cold area binding,
                 // but contributes no words to this process's direct tail.
                 if matches!(object.placement, FragmentCopyPlacement::LiteralArea { .. }) {
+                    continue;
+                }
+                if let FragmentCopyPlacement::LocalPid { id, serial } = object.placement {
+                    if object.root.shape() != FragmentObjectShape::Pid {
+                        return Err(FragmentHeapCopyRejection::InvalidReference);
+                    }
+                    ExecutionWord::local_pid(id, serial)
+                        .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
                     continue;
                 }
                 if matches!(object.placement, FragmentCopyPlacement::Cold { .. }) {
@@ -4208,9 +4225,10 @@ impl RegionSetOwner {
                             }
                             record_kinds.push(DescriptorRecordKind::ResidentResource);
                         }
-                        TermBuildNode::Pid { .. } => {
+                        TermBuildNode::Pid { identity } if !identity.is_internal() => {
                             record_kinds.push(DescriptorRecordKind::ResidentPid);
                         }
+                        TermBuildNode::Pid { .. } => {}
                         TermBuildNode::Fun { .. } => {
                             record_kinds.push(DescriptorRecordKind::ResidentFun);
                         }

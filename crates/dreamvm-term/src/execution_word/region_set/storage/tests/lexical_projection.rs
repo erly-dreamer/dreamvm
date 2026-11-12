@@ -753,8 +753,8 @@ fn live_semantic_operation_budget_covers_admitted_resident_families_and_retry() 
         Some(port(&domain, 13)),
         Some(resource(resource_ref.clone())),
         Some(resource(resource_ref)),
-        Some(pid(&domain, 17, 19)),
-        Some(pid(&domain, 17, 19)),
+        Some(external_pid(&domain, 17, 19)),
+        Some(external_pid(&domain, 17, 19)),
         Some(canonical_flat_map()),
         Some(canonical_flat_map()),
     ];

@@ -3942,7 +3942,7 @@ fn resource_only_input(resource_ref: ResourceRef, descriptor_capacity: usize) ->
     }
 }
 
-fn pid(_domain: &Domain, id: u32, serial: u32) -> ResidentDescriptorInput {
+fn external_pid(_domain: &Domain, id: u32, serial: u32) -> ResidentDescriptorInput {
     ResidentDescriptorInput::Pid(ResidentPidDescriptor {
         identity: Pid::external(erly_symbols::Pid::new(
             Atom::known("cold-pid-fixture@identity.test"),
@@ -4267,7 +4267,7 @@ fn all_admitted_input(domain: &Domain) -> FreshB5Input {
             Some(fun(domain, vec![nil_word(), nil_word()].into_boxed_slice())),
             Some(port(domain, 13)),
             Some(ordinary_resource()),
-            Some(pid(domain, 17, 19)),
+            Some(external_pid(domain, 17, 19)),
             Some(flat_map(2)),
             Some(binary_lease(
                 BinaryLeaseGeneration::Young,

@@ -14111,7 +14111,13 @@ impl RegionSetOwner {
             constructed_objects: plan
                 .node_placements
                 .iter()
-                .filter(|placement| !matches!(placement, TermBuildNodePlacement::EmptyTuple))
+                .filter(|placement| {
+                    !matches!(
+                        placement,
+                        TermBuildNodePlacement::EmptyTuple
+                            | TermBuildNodePlacement::LocalPid { .. }
+                    )
+                })
                 .count()
                 + usize::from(active_writable_alias.is_some()),
             constructed_words: plan.direct_words,

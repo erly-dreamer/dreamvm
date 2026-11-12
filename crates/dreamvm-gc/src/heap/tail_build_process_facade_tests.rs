@@ -14,16 +14,15 @@ fn cons_plan() -> PreparedTermBuildPlan {
 }
 
 #[test]
-fn rootless_pid_capacity_receipt_rejects_changed_publication() {
+fn rootless_boxed_leaf_capacity_receipt_rejects_changed_publication() {
     let identity = dreamvm_term::VmIdentityDomain::new();
     let vm = dreamvm_term::VmIdentityRuntimeOwner::new(identity.clone());
     let (_domain, lease) = vm.claim_term_domain_owner().unwrap();
-    let pid = identity.mint_pid(41, 7).unwrap();
     let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
     heap.with_term_scope(|mut scope| {
         let plan = PreparedTermBuildPlan::build(0, |builder, _| {
-            let pid = builder.pid(pid)?;
-            builder.select_result(pid)
+            let leaf = builder.float(1.5)?;
+            builder.select_result(leaf)
         })
         .unwrap();
         let pending = match scope
@@ -33,10 +32,10 @@ fn rootless_pid_capacity_receipt_rejects_changed_publication() {
                 Vec::new(),
                 |_| -> Result<AtomIndex, Infallible> { unreachable!() },
             )
-            .unwrap_or_else(|_| panic!("the original PID recipe qualifies"))
+            .unwrap_or_else(|_| panic!("the original boxed leaf recipe qualifies"))
         {
             ProcessRegionTermTailBuildAttempt::NeedsInventory(pending) => pending,
-            _ => panic!("empty heap retains the PID capacity receipt"),
+            _ => panic!("empty heap retains the boxed leaf capacity receipt"),
         };
         let replacement = PreparedTermBuildPlan::build(0, |builder, _| {
             let value = builder.small(7)?;

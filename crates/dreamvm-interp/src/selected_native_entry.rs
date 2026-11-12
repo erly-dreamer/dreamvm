@@ -254,6 +254,7 @@ fn native_integer_slot(
         DecodedExecutionWord::Nil => Ok(NativeIntegerSlot::Nil),
         DecodedExecutionWord::NonValue => Ok(NativeIntegerSlot::NonValue),
         DecodedExecutionWord::EmptyTuple
+        | DecodedExecutionWord::LocalPid { .. }
         | DecodedExecutionWord::Atom(_)
         | DecodedExecutionWord::Direct(_)
         | DecodedExecutionWord::External(_) => Ok(NativeIntegerSlot::Resident(word)),

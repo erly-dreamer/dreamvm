@@ -6152,6 +6152,16 @@ impl B5CollectionPlan {
                     if view.generation() != entry.generation()
                         || view.shape() != shape
                         || (if matches!(
+                            entry.destination(),
+                            LiteralAreaDestination::LocalPid { .. }
+                        ) {
+                            if shape != FragmentObjectShape::Pid || view.physical_words() != 3 {
+                                return Err(B5RelocationRejection::PrivateDescriptorEscaped {
+                                    location,
+                                });
+                            }
+                            0
+                        } else if matches!(
                             shape,
                             FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
                         ) {
