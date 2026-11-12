@@ -329,90 +329,103 @@ fn ordinary_and_direct_process_bif_report_injected_term_build_retirement_after_t
         "the ordinary retirement incident is reported exactly once",
     );
 
-    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
-        "convergence_apply_identity",
-    ))
-    .expect("parse the real self/0 fixture");
-    let table = fixture_bif_table();
-    let module = lower(&repr, &table).expect("lower the real self/0 fixture");
-    let self_process_bif = table
-        .resolve_process_bif_index(&Atom::known("erlang"), &Atom::known("self"), 0)
-        .expect("the selected process-BIF resolver owns erlang:self/0");
-    let self_sites = function_body(&module, "target_self", 0)
-        .iter()
-        .filter_map(|instruction| match instruction {
-            Instruction::Bif0 { dest, .. }
-                if module
+    for (target, bif_name, expected_reports) in [
+        ("target_self", "self", 0),
+        ("target_make_ref", "make_ref", 1),
+    ] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+            "convergence_apply_identity",
+        ))
+        .expect("parse the real identity fixture");
+        let table = fixture_bif_table();
+        let module = lower(&repr, &table).expect("lower the real identity fixture");
+        let process_bif = table
+            .resolve_process_bif_index(&Atom::known("erlang"), &Atom::known(bif_name), 0)
+            .expect("the selected process-BIF resolver owns the identity BIF");
+        let sites = function_body(&module, target, 0)
+            .iter()
+            .filter_map(|instruction| match instruction {
+                Instruction::Bif0 { dest, .. } if bif_name == "self" => Some(dest),
+                Instruction::CallExtOnly { arity: 0, dest } if bif_name == "make_ref" => Some(dest),
+                _ => None,
+            })
+            .filter(|dest| {
+                module
                     .atom(dest.module)
                     .is_some_and(|atom| atom.as_str() == "erlang")
                     && module
                         .atom(dest.function)
-                        .is_some_and(|atom| atom.as_str() == "self") =>
-            {
-                Some(dest)
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(self_sites.len(), 1, "target_self/0 has one self/0 Bif0");
-    assert!(self_sites[0].bif_ref().is_none());
-    assert_eq!(
-        self_sites[0].process_bif_index(),
-        Some(self_process_bif),
-        "the target_self/0 Bif0 retains the real process-BIF table slot",
-    );
-    let mut scheduler =
-        Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
-    let owner = scheduler
-        .activate_portable_module(Arc::new(module))
-        .expect("activate the real self/0 fixture");
-    let function = scheduler
-        .atom_table()
-        .intern("target_self")
-        .expect("intern target_self/0");
-    let pid = scheduler.spawn_activated_module(
-        owner,
-        EntryPoint {
-            function,
-            args: Vec::new(),
-        },
-        SpawnOpts::default(),
-    );
-    scheduler.test_arm_process_region_term_build_retirement_incident();
-    assert_eq!(
-        Scheduler::test_take_selected_resident_build_retirement_reports(),
-        0,
-    );
-    let direct_result = (0..DRIVE_BUDGET)
-        .find_map(|_| match scheduler.run_one() {
-            RunResult::Exited(exited, SchedulerExitReason::Normal, value) if exited == pid => {
-                Some(value)
-            }
-            RunResult::Exited(exited, reason, _) if exited == pid => {
-                panic!("selected self/0 fixture exited abnormally: {reason:?}")
-            }
-            RunResult::Exception(exited, error) if exited == pid => {
-                panic!("selected self/0 fixture raised: {error:?}")
-            }
-            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
-                panic!("node terminated while driving selected self/0 fixture")
-            }
-            _ => None,
-        })
-        .expect("selected self/0 retirement-incident fixture did not finish");
-    assert_eq!(
-        dreamvm_etf::owned_to_etf(direct_result).expect("self/0 result projects to ETF"),
-        erly_etf::Term::Pid(pid.to_erly()),
-        "the synchronous direct ProcessBIF publishes the exact caller PID",
-    );
-    assert_eq!(
-        Scheduler::test_take_selected_resident_build_retirement_reports(),
-        1,
-        "the direct ProcessBIF terminal publishes before one incident report",
-    );
-    assert_eq!(
-        Scheduler::test_take_selected_resident_build_retirement_reports(),
-        0,
-        "the direct ProcessBIF retirement incident is reported exactly once",
-    );
+                        .is_some_and(|atom| atom.as_str() == bif_name)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sites.len(),
+            1,
+            "the identity target has one expected BIF instruction"
+        );
+        assert!(sites[0].bif_ref().is_none());
+        assert_eq!(
+            sites[0].process_bif_index(),
+            Some(process_bif),
+            "the identity instruction retains the real process-BIF table slot",
+        );
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
+        let owner = scheduler
+            .activate_portable_module(Arc::new(module))
+            .expect("activate the real identity fixture");
+        let function = scheduler
+            .atom_table()
+            .intern(target)
+            .expect("intern identity target");
+        let pid = scheduler.spawn_activated_module(
+            owner,
+            EntryPoint {
+                function,
+                args: Vec::new(),
+            },
+            SpawnOpts::default(),
+        );
+        if expected_reports != 0 {
+            scheduler.test_arm_process_region_term_build_retirement_incident();
+        }
+        assert_eq!(
+            Scheduler::test_take_selected_resident_build_retirement_reports(),
+            0,
+        );
+        let direct_result = (0..DRIVE_BUDGET)
+            .find_map(|_| match scheduler.run_one() {
+                RunResult::Exited(exited, SchedulerExitReason::Normal, value) if exited == pid => {
+                    Some(value)
+                }
+                RunResult::Exited(exited, reason, _) if exited == pid => {
+                    panic!("selected {bif_name}/0 fixture exited abnormally: {reason:?}")
+                }
+                RunResult::Exception(exited, error) if exited == pid => {
+                    panic!("selected {bif_name}/0 fixture raised: {error:?}")
+                }
+                RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                    panic!("node terminated while driving selected {bif_name}/0 fixture")
+                }
+                _ => None,
+            })
+            .expect("selected identity retirement-incident fixture did not finish");
+        let result = dreamvm_etf::owned_to_etf(direct_result)
+            .expect("the identity BIF result projects to ETF");
+        if bif_name == "self" {
+            assert_eq!(result, erly_etf::Term::Pid(pid.to_erly()));
+        } else {
+            assert!(matches!(result, erly_etf::Term::Reference(_)));
+        }
+        assert_eq!(
+            Scheduler::test_take_selected_resident_build_retirement_reports(),
+            expected_reports,
+            "only the building ProcessBIF terminal reports its injected incident",
+        );
+        assert_eq!(
+            Scheduler::test_take_selected_resident_build_retirement_reports(),
+            0,
+            "the direct ProcessBIF retirement incident is reported exactly once",
+        );
+    }
 }

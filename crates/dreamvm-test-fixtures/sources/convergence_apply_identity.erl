@@ -18,7 +18,7 @@
 %%     CALL in the current process; it never mints a process.
 %%   erts/preloaded/src/erlang.erl:11740    -- fun_info/1 local vs external
 -module(convergence_apply_identity).
--export([run/0, same_pid_through_apply/0, target_self/0, target_self/1, target_gl/0,
+-export([run/0, same_pid_through_apply/0, target_self/0, target_self/1, target_make_ref/0, target_gl/0,
     echo_self/1, captured_fun/1, external_fun/0, bif_fun/0, error_fun/0, unloaded_external_fun/0,
     receiving_fun/0, mixed_fun/0, binary_from_mail/0, load_fun_generation/1,
     soft_purge_fun_generation/0, purge_fun_generation/0, delete_fun_generation/0,
@@ -120,6 +120,10 @@ same_pid_through_apply() ->
 
 target_self() ->
     self().
+
+%% An allocating ProcessBIF result exercises build publication separately from self/0.
+target_make_ref() ->
+    make_ref().
 
 target_self(_Ignored) ->
     self().

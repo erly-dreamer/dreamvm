@@ -254,11 +254,11 @@ fn encode_fence_retains_prepared_tail_before_complete_inventory() {
     let identity = dreamvm_term::VmIdentityDomain::new();
     let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(identity.clone());
     let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
-    let pid = identity.mint_pid(41, 7).unwrap();
+    let reference = identity.mint_ref([41, 7, 0]).unwrap();
     let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
     let plan = PreparedTermBuildPlan::build(0, |builder, _| {
-        let pid = builder.pid(pid)?;
-        builder.select_result(pid)
+        let reference = builder.reference(reference)?;
+        builder.select_result(reference)
     })
     .unwrap();
     let pending = heap.with_term_scope(|mut scope| {
@@ -269,7 +269,7 @@ fn encode_fence_retains_prepared_tail_before_complete_inventory() {
             |_| -> Result<AtomIndex, Infallible> { unreachable!() },
         ) {
             Ok(ProcessRegionTermTailBuildAttempt::NeedsInventory(pending)) => pending,
-            _ => panic!("the empty owner retains the complete PID recipe"),
+            _ => panic!("the empty owner retains the complete reference recipe"),
         }
     });
     let before = heap.observation();
@@ -301,7 +301,7 @@ fn encode_fence_retains_prepared_tail_before_complete_inventory() {
             Ok::<_, Infallible>(Rootset::with_capacity(0))
         }) {
             Ok(prepared) => prepared,
-            Err(_) => panic!("the exact PID receipt retries after fence release"),
+            Err(_) => panic!("the exact reference receipt retries after fence release"),
         };
         let (_, objects, _, incident) = prepared.build().unwrap().into_parts();
         assert_eq!(objects, 1);

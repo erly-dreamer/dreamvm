@@ -88,7 +88,7 @@ fn ordinary_reductions_charge_cold_survivors_and_only_new_promotions() {
     let plan = PreparedTermBuildPlan::build(0, |builder, _| {
         let mut fields = Vec::new();
         for number in 0..60 {
-            fields.push(builder.float(f64::from(number) + 0.5)?);
+            fields.push(builder.bigint(((1_u128 << 60) + number as u128).into())?);
         }
         let tuple = builder.tuple(&fields)?;
         builder.select_result(tuple)
@@ -119,7 +119,7 @@ fn ordinary_reductions_charge_cold_survivors_and_only_new_promotions() {
         &mut heap,
         &lease,
         PreparedTermBuildPlan::build(0, |builder, _| {
-            let dead = builder.float(1.25)?;
+            let dead = builder.bigint((1_u128 << 60).into())?;
             builder.select_result(dead)
         })
         .unwrap(),
@@ -130,7 +130,7 @@ fn ordinary_reductions_charge_cold_survivors_and_only_new_promotions() {
 }
 
 #[test]
-fn old_full_gate_includes_committed_cold_float_words() {
+fn old_full_gate_includes_committed_boxed_float_words() {
     let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
     let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
     let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
