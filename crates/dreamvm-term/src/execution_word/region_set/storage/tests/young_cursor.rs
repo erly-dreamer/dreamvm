@@ -986,7 +986,7 @@ fn young_cursor_decoded_identities_reject_foreign_internal_carriers_atomically()
     }
 }
 
-fn decoded_small_map_events(pairs: usize) -> CursorBuildEvents {
+fn decoded_small_map_events(pairs: usize) -> CursorBuildEvents<'static> {
     let mut events = vec![YoungBuildEvent::Map(pairs)];
     for key in (0..pairs).rev() {
         events.push(YoungBuildEvent::Small(key as i64));
