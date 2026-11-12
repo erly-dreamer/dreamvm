@@ -494,6 +494,27 @@ fn source_rooted_match_view_keeps_one_carrier_through_collection_and_final_drop(
     });
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let original = install_native_binary(&domain, &mut owner, lease);
+    let assert_native_lease = |owner: &RegionSetOwner, generation| {
+        let leases: Vec<_> = owner
+            .core
+            .as_ref()
+            .unwrap()
+            .cold
+            .iter()
+            .filter(|slot| slot.record.kind() == DescriptorRecordKind::ResidentBinaryLease)
+            .collect();
+        assert_eq!(leases.len(), 1);
+        let record = &leases[0].record;
+        assert!(matches!(record, ColdRecord::BinaryLease(_)));
+        assert_eq!(record.boxed_requested_bytes(), 0);
+        let lease = record.binary_lease();
+        assert_eq!(lease.owner().retained_byte_charge(), 1024);
+        assert_eq!(lease.owner().referenced_byte_size(), 88);
+        assert_eq!(lease.policy_charge_words(), 11);
+        assert_eq!(lease.policy_credited_words(), 11);
+        assert_eq!(lease.generation(), generation);
+    };
+    assert_native_lease(&owner, BinaryLeaseGeneration::Young);
     let identity = binary_snapshot(&owner, original.exported_root).root_identity;
     // An unaligned bitstring above the inline limit must retain its carrier.
     let (source, value) = prepare_range(&owner, original.exported_root, 5, 513);
@@ -541,6 +562,7 @@ fn source_rooted_match_view_keeps_one_carrier_through_collection_and_final_drop(
         )
         .ok()
         .expect("the view must trace its sole immutable carrier");
+    assert_native_lease(&survived.owner, BinaryLeaseGeneration::Young);
     assert_eq!(survived.report.binary_vheap.young_leases, 1);
     assert_eq!(survived.report.binary_vheap.old_leases, 0);
     assert_eq!(survived.report.binary_vheap.young_words, 128);
@@ -553,6 +575,7 @@ fn source_rooted_match_view_keeps_one_carrier_through_collection_and_final_drop(
         .collect_stopped_for(&domain.lease, survived.roots, B5CollectionMode::Minor, None)
         .ok()
         .expect("the same carrier promotes only after surviving a previous collection");
+    assert_native_lease(&promoted.owner, BinaryLeaseGeneration::Old);
     assert_eq!(promoted.report.binary_vheap.young_leases, 0);
     assert_eq!(promoted.report.binary_vheap.old_leases, 1);
     assert_eq!(promoted.report.binary_vheap.old_words, 128);
@@ -565,6 +588,7 @@ fn source_rooted_match_view_keeps_one_carrier_through_collection_and_final_drop(
         .collect_stopped_for(&domain.lease, promoted.roots, B5CollectionMode::Full, None)
         .ok()
         .expect("full collection must rewrite the view source edge");
+    assert_native_lease(&collected.owner, BinaryLeaseGeneration::Young);
     assert_eq!(collected.report.binary_vheap.young_leases, 1);
     assert_eq!(collected.report.binary_vheap.young_words, 128);
     assert_eq!(collected.report.binary_vheap.old_leases, 0);

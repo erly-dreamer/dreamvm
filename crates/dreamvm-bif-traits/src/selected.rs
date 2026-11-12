@@ -2193,6 +2193,13 @@ pub trait NativeCallBackend {
     fn install_return_small(&mut self, _value: i64) -> bool {
         false
     }
+    /// Recognize the borrowed current caller without retaining its identity.
+    ///
+    /// Acceptance stages a current-process recipe whose destination revalidates
+    /// the same canonical PID under its actual heap. Decline changes nothing.
+    fn install_return_current_pid(&mut self, _value: &Pid) -> bool {
+        false
+    }
     /// Stage nil from this call's qualified term view or brand-checked return.
     /// Declining returns `false` without mutation and preserves the ordinary
     /// pinned or semantic-build return path.
@@ -2601,6 +2608,32 @@ impl<'call> NativeCall<'call> {
             let value = builder.pid(value)?;
             builder.select(value)
         })
+    }
+
+    /// Install a borrowed canonical process identity as the result.
+    ///
+    /// The current process may recognize its own identity without cloning it.
+    /// Other identities and backends retain the ordinary semantic build path.
+    /// The borrowed reference is never retained in a terminal or build plan.
+    ///
+    /// # Errors
+    /// Returns the same brand, build and terminal rejections as [`Self::return_pid`].
+    pub fn return_pid_ref(
+        &mut self,
+        args: BifArgs<'call>,
+        value: &Pid,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        self.begin_terminal()?;
+        if !core::ptr::eq(self.brand, args.scope.brand) {
+            return Err(NativeCallInstallRejection::ForeignCall);
+        }
+        if self.backend.install_return_current_pid(value) {
+            self.terminal_installed = true;
+            return Ok(NativeOutcome::Return(InstalledReturn {
+                _brand: PhantomData,
+            }));
+        }
+        self.return_pid(args, value.clone())
     }
 
     /// Install one canonical boolean atom as the synchronous result.

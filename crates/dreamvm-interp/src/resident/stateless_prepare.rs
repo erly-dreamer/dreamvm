@@ -153,6 +153,9 @@ impl ProcessImpl {
             ResidentStatelessBifStagedTerminal::ReturnAtom(atom) => prepared_fixed_atom
                 .filter(|(prepared, _)| prepared == atom)
                 .map(|(_, word)| *word),
+            ResidentStatelessBifStagedTerminal::ReturnCurrentPid => {
+                context.local_pid_word(&self.pid).ok()
+            }
             ResidentStatelessBifStagedTerminal::ReturnNil => Some(self.nil_word),
             _ => None,
         };

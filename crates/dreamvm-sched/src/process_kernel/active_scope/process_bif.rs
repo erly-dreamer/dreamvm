@@ -2418,6 +2418,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         | ResidentStatelessBifStagedTerminal::ReturnAtom(_)
                         | ResidentStatelessBifStagedTerminal::ReturnTerm(_)
                         | ResidentStatelessBifStagedTerminal::ReturnSmall(_)
+                        | ResidentStatelessBifStagedTerminal::ReturnCurrentPid
                         | ResidentStatelessBifStagedTerminal::ReturnNil
                         | ResidentStatelessBifStagedTerminal::ReturnBuild { .. }
                         | ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(_),
@@ -2627,6 +2628,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 enum PreparedDirectTerminal {
                     ReturnArgument(usize),
                     ReturnSmall(i64),
+                    ReturnCurrentPid,
                     ReturnNil,
                     ReturnAtom(dreamvm_term::AtomIndex),
                     ReturnBuild(RunningResidentStatelessBuild),
@@ -2655,6 +2657,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                     ResidentStatelessBifStagedTerminal::ReturnSmall(value) => {
                         PreparedDirectTerminal::ReturnSmall(value)
+                    }
+                    ResidentStatelessBifStagedTerminal::ReturnCurrentPid => {
+                        PreparedDirectTerminal::ReturnCurrentPid
                     }
                     ResidentStatelessBifStagedTerminal::ReturnNil => {
                         PreparedDirectTerminal::ReturnNil
@@ -2938,6 +2943,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     PreparedDirectTerminal::ReturnSmall(value) => (
                         task.interp
                             .finish_direct_process_bif_return_small(heap_scope, call, value),
+                        false,
+                    ),
+                    PreparedDirectTerminal::ReturnCurrentPid => (
+                        task.interp
+                            .finish_direct_process_bif_return_current_pid(heap_scope, call),
                         false,
                     ),
                     PreparedDirectTerminal::ReturnNil => (

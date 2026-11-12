@@ -192,14 +192,14 @@ fn bif_self_selected<'call>(
     process: &mut ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let pid = match process.current_pid() {
-        Some(pid) if pid == caller => pid.clone(),
+        Some(pid) if pid == caller => pid,
         Some(_) | None => {
             return call
                 .raise(ExceptionSpec::RustPanic)
                 .expect("a missing current PID leaves the exception terminal available");
         }
     };
-    match call.return_pid(args, pid) {
+    match call.return_pid_ref(args, pid) {
         Ok(outcome) => outcome,
         Err(_) => call
             .raise(ExceptionSpec::SystemLimit)

@@ -3764,6 +3764,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         task.interp
                             .finish_resident_stateless_bif_return_immediate(target, word)
                     }
+                    ResidentStatelessBifStagedTerminal::ReturnCurrentPid => {
+                        let word = heap_scope
+                            .local_pid(&task.interp.pid)
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        task.interp
+                            .finish_resident_stateless_bif_return_immediate(target, word)
+                    }
                     ResidentStatelessBifStagedTerminal::ReturnNil => task
                         .interp
                         .finish_resident_stateless_bif_return_immediate(target, heap_scope.nil()),

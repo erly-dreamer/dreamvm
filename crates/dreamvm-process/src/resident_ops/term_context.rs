@@ -302,6 +302,18 @@ impl<'scope> ProcessTermContext<'scope> {
         self.borrow().small(value)
     }
 
+    /// Encode a borrowed Internal PID under the current owner's VM proof.
+    ///
+    /// # Errors
+    /// Rejects a closed owner or a PID outside its exact Internal VM domain.
+    #[doc(hidden)]
+    pub fn local_pid_word(
+        &self,
+        value: &dreamvm_term::Pid,
+    ) -> Result<ExecutionWord, dreamvm_term::RegionSetTermBuildRejection> {
+        self.borrow().local_pid(value)
+    }
+
     /// Construct one canonical atom under this exact process scope.
     ///
     /// # Errors

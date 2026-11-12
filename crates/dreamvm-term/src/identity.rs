@@ -283,6 +283,21 @@ impl Pid {
             .then_some((self.id, self.serial))
     }
 
+    /// Whether both carriers retain the exact same Internal PID identity.
+    ///
+    /// Wire-equivalent External carriers and separate Internal VM domains do
+    /// not satisfy this proof, even when their node and numeric fields agree.
+    /// This check does not clone an owner or consult routing liveness.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn same_internal_identity(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.serial == other.serial
+            && matches!((&self.origin, &other.origin),
+                (IdentityOrigin::Internal(left), IdentityOrigin::Internal(right))
+                    if left.same_vm(right))
+    }
+
     /// Project local fields while borrowing this VM's original runtime owner.
     /// The retained owner excludes identity terminalization for this borrow;
     /// PID directory death and movement still require their ordinary checks.

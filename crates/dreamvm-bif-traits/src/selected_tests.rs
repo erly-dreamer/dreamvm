@@ -36,6 +36,8 @@ struct RecordingCall {
     immediate_returns: bool,
     returned_small: Option<i64>,
     returned_nil: bool,
+    current_pid: Option<Pid>,
+    returned_current_pid: bool,
     returned: bool,
     returned_terms: Vec<RegionSetPinnedTerm>,
     retained_pins: Vec<RegionSetPinnedTerm>,
@@ -185,6 +187,18 @@ impl NativeCallBackend for RecordingCall {
         self.returned_small = Some(value);
         true
     }
+    fn install_return_current_pid(&mut self, value: &Pid) -> bool {
+        if !self
+            .current_pid
+            .as_ref()
+            .is_some_and(|current| current.same_internal_identity(value))
+        {
+            return false;
+        }
+        self.returned_current_pid = true;
+        true
+    }
+
     fn install_return_nil(&mut self) -> bool {
         if !self.immediate_returns {
             return false;
@@ -1468,4 +1482,87 @@ fn named_exception_installs_without_resident_exception_materialization() {
 
     assert!(matches!(outcome, NativeOutcome::Except(_)));
     assert_eq!(recording.exception, Some(ExceptionSpec::FunctionClause));
+}
+
+#[test]
+fn borrowed_pid_return_preserves_brand_latch_and_owned_fallback() {
+    let vm = dreamvm_term::VmIdentityDomain::new();
+    let pid = vm.mint_pid(17, 23).unwrap();
+    let mut recording = RecordingCall {
+        current_pid: Some(pid.clone()),
+        build_failure: Some(NativeCallBackendRejection::Allocation),
+        ..RecordingCall::default()
+    };
+    let arguments = EmptyArgs;
+    {
+        let brand = NativeCallBrand::new();
+        let foreign_brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &arguments));
+        let mut call = NativeCall::from_backend(&foreign_brand, &mut recording);
+        assert!(matches!(
+            call.return_pid_ref(args, &pid),
+            Err(NativeCallInstallRejection::ForeignCall)
+        ));
+    }
+    assert!(!recording.returned_current_pid);
+    {
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &arguments));
+        let mut call = NativeCall::from_backend(&brand, &mut recording);
+        assert!(matches!(
+            call.return_pid_ref(args, &pid),
+            Ok(NativeOutcome::Return(_))
+        ));
+        assert!(matches!(
+            call.return_pid_ref(args, &pid),
+            Err(NativeCallInstallRejection::TerminalAlreadyInstalled)
+        ));
+    }
+    assert!(recording.returned_current_pid);
+    assert!(!recording.built);
+    let peer = vm.mint_pid(29, 31).unwrap();
+    let mut declined = RecordingCall::default();
+    {
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &arguments));
+        let mut call = NativeCall::from_backend(&brand, &mut declined);
+        assert!(matches!(
+            call.return_pid_ref(args, &peer),
+            Ok(NativeOutcome::Return(_))
+        ));
+    }
+    assert!(declined.built);
+    assert!(!declined.returned_current_pid);
+    let external = Pid::external(pid.to_erly());
+    assert_eq!(external, pid);
+    let mut external_return = RecordingCall {
+        current_pid: Some(pid.clone()),
+        ..RecordingCall::default()
+    };
+    {
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &arguments));
+        let mut call = NativeCall::from_backend(&brand, &mut external_return);
+        assert!(matches!(
+            call.return_pid_ref(args, &external),
+            Ok(NativeOutcome::Return(_))
+        ));
+    }
+    assert!(external_return.built);
+    assert!(!external_return.returned_current_pid);
+    let mut refused = RecordingCall {
+        build_failure: Some(NativeCallBackendRejection::Allocation),
+        ..RecordingCall::default()
+    };
+    {
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &arguments));
+        let mut call = NativeCall::from_backend(&brand, &mut refused);
+        assert!(matches!(
+            call.return_pid_ref(args, &peer),
+            Err(NativeCallInstallRejection::Allocation)
+        ));
+        assert!(!call.terminal_installed());
+        assert!(call.raise(ExceptionSpec::SystemLimit).is_ok());
+    }
 }

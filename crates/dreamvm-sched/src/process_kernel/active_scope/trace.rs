@@ -1241,6 +1241,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 task.interp
                     .finish_selected_call_trace_primitive_owned(request, Ok(value))?;
             }
+            Terminal::ReturnCurrentPid => return Err(Failure::Publication),
             Terminal::ReturnNil => {
                 task.interp.finish_selected_call_trace_primitive_owned(
                     request,
@@ -1675,6 +1676,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 task.interp
                     .finish_selected_match_spec_primitive_owned(request, Ok(value))?;
             }
+            Terminal::ReturnCurrentPid => return Err(Failure::SourceProjection),
             Terminal::ReturnNil => {
                 task.interp.finish_selected_match_spec_primitive_owned(
                     request,

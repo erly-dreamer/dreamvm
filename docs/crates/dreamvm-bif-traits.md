@@ -16,6 +16,13 @@ prepared owner after validating the borrowed identity. The default clones into
 the original owned installer. The borrowed reference never becomes a result
 or retained call owner.
 
+`NativeCall::return_pid_ref` lends a canonical identity only for installation.
+The exact Internal VM and numeric identity under the current process binding
+may stage a rootless current-PID recipe;
+settlement encodes the same interpreter PID under its actual heap's VM proof.
+The recipe retains no PID, VM handle or pin. Other identities and backends use
+the existing owned semantic builder after the same brand and terminal checks.
+
 Native tuple and ordered atom-map returns project their branded handles directly
 from the original slices into the canonical term builder. Required recipe
 storage, complete fixed-key order validation and foreign-handle qualification

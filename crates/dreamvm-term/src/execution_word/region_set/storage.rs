@@ -9983,6 +9983,28 @@ impl RegionSetOwner {
         ExecutionWord::small(value)
     }
 
+    /// Encode a borrowed Internal PID in this exact owner's VM.
+    ///
+    /// No identity owner is cloned. The surrounding process scope retains the
+    /// heap and its VM proof until the returned inert word is published.
+    ///
+    /// # Errors
+    /// Rejects a closed owner, foreign or External identity, or invalid ID.
+    #[doc(hidden)]
+    pub fn local_pid_word(
+        &self,
+        identity: &Pid,
+    ) -> Result<ExecutionWord, RegionSetTermBuildRejection> {
+        let core = self
+            .core
+            .as_ref()
+            .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        let (id, serial) = identity
+            .internal_parts_in_vm(&core.vm)
+            .ok_or(RegionSetTermBuildRejection::PidIdentity)?;
+        ExecutionWord::local_pid(id, serial).map_err(|_| RegionSetTermBuildRejection::PidIdentity)
+    }
+
     /// Mint one canonical atom immediate under this exact process owner.
     ///
     /// # Errors

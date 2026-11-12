@@ -612,6 +612,8 @@ pub enum ResidentStatelessBifStagedTerminal {
     ReturnAtom(erly_symbols::Atom),
     /// Return one projected small integer through the current owner scope.
     ReturnSmall(i64),
+    /// Return the original current process PID through its actual owner scope.
+    ReturnCurrentPid,
     /// Return projected nil through the current owner scope.
     ReturnNil,
     /// Construct a value over selected arguments and retained pins.
@@ -653,6 +655,7 @@ pub(crate) type TraceSessionSourceSlots<'a> = (
 );
 
 pub(crate) struct ResidentStatelessBifCallBackend<'call, 'sender> {
+    pub(crate) current_pid: Option<&'call Pid>,
     socket_registry_sender: Option<&'sender mut dyn dreamvm_bif_traits::NativeSocketRegistrySender>,
     pub(crate) direct_retirement: Option<&'call mut Option<ResidentCodeMutationRetirementOwner>>,
     trace_session_retirement:
@@ -668,6 +671,7 @@ pub(crate) struct ResidentStatelessBifCallBackend<'call, 'sender> {
 impl<'call, 'sender> ResidentStatelessBifCallBackend<'call, 'sender> {
     pub(crate) fn new(direct_fixed_atoms: bool) -> Self {
         Self {
+            current_pid: None,
             socket_registry_sender: None,
             direct_retirement: None,
             trace_session_retirement: None,
@@ -688,6 +692,7 @@ impl<'call, 'sender> ResidentStatelessBifCallBackend<'call, 'sender> {
         >,
     ) -> Self {
         Self {
+            current_pid: None,
             socket_registry_sender: None,
             direct_retirement: None,
             trace_session_retirement: Some(trace_session_retirement),
@@ -875,6 +880,18 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend<'_, '_> {
             return false;
         }
         self.terminal = Some(ResidentStatelessBifStagedTerminal::ReturnSmall(value));
+        true
+    }
+
+    fn install_return_current_pid(&mut self, value: &Pid) -> bool {
+        if self.terminal.is_some()
+            || !self
+                .current_pid
+                .is_some_and(|current| current.same_internal_identity(value))
+        {
+            return false;
+        }
+        self.terminal = Some(ResidentStatelessBifStagedTerminal::ReturnCurrentPid);
         true
     }
 
@@ -1303,6 +1320,7 @@ impl ProcessImpl {
             | ResidentStatelessBifStagedTerminal::ReturnAtom(_)
             | ResidentStatelessBifStagedTerminal::ReturnTerm(_)
             | ResidentStatelessBifStagedTerminal::ReturnSmall(_)
+            | ResidentStatelessBifStagedTerminal::ReturnCurrentPid
             | ResidentStatelessBifStagedTerminal::ReturnNil
             | ResidentStatelessBifStagedTerminal::ReturnBuild { .. }
             | ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(_)
@@ -1351,6 +1369,7 @@ impl ProcessImpl {
             | ResidentStatelessBifStagedTerminal::ReturnArgument(_)
             | ResidentStatelessBifStagedTerminal::ReturnTerm(_)
             | ResidentStatelessBifStagedTerminal::ReturnSmall(_)
+            | ResidentStatelessBifStagedTerminal::ReturnCurrentPid
             | ResidentStatelessBifStagedTerminal::ReturnNil
             | ResidentStatelessBifStagedTerminal::ReturnAtom(_)
             | ResidentStatelessBifStagedTerminal::ReturnBuild { .. }
@@ -2763,5 +2782,40 @@ impl ProcessImpl {
         self.validate_resident_stateless_bif_request(&request)?;
         self.clear_resident_stateless_bif();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod current_pid_tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_current_pid_recipe_requires_original_process_binding() {
+        let vm = dreamvm_term::VmIdentityDomain::new();
+        let pid = vm.mint_pid(17, 23).unwrap();
+        let other = vm.mint_pid(19, 23).unwrap();
+        let foreign_vm = dreamvm_term::VmIdentityDomain::new();
+        let foreign = foreign_vm.mint_pid(17, 23).unwrap();
+        let external = Pid::external(pid.to_erly());
+        assert_eq!(
+            foreign, pid,
+            "the original wire equality is deliberately broader"
+        );
+        assert_eq!(external, pid);
+        let mut backend = ResidentStatelessBifCallBackend::new(true);
+        assert!(!backend.install_return_current_pid(&pid));
+        backend.current_pid = Some(&pid);
+        for rejected in [&other, &foreign, &external] {
+            assert!(!backend.install_return_current_pid(rejected));
+            assert!(backend.terminal.is_none());
+        }
+        let same_identity = pid.clone();
+        assert!(backend.install_return_current_pid(&same_identity));
+        assert!(matches!(
+            backend.terminal,
+            Some(ResidentStatelessBifStagedTerminal::ReturnCurrentPid)
+        ));
+        assert!(backend.retained_pins.is_empty());
+        assert!(!backend.install_return_current_pid(&pid));
     }
 }

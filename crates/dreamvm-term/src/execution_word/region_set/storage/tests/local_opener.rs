@@ -650,3 +650,34 @@ fn literal_area_hamt_etf_streams_reverse_pairs_across_fresh_read_loans() {
     check_literal_area_etf_stream(&domain, &mut owner, map, foreign_map, true);
     owner.close();
 }
+
+#[test]
+fn borrowed_local_pid_encoding_requires_exact_owner_vm_without_stock() {
+    let domain = Domain::new();
+    let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let before = owner.heap_word_observation();
+    for (id, serial) in [(0, 0), (17, 23), ((1 << 28) - 1, u32::MAX)] {
+        let pid = domain.vm.mint_pid(id, serial).unwrap();
+        let word = owner.local_pid_word(&pid).unwrap();
+        assert_eq!(
+            word.decode().unwrap(),
+            DecodedExecutionWord::LocalPid { id, serial }
+        );
+        assert!(
+            owner
+                .with_owner_term_ref(word, |term| term.with_pid(|value| value == &pid))
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        );
+    }
+    let foreign_vm = VmIdentityDomain::new();
+    let foreign = foreign_vm.mint_pid(17, 23).unwrap();
+    assert_eq!(
+        owner.local_pid_word(&foreign),
+        Err(RegionSetTermBuildRejection::PidIdentity)
+    );
+    assert_eq!(owner.heap_word_observation(), before);
+    assert_eq!(owner.core.as_ref().unwrap().cold.len(), 0);
+    owner.close();
+}

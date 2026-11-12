@@ -1174,7 +1174,9 @@ impl PendingMessageTracePrimitive {
                 self.ready = Some(Err(()));
                 return Ok(());
             }
-            Terminal::ReturnPreparedBuild(_) => return Err(Failure::Publication),
+            Terminal::ReturnCurrentPid | Terminal::ReturnPreparedBuild(_) => {
+                return Err(Failure::Publication);
+            }
             Terminal::ReturnArgument(index) => {
                 self.ready = Some(Ok(self
                     .arguments

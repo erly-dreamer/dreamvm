@@ -12084,6 +12084,7 @@ pub(crate) enum ResidentStatelessBifStagedTerminalOwnerFlight {
     ReturnTerm(crate::resident_owner_transfer::Flight<RegionSetPinnedTerm>),
     ReturnAtom(erly_symbols::Atom),
     ReturnSmall(i64),
+    ReturnCurrentPid,
     ReturnNil,
     ReturnBuild {
         arguments: ResidentBuildArgumentSelection,
@@ -12114,6 +12115,7 @@ pub(crate) enum ResidentStatelessBifStagedTerminalOwnerForwardStorage {
     },
     ReturnAtom {},
     ReturnSmall {},
+    ReturnCurrentPid {},
     ReturnNil {},
     ReturnBuild {
         plan: crate::resident_owner_transfer::Forward<PreparedTermBuildPlan>,
@@ -12136,6 +12138,7 @@ pub(crate) enum ResidentStatelessBifStagedTerminalOwnerInverseStorage {
     },
     ReturnAtom {},
     ReturnSmall {},
+    ReturnCurrentPid {},
     ReturnNil {},
     ReturnBuild {
         plan: crate::resident_owner_transfer::Inverse<PreparedTermBuildPlan>,
@@ -12195,6 +12198,10 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifStagedTermi
             ResidentStatelessBifStagedTerminal::ReturnSmall(_) => Ok((
                 ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnSmall {},
                 ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnSmall {},
+            )),
+            ResidentStatelessBifStagedTerminal::ReturnCurrentPid => Ok((
+                ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnCurrentPid {},
+                ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnCurrentPid {},
             )),
             ResidentStatelessBifStagedTerminal::ReturnNil => Ok((
                 ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnNil {},
@@ -12269,6 +12276,9 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifStagedTermi
             ResidentStatelessBifStagedTerminalOwnerFlight::ReturnSmall(_) => {
                 Ok(ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnSmall {})
             }
+            ResidentStatelessBifStagedTerminalOwnerFlight::ReturnCurrentPid => {
+                Ok(ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnCurrentPid {})
+            }
             ResidentStatelessBifStagedTerminalOwnerFlight::ReturnNil => {
                 Ok(ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnNil {})
             }
@@ -12314,6 +12324,7 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifStagedTermi
             }
             ResidentStatelessBifStagedTerminalOwnerFlight::ReturnAtom(_) => Ok(()),
             ResidentStatelessBifStagedTerminalOwnerFlight::ReturnSmall(_) => Ok(()),
+            ResidentStatelessBifStagedTerminalOwnerFlight::ReturnCurrentPid => Ok(()),
             ResidentStatelessBifStagedTerminalOwnerFlight::ReturnNil => Ok(()),
             ResidentStatelessBifStagedTerminalOwnerFlight::ReturnBuild { plan, .. } => {
                 <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::validate_restore(plan, scope, lease)?;
@@ -12345,6 +12356,9 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifStagedTermi
             }
             (ResidentStatelessBifStagedTerminal::ReturnSmall(f0), ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnSmall {  }) => {
                 ResidentStatelessBifStagedTerminalOwnerFlight::ReturnSmall(f0)
+            }
+            (ResidentStatelessBifStagedTerminal::ReturnCurrentPid, ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnCurrentPid {  }) => {
+                ResidentStatelessBifStagedTerminalOwnerFlight::ReturnCurrentPid
             }
             (ResidentStatelessBifStagedTerminal::ReturnNil, ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnNil {  }) => {
                 ResidentStatelessBifStagedTerminalOwnerFlight::ReturnNil
@@ -12381,6 +12395,9 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifStagedTermi
             }
             (ResidentStatelessBifStagedTerminalOwnerFlight::ReturnSmall(f0), ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnSmall {  }) => {
                 ResidentStatelessBifStagedTerminal::ReturnSmall(f0)
+            }
+            (ResidentStatelessBifStagedTerminalOwnerFlight::ReturnCurrentPid, ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnCurrentPid {  }) => {
+                ResidentStatelessBifStagedTerminal::ReturnCurrentPid
             }
             (ResidentStatelessBifStagedTerminalOwnerFlight::ReturnNil, ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnNil {  }) => {
                 ResidentStatelessBifStagedTerminal::ReturnNil

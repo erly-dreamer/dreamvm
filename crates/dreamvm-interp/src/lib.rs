@@ -19641,7 +19641,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 resume_ip: self.process.ip,
             });
         }
-        let caller = self.process.pid.clone();
         let invocation = (|| {
             let ctx = self
                 .proc_ctx
@@ -19724,12 +19723,16 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 dispatch::runtime_code_loading::selected_code_visibility(code_server, query)
             };
             let ets_registry = ctx.resident_ets_registry.map(Arc::as_ref);
-            let ets_vm = ctx.resident_ops.identity_domain().clone();
+            let ets_registry_matches_vm = ets_registry.is_some_and(|registry| {
+                registry
+                    .identity_domain()
+                    .same_vm(ctx.resident_ops.identity_domain())
+            });
             let ets_system_info = |query| {
                 use dreamvm_process::process_bif::SelectedEtsSystemInfoQuery as Query;
                 let registry =
                     ets_registry.ok_or(dreamvm_bif_traits::ExceptionSpec::SystemLimit)?;
-                if !registry.identity_domain().same_vm(&ets_vm) {
+                if !ets_registry_matches_vm {
                     return Err(dreamvm_bif_traits::ExceptionSpec::RustPanic);
                 }
                 Ok(match query {
@@ -19767,7 +19770,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 &self.cur_module.owner().dispatch_borrow(),
                 term_context,
                 table,
-                &caller,
                 &mut process,
             )
         })();
@@ -19896,6 +19898,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             } if retained_pins.is_empty() => match terminal {
                 ResidentStatelessBifStagedTerminal::ReturnAtom(_)
                 | ResidentStatelessBifStagedTerminal::ReturnSmall(_)
+                | ResidentStatelessBifStagedTerminal::ReturnCurrentPid
                 | ResidentStatelessBifStagedTerminal::ReturnNil => true,
                 ResidentStatelessBifStagedTerminal::ReturnBuild {
                     arguments,
@@ -19960,6 +19963,25 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         return restore(
                             invocation,
                             ResidentStatelessBifStagedTerminal::ReturnSmall(value),
+                            retained_pins,
+                        );
+                    };
+                    let call = retained
+                        .take()
+                        .expect("the prevalidated call publishes once");
+                    process
+                        .publish_validated_direct_process_bif_word(&call, word)
+                        .expect("the original fitting destination is prevalidated");
+                    process
+                        .advance_validated_direct_process_bif_call(&call)
+                        .expect("the original non-tail continuation is prevalidated");
+                    true
+                }
+                ResidentStatelessBifStagedTerminal::ReturnCurrentPid => {
+                    let Ok(word) = scope.local_pid(&process.pid) else {
+                        return restore(
+                            invocation,
+                            ResidentStatelessBifStagedTerminal::ReturnCurrentPid,
                             retained_pins,
                         );
                     };
@@ -20155,6 +20177,20 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     {
                         let (_, word) = prepared_fixed_atom
                             .expect("a selected fixed return retains its prepared word");
+                        self.process
+                            .finish_resident_stateless_bif_return_immediate(target, word)
+                            .map_err(InterpError::StatelessBifDispatchFailed)?;
+                        return Ok(InlineStatelessBifSettlement::Replay);
+                    }
+                    ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::ReturnCurrentPid,
+                        retained_pins,
+                    } if retained_pins.is_empty() => {
+                        let word = context.local_pid_word(&self.process.pid).map_err(|_| {
+                            InterpError::StatelessBifDispatchFailed(
+                                ResidentStatelessBifFailure::TerminalInstall,
+                            )
+                        })?;
                         self.process
                             .finish_resident_stateless_bif_return_immediate(target, word)
                             .map_err(InterpError::StatelessBifDispatchFailed)?;

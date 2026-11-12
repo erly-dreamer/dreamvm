@@ -109,7 +109,6 @@ impl ProcessImpl {
         current_owner: &ExecutionModuleDispatchBorrow,
         context: &dreamvm_process::ProcessTermContext<'_>,
         table: &dreamvm_bif_erlang::ProcessBifTable,
-        caller: &Pid,
         process: &mut dreamvm_process::ProcessBifContext<'_>,
     ) -> Result<
         (
@@ -120,11 +119,13 @@ impl ProcessImpl {
     > {
         self.validate_direct_process_bif_invocation(call, current_owner)?;
         let Self {
+            pid,
             x_regs,
             gates,
             fcalls,
             ..
         } = self;
+        let caller = &*pid;
         let (arguments, mut call_backend) = match call.materialized_target {
             Some(target) => {
                 let holder = gates
@@ -150,6 +151,9 @@ impl ProcessImpl {
                 (arguments, backend)
             }
         };
+        // Only this original process-call binding can recognize self/0. The
+        // unit recipe never retains or transports a PID to another heap.
+        call_backend.current_pid = Some(caller);
         let transaction = (|| {
             let asynchronous = {
                 let term_backend = DirectProcessBifTermBackend { arguments, context };
@@ -1640,6 +1644,21 @@ impl ProcessImpl {
     ) -> Result<(), ResidentStatelessBifFailure> {
         let value = scope
             .small(small)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        self.publish_direct_process_bif_word(&call, value)?;
+        self.advance_direct_process_bif_call(&call)?;
+        Ok(())
+    }
+
+    /// Publish this process's borrowed PID under the destination owner's VM.
+    #[doc(hidden)]
+    pub fn finish_direct_process_bif_return_current_pid(
+        &mut self,
+        scope: &dreamvm_gc::ProcessTermScope<'_>,
+        call: ResidentProcessBifCall,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let value = scope
+            .local_pid(&self.pid)
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
         self.publish_direct_process_bif_word(&call, value)?;
         self.advance_direct_process_bif_call(&call)?;

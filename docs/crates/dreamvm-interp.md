@@ -25,6 +25,13 @@ The scheduler joins the interpreter PID to the original current resident once
 at binding. Actor-known signal, receive, trace and GC observations use that
 resident directly, while explicit target identities retain their live lookup
 checks.
+Selected `self/0` borrows the interpreter's canonical caller PID through the
+original direct process invocation. Its rootless result recipe resolves that
+same PID under the destination heap's VM proof, without cloning identity or
+building a semantic plan. The call keeps its ordinary entry accounting,
+destination validation and tail continuation. ETS system-info setup captures
+only its original registry/VM membership decision before the process borrow.
+
 Read-mostly service handles borrow their existing VM owners for one dispatcher
 entry. Only an escaping trap, code request or retained operation clones its
 required handle. The module snapshot is immutable for that entry, then is

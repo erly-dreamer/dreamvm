@@ -323,6 +323,18 @@ impl ProcessTermScope<'_> {
         self.region.owner().small_word(value)
     }
 
+    /// Encode a borrowed Internal PID under this process owner's VM proof.
+    ///
+    /// # Errors
+    /// Rejects a closed owner or a PID outside its exact Internal VM domain.
+    #[doc(hidden)]
+    pub fn local_pid(
+        &self,
+        value: &dreamvm_term::Pid,
+    ) -> Result<ExecutionWord, dreamvm_term::RegionSetTermBuildRejection> {
+        self.region.owner().local_pid_word(value)
+    }
+
     /// The copy an earlier move of this activated literal left in this process,
     /// if it still stands.
     ///
