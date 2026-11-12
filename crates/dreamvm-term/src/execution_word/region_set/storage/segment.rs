@@ -260,12 +260,14 @@ impl<'o> RegionSetSegment<'o> {
     /// # Errors
     /// Rejects an owner whose qualified storage no longer agrees.
     #[doc(hidden)]
+    #[inline]
     pub fn open_young_cursor(
         &mut self,
     ) -> Result<Option<YoungCursor<'_>>, RegionSetTermBuildRejection> {
         self.open_young_cursor_in(HeapObjectPlacement::Heap)
     }
 
+    #[inline]
     pub(super) fn open_young_cursor_in(
         &mut self,
         placement: HeapObjectPlacement,

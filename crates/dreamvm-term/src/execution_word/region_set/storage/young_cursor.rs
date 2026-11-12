@@ -65,6 +65,7 @@ pub struct YoungCursor<'seg> {
 }
 
 impl<'seg> YoungCursor<'seg> {
+    #[inline]
     pub(super) fn open(
         owner: &'seg mut RegionSetOwner,
         state: &'seg mut RegionSetSegmentState,
@@ -980,6 +981,7 @@ impl<'seg> YoungCursor<'seg> {
     ///
     /// # Errors
     /// Rejects an incomplete construction, including a caught fill failure.
+    #[inline]
     pub fn commit(mut self) -> Result<YoungCursorCommit, YoungAllocError> {
         if self.incomplete != 0 || self.compound_incomplete {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
