@@ -3080,8 +3080,12 @@ fn writable_cohort_pins_only_at_atomic_publication() {
             .cold
             .iter()
             .filter_map(|slot| match &slot.record {
-                ColdRecord::BinaryLease(lease) => {
-                    Some((lease.writable_active, lease.owner.retained_byte_charge()))
+                record if record.kind() == DescriptorRecordKind::ResidentBinaryLease => {
+                    let lease = record.binary_lease();
+                    Some((
+                        lease.writable_active(),
+                        lease.owner().retained_byte_charge(),
+                    ))
                 }
                 _ => None,
             })
@@ -3245,11 +3249,13 @@ fn literal_binary_match_source_survives_release_and_shares_its_carrier() {
                 .cold
                 .iter()
                 .find_map(|slot| match &slot.record {
-                    ColdRecord::BinaryLease(lease) => Some(lease),
+                    record if record.kind() == DescriptorRecordKind::ResidentBinaryLease => {
+                        Some(record.binary_lease())
+                    }
                     _ => None,
                 })
                 .unwrap();
-            assert_eq!(lease.policy_credited_words, 0);
+            assert_eq!(lease.policy_credited_words(), 0);
         }
         owner
             .with_owner_term_ref(roots[0], |term| {
@@ -3281,11 +3287,13 @@ fn literal_binary_match_source_survives_release_and_shares_its_carrier() {
                 .cold
                 .iter()
                 .find_map(|slot| match &slot.record {
-                    ColdRecord::BinaryLease(lease) => Some(lease),
+                    record if record.kind() == DescriptorRecordKind::ResidentBinaryLease => {
+                        Some(record.binary_lease())
+                    }
                     _ => None,
                 })
                 .unwrap();
-            assert_eq!(lease.policy_credited_words, lease.policy_charge_words());
+            assert_eq!(lease.policy_credited_words(), lease.policy_charge_words());
         }
         owner.close();
     }

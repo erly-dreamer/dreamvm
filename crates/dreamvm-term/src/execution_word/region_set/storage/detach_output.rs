@@ -685,7 +685,7 @@ fn detached_writable_carrier(
     {
         return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
     }
-    Ok(record.binary_lease().writable_active)
+    Ok(record.binary_lease().writable_active())
 }
 
 #[allow(
@@ -1277,7 +1277,7 @@ fn detached_node_manifest(
                             .validate()
                             .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
                         descriptor
-                            .owner
+                            .owner()
                             .clone_pinned_exact()
                             .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
                     }

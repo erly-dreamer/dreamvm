@@ -39,7 +39,7 @@ impl RegionSetBinaryInput {
     }
 
     pub(super) fn leased(
-        owner: &BinaryOwnerLease,
+        owner: BinaryOwnerLeaseRef<'_>,
         bit_start: u64,
         bit_len: u64,
         maximum_bytes: usize,
@@ -91,16 +91,14 @@ impl RetainedBinaryRange {
 
 pub(super) enum BinaryMatchLease<'source> {
     Owned(ResidentBinaryLeaseDescriptor),
-    Borrowed(&'source ResidentBinaryLeaseDescriptor),
+    Borrowed(ResidentBinaryLeaseRef<'source>),
 }
 
-impl core::ops::Deref for BinaryMatchLease<'_> {
-    type Target = ResidentBinaryLeaseDescriptor;
-
-    fn deref(&self) -> &Self::Target {
+impl BinaryMatchLease<'_> {
+    pub(super) fn owner(&self) -> BinaryOwnerLeaseRef<'_> {
         match self {
-            Self::Owned(descriptor) => descriptor,
-            Self::Borrowed(descriptor) => descriptor,
+            Self::Owned(descriptor) => descriptor.owner.read(),
+            Self::Borrowed(descriptor) => descriptor.owner(),
         }
     }
 }
@@ -189,7 +187,7 @@ impl ResidentBinaryMatchSource<'_> {
                     BinaryMatchLease::Borrowed(descriptor) => {
                         ResidentBinaryLeaseDescriptor::from_validated_owner(
                             BinaryLeaseGeneration::Young,
-                            descriptor.owner.clone_pinned_exact().map_err(|_| {
+                            descriptor.owner().clone_pinned_exact().map_err(|_| {
                                 RegionSetTermProjectionRejection::OwnerStorageMalformed
                             })?,
                         )
@@ -290,7 +288,7 @@ impl ResidentBinaryMatchSource<'_> {
         match &self.backing {
             PreparedResidentBinaryMatchBacking::Inline(bytes) => &bytes.bytes,
             PreparedResidentBinaryMatchBacking::Leased { descriptor, .. } => {
-                descriptor.owner.accessible_bytes()
+                descriptor.owner().accessible_bytes()
             }
         }
     }

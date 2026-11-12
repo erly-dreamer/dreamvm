@@ -123,14 +123,14 @@ fn binary_snapshot(owner: &RegionSetOwner, root: ExecutionWord) -> BinarySnapsho
                 kind: header.kind(),
                 bit_len: window.bit_len,
                 value_bytes: expected_bits(
-                    descriptor.owner.accessible_bytes(),
+                    descriptor.owner().accessible_bytes(),
                     bit_start,
                     window.bit_len,
                 ),
                 backing_bit_start: Some(bit_start),
-                accessible_bytes: Some(descriptor.owner.accessible_bytes().len()),
-                retained_byte_charge: Some(descriptor.owner.retained_byte_charge()),
-                root_identity: Some(descriptor.owner.root_identity()),
+                accessible_bytes: Some(descriptor.owner().accessible_bytes().len()),
+                retained_byte_charge: Some(descriptor.owner().retained_byte_charge()),
+                root_identity: Some(descriptor.owner().root_identity()),
             }
         }
     }
@@ -318,6 +318,7 @@ fn ordinary_existing_owner_repack_preserves_exact_arc_root_and_charge() {
     assert_eq!(owner.retained_byte_charge(), 1_024);
 
     let repacked = owner
+        .read()
         .try_repacked_retaining_root(vec![0xa5; 65])
         .ok()
         .expect("an above-threshold canonical payload must retain the ordinary root");
@@ -357,6 +358,7 @@ fn nested_unaligned_match_ranges_keep_one_existing_native_root_until_final_drop(
     assert_eq!(binary_owner.referenced_byte_size(), 88);
     assert_eq!(binary_owner.refc_info().size, 88);
     let repacked = binary_owner
+        .read()
         .try_repacked_retaining_root(vec![0xa5; 65])
         .ok()
         .unwrap();

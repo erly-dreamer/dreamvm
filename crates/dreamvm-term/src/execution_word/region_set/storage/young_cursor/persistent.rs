@@ -1008,12 +1008,12 @@ impl YoungCursor<'_> {
                         ..
                     } => {
                         let (_, generation) = self.next_cold_slot()?;
-                        let word = self.alloc_cold_record(ColdRecord::BinaryLease(
+                        let word = self.alloc_binary_lease(
                             ResidentBinaryLeaseDescriptor::from_validated_owner(
                                 BinaryLeaseGeneration::Young,
                                 owner.clone_exact(),
                             ),
-                        ))?;
+                        )?;
                         self.alloc_leased_binary_window(bit_len, bit_start, word, generation.get())
                     }
                 }

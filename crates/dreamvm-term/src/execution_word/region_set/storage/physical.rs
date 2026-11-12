@@ -20,7 +20,8 @@ pub(super) enum ColdRecord {
     ExternalPid(ResidentPidDescriptor),
     Fun(ControlBox<ResidentFunDescriptor, OriginAllocator>),
     LiteralArea(ResidentLiteralArea),
-    BinaryLease(ResidentBinaryLeaseDescriptor),
+    BinaryLease(ImmutableBinaryLeaseDescriptor),
+    WritableBinaryLease(ControlBox<ResidentBinaryLeaseDescriptor, OriginAllocator>),
     MatchContext(ResidentMatchContextDescriptor),
     NativeRecord(ResidentNativeRecordDescriptor),
 }
@@ -64,7 +65,20 @@ impl ColdRecord {
                 ControlBox::try_new_in(record, allocator.clone())
                     .map_err(|_| B5BuildRejection::AllocationFailure)?,
             ),
-            ResidentDescriptorInput::BinaryLease(record) => Self::BinaryLease(record),
+            ResidentDescriptorInput::BinaryLease(mut record) => {
+                if let Some(metadata) = record.compact_metadata() {
+                    match record.owner.try_pack_metadata(metadata) {
+                        Ok(owner) => {
+                            return Ok(Self::BinaryLease(ImmutableBinaryLeaseDescriptor { owner }));
+                        }
+                        Err(owner) => record.owner = owner,
+                    }
+                }
+                Self::WritableBinaryLease(
+                    ControlBox::try_new_in(record, allocator.clone())
+                        .map_err(|_| B5BuildRejection::AllocationFailure)?,
+                )
+            }
             ResidentDescriptorInput::MatchContext(record) => Self::MatchContext(record),
             ResidentDescriptorInput::NativeRecord(record) => Self::NativeRecord(record),
             ResidentDescriptorInput::LiteralArea(area) => Self::LiteralArea(area),
@@ -82,7 +96,9 @@ impl ColdRecord {
             Self::ExternalPid(_) => DescriptorRecordKind::ResidentPid,
             Self::Fun(_) => DescriptorRecordKind::ResidentFun,
             Self::LiteralArea(_) => DescriptorRecordKind::ResidentLiteralArea,
-            Self::BinaryLease(_) => DescriptorRecordKind::ResidentBinaryLease,
+            Self::BinaryLease(_) | Self::WritableBinaryLease(_) => {
+                DescriptorRecordKind::ResidentBinaryLease
+            }
             Self::MatchContext(_) => DescriptorRecordKind::ResidentMatchContext,
             Self::NativeRecord(_) => DescriptorRecordKind::ResidentNativeRecord,
         }
@@ -93,6 +109,7 @@ impl ColdRecord {
             .max(size_of::<ContainedMagicRefDescriptor>())
             .max(size_of::<ResidentRefDescriptor>())
             .max(size_of::<ContainedResourceDescriptor>())
+            .max(size_of::<ResidentBinaryLeaseDescriptor>())
     }
 
     pub(super) fn boxed_requested_bytes(&self) -> usize {
@@ -100,6 +117,7 @@ impl ColdRecord {
             Self::Vacant => 0,
             Self::ExternalRef(_) => size_of::<ResidentRefDescriptor>(),
             Self::Resource(_) => size_of::<ContainedResourceDescriptor>(),
+            Self::WritableBinaryLease(_) => size_of::<ResidentBinaryLeaseDescriptor>(),
             Self::MagicRef(_) => size_of::<ContainedMagicRefDescriptor>(),
             Self::Fun(_) => size_of::<ResidentFunDescriptor>(),
             _ => 0,
@@ -121,8 +139,9 @@ impl ColdRecord {
                 .carrier
                 .heap_words(record.children.len())
                 .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
-            Self::BinaryLease(record)
-                if !record.borrowed_immutable && record.purpose == BinaryLeasePurpose::Ordinary =>
+            Self::BinaryLease(_) | Self::WritableBinaryLease(_)
+                if !self.binary_lease().borrowed_immutable()
+                    && self.binary_lease().purpose() == BinaryLeasePurpose::Ordinary =>
             {
                 ORDINARY_BINARY_LEASE_HEAP_WORDS
             }
@@ -132,7 +151,7 @@ impl ColdRecord {
                 .field_count()
                 .checked_add(RECORD_INST_HEADER_WORDS)
                 .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
-            Self::BinaryLease(_) | Self::LiteralArea(_) => 0,
+            Self::BinaryLease(_) | Self::WritableBinaryLease(_) | Self::LiteralArea(_) => 0,
         })
     }
 
@@ -192,9 +211,10 @@ impl ColdRecord {
         }
     }
 
-    pub(super) fn binary_lease(&self) -> &ResidentBinaryLeaseDescriptor {
+    pub(super) fn binary_lease(&self) -> ResidentBinaryLeaseRef<'_> {
         match self {
-            Self::BinaryLease(record) => record,
+            Self::BinaryLease(record) => ResidentBinaryLeaseRef::Immutable(record),
+            Self::WritableBinaryLease(record) => ResidentBinaryLeaseRef::Writable(record),
             _ => panic!("a qualified record retains its BinaryLease kind"),
         }
     }
@@ -220,10 +240,21 @@ impl ColdRecord {
         }
     }
 
-    pub(super) fn binary_lease_mut(&mut self) -> &mut ResidentBinaryLeaseDescriptor {
+    pub(super) fn binary_lease_mut(&mut self) -> Option<&mut ResidentBinaryLeaseDescriptor> {
         match self {
-            Self::BinaryLease(record) => record,
-            _ => panic!("a qualified record retains its BinaryLease kind"),
+            Self::WritableBinaryLease(record) => Some(record),
+            _ => None,
+        }
+    }
+
+    pub(super) fn settle_binary_generation(&mut self, generation: BinaryLeaseGeneration) {
+        match self {
+            Self::BinaryLease(record) => record.settle_generation(generation),
+            Self::WritableBinaryLease(record) => {
+                record.generation = generation;
+                record.policy_credited_words = record.policy_charge_words();
+            }
+            _ => panic!("binary settlement retains its qualified kind"),
         }
     }
 
@@ -569,10 +600,11 @@ impl RegionSetCore {
 
     fn binary_stock(slot: &ColdSlot) -> B5BinaryVHeapScan {
         let mut stock = B5BinaryVHeapScan::default();
-        if let ColdRecord::BinaryLease(record) = &slot.record
-            && !record.borrowed_immutable
+        if slot.record.kind() == DescriptorRecordKind::ResidentBinaryLease
+            && let record = slot.record.binary_lease()
+            && !record.borrowed_immutable()
         {
-            fold_binary_lease_charge(record.generation, record.retained_words(), 1, &mut stock)
+            fold_binary_lease_charge(record.generation(), record.retained_words(), 1, &mut stock)
                 .expect("an admitted binary lease has representable size");
         }
         stock
@@ -912,3 +944,11 @@ mod packed_start_tests {
         }
     }
 }
+
+const _: () = {
+    assert!(size_of::<BinaryOwnerLease>() == 32);
+    assert!(size_of::<CompactBinaryOwnerLease>() == 32);
+    assert!(size_of::<ImmutableBinaryLeaseDescriptor>() == 32);
+    assert!(size_of::<ColdRecord>() <= 32);
+    assert!(size_of::<ColdSlot>() <= 48);
+};

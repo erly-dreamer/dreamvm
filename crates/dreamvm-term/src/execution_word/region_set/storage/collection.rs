@@ -845,13 +845,9 @@ impl RegionSetOwner {
                 }
             }
             if let Some(generation) = update.binary_generation {
-                match &mut source.cold[update.slot].record {
-                    ColdRecord::BinaryLease(record) => {
-                        record.generation = generation;
-                        record.policy_credited_words = record.policy_charge_words();
-                    }
-                    _ => panic!("binary generation updates retain a binary-bearing record"),
-                }
+                source.cold[update.slot]
+                    .record
+                    .settle_binary_generation(generation);
             }
         }
         let mut incident = None;
@@ -2420,9 +2416,12 @@ impl RegionSetOwner {
             let age = collection.relocated_age(index, slot.age);
             let placement = collection.relocated_placement(index, slot.placement);
             let binary_generation_changed = match (record, binary_generation) {
-                (ColdRecord::BinaryLease(record), Some(generation)) => {
-                    record.generation != generation
-                        || record.policy_credited_words != record.policy_charge_words()
+                (record, Some(generation))
+                    if record.kind() == DescriptorRecordKind::ResidentBinaryLease =>
+                {
+                    let lease = record.binary_lease();
+                    lease.generation() != generation
+                        || lease.policy_credited_words() != lease.policy_charge_words()
                 }
                 (_, None) => false,
                 _ => unreachable!("binary generation updates retain a binary-bearing record"),
@@ -5394,19 +5393,20 @@ fn minor_reachability_totals(
                     .ok_or_else(overflow)?;
             }
         }
-        if let ColdRecord::BinaryLease(lease) = record
-            && !lease.borrowed_immutable
+        if record.kind() == DescriptorRecordKind::ResidentBinaryLease
+            && let lease = record.binary_lease()
+            && !lease.borrowed_immutable()
         {
-            let generation = usize::from(lease.generation == BinaryLeaseGeneration::Old);
+            let generation = usize::from(lease.generation() == BinaryLeaseGeneration::Old);
             totals.binary_policy_credit[generation] = totals.binary_policy_credit[generation]
-                .checked_add(lease.policy_credited_words)
+                .checked_add(lease.policy_credited_words())
                 .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow {
-                    generation: lease.generation,
+                    generation: lease.generation(),
                 })?;
             totals.binary_policy_charge[generation] = totals.binary_policy_charge[generation]
                 .checked_add(lease.policy_charge_words())
                 .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow {
-                    generation: lease.generation,
+                    generation: lease.generation(),
                 })?;
             if slot.age == HeapObjectAge::Survivor {
                 totals.young_binary_policy_survivors = totals
@@ -5417,7 +5417,7 @@ fn minor_reachability_totals(
                     })?;
             }
             fold_binary_lease_charge(
-                lease.generation,
+                lease.generation(),
                 lease.retained_words(),
                 1,
                 &mut totals.binary_vheap,
@@ -5627,20 +5627,19 @@ fn untraced_attached_binary_credit(
                             generation,
                         })?;
                 }
-                if let literal_area_scan::FragmentAllocation::Cold {
-                    index,
-                    record: ColdRecord::BinaryLease(lease),
-                } = allocation
+                if let literal_area_scan::FragmentAllocation::Cold { index, record } = allocation
+                    && record.kind() == DescriptorRecordKind::ResidentBinaryLease
+                    && let lease = record.binary_lease()
                     && traced.cold_mark(index) == 0
                     && seen.insert(index)
-                    && !lease.borrowed_immutable
-                    && lease.purpose != BinaryLeasePurpose::TemporaryInline
+                    && !lease.borrowed_immutable()
+                    && lease.purpose() != BinaryLeasePurpose::TemporaryInline
                 {
-                    let generation = usize::from(lease.generation == BinaryLeaseGeneration::Old);
+                    let generation = usize::from(lease.generation() == BinaryLeaseGeneration::Old);
                     credit[generation] = credit[generation]
-                        .checked_add(lease.policy_credited_words)
+                        .checked_add(lease.policy_credited_words())
                         .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow {
-                            generation: lease.generation,
+                            generation: lease.generation(),
                         })?;
                 }
                 Ok(())
@@ -7256,17 +7255,17 @@ pub(super) fn semantic_heap_observation(
                         usize::try_from(value.identity.beam_heap_words()).unwrap()
                     }
                     ResidentDescriptorView::BinaryLease(value) => {
-                        if value.borrowed_immutable {
+                        if value.borrowed_immutable() {
                             continue;
                         }
                         let generation =
-                            usize::from(value.generation == BinaryLeaseGeneration::Old);
+                            usize::from(value.generation() == BinaryLeaseGeneration::Old);
                         if binary_placement.is_none_or(|placement| placement == slot.placement) {
                             binaries[generation] = binaries[generation]
-                                .checked_add(value.policy_credited_words)
+                                .checked_add(value.policy_credited_words())
                                 .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
                         }
-                        if value.purpose == BinaryLeasePurpose::Ordinary {
+                        if value.purpose() == BinaryLeasePurpose::Ordinary {
                             3
                         } else {
                             0
@@ -7526,10 +7525,10 @@ pub(super) fn collect_live_binary_process_info(
         };
         if let Ok(ResidentDescriptorView::BinaryLease(lease)) =
             owner.project_descriptor_at_checked_locus(reference, slot, plan.kind, record)
-            && !lease.borrowed_immutable
-            && lease.purpose != BinaryLeasePurpose::TemporaryInline
+            && !lease.borrowed_immutable()
+            && lease.purpose() != BinaryLeasePurpose::TemporaryInline
         {
-            let info = lease.owner.refc_info();
+            let info = lease.owner().refc_info();
             out.push((info.id, info.size, info.refcount));
         }
     }

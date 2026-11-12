@@ -810,11 +810,15 @@ impl<'a> MessageSource<'a> {
                 let lease = lease.ok_or_else(|| invalid(()))?;
                 let mut descriptor = ResidentBinaryLeaseDescriptor::from_validated_owner(
                     BinaryLeaseGeneration::Young,
-                    lease.owner.clone_pinned_exact().map_err(invalid)?,
+                    lease.owner().clone_pinned_exact().map_err(invalid)?,
                 );
-                descriptor.writable_epoch = lease.writable_epoch;
+                descriptor.writable_epoch = lease.writable_epoch();
                 descriptor.validate().map_err(invalid)?;
-                Ok(ColdRecord::BinaryLease(descriptor))
+                ColdRecord::prepare(
+                    ResidentDescriptorInput::BinaryLease(descriptor),
+                    &capture_allocator(),
+                )
+                .map_err(|_| RegionSetTermBuildRejection::Allocation.into())
             })?;
             let (_, generation) = cursor.next_cold_slot()?;
             let lease = cursor.alloc_cold_record(record)?;
@@ -936,12 +940,12 @@ impl<'a> MessageSource<'a> {
                     } => {
                         let (_, generation) = cursor.next_cold_slot()?;
                         let owner = owner.clone_pinned_exact().map_err(invalid)?;
-                        let lease = cursor.alloc_cold_record(ColdRecord::BinaryLease(
+                        let lease = cursor.alloc_binary_lease(
                             ResidentBinaryLeaseDescriptor::from_validated_owner(
                                 BinaryLeaseGeneration::Young,
                                 owner,
                             ),
-                        ))?;
+                        )?;
                         cursor.alloc_leased_binary_window(
                             bit_len,
                             bit_start,

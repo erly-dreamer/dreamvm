@@ -502,16 +502,31 @@ impl<'seg> YoungCursor<'seg> {
         Ok(word)
     }
 
+    fn alloc_binary_lease(
+        &mut self,
+        descriptor: ResidentBinaryLeaseDescriptor,
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        let record = ColdRecord::prepare(
+            ResidentDescriptorInput::BinaryLease(descriptor),
+            &capture_allocator(),
+        )
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        self.alloc_cold_record(record)
+    }
+
     pub(super) fn alloc_cold_record(
         &mut self,
         record: ColdRecord,
     ) -> Result<ExecutionWord, YoungAllocError> {
         let credit = match &record {
-            ColdRecord::BinaryLease(record) if !record.borrowed_immutable => {
+            binary @ (ColdRecord::BinaryLease(_) | ColdRecord::WritableBinaryLease(_))
+                if !binary.binary_lease().borrowed_immutable() =>
+            {
+                let record = binary.binary_lease();
                 let mut credit = B5BinaryVHeapScan::default();
                 fold_binary_lease_charge(
-                    record.generation,
-                    record.policy_credited_words,
+                    record.generation(),
+                    record.policy_credited_words(),
                     1,
                     &mut credit,
                 )
@@ -706,11 +721,9 @@ impl<'seg> YoungCursor<'seg> {
         // From the first cold mutation through its complete public window,
         // a caught error must not authorize publication of a private BinRef.
         self.compound_incomplete = true;
-        let word = self.alloc_cold_record(ColdRecord::BinaryLease(
-            ResidentBinaryLeaseDescriptor::from_validated_owner(
-                BinaryLeaseGeneration::Young,
-                lease,
-            ),
+        let word = self.alloc_binary_lease(ResidentBinaryLeaseDescriptor::from_validated_owner(
+            BinaryLeaseGeneration::Young,
+            lease,
         ))?;
         let generation = match word
             .decode()
@@ -804,7 +817,7 @@ impl<'seg> YoungCursor<'seg> {
         if reference.kind() != ExternalKind::Boxed
             || reference.word_offset() != 0
             || slot.generation.get() != generation
-            || !matches!(slot.record, ColdRecord::BinaryLease(_))
+            || slot.record.kind() != DescriptorRecordKind::ResidentBinaryLease
         {
             return Err(RegionSetTermBuildRejection::OwnerStorageInvariant.into());
         }
@@ -910,10 +923,10 @@ impl<'seg> YoungCursor<'seg> {
                             let (_, _, record) = source
                                 .record_pointer(lease.slot_index)
                                 .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-                            if record.binary_lease().writable_epoch != 0 {
+                            if record.binary_lease().writable_epoch() != 0 {
                                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
                             }
-                            let backing = record.binary_lease().owner.accessible_bytes();
+                            let backing = record.binary_lease().owner().accessible_bytes();
                             let base = usize::try_from(bit_start / 8)
                                 .ok()
                                 .and_then(|b| b.checked_add(byte_start))
@@ -949,7 +962,7 @@ impl<'seg> YoungCursor<'seg> {
                         let (_, _, record) = source
                             .record_pointer(lease.slot_index)
                             .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-                        if record.binary_lease().writable_epoch != 0 {
+                        if record.binary_lease().writable_epoch() != 0 {
                             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
                         }
                         let bit_offset = (byte_start as u64)

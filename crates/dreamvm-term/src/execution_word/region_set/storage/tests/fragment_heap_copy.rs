@@ -2070,6 +2070,7 @@ pub(super) fn fragment_heap_copy_writable_and_repacked_charges_survive_grow_and_
             BinaryOwnerLease::try_from_storage(writable_binary_storage(256, 512))
                 .ok()
                 .unwrap()
+                .read()
                 .try_repacked_retaining_root(vec![0x4c; 65])
                 .ok()
                 .unwrap(),

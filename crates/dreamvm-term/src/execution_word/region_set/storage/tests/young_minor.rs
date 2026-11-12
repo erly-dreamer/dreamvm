@@ -22,7 +22,7 @@ fn deferred_minor_retarget_uses_full_binary_charge_and_survivor_age() {
         let source = LiveB5Source::open(&owner).unwrap();
         let (_, _, record) = source.record_pointer(0).unwrap();
         let lease = record.binary_lease();
-        (lease.policy_credited_words, lease.policy_charge_words())
+        (lease.policy_credited_words(), lease.policy_charge_words())
     };
     assert_ne!(old_credit, current_charge);
     let deferred = owner

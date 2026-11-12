@@ -3100,7 +3100,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                 else {
                     return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
                 };
-                if descriptor.generation != lease.generation
+                if descriptor.generation() != lease.generation
                     || descriptor.retained_words() != lease.retained_words
                 {
                     return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
@@ -3375,7 +3375,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                 else {
                     return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
                 };
-                if descriptor.generation != lease.generation
+                if descriptor.generation() != lease.generation
                     || descriptor.retained_words() != lease.retained_words
                 {
                     return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
@@ -3383,10 +3383,10 @@ impl<'owner> RegionSetTermRef<'owner> {
                 // A visible extraction aliases only an inactive ordinary
                 // lease. Match start can instead pin the original active
                 // ordinary lease at successful context publication.
-                root_alias_eligible = !descriptor.writable_active
-                    && descriptor.purpose == BinaryLeasePurpose::Ordinary
+                root_alias_eligible = !descriptor.writable_active()
+                    && descriptor.purpose() == BinaryLeasePurpose::Ordinary
                     && window.active_writable_epoch.is_none();
-                match_root_eligible = descriptor.purpose == BinaryLeasePurpose::Ordinary;
+                match_root_eligible = descriptor.purpose() == BinaryLeasePurpose::Ordinary;
                 PreparedResidentBinaryMatchBacking::Leased {
                     descriptor: BinaryMatchLease::Borrowed(descriptor),
                     bit_start,
@@ -4575,7 +4575,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                     copy_bits(
                         &mut aligned,
                         0,
-                        descriptor.owner.accessible_bytes(),
+                        descriptor.owner().accessible_bytes(),
                         requested_bit_start,
                         requested_bits,
                     );
@@ -4590,7 +4590,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                     .checked_add(len)
                     .ok_or(RegionSetTermProjectionRejection::Allocation)?;
                 let bytes = descriptor
-                    .owner
+                    .owner()
                     .accessible_bytes()
                     .get(backing_start..backing_end)
                     .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
@@ -4661,7 +4661,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                     }
                     if let Some(lease) = lease {
                         return RegionSetBinaryInput::leased(
-                            &lease.owner,
+                            lease.owner(),
                             window.bit_start.ok_or_else(malformed)?,
                             window.bit_len,
                             maximum_bytes,
@@ -4711,7 +4711,12 @@ impl<'owner> RegionSetTermRef<'owner> {
                     match projection {
                         JoinedFragmentBinaryProjection::Leased {
                             owner, bit_start, ..
-                        } => RegionSetBinaryInput::leased(owner, bit_start, bit_len, maximum_bytes),
+                        } => RegionSetBinaryInput::leased(
+                            owner.read(),
+                            bit_start,
+                            bit_len,
+                            maximum_bytes,
+                        ),
                         JoinedFragmentBinaryProjection::Inline { data, .. } => {
                             if len > 64 {
                                 return Err(malformed());
@@ -5072,12 +5077,12 @@ impl<'owner> RegionSetTermRef<'owner> {
         else {
             return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
         };
-        if descriptor.generation != lease.generation
+        if descriptor.generation() != lease.generation
             || descriptor.retained_words() != lease.retained_words
         {
             return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
         }
-        u64::try_from(descriptor.owner.referenced_byte_size())
+        u64::try_from(descriptor.owner().referenced_byte_size())
             .map(Some)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)
     }

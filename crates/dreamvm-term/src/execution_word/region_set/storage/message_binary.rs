@@ -48,13 +48,13 @@ pub(super) fn expand_binary(
         let mut descriptor = ResidentBinaryLeaseDescriptor::from_validated_owner(
             BinaryLeaseGeneration::Young,
             lease
-                .owner
+                .owner()
                 .clone_pinned_exact()
                 .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,
         );
         // A copied active or once-writable window is read-only, while its
         // lease retains the epoch that permits a small retained window.
-        descriptor.writable_epoch = lease.writable_epoch;
+        descriptor.writable_epoch = lease.writable_epoch();
         descriptor
             .validate()
             .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;

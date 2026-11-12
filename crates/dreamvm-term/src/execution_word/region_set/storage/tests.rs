@@ -5275,10 +5275,10 @@ fn owner_projection_state(owner: &RegionSetOwner) -> OwnerProjectionState {
             ResidentDescriptorView::BinaryLease(descriptor) => {
                 DescriptorProjectionState::BinaryLease {
                     reference,
-                    payload_address: descriptor.owner.accessible_bytes().as_ptr().addr(),
-                    root_identity: descriptor.owner.root_identity(),
-                    retained_bytes: descriptor.owner.retained_byte_charge(),
-                    generation: descriptor.generation,
+                    payload_address: descriptor.owner().accessible_bytes().as_ptr().addr(),
+                    root_identity: descriptor.owner().root_identity(),
+                    retained_bytes: descriptor.owner().retained_byte_charge(),
+                    generation: descriptor.generation(),
                 }
             }
             ResidentDescriptorView::MatchContext(descriptor) => {
@@ -6640,7 +6640,7 @@ fn built_binary_snapshot(owner: &RegionSetOwner, root: ExecutionWord) -> (Vec<u8
             let (_, plan, record) = source.record_pointer(lease.slot_index).unwrap();
             assert_eq!(plan.kind, DescriptorRecordKind::ResidentBinaryLease);
             let descriptor = record.binary_lease();
-            (descriptor.owner.accessible_bytes().to_vec(), true)
+            (descriptor.owner().accessible_bytes().to_vec(), true)
         }
     }
 }
@@ -6683,7 +6683,7 @@ fn built_bitstring_snapshot(
             let (_, plan, record) = source.record_pointer(lease.slot_index).unwrap();
             assert_eq!(plan.kind, DescriptorRecordKind::ResidentBinaryLease);
             let descriptor = record.binary_lease();
-            (descriptor.owner.accessible_bytes().to_vec(), true)
+            (descriptor.owner().accessible_bytes().to_vec(), true)
         }
     };
     (header.kind(), window.bit_len, bytes, leased)
@@ -6745,13 +6745,13 @@ fn active_writable_state(
     let descriptor = record.binary_lease();
     (
         window.active_writable_epoch,
-        descriptor.writable_epoch,
-        descriptor.writable_active,
+        descriptor.writable_epoch(),
+        descriptor.writable_active(),
         window
             .active_writable_epoch
             .is_some_and(|epoch| descriptor.admits_writer_epoch(epoch)),
-        descriptor.owner.retained_byte_charge(),
-        descriptor.owner.accessible_bytes().to_vec(),
+        descriptor.owner().retained_byte_charge(),
+        descriptor.owner().accessible_bytes().to_vec(),
     )
 }
 

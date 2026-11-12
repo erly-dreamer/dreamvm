@@ -1779,7 +1779,7 @@ impl<'build> GraphTermBuilder<'build> {
                 payload: Some(TermBuildBinaryPayload::Leased(
                     ResidentBinaryLeaseDescriptor::from_validated_owner(
                         BinaryLeaseGeneration::Young,
-                        descriptor.owner.clone_exact(),
+                        descriptor.owner().clone_exact(),
                     ),
                 )),
                 source: TermBuildBinarySource::ExtractedSlice,
@@ -1839,7 +1839,7 @@ impl<'build> GraphTermBuilder<'build> {
         };
         let descriptor = ResidentBinaryLeaseDescriptor::from_validated_owner(
             BinaryLeaseGeneration::Young,
-            descriptor.owner.clone_exact(),
+            descriptor.owner().clone_exact(),
         );
         self.nodes
             .try_reserve(1)
@@ -1916,7 +1916,7 @@ impl<'build> GraphTermBuilder<'build> {
             payload: Some(TermBuildBinaryPayload::Leased(
                 ResidentBinaryLeaseDescriptor::from_validated_owner(
                     BinaryLeaseGeneration::Young,
-                    descriptor.owner.clone_exact(),
+                    descriptor.owner().clone_exact(),
                 ),
             )),
             source: TermBuildBinarySource::ExtractedSlice,
@@ -1974,7 +1974,7 @@ impl<'build> GraphTermBuilder<'build> {
         };
         self.nodes.push(TermBuildNode::BinaryView {
             expected: BinaryViewSourceExpectation {
-                owner: descriptor.owner.clone_exact(),
+                owner: descriptor.owner().clone_exact(),
                 bit_start: *backing_start,
                 bit_len: source.bit_len,
                 context_cursor: source.original_context_cursor,
@@ -2012,7 +2012,7 @@ impl<'build> GraphTermBuilder<'build> {
                     descriptor,
                     bit_start,
                 } => MatchAreaBackingExpectation::Leased {
-                    owner: descriptor.owner.clone_exact(),
+                    owner: descriptor.owner().clone_exact(),
                     bit_start: *bit_start,
                 },
             };
@@ -2074,7 +2074,7 @@ impl<'build> GraphTermBuilder<'build> {
                 self.validate_value(original)?,
                 Some(MatchContextSourceExpectation::Leased(
                     BinaryViewSourceExpectation {
-                        owner: descriptor.owner.clone_exact(),
+                        owner: descriptor.owner().clone_exact(),
                         bit_start: *bit_start,
                         bit_len: source.bit_len,
                         context_cursor: source.original_context_cursor,
@@ -2167,7 +2167,7 @@ impl<'build> GraphTermBuilder<'build> {
         else {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         };
-        if !descriptor.owner.is_iovec_copied() || *backing_start != 0 {
+        if !descriptor.owner().is_iovec_copied() || *backing_start != 0 {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
         self.nodes
@@ -2181,7 +2181,7 @@ impl<'build> GraphTermBuilder<'build> {
             payload: Some(TermBuildBinaryPayload::Leased(
                 ResidentBinaryLeaseDescriptor::from_validated_owner(
                     BinaryLeaseGeneration::Young,
-                    descriptor.owner.clone_exact(),
+                    descriptor.owner().clone_exact(),
                 ),
             )),
             source: TermBuildBinarySource::ExtractedSlice,

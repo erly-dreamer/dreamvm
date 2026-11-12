@@ -7067,8 +7067,11 @@ fn nested_message_binary_keeps_its_original_literal_lease_role() {
         .cold
         .iter()
         .filter_map(|slot| match &slot.record {
-            ColdRecord::BinaryLease(lease) if lease.generation == BinaryLeaseGeneration::Old => {
-                Some(lease)
+            record
+                if record.kind() == DescriptorRecordKind::ResidentBinaryLease
+                    && record.binary_lease().generation() == BinaryLeaseGeneration::Old =>
+            {
+                Some(record.binary_lease())
             }
             _ => None,
         })
@@ -7077,7 +7080,7 @@ fn nested_message_binary_keeps_its_original_literal_lease_role() {
     assert!(
         released_old_leases
             .iter()
-            .all(|lease| lease.policy_credited_words == 0)
+            .all(|lease| lease.policy_credited_words() == 0)
     );
     let shell = match roots[0].decode().unwrap() {
         DecodedExecutionWord::Direct(root) => source

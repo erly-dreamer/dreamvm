@@ -204,8 +204,8 @@ use num_traits::ToPrimitive;
 use crate::NativeResourceBinaryLease;
 use crate::binary_storage::{ActiveWritableSeedCapacity, copy_bits};
 use crate::binary_storage::{
-    BINARY_SYSTEM_LIMIT_BITS, BinaryOwnerLease, BinaryOwnerLeaseRejection,
-    BinaryOwnerLeaseRepackFailure, BinaryStorage,
+    BINARY_SYSTEM_LIMIT_BITS, BinaryOwnerLease, BinaryOwnerLeaseRef, BinaryOwnerLeaseRejection,
+    BinaryOwnerLeaseRepackFailure, BinaryStorage, CompactBinaryOwnerLease,
 };
 #[cfg(test)]
 use crate::binary_storage::{
@@ -848,7 +848,136 @@ struct ResidentBinaryLeaseDescriptor {
     purpose: BinaryLeasePurpose,
 }
 
+struct ImmutableBinaryLeaseDescriptor {
+    owner: CompactBinaryOwnerLease,
+}
+
+impl ImmutableBinaryLeaseDescriptor {
+    const OLD: u8 = 1;
+    const BORROWED: u8 = 2;
+    const TEMPORARY: u8 = 4;
+    const SETTLED: u8 = 8;
+
+    fn settle_generation(&mut self, generation: BinaryLeaseGeneration) {
+        let metadata = (self.owner.metadata() & !Self::OLD)
+            | Self::SETTLED
+            | if generation == BinaryLeaseGeneration::Old {
+                Self::OLD
+            } else {
+                0
+            };
+        self.owner.set_metadata(metadata);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ResidentBinaryLeaseRef<'owner> {
+    Immutable(&'owner ImmutableBinaryLeaseDescriptor),
+    Writable(&'owner ResidentBinaryLeaseDescriptor),
+}
+
+impl<'owner> ResidentBinaryLeaseRef<'owner> {
+    #[inline]
+    fn owner(self) -> BinaryOwnerLeaseRef<'owner> {
+        match self {
+            Self::Immutable(record) => record.owner.read(),
+            Self::Writable(record) => record.owner.read(),
+        }
+    }
+    #[inline]
+    fn writable_epoch(self) -> u64 {
+        match self {
+            Self::Immutable(_) => 0,
+            Self::Writable(record) => record.writable_epoch,
+        }
+    }
+    #[inline]
+    fn writable_active(self) -> bool {
+        match self {
+            Self::Immutable(_) => false,
+            Self::Writable(record) => record.writable_active,
+        }
+    }
+    #[inline]
+    fn generation(self) -> BinaryLeaseGeneration {
+        match self {
+            Self::Immutable(record) => {
+                if record.owner.metadata() & ImmutableBinaryLeaseDescriptor::OLD != 0 {
+                    BinaryLeaseGeneration::Old
+                } else {
+                    BinaryLeaseGeneration::Young
+                }
+            }
+            Self::Writable(record) => record.generation,
+        }
+    }
+    #[inline]
+    fn borrowed_immutable(self) -> bool {
+        match self {
+            Self::Immutable(record) => {
+                record.owner.metadata() & ImmutableBinaryLeaseDescriptor::BORROWED != 0
+            }
+            Self::Writable(record) => record.borrowed_immutable,
+        }
+    }
+    #[inline]
+    fn purpose(self) -> BinaryLeasePurpose {
+        match self {
+            Self::Immutable(record) => {
+                if record.owner.metadata() & ImmutableBinaryLeaseDescriptor::TEMPORARY != 0 {
+                    BinaryLeasePurpose::TemporaryInline
+                } else {
+                    BinaryLeasePurpose::Ordinary
+                }
+            }
+            Self::Writable(record) => record.purpose,
+        }
+    }
+    #[inline]
+    fn policy_credited_words(self) -> usize {
+        match self {
+            Self::Immutable(record) => {
+                if record.owner.metadata() & ImmutableBinaryLeaseDescriptor::SETTLED != 0 {
+                    self.policy_charge_words()
+                } else {
+                    0
+                }
+            }
+            Self::Writable(record) => record.policy_credited_words,
+        }
+    }
+}
+
 impl ResidentBinaryLeaseDescriptor {
+    fn compact_metadata(&self) -> Option<u8> {
+        if self.writable_epoch != 0 || self.writable_active {
+            return None;
+        }
+        let charge = self.policy_charge_words();
+        if self.policy_credited_words != 0 && self.policy_credited_words != charge {
+            return None;
+        }
+        Some(
+            if self.generation == BinaryLeaseGeneration::Old {
+                ImmutableBinaryLeaseDescriptor::OLD
+            } else {
+                0
+            } | if self.borrowed_immutable {
+                ImmutableBinaryLeaseDescriptor::BORROWED
+            } else {
+                0
+            } | if self.purpose == BinaryLeasePurpose::TemporaryInline {
+                ImmutableBinaryLeaseDescriptor::TEMPORARY
+            } else {
+                0
+            } | if self.policy_credited_words == charge {
+                ImmutableBinaryLeaseDescriptor::SETTLED
+            } else {
+                0
+            },
+        )
+    }
+
     fn from_validated_owner(generation: BinaryLeaseGeneration, owner: BinaryOwnerLease) -> Self {
         let policy_credited_words = owner.referenced_byte_size() / BEAM_WORD_BYTES;
         Self {
@@ -916,45 +1045,15 @@ impl ResidentBinaryLeaseDescriptor {
     }
 
     fn validate(&self) -> Result<(), BinaryOwnerLeaseRejection> {
-        if self.writable_active {
-            self.owner.validate_active_writable()?;
-            if self.writable_epoch == 0 {
-                return Err(BinaryOwnerLeaseRejection::RetainedByteChargeMismatch);
-            }
-        } else {
-            self.owner.validate()?;
-        }
-        let bits = self
-            .owner
-            .accessible_bit_len()
-            .ok_or(BinaryOwnerLeaseRejection::BitExtentOverflow)?;
-        let accessible_bytes = u64::try_from(self.owner.accessible_bytes().len())
-            .map_err(|_| BinaryOwnerLeaseRejection::BitExtentOverflow)?;
-        if bits.div_ceil(8) != accessible_bytes {
-            return Err(BinaryOwnerLeaseRejection::BitExtentOverflow);
-        }
-        Ok(())
-    }
-
-    fn validate_process_ownership(&self) -> Result<(), DescriptorPayloadRejection> {
-        self.validate()
-            .map_err(DescriptorPayloadRejection::BinaryLease)?;
-        if self.borrowed_immutable && (self.writable_active || self.writable_epoch != 0) {
-            return Err(DescriptorPayloadRejection::BorrowedBinaryWriter);
-        }
-        Ok(())
+        ResidentBinaryLeaseRef::Writable(self).validate()
     }
 
     fn retained_words(&self) -> usize {
-        self.owner.retained_byte_charge() / BEAM_WORD_BYTES
+        ResidentBinaryLeaseRef::Writable(self).retained_words()
     }
 
     fn policy_charge_words(&self) -> usize {
-        if self.borrowed_immutable || self.purpose == BinaryLeasePurpose::TemporaryInline {
-            0
-        } else {
-            self.owner.referenced_byte_size() / BEAM_WORD_BYTES
-        }
+        ResidentBinaryLeaseRef::Writable(self).policy_charge_words()
     }
 
     fn pin_after_detach(&mut self) {
@@ -991,10 +1090,7 @@ impl ResidentBinaryLeaseDescriptor {
 
     #[inline]
     fn admits_writer_epoch(&self, epoch: u64) -> bool {
-        !self.borrowed_immutable
-            && self.writable_active
-            && epoch != 0
-            && epoch == self.writable_epoch
+        ResidentBinaryLeaseRef::Writable(self).admits_writer_epoch(epoch)
     }
 }
 
@@ -2814,7 +2910,7 @@ impl RetainedBinaryRange {
         match &self.source.backing {
             PreparedResidentBinaryMatchBacking::Inline(_) => None,
             PreparedResidentBinaryMatchBacking::Leased { descriptor, .. } => {
-                Some(descriptor.owner.refc_info())
+                Some(descriptor.owner().refc_info())
             }
         }
     }
@@ -2833,7 +2929,7 @@ impl RetainedBinaryRange {
         match &self.source.backing {
             PreparedResidentBinaryMatchBacking::Inline(_) => None,
             PreparedResidentBinaryMatchBacking::Leased { descriptor, .. } => {
-                descriptor.owner.native_resource_lease()
+                descriptor.owner().native_resource_lease()
             }
         }
     }
@@ -3053,7 +3149,7 @@ impl RetainedBinaryRange {
                 }
                 PreparedResidentBinaryMatchBacking::Leased { descriptor, .. } => {
                     let owner = descriptor
-                        .owner
+                        .owner()
                         .try_repacked_retaining_root(bytes)
                         .map_err(|failure| match failure {
                             BinaryOwnerLeaseRepackFailure::Allocation => {
@@ -7425,15 +7521,15 @@ impl<'owner> LiveB5Source<'owner> {
                 let descriptor = record.binary_lease();
                 descriptor.validate_process_ownership()?;
                 ImplicitOldColdRoot::BinaryLease(ValidatedBinaryLease {
-                    root_identity: descriptor.owner.root_identity(),
-                    writable_active: descriptor.writable_active,
-                    borrowed_immutable: descriptor.borrowed_immutable,
+                    root_identity: descriptor.owner().root_identity(),
+                    writable_active: descriptor.writable_active(),
+                    borrowed_immutable: descriptor.borrowed_immutable(),
                     slot_index: index,
                     slot_generation: slot.generation,
                     retained_words: descriptor.retained_words(),
-                    policy_credited_words: descriptor.policy_credited_words,
+                    policy_credited_words: descriptor.policy_credited_words(),
                     policy_charge_words: descriptor.policy_charge_words(),
-                    generation: descriptor.generation,
+                    generation: descriptor.generation(),
                     age: slot.age,
                 })
             }
@@ -8014,13 +8110,8 @@ impl<'owner> LiveB5Source<'owner> {
         space: DirectSpace,
         index: usize,
         header: crate::execution_word::ObjectHeader,
-    ) -> Result<
-        (
-            ValidatedBinaryWindow,
-            Option<&ResidentBinaryLeaseDescriptor>,
-        ),
-        B5RelocationRejection,
-    > {
+    ) -> Result<(ValidatedBinaryWindow, Option<ResidentBinaryLeaseRef<'_>>), B5RelocationRejection>
+    {
         let kind = header.kind();
         if !matches!(kind, ObjectKind::Binary | ObjectKind::BitBinary) {
             return Err(DescriptorPayloadRejection::BinaryWindow(
@@ -8245,23 +8336,23 @@ impl<'owner> LiveB5Source<'owner> {
                 // ACTIVE windows remain readable after pinning; only the
                 // purpose-specific append transaction requires an exact
                 // current active epoch.
-                if active_writable_epoch
-                    .is_some_and(|epoch| lease.writable_epoch == 0 || epoch > lease.writable_epoch)
-                {
+                if active_writable_epoch.is_some_and(|epoch| {
+                    lease.writable_epoch() == 0 || epoch > lease.writable_epoch()
+                }) {
                     return Err(DescriptorPayloadRejection::BinaryWindow(
                         BinaryWindowPayloadRejection::LeaseSlotGeneration,
                     )
                     .into());
                 }
-                let lease_bits = lease.owner.accessible_bit_len().ok_or(
+                let lease_bits = lease.owner().accessible_bit_len().ok_or(
                     DescriptorPayloadRejection::BinaryWindow(
                         BinaryWindowPayloadRejection::BitExtentOverflow,
                     ),
                 )?;
-                if lease.writable_epoch == 0
+                if lease.writable_epoch() == 0
                     && bit_len <= BINARY_INLINE_BITS_LIMIT
-                    && !lease.owner.is_iovec_copied()
-                    && (!lease.owner.is_forced_retained()
+                    && !lease.owner().is_iovec_copied()
+                    && (!lease.owner().is_forced_retained()
                         || bit_start != 0
                         || bit_len != lease_bits)
                 {
@@ -8287,15 +8378,15 @@ impl<'owner> LiveB5Source<'owner> {
                         bit_start: Some(bit_start),
                         active_writable_epoch,
                         lease: Some(ValidatedBinaryLease {
-                            root_identity: lease.owner.root_identity(),
-                            writable_active: lease.writable_active,
-                            borrowed_immutable: lease.borrowed_immutable,
+                            root_identity: lease.owner().root_identity(),
+                            writable_active: lease.writable_active(),
+                            borrowed_immutable: lease.borrowed_immutable(),
                             slot_index,
                             slot_generation: expected_generation,
                             retained_words: lease.retained_words(),
-                            policy_credited_words: lease.policy_credited_words,
+                            policy_credited_words: lease.policy_credited_words(),
                             policy_charge_words: lease.policy_charge_words(),
-                            generation: lease.generation,
+                            generation: lease.generation(),
                             age: slot.age,
                         }),
                     },
@@ -10979,7 +11070,10 @@ impl RegionSetOwner {
             .expect("a stopped writer retains its original core");
         let slot = &mut core.cold[alias.source_slot_index];
         assert_eq!(slot.generation, alias.source_slot_generation);
-        let descriptor = slot.record.binary_lease_mut();
+        let descriptor = slot
+            .record
+            .binary_lease_mut()
+            .expect("a checked active writer retains its full descriptor");
         assert!(descriptor.admits_writer_epoch(alias.source_epoch));
         assert!(prepared_growth.is_some() || descriptor.owner.active_writable_is_uniquely_owned());
         assert!(!descriptor.borrowed_immutable);
@@ -11370,10 +11464,10 @@ impl RegionSetOwner {
                     } else {
                         let descriptor = record.binary_lease();
                         if descriptor.admits_writer_epoch(source_epoch)
-                            && descriptor.owner.accessible_bit_len() == Some(window.bit_len)
+                            && descriptor.owner().accessible_bit_len() == Some(window.bit_len)
                         {
                             let uniquely_owned =
-                                descriptor.owner.active_writable_is_uniquely_owned();
+                                descriptor.owner().active_writable_is_uniquely_owned();
                             let Some(result_epoch) = source_epoch.checked_add(1) else {
                                 return Err(reject(
                                     existing_roots,
@@ -11382,7 +11476,7 @@ impl RegionSetOwner {
                                 ));
                             };
                             let prepared_growth = match descriptor
-                                .owner
+                                .owner()
                                 .prepare_active_writable_growth(&tail.bytes, tail_bits)
                             {
                                 Ok(growth) => growth,
@@ -11400,7 +11494,7 @@ impl RegionSetOwner {
                                 source_lease,
                                 source_epoch,
                                 result_epoch,
-                                descriptor.generation,
+                                descriptor.generation(),
                                 descriptor.retained_words(),
                                 uniquely_owned,
                                 prepared_growth,
@@ -11455,7 +11549,7 @@ impl RegionSetOwner {
                     }
                     let descriptor = record.binary_lease();
                     BinaryOwnerLease::try_seed_active_writable(
-                        descriptor.owner.accessible_bytes(),
+                        descriptor.owner().accessible_bytes(),
                         bit_start,
                         source_bit_len,
                         &tail.bytes,
@@ -12170,7 +12264,10 @@ impl RegionSetOwner {
             .cold
             .get_mut(slot_index)
             .ok_or(RegionSetWritableTailFinishRejection::OwnerStorageInvariant)?;
-        let descriptor = slot.record.binary_lease_mut();
+        let descriptor = slot
+            .record
+            .binary_lease_mut()
+            .ok_or(RegionSetWritableTailFinishRejection::InvalidWriter)?;
         if !descriptor.admits_writer_epoch(epoch) {
             return Err(RegionSetWritableTailFinishRejection::InvalidWriter);
         }
@@ -12460,14 +12557,14 @@ impl RegionSetOwner {
                 .record_pointer(lease.slot_index)
                 .map_err(|_| invalid())?;
             let descriptor = record.binary_lease();
-            if descriptor.purpose != BinaryLeasePurpose::TemporaryInline
-                || descriptor.writable_active
+            if descriptor.purpose() != BinaryLeasePurpose::TemporaryInline
+                || descriptor.writable_active()
                 || window.bit_start != Some(0)
             {
                 return Err(invalid());
             }
             let byte_len = usize::try_from(window.bit_len.div_ceil(8)).map_err(|_| invalid())?;
-            let original = descriptor.owner.accessible_bytes();
+            let original = descriptor.owner().accessible_bytes();
             if byte_len > 64 || original.len() != byte_len {
                 return Err(invalid());
             }
@@ -12531,13 +12628,15 @@ impl RegionSetOwner {
                 .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
             for &slot_index in slots {
                 work_performed = work_performed.saturating_add(1);
-                let descriptor = core
+                let record = &mut core
                     .cold
                     .get_mut(slot_index)
                     .expect("all pin targets passed complete prevalidation")
-                    .record
-                    .binary_lease_mut();
-                if descriptor.writable_active {
+                    .record;
+                if record.binary_lease().writable_active() {
+                    let descriptor = record
+                        .binary_lease_mut()
+                        .expect("an active writer retains its full descriptor");
                     assert!(!descriptor.borrowed_immutable);
                     let before = descriptor.retained_words();
                     let generation = descriptor.generation;
@@ -12815,8 +12914,8 @@ impl RegionSetOwner {
                 draft.core().cold.allocator(),
             )?;
             let age = match &record {
-                ColdRecord::BinaryLease(record) => {
-                    HeapObjectAge::from_binary_generation(record.generation)
+                binary @ (ColdRecord::BinaryLease(_) | ColdRecord::WritableBinaryLease(_)) => {
+                    HeapObjectAge::from_binary_generation(binary.binary_lease().generation())
                 }
                 _ => HeapObjectAge::Fresh,
             };
@@ -13102,7 +13201,7 @@ impl RegionSetOwner {
             }
             let source_descriptor = source_record.binary_lease();
             if !source_descriptor.admits_writer_epoch(alias.source_epoch)
-                || source_descriptor.owner.accessible_bit_len() != Some(source_window.bit_len)
+                || source_descriptor.owner().accessible_bit_len() != Some(source_window.bit_len)
             {
                 return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
             }
@@ -14578,7 +14677,7 @@ enum ResidentDescriptorView<'owner> {
     Port(&'owner ResidentPortDescriptor),
     Resource(&'owner ResidentResourceDescriptor),
     Pid(&'owner ResidentPidDescriptor),
-    BinaryLease(&'owner ResidentBinaryLeaseDescriptor),
+    BinaryLease(ResidentBinaryLeaseRef<'owner>),
     MatchContext(&'owner ResidentMatchContextDescriptor),
     NativeRecord(&'owner ResidentNativeRecordDescriptor),
 }
@@ -16029,26 +16128,26 @@ fn initialize_relocated_descriptors(
                 let source_descriptor = source_record.binary_lease();
                 source_descriptor.validate_process_ownership()?;
                 ResidentDescriptorInput::BinaryLease(ResidentBinaryLeaseDescriptor {
-                    owner: source_descriptor.owner.clone_exact(),
-                    generation: collection.map_or(source_descriptor.generation, |collection| {
+                    owner: source_descriptor.owner().clone_exact(),
+                    generation: collection.map_or(source_descriptor.generation(), |collection| {
                         collection.relocated_binary_generation(source_index, source_slot.age)
                     }),
-                    writable_epoch: source_descriptor.writable_epoch,
-                    writable_active: source_descriptor.writable_active,
-                    borrowed_immutable: source_descriptor.borrowed_immutable
+                    writable_epoch: source_descriptor.writable_epoch(),
+                    writable_active: source_descriptor.writable_active(),
+                    borrowed_immutable: source_descriptor.borrowed_immutable()
                         && !collection.is_some_and(|plan| plan.releases_cold(source_index)),
                     policy_credited_words: if collection.is_some_and(|plan| {
                         matches!(
                             plan.mode,
                             B5CollectionMode::Full | B5CollectionMode::Hibernate
                         )
-                    }) && !source_descriptor.borrowed_immutable
+                    }) && !source_descriptor.borrowed_immutable()
                     {
                         source_descriptor.policy_charge_words()
                     } else {
-                        source_descriptor.policy_credited_words
+                        source_descriptor.policy_credited_words()
                     },
-                    purpose: source_descriptor.purpose,
+                    purpose: source_descriptor.purpose(),
                 })
             }
             DescriptorRecordKind::ResidentMatchContext => {
@@ -22120,8 +22219,8 @@ fn reachable_cold_heap_words(
                     // select the original concrete lease in this source loan.
                     let descriptor = record.binary_lease();
                     descriptor.validate_process_ownership()?;
-                    (!descriptor.borrowed_immutable
-                        && descriptor.purpose == BinaryLeasePurpose::Ordinary)
+                    (!descriptor.borrowed_immutable()
+                        && descriptor.purpose() == BinaryLeasePurpose::Ordinary)
                         .then_some(3)
                 }
                 DescriptorRecordKind::Vacant => None,
@@ -22433,6 +22532,7 @@ fn drop_cold_record(record: ColdRecord) {
     let kind = record.kind();
     match record {
         ColdRecord::Resource(record) => drop(ControlBox::into_inner(record).into_inner()),
+        ColdRecord::WritableBinaryLease(record) => drop(ControlBox::into_inner(record)),
         ColdRecord::MagicRef(record) => drop(ControlBox::into_inner(record).into_inner()),
         record => drop(record),
     }
@@ -22454,3 +22554,55 @@ fn drop_cold_record(record: ColdRecord) {
 
 #[cfg(test)]
 mod tests;
+
+impl ResidentBinaryLeaseRef<'_> {
+    #[inline]
+    fn validate(self) -> Result<(), BinaryOwnerLeaseRejection> {
+        if self.writable_active() {
+            self.owner().validate_active_writable()?;
+            if self.writable_epoch() == 0 {
+                return Err(BinaryOwnerLeaseRejection::RetainedByteChargeMismatch);
+            }
+        } else {
+            self.owner().validate()?;
+        }
+        let bits = self
+            .owner()
+            .accessible_bit_len()
+            .ok_or(BinaryOwnerLeaseRejection::BitExtentOverflow)?;
+        let accessible_bytes = u64::try_from(self.owner().accessible_bytes().len())
+            .map_err(|_| BinaryOwnerLeaseRejection::BitExtentOverflow)?;
+        if bits.div_ceil(8) != accessible_bytes {
+            return Err(BinaryOwnerLeaseRejection::BitExtentOverflow);
+        }
+        Ok(())
+    }
+    #[inline]
+    fn validate_process_ownership(self) -> Result<(), DescriptorPayloadRejection> {
+        self.validate()
+            .map_err(DescriptorPayloadRejection::BinaryLease)?;
+        if self.borrowed_immutable() && (self.writable_active() || self.writable_epoch() != 0) {
+            return Err(DescriptorPayloadRejection::BorrowedBinaryWriter);
+        }
+        Ok(())
+    }
+    #[inline]
+    fn retained_words(self) -> usize {
+        self.owner().retained_byte_charge() / BEAM_WORD_BYTES
+    }
+    #[inline]
+    fn policy_charge_words(self) -> usize {
+        if self.borrowed_immutable() || self.purpose() == BinaryLeasePurpose::TemporaryInline {
+            0
+        } else {
+            self.owner().referenced_byte_size() / BEAM_WORD_BYTES
+        }
+    }
+    #[inline]
+    fn admits_writer_epoch(self, epoch: u64) -> bool {
+        !self.borrowed_immutable()
+            && self.writable_active()
+            && epoch != 0
+            && epoch == self.writable_epoch()
+    }
+}

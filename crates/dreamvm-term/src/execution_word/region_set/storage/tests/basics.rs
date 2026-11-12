@@ -1526,7 +1526,7 @@ fn retained_binary_range_keeps_small_native_source_until_plan_retirement() {
     };
     assert_eq!((*bit_start, *bit_len), (24, 8));
     assert_eq!(descriptor.owner.retained_byte_charge(), 8);
-    assert!(descriptor.owner.native_resource_lease().is_some());
+    assert!(descriptor.owner.read().native_resource_lease().is_some());
     let original = PreparedTermBuildPlan::build(0, |builder, _| {
         let binary = builder.retained_binary_range(&range)?;
         let marker = builder.atom(Atom::known("ok"))?;

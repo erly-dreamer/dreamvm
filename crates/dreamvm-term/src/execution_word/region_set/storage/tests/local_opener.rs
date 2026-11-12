@@ -287,8 +287,8 @@ fn active_writer_pin_prevalidates_unrelated_cold_slots_before_mutation() {
     else {
         panic!("the selected active writer remains a binary lease")
     };
-    assert!(descriptor.writable_active);
-    assert_eq!(descriptor.writable_epoch, 1);
+    assert!(descriptor.writable_active());
+    assert_eq!(descriptor.writable_epoch(), 1);
     owner.close();
 }
 

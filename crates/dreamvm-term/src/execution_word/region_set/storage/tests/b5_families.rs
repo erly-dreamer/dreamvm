@@ -119,6 +119,7 @@ fn physical_boxed_requested_bytes(owner: &RegionSetOwner) -> usize {
             physical::ColdRecord::Fun(record) => size_of_val(&**record),
             physical::ColdRecord::ExternalRef(record) => size_of_val(&**record),
             physical::ColdRecord::Resource(record) => size_of_val(&**record),
+            physical::ColdRecord::WritableBinaryLease(record) => size_of_val(&**record),
 
             physical::ColdRecord::MagicRef(record) => size_of_val(&**record),
             _ => 0,

@@ -2372,7 +2372,7 @@ fn b5_collection_modes_transition_binary_leases_and_exact_hibernate_storage() {
             match success.owner.project_descriptor(reference).unwrap() {
                 ResidentDescriptorView::BinaryLease(lease) => {
                     assert_eq!(
-                        lease.generation,
+                        lease.generation(),
                         if mode == B5CollectionMode::Minor && slot == 2 {
                             BinaryLeaseGeneration::Old
                         } else {
@@ -3114,9 +3114,9 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
     }
     match owner.project_descriptor(references[9]).unwrap() {
         ResidentDescriptorView::BinaryLease(descriptor) => {
-            assert_eq!(descriptor.owner.accessible_bytes().len(), 1024);
-            assert_eq!(descriptor.owner.retained_byte_charge(), 1024);
-            assert_eq!(descriptor.generation, BinaryLeaseGeneration::Young);
+            assert_eq!(descriptor.owner().accessible_bytes().len(), 1024);
+            assert_eq!(descriptor.owner().retained_byte_charge(), 1024);
+            assert_eq!(descriptor.generation(), BinaryLeaseGeneration::Young);
         }
         ResidentDescriptorView::BigInt(_)
         | ResidentDescriptorView::Ref(_)
@@ -3290,6 +3290,7 @@ fn b5_binary_owner_lease_covers_every_storage_form_and_small_retention_law() {
         BinaryOwnerLease::try_from_storage(BinaryStorage::ordinary(Arc::clone(&repacked_root)))
             .ok()
             .unwrap()
+            .read()
             .try_repacked_retaining_root(vec![0x44; 65])
             .ok()
             .unwrap();
@@ -3411,38 +3412,38 @@ fn b5_binary_owner_lease_covers_every_storage_form_and_small_retention_law() {
         else {
             panic!("every binary storage form must retain the lease descriptor family");
         };
-        assert_eq!(descriptor.owner.accessible_bit_len(), Some(expected_bits));
-        assert_eq!(descriptor.generation, BinaryLeaseGeneration::Young);
+        assert_eq!(descriptor.owner().accessible_bit_len(), Some(expected_bits));
+        assert_eq!(descriptor.generation(), BinaryLeaseGeneration::Young);
         match slot {
             1 => assert!(Arc::ptr_eq(
-                descriptor.owner.storage().ordinary_arc().unwrap(),
+                descriptor.owner().storage().ordinary_arc().unwrap(),
                 &ordinary,
             )),
             2 => assert!(
                 descriptor
-                    .owner
+                    .owner()
                     .storage()
                     .native_resource_lease()
                     .unwrap()
                     .same_binary_lease(&native)
             ),
             3 => {
-                assert_eq!(descriptor.owner.storage().refc_info().id, writable_root);
-                assert_eq!(descriptor.owner.accessible_bytes(), &[0xa5; 64]);
-                assert_eq!(descriptor.owner.retained_byte_charge(), 64);
+                assert_eq!(descriptor.owner().storage().refc_info().id, writable_root);
+                assert_eq!(descriptor.owner().accessible_bytes(), &[0xa5; 64]);
+                assert_eq!(descriptor.owner().retained_byte_charge(), 64);
             }
             4 => {
                 assert_eq!(
-                    descriptor.owner.storage().refc_info().id,
+                    descriptor.owner().storage().refc_info().id,
                     sole_writable_root
                 );
-                assert_eq!(descriptor.owner.accessible_bytes(), &[0xa5; 64]);
-                assert_eq!(descriptor.owner.retained_byte_charge(), 64);
+                assert_eq!(descriptor.owner().accessible_bytes(), &[0xa5; 64]);
+                assert_eq!(descriptor.owner().retained_byte_charge(), 64);
             }
             5 => {
-                assert_eq!(descriptor.owner.root_identity(), repacked_root_id);
-                assert_eq!(descriptor.owner.accessible_bytes(), &[0x44; 65]);
-                assert_eq!(descriptor.owner.retained_byte_charge(), 1_024);
+                assert_eq!(descriptor.owner().root_identity(), repacked_root_id);
+                assert_eq!(descriptor.owner().accessible_bytes(), &[0x44; 65]);
+                assert_eq!(descriptor.owner().retained_byte_charge(), 1_024);
             }
             _ => unreachable!(),
         }
@@ -3493,8 +3494,8 @@ fn b5_binary_owner_lease_covers_every_storage_form_and_small_retention_law() {
         else {
             panic!("relocation must preserve every frozen owner lease");
         };
-        assert_eq!(descriptor.owner.root_identity(), expected_root);
-        assert_eq!(descriptor.owner.retained_byte_charge(), expected_charge);
+        assert_eq!(descriptor.owner().root_identity(), expected_root);
+        assert_eq!(descriptor.owner().retained_byte_charge(), expected_charge);
     }
     collected.owner.close();
     assert_eq!(native_drops.load(Ordering::SeqCst), 0);
@@ -3546,6 +3547,7 @@ fn b5_binary_owner_faults_retire_candidate_edges_and_preserve_sources() {
     let repacked = BinaryOwnerLease::try_from_storage(writable.clone())
         .ok()
         .unwrap()
+        .read()
         .try_repacked_retaining_root(vec![0x61; 65])
         .ok()
         .unwrap();
@@ -3626,6 +3628,7 @@ fn b5_repacked_roots_and_unreachable_writable_retire_exactly() {
         BinaryOwnerLease::try_from_storage(BinaryStorage::native_resource(native.clone()))
             .ok()
             .unwrap()
+            .read()
             .try_repacked_retaining_root(vec![0x53; 65])
             .ok()
             .unwrap();
@@ -3635,9 +3638,11 @@ fn b5_repacked_roots_and_unreachable_writable_retire_exactly() {
     let nested_repacked = BinaryOwnerLease::try_from_storage(writable.clone())
         .ok()
         .unwrap()
+        .read()
         .try_repacked_retaining_root(vec![0x54; 65])
         .ok()
         .unwrap()
+        .read()
         .try_repacked_retaining_root(vec![0x55; 66])
         .ok()
         .unwrap();
@@ -3677,18 +3682,18 @@ fn b5_repacked_roots_and_unreachable_writable_retire_exactly() {
         else {
             panic!("each Repacked root must retain its binary descriptor");
         };
-        assert_eq!(descriptor.owner.accessible_bytes(), expected_bytes);
-        assert_eq!(descriptor.owner.retained_byte_charge(), expected_charge);
+        assert_eq!(descriptor.owner().accessible_bytes(), expected_bytes);
+        assert_eq!(descriptor.owner().retained_byte_charge(), expected_charge);
         if slot == 1 {
             assert!(
                 descriptor
-                    .owner
+                    .owner()
                     .native_resource_lease()
                     .unwrap()
                     .same_binary_lease(&native)
             );
         } else {
-            assert_eq!(descriptor.owner.root_identity(), writable_root);
+            assert_eq!(descriptor.owner().root_identity(), writable_root);
         }
     }
     owner.close();
@@ -3830,7 +3835,7 @@ fn b5_native_binary_selectors_over_one_allocation_charge_separate_leases() {
             panic!("native lease slot must retain its exact descriptor family");
         };
         let relocated = descriptor
-            .owner
+            .owner()
             .storage()
             .native_resource_lease()
             .expect("native lease slot must retain its exact source family");
@@ -3852,7 +3857,7 @@ fn b5_borrowed_binary_lease_rejects_active_and_pinned_writer_epochs() {
     assert!(descriptor.admits_writer_epoch(epoch));
     descriptor.borrowed_immutable = true;
     assert_eq!(
-        descriptor.validate_process_ownership(),
+        ResidentBinaryLeaseRef::Writable(&descriptor).validate_process_ownership(),
         Err(DescriptorPayloadRejection::BorrowedBinaryWriter)
     );
     assert!(!descriptor.admits_writer_epoch(epoch));
@@ -3860,7 +3865,7 @@ fn b5_borrowed_binary_lease_rejects_active_and_pinned_writer_epochs() {
     assert!(!descriptor.writable_active);
     assert_eq!(descriptor.writable_epoch, epoch);
     assert_eq!(
-        descriptor.validate_process_ownership(),
+        ResidentBinaryLeaseRef::Writable(&descriptor).validate_process_ownership(),
         Err(DescriptorPayloadRejection::BorrowedBinaryWriter)
     );
     assert_eq!(
@@ -4316,9 +4321,9 @@ fn b5_binary_threshold_keeps_inline_values_and_exact_forced_owners_distinct() {
         else {
             panic!("the forced whole value must keep its binary owner");
         };
-        assert_eq!(descriptor.owner.accessible_bit_len(), Some(bit_len));
+        assert_eq!(descriptor.owner().accessible_bit_len(), Some(bit_len));
         assert_eq!(
-            descriptor.owner.accessible_bytes().len(),
+            descriptor.owner().accessible_bytes().len(),
             bit_len.div_ceil(8) as usize
         );
         leased_owner.close();
@@ -4390,9 +4395,9 @@ fn b5_binary_threshold_keeps_inline_values_and_exact_forced_owners_distinct() {
         else {
             panic!("the empty owner must retain its descriptor family");
         };
-        assert!(descriptor.owner.accessible_bytes().is_empty());
-        assert_eq!(descriptor.owner.accessible_bit_len(), Some(0));
-        assert_eq!(descriptor.owner.retained_byte_charge(), expected_charge);
+        assert!(descriptor.owner().accessible_bytes().is_empty());
+        assert_eq!(descriptor.owner().accessible_bit_len(), Some(0));
+        assert_eq!(descriptor.owner().retained_byte_charge(), expected_charge);
         collected.owner.close();
     }
 
@@ -4571,12 +4576,12 @@ fn b5_miri_binary_relocation_and_fault_rollback_preserve_lease_authority() {
     match success.owner.project_descriptor(relocated_lease).unwrap() {
         ResidentDescriptorView::BinaryLease(descriptor) => {
             let bytes = descriptor
-                .owner
+                .owner()
                 .storage()
                 .ordinary_arc()
                 .expect("ordinary fixture must retain ordinary binary storage");
             assert!(Arc::ptr_eq(bytes, &fixture.payload));
-            assert_eq!(descriptor.generation, BinaryLeaseGeneration::Young);
+            assert_eq!(descriptor.generation(), BinaryLeaseGeneration::Young);
         }
         _ => panic!("qualified source lease must keep its typed slot identity"),
     }
@@ -4686,7 +4691,7 @@ fn b5_miri_native_resource_binary_rollback_commit_and_drop_are_exact() {
     {
         ResidentDescriptorView::BinaryLease(descriptor) => {
             let relocated = descriptor
-                .owner
+                .owner()
                 .storage()
                 .native_resource_lease()
                 .expect("native fixture must retain native-resource storage");
@@ -4696,7 +4701,7 @@ fn b5_miri_native_resource_binary_rollback_commit_and_drop_are_exact() {
                     .allocation()
                     .same_allocation(&fixture.lease.allocation())
             );
-            assert_eq!(descriptor.generation, BinaryLeaseGeneration::Young);
+            assert_eq!(descriptor.generation(), BinaryLeaseGeneration::Young);
         }
         _ => panic!("qualified native lease must keep its typed slot identity"),
     }
@@ -6227,7 +6232,7 @@ proptest! {
             .unwrap();
         match success.owner.project_descriptor(relocated_lease).unwrap() {
             ResidentDescriptorView::BinaryLease(descriptor) => {
-                let Some(bytes) = descriptor.owner.storage().ordinary_arc() else {
+                let Some(bytes) = descriptor.owner().storage().ordinary_arc() else {
                     prop_assert!(
                         false,
                         "ordinary fixture must retain ordinary binary storage"
@@ -6235,7 +6240,7 @@ proptest! {
                     unreachable!()
                 };
                 prop_assert!(Arc::ptr_eq(bytes, &payload));
-                prop_assert_eq!(descriptor.generation, BinaryLeaseGeneration::Young);
+                prop_assert_eq!(descriptor.generation(), BinaryLeaseGeneration::Young);
             }
             ResidentDescriptorView::BigInt(_)
             | ResidentDescriptorView::Ref(_)
@@ -6346,14 +6351,14 @@ proptest! {
         {
             ResidentDescriptorView::BinaryLease(descriptor) => {
                 let Some(relocated) =
-                    descriptor.owner.storage().native_resource_lease()
+                    descriptor.owner().storage().native_resource_lease()
                 else {
                     prop_assert!(false, "native fixture must retain native storage");
                     unreachable!()
                 };
                 prop_assert!(relocated.same_binary_lease(&lease));
                 prop_assert!(relocated.allocation().same_allocation(&lease.allocation()));
-                prop_assert_eq!(descriptor.generation, BinaryLeaseGeneration::Young);
+                prop_assert_eq!(descriptor.generation(), BinaryLeaseGeneration::Young);
             }
             ResidentDescriptorView::BigInt(_)
             | ResidentDescriptorView::Ref(_)
@@ -7546,5 +7551,106 @@ fn match_context_retains_its_source_after_original_root_dies() {
             assert_heap_stock_matches_census(&owner);
         }
         owner.close();
+    }
+}
+
+#[test]
+fn b5_compact_binary_flags_and_full_fallback_preserve_exact_stock() {
+    let bytes: Arc<[u8]> = Arc::from(vec![0x6b; 128]);
+    let allocator = capture_allocator();
+    for generation in [BinaryLeaseGeneration::Young, BinaryLeaseGeneration::Old] {
+        for borrowed in [false, true] {
+            for purpose in [
+                BinaryLeasePurpose::Ordinary,
+                BinaryLeasePurpose::TemporaryInline,
+            ] {
+                for settled in [false, true] {
+                    let mut input = ResidentBinaryLeaseDescriptor::try_from_storage(
+                        generation,
+                        BinaryStorage::ordinary(Arc::clone(&bytes)),
+                    )
+                    .ok()
+                    .unwrap();
+                    input.borrowed_immutable = borrowed;
+                    input.purpose = purpose;
+                    let charge = if borrowed || purpose == BinaryLeasePurpose::TemporaryInline {
+                        0
+                    } else {
+                        16
+                    };
+                    input.policy_credited_words = if settled { charge } else { 0 };
+                    let mut record = ColdRecord::prepare(
+                        ResidentDescriptorInput::BinaryLease(input),
+                        &allocator,
+                    )
+                    .unwrap();
+                    assert!(matches!(record, ColdRecord::BinaryLease(_)));
+                    assert_eq!(record.boxed_requested_bytes(), 0);
+                    assert!(record.binary_lease_mut().is_none());
+                    let view = record.binary_lease();
+                    view.validate_process_ownership().unwrap();
+                    assert_eq!(view.owner().retained_byte_charge(), 128);
+                    assert_eq!(view.generation(), generation);
+                    assert_eq!(view.borrowed_immutable(), borrowed);
+                    assert_eq!(view.purpose(), purpose);
+                    assert_eq!(view.policy_charge_words(), charge);
+                    assert_eq!(
+                        view.policy_credited_words(),
+                        if settled { charge } else { 0 }
+                    );
+                    for destination in [BinaryLeaseGeneration::Old, BinaryLeaseGeneration::Young] {
+                        record.settle_binary_generation(destination);
+                        let view = record.binary_lease();
+                        assert_eq!(view.generation(), destination);
+                        assert_eq!(view.borrowed_immutable(), borrowed);
+                        assert_eq!(view.purpose(), purpose);
+                        assert_eq!(view.policy_credited_words(), charge);
+                        assert_eq!(view.owner().retained_byte_charge(), 128);
+                    }
+                    drop_cold_record(record);
+                    assert_eq!(Arc::strong_count(&bytes), 1);
+                }
+            }
+        }
+    }
+    for (epoch, active, credit) in [
+        (1, true, 16),
+        (1, false, 16),
+        (0, false, 7),
+        (0, false, usize::MAX),
+    ] {
+        let mut input = if active {
+            ResidentBinaryLeaseDescriptor::try_active_writable(128).unwrap()
+        } else {
+            ResidentBinaryLeaseDescriptor::try_from_storage(
+                BinaryLeaseGeneration::Young,
+                BinaryStorage::ordinary(Arc::clone(&bytes)),
+            )
+            .ok()
+            .unwrap()
+        };
+        input.writable_epoch = epoch;
+        input.policy_credited_words = credit;
+        let mut record =
+            ColdRecord::prepare(ResidentDescriptorInput::BinaryLease(input), &allocator).unwrap();
+        assert!(matches!(record, ColdRecord::WritableBinaryLease(_)));
+        assert_eq!(
+            record.boxed_requested_bytes(),
+            size_of::<ResidentBinaryLeaseDescriptor>()
+        );
+        assert!(record.binary_lease_mut().is_some());
+        let view = record.binary_lease();
+        view.validate_process_ownership().unwrap();
+        assert_eq!(view.writable_epoch(), epoch);
+        assert_eq!(view.writable_active(), active);
+        assert_eq!(view.policy_credited_words(), credit);
+        record.settle_binary_generation(BinaryLeaseGeneration::Old);
+        let view = record.binary_lease();
+        assert_eq!(view.writable_epoch(), epoch);
+        assert_eq!(view.writable_active(), active);
+        assert_eq!(view.generation(), BinaryLeaseGeneration::Old);
+        assert_eq!(view.policy_credited_words(), 16);
+        drop_cold_record(record);
+        assert_eq!(Arc::strong_count(&bytes), 1);
     }
 }

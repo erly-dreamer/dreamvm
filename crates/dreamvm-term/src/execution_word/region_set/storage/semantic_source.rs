@@ -934,7 +934,7 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
                                     };
                                     return Ok(SemanticValue::Scalar(SemanticScalar::Binary(
                                         SemanticBinary::Leased {
-                                            data: descriptor.owner.accessible_bytes(),
+                                            data: descriptor.owner().accessible_bytes(),
                                             bit_start,
                                             bit_len: window.bit_len,
                                         },

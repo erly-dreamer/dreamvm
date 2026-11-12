@@ -60,8 +60,8 @@ fn collect_literal_coords(
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         if plan.kind == DescriptorRecordKind::ResidentBinaryLease {
             let desc = record.binary_lease();
-            if desc.borrowed_immutable {
-                literal_coords.insert(SharedSizeLocus::BinRef(desc.owner.root_identity()));
+            if desc.borrowed_immutable() {
+                literal_coords.insert(SharedSizeLocus::BinRef(desc.owner().root_identity()));
             }
         } else if plan.kind == DescriptorRecordKind::ResidentFun {
             let desc = record.fun();

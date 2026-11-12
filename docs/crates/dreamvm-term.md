@@ -519,6 +519,16 @@ leases use their allocation's original semantic size for referenced size,
 binary observations, and policy credit. Their selected window remains the
 physical storage accounting input.
 
+Ordinary immutable lease records retain their storage inline. Their bounded
+physical charge shares a word with generation, borrowing, purpose and settled
+policy flags; policy size still comes from the original semantic allocation.
+A charge outside that bound, a writable epoch or a nonstandard policy credit
+retains the full descriptor in an allocator-attributed box. Shared read loans
+borrow either representation without cloning storage before COW admission.
+Cold records fit within 32 bytes and directory slots within 48 bytes, retaining
+the full stale-reference generation. Exact box bytes remain part of owner
+accounting through rollback, movement and retirement.
+
 Fresh host windows through 64 bytes follow the existing inline copy rule;
 larger windows retain their full backing extent. Captured source values may
 retain their original descriptor even when small. Whole native resource

@@ -567,7 +567,7 @@ fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
     let PreparedResidentBinaryMatchBacking::Leased { descriptor, .. } = &source.backing else {
         panic!("the fixture keeps the original binary backing");
     };
-    let backing = descriptor.owner.storage().refc_info().id;
+    let backing = descriptor.owner().storage().refc_info().id;
     // Local fun values carry OTP's normalized creator identity, as in
     // the existing same-VM local-fun build fixtures.
     let creator = domain.vm.mint_pid(0, 0).unwrap();
@@ -783,8 +783,8 @@ fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
     let PreparedResidentBinaryMatchBacking::Leased { descriptor, .. } = &result.backing else {
         panic!("the match context retains the same complete binary owner");
     };
-    assert_eq!(descriptor.owner.storage().refc_info().id, backing);
-    assert_eq!(descriptor.owner.retained_byte_charge(), bytes.len());
+    assert_eq!(descriptor.owner().storage().refc_info().id, backing);
+    assert_eq!(descriptor.owner().retained_byte_charge(), bytes.len());
     assert_eq!(domain.vm.retained_node_identity_count(&node), 2);
     drop(magic_payload);
     assert!(payload_probe.upgrade().is_some());
@@ -828,9 +828,13 @@ fn binary_match_slice_pins_active_backing_without_losing_writer_charge() {
     let PreparedResidentBinaryMatchBacking::Leased { descriptor, .. } = &source.backing else {
         panic!("the accumulator retains its backing allocation");
     };
+    let descriptor = match descriptor {
+        BinaryMatchLease::Owned(lease) => ResidentBinaryLeaseRef::Writable(lease),
+        BinaryMatchLease::Borrowed(lease) => *lease,
+    };
     descriptor.validate().unwrap();
-    assert_eq!(descriptor.owner.retained_byte_charge(), bytes.len());
-    let backing_id = descriptor.owner.storage().refc_info().id;
+    assert_eq!(descriptor.owner().retained_byte_charge(), bytes.len());
+    let backing_id = descriptor.owner().storage().refc_info().id;
     assert!(original.replacement_young_binary_words > bytes.len() / BEAM_WORD_BYTES);
     let plan = PreparedTermBuildPlan::build(1, |builder, _roots| {
         let slice = builder.binary_match_value(
@@ -879,11 +883,15 @@ fn binary_match_slice_pins_active_backing_without_losing_writer_charge() {
     else {
         panic!("the slice retains the original backing");
     };
+    let descriptor = match descriptor {
+        BinaryMatchLease::Owned(lease) => ResidentBinaryLeaseRef::Writable(lease),
+        BinaryMatchLease::Borrowed(lease) => *lease,
+    };
     descriptor.validate().unwrap();
-    assert!(!descriptor.writable_active);
+    assert!(!descriptor.writable_active());
     assert_eq!(*bit_start, 128);
-    assert_eq!(descriptor.owner.storage().refc_info().id, backing_id);
-    assert_eq!(descriptor.owner.retained_byte_charge(), bytes.len());
+    assert_eq!(descriptor.owner().storage().refc_info().id, backing_id);
+    assert_eq!(descriptor.owner().retained_byte_charge(), bytes.len());
     assert_eq!(
         slice.replacement_young_binary_words,
         original.replacement_young_binary_words + bytes.len() / BEAM_WORD_BYTES,
@@ -969,8 +977,8 @@ fn binary_match_slice_pins_active_backing_without_losing_writer_charge() {
                 panic!("large unaligned tail retains the source backing");
             };
             assert_eq!(*bit_start, 131);
-            assert_eq!(descriptor.owner.storage().refc_info().id, backing_id);
-            assert_eq!(descriptor.owner.retained_byte_charge(), bytes.len());
+            assert_eq!(descriptor.owner().storage().refc_info().id, backing_id);
+            assert_eq!(descriptor.owner().retained_byte_charge(), bytes.len());
         })
         .unwrap();
     assert_eq!(
@@ -1017,8 +1025,8 @@ fn binary_match_slice_pins_active_backing_without_losing_writer_charge() {
             };
             assert_eq!(*bit_start, 131);
             assert_eq!(source.bit_len, 632);
-            assert_eq!(descriptor.owner.storage().refc_info().id, backing_id);
-            assert_eq!(descriptor.owner.retained_byte_charge(), bytes.len());
+            assert_eq!(descriptor.owner().storage().refc_info().id, backing_id);
+            assert_eq!(descriptor.owner().retained_byte_charge(), bytes.len());
         })
         .unwrap();
     let detached = owner
@@ -1170,11 +1178,11 @@ fn active_writable_build_publishes_one_epoch_qualified_empty_lease() {
         let (_, plan, record) = source.record_pointer(lease.slot_index).unwrap();
         assert_eq!(plan.kind, DescriptorRecordKind::ResidentBinaryLease);
         let descriptor = record.binary_lease();
-        assert_eq!(descriptor.writable_epoch, 1);
-        assert!(descriptor.writable_active);
-        assert!(descriptor.owner.is_active_writable_storage());
-        assert_eq!(descriptor.owner.accessible_bytes(), &[] as &[u8]);
-        assert_eq!(descriptor.owner.retained_byte_charge(), 257);
+        assert_eq!(descriptor.writable_epoch(), 1);
+        assert!(descriptor.writable_active());
+        assert!(descriptor.owner().is_active_writable_storage());
+        assert_eq!(descriptor.owner().accessible_bytes(), &[] as &[u8]);
+        assert_eq!(descriptor.owner().retained_byte_charge(), 257);
         owner
             .with_owner_term_ref(commit.exported_root, |binary| {
                 assert_eq!(binary.bitstring_referenced_byte_size().unwrap(), Some(257));
@@ -1200,10 +1208,10 @@ fn active_writable_build_publishes_one_epoch_qualified_empty_lease() {
             let lease = window.lease.unwrap();
             let (_, _, record) = source.record_pointer(lease.slot_index).unwrap();
             let descriptor = record.binary_lease();
-            assert_eq!(descriptor.writable_epoch, 1);
-            assert!(descriptor.writable_active);
-            assert_eq!(descriptor.owner.accessible_bytes(), &[] as &[u8]);
-            assert_eq!(descriptor.owner.retained_byte_charge(), 257);
+            assert_eq!(descriptor.writable_epoch(), 1);
+            assert!(descriptor.writable_active());
+            assert_eq!(descriptor.owner().accessible_bytes(), &[] as &[u8]);
+            assert_eq!(descriptor.owner().retained_byte_charge(), 257);
         };
 
         arm_active_writable_allocation_fault();
@@ -1539,7 +1547,7 @@ fn active_writable_large_subwindow_reads_without_pin_and_match_admission_pins() 
     let core = owner.live_header().unwrap();
     assert_eq!(core.physical_binary_stock.young_words, 66 / BEAM_WORD_BYTES);
     assert_eq!(
-        core.cold[0].record.binary_lease().policy_credited_words,
+        core.cold[0].record.binary_lease().policy_credited_words(),
         256 / BEAM_WORD_BYTES
     );
     assert_eq!(pinned_bytes, bytes);
@@ -2634,7 +2642,7 @@ fn visible_match_slice_reuses_the_pinned_original_lease() {
             .unwrap()
             .2
             .binary_lease()
-            .purpose,
+            .purpose(),
         BinaryLeasePurpose::Ordinary
     );
     assert_eq!(
