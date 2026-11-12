@@ -591,6 +591,22 @@ retired arena and snapshot collectors. It does not describe current test
 features or justify budgets for the sole B5 collector. Current measurements
 must identify the actual build profile and workload.
 
+- **Attribute external process-scope terminal resumption.** An affected
+  native-boundary sweep observes
+  `external_scope_distinguishes_caught_exception_from_original_terminal`
+  resuming the external body after an intended uncaught `erlang:error/1`;
+  its unchanged exact isolated test passes twenty repetitions. Keep the
+  no-resumption assertion. Capture the returned apply error and mailbox-close,
+  apply-ack and body-poll ordering on recurrence; failure-time causality and
+  baseline status remain unproved. The close-first outer select cannot
+  preempt an already running body poll, so the native apply completion and
+  external-scope lifecycle owners need a deterministic interleaving control.
+  Do not suspend every closed apply indefinitely: ordinary Async and Thread
+  homes still need to retire their body, original thread and pool permit.
+  This is not attributed to incoming term construction. The
+  [native boundary report](../perf/runs/native-binary-and-sibling-send-2026-11-12.md)
+  preserves the distinct broad and focused validation results.
+
 - **Attribute unresolved HTTP and escript startup failures in the mixed
   workspace sweep.** The integrated borrowed-process-scope and keyed-host-store
   sweep reports `HTTPD_EMPTY_RECV` in

@@ -996,7 +996,7 @@ impl RegionSetOwner {
             });
         }
 
-        if !plan.message_purpose.is_message() && ref_events.is_none() {
+        if ref_events.is_none() {
             if let Some(commit) =
                 self.try_install_cursor_tuple(&existing_roots, &plan, binary_vheap_base)?
             {
@@ -1006,12 +1006,16 @@ impl RegionSetOwner {
                 return Ok(commit);
             }
 
-            if let Some(commit) = self.try_install_prepared_term_tail(
-                lease,
-                &existing_roots,
-                &mut plan,
-                binary_vheap_base,
-            )? {
+            if let Some(stage) =
+                self.prepare_term_tail(lease, &existing_roots, &mut plan, binary_vheap_base)?
+            {
+                if stage.fragment_span.is_some()
+                    && let Some(reserve) = reserve_fragment_slot
+                {
+                    reserve()?;
+                }
+                let commit =
+                    self.finish_prepared_term_tail_stage(&mut plan, binary_vheap_base, stage);
                 if let Some(refresh) = flat_merge {
                     refresh.refresh(self, lease, &existing_roots);
                 }
@@ -1486,21 +1490,25 @@ impl RegionSetOwner {
         plan: &mut PreparedGraphTermBuild,
         binary_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
+        let stage = self.prepare_term_tail(lease, roots, plan, binary_base)?;
+        Ok(stage.map(|stage| self.finish_prepared_term_tail_stage(plan, binary_base, stage)))
+    }
+
+    // Staging leaves the owner unchanged while resolving the plan's scratch.
+    // A message publisher reserves Fragment custody before the move-only finish.
+    fn prepare_term_tail(
+        &self,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+        plan: &mut PreparedGraphTermBuild,
+        binary_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<Option<PreparedTermBuildTailStage>, RegionSetTermBuildRejection> {
         if !Self::term_tail_plan_supported(roots, plan) {
             return Ok(None);
         }
         let source = LiveB5Source::open_region_set_detach(self)
             .map_err(map_term_build_relocation_rejection)?;
-        let stage = Self::prepare_term_tail_in_source(
-            lease,
-            roots,
-            plan,
-            binary_base,
-            &source,
-            None,
-            None,
-        )?;
-        Ok(stage.map(|stage| self.finish_prepared_term_tail_stage(plan, binary_base, stage)))
+        Self::prepare_term_tail_in_source(lease, roots, plan, binary_base, &source, None, None)
     }
 
     pub(super) fn finish_prepared_term_tail_stage(
@@ -2549,7 +2557,7 @@ impl RegionSetOwner {
         plan: &PreparedGraphTermBuild,
         binary_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
-        if plan.cohort_outputs.is_some() {
+        if plan.message_purpose.is_message() || plan.cohort_outputs.is_some() {
             return Ok(None);
         }
         let [TermBuildNode::Tuple { fields }] = plan.nodes.as_slice() else {

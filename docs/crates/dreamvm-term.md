@@ -201,10 +201,14 @@ fresh cons-tail links, so a caught copy failure cannot publish a partial list.
 
 Fitting nonmoving construction validates the source cohort and prepares every
 word, typed record, output and fallible reservation before publishing the tail.
-Existing roots and publication identity remain unchanged. A capacity or shape
-miss retains the original prepared source for complete-root moving
-installation. Moving builds, imports and collections validate and rewrite all
-required roots before swapping owners. A moving scalar result retains its
+Existing roots and publication identity remain unchanged. Incoming graph
+builds share this staging when no reference-event observer is required. The
+publisher reserves any Fragment carrier after staging and before payloads or
+cohort outputs move into the commit. Strict on-heap fit, Fragment spans and
+reused cold-slot generations retain their ordinary copy contracts. The scalar
+tuple cursor accepts only ordinary Heap builds. A capacity or shape miss
+retains the original prepared source for complete-root moving installation.
+Moving builds, imports and collections validate and rewrite all required roots before swapping owners. A moving scalar result retains its
 complete rewrite receipt in the commit until the process consumer publishes
 those roots. Auxiliary unchanged-root storage cannot replace that receipt. No independently reusable root map or
 unpublished staging coordinate becomes a current resident root.
@@ -939,7 +943,9 @@ successful replacement. Full preserves admitted young/cold capacity and
 unused record reserve while releasing old-space capacity; Hibernate compacts
 capacities to live lengths. Fully dead Full leaves the safe core. An exhausted
 typed tail still needs checked growth, even when dead records freed descriptor
-seats.
+seats. Fitting construction reuses those vacant seats. General policy-driven
+reclamation of a large mostly vacant directory remains part of collection
+sizing; tail reuse alone does not compact a prior peak.
 
 The [native binary-call comparison](../perf/runs/native-binary-and-sibling-send-2026-11-12.md)
 identifies full-directory vacancy reconstruction, cold-record retirement and
