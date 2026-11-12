@@ -301,7 +301,11 @@ Synchronous term and GC adapters drain this same session, and their callers
 retire cancellation owners after the corresponding source or heap loan ends.
 Concrete carrier ownership does not expose an attachment, partition or
 reacquisition protocol. Store-backed maps retain their immutable semantic
-forests transitively, including nested Fragment maps.
+forests transitively, including nested Fragment maps. A pull visitor can retain
+the exact current byte-aligned binary after inspecting its begin event, before
+reading any chunks. The original geometry is checked before range normalization;
+only that binary's queued suffix is pruned after successful range admission.
+Parent and sibling work and the original source remain under the same cursor.
 
 `ResourceRef`, `MagicPayload` and native resource binary leases retain typed
 payloads without exporting execution-word authority. OTP resource emulations

@@ -4,7 +4,7 @@ use dreamvm_term::{
     OwnedTerm, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermNodeSource,
     OwnedTermVisitControl, OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection,
     OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection, Pid, Port, Ref,
-    RegionSetTermBuildRejection,
+    RegionSetTermBuildRejection, RetainedBinaryRange,
 };
 use erly_symbols::Atom;
 use std::convert::Infallible;
@@ -1062,10 +1062,19 @@ impl Decode for () {
     }
 }
 
+#[derive(Default)]
+enum BytesDecodePhase {
+    #[default]
+    Start,
+    Chunks,
+    Retained(RetainedBinaryRange),
+    Terminal,
+}
+
 #[doc(hidden)]
 #[derive(Default)]
 pub struct BytesDecodeState {
-    phase: u8,
+    phase: BytesDecodePhase,
     bytes: Vec<u8>,
 }
 
@@ -1083,13 +1092,32 @@ impl Decode for Bytes {
     ) -> DecodeProgress<Self> {
         let mut charged = 0;
         while charged < work_budget {
+            if let BytesDecodePhase::Retained(range) = &state.phase {
+                const COPY_BYTES_PER_WORK: usize = 2048;
+                let start = state.bytes.len();
+                let end = start
+                    .saturating_add((work_budget - charged).saturating_mul(COPY_BYTES_PER_WORK))
+                    .min(range.bytes().len());
+                state.bytes.extend_from_slice(&range.bytes()[start..end]);
+                charged += (end - start).div_ceil(COPY_BYTES_PER_WORK);
+                if end == range.bytes().len() {
+                    state.phase = BytesDecodePhase::Terminal;
+                    return DecodeProgress::Ready {
+                        value: Bytes(std::mem::take(&mut state.bytes)),
+                        work_charged: charged,
+                    };
+                }
+                return DecodeProgress::Pending {
+                    work_charged: charged,
+                };
+            }
             let progress = cursor.next(false);
             if let Err(progress) = cursor_wait(progress, charged) {
                 return progress;
             }
             let event = cursor.current().expect("binary event").event();
-            match (state.phase, event) {
-                (0, DecodeEvent::BeginBinary { bit_len, .. }) => {
+            match (&state.phase, event) {
+                (BytesDecodePhase::Start, DecodeEvent::BeginBinary { bit_len, .. }) => {
                     if !bit_len.is_multiple_of(8) {
                         cursor.consume();
                         return DecodeProgress::Failed {
@@ -1103,17 +1131,32 @@ impl Decode for Bytes {
                             additional: usize::MAX,
                         };
                     };
-                    if state.bytes.try_reserve(size).is_err() {
+                    if state.bytes.try_reserve_exact(size).is_err() {
                         return DecodeProgress::NeedCapacity {
                             work_charged: charged,
                             additional: size,
                         };
                     }
+                    state.phase = match cursor.visit.retain_current_byte_aligned_binary() {
+                        Ok(Some(range)) => BytesDecodePhase::Retained(range),
+                        Ok(None) => BytesDecodePhase::Chunks,
+                        Err(rejection) => {
+                            return DecodeProgress::Rejected {
+                                rejection: match rejection {
+                                    RegionSetTermBuildRejection::Allocation
+                                    | RegionSetTermBuildRejection::Capacity => {
+                                        OwnedDecodeRejection::Storage
+                                    }
+                                    _ => OwnedDecodeRejection::Projection,
+                                },
+                                work_charged: charged,
+                            };
+                        }
+                    };
                     cursor.consume();
-                    state.phase = 1;
                     charged += 1;
                 }
-                (1, DecodeEvent::BinaryChunk { bits, width }) => {
+                (BytesDecodePhase::Chunks, DecodeEvent::BinaryChunk { bits, width }) => {
                     if !width.is_multiple_of(8) {
                         cursor.consume();
                         return DecodeProgress::Failed {
@@ -1127,9 +1170,9 @@ impl Decode for Bytes {
                     cursor.consume();
                     charged += 1;
                 }
-                (1, DecodeEvent::EndBinary) => {
+                (BytesDecodePhase::Chunks, DecodeEvent::EndBinary) => {
                     cursor.consume();
-                    state.phase = 2;
+                    state.phase = BytesDecodePhase::Terminal;
                     return DecodeProgress::Ready {
                         value: Bytes(std::mem::take(&mut state.bytes)),
                         work_charged: charged + 1,

@@ -101,6 +101,13 @@ grant a process-heap projection. Magic-reference recovery publishes only
 after typed decoding succeeds; that weak association is not another value
 owner.
 
+Aligned `Bytes` and `String` inputs retain the exact pending binary range
+before pruning its unvisited chunks. Output reservation precedes that change;
+copying advances in bounded byte blocks, including after a parent has inspected
+the begin event. Unaligned sources retain the ordinary checked chunk stream.
+`String` validates the complete copied vector as UTF-8 at completion; bounded
+copying does not establish incremental UTF-8 validation.
+
 Typed decode errors preserve the exact source. `OwnedDecodeSession::drive`
 returns it with `OwnedDecodeRejection`; host call, eval, Fiber, and import
 errors carry it in their decode variants so a caller can inspect or retry the

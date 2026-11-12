@@ -1264,6 +1264,62 @@ impl OwnedTermVisitCursor {
         true
     }
 
+    /// Retain and prune the whole-byte binary whose begin event is current.
+    ///
+    /// A pull decoder can inspect the begin event before requesting this
+    /// projection. Only its unvisited binary suffix is removed; enclosing and
+    /// sibling work remains queued. Empty binaries, unaligned sources and
+    /// other current events return `None` without changing traversal.
+    ///
+    /// # Errors
+    ///
+    /// Returns the checked source projection or retained-storage rejection.
+    /// Failure preserves the pending binary and exact original source.
+    #[doc(hidden)]
+    pub fn retain_current_byte_aligned_binary(
+        &mut self,
+    ) -> Result<Option<crate::RetainedBinaryRange>, crate::RegionSetTermBuildRejection> {
+        use crate::RegionSetTermBuildRejection as Rejection;
+
+        let Some(current) = self.current_node else {
+            return Ok(None);
+        };
+        let Some(
+            [
+                BoundedVisitWork::EndBinary,
+                BoundedVisitWork::BinaryChunks {
+                    owner,
+                    resolved,
+                    next_bit: 0,
+                    bit_len,
+                },
+            ],
+        ) = self.work.get(current.work_len..)
+        else {
+            return Ok(None);
+        };
+        let (observed_bits, _, byte_aligned) = owner
+            .joined_binary_observation(*resolved)
+            .map_err(|_| Rejection::OwnerStorageInvariant)?;
+        if observed_bits != *bit_len {
+            return Err(Rejection::OwnerStorageInvariant);
+        }
+        // Retained range normalization can copy an unaligned source. Refuse
+        // that geometry before requesting a range, retaining bounded chunks.
+        if !byte_aligned || !observed_bits.is_multiple_of(8) {
+            return Ok(None);
+        }
+        let size = usize::try_from(observed_bits / 8).map_err(|_| Rejection::Capacity)?;
+        let range = owner.retained_binary_range(*resolved)?;
+        if range.bit_len() != observed_bits || range.bytes().len() != size {
+            return Err(Rejection::OwnerStorageInvariant);
+        }
+        if !self.discard_current_node_subtree() {
+            return Err(Rejection::OwnerStorageInvariant);
+        }
+        Ok(Some(range))
+    }
+
     /// Recover the exact retained source after completion or rejection.
     pub fn into_source(self) -> OwnedTerm {
         self.source
