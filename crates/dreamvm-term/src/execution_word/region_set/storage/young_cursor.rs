@@ -180,13 +180,30 @@ impl<'seg> YoungCursor<'seg> {
         .map(Some)
     }
 
+    #[inline]
     fn qualify(&self, words: &[ExecutionWord]) -> Result<(), YoungAllocError> {
-        self.owner.qualify_holders_in(
-            &SegmentGeometry {
-                descriptor: self.core().descriptor,
-            },
-            words,
-        )?;
+        for (index, word) in words.iter().enumerate() {
+            if matches!(
+                word.decode(),
+                Ok(DecodedExecutionWord::Small(_)
+                    | DecodedExecutionWord::Atom(_)
+                    | DecodedExecutionWord::EmptyTuple
+                    | DecodedExecutionWord::Nil)
+            ) {
+                continue;
+            }
+            // Retain the original reference and invalid-word checks from the
+            // first value that needs more than canonical immediate decoding.
+            return self
+                .owner
+                .qualify_holders_in(
+                    &SegmentGeometry {
+                        descriptor: self.core().descriptor,
+                    },
+                    &words[index..],
+                )
+                .map_err(Into::into);
+        }
         Ok(())
     }
 

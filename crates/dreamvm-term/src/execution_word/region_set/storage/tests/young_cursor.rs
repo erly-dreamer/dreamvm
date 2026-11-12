@@ -269,6 +269,67 @@ fn cursor_map_rows(owner: &RegionSetOwner, root: ExecutionWord) -> Vec<(i64, i64
 }
 
 #[test]
+fn young_cursor_map_update_qualifies_existing_direct_values_before_publication() {
+    let domain = Domain::new();
+    let mut foreign = copy_destination(&domain, 16, 0);
+    let mut foreign_state = RegionSetSegmentState::default();
+    let foreign_word = build_young(&mut foreign.open_segment(&mut foreign_state), |cursor| {
+        cursor.alloc_cons(nil_word(), nil_word())
+    })
+    .unwrap()
+    .unwrap();
+    let small = |value| ExecutionWord::small(value).unwrap();
+    for invalid in [foreign_word, external_word(99)] {
+        // Replacing the second value reuses the original keys tuple. Inserting
+        // a third key constructs a new tuple before value rejection rolls back.
+        for updated_key in [2, 3] {
+            let mut owner = copy_destination(&domain, 64, 0);
+            let mut state = RegionSetSegmentState::default();
+            let map = build_young(&mut owner.open_segment(&mut state), |cursor| {
+                let keys = cursor.alloc_tuple_from_slice(&[small(1), small(2)])?;
+                cursor.alloc_flat_map(keys, 2, |_, index| Ok(small(index as i64 + 10)))
+            })
+            .unwrap()
+            .unwrap();
+            let (space, start, _) = {
+                let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+                let DecodedExecutionWord::Direct(reference) = map.decode().unwrap() else {
+                    panic!("the source is a direct FlatMap");
+                };
+                source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .unwrap()
+            };
+            assert_eq!(space, DirectSpace::Young);
+            owner.core.as_mut().unwrap().young.words[start + 3] =
+                ObjectStorageWord::execution(invalid);
+            let before = owner_projection_state(&owner);
+            let result = build_young(&mut owner.open_segment(&mut state), |cursor| {
+                cursor.update_map(false, map, &[(small(updated_key), small(99))])
+            });
+            assert!(
+                result.is_err(),
+                "an existing invalid child must be rejected"
+            );
+            assert_eq!(owner_projection_state(&owner), before);
+        }
+    }
+}
+
+#[test]
+fn young_cursor_immediate_prefix_keeps_non_value_rejection() {
+    let domain = Domain::new();
+    let mut owner = copy_destination(&domain, 16, 0);
+    let before = owner_projection_state(&owner);
+    let mut state = RegionSetSegmentState::default();
+    let result = build_young(&mut owner.open_segment(&mut state), |cursor| {
+        cursor.alloc_tuple_from_slice(&[nil_word(), ExecutionWord::non_value()])
+    });
+    assert!(result.is_err());
+    assert_eq!(owner_projection_state(&owner), before);
+}
+
+#[test]
 fn young_cursor_map_cohorts_keep_last_values_and_reject_missing_exact_keys_atomically() {
     for size in [3, 32, 33] {
         let domain = Domain::new();

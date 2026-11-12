@@ -414,7 +414,9 @@ impl YoungCursor<'_> {
         } else {
             input.keys_tuple
         };
-        let word = self.alloc_flat_map(keys, input.count, |_, index| Ok(input.values[index]))?;
+        self.qualify(&input.values[..input.count])?;
+        let word =
+            self.write_verified_flat_map(keys, input.count, |_, index| Ok(input.values[index]))?;
         Ok(RegionSetInlineMapUpdate::Updated { word })
     }
 
@@ -449,11 +451,26 @@ impl YoungCursor<'_> {
         if values_len > 32 || arity != Some(values_len) {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
         }
+        self.write_verified_flat_map(keys, values_len, |cursor, index| {
+            let value = fill(cursor, index)?;
+            cursor.qualify(&[value])?;
+            Ok(value)
+        })
+    }
+
+    // The caller proves the keys tuple extent and qualifies every supplied
+    // value. Public callbacks do so before their next invocation; map updates
+    // qualify their complete existing value slice before reserving this map.
+    fn write_verified_flat_map(
+        &mut self,
+        keys: ExecutionWord,
+        values_len: usize,
+        mut fill: impl FnMut(&mut Self, usize) -> Result<ExecutionWord, YoungAllocError>,
+    ) -> Result<ExecutionWord, YoungAllocError> {
         let (start, word) = self.reserve_flat_map(values_len)?;
         self.core_mut().young.words[start + 2] = ObjectStorageWord::execution(keys);
         for index in 0..values_len {
             let value = fill(self, index)?;
-            self.qualify(&[value])?;
             self.core_mut().young.words[start + 3 + index] = ObjectStorageWord::execution(value);
         }
         self.account(values_len + 3)?;
