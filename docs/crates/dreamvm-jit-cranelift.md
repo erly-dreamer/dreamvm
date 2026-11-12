@@ -113,7 +113,9 @@ Non-tail recursion admits the existing one- or two-argument bank and one
 initialized Y0 parent word. Two-argument non-tail calls use the existing tagged
 transport so moves, saved parents and returns can preserve an opaque resident
 term. Numeric operations still guard Small inputs and deoptimize at the exact
-source on mismatch or overflow. No tuple field or binary payload is read by
+source on mismatch or overflow. Immediate Internal PIDs retain their opaque
+resident word through native banks and returns; numeric lowering does not
+project their identity or treat them as Small values. No tuple field or binary payload is read by
 generated code. Ordinary scalar groups and tail cycles retain their prior
 payload representation, slot debit, interrupt polls and parent capacity.
 The real `rec_hold:hold/2` consumer keeps a tuple with a binary child through a

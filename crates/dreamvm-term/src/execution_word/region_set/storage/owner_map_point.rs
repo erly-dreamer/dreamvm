@@ -136,12 +136,9 @@ impl RegionSetOwner {
             .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
         let published = LiveB5Source::open_region_set_detach(self)
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
-        let descriptor = self
-            .descriptor_reference_in_source(one_based, Some(&published))
+        self.descriptor_reference_in_source(one_based, Some(&published))
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
-        match descriptor.kind {
-            _ => Err(PreparedMapUpdateSemanticPlanRejection::MapRoot),
-        }
+        Err(PreparedMapUpdateSemanticPlanRejection::MapRoot)
     }
 
     pub(super) fn map_update_direct_flat_shape(

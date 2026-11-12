@@ -1780,6 +1780,7 @@ fn decode(word: ExecutionWord) -> Result<NativeIntegerSlot, ()> {
         DecodedExecutionWord::NonValue => Ok(NativeIntegerSlot::NonValue),
         DecodedExecutionWord::EmptyTuple
         | DecodedExecutionWord::Atom(_)
+        | DecodedExecutionWord::LocalPid { .. }
         | DecodedExecutionWord::Direct(_)
         | DecodedExecutionWord::External(_) => Ok(NativeIntegerSlot::Resident(word)),
     }

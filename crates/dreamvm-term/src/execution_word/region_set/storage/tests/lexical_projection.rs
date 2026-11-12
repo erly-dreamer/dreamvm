@@ -1053,7 +1053,8 @@ fn a_flat_map_with_many_atom_keys_orders_all_of_them() {
         })
         .collect();
     let domain = Domain::new();
-    let (owner, roots, _version) = physically_flat_literal_maps(&domain, &[children.clone()]);
+    let (owner, roots, _version) =
+        physically_flat_literal_maps(&domain, std::slice::from_ref(&children));
     let source = LiveRegionSemanticSource::new(&owner, roots[0]).unwrap();
     let SemanticValue::Object(LiveSemanticObject::Resident(map)) = source.root_value().unwrap()
     else {

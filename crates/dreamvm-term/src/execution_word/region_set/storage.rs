@@ -22574,9 +22574,6 @@ fn drop_cold_record(record: ColdRecord) {
     }
 }
 
-#[cfg(test)]
-mod tests;
-
 impl ResidentBinaryLeaseRef<'_> {
     #[inline]
     fn validate(self) -> Result<(), BinaryOwnerLeaseRejection> {
@@ -22628,3 +22625,6 @@ impl ResidentBinaryLeaseRef<'_> {
             && epoch == self.writable_epoch()
     }
 }
+
+#[cfg(test)]
+mod tests;

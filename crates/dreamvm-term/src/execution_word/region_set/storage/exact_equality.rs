@@ -183,11 +183,11 @@ impl<'a> ExactSource<'a> {
                 let DirectMapAllocationKind::FlatMap { pair_count } = view.kind() else {
                     return Ok(None);
                 };
-                return Ok(Some(FlatMapView::Resident {
+                Ok(Some(FlatMapView::Resident {
                     source: &source.live,
                     object,
                     pair_count,
-                }));
+                }))
             }
             LiveResidentSemanticObject::LiteralArea { reference, .. } => {
                 let kind = LiteralAreaMapAllocationView::public_value_kind(
@@ -199,11 +199,11 @@ impl<'a> ExactSource<'a> {
                 let Some(DirectMapAllocationKind::FlatMap { pair_count }) = kind else {
                     return Ok(None);
                 };
-                return Ok(Some(FlatMapView::Resident {
+                Ok(Some(FlatMapView::Resident {
                     source: &source.live,
                     object,
                     pair_count,
-                }));
+                }))
             }
         }
     }

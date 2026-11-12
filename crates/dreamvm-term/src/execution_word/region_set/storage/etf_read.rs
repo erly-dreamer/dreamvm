@@ -880,9 +880,8 @@ impl RegionSetTermReadLoan<'_> {
                         }
                     }
                 }
-                match term.external_descriptor()?.ok_or_else(invalid)? {
-                    _ => Err(invalid()),
-                }
+                term.external_descriptor()?.ok_or_else(invalid)?;
+                Err(invalid())
             }
         })
     }

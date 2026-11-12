@@ -899,6 +899,14 @@ impl RegionSetOwner {
     }
 }
 
+const _: () = {
+    assert!(size_of::<BinaryOwnerLease>() == 32);
+    assert!(size_of::<CompactBinaryOwnerLease>() == 32);
+    assert!(size_of::<ImmutableBinaryLeaseDescriptor>() == 32);
+    assert!(size_of::<ColdRecord>() <= 32);
+    assert!(size_of::<ColdSlot>() <= 48);
+};
+
 #[cfg(test)]
 mod packed_start_tests {
     use super::*;
@@ -944,11 +952,3 @@ mod packed_start_tests {
         }
     }
 }
-
-const _: () = {
-    assert!(size_of::<BinaryOwnerLease>() == 32);
-    assert!(size_of::<CompactBinaryOwnerLease>() == 32);
-    assert!(size_of::<ImmutableBinaryLeaseDescriptor>() == 32);
-    assert!(size_of::<ColdRecord>() <= 32);
-    assert!(size_of::<ColdSlot>() <= 48);
-};

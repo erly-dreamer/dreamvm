@@ -425,14 +425,12 @@ impl RegionSetTermRef<'_> {
                         _ => return Ok(RegionSetInlineMapQuery::Undecided),
                     }
                 }
-                let qualified = LiveRegionSemanticSource::qualified_descriptor(
+                LiveRegionSemanticSource::qualified_descriptor(
                     self.owner,
                     &socket.live.source,
                     reference,
                 )?;
-                match qualified.kind {
-                    _ => Ok(RegionSetInlineMapQuery::Undecided),
-                }
+                Ok(RegionSetInlineMapQuery::Undecided)
             }
             _ => Ok(RegionSetInlineMapQuery::Undecided),
         }

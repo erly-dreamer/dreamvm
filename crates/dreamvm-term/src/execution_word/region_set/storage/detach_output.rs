@@ -736,7 +736,7 @@ fn detached_node_word(
     if let RegionSetDetachCoordinate::LocalPid { id, serial } = node.coordinate {
         return match word {
             0 => FragmentStorageWord::from_region_set_header(ObjectKind::Pid, 2)
-                .map_err(|error| RegionSetFragmentDetachRejection::Word(error)),
+                .map_err(RegionSetFragmentDetachRejection::Word),
             1 => Ok(FragmentStorageWord::from_region_set_scalar(u64::from(id))),
             2 => Ok(FragmentStorageWord::from_region_set_scalar(u64::from(
                 serial,

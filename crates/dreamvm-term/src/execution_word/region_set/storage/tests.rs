@@ -4262,7 +4262,7 @@ fn native_resource_binary_descriptor(
 fn append_canonical_map_fields(
     owner: &mut RegionSetOwner,
     domain: &Domain,
-    roots: &mut Vec<ExecutionWord>,
+    roots: &mut [ExecutionWord],
     fields: &[ExecutionWord],
 ) -> ExecutionWord {
     assert_eq!(fields.len() % 2, 0);
@@ -4287,7 +4287,7 @@ fn append_canonical_map_fields(
         "fixture map keys must be unique"
     );
     let retained = roots.len();
-    let mut inventory = roots.clone();
+    let mut inventory = roots.to_vec();
     inventory.extend(pairs.into_iter().flatten());
     let count = inventory.len();
     let plan = PreparedTermBuildPlan::build(count, |builder, input| {
