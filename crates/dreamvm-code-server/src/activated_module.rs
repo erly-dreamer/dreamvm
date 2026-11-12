@@ -76,6 +76,7 @@ impl ActivatedNifDescriptor {
 pub struct ActivatedExecutionModule {
     module: Arc<DreamModule>,
     links: Arc<crate::CodeServerLinkDirectory>,
+    module_link: Arc<crate::ModuleLinkCell>,
     imports: Box<[Option<ActivatedImport>]>,
     atoms: Box<[AtomIndex]>,
     vm: VmIdentityDomain,
@@ -378,9 +379,11 @@ impl ActivatedExecutionModule {
                 .ok_or(ActivatedExecutionModuleBuildRejection::AtomIdentity)?;
             links.intern_export(module_name, function, *arity);
         }
+        let module_link = links.intern_module(module.module_name());
         Ok(Arc::new(Self {
             module,
             links,
+            module_link,
             imports: imports.into_boxed_slice(),
             atoms: activated_atoms.into_boxed_slice(),
             vm: vm.clone(),
@@ -733,6 +736,13 @@ impl ActivatedExecutionModule {
             return None;
         }
         Some(import)
+    }
+
+    /// Borrow this module's permanent current-generation cell.
+    /// Matching an already active lease does not mint a new code owner.
+    #[doc(hidden)]
+    pub fn module_link(&self) -> &crate::ModuleLinkCell {
+        &self.module_link
     }
 
     /// Borrow the exact code server's permanent link directory.

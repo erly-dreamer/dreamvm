@@ -2301,6 +2301,13 @@ impl ExecutionModuleOwner {
         }
     }
 
+    fn is_current_module(&self, name: &Atom) -> bool {
+        let Some(lease) = self.callable_lease() else {
+            return false;
+        };
+        self.module().module_name() == name && self.activated_module().module_link().matches(lease)
+    }
+
     fn is_callable(&self) -> bool {
         matches!(
             self.record.kind(),
@@ -8774,35 +8781,29 @@ fn resolve_dynamic_mfa_target(
     arity: u32,
 ) -> DirectMfaTargetResolution {
     let owner = if let Some(server) = code_server {
-        if let Some(owner) = running_owner
-            .activated_module()
-            .link_directory()
-            .with_module_cell(target_module.atom(), |cell| {
-                if let Some(lease) = running_owner.callable_lease()
-                    && cell.matches(lease)
-                {
-                    return Some(running_owner.shared_execution_handle());
-                }
-                cell.admit().map(ExecutionModuleOwner::callable)
-            })
-            .flatten()
-        {
-            return match owner
-                .module()
-                .resolve_exported_function(target_function.atom(), arity)
-            {
-                Some(entry_ip) => DirectMfaTargetResolution::CurrentExport { owner, entry_ip },
-                None => DirectMfaTargetResolution::CurrentMissingExport { owner },
-            };
-        }
-        let current = server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .admit_current_module(target_module.atom());
-        let Some(current) = current else {
-            return DirectMfaTargetResolution::Absent;
+        let linked = if running_owner.is_current_module(target_module.atom()) {
+            Some(running_owner.shared_execution_handle())
+        } else {
+            running_owner
+                .activated_module()
+                .link_directory()
+                .with_module_cell(target_module.atom(), |cell| {
+                    cell.admit().map(ExecutionModuleOwner::callable)
+                })
+                .flatten()
         };
-        ExecutionModuleOwner::callable(current)
+        if let Some(owner) = linked {
+            owner
+        } else {
+            let current = server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .admit_current_module(target_module.atom());
+            let Some(current) = current else {
+                return DirectMfaTargetResolution::Absent;
+            };
+            ExecutionModuleOwner::callable(current)
+        }
     } else if running_owner.module().module_name() == target_module.atom() {
         running_owner.shared_execution_handle()
     } else {
@@ -9059,16 +9060,15 @@ fn acquire_selected_local_fun_generation(
     let Some(server) = code_server else {
         return LocalFunGeneration::Unloaded;
     };
+    if running.is_current_module(metadata.module.atom())
+        && running.module().owns_local_fun(metadata.new_uniq.as_ref())
+    {
+        return LocalFunGeneration::Callable(running.shared_execution_handle());
+    }
     if let Some(owner) = running
         .activated_module()
         .link_directory()
         .with_module_cell(metadata.module.atom(), |cell| {
-            if let Some(lease) = running.callable_lease()
-                && running.module().owns_local_fun(metadata.new_uniq.as_ref())
-                && cell.matches(lease)
-            {
-                return Some(running.shared_execution_handle());
-            }
             let lease = cell.admit()?;
             lease
                 .module()
@@ -9112,15 +9112,13 @@ fn acquire_external_fun_generation(
     running: &ExecutionModuleOwner,
 ) -> Option<ExecutionModuleOwner> {
     let server = code_server?;
+    if running.is_current_module(module.atom()) {
+        return Some(running.shared_execution_handle());
+    }
     if let Some(owner) = running
         .activated_module()
         .link_directory()
         .with_module_cell(module.atom(), |cell| {
-            if let Some(lease) = running.callable_lease()
-                && cell.matches(lease)
-            {
-                return Some(running.shared_execution_handle());
-            }
             cell.admit().map(ExecutionModuleOwner::callable)
         })
         .flatten()

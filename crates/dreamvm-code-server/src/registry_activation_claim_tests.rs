@@ -2023,6 +2023,7 @@ fn export_links_follow_current_without_unrelated_load_invalidation() {
             .live_leases,
         1
     );
+    assert!(first.module().module_link().matches(&first));
     drop(first);
     assert_eq!(
         harness
@@ -2044,6 +2045,10 @@ fn export_links_follow_current_without_unrelated_load_invalidation() {
     );
     assert!(link.admit().is_none(), "current does not export first/0");
     assert!(link.entry_for_current(&first).is_none());
+    assert!(
+        !first.module().module_link().matches(&first),
+        "a retained old owner cannot reuse the current self link"
+    );
     drop(first);
     let PrepareCallablePurge::Prepared(token) = prepare_fixture_purge(&mut harness.server, &target)
     else {
@@ -2065,7 +2070,9 @@ fn export_links_follow_current_without_unrelated_load_invalidation() {
         .with_module_cell(&target, |cell| cell.admit())
         .flatten()
         .unwrap();
+    assert!(current.module().module_link().matches(&current));
     drop(harness.server);
+    assert!(!current.module().module_link().matches(&current));
     assert!(
         current.observe().is_alive(),
         "active owner survives registry retirement"
