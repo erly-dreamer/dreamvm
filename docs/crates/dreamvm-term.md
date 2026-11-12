@@ -199,7 +199,9 @@ word, typed record, output and fallible reservation before publishing the tail.
 Existing roots and publication identity remain unchanged. A capacity or shape
 miss retains the original prepared source for complete-root moving
 installation. Moving builds, imports and collections validate and rewrite all
-required roots before swapping owners. No independently reusable root map or
+required roots before swapping owners. A moving scalar result retains its
+complete rewrite receipt in the commit until the process consumer publishes
+those roots. Auxiliary unchanged-root storage cannot replace that receipt. No independently reusable root map or
 unpublished staging coordinate becomes a current resident root.
 
 Completed root outputs retain an inline singleton through the same cohort

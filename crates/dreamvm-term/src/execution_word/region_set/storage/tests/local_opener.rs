@@ -681,3 +681,85 @@ fn borrowed_local_pid_encoding_requires_exact_owner_vm_without_stock() {
     assert_eq!(owner.core.as_ref().unwrap().cold.len(), 0);
     owner.close();
 }
+
+#[test]
+fn moving_scalar_leaf_preserves_existing_root_rewrite_receipt() {
+    let domain = Domain::new();
+    for reference_len in 0..=5 {
+        let mut young = FreshDirectInput::empty();
+        let tuple_index = append_direct_object(
+            &mut young,
+            vec![
+                ObjectStorageWord::header(ObjectKind::Tuple, 2).unwrap(),
+                ObjectStorageWord::execution(ExecutionWord::small(17).unwrap()),
+                ObjectStorageWord::execution(ExecutionWord::nil()),
+            ],
+        );
+        young.capacity = young.words.len();
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap();
+        let original = owner
+            .direct_execution_word_for_test(DirectSpace::Young, tuple_index, DirectKind::Boxed)
+            .unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = if reference_len == 0 {
+                builder.float(1.25)?
+            } else {
+                builder.reference(
+                    domain
+                        .vm
+                        .mint_ref_words(&[29, 0, 0, 0, 0][..reference_len])
+                        .unwrap(),
+                )?
+            };
+            builder.select_result(value)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let commit = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([original]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        let rewritten = commit
+            .rewritten_existing_roots
+            .as_ref()
+            .expect("a moving scalar leaf must publish the complete root rewrite receipt");
+        assert_eq!(rewritten.len(), 1);
+        assert_ne!(rewritten[0], original);
+        assert_eq!(
+            owner
+                .with_owner_term_ref(rewritten[0], |term| term.tuple_arity())
+                .unwrap()
+                .unwrap(),
+            Some(2)
+        );
+        assert_eq!(
+            owner
+                .with_owner_term_ref(rewritten[0], |term| term
+                    .with_tuple_element(0, |value| value.as_small()))
+                .unwrap()
+                .unwrap(),
+            Some(Some(17))
+        );
+        owner
+            .with_owner_term_ref(commit.exported_root, |_| ())
+            .unwrap();
+        owner.close();
+    }
+}

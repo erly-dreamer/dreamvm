@@ -609,7 +609,7 @@ impl RegionSetOwner {
                 unreachable!("the explicit graph builder retains its recipe")
             };
             graph.message_purpose = purpose;
-            let mut commit = self.install_prepared_graph_term_build_inner(
+            let commit = self.install_prepared_graph_term_build_inner(
                 lease,
                 existing_roots,
                 base,
@@ -619,11 +619,13 @@ impl RegionSetOwner {
                 first_tuple_child,
                 flat_merge,
             )?;
-            let roots = commit
-                .rewritten_existing_roots
-                .take()
-                .expect("a direct-leaf fallback follows a capacity miss or a moving message build");
-            return Ok((commit, roots));
+            assert!(
+                commit.rewritten_existing_roots.is_some(),
+                "a direct-leaf fallback follows a capacity miss or a moving message build"
+            );
+            // The ordinary installer publishes from this receipt; imported
+            // builds also prefer it over the nonmoving auxiliary roots.
+            return Ok((commit, Box::new([])));
         }
         let magic_credit = match &node {
             TermBuildNode::MagicRef {
