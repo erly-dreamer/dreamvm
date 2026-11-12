@@ -95,6 +95,8 @@ use map_allocation::{
     prepare_direct_hamt_route,
 };
 mod lexical_semantic;
+mod local_ref;
+use local_ref::LocalRefPayload;
 mod literal_area_object;
 use literal_area_object::LiteralAreaObjectView;
 mod literal_area_scan;
@@ -1437,6 +1439,7 @@ enum B5FamilyAdmission {
     DirectCons,
     DirectTuple,
     DirectFloat,
+    DirectRef,
     DirectFlatMap,
     DirectHamt,
     DirectBinaryWindow,
@@ -1451,7 +1454,7 @@ const fn b5_family_admission(family: TermFamily) -> B5FamilyAdmission {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentBigInt)
         }
         TermFamily::Float => B5FamilyAdmission::DirectFloat,
-        TermFamily::Ref => B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentRef),
+        TermFamily::Ref => B5FamilyAdmission::DirectRef,
         TermFamily::MagicRef => {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentMagicRef)
         }
@@ -8909,6 +8912,10 @@ enum RelocationWordLocation {
     reason = "payload is shown through Debug diagnostics and never read by code"
 )]
 enum B5RelocationRejection {
+    InvalidDirectRef {
+        space: DirectSpace,
+        index: usize,
+    },
     InvalidDirectFloat {
         space: DirectSpace,
         index: usize,
@@ -9052,6 +9059,7 @@ fn map_root_storage_rejection(rejection: B5RelocationRejection) -> RegionRootVal
         | B5RelocationRejection::CapacityShrink { .. }
         | B5RelocationRejection::NoCapacityGrowth
         | B5RelocationRejection::InvalidDirectFloat { .. }
+        | B5RelocationRejection::InvalidDirectRef { .. }
         | B5RelocationRejection::TraversalAllocationFailure
         | B5RelocationRejection::TraversalBoundExceeded
         | B5RelocationRejection::BinaryVHeapAccountingOverflow { .. }
@@ -15339,6 +15347,10 @@ fn initialize_relocated_direct_space(
                         source.direct_float_bits(space, index, header)?;
                         None
                     }
+                    B5FamilyAdmission::DirectRef => {
+                        source.direct_ref_payload(space, index, header)?;
+                        None
+                    }
                     B5FamilyAdmission::DirectTuple | B5FamilyAdmission::DirectFlatMap => None,
                     B5FamilyAdmission::DirectHamt => {
                         return Err(B5RelocationRejection::CandidateReachabilityMismatch);
@@ -15379,7 +15391,7 @@ fn initialize_relocated_direct_space(
                         });
                     }
                     if binary_window.is_some()
-                        || family == TermFamily::Float
+                        || matches!(family, TermFamily::Float | TermFamily::Ref)
                         || (family == TermFamily::FlatMap && field_index == index + 1)
                     {
                         // Binary metadata and inline payload are typed raw
@@ -15651,6 +15663,10 @@ fn initialize_collected_direct_space(
                         source.direct_float_bits(space, source_index, header)?;
                         None
                     }
+                    B5FamilyAdmission::DirectRef => {
+                        source.direct_ref_payload(space, source_index, header)?;
+                        None
+                    }
                     B5FamilyAdmission::DirectTuple | B5FamilyAdmission::DirectFlatMap => None,
                     B5FamilyAdmission::DirectHamt => {
                         return Err(B5RelocationRejection::CandidateReachabilityMismatch);
@@ -15700,7 +15716,7 @@ fn initialize_collected_direct_space(
                                 )?
                             }
                         }
-                    } else if family == TermFamily::Float
+                    } else if matches!(family, TermFamily::Float | TermFamily::Ref)
                         || (family == TermFamily::FlatMap && field_index == source_index + 1)
                     {
                         source.word(space, field_index)?
@@ -21701,6 +21717,9 @@ fn extend_b5_reachability(
                         match b5_family_admission(family) {
                             B5FamilyAdmission::DirectFloat => {
                                 source.direct_float_bits(space, index, header)?;
+                            }
+                            B5FamilyAdmission::DirectRef => {
+                                source.direct_ref_payload(space, index, header)?;
                             }
                             B5FamilyAdmission::DirectTuple => {
                                 let end = usize::try_from(

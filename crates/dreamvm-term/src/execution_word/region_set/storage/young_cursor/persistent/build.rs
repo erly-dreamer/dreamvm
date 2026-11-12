@@ -115,6 +115,9 @@ impl YoungBuildEvent<'_> {
                     0,
                 ),
                 YoungBuildIdentity::Port(value) => (0, 1, value.beam_heap_words() as usize, 0),
+                YoungBuildIdentity::Reference(value) if value.is_internal() => {
+                    (if value.ids().len() > 3 { 4 } else { 3 }, 0, 0, 0)
+                }
                 YoungBuildIdentity::Reference(value) => (0, 1, value.beam_heap_words() as usize, 0),
             },
             Self::Float(_) => (FLOAT_HEAP_WORDS, 0, 0, 0),
@@ -316,23 +319,7 @@ impl YoungCursor<'_> {
                             .map(CopyStep::Value);
                     }
                     YoungBuildIdentity::Reference(identity) => {
-                        if identity
-                            .internal_domain()
-                            .is_some_and(|vm| !self.core().marker.belongs_to_vm(vm))
-                        {
-                            return Err(RegionSetTermBuildRejection::RefIdentity.into());
-                        }
-                        let vm = self
-                            .core()
-                            .marker
-                            .current_encode_identity_domain()
-                            .map_err(RegionSetTermBuildRejection::TermDomain)?;
-                        let identity = identity
-                            .retained_in(&vm)
-                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                        return self
-                            .alloc_cold_record(ColdRecord::Ref(ResidentRefDescriptor { identity }))
-                            .map(CopyStep::Value);
+                        return self.alloc_reference(identity).map(CopyStep::Value);
                     }
                 },
                 YoungBuildEvent::Float(value) => {

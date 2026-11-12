@@ -345,6 +345,16 @@ fn visit_internal_refs_in_source(
                         _ => return Err(malformed()),
                     };
                     match header.kind() {
+                        ObjectKind::Ref => {
+                            let payload = source
+                                .direct_ref_payload(space, start, header)
+                                .map_err(|_| malformed())?;
+                            let mut words = [0; 3];
+                            let ids = payload.ids();
+                            let len = ids.len().min(3);
+                            words[..len].copy_from_slice(&ids[..len]);
+                            visit(words);
+                        }
                         ObjectKind::Float => {
                             source
                                 .direct_float_bits(space, start, header)
@@ -1848,6 +1858,12 @@ impl<'owner> RegionSetTermRef<'owner> {
                 } else {
                     let header = LiveRegionSemanticSource::direct_header(source, space, start)?;
                     match header.kind() {
+                        ObjectKind::Ref => {
+                            source
+                                .direct_ref_payload(space, start, header)
+                                .map_err(|_| invalid())?;
+                            LexicalTermClass::Reference
+                        }
                         ObjectKind::Float => {
                             source
                                 .direct_float_bits(space, start, header)
@@ -6683,6 +6699,28 @@ impl<'owner> RegionSetTermRef<'owner> {
         &self,
         read: impl for<'identity> FnOnce(&'identity Ref) -> R,
     ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        if let DecodedExecutionWord::Direct(reference) = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            && reference.kind() == DirectKind::Boxed
+        {
+            return self.with_published_source(|source| {
+                let (space, start, _) = source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let header = LiveRegionSemanticSource::direct_header(source, space, start)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                if header.kind() != ObjectKind::Ref {
+                    return Ok(None);
+                }
+                let payload = source
+                    .direct_ref_payload(space, start, header)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let identity = Ref::from_internal(source.core.vm.clone(), payload.ids());
+                Ok(Some(read(&identity)))
+            });
+        }
         let mut read = Some(read);
         if let Some(result) = self.with_literal_area_object(|view| {
             if view.shape() != FragmentObjectShape::Ref {

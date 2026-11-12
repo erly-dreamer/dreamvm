@@ -196,6 +196,37 @@ impl<'seg> YoungCursor<'seg> {
         self.alloc_cold_record(ColdRecord::ExternalPid(ResidentPidDescriptor { identity }))
     }
 
+    fn alloc_reference(&mut self, identity: &Ref) -> Result<ExecutionWord, YoungAllocError> {
+        if let Some(payload) = LocalRefPayload::for_owner(identity, &self.core().vm)? {
+            return self.alloc_local_ref(payload);
+        }
+        let identity = identity
+            .retained_in(&self.core().vm)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        self.alloc_cold_record(ColdRecord::Ref(ResidentRefDescriptor { identity }))
+    }
+
+    fn alloc_local_ref(
+        &mut self,
+        payload: LocalRefPayload,
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        let physical_words = payload.physical_words();
+        let header = ObjectStorageWord::header(ObjectKind::Ref, (physical_words - 1) as u64)
+            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        let (start, word) = self.reserve(physical_words, DirectStartShape::Boxed)?;
+        self.core_mut().young.words[start] = header;
+        for (offset, raw) in payload.packed_words()[..physical_words - 1]
+            .iter()
+            .copied()
+            .enumerate()
+        {
+            self.core_mut().young.words[start + 1 + offset] = ObjectStorageWord::from_raw(raw);
+        }
+        self.account(payload.semantic_words())?;
+        self.incomplete -= 1;
+        Ok(word)
+    }
+
     #[inline]
     fn qualify(&self, words: &[ExecutionWord]) -> Result<(), YoungAllocError> {
         for (index, word) in words.iter().enumerate() {

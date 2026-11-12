@@ -2160,6 +2160,10 @@ impl RegionSetOwner {
                             source.direct_float_bits(space, source_index, header)?;
                             None
                         }
+                        B5FamilyAdmission::DirectRef => {
+                            source.direct_ref_payload(space, source_index, header)?;
+                            None
+                        }
                         B5FamilyAdmission::DirectTuple
                         | B5FamilyAdmission::DirectFlatMap
                         | B5FamilyAdmission::DirectHamt => None,
@@ -2218,7 +2222,7 @@ impl RegionSetOwner {
                                     )?
                                 }
                             }
-                        } else if family == TermFamily::Float
+                        } else if matches!(family, TermFamily::Float | TermFamily::Ref)
                             || (family == TermFamily::FlatMap && field_index == source_index + 1)
                         {
                             source.word(space, field_index)?
@@ -4626,6 +4630,13 @@ fn direct_object_heap_words_with_purpose(
             _ => return Err(B5RelocationRejection::CandidateReachabilityMismatch),
         };
         let kind = header.kind();
+        if kind == ObjectKind::Ref {
+            let payload = source.direct_ref_payload(space, index, header)?;
+            if end != index + payload.physical_words() {
+                return Err(B5RelocationRejection::InvalidDirectRef { space, index });
+            }
+            return Ok(payload.semantic_words());
+        }
         if kind == ObjectKind::Float {
             source.direct_float_bits(space, index, header)?;
             if end != index + 2 {

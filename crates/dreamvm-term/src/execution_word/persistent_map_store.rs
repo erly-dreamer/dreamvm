@@ -1760,6 +1760,17 @@ impl<'source> SemanticCanonicalIdentity<'source> {
         }
     }
 
+    pub(super) fn local_reference(
+        vm: &'source crate::VmIdentityDomain,
+        ids: &[u32],
+    ) -> Result<Self, PersistentMapRejection> {
+        Ok(Self {
+            value: SemanticLocalIdentity::reference(ids)?,
+            node: SemanticIdentityNode::Local(vm),
+            internal: true,
+        })
+    }
+
     pub(super) fn local_pid(vm: &'source crate::VmIdentityDomain, id: u32, serial: u32) -> Self {
         Self {
             value: SemanticLocalIdentity::Pid { id, serial },

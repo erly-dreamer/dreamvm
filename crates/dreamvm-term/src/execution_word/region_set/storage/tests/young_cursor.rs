@@ -1439,3 +1439,71 @@ fn young_cursor_direct_float_payload_is_a_raw_leaf_through_copy_and_gc() {
         }
     }
 }
+
+#[test]
+fn young_cursor_local_ref_raw_payload_preserves_exact_length_through_gc() {
+    let domain = Domain::new();
+    for ids in [
+        vec![8],
+        vec![8, 0],
+        vec![8, 0, 0],
+        vec![8, 0, 0, u32::MAX],
+        vec![8, 0, 0, u32::MAX, u32::MAX],
+        vec![8, 1 << 17, 0],
+    ] {
+        let identity = if ids[1..].first().is_some_and(|word| *word == 1 << 17) {
+            // An ordinary shell after failed magic recovery has no payload.
+            Ref::from_internal(domain.vm.clone(), &ids)
+        } else {
+            domain.vm.mint_ref_words(&ids).unwrap()
+        };
+        let mut owner = copy_destination(&domain, 32, 0);
+        let root = {
+            let mut state = RegionSetSegmentState::default();
+            let mut segment = owner.open_segment(&mut state);
+            let event_identity = YoungBuildIdentity::Reference(identity.clone());
+            let mut events = CursorBuildEvents(vec![YoungBuildEvent::Identity(&event_identity)].into_iter());
+            build_young(&mut segment, |cursor| cursor.build_from_source(&mut events))
+                .unwrap()
+                .unwrap()
+        };
+        let semantic_words = identity.beam_heap_words() as usize;
+        assert_eq!(
+            owner.generation_word_lens().0,
+            if ids.len() > 3 { 4 } else { 3 }
+        );
+        assert_eq!(owner.heap_word_observation().young_words, semantic_words);
+        assert_eq!(owner.core.as_ref().unwrap().cold.len(), 0);
+        let mut roots = [root];
+        for kind in [
+            RegionSetCollectionKind::Minor,
+            RegionSetCollectionKind::Full,
+        ] {
+            owner
+                .with_owner_term_ref(roots[0], |term| {
+                    assert_eq!(term.class().unwrap(), LexicalTermClass::Reference);
+                    term.with_ordinary_ref(|reference| {
+                        assert_eq!(reference.ids(), ids.as_slice());
+                        assert_eq!(reference, &identity);
+                    })
+                    .unwrap()
+                    .unwrap();
+                    assert!(term.exact_equal(&term).unwrap());
+                })
+                .unwrap();
+            assert_heap_stock_matches_census(&owner);
+            owner
+                .compact_stopped_roots(&domain.lease, kind, &mut roots)
+                .unwrap();
+        }
+        owner
+            .with_owner_term_ref(roots[0], |term| {
+                term.with_ordinary_ref(|reference| assert_eq!(reference.ids(), ids.as_slice()))
+                    .unwrap()
+                    .unwrap();
+            })
+            .unwrap();
+        assert_heap_stock_matches_census(&owner);
+        owner.close();
+    }
+}

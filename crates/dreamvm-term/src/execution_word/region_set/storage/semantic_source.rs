@@ -849,6 +849,20 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
                     DirectKind::Boxed => {
                         let header = Self::direct_header(&self.source, space, start)?;
                         match header.kind() {
+                            ObjectKind::Ref => {
+                                let payload = self
+                                    .source
+                                    .direct_ref_payload(space, start, header)
+                                    .map_err(|_| {
+                                        PersistentMapRejection::InvalidFragmentProjection
+                                    })?;
+                                Ok(SemanticValue::Scalar(SemanticScalar::CanonicalIdentity(
+                                    SemanticCanonicalIdentity::local_reference(
+                                        &self.source.core.vm,
+                                        payload.ids(),
+                                    )?,
+                                )))
+                            }
                             ObjectKind::Float => {
                                 let bits = self
                                     .source
