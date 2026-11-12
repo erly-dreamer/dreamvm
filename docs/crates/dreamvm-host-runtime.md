@@ -303,9 +303,10 @@ through the ordinary `TypedCallReply` action.
 `Node::send_owned` and `ProcessHandle::send_owned`, plus their blocking twins,
 consume an existing `OwnedTerm` directly into this ingress. Both paths resolve
 the same destinations and call the substrate's one iterative destination
-transfer. A generic send still encodes and detaches exactly once; the owned
-path avoids converting a detached term back into a raw term and traversing it
-again. A successful send confirms ingress acceptance; destination construction
+transfer. The owned path moves its original immutable source through admission
+without preparing another encoding recipe or temporary build. Compound source
+VM qualification still precedes resolution and enqueue; receiving import keeps
+its ordinary provenance checks. A successful send confirms ingress acceptance; destination construction
 and delivery occur in the owning scheduler. A terminal VM reports `VmStopped`,
 and a process handle from another VM reports `SendError::Destination`.
 

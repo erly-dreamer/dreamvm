@@ -675,29 +675,50 @@ impl dreamvm_error::ResumeRecipe for SelectedFiberExitResumeRecipe {
             mut source,
             identity_domain,
         } = *self;
-        match source.prepare_in(&identity_domain) {
+        let (owned, plan, mut incident) = match source.prepare_in(&identity_domain) {
             SelectedHostSendPreparation::Ready {
                 owned,
                 plan,
                 retirement_incident,
-            } => {
-                let mut incident = retirement_incident;
-                if let Some(payload) = source.retire_with_incident() {
-                    contain_selected_fiber_terminal_incident(payload);
-                    incident = true;
-                }
-                let settled =
-                    context.raise_owned_terms_build(dreamvm_error::Class::Exit, owned, plan);
-                match settled {
-                    Ok(disposition) if !incident => Ok(disposition),
-                    Ok(_) => Err(dreamvm_error::ResumeFailure::new(
-                        dreamvm_error::ResumeFailureKind::Panicked,
-                        true,
-                    )),
-                    Err(failure) => Err(dreamvm_error::ResumeFailure::new(
-                        failure.kind(),
-                        incident || failure.retirement_incident(),
-                    )),
+            } => (owned, plan, retirement_incident),
+            SelectedHostSendPreparation::Owned { message } => {
+                // This exception consumer needs one owned input role. Sends
+                // themselves forward the existing owner without this adapter.
+                let mut message = Some(message);
+                let prepared = (|| -> Result<_, ()> {
+                    let mut owned = Vec::new();
+                    owned.try_reserve_exact(1).map_err(|_| ())?;
+                    let plan = dreamvm_term::PreparedTermBuildPlan::build(1, |builder, roots| {
+                        let value =
+                            builder.existing(roots.first().expect("one owned exception role"))?;
+                        builder.select_result(value)
+                    })
+                    .map_err(|_| ())?;
+                    owned.push(
+                        message
+                            .take()
+                            .expect("successful planning consumes its owner"),
+                    );
+                    Ok((owned, plan))
+                })();
+                match prepared {
+                    Ok((owned, plan)) => (owned, plan, false),
+                    Err(()) => {
+                        let owner = SelectedHostSendSource::from_owned(
+                            message.take().expect("planning refusal retains its owner"),
+                        );
+                        let mut incident = false;
+                        for source in [source, owner] {
+                            if let Some(payload) = source.retire_with_incident() {
+                                contain_selected_fiber_terminal_incident(payload);
+                                incident = true;
+                            }
+                        }
+                        return Err(dreamvm_error::ResumeFailure::new(
+                            dreamvm_error::ResumeFailureKind::Build,
+                            incident,
+                        ));
+                    }
                 }
             }
             SelectedHostSendPreparation::Retry => {
@@ -705,10 +726,10 @@ impl dreamvm_error::ResumeRecipe for SelectedFiberExitResumeRecipe {
                     contain_selected_fiber_terminal_incident(payload);
                     true
                 });
-                Err(dreamvm_error::ResumeFailure::new(
+                return Err(dreamvm_error::ResumeFailure::new(
                     dreamvm_error::ResumeFailureKind::Build,
                     incident,
-                ))
+                ));
             }
             SelectedHostSendPreparation::Fatal { incident } => {
                 let mut retirement_incident = incident.is_some();
@@ -719,11 +740,27 @@ impl dreamvm_error::ResumeRecipe for SelectedFiberExitResumeRecipe {
                     contain_selected_fiber_terminal_incident(payload);
                     retirement_incident = true;
                 }
-                Err(dreamvm_error::ResumeFailure::new(
+                return Err(dreamvm_error::ResumeFailure::new(
                     dreamvm_error::ResumeFailureKind::Build,
                     retirement_incident,
-                ))
+                ));
             }
+        };
+        if let Some(payload) = source.retire_with_incident() {
+            contain_selected_fiber_terminal_incident(payload);
+            incident = true;
+        }
+        let settled = context.raise_owned_terms_build(dreamvm_error::Class::Exit, owned, plan);
+        match settled {
+            Ok(disposition) if !incident => Ok(disposition),
+            Ok(_) => Err(dreamvm_error::ResumeFailure::new(
+                dreamvm_error::ResumeFailureKind::Panicked,
+                true,
+            )),
+            Err(failure) => Err(dreamvm_error::ResumeFailure::new(
+                failure.kind(),
+                incident || failure.retirement_incident(),
+            )),
         }
     }
 }

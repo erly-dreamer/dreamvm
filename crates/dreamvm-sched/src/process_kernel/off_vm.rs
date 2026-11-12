@@ -665,6 +665,22 @@ impl ProcessKernel {
             pending.state = match pending.state {
                 PendingSelectedOffVmSendState::Semantic(mut source) => {
                     match source.prepare_in(self.state().identity_domain()) {
+                        dreamvm_node_substrate::SelectedHostSendPreparation::Owned { message } => {
+                            if let Some(incident) = source.retire_with_incident() {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            if matches!(
+                                &pending.purpose,
+                                PendingSelectedHostPublicationPurpose::NativeTimer {
+                                    kind: dreamvm_timer::DeliveryKind::Wrapped,
+                                    ..
+                                }
+                            ) {
+                                PendingSelectedOffVmSendState::NativeTimerWrap(message)
+                            } else {
+                                PendingSelectedOffVmSendState::Owned(message)
+                            }
+                        }
                         dreamvm_node_substrate::SelectedHostSendPreparation::Ready {
                             owned,
                             plan,

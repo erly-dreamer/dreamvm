@@ -442,8 +442,8 @@ const SELECTED_HOST_SEND_MAX_SCALAR_BYTES: usize = 32 * 1024 * 1024;
 
 /// Send-safe semantic source for one resident native-host message.
 ///
-/// The source retains a thread-safe typed encoder or a caller-sealed inert
-/// recipe, including its exact owned-term roles. It crosses the HostOp channel
+/// The source retains an immutable owner, thread-safe typed encoder or a
+/// caller-sealed inert recipe, including its exact owned-term roles. It crosses the HostOp channel
 /// without a resident word, heap borrow, or thread-bound
 /// [`PreparedTermBuildPlan`]. The scheduler prepares or restores that plan only
 /// after retaining the exact sender generation and destination authority.
@@ -456,6 +456,7 @@ pub struct SelectedHostSendSource {
 }
 
 enum SelectedHostSendSourceKind {
+    Owned(Option<OwnedTerm>),
     Recipe(Option<Box<[dreamvm_nif::EncodeRecipeTransfer; 1]>>),
     Etf(dreamvm_etf::SelectedEtfTermBuildRecipe),
     Typed(SelectedNodeSource),
@@ -698,6 +699,17 @@ impl core::fmt::Debug for SelectedHostedExitSource {
 }
 
 impl SelectedHostSendSource {
+    /// Move an existing immutable owner into the selected send lane.
+    ///
+    /// Preparation forwards the same owner without encoding or forming a
+    /// build plan. The receiving owner still qualifies its import.
+    #[doc(hidden)]
+    pub fn from_owned(message: OwnedTerm) -> Self {
+        Self {
+            source: SelectedHostSendSourceKind::Owned(Some(message)),
+        }
+    }
+
     /// Retain the original caller-sealed recipe until owner send preflight.
     ///
     /// The singleton holder is admitted before request publication, so this
@@ -755,8 +767,8 @@ impl SelectedHostSendSource {
         }
     }
 
-    /// Prepare one scheduler-local lexical plan without consuming the source
-    /// on recoverable allocation pressure.
+    /// Forward an immutable owner or prepare one scheduler-local lexical plan.
+    /// Recoverable allocation pressure preserves an unprepared source.
     #[doc(hidden)]
     pub fn prepare(&mut self) -> SelectedHostSendPreparation {
         self.prepare_in_optional_domain(None)
@@ -776,6 +788,11 @@ impl SelectedHostSendSource {
         identity_domain: Option<&VmIdentityDomain>,
     ) -> SelectedHostSendPreparation {
         match &mut self.source {
+            SelectedHostSendSourceKind::Owned(message) => SelectedHostSendPreparation::Owned {
+                message: message
+                    .take()
+                    .expect("one immutable send owner is prepared once"),
+            },
             SelectedHostSendSourceKind::Recipe(source) => {
                 let [source] = *source.take().expect("one original recipe is prepared once");
                 let (owned, plan) = source.restore().into_parts();
@@ -876,6 +893,9 @@ impl SelectedHostSendSource {
     #[doc(hidden)]
     pub fn retire_with_incident(self) -> Option<dreamvm_messaging::SelectedNodeReplyPanic> {
         match self.source {
+            SelectedHostSendSourceKind::Owned(message) => {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(message))).err()
+            }
             SelectedHostSendSourceKind::Recipe(source) => {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))).err()
             }
@@ -909,6 +929,11 @@ impl core::fmt::Debug for SelectedHostSendSource {
     reason = "host send preparation transfers its retained plan without another allocation"
 )]
 pub enum SelectedHostSendPreparation {
+    /// An existing immutable owner needs only destination admission.
+    Owned {
+        /// The original complete source, moved without re-encoding.
+        message: OwnedTerm,
+    },
     /// The complete destination-local build plan is ready.
     Ready {
         /// Canonical roles retained until resident construction completes.
@@ -4053,6 +4078,20 @@ mod tests {
         let result = sender.send_selected_native_timer_access(subject, timer, false, None);
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn selected_owned_send_forwards_its_owner_without_a_build_plan() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let mut source = super::SelectedHostSendSource::from_owned(
+            dreamvm_term::OwnedTerm::portable_small(42).unwrap(),
+        );
+        let super::SelectedHostSendPreparation::Owned { message } = source.prepare_in(&domain)
+        else {
+            panic!("an existing owned value does not need a build plan");
+        };
+        assert_eq!(message.as_portable_small(), Some(42));
+        assert!(source.retire_with_incident().is_none());
     }
 
     #[test]

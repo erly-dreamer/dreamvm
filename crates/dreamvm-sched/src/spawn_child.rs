@@ -2294,6 +2294,25 @@ impl<'a> ChildAdmission<'a> {
         )
         .map_err(|_| ())?;
         let (owned, plan) = match source.prepare() {
+            SelectedHostSendPreparation::Owned { message } => {
+                if let Some(incident) = source.retire_with_incident() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                if message.can_import_into(
+                    Self::kernel_mut_of(self.scheduler)
+                        .state()
+                        .identity_domain(),
+                ) {
+                    return Ok(message);
+                }
+                if let Some(incident) =
+                    dreamvm_node_substrate::SelectedHostSendSource::from_owned(message)
+                        .retire_with_incident()
+                {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return Err(());
+            }
             SelectedHostSendPreparation::Ready {
                 owned,
                 plan,

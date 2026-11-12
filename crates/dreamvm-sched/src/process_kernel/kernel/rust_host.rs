@@ -1991,6 +1991,9 @@ impl ProcessKernel {
                         }
                     };
                     match source.prepare_in(self.state().identity_domain()) {
+                        dreamvm_node_substrate::SelectedHostSendPreparation::Owned { message } => {
+                            PendingSelectedHostedExitState::Owned(message)
+                        }
                         dreamvm_node_substrate::SelectedHostSendPreparation::Ready {
                             owned,
                             plan,
@@ -2281,6 +2284,14 @@ impl ProcessKernel {
                 }
                 crate::host_attachment::PendingSelectedRustHostSendSource::Host(mut host) => {
                     match host.prepare_in(self.state().identity_domain()) {
+                        dreamvm_node_substrate::SelectedHostSendPreparation::Owned { message } => {
+                            phase_advanced = true;
+                            PendingSelectedRustHostSendState::Owned {
+                                preflight,
+                                source: message,
+                                retirement_incident: false,
+                            }
+                        }
                         dreamvm_node_substrate::SelectedHostSendPreparation::Ready {
                             owned,
                             plan,

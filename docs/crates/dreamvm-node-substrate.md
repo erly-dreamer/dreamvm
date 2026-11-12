@@ -341,9 +341,11 @@ In the ordinary runtime, `HostOp::Eval` carries one
 Rust value; the scheduler creates a destination recipe only after the FIFO
 admits the request.
 The selected `HostOp::OffVmSendSource` carries one
-`SelectedHostSendSource`, which can retain an ordinary typed message, the
-complete scoped tag and value of a detached reply, or an original caller-sealed
-recipe. A sealed recipe uses one cold singleton holder admitted before request
+`SelectedHostSendSource`, which can retain an existing immutable owner, an
+ordinary typed message, the complete scoped tag and value of a detached reply,
+or an original caller-sealed recipe. Owned preparation moves that exact value
+into the existing destination-admission state without encoding or forming a
+build plan; import retains receiving-VM qualification. A sealed recipe uses one cold singleton holder admitted before request
 publication. Moving that holder into the send source and restoring its original
 roles and build plan allocate nothing and never repeat caller encoding.
 These sources remain semantic while bounded ingress owns the FIFO head,

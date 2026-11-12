@@ -2919,7 +2919,7 @@ impl Node {
             .await
     }
 
-    /// Queue an immutable owner as the semantic source's sole owned role.
+    /// Queue an existing immutable owner directly.
     ///
     /// Compound owners must originate in this VM. Portable immediates can
     /// enter any VM. Ownership is checked before destination resolution or
@@ -2939,7 +2939,7 @@ impl Node {
         }
         self.send_source(
             to.into_node_dest(),
-            SelectedHostSendSource::from_typed(message),
+            SelectedHostSendSource::from_owned(message),
         )
         .await
     }
@@ -2986,7 +2986,7 @@ impl Node {
         }
         self.send_source_blocking(
             to.into_node_dest(),
-            SelectedHostSendSource::from_typed(message),
+            SelectedHostSendSource::from_owned(message),
         )
     }
 
