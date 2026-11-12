@@ -291,7 +291,10 @@ original publication receipt qualifying custody conversion. Cancellation moves
 the core into a retirement-only wrapper without allocating. Its work receipt
 counts physical preparation separately from BEAM reductions. Collection
 requalifies the source relation while preserving prepared output; the final
-carrier pin and publication remain atomic.
+carrier pin and publication remain atomic. Immediate internal PID nodes retain
+their exact identity across traversal and prepared-output refresh; literal
+retirement can change their source coordinate without changing the Fragment
+shell.
 Each traversal and literal-copy batch retains its exact resident-root count
 through refresh and publication, while actual collection visits the roots.
 Synchronous term and GC adapters drain this same session, and their callers

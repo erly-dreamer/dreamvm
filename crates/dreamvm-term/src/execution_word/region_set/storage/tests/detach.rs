@@ -4251,3 +4251,117 @@ fn selected_send_observer_accepts_zero_word_local_pid() {
     assert_eq!(selected_scalar_copy_prices(&owner, &domain, root), [0; 2]);
     owner.close();
 }
+
+fn check_local_pid_detach_refresh_after_collection(prepared: bool) {
+    let domain = Domain::new();
+    let pid = domain.vm.mint_pid(7, 2).unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let pid = builder.pid(pid.clone())?;
+        let number = builder.small(17)?;
+        let tuple = builder.tuple(&[pid, number])?;
+        builder.select_result(tuple)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let root = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
+    let mut session = owner
+        .start_owned_root_group_fragment_detach(&domain.lease, vec![root])
+        .unwrap();
+    let mut paused = false;
+    for _ in 0..1000 {
+        let at_phase = if prepared {
+            session.core[0].prepared_output.is_some()
+        } else {
+            session.core[0].traversal.as_ref().is_some_and(|traversal| {
+                traversal.nodes.iter().any(|node| {
+                    matches!(node.coordinate, RegionSetDetachCoordinate::LocalPid { .. })
+                })
+            })
+        };
+        if at_phase {
+            paused = true;
+            break;
+        }
+        assert_eq!(
+            owner
+                .advance_fragment_root_batch_detach(&domain.lease, &mut session)
+                .result
+                .unwrap(),
+            RegionSetFragmentDetachProgress::Pending
+        );
+    }
+    assert!(
+        paused,
+        "the PID must be retained at the requested refresh boundary"
+    );
+    let original = owner.root_scan_identity(&domain.lease).unwrap();
+    let mut roots = Vec::new();
+    session.visit_roots_mut(|root| roots.push(*root));
+    owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+        .unwrap();
+    assert!(!original.same_publication(&owner.root_scan_identity(&domain.lease).unwrap()));
+    let mut rewritten = roots.into_iter();
+    session.visit_roots_mut(|root| *root = rewritten.next().unwrap());
+    assert!(rewritten.next().is_none());
+    finish_fragment_detach_session_for_test(&owner, &domain.lease, &mut session);
+    let mut publication = owner
+        .prepare_fragment_root_batch_detach_publication(&domain.lease, session)
+        .unwrap();
+    let owned = publication.take_owned_roots().unwrap().collect::<Vec<_>>();
+    owner
+        .pin_fragment_root_batch_detach_publication(&domain.lease, &publication)
+        .result
+        .unwrap();
+    drop(publication);
+    owner.close();
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        owned,
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+    )
+    .unwrap();
+    let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let root = receiver
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_roots[0];
+    let pid_word = receiver
+        .with_owner_term_ref(root, |tuple| tuple.tuple_element_word(0))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        pid_word.decode().unwrap(),
+        DecodedExecutionWord::LocalPid { id: 7, serial: 2 }
+    );
+    assert_resident_pid(&receiver, pid_word, &pid);
+    receiver.close();
+}
+
+#[test]
+fn local_pid_detach_traversal_refresh_after_collection() {
+    check_local_pid_detach_refresh_after_collection(false);
+}
+
+#[test]
+fn local_pid_detach_prepared_refresh_after_collection() {
+    check_local_pid_detach_refresh_after_collection(true);
+}

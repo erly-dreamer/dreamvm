@@ -978,6 +978,26 @@ pub(super) fn refresh_detach_node_after_collection(
             .decode()
             .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))?
         {
+            DecodedExecutionWord::LocalPid { id, serial } => {
+                if node.shape != FragmentObjectShape::Pid
+                    || node.fragment_span != 3
+                    || node.field_count != 0
+                    || node.manifest.is_some()
+                    || node.binary.is_some()
+                    || matches!(
+                        node.coordinate,
+                        RegionSetDetachCoordinate::LocalPid {
+                            id: previous_id,
+                            serial: previous_serial,
+                        } if previous_id != id || previous_serial != serial || node.source_span != 0
+                    )
+                {
+                    return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                }
+                // Retiring a literal PID can replace its Area coordinate with
+                // the owner's immediate without changing the Fragment shell.
+                node.source_span = 0;
+            }
             DecodedExecutionWord::Direct(reference) => {
                 let (space, index, _) = source
                     .direct_coordinate(reference, location)
