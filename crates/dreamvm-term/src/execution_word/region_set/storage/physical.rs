@@ -394,7 +394,7 @@ impl DirectBuffer {
     }
 
     /// Fill packed metadata without touching either neighboring nibble.
-    #[inline]
+    #[inline(always)]
     pub(super) fn fill_starts(
         &mut self,
         start: usize,
@@ -413,9 +413,28 @@ impl DirectBuffer {
             first += 1;
         }
         let bits = metadata.bits();
+        let packed = bits | (bits << START_BITS);
         let middle = &mut self.starts[first / STARTS_PER_BYTE..end / STARTS_PER_BYTE];
-        if !middle.is_empty() {
-            middle.fill(bits | (bits << START_BITS));
+        // Small objects need only a few stores, without a dynamic fill call.
+        match middle {
+            [] => {}
+            [a] => *a = packed,
+            [a, b] => {
+                *a = packed;
+                *b = packed;
+            }
+            [a, b, c] => {
+                *a = packed;
+                *b = packed;
+                *c = packed;
+            }
+            [a, b, c, d] => {
+                *a = packed;
+                *b = packed;
+                *c = packed;
+                *d = packed;
+            }
+            rest => rest.fill(packed),
         }
         if !end.is_multiple_of(STARTS_PER_BYTE) {
             self.set_start(end - 1, metadata)?;
