@@ -186,6 +186,17 @@ fn traverse(
                                 }
                                 let family = object_family(header.kind());
                                 match b5_family_admission(family) {
+                                    B5FamilyAdmission::DirectRef => {
+                                        let payload = source.direct_ref_payload(space, index, header)
+                                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                                        if count_words {
+                                            *total_words = total_words
+                                                .checked_add(payload.semantic_words() as u64)
+                                                .ok_or(
+                                                    RegionSetTermProjectionRejection::Allocation,
+                                                )?;
+                                        }
+                                    }
                                     B5FamilyAdmission::DirectFloat => {
                                         source.direct_float_bits(space, index, header)
                                             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;

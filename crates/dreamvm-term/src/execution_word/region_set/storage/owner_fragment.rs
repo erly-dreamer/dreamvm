@@ -3863,6 +3863,7 @@ impl RegionSetOwner {
                         | TermBuildNode::FlatMap { .. }
                         | TermBuildNode::Pid { .. }
                         | TermBuildNode::Float { .. }
+                        | TermBuildNode::Ref { .. }
                         | TermBuildNode::Resource { .. }
                 )
             })
@@ -4238,9 +4239,10 @@ impl RegionSetOwner {
             MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } => {
                 for node in &plan.nodes {
                     match node {
-                        TermBuildNode::Ref { .. } => {
+                        TermBuildNode::Ref { identity } if !identity.is_internal() => {
                             record_kinds.push(DescriptorRecordKind::ResidentRef);
                         }
+                        TermBuildNode::Ref { .. } => {}
                         TermBuildNode::MagicRef { descriptor } => {
                             if descriptor.is_none() {
                                 return Err(FragmentHeapCopyRejection::Destination);

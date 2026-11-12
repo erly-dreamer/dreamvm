@@ -3171,8 +3171,12 @@ impl<'build> GraphTermBuilder<'build> {
                     &mut cold_descriptors,
                     &mut young_binary_words,
                 )?),
-                TermBuildNode::Ref { .. }
-                | TermBuildNode::Port { .. }
+                TermBuildNode::Ref { .. } => placements.push(node.selected_seal_placement(
+                    &mut direct_words,
+                    &mut cold_descriptors,
+                    &mut young_binary_words,
+                )?),
+                TermBuildNode::Port { .. }
                 | TermBuildNode::Resource { .. }
                 | TermBuildNode::Pid { .. }
                 | TermBuildNode::Fun { .. } => {
@@ -3320,6 +3324,10 @@ impl<'build> GraphTermBuilder<'build> {
                         .len()
                         .checked_add(1)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?,
+                ),
+                TermBuildNode::Ref { identity } if identity.is_internal() => (
+                    DirectStartShape::Boxed,
+                    if identity.ids().len() > 3 { 4 } else { 3 },
                 ),
                 TermBuildNode::Ref { .. }
                 | TermBuildNode::MagicRef { .. }

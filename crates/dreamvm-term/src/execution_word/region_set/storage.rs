@@ -13086,9 +13086,10 @@ impl RegionSetOwner {
         record_kinds.extend(source.record_kinds());
         for node in &plan.nodes {
             match node {
-                TermBuildNode::Ref { .. } => {
+                TermBuildNode::Ref { identity } if !identity.is_internal() => {
                     record_kinds.push(DescriptorRecordKind::ResidentRef);
                 }
+                TermBuildNode::Ref { .. } => {}
                 TermBuildNode::MagicRef { descriptor } => {
                     if descriptor.is_none() {
                         return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
@@ -13286,6 +13287,15 @@ impl RegionSetOwner {
                 .get(node_index)
                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             match node {
+                TermBuildNode::Ref { identity } if identity.is_internal() => {
+                    local_ref::initialize_term_build_local_ref(
+                        &mut draft,
+                        source.descriptor.young_len,
+                        placement,
+                        identity,
+                        &faults,
+                    )?;
+                }
                 TermBuildNode::Ref { identity } => {
                     let destination_index =
                         cold_descriptor_destination(placement, source.descriptor.cold_len)?;
@@ -16594,7 +16604,7 @@ fn retain_term_build_identities(
     }
     for node in nodes {
         match node {
-            TermBuildNode::Ref { identity } => {
+            TermBuildNode::Ref { identity } if !identity.is_internal() => {
                 *identity = identity
                     .retained_in(&vm)
                     .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -18297,6 +18307,15 @@ fn initialize_term_build_nodes(
             .get(node_index)
             .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
         match node {
+            TermBuildNode::Ref { identity } if identity.is_internal() => {
+                local_ref::initialize_term_build_local_ref(
+                    draft,
+                    first_direct_index,
+                    placement,
+                    identity,
+                    faults,
+                )?;
+            }
             TermBuildNode::Ref { identity } => {
                 let destination_index =
                     cold_descriptor_destination(placement, first_descriptor_index)?;

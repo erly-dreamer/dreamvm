@@ -1002,6 +1002,25 @@ fn detached_node_word(
             _ => Err(invalid()),
         };
     }
+    if node.shape == FragmentObjectShape::Ref {
+        let (space, start) = node.direct_coordinate()?;
+        let header = LiveRegionSemanticSource::direct_header(resident, space, start)
+            .map_err(|_| invalid())?;
+        let payload = resident
+            .direct_ref_payload(space, start, header)
+            .map_err(|_| invalid())?;
+        return if word == 0 {
+            FragmentStorageWord::from_region_set_header(ObjectKind::Ref, payload.ids().len() as u64)
+                .map_err(RegionSetFragmentDetachRejection::Word)
+        } else {
+            payload
+                .ids()
+                .get(word - 1)
+                .copied()
+                .map(|id| FragmentStorageWord::from_region_set_scalar(u64::from(id)))
+                .ok_or_else(invalid)
+        };
+    }
     if node.shape == FragmentObjectShape::Float {
         let (space, start) = node.direct_coordinate()?;
         let header = LiveRegionSemanticSource::direct_header(resident, space, start)

@@ -1166,6 +1166,17 @@ fn expand_message_graph(
                         plan.shape == FragmentObjectShape::Cons
                     );
                     match plan.shape {
+                        FragmentObjectShape::Ref => {
+                            let header =
+                                LiveRegionSemanticSource::direct_header(source, space, index)
+                                    .map_err(|_| invalid())?;
+                            let payload = source
+                                .direct_ref_payload(space, index, header)
+                                .map_err(|_| invalid())?;
+                            TermBuildNode::Ref {
+                                identity: Ref::from_internal(source.core.vm.clone(), payload.ids()),
+                            }
+                        }
                         FragmentObjectShape::Float => {
                             let header =
                                 LiveRegionSemanticSource::direct_header(source, space, index)

@@ -429,6 +429,18 @@ pub(super) fn detach_direct_plan(
                 .and_then(|payload| payload.checked_add(1))
                 .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
             match header.kind() {
+                ObjectKind::Ref => {
+                    let payload = source
+                        .direct_ref_payload(space, index, header)
+                        .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                    Ok(RegionSetDetachDirectPlan {
+                        shape: FragmentObjectShape::Ref,
+                        source_span: payload.physical_words(),
+                        fragment_span: payload.ids().len() + 1,
+                        field_count: 0,
+                        binary_window: None,
+                    })
+                }
                 ObjectKind::Float => {
                     source
                         .direct_float_bits(space, index, header)

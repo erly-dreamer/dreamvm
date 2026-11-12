@@ -930,14 +930,31 @@ impl YoungCursor<'_> {
                     Some(B5ExternalIdentityHandoff::Port(identity)) => {
                         LocalIdentityMaterialization::Port(identity)
                     }
-                    None => backing
-                        .identity_projection(resolved)
-                        .map_err(invalid)?
-                        .materialize(source.vm()),
+                    None => {
+                        if !source.vm().same_vm(&self.core().vm) {
+                            return Err(RegionSetTermBuildRejection::RefIdentity.into());
+                        }
+                        let payload = backing.identity_projection(resolved).map_err(invalid)?;
+                        match payload {
+                            crate::vm_identity::ValidatedLocalIdentityPayload::Reference {
+                                ..
+                            } => {
+                                return self
+                                    .alloc_local_ref(LocalRefPayload::from_validated(payload)?);
+                            }
+                            crate::vm_identity::ValidatedLocalIdentityPayload::Pid {
+                                id,
+                                serial,
+                            } => {
+                                return ExecutionWord::local_pid(id, serial).map_err(invalid);
+                            }
+                            _ => payload.materialize(source.vm()),
+                        }
+                    }
                 };
                 let record = match identity {
                     LocalIdentityMaterialization::Ref(identity) => {
-                        ColdRecord::Ref(ResidentRefDescriptor { identity })
+                        return self.alloc_reference(&identity);
                     }
                     LocalIdentityMaterialization::Pid(identity) => {
                         return self.alloc_pid(&identity);

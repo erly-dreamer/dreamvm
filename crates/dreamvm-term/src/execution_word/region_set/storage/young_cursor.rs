@@ -196,7 +196,10 @@ impl<'seg> YoungCursor<'seg> {
         self.alloc_cold_record(ColdRecord::ExternalPid(ResidentPidDescriptor { identity }))
     }
 
-    fn alloc_reference(&mut self, identity: &Ref) -> Result<ExecutionWord, YoungAllocError> {
+    pub(super) fn alloc_reference(
+        &mut self,
+        identity: &Ref,
+    ) -> Result<ExecutionWord, YoungAllocError> {
         if let Some(payload) = LocalRefPayload::for_owner(identity, &self.core().vm)? {
             return self.alloc_local_ref(payload);
         }
@@ -211,16 +214,13 @@ impl<'seg> YoungCursor<'seg> {
         payload: LocalRefPayload,
     ) -> Result<ExecutionWord, YoungAllocError> {
         let physical_words = payload.physical_words();
-        let header = ObjectStorageWord::header(ObjectKind::Ref, (physical_words - 1) as u64)
-            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
         let (start, word) = self.reserve(physical_words, DirectStartShape::Boxed)?;
-        self.core_mut().young.words[start] = header;
-        for (offset, raw) in payload.packed_words()[..physical_words - 1]
+        for (offset, stored) in payload.object_words()?[..physical_words]
             .iter()
             .copied()
             .enumerate()
         {
-            self.core_mut().young.words[start + 1 + offset] = ObjectStorageWord::from_raw(raw);
+            self.core_mut().young.words[start + offset] = stored;
         }
         self.account(payload.semantic_words())?;
         self.incomplete -= 1;

@@ -26,6 +26,15 @@ impl LocalRefPayload {
         Ok(Some(Self { ids: words, len }))
     }
 
+    pub(super) fn from_validated(
+        payload: ValidatedLocalIdentityPayload,
+    ) -> Result<Self, RegionSetTermBuildRejection> {
+        let ValidatedLocalIdentityPayload::Reference { words, len } = payload else {
+            return Err(RegionSetTermBuildRejection::RefIdentity);
+        };
+        Ok(Self { ids: words, len })
+    }
+
     pub(super) fn ids(&self) -> &[u32] {
         &self.ids[..usize::from(self.len)]
     }
@@ -39,7 +48,20 @@ impl LocalRefPayload {
         if self.len == 5 { 4 } else { 3 }
     }
 
-    pub(super) fn packed_words(self) -> [u64; 3] {
+    pub(super) fn object_words(
+        self,
+    ) -> Result<[ObjectStorageWord; 4], RegionSetTermBuildRejection> {
+        let payload = self.packed_words();
+        Ok([
+            ObjectStorageWord::header(ObjectKind::Ref, (self.physical_words() - 1) as u64)
+                .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+            ObjectStorageWord::from_raw(payload[0]),
+            ObjectStorageWord::from_raw(payload[1]),
+            ObjectStorageWord::from_raw(payload[2]),
+        ])
+    }
+
+    fn packed_words(self) -> [u64; 3] {
         let first = u64::from(self.ids[0]) | (u64::from(self.ids[1]) << 32);
         let len = u64::from(self.len) << 56;
         if self.len > 3 {
@@ -103,4 +125,34 @@ impl LiveB5Source<'_> {
             .map_err(|_| invalid())?;
         Ok(LocalRefPayload { ids, len })
     }
+}
+
+pub(super) fn initialize_term_build_local_ref(
+    draft: &mut B5Draft,
+    first_direct_index: usize,
+    placement: TermBuildNodePlacement,
+    identity: &Ref,
+    faults: &RelocationFaultSelector,
+) -> Result<(), RegionSetTermBuildRejection> {
+    let TermBuildNodePlacement::Direct {
+        offset,
+        kind: DirectKind::Boxed,
+    } = placement
+    else {
+        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+    };
+    let payload = LocalRefPayload::for_owner(identity, &draft.core().vm)?
+        .ok_or(RegionSetTermBuildRejection::RefIdentity)?;
+    let start = first_direct_index
+        .checked_add(offset)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    for (offset, word) in payload.object_words()?[..payload.physical_words()]
+        .iter()
+        .copied()
+        .enumerate()
+    {
+        write_relocated_direct_word(draft, DirectSpace::Young, start + offset, word, faults)
+            .map_err(map_term_build_relocation_rejection)?;
+    }
+    Ok(())
 }

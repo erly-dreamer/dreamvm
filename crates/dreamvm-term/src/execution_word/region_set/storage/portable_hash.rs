@@ -911,6 +911,15 @@ impl RegionSetOwner {
                                     )
                                     .map_err(portable_hash_projection)?;
                                     match header.kind() {
+                                        ObjectKind::Ref => {
+                                            let payload = live
+                                                .direct_ref_payload(space, start, header)
+                                                .map_err(portable_hash_projection)?;
+                                            emit!(
+                                                PortableHashEvent::Reference(payload.ids()[0]),
+                                                work_charged
+                                            );
+                                        }
                                         ObjectKind::Float => {
                                             let bits = live
                                                 .direct_float_bits(space, start, header)

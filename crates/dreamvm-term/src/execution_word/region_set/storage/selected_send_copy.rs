@@ -235,6 +235,7 @@ pub(super) fn begin_node(
     };
     let mut literal = false;
     let shell = match node.coordinate {
+        RegionSetDetachCoordinate::LocalPid { .. } => 0,
         RegionSetDetachCoordinate::Direct { space, index } => {
             if let Some(map) =
                 DirectMapAllocationView::at(source, space, index).map_err(|_| invalid())?
@@ -255,6 +256,13 @@ pub(super) fn begin_node(
                         .map_err(|_| invalid())?
                         .div_ceil(64)
                 }
+            } else if node.shape == FragmentObjectShape::Ref {
+                let header = LiveRegionSemanticSource::direct_header(source, space, index)
+                    .map_err(|_| invalid())?;
+                source
+                    .direct_ref_payload(space, index, header)
+                    .map_err(|_| invalid())?
+                    .semantic_words()
             } else {
                 node.fragment_span
             }
@@ -386,7 +394,13 @@ fn fragment_shell(
             {
                 usize::try_from(identity.flat_copy_words()).map_err(|_| invalid())?
             } else if node.shape == FragmentObjectShape::Ref {
-                node.fragment_span
+                let (backing, _) = edge.projection().map_err(|_| invalid())?;
+                let crate::vm_identity::ValidatedLocalIdentityPayload::Reference { len, .. } =
+                    backing.identity_projection(root).map_err(|_| invalid())?
+                else {
+                    return Err(invalid());
+                };
+                3 + usize::from(len == 5)
             } else {
                 0
             }

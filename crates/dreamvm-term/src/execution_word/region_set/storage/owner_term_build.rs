@@ -104,12 +104,20 @@ impl RegionSetOwner {
                 retirement_incident: false,
             }));
         }
-        if let TermBuildNode::Float { bits } = node {
-            let exported_root = match cursor.alloc_float(f64::from_bits(*bits)) {
+        let direct_leaf = match node {
+            TermBuildNode::Float { bits } => Some(cursor.alloc_float(f64::from_bits(*bits))),
+            TermBuildNode::Ref { identity } if identity.is_internal() => {
+                Some(cursor.alloc_reference(identity))
+            }
+            _ => None,
+        };
+        if let Some(result) = direct_leaf {
+            let exported_root = match result {
                 Ok(word) => word,
                 Err(YoungAllocError::OutOfSpace { .. }) => return Ok(None),
                 Err(YoungAllocError::Rejected(error)) => return Err(error),
             };
+            let constructed_words = cursor.direct_words_written();
             let fragment_span = cursor.prepare_fragment_span()?;
             cursor
                 .commit()
@@ -119,10 +127,10 @@ impl RegionSetOwner {
                 rewritten_existing_roots: None,
                 exported_root,
                 constructed_objects: 1,
-                constructed_words: FLOAT_HEAP_WORDS,
-                allocation_words: FLOAT_HEAP_WORDS,
+                constructed_words,
+                allocation_words,
                 fragment_words: if placement == HeapObjectPlacement::Fragment {
-                    FLOAT_HEAP_WORDS
+                    allocation_words
                 } else {
                     0
                 },
@@ -574,15 +582,21 @@ impl RegionSetOwner {
         first_tuple_child: bool,
         flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
     ) -> Result<(RegionSetTermBuildCommit, Box<[ExecutionWord]>), RegionSetTermBuildRejection> {
-        if let TermBuildNode::Float { bits } = node {
+        if matches!(&node, TermBuildNode::Float { .. })
+            || matches!(&node, TermBuildNode::Ref { identity } if identity.is_internal())
+        {
             let mut builder = GraphTermBuilder::new(0);
-            let value = builder.float(f64::from_bits(bits))?;
+            let value = match node {
+                TermBuildNode::Float { bits } => builder.float(f64::from_bits(bits))?,
+                TermBuildNode::Ref { identity } => builder.reference(identity)?,
+                _ => unreachable!("the direct leaf family was checked"),
+            };
             builder.select_result(value)?;
             let built = builder
                 .prepare()?
                 .prepare_same_vm_process_term_build(
                     |_| -> Result<AtomIndex, core::convert::Infallible> {
-                        unreachable!("a float has no atoms")
+                        unreachable!("a direct scalar leaf has no atoms")
                     },
                     TermBuildRootMap::from_complete_inventory_ordinals(
                         existing_roots.len(),
@@ -608,7 +622,7 @@ impl RegionSetOwner {
             let roots = commit
                 .rewritten_existing_roots
                 .take()
-                .expect("a float fallback follows a capacity miss or a moving message build");
+                .expect("a direct-leaf fallback follows a capacity miss or a moving message build");
             return Ok((commit, roots));
         }
         let magic_credit = match &node {
@@ -1699,6 +1713,7 @@ impl RegionSetOwner {
                 }
                 TermBuildNode::Pid { identity } if identity.is_internal() => None,
                 TermBuildNode::Pid { .. } => Some(DescriptorRecordKind::ResidentPid),
+                TermBuildNode::Ref { identity } if identity.is_internal() => None,
                 TermBuildNode::Ref { .. } => Some(DescriptorRecordKind::ResidentRef),
                 TermBuildNode::Resource { .. } => Some(DescriptorRecordKind::ResidentResource),
                 TermBuildNode::MagicRef { .. } => Some(DescriptorRecordKind::ResidentMagicRef),
@@ -1803,6 +1818,16 @@ impl RegionSetOwner {
                 .get(node_index)
                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let record = match node {
+                TermBuildNode::Ref { identity } if identity.is_internal() => {
+                    let payload = LocalRefPayload::for_owner(identity, &source.core.vm)?
+                        .ok_or(RegionSetTermBuildRejection::RefIdentity)?;
+                    if !matches!(*placement, TermBuildNodePlacement::Direct { offset, kind: DirectKind::Boxed } if offset == words.len())
+                    {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    words.extend_from_slice(&payload.object_words()?[..payload.physical_words()]);
+                    None
+                }
                 TermBuildNode::Float { bits } => {
                     if !matches!(*placement, TermBuildNodePlacement::Direct { offset, kind: DirectKind::Boxed } if offset == words.len())
                         || !f64::from_bits(*bits).is_finite()

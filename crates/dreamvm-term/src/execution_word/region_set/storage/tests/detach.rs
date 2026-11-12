@@ -4133,3 +4133,101 @@ fn selected_owned_send_reprices_actual_store_maps_with_retired_children() {
         owner.close();
     }
 }
+
+fn selected_scalar_copy_prices(
+    owner: &RegionSetOwner,
+    domain: &Domain,
+    root: ExecutionWord,
+) -> [usize; 2] {
+    let mut session = owner
+        .start_selected_send_root_group_detach(
+            &domain.lease,
+            vec![root, root],
+            vec![
+                SelectedSendCopyRole::PayloadLitopt,
+                SelectedSendCopyRole::Ordinary,
+            ],
+        )
+        .unwrap();
+    let mut ready = false;
+    for _ in 0..256 {
+        if owner
+            .advance_fragment_root_batch_detach(&domain.lease, &mut session)
+            .result
+            .unwrap()
+            == RegionSetFragmentDetachProgress::Ready
+        {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready, "scalar detach completes within its fixed work bound");
+    let mut publication = owner
+        .prepare_fragment_root_batch_detach_publication(&domain.lease, session)
+        .unwrap();
+    let copy = publication.take_selected_send_copy_observation().unwrap();
+    [copy.role_words(0).unwrap(), copy.role_words(1).unwrap()]
+}
+
+#[test]
+fn selected_send_observer_prices_direct_local_ref_semantic_words() {
+    let domain = Domain::new();
+    for len in 1..=5 {
+        let ids = vec![8; len];
+        let identity = domain.vm.mint_ref_words(&ids).unwrap();
+        let expected = identity.beam_heap_words() as usize;
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let reference = builder.reference(identity.clone())?;
+            builder.select_result(reference)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let root = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap()
+            .exported_root;
+        assert_eq!(
+            selected_scalar_copy_prices(&owner, &domain, root),
+            [expected; 2],
+            "length {len}"
+        );
+        owner.close();
+    }
+}
+
+#[test]
+fn selected_send_observer_accepts_zero_word_local_pid() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let pid = builder.pid(domain.vm.mint_pid(17, 19).unwrap())?;
+        builder.select_result(pid)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let root = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
+    assert_eq!(selected_scalar_copy_prices(&owner, &domain, root), [0; 2]);
+    owner.close();
+}

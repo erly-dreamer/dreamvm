@@ -1462,7 +1462,8 @@ fn young_cursor_local_ref_raw_payload_preserves_exact_length_through_gc() {
             let mut state = RegionSetSegmentState::default();
             let mut segment = owner.open_segment(&mut state);
             let event_identity = YoungBuildIdentity::Reference(identity.clone());
-            let mut events = CursorBuildEvents(vec![YoungBuildEvent::Identity(&event_identity)].into_iter());
+            let mut events =
+                CursorBuildEvents(vec![YoungBuildEvent::Identity(&event_identity)].into_iter());
             build_young(&mut segment, |cursor| cursor.build_from_source(&mut events))
                 .unwrap()
                 .unwrap()
@@ -1505,5 +1506,139 @@ fn young_cursor_local_ref_raw_payload_preserves_exact_length_through_gc() {
             .unwrap();
         assert_heap_stock_matches_census(&owner);
         owner.close();
+    }
+}
+
+#[test]
+fn local_ref_builders_and_peer_copy_use_direct_scalar_leaves() {
+    let domain = Domain::new();
+    for ids in [vec![8, 0, 0, u32::MAX], vec![8, 0, 0, 0, 0]] {
+        let identity = domain.vm.mint_ref_words(&ids).unwrap();
+        let semantic_words = identity.beam_heap_words() as usize;
+        let direct_words = if ids.len() > 3 { 4 } else { 3 };
+        for capacity in [0, 32] {
+            for tuple in [false, true] {
+                let mut sender = copy_destination(&domain, capacity, 0);
+                let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                    let reference = builder.reference(identity.clone())?;
+                    let result = if tuple {
+                        builder.tuple(&[reference, reference])?
+                    } else {
+                        reference
+                    };
+                    builder.select_result(result)
+                })
+                .unwrap()
+                .prepare_same_vm_process_term_build(
+                    |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                    TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                )
+                .unwrap();
+                let commit = sender
+                    .install_prepared_term_build(
+                        &domain.lease,
+                        Box::new([]),
+                        RegionSetFragmentInstallVHeapBase::default(),
+                        plan,
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "reference length {} capacity {capacity} tuple {tuple}: {error:?}",
+                            ids.len()
+                        )
+                    });
+                let root = commit.exported_root;
+                assert_eq!(sender.core.as_ref().unwrap().cold.len(), 0);
+                assert_eq!(
+                    commit.constructed_words,
+                    direct_words + if tuple { 3 } else { 0 }
+                );
+                assert_eq!(
+                    sender.generation_word_lens().0,
+                    direct_words + if tuple { 3 } else { 0 }
+                );
+                let expected_copy = if tuple {
+                    3 + 2 * semantic_words
+                } else {
+                    semantic_words
+                };
+                let observe = |owner: &RegionSetOwner, root, message: bool| {
+                    owner
+                        .with_owner_term_ref(root, |term| {
+                            assert_eq!(term.flat_copy_words().unwrap(), expected_copy as u64);
+                            let refs = if tuple {
+                                let first = term.tuple_element_word(0).unwrap().unwrap();
+                                let second = term.tuple_element_word(1).unwrap().unwrap();
+                                assert_eq!(first == second, !message);
+                                vec![first, second]
+                            } else {
+                                vec![root]
+                            };
+                            for word in refs {
+                                owner
+                                    .with_owner_term_ref(word, |reference| {
+                                        reference
+                                            .with_ordinary_ref(|reference| {
+                                                assert_eq!(reference.ids(), ids.as_slice())
+                                            })
+                                            .unwrap()
+                                            .unwrap();
+                                    })
+                                    .unwrap();
+                            }
+                            term.exact_hash().unwrap()
+                        })
+                        .unwrap()
+                };
+                let source_hash = observe(&sender, root, false);
+                let mut receiver = copy_destination(&domain, 32, 0);
+                let copied = receiver
+                    .with_prepared_resident_message_copy(
+                        &sender,
+                        &domain.lease,
+                        &[root],
+                        RegionSetFragmentInstallVHeapBase::default(),
+                        None,
+                        |loan| {
+                            loan.expect("local reference messages fit direct storage")
+                                .commit()
+                                .unwrap()
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(copied.allocation_words, expected_copy);
+                assert_eq!(
+                    copied.constructed_words,
+                    if tuple {
+                        3 + 2 * direct_words
+                    } else {
+                        direct_words
+                    }
+                );
+                assert_eq!(receiver.core.as_ref().unwrap().cold.len(), 0);
+                assert_eq!(
+                    receiver.generation_word_lens().0,
+                    if tuple {
+                        3 + 2 * direct_words
+                    } else {
+                        direct_words
+                    }
+                );
+                let mut roots = [copied.exported_root];
+                assert_eq!(observe(&receiver, roots[0], true), source_hash);
+                for kind in [
+                    RegionSetCollectionKind::Minor,
+                    RegionSetCollectionKind::Full,
+                ] {
+                    receiver
+                        .compact_stopped_roots(&domain.lease, kind, &mut roots)
+                        .unwrap();
+                    assert_eq!(observe(&receiver, roots[0], true), source_hash);
+                    assert_heap_stock_matches_census(&receiver);
+                }
+                receiver.close();
+                sender.close();
+            }
+        }
     }
 }

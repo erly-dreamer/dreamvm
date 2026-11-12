@@ -228,7 +228,16 @@ fn describe_message_node(
                     } else {
                         plan.source_span
                     };
-                node.allocation_words = node.direct_words;
+                node.allocation_words = if fields.shape == FragmentObjectShape::Ref {
+                    let header = LiveRegionSemanticSource::direct_header(source, space, index)
+                        .map_err(|_| bad())?;
+                    source
+                        .direct_ref_payload(space, index, header)
+                        .map_err(map_term_build_relocation_rejection)?
+                        .semantic_words()
+                } else {
+                    node.direct_words
+                };
             }
         }
         RegionSetDetachCoordinate::Descriptor {
@@ -584,6 +593,19 @@ impl<'a> MessageSource<'a> {
                     cursor.alloc_cons(ExecutionWord::nil(), ExecutionWord::nil())?
                 } else if fields.shape == FragmentObjectShape::Tuple {
                     cursor.alloc_tuple_with(fields.field_count, |_, _| Ok(ExecutionWord::nil()))?
+                } else if fields.shape == FragmentObjectShape::Ref {
+                    let payload = self.reader.read(cursor, |source| {
+                        let RegionSetDetachCoordinate::Direct { space, index } = fields.coordinate
+                        else {
+                            return Err(invalid(()));
+                        };
+                        let header = LiveRegionSemanticSource::direct_header(source, space, index)
+                            .map_err(invalid)?;
+                        source
+                            .direct_ref_payload(space, index, header)
+                            .map_err(invalid)
+                    })?;
+                    return cursor.alloc_local_ref(payload).map(CopyStep::Value);
                 } else if fields.shape == FragmentObjectShape::Float {
                     let bits = self.reader.read(cursor, |source| {
                         let RegionSetDetachCoordinate::Direct { space, index } = fields.coordinate

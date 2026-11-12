@@ -6097,6 +6097,18 @@ impl<'owner> RegionSetTermRef<'owner> {
                                     )
                                     .map_err(|_| malformed())?;
                                     match header.kind() {
+                                        ObjectKind::Ref => {
+                                            let payload = source
+                                                .direct_ref_payload(space, start, header)
+                                                .map_err(|_| malformed())?;
+                                            if !push_event(
+                                                &mut stream,
+                                                PortableHashEvent::Reference(payload.ids()[0]),
+                                                &mut work,
+                                            )? {
+                                                return Ok(None);
+                                            }
+                                        }
                                         ObjectKind::Float => {
                                             let bits = source
                                                 .direct_float_bits(space, start, header)
