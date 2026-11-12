@@ -7,10 +7,11 @@ term tail, reserving Fragment custody before its final move-only publication.
 
 **Verdict:** reject this performance cut. Matched native C8 binary estimates
 remain effectively unchanged: Async +0.30%, Thread -0.08%, typed +0.24%.
-Typed control costs +21.87% in both candidate repeats. The change does not
-remove the measured replacement boundary and does not pay for the added
-admission branch. Retain the independently proven incoming tuple placement
-correction; remove the graph admission and its preparation wrapper.
+Typed control median increases 21.87%, with both candidate repeats slower.
+A later control campaign shows substantial A/A variation, so that screen does
+not establish a universal penalty. The change does not remove the measured
+replacement boundary and does not pay for the added admission branch. Retain
+the independently proven incoming tuple placement correction; remove the graph admission and its preparation wrapper.
 
 **Evidence:** The [native boundary report](../runs/native-binary-and-sibling-send-2026-11-12.md)
 records the interleaved screen and residual profile. Host calls build in

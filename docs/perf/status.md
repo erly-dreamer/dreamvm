@@ -44,7 +44,12 @@ forecasts remain unmet. Four/eight-scheduler fixed-work instructions fall
 9.43%/13.52%, but four schedulers still retire 2.20x one scheduler's total
 instructions. No reliable wall-scaling gain is established. Typed RSS rises
 in the bounded screen; long-run retention stability remains unqualified.
-The report owns metric boundaries, profiles, A/A variation and replay.
+A reviewed incoming graph-tail experiment does not reach these host calls,
+which publish Owned messages; its binary estimates remain unchanged and it is
+removed. An independent fitting incoming-tuple placement fix is retained.
+The [term preparation plan](../plans/term-preparation-and-ownership.md#incoming-owned-binary-tails)
+owns the actual leased-binary append and accounting boundary. The report owns
+metric boundaries, profiles, A/A variation and replay.
 
 ## Live pending-work enforcement
 

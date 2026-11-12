@@ -131,6 +131,32 @@ for that apply setup, and no causal or baseline attribution is claimed.
 The [existing lifecycle follow-up](../../process/backlog.md) keeps the original
 no-body-resumption assertion and requires deterministic ordering evidence.
 
+The retained correctness source is 072433e29, with ordinary bench hash
+cd120c2f47a25b3df8584a73d826f94236a9b9e61de0937972c914abe60e7fee.
+It restores the original graph installation path and retains only the incoming
+purpose guard in the ordinary tuple helper. Its boundary/refusal/generation
+focus passes all three controls. A fresh confirmation uses the same saved
+candidate comparator and six-row A/A/B/A/B configuration:
+
+| C8 row, us | Saved candidate | Retained tuple fix | Change |
+| --- | ---: | ---: | ---: |
+| Async control | 942.721 | 938.368 | -0.46% |
+| Async binary | 1404.604 | 1385.300 | -1.37% |
+| Thread control | 917.122 | 920.428 | +0.36% |
+| Thread binary | 1383.109 | 1377.294 | -0.42% |
+| Typed control | 1064.805 | 879.615 | -17.39% |
+| Typed binary | 2462.957 | 2468.317 | +0.22% |
+
+Async and typed control A/A ranges span 19.77% and 17.61%. The saved typed
+control means range from 907.909 to 1067.775 us, overlapping the earlier
+prototype's slower estimates. These screens do not establish a general
+control gain or penalty. Binary point changes are inside their A/A ranges;
+the typed binary cliff remains open. No additional retention measurement is
+claimed after withdrawal: the incomplete owned binary importer remains. All
+17 integrated gate steps pass on the retained source, including SDK consumer
+compositions and native benchmark smoke. This does not relabel the earlier
+affected sweep wholly green or complete the open lifecycle investigation.
+
 ## Original fixed-work scaling probe
 
 The retained blindspot_probe.beam hash is
