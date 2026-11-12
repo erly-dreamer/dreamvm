@@ -550,3 +550,253 @@ fn native_full_collection_retains_attached_alias_signal_without_mailbox_messages
         "the retired owner has no directory generation"
     );
 }
+
+#[test]
+fn native_collection_retains_unread_message_without_waiting_for_an_empty_inbox() {
+    for (mode, off_heap) in [
+        (dreamvm_process::GcRequest::Minor, false),
+        (dreamvm_process::GcRequest::Major, false),
+        (dreamvm_process::GcRequest::Minor, true),
+        (dreamvm_process::GcRequest::Major, true),
+    ] {
+        let mut kernel = ProcessKernel::new();
+        kernel.claim_resident_home().unwrap();
+        let pid = kernel.spawn_resident(SpawnOpts {
+            message_queue_data_off_heap: Some(off_heap),
+            ..SpawnOpts::default()
+        });
+        attach_idle_host(&mut kernel, &pid);
+        kernel.with_resident_mut(&pid, |process| {
+            process.request_gc(dreamvm_process::GcRequest::Major)
+        });
+        kernel.collect_drained_rust_host_heaps();
+        // Keep the Minor control inside the logical young block. The larger
+        // Full control also exercises off-heap max-heap exclusion.
+        let arity = if mode == dreamvm_process::GcRequest::Minor {
+            8
+        } else {
+            1024
+        };
+        let term_lease = kernel.state.term_domain_lease();
+        let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+        lease
+            .with_native_selected_action_gc_scope(|process, mut heap, _, _| {
+                let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                    let value = builder.small(73)?;
+                    let tuple = builder.tuple(&vec![value; arity])?;
+                    builder.select_result(tuple)
+                })
+                .unwrap();
+                let (root, _, _, incident) = heap
+                    .prepare_term_build(
+                        term_lease,
+                        plan,
+                        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                            .unwrap(),
+                        |_| -> Result<dreamvm_term::AtomIndex, core::convert::Infallible> {
+                            unreachable!()
+                        },
+                        |_| {
+                            Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(
+                                0,
+                            ))
+                        },
+                    )
+                    .unwrap()
+                    .build()
+                    .unwrap()
+                    .into_parts();
+                assert!(!incident);
+                let mut publication = process
+                    .inbox
+                    .prepare_owner_local_direct_message(
+                        heap.nil(),
+                        false,
+                        if off_heap {
+                            dreamvm_process::inbox::InboxMessageDataMode::OffHeap
+                        } else {
+                            dreamvm_process::inbox::InboxMessageDataMode::OnHeap
+                        },
+                    )
+                    .unwrap();
+                publication
+                    .install(root)
+                    .unwrap_or_else(|_| panic!("the build returns one root"));
+                process
+                    .inbox
+                    .publish_owner_local_direct_message(publication);
+                if off_heap && mode == dreamvm_process::GcRequest::Major {
+                    // The unread tuple exceeds this cap, but is exclusively
+                    // mailbox-owned and must be excluded by the same GC.
+                    process.flags.max_heap_size = Some(800);
+                    process.flags.max_heap_size_kill = true;
+                    process.flags.max_heap_size_error_logger = false;
+                }
+                process.request_gc(mode);
+            })
+            .unwrap();
+        lease.restore_origin().unwrap();
+        let source_observation = native_host_heap_observation(&mut kernel, &pid);
+        if off_heap && mode == dreamvm_process::GcRequest::Major {
+            assert!(
+                source_observation.young_len > 800,
+                "the unread payload alone exceeds the configured limit"
+            );
+        }
+        let before = kernel.gc_accounting.totals();
+        kernel.collect_drained_rust_host_heaps();
+        assert_eq!(
+            kernel.gc_accounting.totals().0,
+            before.0 + 1,
+            "an unread message must not starve an admitted native collection: mode={mode:?}, off_heap={off_heap}, source={source_observation:?}"
+        );
+        assert_eq!(
+            kernel.with_resident(&pid, |process| process.inbox.message_len()),
+            Some(1)
+        );
+        let observation = native_host_heap_observation(&mut kernel, &pid);
+        assert!(observation.has_collected);
+        // The canonical sizing rule selects Full when both Old capacity and
+        // the mature prefix are empty, including for an explicit Minor request.
+        assert_eq!(source_observation.old_limit, 0);
+        assert_eq!(source_observation.young_survivor_len, 0);
+        assert_eq!(
+            observation.minor_gcs, 0,
+            "mode={mode:?} off_heap={off_heap} source={source_observation:?} after={observation:?}"
+        );
+        let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+        lease
+            .with_native_selected_action_gc_scope(|process, mut heap, _, _| {
+                let mut messages = 0;
+                let census = process.visit_execution_roots_mut(|kind, word| {
+                    if kind == ProcessExecutionRootKind::InboxMessage {
+                        messages += 1;
+                        heap.with_term_ref(*word, |term| {
+                            assert_eq!(term.tuple_arity().unwrap(), Some(arity));
+                            for index in 0..arity {
+                                assert_eq!(
+                                    term.with_tuple_element(index, |field| field.as_small())
+                                        .unwrap(),
+                                    Some(Some(73))
+                                );
+                            }
+                        })
+                        .unwrap();
+                    }
+                });
+                census.retain_selected();
+                assert_eq!(messages, 1);
+            })
+            .unwrap();
+        lease.restore_origin().unwrap();
+    }
+}
+
+#[test]
+fn native_deferred_collection_keeps_new_arrivals_outside_its_frozen_mailbox_range() {
+    let mut kernel = ProcessKernel::new();
+    kernel.claim_resident_home().unwrap();
+    let pid = kernel.spawn_resident(SpawnOpts {
+        message_queue_data_off_heap: Some(true),
+        ..SpawnOpts::default()
+    });
+    attach_idle_host(&mut kernel, &pid);
+    {
+        let state = &kernel.state;
+        let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+        let holder = native_selected_holder_root_authority(
+            ResidentExecutionKind::RustHost,
+            &pid,
+            lease.address().directory_generation(),
+            &kernel.host_attachments,
+            &kernel.fibers,
+        )
+        .unwrap();
+        let deferred = lease
+            .with_native_selected_action_gc_scope(|process, mut heap, mut store, _| {
+                process.request_gc(dreamvm_process::GcRequest::Major);
+                let request = dreamvm_gc::ProcessRegionCollectionRequest {
+                    kind: dreamvm_term::RegionSetCollectionKind::Full,
+                    min_heap_size: process.flags.min_heap_size,
+                    capacity: dreamvm_gc::ProcessRegionCollectionCapacity::new(1, 1, 0),
+                    max_heap: dreamvm_gc::ProcessRegionMaxHeapPolicy {
+                        limit: Some(0),
+                        kill: false,
+                        include_shared_binaries: false,
+                        off_heap_mailbox: true,
+                        check_minor_before_full: false,
+                    },
+                };
+                let mut zero_roots = None;
+                let outcome = heap
+                    .collect_region_roots_with_admission(
+                        state.term_domain_lease(),
+                        dreamvm_gc::ProcessRegionCollectionAdmission::Prepare(request),
+                        |admission| {
+                            let (roots, zero, refresh) = admit_native_selected_process_roots(
+                                process,
+                                state.gc_root_authorities(),
+                                store.reborrow(),
+                                holder,
+                                admission,
+                                NativeSelectedRootOrder::MailboxPrefix,
+                            )?;
+                            let excluded = Some(zero.selected_mailbox_root_range());
+                            zero_roots = Some(zero);
+                            Ok::<_, NativeSelectedRootAdmissionFailure>((roots, refresh, excluded))
+                        },
+                    )
+                    .unwrap_or_else(|_| panic!("the source admits its original collection"));
+                match outcome {
+                    dreamvm_gc::ProcessRegionCollectionOutcome::Deferred(deferred) => deferred,
+                    _ => panic!("the max-heap event gate retains original marks before resumption"),
+                }
+            })
+            .unwrap();
+        lease.body_mut().pending_gc = Some(Box::new([Some(
+            dreamvm_gc::ProcessRegionCollectionAdmission::Resume(deferred),
+        )]));
+        lease.restore_origin().unwrap();
+    }
+    assert!(kernel.gc_source_is_frozen(&pid));
+    let route = kernel
+        .state
+        .prepare_resident_delivery_route(&pid)
+        .unwrap()
+        .unwrap();
+    let message = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(
+        OwnedTerm::portable_small(42).unwrap(),
+    )
+    .into_local_message(
+        false,
+        dreamvm_resources::SelectedMessageFrom::Process(pid.clone()),
+    );
+    let delivery = route
+        .prepare_user_message_recover(message)
+        .unwrap_or_else(|_| panic!("the arrival retains its independent owner"));
+    assert!(
+        kernel
+            .with_resident_owner(|owner| {
+                dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+            })
+            .unwrap()
+    );
+    assert!(matches!(
+        kernel.drain_native_selected_resident_staging(&pid, ResidentStagedDrainIntent::Service,),
+        ResidentStagedDrainOutcome::Parked
+    ));
+    assert_eq!(
+        kernel.with_resident(&pid, |process| process.inbox.message_len()),
+        Some(0)
+    );
+    kernel.collect_drained_rust_host_heaps();
+    assert!(!kernel.gc_source_is_frozen(&pid));
+    assert!(matches!(
+        kernel.drain_native_selected_resident_staging(&pid, ResidentStagedDrainIntent::Service,),
+        ResidentStagedDrainOutcome::Drained { .. }
+    ));
+    assert_eq!(
+        kernel.with_resident(&pid, |process| process.inbox.message_len()),
+        Some(1)
+    );
+}

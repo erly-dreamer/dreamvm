@@ -280,7 +280,7 @@ pub(crate) use root_authority::{
 };
 #[cfg(not(feature = "beam"))]
 pub(crate) use root_authority::{
-    NativeSelectedHolderRootAuthority, NativeSelectedRootAdmissionFailure,
+    NativeSelectedHolderRootAuthority, NativeSelectedRootAdmissionFailure, NativeSelectedRootOrder,
     admit_native_selected_process_roots, native_selected_holder_root_authority,
 };
 #[cfg(feature = "beam")]

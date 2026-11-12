@@ -604,6 +604,21 @@ later exception/result allocation refuses. Caught handler registers publish as
 one transaction. Off-heap message accounting passes its policy to collection
 completion so fragment credit survives the sweep.
 
+RustHost dispatch requests collection from committed young occupancy,
+received fragments, cold allocation, binary credit or max-heap pressure.
+Unpressured inline messages need no collection. Existing Minor escalation and
+occupied Old space select a stronger request, while explicit Major requests
+retain precedence. These constant-time hints do not replace the collector's
+exact root-qualified max-heap admission.
+
+Unread messages do not postpone an admitted RustHost collection. Both runtime
+compositions preserve the complete Inbox and its exact off-heap exclusion.
+Native-only builds retain process visitation ordinals; its collector alone
+admits message and label slots as a verified prefix of the same complete bank.
+Fragment carrier positions follow the assigned slots. Frozen collection phases
+leave new arrivals staged until resumption; terminal takeover discards the
+original marks before changing that source.
+
 Process limits, heap sizing and combined BEAM heap/stack accounting remain
 owner-enforced bounds. Max-heap termination may mark Exiting before selecting
 its terminal; that status alone does not own exit fanout or skip cleanup.

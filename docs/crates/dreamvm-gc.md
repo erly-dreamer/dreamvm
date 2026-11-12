@@ -585,6 +585,13 @@ blocks, which a minor collection sizes from the semantic young usage, attached
 fragments included, as OTP's `minor_collection` does at
 `next_heap_size(stack + max(usage + mbuf, need))`.
 
+Native host collection includes unread messages under the same complete root
+admission as ordinary resident work. Its scheduling hints can request Minor;
+the canonical sizing rule still selects Full when Old capacity and the mature
+prefix are both empty. Off-heap exclusion subtracts only exclusive mailbox
+reachability. Retained marks freeze both the source observation and that exact
+excluded root range until resumption or terminal cancellation.
+
 A minor collection promotes live survivors from the previous collection to
 old space. Newer live allocations remain young and become survivors for the
 next collection. Stopped growth preserves that boundary; full and hibernate

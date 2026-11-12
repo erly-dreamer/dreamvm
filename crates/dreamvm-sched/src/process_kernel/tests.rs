@@ -2636,6 +2636,108 @@ fn receive_trace_batch_settles_before_bound_owner_migration() {
 
 #[cfg(feature = "beam")]
 #[test]
+fn rust_host_small_dispatch_does_not_collect_an_unpressured_heap() {
+    for binary_pressure in [false, true] {
+        let mut kernel = claimed_kernel();
+        let pid = kernel.spawn_resident(SpawnOpts::default());
+        let directory = kernel
+            .state()
+            .pid_directory_handle()
+            .directory_generation(&pid)
+            .unwrap();
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let ignored = Arc::new(AtomicUsize::new(0));
+        let prepared = kernel
+            .host_attachments
+            .prepare_active(
+                Box::new(TraceBlockedSelectedHost {
+                    pid: pid.clone(),
+                    pending_message: Some(OwnedTerm::portable_small(42).unwrap()),
+                    callbacks: callbacks.clone(),
+                    exits: ignored.clone(),
+                    drops: ignored.clone(),
+                    retired_messages: ignored,
+                }),
+                directory,
+            )
+            .unwrap();
+        let key = kernel.host_attachments.install_prepared_active(prepared);
+        let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+        lease.replace_execution_for_test(ResidentExecution::Active(ActiveExecution::RustHost(key)));
+        if binary_pressure {
+            let term_lease = kernel.state.term_domain_lease();
+            lease.with_exact_resident(|resident, mut heap| {
+                assert_eq!(resident.process().execution_root_counts().total(), 0);
+                let plan =
+                    PreparedTermBuildPlan::build(0, |builder, _| {
+                        let binary = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(
+                            vec![0x5a; 512 * 1024],
+                        ))?;
+                        builder.select_result(binary)
+                    })
+                    .unwrap();
+                let (unrooted, _, _, incident) = heap
+                    .prepare_term_build(
+                        term_lease,
+                        plan,
+                        dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                            0,
+                            Box::new([]),
+                        )
+                        .unwrap(),
+                        |_| -> Result<dreamvm_term::AtomIndex, core::convert::Infallible> {
+                            unreachable!()
+                        },
+                        |_| {
+                            Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(
+                                0,
+                            ))
+                        },
+                    )
+                    .unwrap()
+                    .build()
+                    .unwrap()
+                    .into_parts();
+                assert!(!incident);
+                drop(unrooted);
+                assert!(heap.is_bin_vheap_full());
+                assert!(!heap.collect_live_binary_process_info().is_empty());
+            });
+        }
+        lease.finish_parked();
+        let before = kernel.gc_accounting.totals();
+        let (progressed, exits, _) = kernel.drive_rust_host_with(&pid, |_, _, _| {});
+        assert!(progressed);
+        assert!(exits.is_empty());
+        assert_eq!(callbacks.load(Ordering::SeqCst), 1);
+        if binary_pressure {
+            assert_eq!(
+                kernel.gc_accounting.totals().0,
+                before.0 + 1,
+                "dead binary credit requests collection after dispatch"
+            );
+            let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+            lease.with_exact_resident(|_, heap| {
+                assert_eq!(heap.observation().bin_vheap, 0);
+                assert!(heap.collect_live_binary_process_info().is_empty());
+            });
+            lease.restore_origin().unwrap();
+        } else {
+            assert_eq!(
+                kernel.gc_accounting.totals(),
+                before,
+                "a dispatched inline message does not require a full collection"
+            );
+        }
+        assert_eq!(
+            kernel.with_resident(&pid, |process| process.flags.gc_request),
+            Some(None)
+        );
+    }
+}
+
+#[cfg(feature = "beam")]
+#[test]
 fn selected_native_receive_trace_settles_before_next_arrival() {
     use dreamvm_trace::flags::TRACE_RECEIVE;
     use dreamvm_trace::registry::{
@@ -14423,4 +14525,257 @@ fn selected_spawn_abandon_retries_original_completion_and_retires_source() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[cfg(feature = "beam")]
+#[test]
+fn rust_host_collection_retains_unread_message_without_waiting_for_an_empty_inbox() {
+    for (mode, off_heap) in [
+        (dreamvm_process::GcRequest::Minor, false),
+        (dreamvm_process::GcRequest::Major, false),
+        (dreamvm_process::GcRequest::Minor, true),
+        (dreamvm_process::GcRequest::Major, true),
+    ] {
+        let mut kernel = claimed_kernel();
+        let pid = kernel.spawn_resident(SpawnOpts {
+            message_queue_data_off_heap: Some(off_heap),
+            ..SpawnOpts::default()
+        });
+        let directory = kernel
+            .state()
+            .pid_directory_handle()
+            .directory_generation(&pid)
+            .unwrap();
+        let ignored = Arc::new(AtomicUsize::new(0));
+        let prepared = kernel
+            .host_attachments
+            .prepare_active(
+                Box::new(TraceBlockedSelectedHost {
+                    pid: pid.clone(),
+                    pending_message: None,
+                    callbacks: ignored.clone(),
+                    exits: ignored.clone(),
+                    drops: ignored.clone(),
+                    retired_messages: ignored,
+                }),
+                directory,
+            )
+            .unwrap();
+        let key = kernel.host_attachments.install_prepared_active(prepared);
+        let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+        lease.replace_execution_for_test(ResidentExecution::Active(ActiveExecution::RustHost(key)));
+        lease.finish_parked();
+        kernel.with_resident_mut(&pid, |process| {
+            process.request_gc(dreamvm_process::GcRequest::Major)
+        });
+        kernel.collect_drained_rust_host_heaps();
+        // Keep the Minor control inside the logical young block. The larger
+        // Full control also exercises off-heap max-heap exclusion.
+        let arity = if mode == dreamvm_process::GcRequest::Minor {
+            8
+        } else {
+            1024
+        };
+        let term_lease = kernel.state.term_domain_lease();
+        let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+        lease.with_exact_resident(|resident, mut heap| {
+            let (process, _) = resident.split();
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let value = builder.small(73)?;
+                let tuple = builder.tuple(&vec![value; arity])?;
+                builder.select_result(tuple)
+            })
+            .unwrap();
+            let (root, _, _, incident) = heap
+                .prepare_term_build(
+                    term_lease,
+                    plan,
+                    dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                        0,
+                        Box::new([]),
+                    )
+                    .unwrap(),
+                    |_| -> Result<dreamvm_term::AtomIndex, core::convert::Infallible> {
+                        unreachable!()
+                    },
+                    |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+                .unwrap()
+                .into_parts();
+            assert!(!incident);
+            let mut publication = process
+                .inbox
+                .prepare_owner_local_direct_message(
+                    heap.nil(),
+                    false,
+                    if off_heap {
+                        dreamvm_process::inbox::InboxMessageDataMode::OffHeap
+                    } else {
+                        dreamvm_process::inbox::InboxMessageDataMode::OnHeap
+                    },
+                )
+                .unwrap();
+            publication
+                .install(root)
+                .unwrap_or_else(|_| panic!("the build returns one root"));
+            process
+                .inbox
+                .publish_owner_local_direct_message(publication);
+            if off_heap {
+                // The unread tuple exceeds this cap, but is exclusively
+                // mailbox-owned and must be excluded by the same GC.
+                process.flags.max_heap_size = Some(800);
+                process.flags.max_heap_size_kill = true;
+                process.flags.max_heap_size_error_logger = false;
+            }
+            process.request_gc(mode);
+        });
+        lease.restore_origin().unwrap();
+        let observe = |kernel: &mut ProcessKernel| {
+            let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+            let observation = lease.with_exact_resident(|_, heap| heap.observation());
+            lease.restore_origin().unwrap();
+            observation
+        };
+        let source_observation = observe(&mut kernel);
+        if off_heap && mode == dreamvm_process::GcRequest::Major {
+            assert!(
+                source_observation.young_len > 800,
+                "the unread payload alone exceeds the configured limit"
+            );
+        }
+        let before = kernel.gc_accounting.totals();
+        kernel.collect_drained_rust_host_heaps();
+        assert_eq!(
+            kernel.gc_accounting.totals().0,
+            before.0 + 1,
+            "an unread message must not starve an admitted native collection: mode={mode:?}, off_heap={off_heap}, source={source_observation:?}"
+        );
+        assert_eq!(
+            kernel.with_resident(&pid, |process| process.inbox.message_len()),
+            Some(1)
+        );
+        let observation = observe(&mut kernel);
+        assert!(observation.has_collected);
+        // The canonical sizing rule selects Full when both Old capacity and
+        // the mature prefix are empty, including for an explicit Minor request.
+        assert_eq!(source_observation.old_limit, 0);
+        assert_eq!(source_observation.young_survivor_len, 0);
+        assert_eq!(observation.minor_gcs, 0);
+        let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+        lease.with_exact_resident(|resident, mut heap| {
+            let (process, _) = resident.split();
+            let mut messages = 0;
+            let census = process.visit_execution_roots_mut(|kind, word| {
+                if kind == dreamvm_process::ProcessExecutionRootKind::InboxMessage {
+                    messages += 1;
+                    heap.with_term_ref(*word, |term| {
+                        assert_eq!(term.tuple_arity().unwrap(), Some(arity));
+                        for index in 0..arity {
+                            assert_eq!(
+                                term.with_tuple_element(index, |field| field.as_small())
+                                    .unwrap(),
+                                Some(Some(73))
+                            );
+                        }
+                    })
+                    .unwrap();
+                }
+            });
+            census.retain_selected();
+            assert_eq!(messages, 1);
+        });
+        lease.restore_origin().unwrap();
+    }
+}
+
+#[cfg(feature = "beam")]
+#[test]
+fn rust_host_received_off_heap_binary_triggers_collection_after_consumption() {
+    struct Host(Arc<AtomicUsize>);
+    impl dreamvm_rust_process::RustProcess for Host {
+        fn handle_message_owned(&mut self, message: OwnedTerm) {
+            let (_, bytes) =
+                dreamvm_nif::OwnedDecodeSession::<dreamvm_nif::Bytes>::drive(message, 256).unwrap();
+            assert_eq!(bytes.as_slice(), vec![0x5a; 512 * 1024].as_slice());
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let mut kernel = claimed_kernel();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let pid = kernel
+        .admit_root_rust_host(
+            Host(seen.clone()),
+            RootRustHostConfig::new(
+                SpawnOpts {
+                    min_heap_size: Some(65536),
+                    message_queue_data_off_heap: Some(true),
+                    ..SpawnOpts::default()
+                },
+                "binary-credit-pressure",
+            ),
+        )
+        .unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let binary = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(vec![
+            0x5a;
+            512 * 1024
+        ]))?;
+        builder.select_result(binary)
+    })
+    .unwrap();
+    let (message, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+        kernel.state.term_domain_lease(),
+        plan,
+        |atom: erly_symbols::Atom| kernel.atom_table.intern(atom.as_str()),
+    )
+    .unwrap();
+    assert!(!incident);
+    let route = kernel
+        .state
+        .prepare_resident_delivery_route(&pid)
+        .unwrap()
+        .unwrap();
+    let message = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message)
+        .into_local_message(
+            false,
+            dreamvm_resources::SelectedMessageFrom::Process(pid.clone()),
+        );
+    let delivery = route
+        .prepare_user_message_recover(message)
+        .unwrap_or_else(|_| panic!("the binary arrival retains its owner"));
+    assert!(
+        kernel
+            .with_resident_owner(|owner| {
+                dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+            })
+            .unwrap()
+    );
+    assert!(matches!(
+        kernel.drain_selected_resident_staging(&pid, None),
+        ResidentStagedDrainOutcome::Drained { .. }
+    ));
+    let before = kernel.gc_accounting.totals();
+    for _ in 0..16 {
+        let (_, exits, _) = kernel.drive_rust_host_with(&pid, |_, _, _| {});
+        assert!(exits.is_empty());
+        if seen.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+    }
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        kernel.gc_accounting.totals().0,
+        before.0 + 1,
+        "consumed off-heap binary credit must trigger collection below the large young threshold"
+    );
+    let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+    lease.with_exact_resident(|process, heap| {
+        assert_eq!(process.process().inbox.message_len(), 0);
+        assert_eq!(heap.observation().bin_vheap, 0);
+        assert!(heap.collect_live_binary_process_info().is_empty());
+    });
+    lease.restore_origin().unwrap();
 }

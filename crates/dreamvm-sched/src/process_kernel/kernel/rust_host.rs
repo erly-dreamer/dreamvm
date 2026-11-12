@@ -6,6 +6,50 @@ use crate::process_kernel::*;
 // BEAM continuation/native redzone contract; physical safety belongs to B5.
 pub(super) const RUST_HOST_GC_RESERVED_WORDS: usize = 1;
 
+fn request_rust_host_gc_if_pressured(
+    process: &mut dreamvm_process::Process,
+    heap: &dreamvm_gc::ProcessTermScope<'_>,
+) {
+    let observation = heap.observation();
+    let received = process.inbox.received_fragment_words();
+    let three_quarters = |words: usize| words - words.div_ceil(4);
+    let young_pressure = observation.young_len.saturating_add(received)
+        >= three_quarters(observation.young_limit).max(2048);
+    // A fresh heap has no Old block. Its zero capacity is not pressure.
+    let old_pressure =
+        observation.old_limit != 0 && observation.old_len >= three_quarters(observation.old_limit);
+    let old_binary_pressure = observation.bin_old_vheap != 0
+        && observation.bin_old_vheap >= observation.bin_old_vheap_size;
+    let mut occupied = observation
+        .young_len
+        .saturating_add(observation.old_len)
+        .saturating_add(received);
+    if process.flags.max_heap_size_include_shared_binaries {
+        occupied = occupied
+            .saturating_add(observation.bin_vheap)
+            .saturating_add(observation.bin_old_vheap);
+    }
+    // This is a conservative collection hint. The collector still performs
+    // its exact root-qualified mailbox exclusion and max-heap admission.
+    let max_heap_pressure = process
+        .flags
+        .max_heap_size
+        .is_some_and(|limit| occupied >= three_quarters(limit));
+    if young_pressure
+        || old_pressure
+        || old_binary_pressure
+        || observation.cold_allocation_pressure
+        || heap.is_bin_vheap_full()
+        || max_heap_pressure
+    {
+        process.request_gc(if observation.minor_escalates || old_pressure {
+            dreamvm_process::GcRequest::Major
+        } else {
+            dreamvm_process::GcRequest::Minor
+        });
+    }
+}
+
 #[cfg(feature = "beam")]
 enum RustHostSendTraceAdvance {
     Pending,
@@ -3857,34 +3901,36 @@ impl ProcessKernel {
                         let mut detach_retirement = None;
                         let outcome = lease.with_exact_resident(|resident, mut heap_scope| {
                             let (process, metadata) = resident.split();
-                            let current = CurrentResident::new(pid, &current_key, state.identity_domain(), process);
-                            let term_context =
-                                dreamvm_process::ProcessTermContext::new(&mut heap_scope);
-                            let mut context = ResidentCallbackContext {
-                                state: &mut *state,
-                                residents: ResidentAccess::CurrentMetadata { metadata },
-                                current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
-                                pending_selected_timer_delivery: None,
+                            let outcome = {
+                                let current = CurrentResident::new(
+                                    pid, &current_key, state.identity_domain(), &mut *process,
+                                );
+                                let term_context =
+                                    dreamvm_process::ProcessTermContext::new(&mut heap_scope);
+                                let mut context = ResidentCallbackContext {
+                                    state: &mut *state,
+                                    residents: ResidentAccess::CurrentMetadata { metadata },
+                                    current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
+                                    pending_selected_timer_delivery: None,
+                                };
+                                ResidentOps::with_callbacks_with_current_heap_and_native_mailbox_detach_retirement(
+                                    &mut context,
+                                    &ResidentCallbackContext::CALLBACKS,
+                                    current,
+                                    &term_context,
+                                    &mut detach_retirement,
+                                    |residents| host.drive(residents),
+                                )
                             };
-                            ResidentOps::with_callbacks_with_current_heap_and_native_mailbox_detach_retirement(
-                                &mut context,
-                                &ResidentCallbackContext::CALLBACKS,
-                                current,
-                                &term_context,
-                                &mut detach_retirement,
-                                |residents| host.drive(residents),
-                            )
+                            if matches!(outcome.stop,
+                                dreamvm_rust_process::SelectedRustProcessDriveStop::MessageDispatched)
+                            {
+                                // Collection follows the consumed owner and must
+                                // never replay a dispatched callback on retry.
+                                request_rust_host_gc_if_pressured(process, &heap_scope);
+                            }
+                            outcome
                         });
-                        if matches!(
-                            outcome.stop,
-                            dreamvm_rust_process::SelectedRustProcessDriveStop::MessageDispatched
-                        ) {
-                            // The callback already consumed its detached owner. A
-                            // later collection retry must not replay that callback.
-                            lease
-                                .process_mut()
-                                .request_gc(dreamvm_process::GcRequest::Major);
-                        }
                         lease.finish_parked();
                         if let Some(retirement) = detach_retirement
                             && let Err(payload) = retirement.retire()
@@ -4004,7 +4050,6 @@ impl ProcessKernel {
         retry |= self
             .with_resident(pid, |process| {
                 process.flags.gc_request.is_some()
-                    && process.inbox.message_len() == 0
                     && !process.has_deferred_message_builders()
                     && !matches!(
                         process.status,
@@ -4602,7 +4647,6 @@ impl ProcessKernel {
             lease.with_native_selected_action_gc_scope(|process, mut heap, mut store, _action| {
                 if phase.is_none() {
                     if process.flags.gc_request.is_none()
-                        || process.inbox.message_len() != 0
                         || process.has_deferred_message_builders()
                         || matches!(
                             process.status,
@@ -4648,6 +4692,7 @@ impl ProcessKernel {
                         fibers,
                     )
                     .expect("the exact native owner remains held through collection");
+                    let process_off_heap = process.message_queue_data_off_heap();
                     let mut zero_roots = None;
                     let outcome = heap.collect_region_roots_with_admission(
                         term_lease,
@@ -4661,9 +4706,12 @@ impl ProcessKernel {
                                 store.reborrow(),
                                 holder,
                                 admission,
+                                NativeSelectedRootOrder::MailboxPrefix,
                             )?;
+                            let excluded =
+                                process_off_heap.then(|| zero.selected_mailbox_root_range());
                             zero_roots = Some(zero);
-                            Ok::<_, NativeSelectedRootAdmissionFailure>((roots, refresh, None))
+                            Ok::<_, NativeSelectedRootAdmissionFailure>((roots, refresh, excluded))
                         },
                     );
                     match outcome {

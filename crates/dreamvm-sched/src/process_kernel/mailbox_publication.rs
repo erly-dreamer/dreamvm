@@ -1576,9 +1576,15 @@ fn admit_native_inbox_install_roots<'roots, 'owner>(
     let process = process_cell
         .take()
         .expect("one native inbox installation admits roots at most once");
-    let (mut roots, zero, refresh) =
-        admit_native_selected_process_roots(process, state, store, holder, admission)
-            .map_err(|_| ())?;
+    let (mut roots, zero, refresh) = admit_native_selected_process_roots(
+        process,
+        state,
+        store,
+        holder,
+        admission,
+        NativeSelectedRootOrder::ProcessVisit,
+    )
+    .map_err(|_| ())?;
     roots.retain_post_rewrite(refresh);
     retained_zero_roots.set(Some(zero));
     Ok(roots)

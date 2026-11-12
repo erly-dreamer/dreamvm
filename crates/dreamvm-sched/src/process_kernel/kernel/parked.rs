@@ -2171,8 +2171,7 @@ impl ProcessKernel {
                             ProcessStatus::Exiting(_) | ProcessStatus::Exited
                         )
                         || (!literal_release
-                            && (process.inbox.message_len() != 0
-                                || process.ready_persistent_literal_release().is_some()))
+                            && process.ready_persistent_literal_release().is_some())
                     {
                         return Some(None);
                     }

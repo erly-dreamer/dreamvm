@@ -1923,6 +1923,7 @@ impl ProcessKernel {
                             store_roots,
                             holder,
                             admission,
+                            NativeSelectedRootOrder::ProcessVisit,
                         )
                         .map_err(|_| ())?;
                         roots.retain_post_rewrite(refresh);
