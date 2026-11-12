@@ -2012,6 +2012,92 @@ fn selected_native_receive_preserves_resets_and_installs_trace_tokens() {
 }
 
 #[test]
+fn selected_native_receive_fitting_payload_finishes_in_its_first_turn() {
+    for compound in [false, true] {
+        let (mut process, mut heap, table) = fixture_process();
+        let payload = if compound {
+            install_compound(&mut heap, table.term_domain_lease())
+        } else {
+            dreamvm_term::execution_word_proof().small(42).unwrap()
+        };
+        publish_message(
+            &mut process,
+            payload,
+            None,
+            InboxMessageTokenPurpose::Preserve,
+            false,
+        );
+        assert!(process.rare_opt().is_none());
+        let mut retirement = None;
+        let step = heap.with_term_scope(|mut scope| {
+            take_native_mailbox_message_owned_from(
+                &mut process,
+                &ProcessTermContext::new(&mut scope),
+                table.term_domain_lease(),
+                NativeMailboxTakeMode::Any,
+                256,
+                &mut retirement,
+            )
+        });
+        assert!(retirement.is_none());
+        let Some(NativeMailboxTaken::Message(message, trace, kind, message_kind)) = step
+            .result
+            .expect("a fitting take finishes without a forced Pending")
+        else {
+            panic!("the first turn returns its original message")
+        };
+        assert!(trace.is_none());
+        assert!(kind.is_none());
+        assert_eq!(message_kind, ResidentNativeMessageKind::Message);
+        if !compound {
+            assert_eq!(message.as_portable_small(), Some(42));
+        }
+        assert!(!process.inbox.has_unscanned_message());
+        assert!(process.resident_native_mailbox_detach_request().is_none());
+        assert!(
+            process.rare_opt().is_none(),
+            "a fitting untraced take needs no continuation slot"
+        );
+    }
+}
+
+#[test]
+fn selected_native_receive_zero_budget_keeps_its_exact_unread_source() {
+    let (mut process, mut heap, table) = fixture_process();
+    let payload = dreamvm_term::execution_word_proof().small(42).unwrap();
+    publish_message(
+        &mut process,
+        payload,
+        None,
+        InboxMessageTokenPurpose::Reset,
+        true,
+    );
+    let before = process.inbox.native_receive_snapshot_for_test();
+    let mut retirement = None;
+    let step = heap.with_term_scope(|mut scope| {
+        take_native_mailbox_message_owned_from(
+            &mut process,
+            &ProcessTermContext::new(&mut scope),
+            table.term_domain_lease(),
+            NativeMailboxTakeMode::Any,
+            0,
+            &mut retirement,
+        )
+    });
+    assert!(matches!(
+        step.result,
+        Err(ResidentNativeMailboxTakeFailure::Pending)
+    ));
+    assert!(retirement.is_none());
+    assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
+    assert!(process.resident_native_mailbox_detach_request().is_some());
+    let (message, token) = take(&mut process, &mut heap, &table).unwrap().unwrap();
+    assert_eq!(message.as_portable_small(), Some(42));
+    assert!(token.is_none());
+    assert!(!process.inbox.has_unscanned_message());
+}
+
+#[test]
 fn selected_native_receive_detach_is_generation_bound_and_commits_only_when_ready() {
     let (mut process, mut heap, table) = fixture_process();
     let payload = install_compound(&mut heap, table.term_domain_lease());
@@ -2698,6 +2784,63 @@ fn selected_native_receive_allocation_rejection_preserves_source_and_retries() {
             .label,
         live_label
     );
+}
+
+#[test]
+fn selected_native_ref_detach_rejection_retires_scan_without_consuming_reply() {
+    let (mut process, mut heap, table) = fixture_process();
+    let watched = table.mint_ref();
+    let payload = install_fiber_reply(&mut heap, table.term_domain_lease(), watched.clone(), true);
+    publish_message(
+        &mut process,
+        payload,
+        None,
+        InboxMessageTokenPurpose::Preserve,
+        false,
+    );
+    let before = process.inbox.native_receive_snapshot_for_test();
+    let foreign = ProcessTable::new(Arc::new(AtomTable::default()));
+    let mut retirement = None;
+    let step = heap.with_term_scope(|mut scope| {
+        take_native_mailbox_message_owned_from(
+            &mut process,
+            &ProcessTermContext::new(&mut scope),
+            foreign.term_domain_lease(),
+            NativeMailboxTakeMode::AliasRequest(std::slice::from_ref(&watched)),
+            256,
+            &mut retirement,
+        )
+    });
+    if let Some(cancellation) = retirement {
+        cancellation
+            .retire()
+            .expect("refusal retires after its source loan");
+    }
+    assert!(matches!(
+        step.result,
+        Err(ResidentNativeMailboxTakeFailure::Detach(_))
+    ));
+    assert!(
+        !process.has_selected_native_ref_scan(),
+        "a fatal detach retires its selection scan"
+    );
+    assert!(process.resident_native_mailbox_detach_request().is_none());
+    assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
+    let selected = loop {
+        match take_request_refs_step(
+            &mut process,
+            &mut heap,
+            table.term_domain_lease(),
+            std::slice::from_ref(&watched),
+        ) {
+            Err(ResidentNativeMailboxTakeFailure::Pending) => {}
+            Ok(Some(selected)) => break selected,
+            _ => panic!("the unchanged reply remains selectable after refusal"),
+        }
+    };
+    assert_eq!(selected.1, 0);
+    assert_eq!(selected.2, ResidentFiberReceiveMatchKind::Reply);
+    assert!(!process.inbox.has_unscanned_message());
 }
 
 #[test]

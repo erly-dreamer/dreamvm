@@ -155,39 +155,56 @@ pub(super) fn native_mailbox_detach_failure_is_allocation_retry(
     )
 }
 
-pub(super) fn retain_or_cancel_native_mailbox_detach_failure(
+fn cancel_native_mailbox_detach(
     process: &mut Process,
-    request: ResidentNativeMailboxDetachRequest,
+    session: ResidentNativeMailboxDetachSession,
+    retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
+) {
+    assert!(
+        retirement.is_none(),
+        "one resident loan owns one cancellation"
+    );
+    if session.is_ref_scan_candidate() {
+        process.clear_selected_native_ref_scan();
+    }
+    *retirement = Some(session.into_cancellation());
+}
+
+fn retain_native_mailbox_detach(
+    process: &mut Process,
+    request: Option<ResidentNativeMailboxDetachRequest>,
+    session: ResidentNativeMailboxDetachSession,
+    retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
+) -> Result<(), ResidentNativeMailboxTakeFailure> {
+    let request = match request {
+        Some(request) => request,
+        None => match process.prepare_resident_native_mailbox_detach_slot() {
+            Ok(request) => request,
+            Err(failure) => {
+                cancel_native_mailbox_detach(process, session, retirement);
+                return Err(failure);
+            }
+        },
+    };
+    process.install_resident_native_mailbox_detach(request, session);
+    Ok(())
+}
+
+fn retain_or_cancel_native_mailbox_detach_failure(
+    process: &mut Process,
+    request: Option<ResidentNativeMailboxDetachRequest>,
+    session: ResidentNativeMailboxDetachSession,
     failure: dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
     retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
 ) -> ResidentNativeMailboxTakeFailure {
-    if !native_mailbox_detach_failure_is_allocation_retry(&failure) {
-        assert!(
-            retirement.is_none(),
-            "one resident loan owns one cancellation"
-        );
-        *retirement = process.cancel_resident_native_mailbox_detach(request);
-        assert!(
-            retirement.is_some(),
-            "one fatal native-mailbox detach refusal retires its exact generation"
-        );
+    if native_mailbox_detach_failure_is_allocation_retry(&failure) {
+        if let Err(failure) = retain_native_mailbox_detach(process, request, session, retirement) {
+            return failure;
+        }
+    } else {
+        cancel_native_mailbox_detach(process, session, retirement);
     }
     ResidentNativeMailboxTakeFailure::Detach(failure)
-}
-
-pub(super) fn settle_native_mailbox_detach_operation<T>(
-    process: &mut Process,
-    request: ResidentNativeMailboxDetachRequest,
-    operation: dreamvm_gc::ProcessOwnedTermCohortDetachStep<T>,
-    retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
-) -> ResidentNativeMailboxTakeOutcome<T> {
-    let result = operation.result.map_err(|failure| {
-        retain_or_cancel_native_mailbox_detach_failure(process, request, failure, retirement)
-    });
-    ResidentNativeMailboxTakeOutcome {
-        work_performed: operation.work_performed,
-        result,
-    }
 }
 
 /// Why one selected BEAM receive could not prepare its infallible removal.
@@ -3019,6 +3036,68 @@ pub(super) enum NativeMailboxTakeMode<'refs> {
     Refs { refs: &'refs [DreamRef] },
 }
 
+enum NativeMailboxPayload {
+    Inline(OwnedTerm),
+    Detach(dreamvm_gc::ProcessOwnedTermCohortDetachSession),
+}
+
+fn prepare_native_mailbox_payload(
+    heap: &ProcessTermContext<'_>,
+    lease: &SchedulerTermLease,
+    roots: &[ExecutionWord],
+    budget: usize,
+) -> Result<NativeMailboxPayload, ResidentNativeMailboxTakeFailure> {
+    use dreamvm_gc::ProcessOwnedTermCohortDetachFailure as Failure;
+    use dreamvm_term::DecodedExecutionWord;
+    if budget > 0 && roots.len() == 1 {
+        let root = roots[0];
+        let scalar = dreamvm_term::execution_word_proof().classify_public(root);
+        if let Ok(
+            scalar @ (DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::Nil
+            | DecodedExecutionWord::EmptyTuple),
+        ) = scalar
+        {
+            let owned = heap
+                .with_current_scope(|scope| {
+                    scope.with_term_ref(root, |term| match scalar {
+                        DecodedExecutionWord::Small(value) => OwnedTerm::portable_small(value)
+                            .map_err(|rejection| Failure::PortableImmediate {
+                                index: 0,
+                                rejection,
+                            }),
+                        DecodedExecutionWord::Atom(_) => term
+                            .as_atom()
+                            .map_err(|rejection| Failure::Projection {
+                                index: 0,
+                                rejection,
+                            })
+                            .map(|atom| {
+                                OwnedTerm::portable_atom(
+                                    atom.expect("a qualified atom retains its canonical identity"),
+                                )
+                            }),
+                        DecodedExecutionWord::Nil => Ok(OwnedTerm::portable_nil()),
+                        DecodedExecutionWord::EmptyTuple => Ok(OwnedTerm::portable_empty_tuple()),
+                        _ => unreachable!("only inline portable scalars enter this projection"),
+                    })
+                })
+                .map_err(|rejection| {
+                    ResidentNativeMailboxTakeFailure::Detach(Failure::Source {
+                        index: 0,
+                        rejection,
+                    })
+                })?
+                .map_err(ResidentNativeMailboxTakeFailure::Detach)?;
+            return Ok(NativeMailboxPayload::Inline(owned));
+        }
+    }
+    heap.start_owned_term_cohort_detach(lease, roots.to_vec())
+        .map(NativeMailboxPayload::Detach)
+        .map_err(ResidentNativeMailboxTakeFailure::Detach)
+}
+
 #[allow(
     clippy::type_complexity,
     reason = "the detached payload retains its optional sequence token and exact receive match metadata"
@@ -3039,7 +3118,7 @@ pub(super) fn take_native_mailbox_message_owned_from(
         };
     }
     let result = (|| -> Result<Option<NativeMailboxTaken>, ResidentNativeMailboxTakeFailure> {
-        let request = match process.resident_native_mailbox_detach_request() {
+        let (request, mut session) = match process.resident_native_mailbox_detach_request() {
             Some(request) => {
                 let matching_mode =
                     process.with_resident_native_mailbox_detach_mut(request, |session| {
@@ -3063,7 +3142,10 @@ pub(super) fn take_native_mailbox_message_owned_from(
                 if !matching_mode {
                     return Err(ResidentNativeMailboxTakeFailure::SlotOccupied);
                 }
-                request
+                (
+                    Some(request),
+                    process.take_resident_native_mailbox_detach(request)?,
+                )
             }
             None => {
                 let (candidate, detach, live_token) = match mode {
@@ -3105,7 +3187,7 @@ pub(super) fn take_native_mailbox_message_owned_from(
                             ResidentNativeMailboxCandidate::Metadata {
                                 parent: process.parent.clone(),
                             },
-                            detach,
+                            NativeMailboxPayload::Detach(detach),
                             false,
                         )
                     }
@@ -3140,12 +3222,13 @@ pub(super) fn take_native_mailbox_message_owned_from(
                                     work_performed = work_performed
                                         .checked_add(root_count)
                                         .expect("mailbox root selection work fits usize");
-                                    heap.start_owned_term_cohort_detach(
+                                    prepare_native_mailbox_payload(
+                                        heap,
                                         lease,
-                                        roots[..root_count].to_vec(),
+                                        &roots[..root_count],
+                                        budget,
                                     )
                                     .map(|detach| (detach, live_token, message_kind))
-                                    .map_err(ResidentNativeMailboxTakeFailure::Detach)
                                 },
                             )
                             .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)??;
@@ -3238,9 +3321,11 @@ pub(super) fn take_native_mailbox_message_owned_from(
                                     work_performed = work_performed
                                         .checked_add(root_count)
                                         .expect("mailbox root selection work fits usize");
-                                    heap.start_owned_term_cohort_detach(
+                                    prepare_native_mailbox_payload(
+                                        heap,
                                         lease,
-                                        roots[..root_count].to_vec(),
+                                        &roots[..root_count],
+                                        budget,
                                     )
                                     .map(|detach| {
                                         Some((
@@ -3251,7 +3336,6 @@ pub(super) fn take_native_mailbox_message_owned_from(
                                             message_kind,
                                         ))
                                     })
-                                    .map_err(ResidentNativeMailboxTakeFailure::Detach)
                                 },
                             )
                             .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)??;
@@ -3274,14 +3358,21 @@ pub(super) fn take_native_mailbox_message_owned_from(
                         )
                     }
                 };
-                let request = process.prepare_resident_native_mailbox_detach_slot()?;
-                let session = ResidentNativeMailboxDetachSession {
-                    detach,
-                    candidate,
-                    live_token,
-                };
-                process.install_resident_native_mailbox_detach(request, session);
-                return Err(ResidentNativeMailboxTakeFailure::Pending);
+                match detach {
+                    NativeMailboxPayload::Inline(payload) => {
+                        return commit_native_mailbox_take(
+                            process, candidate, payload, None, false,
+                        );
+                    }
+                    NativeMailboxPayload::Detach(detach) => (
+                        None,
+                        ResidentNativeMailboxDetachSession {
+                            detach,
+                            candidate,
+                            live_token,
+                        },
+                    ),
+                }
             }
         };
 
@@ -3289,7 +3380,6 @@ pub(super) fn take_native_mailbox_message_owned_from(
         // newly preferred receive lane can invalidate the original coordinate.
         // Revalidate before doing more work, and retire only the duplicated detach
         // roots on retry. The inbox payload and trace token remain unconsumed.
-        let session = process.take_resident_native_mailbox_detach(request)?;
         let current = match &session.candidate {
             ResidentNativeMailboxCandidate::Metadata { .. } => true,
             ResidentNativeMailboxCandidate::Any(candidate, _) => process
@@ -3302,38 +3392,53 @@ pub(super) fn take_native_mailbox_message_owned_from(
                 .is_ok(),
         };
         if !current {
-            if matches!(session.candidate, ResidentNativeMailboxCandidate::Refs(..)) {
-                process.clear_selected_native_ref_scan();
-            }
-            *retirement = Some(session.into_cancellation());
+            cancel_native_mailbox_detach(process, session, retirement);
             // Cancellation is a bounded transition. Keep the owner runnable so
             // the current mailbox front is reconsidered without another arrival.
             return Err(ResidentNativeMailboxTakeFailure::Pending);
         }
-        process.install_resident_native_mailbox_detach(request, session);
-
-        let advance = process.with_resident_native_mailbox_detach_mut(request, |session| {
-            heap.advance_owned_term_cohort_detach_with_budget(lease, &mut session.detach, budget)
-        })?;
-        let step = settle_native_mailbox_detach_operation(process, request, advance, retirement);
-        work_performed = step.work_performed;
-        let progress = step.result?;
+        // A fitting first turn keeps its preparation local. Only a real yield
+        // needs process-owned roots and a nonwrapping continuation generation.
+        if session.live_token
+            && let Err(failure) = process.prepare_resident_native_mailbox_cold_state()
+        {
+            cancel_native_mailbox_detach(process, session, retirement);
+            return Err(failure);
+        }
+        let advance = heap.advance_owned_term_cohort_detach_with_budget(
+            lease,
+            &mut session.detach,
+            budget.saturating_sub(work_performed),
+        );
+        work_performed = work_performed
+            .checked_add(advance.work_performed)
+            .expect("native-mailbox selection and detach receipt fits usize");
+        let progress = match advance.result {
+            Ok(progress) => progress,
+            Err(failure) => {
+                return Err(retain_or_cancel_native_mailbox_detach_failure(
+                    process, request, session, failure, retirement,
+                ));
+            }
+        };
         match progress {
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending => {
+                retain_native_mailbox_detach(process, request, session, retirement)?;
                 Err(ResidentNativeMailboxTakeFailure::Pending)
             }
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready => {
-                let finish = process
-                    .with_resident_native_mailbox_detach_mut(request, |session| {
-                        heap.finish_owned_term_cohort_detach(lease, &mut session.detach)
-                    })?;
-                let finish =
-                    settle_native_mailbox_detach_operation(process, request, finish, retirement);
+                let finish = heap.finish_owned_term_cohort_detach(lease, &mut session.detach);
                 work_performed = work_performed
                     .checked_add(finish.work_performed)
                     .expect("native-mailbox finish receipt fits usize");
-                let cohort = finish.result?;
-                let session = process.take_resident_native_mailbox_detach(request)?;
+                let cohort = match finish.result {
+                    Ok(cohort) => cohort,
+                    Err(failure) => {
+                        return Err(retain_or_cancel_native_mailbox_detach_failure(
+                            process, request, session, failure, retirement,
+                        ));
+                    }
+                };
                 let ResidentNativeMailboxDetachSession {
                     detach: _,
                     candidate,
@@ -3364,70 +3469,7 @@ pub(super) fn take_native_mailbox_message_owned_from(
                     roles.next().is_none(),
                     "one native-mailbox detach consumes every declared role"
                 );
-                let (token, kind, message_kind) = match candidate {
-                    ResidentNativeMailboxCandidate::Metadata { .. } => {
-                        unreachable!("metadata returns its original cohort before message removal")
-                    }
-                    ResidentNativeMailboxCandidate::Any(candidate, message_kind) => (
-                        process.inbox.commit_resident_receive_candidate(candidate),
-                        None,
-                        message_kind,
-                    ),
-                    ResidentNativeMailboxCandidate::Refs(
-                        candidate,
-                        watched_index,
-                        kind,
-                        message_kind,
-                    ) => {
-                        let token = process
-                            .inbox
-                            .commit_resident_native_ref_candidate(candidate)
-                            .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)?;
-                        process.clear_selected_native_ref_scan();
-                        (token, Some((watched_index, kind)), message_kind)
-                    }
-                };
-                let token = token.into_seq_trace_token();
-                let trace = match token {
-                    ResidentInboxMsgToken::Undefined => {
-                        assert!(!live_token);
-                        None
-                    }
-                    ResidentInboxMsgToken::Nil => {
-                        assert!(!live_token);
-                        process.flags.seq_trace_token = None;
-                        None
-                    }
-                    ResidentInboxMsgToken::Token(token) if !token.is_current() => {
-                        process.retire_stale_seq_trace_state();
-                        None
-                    }
-                    ResidentInboxMsgToken::Token(token) => {
-                        assert!(live_token);
-                        let rare = process
-                            .rare
-                            .as_deref_mut()
-                            .expect("one native-mailbox slot preallocates receiver cold state");
-                        let metadata = install_arrived_seq_trace_token(
-                            &mut process.flags.seq_trace_token,
-                            rare,
-                            token,
-                        );
-                        Some(crate::OwnedSeqTraceToken::new(
-                            live_label.expect("one live token detaches its exact label"),
-                            metadata,
-                        ))
-                    }
-                    ResidentInboxMsgToken::MonitorDown(_) => {
-                        unreachable!("the inbox terminal unwraps monitor-DOWN metadata")
-                    }
-                };
-                Ok(Some(NativeMailboxTaken::Message(
-                    payload,
-                    trace,
-                    kind,
-                    message_kind,
-                )))
+                commit_native_mailbox_take(process, candidate, payload, live_label, live_token)
             }
         }
     })();
@@ -3435,4 +3477,69 @@ pub(super) fn take_native_mailbox_message_owned_from(
         work_performed,
         result,
     }
+}
+
+fn commit_native_mailbox_take(
+    process: &mut Process,
+    candidate: ResidentNativeMailboxCandidate,
+    payload: OwnedTerm,
+    live_label: Option<OwnedTerm>,
+    live_token: bool,
+) -> Result<Option<NativeMailboxTaken>, ResidentNativeMailboxTakeFailure> {
+    let (token, kind, message_kind) = match candidate {
+        ResidentNativeMailboxCandidate::Metadata { .. } => {
+            unreachable!("metadata returns its original cohort before message removal")
+        }
+        ResidentNativeMailboxCandidate::Any(candidate, message_kind) => (
+            process.inbox.commit_resident_receive_candidate(candidate),
+            None,
+            message_kind,
+        ),
+        ResidentNativeMailboxCandidate::Refs(candidate, watched_index, kind, message_kind) => {
+            let token = process
+                .inbox
+                .commit_resident_native_ref_candidate(candidate)
+                .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)?;
+            process.clear_selected_native_ref_scan();
+            (token, Some((watched_index, kind)), message_kind)
+        }
+    };
+    let token = token.into_seq_trace_token();
+    let trace = match token {
+        ResidentInboxMsgToken::Undefined => {
+            assert!(!live_token);
+            None
+        }
+        ResidentInboxMsgToken::Nil => {
+            assert!(!live_token);
+            process.flags.seq_trace_token = None;
+            None
+        }
+        ResidentInboxMsgToken::Token(token) if !token.is_current() => {
+            process.retire_stale_seq_trace_state();
+            None
+        }
+        ResidentInboxMsgToken::Token(token) => {
+            assert!(live_token);
+            let rare = process
+                .rare
+                .as_deref_mut()
+                .expect("a live native-mailbox token preallocates receiver cold state");
+            let metadata =
+                install_arrived_seq_trace_token(&mut process.flags.seq_trace_token, rare, token);
+            Some(crate::OwnedSeqTraceToken::new(
+                live_label.expect("one live token detaches its exact label"),
+                metadata,
+            ))
+        }
+        ResidentInboxMsgToken::MonitorDown(_) => {
+            unreachable!("the inbox terminal unwraps monitor-DOWN metadata")
+        }
+    };
+    Ok(Some(NativeMailboxTaken::Message(
+        payload,
+        trace,
+        kind,
+        message_kind,
+    )))
 }

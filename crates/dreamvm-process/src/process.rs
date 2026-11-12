@@ -7927,18 +7927,25 @@ impl Process {
         self.take_resident_send_source_detach(request).is_ok()
     }
 
-    /// Reserve one distinct bounded native-mailbox detach generation.
-    #[doc(hidden)]
-    pub fn prepare_resident_native_mailbox_detach_slot(
+    pub(crate) fn prepare_resident_native_mailbox_cold_state(
         &mut self,
-    ) -> Result<crate::ResidentNativeMailboxDetachRequest, crate::ResidentNativeMailboxTakeFailure>
-    {
+    ) -> Result<(), crate::ResidentNativeMailboxTakeFailure> {
         if self.rare.is_none() {
             self.rare = Some(
                 ProcessRareStateBox::try_new(self.identity_domain.clone())
                     .map_err(crate::ResidentNativeMailboxTakeFailure::ColdState)?,
             );
         }
+        Ok(())
+    }
+
+    /// Reserve one distinct bounded native-mailbox detach generation.
+    #[doc(hidden)]
+    pub fn prepare_resident_native_mailbox_detach_slot(
+        &mut self,
+    ) -> Result<crate::ResidentNativeMailboxDetachRequest, crate::ResidentNativeMailboxTakeFailure>
+    {
+        self.prepare_resident_native_mailbox_cold_state()?;
         let rare = self
             .rare
             .as_deref_mut()

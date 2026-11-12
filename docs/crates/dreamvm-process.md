@@ -366,6 +366,14 @@ exact removal and cleanup. Destination refusal keeps the prepared terminal
 without rerunning a recipe or resending. Cancellation/exit retire only owned
 pending state and duplicated roots.
 
+A fitting native take advances detachment in its selecting turn. Untraced
+portable integers, atoms, nil and the empty tuple project through the qualified
+owner without a cohort or continuation allocation. Compound payloads retain a
+process-owned session only when preparation yields or temporarily refuses
+storage. Live sequence labels still reserve receiver cold state before removal.
+Every path shares the exact candidate-removal and token-installation tail;
+cancelled preparation retires after the heap loan ends.
+
 Bounded detach revalidates the original lane/index/generation each resumed
 turn. A signal removal or new preferred lane can invalidate a candidate while
 leaving its message unread. That refusal consumes no message or trace token.
