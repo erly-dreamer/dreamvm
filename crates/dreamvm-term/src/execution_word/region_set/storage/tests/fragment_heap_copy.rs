@@ -385,7 +385,10 @@ pub(super) fn fragment_heap_copy_resource_import_has_exact_inhabited_layout_delt
             .unwrap_or_else(|_| panic!("the inhabited Resource import must install"));
         let after = owner_projection_state(&success.owner);
         assert_fragment_reserved_geometry(&success.owner, 7);
-        assert_eq!(after.requested_bytes, before.requested_bytes);
+        assert_eq!(
+            after.requested_bytes,
+            before.requested_bytes + resource_count * size_of::<ContainedResourceDescriptor>()
+        );
         assert_eq!(
             after.requested_bytes,
             super::b5_families::physical_requested_bytes(&success.owner)

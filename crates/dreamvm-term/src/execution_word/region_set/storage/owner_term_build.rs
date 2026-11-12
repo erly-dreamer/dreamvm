@@ -857,7 +857,7 @@ impl RegionSetOwner {
                     .expect("the admitted magic leaf retains its original payload");
             }
             (TermBuildNode::Resource { descriptor }, ColdRecord::Resource(record)) => {
-                *record = descriptor
+                **record = descriptor
                     .take()
                     .expect("the admitted resource leaf retains its original payload");
             }

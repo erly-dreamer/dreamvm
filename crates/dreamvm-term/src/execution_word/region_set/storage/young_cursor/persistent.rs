@@ -970,9 +970,12 @@ impl YoungCursor<'_> {
                     .joined_resource_identity(resolved)
                     .map_err(invalid)?
                     .clone_resource();
-                self.alloc_cold_record(ColdRecord::Resource(ContainedResourceDescriptor::new(
-                    resource,
-                )))
+                let record = ColdRecord::prepare(
+                    ResidentDescriptorInput::Resource(ContainedResourceDescriptor::new(resource)),
+                    &capture_allocator(),
+                )
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                self.alloc_cold_record(record)
             }
             FragmentObjectShape::MagicRef => {
                 let magic = source.joined_magic_projection(resolved).map_err(invalid)?;

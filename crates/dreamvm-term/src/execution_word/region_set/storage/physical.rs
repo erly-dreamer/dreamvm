@@ -16,7 +16,7 @@ pub(super) enum ColdRecord {
     ExternalRef(ControlBox<ResidentRefDescriptor, OriginAllocator>),
     MagicRef(ControlBox<ContainedMagicRefDescriptor, OriginAllocator>),
     Port(ResidentPortDescriptor),
-    Resource(ContainedResourceDescriptor),
+    Resource(ControlBox<ContainedResourceDescriptor, OriginAllocator>),
     ExternalPid(ResidentPidDescriptor),
     Fun(ControlBox<ResidentFunDescriptor, OriginAllocator>),
     FlatMap(ResidentFlatMapDescriptor),
@@ -51,7 +51,10 @@ impl ColdRecord {
                     .map_err(|_| B5BuildRejection::AllocationFailure)?,
             ),
             ResidentDescriptorInput::Port(record) => Self::Port(record),
-            ResidentDescriptorInput::Resource(record) => Self::Resource(record),
+            ResidentDescriptorInput::Resource(record) => Self::Resource(
+                ControlBox::try_new_in(record, allocator.clone())
+                    .map_err(|_| B5BuildRejection::AllocationFailure)?,
+            ),
             ResidentDescriptorInput::Pid(record) => {
                 if record.identity.is_internal() {
                     return Err(B5BuildRejection::InternalPidDescriptor);
@@ -92,12 +95,14 @@ impl ColdRecord {
         size_of::<ResidentFunDescriptor>()
             .max(size_of::<ContainedMagicRefDescriptor>())
             .max(size_of::<ResidentRefDescriptor>())
+            .max(size_of::<ContainedResourceDescriptor>())
     }
 
     pub(super) fn boxed_requested_bytes(&self) -> usize {
         match self {
             Self::Vacant => 0,
             Self::ExternalRef(_) => size_of::<ResidentRefDescriptor>(),
+            Self::Resource(_) => size_of::<ContainedResourceDescriptor>(),
             Self::MagicRef(_) => size_of::<ContainedMagicRefDescriptor>(),
             Self::Fun(_) => size_of::<ResidentFunDescriptor>(),
             _ => 0,

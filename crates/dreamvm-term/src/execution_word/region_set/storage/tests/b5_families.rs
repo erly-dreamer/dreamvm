@@ -118,6 +118,7 @@ fn physical_boxed_requested_bytes(owner: &RegionSetOwner) -> usize {
         .map(|slot| match &slot.record {
             physical::ColdRecord::Fun(record) => size_of_val(&**record),
             physical::ColdRecord::ExternalRef(record) => size_of_val(&**record),
+            physical::ColdRecord::Resource(record) => size_of_val(&**record),
 
             physical::ColdRecord::MagicRef(record) => size_of_val(&**record),
             _ => 0,
@@ -162,6 +163,7 @@ fn fresh_requested_bytes(plan: &B5LayoutPlan) -> usize {
             .map(|record| match record.kind {
                 DescriptorRecordKind::ResidentFun => size_of::<ResidentFunDescriptor>(),
                 DescriptorRecordKind::ResidentRef => size_of::<ResidentRefDescriptor>(),
+                DescriptorRecordKind::ResidentResource => size_of::<ContainedResourceDescriptor>(),
                 DescriptorRecordKind::ResidentMagicRef => size_of::<ContainedMagicRefDescriptor>(),
                 _ => 0,
             })
@@ -350,6 +352,8 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
                 physical_boxed_requested_bytes(&small),
                 if name == "ref" {
                     size_of::<ResidentRefDescriptor>()
+                } else if name == "resource" {
+                    size_of::<ContainedResourceDescriptor>()
                 } else {
                     0
                 }
@@ -740,7 +744,7 @@ fn b5_magic_ref_owner_preserves_every_constructible_shell_and_exact_layout() {
     );
     assert_eq!(
         fresh_requested_bytes(&two) - fresh_requested_bytes(&mixed),
-        size_of::<ContainedMagicRefDescriptor>()
+        size_of::<ContainedMagicRefDescriptor>() - size_of::<ContainedResourceDescriptor>()
     );
     assert_eq!(
         fresh_requested_bytes(&two) - fresh_requested_bytes(&one),
@@ -1242,12 +1246,14 @@ fn b5_resource_owner_has_exact_layout_identity_and_explicit_close_separation() {
     let two_plan = B5LayoutPlan::prepare(&two_resources).unwrap();
     assert_eq!(size_of::<ResidentResourceDescriptor>(), 32);
     assert_eq!(
-        fresh_requested_bytes(&reserved_plan),
-        fresh_requested_bytes(&resource_plan)
+        fresh_requested_bytes(&resource_plan) - fresh_requested_bytes(&reserved_plan),
+        size_of::<ContainedResourceDescriptor>()
     );
     assert_eq!(
         fresh_requested_bytes(&two_plan) - fresh_requested_bytes(&resource_plan),
-        size_of::<physical::ColdSlot>() + 2 * size_of::<u32>()
+        size_of::<physical::ColdSlot>()
+            + 2 * size_of::<u32>()
+            + size_of::<ContainedResourceDescriptor>()
     );
     assert_eq!(two_plan.records[0].index, 0);
     assert_eq!(two_plan.records[1].index, 1);

@@ -22671,7 +22671,7 @@ fn drop_cold_record(record: ColdRecord) {
     #[cfg(test)]
     let kind = record.kind();
     match record {
-        ColdRecord::Resource(record) => drop(record.into_inner()),
+        ColdRecord::Resource(record) => drop(ControlBox::into_inner(record).into_inner()),
         ColdRecord::MagicRef(record) => drop(ControlBox::into_inner(record).into_inner()),
         record => drop(record),
     }

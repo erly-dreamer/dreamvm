@@ -706,9 +706,13 @@ impl<'a> MessageSource<'a> {
                                 identity: record.port().identity.clone(),
                             })
                         }
-                        DescriptorRecordKind::ResidentResource => ColdRecord::Resource(
-                            ContainedResourceDescriptor::new(record.resource().resource.clone()),
-                        ),
+                        DescriptorRecordKind::ResidentResource => ColdRecord::prepare(
+                            ResidentDescriptorInput::Resource(ContainedResourceDescriptor::new(
+                                record.resource().resource.clone(),
+                            )),
+                            &capture_allocator(),
+                        )
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
                         DescriptorRecordKind::ResidentMagicRef => ColdRecord::prepare(
                             ResidentDescriptorInput::MagicRef(
                                 ContainedMagicRefDescriptor::deferred(

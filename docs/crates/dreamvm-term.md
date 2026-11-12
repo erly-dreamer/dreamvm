@@ -25,8 +25,10 @@ comes from the typed variant. The cold directory keeps stable ordinals across
 Minor collection; its `cold_len` is the directory extent, while occupied count,
 Young enumeration and the LIFO vacant-slot index are maintained separately.
 Vacancies retain their generation so reused coordinates reject stale words.
-Allocation origins follow buffers through replacement and transfer. Raw and
-coallocated representations grant no current unsafe permission.
+Allocation origins follow buffers through replacement and transfer. Rare
+resource shells use allocator-attributed boxes; bookkeeping withdraws the box
+extent and releases its allocation before invoking the contained finalizer.
+Raw and coallocated representations grant no current unsafe permission.
 
 Internal PIDs use an immediate execution word with the owning core's retained
 VM domain supplying their implicit node identity. Construction proves exact
