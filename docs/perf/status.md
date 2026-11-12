@@ -8,6 +8,17 @@ per-row minima from incompatible products. The
 [historical baseline](runs/pre-c1-c3-baseline-summary.md) preserves its workloads
 and settings. Current pinned OTP separately owns semantic correctness.
 
+## Young construction
+
+The [young construction comparison](runs/young-construction-comparison-2026-11-12.md)
+qualifies fitting cursor construction, borrowed ETF events and checked map
+updates against a frozen post-M7 control. Whole-command instructions fall
+18.60% for the retained ETF input, 5.26% for parsing and 6.77% for compilation.
+Map marginal instructions improve 2.03%; marginal CPU does not establish a
+gain. The candidate remains substantially slower than the retained
+historical-source control. These local gains do not establish full-basket
+recovery or release acceptance.
+
 ## Native wake and fitting local sends
 
 The [native wake and fitting-send comparison](runs/native-wake-and-fitting-send-2026-11-11.md)

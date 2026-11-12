@@ -26,6 +26,7 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-11
 
+- [Young construction comparison, 2026-11-12](young-construction-comparison-2026-11-12.md)
 - [Young-cursor ETF and split screen, 2026-11-11](young-cursor-etf-screen-2026-11-11.md)
 - [Native wake and fitting local sends, 2026-11-11](native-wake-and-fitting-send-2026-11-11.md)
 - [Three-way structural forensic attribution, 2026-11-09](three-way-forensic-attribution-2026-11-09.md)
