@@ -148,7 +148,6 @@ impl RegionSetResidentFields {
                     }
                     let children = match plan.kind {
                         DescriptorRecordKind::ResidentFun => &record.fun().children.slots,
-                        DescriptorRecordKind::ResidentFlatMap => &record.flat_map().children.slots,
                         DescriptorRecordKind::ResidentNativeRecord => {
                             &record.native_record().children.slots
                         }

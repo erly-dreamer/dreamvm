@@ -462,7 +462,7 @@ pub(super) fn order<'a>(
                                     let a_flat = wide_flat(a_source, a)?;
                                     let b_flat = wide_flat(b_source, b)?;
                                     // Indexed means semantic order, not raw pair order:
-                                    // resident Flat fields use flat_map_field_word;
+                                    // resident Flat fields use their checked canonical order;
                                     // Fragment fields use the actual root's canonical
                                     // publication schedule, also used by literals.
                                     if matches!(

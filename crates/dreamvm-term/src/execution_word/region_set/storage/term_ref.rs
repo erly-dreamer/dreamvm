@@ -468,20 +468,6 @@ fn visit_internal_refs_in_source(
                                 visit(descriptor.identity.words());
                             }
                         }
-                        DescriptorRecordKind::ResidentFlatMap => {
-                            let ResidentDescriptorView::FlatMap(map) = owner
-                                .project_descriptor_in_source(qualified, Some(source))
-                                .map_err(|_| malformed())?
-                            else {
-                                return Err(malformed());
-                            };
-                            if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
-                                return Err(malformed());
-                            }
-                            for child in map.children.slots.iter().rev().copied() {
-                                push_word(&mut stack, child, false)?;
-                            }
-                        }
                         DescriptorRecordKind::ResidentFun => {
                             let projection = owner
                                 .project_fun_descriptor_in_source(qualified, Some(source))
@@ -1791,16 +1777,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                             None => Ok(1),
                         }
                     }
-                    DescriptorRecordKind::ResidentFlatMap => {
-                        let ResidentDescriptorView::FlatMap(map) = self
-                            .owner
-                            .project_descriptor_in_source(qualified, Some(&source))
-                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-                        else {
-                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
-                        };
-                        Ok(saturating_u32(map.pair_count))
-                    }
                     _ => Ok(1),
                 }
             }
@@ -1947,16 +1923,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                     ResidentDescriptorView::Pid(_) => LexicalTermClass::Pid,
                     ResidentDescriptorView::Port(_) => LexicalTermClass::Port,
                     ResidentDescriptorView::Resource(_) => LexicalTermClass::Resource,
-                    ResidentDescriptorView::FlatMap(map) => {
-                        if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
-                            return Err(PersistentMapRejection::SemanticContract {
-                                message: "live resident flat map is not canonical at build",
-                            });
-                        }
-                        LexicalTermClass::Map {
-                            pairs: map.pair_count,
-                        }
-                    }
                     ResidentDescriptorView::NativeRecord(record) => {
                         LexicalTermClass::NativeRecord {
                             fields: record.field_count(),
@@ -2857,51 +2823,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                     None => {}
                 }
             }
-        }
-
-        if let Some(ResidentDescriptorView::FlatMap(map)) = self.external_descriptor()? {
-            for index in 0..map.pair_count {
-                let key_slot = index
-                    .checked_mul(2)
-                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                let value_slot = key_slot
-                    .checked_add(1)
-                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                let key_word = map
-                    .children
-                    .slots
-                    .get(key_slot)
-                    .copied()
-                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                let value_word = map
-                    .children
-                    .slots
-                    .get(value_slot)
-                    .copied()
-                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                self.owner
-                    .validate_owner_term_word(key_word)
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                self.owner
-                    .validate_owner_term_word(value_word)
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                let key_ref = RegionSetTermRef {
-                    owner: self.owner,
-                    word: key_word,
-                    source: None,
-                    _thread_bound: PhantomData,
-                };
-                let value_ref = RegionSetTermRef {
-                    owner: self.owner,
-                    word: value_word,
-                    source: None,
-                    _thread_bound: PhantomData,
-                };
-                if !visit(key_ref, value_ref) {
-                    break;
-                }
-            }
-            return Ok(Some(map.pair_count));
         }
 
         Ok(None)
@@ -3910,7 +3831,6 @@ impl<'owner> RegionSetTermRef<'owner> {
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::Pid(_)
-            | ResidentDescriptorView::FlatMap(_)
             | ResidentDescriptorView::BinaryLease(_)
             | ResidentDescriptorView::MatchContext(_)
             | ResidentDescriptorView::NativeRecord(_) => Ok(None),
@@ -4007,7 +3927,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                 | ResidentDescriptorView::Port(_)
                 | ResidentDescriptorView::Resource(_)
                 | ResidentDescriptorView::Pid(_)
-                | ResidentDescriptorView::FlatMap(_)
                 | ResidentDescriptorView::BinaryLease(_)
                 | ResidentDescriptorView::MatchContext(_)
                 | ResidentDescriptorView::NativeRecord(_),
@@ -4168,7 +4087,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                 | ResidentDescriptorView::MagicRef(_)
                 | ResidentDescriptorView::Resource(_)
                 | ResidentDescriptorView::Pid(_)
-                | ResidentDescriptorView::FlatMap(_)
                 | ResidentDescriptorView::BinaryLease(_)
                 | ResidentDescriptorView::MatchContext(_)
                 | ResidentDescriptorView::NativeRecord(_),
@@ -4220,7 +4138,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                 | ResidentDescriptorView::Ref(_)
                 | ResidentDescriptorView::Port(_)
                 | ResidentDescriptorView::Pid(_)
-                | ResidentDescriptorView::FlatMap(_)
                 | ResidentDescriptorView::BinaryLease(_)
                 | ResidentDescriptorView::MatchContext(_)
                 | ResidentDescriptorView::NativeRecord(_),
@@ -4294,7 +4211,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                 | ResidentDescriptorView::Ref(_)
                 | ResidentDescriptorView::Port(_)
                 | ResidentDescriptorView::Pid(_)
-                | ResidentDescriptorView::FlatMap(_)
                 | ResidentDescriptorView::BinaryLease(_)
                 | ResidentDescriptorView::MatchContext(_)
                 | ResidentDescriptorView::NativeRecord(_),
@@ -4427,7 +4343,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                 | ResidentDescriptorView::Port(_)
                 | ResidentDescriptorView::Resource(_)
                 | ResidentDescriptorView::Pid(_)
-                | ResidentDescriptorView::FlatMap(_)
                 | ResidentDescriptorView::BinaryLease(_)
                 | ResidentDescriptorView::MatchContext(_)
                 | ResidentDescriptorView::NativeRecord(_),
@@ -5347,12 +5262,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                     } else {
                         Err(malformed())
                     }
-                }
-                DescriptorRecordKind::ResidentFlatMap => {
-                    if reference.word_offset() != 0 {
-                        return Err(malformed());
-                    }
-                    Ok(PreparedResidentMapIterationSelection::Flat)
                 }
                 _ => Err(malformed()),
             }
@@ -6764,7 +6673,6 @@ impl<'owner> RegionSetTermRef<'owner> {
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::Pid(_)
-            | ResidentDescriptorView::FlatMap(_)
             | ResidentDescriptorView::BinaryLease(_)
             | ResidentDescriptorView::MatchContext(_)
             | ResidentDescriptorView::NativeRecord(_) => Ok(None),
@@ -6876,7 +6784,6 @@ impl<'owner> RegionSetTermRef<'owner> {
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::Pid(_)
-            | ResidentDescriptorView::FlatMap(_)
             | ResidentDescriptorView::BinaryLease(_)
             | ResidentDescriptorView::MatchContext(_)
             | ResidentDescriptorView::NativeRecord(_) => Ok(None),
@@ -6938,7 +6845,6 @@ impl<'owner> RegionSetTermRef<'owner> {
             | ResidentDescriptorView::BigInt(_)
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::Resource(_)
-            | ResidentDescriptorView::FlatMap(_)
             | ResidentDescriptorView::BinaryLease(_)
             | ResidentDescriptorView::MatchContext(_)
             | ResidentDescriptorView::NativeRecord(_) => Ok(None),

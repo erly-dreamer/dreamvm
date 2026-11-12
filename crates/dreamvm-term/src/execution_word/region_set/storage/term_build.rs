@@ -1088,9 +1088,9 @@ impl<'build> TermBuilder<'build> {
     /// resident native results. Keys must be unique and already follow the
     /// BEAM total-term order. Validating their canonical identities before
     /// destination resolution preserves unique lexical input. Small-map
-    /// preparation reorders the resolved pairs into VM atom-registry order before claiming
-    /// [`FlatMapPhysicalOrder::CanonicalAtBuild`], matching loaded and detached
-    /// runtime maps without exposing execution words to the caller.
+    /// preparation reorders resolved pairs into VM atom-registry order,
+    /// matching loaded and detached runtime maps without exposing execution
+    /// words to the caller.
     ///
     /// # Errors
     ///

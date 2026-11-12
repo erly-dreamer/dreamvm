@@ -1125,32 +1125,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         {
             return Ok(None);
         }
-        if let Some((reference, map)) =
-            owner.map_update_flat_descriptor_with_open_source(word, open_source)
-        {
-            // The targeted projection qualifies this owner's live header and
-            // exact descriptor. Its marker is the same semantic source marker.
-            owner
-                .live_header()
-                .map_err(|_| {
-                    map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)
-                })?
-                .marker
-                .validate_domain_liveness()
-                .map_err(|_| {
-                    map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)
-                })?;
-            if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
-                return Err(map_map_update_plan_rejection(
-                    PersistentMapRejection::SemanticContract {
-                        message: "live resident flat map is not canonical at build",
-                    },
-                ));
-            }
-            return Ok(Some(LiveSemanticObject::Resident(
-                LiveResidentSemanticObject::Descriptor(reference),
-            )));
-        }
         if let Ok(DecodedExecutionWord::Direct(reference)) = word.decode() {
             if open_source.is_none() {
                 *open_source = Some(LiveB5Source::open_region_set_detach(owner).map_err(|_| {

@@ -1224,37 +1224,6 @@ impl RegionSetOwner {
                                         ),
                                     }
                                 }
-                                DescriptorRecordKind::ResidentFlatMap => {
-                                    let ResidentDescriptorView::FlatMap(map) = self
-                                        .project_descriptor_in_source(descriptor, Some(&live))
-                                        .map_err(portable_hash_projection)?
-                                    else {
-                                        return Err(RegionSetPortableHashRejection::Projection);
-                                    };
-                                    let count = map.children.len();
-                                    let additional = 1 + usize::from(count != 0);
-                                    need_traversal!(
-                                        additional,
-                                        RegionSetPortableHashWork::Resident(root),
-                                        work_charged
-                                    );
-                                    session.work.push(RegionSetPortableHashWork::End);
-                                    if count != 0 {
-                                        session.work.push(
-                                            RegionSetPortableHashWork::FlatMapChildren {
-                                                source: root,
-                                                next: 0,
-                                                count,
-                                            },
-                                        );
-                                    }
-                                    emit!(
-                                        PortableHashEvent::BeginMap {
-                                            pair_count: map.pair_count,
-                                        },
-                                        work_charged
-                                    );
-                                }
                                 DescriptorRecordKind::ResidentNativeRecord => {
                                     let ResidentDescriptorView::NativeRecord(record) = self
                                         .project_descriptor_in_source(descriptor, Some(&live))

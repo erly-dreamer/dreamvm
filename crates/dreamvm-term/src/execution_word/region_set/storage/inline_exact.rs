@@ -431,9 +431,6 @@ impl RegionSetTermRef<'_> {
                     reference,
                 )?;
                 match qualified.kind {
-                    DescriptorRecordKind::ResidentFlatMap => {
-                        self.flat_map_query_bounded(&socket, qualified, key, &mut work)
-                    }
                     _ => Ok(RegionSetInlineMapQuery::Undecided),
                 }
             }
@@ -678,48 +675,5 @@ impl RegionSetTermRef<'_> {
             .validate_decoded_owner_term_in_source(decoded, Some(&socket.live.source))
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
         Ok(RegionSetInlineMapQuery::Present(Some(word)))
-    }
-
-    fn flat_map_query_bounded<Key>(
-        &self,
-        socket: &SocketMessageSource<'_>,
-        qualified: DescriptorReference,
-        key: &Key,
-        work: &mut InlineWork,
-    ) -> Result<RegionSetInlineMapQuery, PersistentMapRejection>
-    where
-        Key: ExactMapKeySemanticSource,
-    {
-        let ResidentDescriptorView::FlatMap(map) = self
-            .owner
-            .project_descriptor_in_source(qualified, Some(&socket.live.source))
-            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
-        else {
-            return Ok(RegionSetInlineMapQuery::Undecided);
-        };
-        let immediate = ImmediateKey::of(&key.root_value()?);
-        for pair in map.children.slots.chunks_exact(2) {
-            if !work.charge(1) {
-                return Ok(RegionSetInlineMapQuery::Undecided);
-            }
-            let equal = match &immediate {
-                Some(immediate) => immediate.matches(pair[0])?,
-                None => match semantic_values_equal_bounded(
-                    socket,
-                    socket.word_value(pair[0])?,
-                    key,
-                    key.root_value()?,
-                    SemanticEquality::Exact,
-                    work,
-                )? {
-                    Some(equal) => equal,
-                    None => return Ok(RegionSetInlineMapQuery::Undecided),
-                },
-            };
-            if equal {
-                return self.owner_value_word(socket, pair[1]);
-            }
-        }
-        Ok(RegionSetInlineMapQuery::Absent)
     }
 }

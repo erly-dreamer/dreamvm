@@ -19,7 +19,6 @@ pub(super) enum ColdRecord {
     Resource(ControlBox<ContainedResourceDescriptor, OriginAllocator>),
     ExternalPid(ResidentPidDescriptor),
     Fun(ControlBox<ResidentFunDescriptor, OriginAllocator>),
-    FlatMap(ResidentFlatMapDescriptor),
     LiteralArea(ResidentLiteralArea),
     BinaryLease(ResidentBinaryLeaseDescriptor),
     MatchContext(ResidentMatchContextDescriptor),
@@ -65,7 +64,6 @@ impl ColdRecord {
                 ControlBox::try_new_in(record, allocator.clone())
                     .map_err(|_| B5BuildRejection::AllocationFailure)?,
             ),
-            ResidentDescriptorInput::FlatMap(record) => Self::FlatMap(record),
             ResidentDescriptorInput::BinaryLease(record) => Self::BinaryLease(record),
             ResidentDescriptorInput::MatchContext(record) => Self::MatchContext(record),
             ResidentDescriptorInput::NativeRecord(record) => Self::NativeRecord(record),
@@ -83,7 +81,6 @@ impl ColdRecord {
             Self::Resource(_) => DescriptorRecordKind::ResidentResource,
             Self::ExternalPid(_) => DescriptorRecordKind::ResidentPid,
             Self::Fun(_) => DescriptorRecordKind::ResidentFun,
-            Self::FlatMap(_) => DescriptorRecordKind::ResidentFlatMap,
             Self::LiteralArea(_) => DescriptorRecordKind::ResidentLiteralArea,
             Self::BinaryLease(_) => DescriptorRecordKind::ResidentBinaryLease,
             Self::MatchContext(_) => DescriptorRecordKind::ResidentMatchContext,
@@ -124,16 +121,6 @@ impl ColdRecord {
                 .carrier
                 .heap_words(record.children.len())
                 .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
-            Self::FlatMap(record) => {
-                if record.pair_count == 0 {
-                    MAP_HEADER_FLATMAP_WORDS
-                } else {
-                    MAP_HEADER_FLATMAP_WORDS
-                        .checked_add(1)
-                        .and_then(|header| header.checked_add(record.pair_count.checked_mul(2)?))
-                        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?
-                }
-            }
             Self::BinaryLease(record)
                 if !record.borrowed_immutable && record.purpose == BinaryLeasePurpose::Ordinary =>
             {
@@ -198,13 +185,6 @@ impl ColdRecord {
         }
     }
 
-    pub(super) fn flat_map(&self) -> &ResidentFlatMapDescriptor {
-        match self {
-            Self::FlatMap(record) => record,
-            _ => panic!("a qualified record retains its FlatMap kind"),
-        }
-    }
-
     pub(super) fn literal_area(&self) -> &ResidentLiteralArea {
         match self {
             Self::LiteralArea(record) => record,
@@ -237,13 +217,6 @@ impl ColdRecord {
         match self {
             Self::Fun(record) => record,
             _ => panic!("a qualified record retains its Fun kind"),
-        }
-    }
-
-    pub(super) fn flat_map_mut(&mut self) -> &mut ResidentFlatMapDescriptor {
-        match self {
-            Self::FlatMap(record) => record,
-            _ => panic!("a qualified record retains its FlatMap kind"),
         }
     }
 

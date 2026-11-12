@@ -208,8 +208,7 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
                         false
                     }
                 } else {
-                    self.qualified_descriptor_view(reference)?.0.kind
-                        == DescriptorRecordKind::ResidentFlatMap
+                    false
                 }
             }
             _ => false,
@@ -1014,16 +1013,6 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
                     SemanticCanonicalIdentity::pid(&value.identity, node, creation)
                 })))
             }
-            Ok(ResidentDescriptorView::FlatMap(map)) => {
-                if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
-                    return Err(PersistentMapRejection::SemanticContract {
-                        message: "live resident flat map is not canonical at build",
-                    });
-                }
-                Ok(SemanticValue::Object(LiveSemanticObject::Resident(
-                    LiveResidentSemanticObject::Descriptor(qualified),
-                )))
-            }
             Ok(ResidentDescriptorView::NativeRecord(_)) => Ok(SemanticValue::Object(
                 LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(qualified)),
             )),
@@ -1223,24 +1212,6 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
                         }),
                     }
                 }
-                DescriptorRecordKind::ResidentFlatMap => {
-                    let ResidentDescriptorView::FlatMap(map) = self
-                        .owner
-                        .project_descriptor_in_source(reference, Some(&self.source))
-                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
-                    else {
-                        return Err(PersistentMapRejection::InvalidFragmentProjection);
-                    };
-                    if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
-                        return Err(PersistentMapRejection::SemanticContract {
-                            message: "live resident flat map is not canonical at build",
-                        });
-                    }
-                    Ok(SemanticObjectHeader::Map {
-                        pair_count: map.pair_count,
-                        field_count: map.children.len(),
-                    })
-                }
                 DescriptorRecordKind::ResidentNativeRecord => {
                     let ResidentDescriptorView::NativeRecord(record) = self
                         .owner
@@ -1265,24 +1236,6 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
                 _ => Err(PersistentMapRejection::InvalidFragmentProjection),
             },
         }
-    }
-
-    pub(super) fn flat_map_physical_pair(
-        map: &ResidentFlatMapDescriptor,
-        canonical_pair: usize,
-    ) -> Result<usize, PersistentMapRejection> {
-        if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
-            return Err(PersistentMapRejection::SemanticContract {
-                message: "live resident flat map is not canonical at build",
-            });
-        }
-        Self::flat_map_pair_position(map.pair_count, canonical_pair, |pair| {
-            map.children
-                .slots
-                .get(pair * 2)
-                .copied()
-                .ok_or(PersistentMapRejection::InvalidFragmentProjection)
-        })
     }
 
     fn flat_map_pair_position(
@@ -1358,66 +1311,6 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
         Ok(order[canonical_pair - start]
             .expect("the atom run is populated")
             .0)
-    }
-
-    pub(super) fn flat_map_loader_field_word(
-        map: &ResidentFlatMapDescriptor,
-        index: usize,
-    ) -> Result<ExecutionWord, PersistentMapRejection> {
-        if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
-            return Err(PersistentMapRejection::SemanticContract {
-                message: "live resident flat map is not canonical at build",
-            });
-        }
-        let physical = if index < map.pair_count {
-            index
-                .checked_mul(2)
-                .ok_or(PersistentMapRejection::CounterOverflow)?
-        } else {
-            index
-                .checked_sub(map.pair_count)
-                .and_then(|pair| pair.checked_mul(2))
-                .and_then(|offset| offset.checked_add(1))
-                .ok_or(PersistentMapRejection::CounterOverflow)?
-        };
-        map.children
-            .slots
-            .get(physical)
-            .copied()
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
-    }
-
-    pub(super) fn flat_map_field_word(
-        map: &ResidentFlatMapDescriptor,
-        index: usize,
-    ) -> Result<ExecutionWord, PersistentMapRejection> {
-        if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
-            return Err(PersistentMapRejection::SemanticContract {
-                message: "live resident flat map is not canonical at build",
-            });
-        }
-        let total_fields = map
-            .pair_count
-            .checked_mul(2)
-            .ok_or(PersistentMapRejection::CounterOverflow)?;
-        if index >= total_fields {
-            return Err(PersistentMapRejection::InvalidFragmentProjection);
-        }
-        let (canonical_pair, is_value) = if index < map.pair_count {
-            (index, false)
-        } else {
-            (index - map.pair_count, true)
-        };
-        let physical_pair = Self::flat_map_physical_pair(map, canonical_pair)?;
-        let physical = physical_pair
-            .checked_mul(2)
-            .and_then(|offset| offset.checked_add(usize::from(is_value)))
-            .ok_or(PersistentMapRejection::CounterOverflow)?;
-        map.children
-            .slots
-            .get(physical)
-            .copied()
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
     }
 
     pub(super) fn resident_field_word(
@@ -1659,20 +1552,6 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
                     .get(index)
                     .copied()
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection),
-                DescriptorRecordKind::ResidentFlatMap => {
-                    let ResidentDescriptorView::FlatMap(map) = self
-                        .owner
-                        .project_descriptor_in_source(reference, Some(&self.source))
-                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
-                    else {
-                        return Err(PersistentMapRejection::InvalidFragmentProjection);
-                    };
-                    if loader_order {
-                        Self::flat_map_loader_field_word(map, index)
-                    } else {
-                        Self::flat_map_field_word(map, index)
-                    }
-                }
                 DescriptorRecordKind::ResidentNativeRecord => {
                     let ResidentDescriptorView::NativeRecord(record) = self
                         .owner
@@ -2904,32 +2783,6 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         };
         match self.canonical_root_object(role)? {
-            LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(reference))
-                if reference.kind == DescriptorRecordKind::ResidentFlatMap =>
-            {
-                let ResidentDescriptorView::FlatMap(flat) = self
-                    .source
-                    .owner
-                    .project_descriptor_in_source(reference, Some(&self.source.source))
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
-                else {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                };
-                if flat.pair_count != pair_count || pair >= pair_count {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                }
-                let value_field = pair_count
-                    .checked_add(pair)
-                    .ok_or(PersistentMapRejection::CounterOverflow)?;
-                let word = LiveRegionSemanticSource::flat_map_field_word(flat, value_field)?;
-                let pin = self
-                    .source
-                    .owner
-                    .with_owner_term_ref(word, |term| term.pin())
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                Ok(PreparedGetMapElementsValueSelection::Resident(pin))
-            }
             LiveSemanticObject::Resident(object) => {
                 let SemanticObjectHeader::Map {
                     pair_count: observed_pair_count,

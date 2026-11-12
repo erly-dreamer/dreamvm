@@ -148,10 +148,9 @@ use detach::{
     validate_detach_binary_lease_key,
 };
 use lexical_semantic::{
-    compare_flat_lookup_immediate_tuple, compare_flat_lookup_immediate_word,
-    compare_flat_point_immediate_scalar_order, compare_flat_point_immediate_tuple_order,
-    find_flat_lookup_immediate_key, finish_lexical_semantic_pair, map_lexical_semantic_rejection,
-    reject_lexical_semantic_pair,
+    compare_flat_lookup_immediate_tuple, compare_flat_point_immediate_scalar_order,
+    compare_flat_point_immediate_tuple_order, finish_lexical_semantic_pair,
+    map_lexical_semantic_rejection, reject_lexical_semantic_pair,
 };
 use map_update::{
     is_immediate_execution_word, map_map_update_plan_rejection,
@@ -1045,63 +1044,6 @@ impl ResidentMatchContextDescriptor {
     }
 }
 
-/// Physical order retained by a resident flat map.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "exercised only by the dreamvm-term tests")
-)]
-enum FlatMapPhysicalOrder {
-    CanonicalAtBuild = 1,
-    RetainedLifecycleOrder = 2,
-}
-
-/// Exact resident child owner for one flat map.
-#[repr(C)]
-struct ResidentFlatMapDescriptor {
-    children: ResidentChildren,
-    pair_count: usize,
-    order: FlatMapPhysicalOrder,
-}
-
-impl ResidentFlatMapDescriptor {
-    #[cfg(test)]
-    fn new(
-        pair_count: usize,
-        order: FlatMapPhysicalOrder,
-        children: Box<[ExecutionWord]>,
-    ) -> Result<Self, DescriptorInputRejection> {
-        let expected = pair_count
-            .checked_mul(2)
-            .ok_or(DescriptorInputRejection::ChildCountOverflow)?;
-        if children.len() != expected {
-            return Err(DescriptorInputRejection::FlatMapChildCount {
-                pair_count,
-                children: children.len(),
-            });
-        }
-        Ok(Self {
-            children: ResidentChildren::new(children),
-            pair_count,
-            order,
-        })
-    }
-
-    fn validate(&self) -> Result<(), DescriptorPayloadRejection> {
-        let expected = self
-            .pair_count
-            .checked_mul(2)
-            .ok_or(DescriptorPayloadRejection::ChildCountOverflow)?;
-        if self.children.len() != expected {
-            return Err(DescriptorPayloadRejection::FlatMapChildCount {
-                pair_count: self.pair_count,
-                children: self.children.len(),
-            });
-        }
-        Ok(())
-    }
-}
 
 /// Physical record edges: the actual definition tuple, then stored values.
 /// Public record projections enumerate values in definition order only.
@@ -1348,7 +1290,6 @@ enum ResidentDescriptorInput {
     Resource(ContainedResourceDescriptor),
     Pid(ResidentPidDescriptor),
     Fun(ResidentFunDescriptor),
-    FlatMap(ResidentFlatMapDescriptor),
     BinaryLease(ResidentBinaryLeaseDescriptor),
     MatchContext(ResidentMatchContextDescriptor),
     NativeRecord(ResidentNativeRecordDescriptor),
@@ -1365,7 +1306,6 @@ impl ResidentDescriptorInput {
             Self::Resource(_) => DescriptorRecordKind::ResidentResource,
             Self::Pid(_) => DescriptorRecordKind::ResidentPid,
             Self::Fun(_) => DescriptorRecordKind::ResidentFun,
-            Self::FlatMap(_) => DescriptorRecordKind::ResidentFlatMap,
             Self::BinaryLease(_) => DescriptorRecordKind::ResidentBinaryLease,
             Self::MatchContext(_) => DescriptorRecordKind::ResidentMatchContext,
             Self::NativeRecord(_) => DescriptorRecordKind::ResidentNativeRecord,
@@ -1389,7 +1329,6 @@ enum DescriptorRecordKind {
     ResidentPort = 0x86,
     ResidentResource = 0x87,
     ResidentPid = 0x88,
-    ResidentFlatMap = 0x8a,
     ResidentBinaryLease = 0x8c,
     ResidentMatchContext = 0x8e,
     ResidentNativeRecord = 0x8f,
@@ -1397,7 +1336,7 @@ enum DescriptorRecordKind {
 }
 
 impl DescriptorRecordKind {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 12] = [
         Self::Vacant,
         Self::ResidentBigInt,
         Self::ResidentRef,
@@ -1406,7 +1345,6 @@ impl DescriptorRecordKind {
         Self::ResidentPort,
         Self::ResidentResource,
         Self::ResidentPid,
-        Self::ResidentFlatMap,
         Self::ResidentBinaryLease,
         Self::ResidentMatchContext,
         Self::ResidentNativeRecord,
@@ -1423,7 +1361,6 @@ impl DescriptorRecordKind {
             Self::ResidentPort => Layout::new::<ResidentPortDescriptor>(),
             Self::ResidentResource => Layout::new::<ResidentResourceDescriptor>(),
             Self::ResidentPid => Layout::new::<ResidentPidDescriptor>(),
-            Self::ResidentFlatMap => Layout::new::<ResidentFlatMapDescriptor>(),
             Self::ResidentBinaryLease => Layout::new::<ResidentBinaryLeaseDescriptor>(),
             Self::ResidentMatchContext => Layout::new::<ResidentMatchContextDescriptor>(),
             Self::ResidentNativeRecord => Layout::new::<ResidentNativeRecordDescriptor>(),
@@ -1578,7 +1515,6 @@ const _: () = {
     assert!(size_of::<ResidentResourceDescriptor>() == 32);
     assert!(align_of::<ResidentResourceDescriptor>() == 8);
     assert!(size_of::<ResidentPidDescriptor>() == 24);
-    assert!(size_of::<ResidentFlatMapDescriptor>() == 32);
     assert!(size_of::<ResidentBinaryLeaseDescriptor>() == 64);
     assert!(size_of::<ResidentMatchContextDescriptor>() == 24);
     assert!(size_of::<ResidentNativeRecordDescriptor>() == 16);
@@ -1707,7 +1643,6 @@ const fn assert_published_storage_is_send(kind: DescriptorRecordKind) {
         DescriptorRecordKind::ResidentPort => assert_send::<ResidentPortDescriptor>(),
         DescriptorRecordKind::ResidentResource => assert_send::<ResidentResourceDescriptor>(),
         DescriptorRecordKind::ResidentPid => assert_send::<ResidentPidDescriptor>(),
-        DescriptorRecordKind::ResidentFlatMap => assert_send::<ResidentFlatMapDescriptor>(),
         DescriptorRecordKind::ResidentBinaryLease => {
             assert_send::<ResidentBinaryLeaseDescriptor>();
         }
@@ -7877,16 +7812,6 @@ impl<'owner> LiveB5Source<'owner> {
                 // SAFETY: same trusted concrete-record premise.
                 let _ = record.pid();
             }
-            DescriptorRecordKind::ResidentFlatMap => {
-                // SAFETY: the trusted slot kind and exact record plan select
-                // the concrete initialized payload.
-                let payload = record.flat_map();
-                if self.domain_pinned {
-                    debug_assert!(payload.validate().is_ok());
-                } else {
-                    payload.validate()?;
-                }
-            }
             DescriptorRecordKind::ResidentLiteralArea => {
                 let area = record.literal_area();
                 let root = area.resolve_external_root(reference).ok_or(
@@ -8744,25 +8669,16 @@ enum DirectRelocationTail {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DescriptorInputRejection {
-    #[cfg(test)]
-    ChildCountOverflow,
     BigInt(BigIntPayloadRejection),
-    #[cfg(test)]
-    FlatMapChildCount {
-        pair_count: usize,
-        children: usize,
-    },
     MatchContext(MatchContextPayloadRejection),
     NativeRecordDefinitionMissing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DescriptorPayloadRejection {
-    ChildCountOverflow,
     BigInt(BigIntPayloadRejection),
     MagicRef(MagicRefDescriptorRejection),
     InvalidFun,
-    FlatMapChildCount { pair_count: usize, children: usize },
     BinaryLease(BinaryOwnerLeaseRejection),
     BorrowedBinaryWriter,
     BinaryWindow(BinaryWindowPayloadRejection),
@@ -9744,11 +9660,6 @@ fn remap_prepared_term_build_tail_slots(
             PreparedTermBuildTailRecord::PendingBigInt { .. } => {}
             PreparedTermBuildTailRecord::Resident(record) => match record {
                 ColdRecord::Fun(record) => {
-                    for word in &mut record.children.slots {
-                        rewrite_child(word)?;
-                    }
-                }
-                ColdRecord::FlatMap(record) => {
                     for word in &mut record.children.slots {
                         rewrite_child(word)?;
                     }
@@ -12280,13 +12191,6 @@ impl RegionSetOwner {
         // or field reference escapes this lexical visit.
         {
             match plan.kind {
-                DescriptorRecordKind::ResidentFlatMap => {
-                    let value = record.flat_map();
-                    value
-                        .validate()
-                        .map_err(|e| map_fragment_relocation_rejection(e.into()))?;
-                    visit(index, &value.children.slots)
-                }
                 DescriptorRecordKind::ResidentNativeRecord => {
                     let value = record.native_record();
                     value
@@ -12321,9 +12225,6 @@ impl RegionSetOwner {
             .expect("prevalidated field retains its descriptor ordinal")
             .record;
         match record.kind() {
-            DescriptorRecordKind::ResidentFlatMap => {
-                record.flat_map_mut().children.slots[child] = copied;
-            }
             DescriptorRecordKind::ResidentNativeRecord => {
                 record.native_record_mut().children.slots[child] = copied;
             }
@@ -12725,43 +12626,6 @@ impl RegionSetOwner {
             .map_err(|_| TermDomainClockRejection::DomainMismatch)?
             .fragment_heap_copy_destination(lease)
             .map(|_| ())
-    }
-
-    fn map_update_flat_descriptor_with_open_source<'owner>(
-        &'owner self,
-        source: ExecutionWord,
-        open_source: &mut Option<LiveB5Source<'owner>>,
-    ) -> Option<(DescriptorReference, &'owner ResidentFlatMapDescriptor)> {
-        let DecodedExecutionWord::External(reference) = source.decode().ok()? else {
-            return None;
-        };
-        if reference.kind() != ExternalKind::Boxed || reference.word_offset() != 0 {
-            return None;
-        }
-        let one_based_slot = NonZeroU32::new(reference.owner_slot())?;
-        let index = usize::try_from(one_based_slot.get() - 1).ok()?;
-        if open_source.is_none() {
-            *open_source = Some(LiveB5Source::open_region_set_detach(self).ok()?);
-        }
-        let published = open_source.as_ref()?;
-        let (slot, plan, record) = published.record_pointer(index).ok()?;
-        if plan.kind != DescriptorRecordKind::ResidentFlatMap {
-            return None;
-        }
-        // SAFETY: this published owner retains the exact initialized slot;
-        // the targeted projection checks its kind, offset, and extent before
-        // the typed borrow. The payload check matches project_descriptor.
-        let map = record.flat_map();
-        map.validate().ok()?;
-        let (owner_generation, scope_epoch) = self.owner_identity().ok()?;
-        let descriptor = DescriptorReference {
-            one_based_slot,
-            owner_generation,
-            scope_epoch,
-            generation: slot.generation,
-            kind: plan.kind,
-        };
-        Some((descriptor, map))
     }
 
     fn lexical_root_scan_identity(
@@ -14239,13 +14103,6 @@ impl RegionSetOwner {
                 // SAFETY: same qualified concrete-record premise.
                 Ok(ResidentDescriptorView::Pid(record.pid()))
             }
-            DescriptorRecordKind::ResidentFlatMap => {
-                // SAFETY: the qualified slot kind, exact checked record start,
-                // alignment, and complete extent select this concrete type.
-                let descriptor = record.flat_map();
-                descriptor.validate()?;
-                Ok(ResidentDescriptorView::FlatMap(descriptor))
-            }
             DescriptorRecordKind::ResidentBinaryLease => {
                 // SAFETY: the qualified slot kind and checked record extent
                 // select one concrete ordinary lease.
@@ -14512,7 +14369,6 @@ impl RegionSetOwner {
         self.validated_descriptor_locus(one_based_slot)?;
         let record = &mut self.live_core_mut()?.cold[one_based_slot.get() as usize - 1].record;
         let children: &mut [ExecutionWord] = match record.kind() {
-            DescriptorRecordKind::ResidentFlatMap => &mut record.flat_map_mut().children.slots,
             DescriptorRecordKind::ResidentFun => &mut record.fun_mut().children.slots,
             DescriptorRecordKind::ResidentNativeRecord => {
                 &mut record.native_record_mut().children.slots
@@ -14545,25 +14401,6 @@ impl RegionSetOwner {
             return Err(B5ProjectionRejection::IndexOutOfBounds.into());
         }
         core.direct_mut(space).words[index] = word;
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn corrupt_flat_map_payload_for_test(
-        &mut self,
-        one_based_slot: NonZeroU32,
-    ) -> Result<(), B5ProjectionRejection> {
-        let (_, kind, _) = self.validated_descriptor_locus(one_based_slot)?;
-        if kind != DescriptorRecordKind::ResidentFlatMap {
-            return Err(B5ProjectionRejection::RecordKindMismatch {
-                expected: DescriptorRecordKind::ResidentFlatMap,
-                observed: kind,
-            });
-        }
-        self.live_core_mut()?.cold[one_based_slot.get() as usize - 1]
-            .record
-            .flat_map_mut()
-            .pair_count = usize::MAX;
         Ok(())
     }
 
@@ -14742,7 +14579,6 @@ enum ResidentDescriptorView<'owner> {
     Port(&'owner ResidentPortDescriptor),
     Resource(&'owner ResidentResourceDescriptor),
     Pid(&'owner ResidentPidDescriptor),
-    FlatMap(&'owner ResidentFlatMapDescriptor),
     BinaryLease(&'owner ResidentBinaryLeaseDescriptor),
     MatchContext(&'owner ResidentMatchContextDescriptor),
     NativeRecord(&'owner ResidentNativeRecordDescriptor),
@@ -16186,26 +16022,6 @@ fn initialize_relocated_descriptors(
                 let source_descriptor = source_record.pid();
                 ResidentDescriptorInput::Pid(ResidentPidDescriptor {
                     identity: source_descriptor.identity.clone(),
-                })
-            }
-            DescriptorRecordKind::ResidentFlatMap => {
-                // SAFETY: the validated source plan selects this complete
-                // concrete record for the duration of the source borrow.
-                let source_descriptor = source_record.flat_map();
-                source_descriptor.validate()?;
-                let children = rewrite_descriptor_children(
-                    &source_descriptor.children.slots,
-                    one_based_slot,
-                    source,
-                    draft.core(),
-                    collection,
-                    faults,
-                    work,
-                )?;
-                ResidentDescriptorInput::FlatMap(ResidentFlatMapDescriptor {
-                    children: ResidentChildren::new(children),
-                    pair_count: source_descriptor.pair_count,
-                    order: source_descriptor.order,
                 })
             }
             DescriptorRecordKind::ResidentBinaryLease => {
@@ -20638,25 +20454,6 @@ fn detach_descriptor_plan(
                 field_count: descriptor.children.len(),
             })
         }
-        DescriptorRecordKind::ResidentFlatMap => {
-            // SAFETY: the qualified slot and exact record kind select one
-            // initialized FlatMap descriptor for the lifetime of `source`.
-            let descriptor = record.flat_map();
-            descriptor
-                .validate()
-                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-            let pair_count = descriptor.children.len() / 2;
-            Ok(RegionSetDetachDescriptorPlan {
-                shape: FragmentObjectShape::FlatMap,
-                fragment_span: descriptor
-                    .children
-                    .len()
-                    .checked_add(if pair_count == 0 { 3 } else { 4 })
-                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
-                manifest: None,
-                field_count: descriptor.children.len(),
-            })
-        }
         DescriptorRecordKind::ResidentNativeRecord => {
             // SAFETY: the qualified slot and exact record kind select one
             // initialized NativeRecord descriptor for the lifetime of `source`.
@@ -22027,26 +21824,6 @@ fn extend_b5_reachability(
                             )?;
                         }
                     }
-                    DescriptorRecordKind::ResidentFlatMap => {
-                        // SAFETY: same checked concrete-record premise.
-                        let descriptor = record.flat_map();
-                        descriptor.validate()?;
-                        for (child_index, child) in
-                            descriptor.children.slots.iter().copied().enumerate()
-                        {
-                            push_b5_trace_work(
-                                pending,
-                                traversal_bound,
-                                (
-                                    child,
-                                    RelocationWordLocation::DescriptorChild {
-                                        one_based_slot,
-                                        index: child_index,
-                                    },
-                                ),
-                            )?;
-                        }
-                    }
                     DescriptorRecordKind::ResidentBinaryLease => {
                         unreachable!("support-only leases are rejected before visitation")
                     }
@@ -22322,15 +22099,6 @@ fn reachable_cold_heap_words(
                             .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
                     )
                 }
-                DescriptorRecordKind::ResidentFlatMap => {
-                    let descriptor = record.flat_map();
-                    descriptor.validate()?;
-                    Some(if descriptor.pair_count == 0 {
-                        3
-                    } else {
-                        4 + 2 * descriptor.pair_count
-                    })
-                }
                 DescriptorRecordKind::ResidentNativeRecord => {
                     let descriptor = record.native_record();
                     descriptor.validate()?;
@@ -22435,12 +22203,6 @@ fn b5_trace_traversal_bound(
                 // SAFETY: checked concrete-record premise.
                 let descriptor = record.fun();
                 descriptor.validate_marker(source.marker())?;
-                descriptor.children.len()
-            }
-            DescriptorRecordKind::ResidentFlatMap => {
-                // SAFETY: checked concrete-record premise.
-                let descriptor = record.flat_map();
-                descriptor.validate()?;
                 descriptor.children.len()
             }
             DescriptorRecordKind::ResidentBinaryLease => {

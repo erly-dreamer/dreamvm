@@ -881,35 +881,6 @@ impl RegionSetTermReadLoan<'_> {
                     }
                 }
                 match term.external_descriptor()?.ok_or_else(invalid)? {
-                    ResidentDescriptorView::FlatMap(map) => {
-                        let index = match cursor.phase {
-                            MapPhase::Initial => 0,
-                            MapPhase::Indexed(index) => index,
-                            MapPhase::Complete => return Ok(None),
-                            _ => return Err(invalid()),
-                        };
-                        if index == map.pair_count {
-                            cursor.phase = MapPhase::Complete;
-                            return Ok(None);
-                        }
-                        let pair = (
-                            map.children
-                                .slots
-                                .get(index * 2)
-                                .copied()
-                                .ok_or_else(invalid)?,
-                            map.children
-                                .slots
-                                .get(index * 2 + 1)
-                                .copied()
-                                .ok_or_else(invalid)?,
-                        );
-                        cursor.phase = MapPhase::Indexed(index + 1);
-                        Ok(Some((
-                            RegionSetEtfEncodeValue::resident(pair.0),
-                            RegionSetEtfEncodeValue::resident(pair.1),
-                        )))
-                    }
                     _ => Err(invalid()),
                 }
             }

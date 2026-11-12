@@ -1331,19 +1331,6 @@ fn expand_message_graph(
                             .ok_or_else(invalid)?;
                         TermBuildNode::BigInt { sign, limbs }
                     }
-                    DescriptorRecordKind::ResidentFlatMap => {
-                        match super::message_flat_map::expand_flat_map(
-                            reader,
-                            word,
-                            &allocator,
-                            &mut values,
-                            &mut work,
-                            reuse_literal,
-                        )? {
-                            Some(node) => node,
-                            None => return Ok(MessageExpansion::Unsupported),
-                        }
-                    }
                     DescriptorRecordKind::ResidentMatchContext => {
                         let (binary, bit_position, bit_end) = reader
                             .with_term_ref(word, |term| match term.external_descriptor() {

@@ -1648,36 +1648,6 @@ impl RegionSetOwner {
             });
         }
 
-        // A positive Flat atom lookup needs no descendant-root admission.
-        // Bound the probe by this invocation's work allowance; failed probes
-        // keep the original membership continuation and refusal ordering.
-        if purpose == PreparedLexicalSemanticPurpose::MapMembership
-            && starting_clear
-            && let Some(query) = root_atom_registry_index(right)
-            && let PreparedLexicalSemanticOperandRef::Resident(word) = left
-            && let Some((_, map)) =
-                self.map_update_flat_descriptor_with_open_source(word, open_source)
-            && map.order == FlatMapPhysicalOrder::CanonicalAtBuild
-            && let Some(selected) = (0..map.pair_count.min(work_budget)).position(|candidate| {
-                LiveRegionSemanticSource::flat_map_field_word(map, candidate).is_ok_and(
-                    |key_word| {
-                        matches!(
-                            key_word.decode(),
-                            Ok(DecodedExecutionWord::Atom(index)) if index == query
-                        )
-                    },
-                )
-            })
-        {
-            workspace.clear();
-            return Ok(
-                PreparedMapUpdateCandidateSemanticProgress::ReadyMembership {
-                    work_charged: selected + 1,
-                    selected: Some(selected),
-                },
-            );
-        }
-
         if starting_clear
             && matches!(
                 purpose,
@@ -1876,157 +1846,6 @@ impl RegionSetOwner {
             // A qualified immediate Flat key uses OTP's same-word point
             // comparison. Keep the existing membership cursor, selection
             // receipt and pair task so a boxed candidate resumes unchanged.
-            if matches!(
-                purpose,
-                PreparedLexicalSemanticPurpose::MapMembership
-                    | PreparedLexicalSemanticPurpose::GetMapElements
-            ) && work_charged < work_budget
-                && workspace.semantic.scalar_cursor.is_none()
-                && workspace.semantic.pair_tasks.len() == 1
-                && let Some(source) = open_source.as_ref()
-                && let PreparedLexicalSemanticOperandRef::Resident(query) = right
-                && is_immediate_execution_word(query)
-                && let Some(membership) = workspace.semantic.map_membership
-                && let PreparedLexicalSemanticObjectLocus::RootedResident(map_role) = membership.map
-                && matches!(workspace.semantic.pair_tasks.last(),
-                    Some(PreparedLexicalSemanticPairTask::Values {
-                        left: PreparedLexicalSemanticValueLocus::Child { object, index },
-                        right: PreparedLexicalSemanticValueLocus::Root,
-                        relation: PreparedLexicalSemanticRelation::ExactEquality,
-                    }) if *object == membership.map && *index == membership.next_candidate)
-            {
-                let map_word = roots.word(map_role).ok_or_else(|| {
-                    workspace.clear();
-                    PreparedMapUpdateCandidateSemanticFailure {
-                        rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
-                            PreparedMapUpdateSemanticPlanRejection::RoleMismatch,
-                        ),
-                        work_charged,
-                    }
-                })?;
-                let attempt = (|| {
-                    if purpose == PreparedLexicalSemanticPurpose::GetMapElements {
-                        workspace.semantic.revalidate_get_map_elements_selection(
-                            workspace.resident_publication.as_ref().ok_or(
-                                PreparedLexicalSemanticWorkspaceRejection::PublicationChanged,
-                            )?,
-                            authority
-                                .activated()
-                                .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?
-                                .qualification(),
-                        )?;
-                    }
-                    let operation = workspace
-                        .semantic
-                        .operation
-                        .as_ref()
-                        .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?;
-                    if operation.purpose != purpose {
-                        return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
-                    }
-                    if !operation.identity.same_publication(
-                        workspace
-                            .resident_publication
-                            .as_ref()
-                            .expect("qualified publication"),
-                    ) {
-                        return Err(PreparedLexicalSemanticWorkspaceRejection::PublicationChanged);
-                    }
-                    if !operation.qualification.matches_authority(authority) {
-                        return Err(
-                            PreparedLexicalSemanticWorkspaceRejection::ActivatedOwnerChanged,
-                        );
-                    }
-                    if wire_identity.is_none() {
-                        *wire_identity =
-                            Some(source.marker().current_vm_wire_identity().map_err(|_| {
-                                map_lexical_semantic_rejection(
-                                    PersistentMapRejection::InvalidFragmentProjection,
-                                )
-                            })?);
-                    }
-                    compare_flat_lookup_immediate_word(
-                        self,
-                        source,
-                        wire_identity.as_ref().expect("captured wire identity"),
-                        map_word,
-                        membership.next_candidate,
-                        query,
-                    )
-                    .map_err(map_lexical_semantic_rejection)
-                })()
-                .map_err(|rejection| {
-                    workspace.clear();
-                    PreparedMapUpdateCandidateSemanticFailure {
-                        rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(rejection),
-                        work_charged,
-                    }
-                })?;
-                if let Some(equal) = attempt {
-                    work_charged = work_charged.checked_add(1).ok_or_else(|| {
-                        workspace.clear();
-                        PreparedMapUpdateCandidateSemanticFailure {
-                            rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
-                                PreparedLexicalSemanticWorkspaceRejection::Capacity,
-                            ),
-                            work_charged,
-                        }
-                    })?;
-                    if equal {
-                        workspace.semantic.pair_tasks.pop();
-                        if work_charged == work_budget {
-                            return Ok(PreparedMapUpdateCandidateSemanticProgress::Pending {
-                                work_charged,
-                            });
-                        }
-                        let result = finish_lexical_semantic_pair(
-                            &mut workspace.semantic,
-                            purpose,
-                            PreparedLexicalSemanticRelation::ExactEquality,
-                        )
-                        .map_err(|rejection| {
-                            workspace.clear();
-                            PreparedMapUpdateCandidateSemanticFailure {
-                                rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
-                                    rejection,
-                                ),
-                                work_charged,
-                            }
-                        })?;
-                        let PreparedLexicalSemanticResult::Membership(selected) = result else {
-                            unreachable!("a qualified lookup finishes its membership receipt");
-                        };
-                        return Ok(
-                            PreparedMapUpdateCandidateSemanticProgress::ReadyMembership {
-                                work_charged,
-                                selected,
-                            },
-                        );
-                    }
-                    let progress =
-                        reject_lexical_semantic_pair(&mut workspace.semantic, work_charged)
-                            .map_err(|rejection| PreparedMapUpdateCandidateSemanticFailure {
-                                rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
-                                    rejection,
-                                ),
-                                work_charged,
-                            })?;
-                    if progress.is_some() {
-                        return Ok(
-                            PreparedMapUpdateCandidateSemanticProgress::ReadyMembership {
-                                work_charged,
-                                selected: None,
-                            },
-                        );
-                    }
-                    if work_charged == work_budget {
-                        return Ok(PreparedMapUpdateCandidateSemanticProgress::Pending {
-                            work_charged,
-                        });
-                    }
-                    continue;
-                }
-            }
 
             // A Flat candidate with immediate tuple fields needs no extra
             // descendant root. Keep the normal selection receipt and miss path.
@@ -2533,35 +2352,7 @@ impl RegionSetOwner {
                             work_charged,
                         }
                     })?;
-                let mut probe_work = 0;
-                let next_candidate = if let (
-                    PreparedLexicalSemanticOperandRef::Resident(map_word),
-                    PreparedLexicalSemanticOperandRef::Resident(query),
-                    Some(source),
-                ) = (left, right, open_source.as_ref())
-                {
-                    find_flat_lookup_immediate_key(
-                        self,
-                        source,
-                        map_word,
-                        query,
-                        work_budget - work_charged,
-                        &mut probe_work,
-                    )
-                    .map_err(|rejection| {
-                        workspace.clear();
-                        PreparedMapUpdateCandidateSemanticFailure {
-                            rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
-                                map_lexical_semantic_rejection(rejection),
-                            ),
-                            work_charged: work_charged + probe_work,
-                        }
-                    })?
-                    .unwrap_or(0)
-                } else {
-                    0
-                };
-                work_charged += probe_work;
+                let next_candidate = 0;
                 workspace.semantic.operation = Some(PreparedLexicalSemanticOperation {
                     identity,
                     qualification: authority.retain_qualification(),
@@ -3662,12 +3453,5 @@ impl RegionSetOwner {
         #[cfg(feature = "test-observability")]
         crate::storage_access_observation::note_semantic_child_root_admission();
         Ok(())
-    }
-
-    pub(super) fn map_update_flat_descriptor(
-        &self,
-        source: ExecutionWord,
-    ) -> Option<(DescriptorReference, &ResidentFlatMapDescriptor)> {
-        self.map_update_flat_descriptor_with_open_source(source, &mut None)
     }
 }

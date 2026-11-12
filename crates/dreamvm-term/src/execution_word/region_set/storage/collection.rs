@@ -820,7 +820,6 @@ impl RegionSetOwner {
             let record = &mut source.cold[patch.slot].record;
             match record {
                 ColdRecord::Fun(value) => value.children.slots[patch.child] = patch.word,
-                ColdRecord::FlatMap(value) => value.children.slots[patch.child] = patch.word,
                 ColdRecord::MatchContext(value) => {
                     debug_assert_eq!(patch.child, 0);
                     value.source = patch.word;
@@ -2391,13 +2390,6 @@ impl RegionSetOwner {
                         rewrite_child(child, word)?;
                     }
                 }
-                DescriptorRecordKind::ResidentFlatMap => {
-                    let descriptor = record.flat_map();
-                    descriptor.validate()?;
-                    for (child, word) in descriptor.children.slots.iter().copied().enumerate() {
-                        rewrite_child(child, word)?;
-                    }
-                }
                 DescriptorRecordKind::ResidentBinaryLease => {
                     record.binary_lease().validate_process_ownership()?;
                     binary_generation =
@@ -2889,7 +2881,6 @@ fn new_young_reachability_trace(
         }
         let children = match record {
             ColdRecord::Fun(value) => value.children.len(),
-            ColdRecord::FlatMap(value) => value.children.len(),
             ColdRecord::NativeRecord(value) => value.children.len(),
             ColdRecord::MatchContext(_) => 1,
             _ => 0,
@@ -2979,7 +2970,6 @@ fn young_trace_traversal_bound(
         let (_, _, record) = source.record_pointer(index as usize)?;
         let children = match record {
             ColdRecord::Fun(value) => value.children.len(),
-            ColdRecord::FlatMap(value) => value.children.len(),
             ColdRecord::NativeRecord(value) => value.children.len(),
             ColdRecord::MatchContext(_) => 1,
             _ => 0,
@@ -7234,7 +7224,6 @@ pub(super) fn semantic_heap_observation(
                         | DescriptorRecordKind::ResidentPort
                         | DescriptorRecordKind::ResidentPid
                         | DescriptorRecordKind::ResidentBinaryLease
-                        | DescriptorRecordKind::ResidentFlatMap
                 ) {
                     continue;
                 }
@@ -7265,13 +7254,6 @@ pub(super) fn semantic_heap_observation(
                     }
                     ResidentDescriptorView::Pid(value) => {
                         usize::try_from(value.identity.beam_heap_words()).unwrap()
-                    }
-                    ResidentDescriptorView::FlatMap(map) => {
-                        if map.pair_count == 0 {
-                            3
-                        } else {
-                            4 + 2 * map.pair_count
-                        }
                     }
                     ResidentDescriptorView::BinaryLease(value) => {
                         if value.borrowed_immutable {

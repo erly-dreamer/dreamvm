@@ -62,7 +62,6 @@ pub(super) enum ExactSource<'a> {
 
 #[derive(Clone, Copy)]
 enum FlatMapView<'a> {
-    Descriptor(&'a ResidentFlatMapDescriptor),
     Resident {
         source: &'a LiveRegionSemanticSource<'a>,
         object: LiveResidentSemanticObject,
@@ -73,16 +72,12 @@ enum FlatMapView<'a> {
 impl FlatMapView<'_> {
     fn pair_count(self) -> usize {
         match self {
-            Self::Descriptor(flat) => flat.pair_count,
             Self::Resident { pair_count, .. } => pair_count,
         }
     }
 
     fn loader_field_word(self, index: usize) -> Result<ExecutionWord, PersistentMapRejection> {
         match self {
-            Self::Descriptor(flat) => {
-                LiveRegionSemanticSource::flat_map_loader_field_word(flat, index)
-            }
             Self::Resident { source, object, .. } => {
                 source.resident_loader_field_word(object, index)
             }
@@ -177,8 +172,8 @@ impl<'a> ExactSource<'a> {
         let Self::Resident(source) = self else {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         };
-        let reference = match object {
-            LiveResidentSemanticObject::Descriptor(reference) => reference,
+        match object {
+            LiveResidentSemanticObject::Descriptor(_) => Ok(None),
             LiveResidentSemanticObject::Direct { space, start } => {
                 let Some(view) = DirectMapAllocationView::at(&source.live.source, space, start)
                     .map_err(semantic_source::map_direct_hamt_semantic_rejection)?
@@ -210,19 +205,7 @@ impl<'a> ExactSource<'a> {
                     pair_count,
                 }));
             }
-        };
-        if reference.kind != DescriptorRecordKind::ResidentFlatMap {
-            return Ok(None);
         }
-        let ResidentDescriptorView::FlatMap(flat) = source
-            .live
-            .owner
-            .project_descriptor_in_source(reference, Some(&source.live.source))
-            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
-        else {
-            return Err(PersistentMapRejection::InvalidFragmentProjection);
-        };
-        Ok(Some(FlatMapView::Descriptor(flat)))
     }
 
     fn same_source(&self, other: &Self) -> bool {

@@ -288,9 +288,7 @@ fn describe_message_node(
             }
             if matches!(
                 plan.kind,
-                DescriptorRecordKind::Vacant
-                    | DescriptorRecordKind::ResidentBinaryLease
-                    | DescriptorRecordKind::ResidentFlatMap
+                DescriptorRecordKind::Vacant | DescriptorRecordKind::ResidentBinaryLease
             ) {
                 return Ok(None);
             }

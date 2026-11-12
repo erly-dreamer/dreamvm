@@ -8,7 +8,6 @@ struct DirectFlatMapUpdateView {
     source_word: ExecutionWord,
     pair_count: usize,
     keys_tuple: Option<ExecutionWord>,
-    descriptor_reference: Option<DescriptorReference>,
     source_hamt: bool,
     // Keys and values stay in physical source order. Membership routes retain
     // their selected physical slot separately from the canonical route ordinal.
@@ -141,15 +140,6 @@ impl RegionSetOwner {
             .descriptor_reference_in_source(one_based, Some(&published))
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
         match descriptor.kind {
-            DescriptorRecordKind::ResidentFlatMap => {
-                let ResidentDescriptorView::FlatMap(_) = self
-                    .project_descriptor_in_source(descriptor, Some(&published))
-                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?
-                else {
-                    return Err(PreparedMapUpdateSemanticPlanRejection::MapRoot);
-                };
-                Ok(PreparedMapUpdateSourceKind::Flat)
-            }
             _ => Err(PreparedMapUpdateSemanticPlanRejection::MapRoot),
         }
     }
@@ -548,7 +538,6 @@ impl RegionSetOwner {
             source_word: shape.source_word,
             pair_count: shape.pair_count,
             keys_tuple: Some(shape.keys_tuple),
-            descriptor_reference: None,
             source_hamt: false,
             membership_physical_pair,
             keys,
@@ -563,21 +552,11 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         source: ExecutionWord,
     ) -> Result<usize, PreparedMapUpdateSemanticPlanRejection> {
-        let identity = self
-            .root_scan_identity(lease)
+        self.root_scan_identity(lease)
             .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
-        if let Some(shape) = self.map_update_direct_flat_shape(source)? {
-            return Ok(shape.pair_count);
-        }
-        self.shallow_validate_root_word(&identity, source)
-            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
-        let (_, map) = self
-            .map_update_flat_descriptor(source)
-            .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
-        if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
-            return Err(PreparedMapUpdateSemanticPlanRejection::MapRoot);
-        }
-        Ok(map.pair_count)
+        self.map_update_direct_flat_shape(source)?
+            .map(|shape| shape.pair_count)
+            .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)
     }
 
     /// Prepare one source-free Flat key root for point insertion ordering.
@@ -787,7 +766,6 @@ impl RegionSetOwner {
                     .ok()
                     .flatten()
                     .is_none()
-                && self.map_update_flat_descriptor(current_map).is_none()
             {
                 return Err(RegionSetMapUpdatePointRejection::SourceChanged);
             }
@@ -893,18 +871,8 @@ impl RegionSetOwner {
                 .ok()
                 .flatten()
                 .map(|shape| shape.pair_count)
-                .or_else(|| {
-                    self.map_update_flat_descriptor(current_map)
-                        .map(|(_, descriptor)| descriptor.pair_count)
-                })
                 .ok_or(RegionSetMapUpdatePointRejection::SourceChanged)?;
-            let descriptor_order_valid =
-                self.map_update_flat_descriptor(current_map)
-                    .is_none_or(|(_, descriptor)| {
-                        descriptor.order == FlatMapPhysicalOrder::CanonicalAtBuild
-                    });
-            if !descriptor_order_valid
-                || observed_pair_count != pair_count
+            if observed_pair_count != pair_count
                 || match route {
                     PreparedMapUpdatePointRoute::FlatReplace { .. }
                     | PreparedMapUpdatePointRoute::FlatRemove { .. } => pair >= pair_count,
@@ -1395,7 +1363,6 @@ impl RegionSetOwner {
                     .ok()
                     .flatten()
                     .is_none()
-                && self.map_update_flat_descriptor(current_map).is_none()
             {
                 return Err(RegionSetMapUpdatePointRejection::SourceChanged);
             }
@@ -1473,71 +1440,7 @@ impl RegionSetOwner {
             );
         }
 
-        // A legacy cold Flat descriptor has no shared keys tuple. Convert its
-        // checked physical pairs into the same direct-map writer used by
-        // Fragment and LiteralArea Flat maps. The replacement receives a real
-        // keys Tuple and never publishes another cold Flat descriptor.
-        let (reference, descriptor) = self
-            .map_update_flat_descriptor(current_map)
-            .ok_or(RegionSetMapUpdatePointRejection::SourceChanged)?;
-        if descriptor.order != FlatMapPhysicalOrder::CanonicalAtBuild
-            || descriptor.pair_count != receipt.base_candidate_count
-        {
-            return Err(RegionSetMapUpdatePointRejection::RouteChanged);
-        }
-        let child_count = descriptor
-            .pair_count
-            .checked_mul(2)
-            .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?;
-        if descriptor.children.slots.len() != child_count {
-            return Err(RegionSetMapUpdatePointRejection::SourceChanged);
-        }
-        let mut keys = Vec::new();
-        let mut values = Vec::new();
-        keys.try_reserve_exact(descriptor.pair_count)
-            .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
-        values
-            .try_reserve_exact(descriptor.pair_count)
-            .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
-        let membership_physical_pair = membership_pair
-            .filter(|pair| *pair < descriptor.pair_count)
-            .map(|pair| {
-                LiveRegionSemanticSource::flat_map_physical_pair(descriptor, pair)
-                    .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)
-            })
-            .transpose()?;
-        for physical_pair in 0..descriptor.pair_count {
-            keys.push(
-                LiveRegionSemanticSource::flat_map_loader_field_word(descriptor, physical_pair)
-                    .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?,
-            );
-            values.push(
-                LiveRegionSemanticSource::flat_map_loader_field_word(
-                    descriptor,
-                    descriptor.pair_count + physical_pair,
-                )
-                .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?,
-            );
-        }
-        let view = DirectFlatMapUpdateView {
-            source_word: current_map,
-            pair_count: descriptor.pair_count,
-            keys_tuple: None,
-            descriptor_reference: Some(reference),
-            source_hamt: false,
-            membership_physical_pair,
-            keys,
-            values,
-        };
-        self.prepare_direct_flat_map_update_point_candidate(
-            lease,
-            existing_roots,
-            receipt,
-            view,
-            baseline,
-            faults,
-            root_coverage,
-        )
+        Err(RegionSetMapUpdatePointRejection::SourceChanged)
     }
 
     #[allow(
@@ -1555,10 +1458,6 @@ impl RegionSetOwner {
         root_coverage: MapUpdatePointRootCoverage,
     ) -> Result<PreparedRegionSetMapUpdatePoint, RegionSetMapUpdatePointRejection> {
         const FLAT_MAP_LIMIT: usize = 32;
-        let expected_child_count = view
-            .pair_count
-            .checked_mul(2)
-            .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?;
         if view.keys.len() != view.pair_count || view.values.len() != view.pair_count {
             return Err(RegionSetMapUpdatePointRejection::SourceChanged);
         }
@@ -1675,14 +1574,6 @@ impl RegionSetOwner {
             self.map_update_direct_hamt_shape(map_word)
                 .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?
                 .is_some_and(|(_, pair_count)| pair_count == view.pair_count)
-        } else if let Some(expected_reference) = view.descriptor_reference {
-            self.map_update_flat_descriptor(map_word)
-                .is_some_and(|(reference, descriptor)| {
-                    reference == expected_reference
-                        && descriptor.order == FlatMapPhysicalOrder::CanonicalAtBuild
-                        && descriptor.pair_count == view.pair_count
-                        && descriptor.children.slots.len() == expected_child_count
-                })
         } else {
             self.map_update_direct_flat_shape(map_word)
                 .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?
@@ -2246,7 +2137,6 @@ impl RegionSetOwner {
                     source_word: current_map,
                     pair_count,
                     keys_tuple: None,
-                    descriptor_reference: None,
                     source_hamt: true,
                     membership_physical_pair: Some(removed),
                     keys,
@@ -2428,10 +2318,6 @@ impl RegionSetOwner {
         root_coverage: MapUpdatePointRootCoverage,
     ) -> Result<PreparedRegionSetMapUpdatePoint, RegionSetMapUpdatePointRejection> {
         const FLAT_MAP_LIMIT: usize = 32;
-        let expected_child_count = view
-            .pair_count
-            .checked_mul(2)
-            .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?;
         if view.keys.len() != view.pair_count || view.values.len() != view.pair_count {
             return Err(RegionSetMapUpdatePointRejection::SourceChanged);
         }
@@ -2510,15 +2396,7 @@ impl RegionSetOwner {
         if map_word != view.source_word {
             return Err(RegionSetMapUpdatePointRejection::SourceChanged);
         }
-        let source_matches = if let Some(expected_reference) = view.descriptor_reference {
-            self.map_update_flat_descriptor(map_word)
-                .is_some_and(|(reference, descriptor)| {
-                    reference == expected_reference
-                        && descriptor.order == FlatMapPhysicalOrder::CanonicalAtBuild
-                        && descriptor.pair_count == view.pair_count
-                        && descriptor.children.slots.len() == expected_child_count
-                })
-        } else {
+        let source_matches = {
             self.map_update_direct_flat_shape(map_word)
                 .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?
                 .is_some_and(|shape| {

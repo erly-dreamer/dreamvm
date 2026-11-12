@@ -12,7 +12,6 @@ enum SharedSizeLocus {
     Direct { space: DirectSpace, index: usize },
     Descriptor(NonZeroU32),
     BinRef(usize),
-    FlatMapKeys(Box<[u64]>),
     DirectHamtNode(DirectHamtNodeRef),
 }
 
@@ -489,57 +488,6 @@ fn traverse(
                             DescriptorRecordKind::ResidentMatchContext => {
                                 let desc = record.match_context();
                                 work_stack.push(Work::Word(desc.source));
-                            }
-                            DescriptorRecordKind::ResidentFlatMap => {
-                                let desc = record.flat_map();
-                                let pair_count = desc.pair_count;
-                                if pair_count == 0 {
-                                    if count_words {
-                                        *total_words = total_words
-                                            .checked_add(3)
-                                            .ok_or(RegionSetTermProjectionRejection::Allocation)?;
-                                    }
-                                } else {
-                                    if count_words {
-                                        let container_words = u64::try_from(pair_count)
-                                            .ok()
-                                            .and_then(|w| w.checked_add(3))
-                                            .ok_or(RegionSetTermProjectionRejection::Allocation)?;
-                                        *total_words = total_words
-                                            .checked_add(container_words)
-                                            .ok_or(RegionSetTermProjectionRejection::Allocation)?;
-                                    }
-
-                                    let mut keys = Vec::with_capacity(pair_count);
-                                    for i in 0..pair_count {
-                                        keys.push(desc.children.slots[2 * i].raw());
-                                    }
-                                    let key_tuple_locus =
-                                        SharedSizeLocus::FlatMapKeys(keys.into_boxed_slice());
-                                    if !literal_coords.contains(&key_tuple_locus)
-                                        && visited.insert(key_tuple_locus)
-                                    {
-                                        if count_words {
-                                            let key_words = u64::try_from(pair_count)
-                                                .ok()
-                                                .and_then(|w| w.checked_add(1))
-                                                .ok_or(
-                                                    RegionSetTermProjectionRejection::Allocation,
-                                                )?;
-                                            *total_words =
-                                                total_words.checked_add(key_words).ok_or(
-                                                    RegionSetTermProjectionRejection::Allocation,
-                                                )?;
-                                        }
-                                        for i in (0..pair_count).rev() {
-                                            work_stack.push(Work::Word(desc.children.slots[2 * i]));
-                                        }
-                                    }
-
-                                    for i in (0..pair_count).rev() {
-                                        work_stack.push(Work::Word(desc.children.slots[2 * i + 1]));
-                                    }
-                                }
                             }
                             _ => {
                                 return Err(
