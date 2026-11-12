@@ -4055,20 +4055,6 @@ impl PreparedResidentDeliveryRoute {
         }
     }
 
-    /// Prepare the exact owner-local resident action.
-    /// This does not publish a message or qualify a receiver heap.
-    #[doc(hidden)]
-    pub fn prepare_owner_local_message_copy<O: ResidentOwner>(
-        &self,
-        owner: &mut O,
-    ) -> Option<(Pid, O::PreparedOwnerLocalArrival)> {
-        let PreparedResidentDeliveryTarget::OwnerLocal(target) = &self.0 else {
-            return None;
-        };
-        let prepared = owner.prepare_owner_local_arrival(target).ok()??;
-        Some((target.clone(), prepared))
-    }
-
     /// Observe the exact original destination of a local routed arrival.
     #[doc(hidden)]
     pub fn same_owner_arrival_pid(&self) -> Option<&Pid> {

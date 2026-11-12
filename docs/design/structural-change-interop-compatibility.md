@@ -186,8 +186,8 @@ cost.
 
 - Direct application to a quiet receiver must end with the receiver's
   existing wake: the owner-local arrival action the fitting send commits
-  today (`try_dispatcher_owner_local_send`, `send.rs:396`, through
-  `prepare_owner_local_message_copy`, `crates/dreamvm-process/src/table.rs:3660`).
+  (`try_dispatcher_owner_local_send` through the route's
+  `with_quiet_owner_local_message_copy` loan).
   For a native host that wake nominates its owner service; skipping it is a
   lost wake, observed as a hang. The S3 law for every new effect kind (alias,
   self, monitor) is "applied and woken exactly as the drain would". The

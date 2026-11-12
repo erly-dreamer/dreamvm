@@ -11,9 +11,18 @@ use erly_etf::Term;
 
 #[test]
 fn fitting_send_burst_reuses_dispatcher_containment() {
+    run_fitting_send_burst(1);
+}
+
+#[test]
+fn fitting_send_burst_uses_quiet_local_routes_with_sibling_schedulers() {
+    run_fitting_send_burst(4);
+}
+
+fn run_fitting_send_burst(scheduler_count: usize) {
     std::thread::Builder::new()
         .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
-        .spawn(|| {
+        .spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -23,7 +32,11 @@ fn fitting_send_burst_reuses_dispatcher_containment() {
             let mut bifs = BifTable::new();
             bifs.extend_process_bif_resolver();
             let primary = Scheduler::new(AtomTable::default(), bifs).unwrap();
-            let mut schedulers = SchedulerSet::build(primary, 1).into_schedulers();
+            // Keep both real BEAM processes on home zero while sibling homes
+            // enable the shared PID directory and its Routed::Local routes.
+            let mut schedulers =
+                SchedulerSet::build_with_home_of(primary, scheduler_count, Arc::new(|_| 0))
+                    .into_schedulers();
             let scheduler = &mut schedulers[0];
             let mut module = None;
             for name in ["otp/erlang", "otp/maps", "soak_mailbox"] {

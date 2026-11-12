@@ -1,5 +1,6 @@
 //! Running selected send preparation and settlement on the active slot.
 
+use crate::process_kernel::send::OwnerLocalSendCopyAttempt;
 use crate::process_kernel::*;
 
 #[cfg(feature = "beam")]
@@ -790,24 +791,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         message: dreamvm_term::ExecutionWord,
         copy_debit: &mut Option<u32>,
     ) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
-        if let Some((target_pid, action)) =
-            route.prepare_owner_local_message_copy(&mut self.context)
-        {
-            let sender = self.process().pid.clone();
-            return commit_owner_local_send_copy(
-                &mut self.context,
-                containment,
-                source,
-                route,
-                priority,
-                message,
-                &sender,
-                self.vm_registries,
-                target_pid,
-                action,
-                copy_debit,
-            );
-        }
+        let sender = self.process().pid.clone();
+        let route = match commit_owner_local_send_copy(
+            &mut self.context,
+            containment,
+            source,
+            route,
+            priority,
+            message,
+            &sender,
+            self.vm_registries,
+            copy_debit,
+        ) {
+            OwnerLocalSendCopyAttempt::Unavailable(route) => route,
+            OwnerLocalSendCopyAttempt::Declined(route) => return Ok(route),
+            OwnerLocalSendCopyAttempt::Consumed => return Err(()),
+        };
         if route
             .same_owner_arrival_pid()
             .is_none_or(|target| self.context.pending_local_monitor_for(target).is_some())

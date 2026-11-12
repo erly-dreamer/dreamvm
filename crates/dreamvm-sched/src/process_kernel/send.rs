@@ -531,14 +531,6 @@ pub(crate) fn try_dispatcher_owner_local_send(
     let Ok(Some(route)) = context.state.prepare_resident_delivery_route(target) else {
         return Outcome::Miss;
     };
-    let owner_local = if alias.is_none() {
-        let Some(prepared) = route.prepare_owner_local_message_copy(context) else {
-            return Outcome::Miss;
-        };
-        Some(prepared)
-    } else {
-        None
-    };
     // This Dispatcher retains the exact current body and lease. Its resident
     // callbacks cannot install host/fiber or startup attachments; native entry
     // and owning process-BIF settlement return to the slot driver first. A
@@ -557,7 +549,7 @@ pub(crate) fn try_dispatcher_owner_local_send(
         return Outcome::Miss;
     };
     let outcome = if let Some(alias) = alias {
-        commit_owner_local_alias_copy(
+        match commit_owner_local_alias_copy(
             context,
             containment,
             source,
@@ -568,9 +560,11 @@ pub(crate) fn try_dispatcher_owner_local_send(
             sender,
             copy_debit,
             vm,
-        )
+        ) {
+            Ok(route) => OwnerLocalSendCopyAttempt::Unavailable(route),
+            Err(()) => OwnerLocalSendCopyAttempt::Consumed,
+        }
     } else {
-        let (target, action) = owner_local.expect("a PID send retains its prepared Action");
         commit_owner_local_send_copy(
             context,
             containment,
@@ -580,14 +574,14 @@ pub(crate) fn try_dispatcher_owner_local_send(
             message,
             sender,
             vm,
-            target,
-            action,
             copy_debit,
         )
     };
     match outcome {
-        Ok(_) => Outcome::Miss,
-        Err(()) if containment.terminal.holder_drop_panic.is_none() => {
+        OwnerLocalSendCopyAttempt::Unavailable(_) | OwnerLocalSendCopyAttempt::Declined(_) => {
+            Outcome::Miss
+        }
+        OwnerLocalSendCopyAttempt::Consumed if containment.terminal.holder_drop_panic.is_none() => {
             #[cfg(feature = "test-observability")]
             {
                 crate::effect_counters::record_fitting_send_publication();
@@ -597,7 +591,7 @@ pub(crate) fn try_dispatcher_owner_local_send(
             }
             Outcome::Published
         }
-        Err(()) => {
+        OwnerLocalSendCopyAttempt::Consumed => {
             DispatcherEffectContainment::require_terminal(retained);
             Outcome::PublishedStop
         }
@@ -1333,7 +1327,17 @@ pub(super) fn try_dispatcher_self_send(
         .unwrap_or(Outcome::Miss)
 }
 
-// Commit one original OwnerLocal send through disjoint borrowed owners.
+#[cfg(feature = "beam")]
+pub(crate) enum OwnerLocalSendCopyAttempt {
+    /// No quiet producer was borrowed; the routed arrival path may still try.
+    Unavailable(dreamvm_process::PreparedResidentDeliveryRoute),
+    /// The guarded receiver declined. Keep the original owning send fallback.
+    Declined(dreamvm_process::PreparedResidentDeliveryRoute),
+    /// Publication or its required containment consumes the original attempt.
+    Consumed,
+}
+
+// Hold the quiet local producer through the original stopped-peer copy.
 #[cfg(feature = "beam")]
 #[allow(
     clippy::too_many_arguments,
@@ -1348,164 +1352,169 @@ pub(crate) fn commit_owner_local_send_copy(
     message: dreamvm_term::ExecutionWord,
     sender: &DreamPid,
     vm_registries: Option<&dreamvm_bif_erlang::VmRegistries>,
-    target_pid: DreamPid,
-    action: PreparedPendingResident,
     copy_debit: &mut Option<u32>,
-) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
-    let atoms = context.state.atom_table();
-    let receive_vm = vm_registries;
-    let lease = context.state.term_domain_lease();
-    let pending_monitor = context.pending_local_monitor_for(&target_pid);
+) -> OwnerLocalSendCopyAttempt {
+    let mut attempted = false;
+    let mut pending_monitor = None;
+    let mut published_action = None;
     let mut published = false;
     let mut storage: Option<dreamvm_process::PreparedOwnerLocalArrivalStorage> = None;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let result = context.residents.with_stopped_send_peer_terms(
-            &target_pid,
-            action,
-            |peer, mut target, stopped_stack_words, front_publication_ready| {
-                // Fenced receivers retain raw codec coordinates. Keep both direct
-                // publication and the same-owner heap-copy fallback out of their
-                // heap; the original send route still owns detached delivery.
-                if target.is_encode_fenced() {
-                    return (false, false);
-                }
-                let Some(stack_words) = stopped_stack_words else {
-                    return (false, false);
-                };
-                let off_heap = peer.effective_message_queue_data_off_heap();
-                let incoming = reserve_selected_signal_copy_envelope(
-                    target.incoming_message_allocation(!off_heap, stack_words),
-                    None, priority,
-                );
-                let placeholder = target.nil();
-                let direct = peer.with_empty_owner_local_arrival_frontier(|peer| {
-                    match try_commit_owner_local_direct_message(
-                        peer,
-                        &mut target,
-                        source,
-                        lease,
-                        message,
-                        priority,
-                        placeholder,
-                        incoming,
-                        front_publication_ready,
-                        sender,
-                        receive_vm,
-                        pending_monitor.as_ref(),
-                        None,
-                        &mut published,
-                        copy_debit,
-                    ) {
-                        OwnerLocalDirectMessageAttempt::Ineligible => None,
-                        OwnerLocalDirectMessageAttempt::CopyDeclined => Some(false),
-                        OwnerLocalDirectMessageAttempt::Published(completed) => Some(completed),
+        route.with_quiet_owner_local_message_copy(context, |context, target_pid, action| {
+            attempted = true;
+            let atoms = context.state.atom_table();
+            let receive_vm = vm_registries;
+            let lease = context.state.term_domain_lease();
+            pending_monitor = context.pending_local_monitor_for(&target_pid);
+            published_action = Some(action);
+            let result = context.residents.with_stopped_send_peer_terms(
+                &target_pid,
+                action,
+                |peer, mut target, stopped_stack_words, front_publication_ready| {
+                    // Fenced receivers retain raw codec coordinates. Keep both direct
+                    // publication and the same-owner heap-copy fallback out of their
+                    // heap; the original send route still owns detached delivery.
+                    if target.is_encode_fenced() {
+                        return (false, false);
                     }
-                });
-                if let Some(completed) = direct {
-                    return (true, completed);
-                }
-                if pending_monitor.is_some() {
-                    // A miss retains both original sources. Only the owning
-                    // queued cohort may stage this message with its MONITOR;
-                    // an unprefixed copied arrival would reverse their order.
-                    return (false, false);
-                }
-                if storage.is_none() {
-                    storage = dreamvm_process::PreparedOwnerLocalArrivalStorage::try_new().ok();
-                }
-                if storage.is_none() {
-                    return (false, false);
-                }
-                let Some((locator, batch)) = peer.inbox.prepare_owner_local_same_owner_arrival(
-                    target.nil(),
-                    priority,
-                    dreamvm_resources::SelectedMessageFrom::Process(sender.clone()),
-                    dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
-                        off_heap,
-                    ),
-                ) else {
-                    return (false, false);
-                };
-                let pending_fragment_spans = peer.pending_signal_fold_fragment_span_count();
-                let accepted = target
-                    .with_prepared_resident_message_copy(
-                        source,
-                        lease,
-                        &[message],
-                        incoming,
-                        |copy| {
-                            let Some(copy) = copy else {
-                                return false;
-                            };
-                            peer.commit_owner_local_arrival_prepared_with_inbox(
-                                batch,
-                                &mut storage,
-                                |inbox| {
-                                    let Some(mut slot) = inbox
-                                        .prepare_same_owner_arrival_install_with_pending_spans(
-                                            &locator,
-                                            pending_fragment_spans,
-                                        )
-                                    else {
-                                        return false;
-                                    };
-                                    let Some(words) = copy.message_copy_words(0) else {
-                                        return false;
-                                    };
-                                    let debit = selected_message_copy_debit(
-                                        words, None, priority, off_heap, copy.requires_fragment_slot(),
-                                    );
-                                    let fragment_words = copy.fragment_words();
-                                    let Ok(built) = copy.commit_with_fragment_slot(|| {
-                                        slot.try_reserve_fragment_slot(fragment_words)
-                                            .map_err(|_| {
-                                                dreamvm_term::RegionSetTermBuildRejection::Allocation
-                                            })
-                                    }) else {
-                                        return false;
-                                    };
-                                    *copy_debit = Some(debit);
-                                    if slot.install(built).is_err() {
-                                        unreachable!(
-                                            "one prequalified copy fills its original receiver row"
+                    let Some(stack_words) = stopped_stack_words else {
+                        return (false, false);
+                    };
+                    let off_heap = peer.effective_message_queue_data_off_heap();
+                    let incoming = reserve_selected_signal_copy_envelope(
+                        target.incoming_message_allocation(!off_heap, stack_words),
+                        None, priority,
+                    );
+                    let placeholder = target.nil();
+                    let direct = peer.with_empty_owner_local_arrival_frontier(|peer| {
+                        match try_commit_owner_local_direct_message(
+                            peer,
+                            &mut target,
+                            source,
+                            lease,
+                            message,
+                            priority,
+                            placeholder,
+                            incoming,
+                            front_publication_ready,
+                            sender,
+                            receive_vm,
+                            pending_monitor.as_ref(),
+                            None,
+                            &mut published,
+                            copy_debit,
+                        ) {
+                            OwnerLocalDirectMessageAttempt::Ineligible => None,
+                            OwnerLocalDirectMessageAttempt::CopyDeclined => Some(false),
+                            OwnerLocalDirectMessageAttempt::Published(completed) => Some(completed),
+                        }
+                    });
+                    if let Some(completed) = direct {
+                        return (true, completed);
+                    }
+                    if pending_monitor.is_some() {
+                        // A miss retains both original sources. Only the owning
+                        // queued cohort may stage this message with its MONITOR;
+                        // an unprefixed copied arrival would reverse their order.
+                        return (false, false);
+                    }
+                    if storage.is_none() {
+                        storage = dreamvm_process::PreparedOwnerLocalArrivalStorage::try_new().ok();
+                    }
+                    if storage.is_none() {
+                        return (false, false);
+                    }
+                    let Some((locator, batch)) = peer.inbox.prepare_owner_local_same_owner_arrival(
+                        target.nil(),
+                        priority,
+                        dreamvm_resources::SelectedMessageFrom::Process(sender.clone()),
+                        dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
+                            off_heap,
+                        ),
+                    ) else {
+                        return (false, false);
+                    };
+                    let pending_fragment_spans = peer.pending_signal_fold_fragment_span_count();
+                    let accepted = target
+                        .with_prepared_resident_message_copy(
+                            source,
+                            lease,
+                            &[message],
+                            incoming,
+                            |copy| {
+                                let Some(copy) = copy else {
+                                    return false;
+                                };
+                                peer.commit_owner_local_arrival_prepared_with_inbox(
+                                    batch,
+                                    &mut storage,
+                                    |inbox| {
+                                        let Some(mut slot) = inbox
+                                            .prepare_same_owner_arrival_install_with_pending_spans(
+                                                &locator,
+                                                pending_fragment_spans,
+                                            )
+                                        else {
+                                            return false;
+                                        };
+                                        let Some(words) = copy.message_copy_words(0) else {
+                                            return false;
+                                        };
+                                        let debit = selected_message_copy_debit(
+                                            words, None, priority, off_heap, copy.requires_fragment_slot(),
                                         );
-                                    }
-                                    true
-                                },
-                            )
-                            .is_ok()
-                        },
-                    )
-                    .unwrap_or(false);
-                if !accepted {
-                    peer.inbox.cancel_same_owner_arrival(&locator);
+                                        let fragment_words = copy.fragment_words();
+                                        let Ok(built) = copy.commit_with_fragment_slot(|| {
+                                            slot.try_reserve_fragment_slot(fragment_words)
+                                                .map_err(|_| {
+                                                    dreamvm_term::RegionSetTermBuildRejection::Allocation
+                                                })
+                                        }) else {
+                                            return false;
+                                        };
+                                        *copy_debit = Some(debit);
+                                        if slot.install(built).is_err() {
+                                            unreachable!(
+                                                "one prequalified copy fills its original receiver row"
+                                            );
+                                        }
+                                        true
+                                    },
+                                )
+                                .is_ok()
+                            },
+                        )
+                        .unwrap_or(false);
+                    if !accepted {
+                        peer.inbox.cancel_same_owner_arrival(&locator);
+                    }
+                    published = accepted;
+                    let completed = if accepted && front_publication_ready {
+                        publish_same_owner_message_front(
+                            peer,
+                            &mut target,
+                            lease,
+                            atoms,
+                            receive_vm,
+                            &locator,
+                        )
+                    } else {
+                        false
+                    };
+                    (accepted, completed)
+                },
+            );
+            if published {
+                // The original receiver owns the arrival before restoration.
+                // Never replay a send after that irreversible publication.
+                if !matches!(&result, Ok(Some((true, true)))) {
+                    context.residents.commit_pending(action);
                 }
-                published = accepted;
-                let completed = if accepted && front_publication_ready {
-                    publish_same_owner_message_front(
-                        peer,
-                        &mut target,
-                        lease,
-                        atoms,
-                        receive_vm,
-                        &locator,
-                    )
-                } else {
-                    false
-                };
-                (accepted, completed)
-            },
-        );
-        if published {
-            // The original receiver owns the arrival before restoration.
-            // Never replay a send after that irreversible publication.
-            if !matches!(&result, Ok(Some((true, true)))) {
-                context.residents.commit_pending(action);
+                // As in the routed lane, a reported post-publication seat
+                // refusal does not withdraw the accepted original arrival.
+                drop(result);
             }
-            // As in the routed lane, a reported post-publication seat
-            // refusal does not withdraw the accepted original arrival.
-            drop(result);
-        }
+        });
         published
     }));
     if published && let Some((reference, _, _)) = &pending_monitor {
@@ -1516,14 +1525,17 @@ pub(crate) fn commit_owner_local_send_copy(
         crate::effect_counters::record_direct_monitor_send_publication();
     }
     match outcome {
-        Ok(true) => Err(()),
-        Ok(false) => Ok(route),
+        Ok(true) => OwnerLocalSendCopyAttempt::Consumed,
+        Ok(false) if attempted => OwnerLocalSendCopyAttempt::Declined(route),
+        Ok(false) => OwnerLocalSendCopyAttempt::Unavailable(route),
         Err(incident) => {
             if published {
-                context.residents.commit_pending(action);
+                context.residents.commit_pending(
+                    published_action.expect("accepted local publication retains its exact Action"),
+                );
             }
             containment.terminal.holder_drop_panic = Some(incident);
-            Err(())
+            OwnerLocalSendCopyAttempt::Consumed
         }
     }
 }

@@ -278,9 +278,10 @@ prefix remains. A new local monitor with no older parked monitor publishes its
 origin without probing the target heap; the later target half remains ordered.
 Aliases retain the queued cohort for a matching monitor at the shared alias
 copy boundary, including owning settlement after Dispatcher declines.
-An alias reply on a local shared route can copy directly into a quiet stopped
-receiver's Inbox. The producer lock stays held through publication, and the
-receiver must have an empty arrival-owner frontier with no prior signals.
+PID sends and alias replies on a local shared route can copy directly into a
+quiet stopped receiver's Inbox. The producer lock stays held through
+publication, and the receiver must have an empty arrival-owner frontier with
+no prior signals.
 Alias liveness, effective priority, copy debit and signal units settle under
 the same transaction. Reply-demonitor teardown retains its ordered signal
 fold; an outstanding arrival, wake or unsupported receiver keeps the staged

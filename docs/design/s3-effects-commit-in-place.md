@@ -157,8 +157,8 @@ fitting send already uses (`send.rs:642-651`, `process.rs:5303`, `:10485`):
 
 **Wake.** Direct application ends with R's existing wake: the owner-local
 arrival action the fitting send already commits
-(`try_dispatcher_owner_local_send`, `process_kernel/send.rs:396`, through
-`prepare_owner_local_message_copy`, `crates/dreamvm-process/src/table.rs:3660`).
+(`try_dispatcher_owner_local_send` through the route's
+`with_quiet_owner_local_message_copy` loan).
 For a BEAM receiver it makes R runnable; for a native host it nominates the
 host's owner service. Skipping it is a lost wake, observed as a hang, so every
 new effect kind is "applied and woken exactly as R's drain would".
