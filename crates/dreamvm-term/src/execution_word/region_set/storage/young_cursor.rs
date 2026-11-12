@@ -1000,6 +1000,12 @@ impl<'seg> YoungCursor<'seg> {
     /// Rejects an incomplete construction, including a caught fill failure.
     #[inline]
     pub fn commit(mut self) -> Result<YoungCursorCommit, YoungAllocError> {
+        self.commit_in_place()
+    }
+
+    // Only consuming commit and the segment's scoped callback finalize the
+    // writer. Both drop it immediately afterward, without exposing reuse.
+    pub(super) fn commit_in_place(&mut self) -> Result<YoungCursorCommit, YoungAllocError> {
         if self.incomplete != 0 || self.compound_incomplete {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
         }

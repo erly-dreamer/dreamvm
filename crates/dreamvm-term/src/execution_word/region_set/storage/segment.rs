@@ -255,6 +255,32 @@ impl<'o> RegionSetSegment<'o> {
         self.owner.is_owner_non_value_in(self.geometry(), word)
     }
 
+    /// Build and finalize a nonmoving cohort within one exclusive cursor loan.
+    ///
+    /// The callback completes all fallible admission before returning. A
+    /// capacity miss rolls back and returns `None`; success returns the result
+    /// and accounting only after publication. Cursor ownership stays within
+    /// this method.
+    ///
+    /// # Errors
+    /// Rejects invalid operands, incomplete construction or an inconsistent owner.
+    #[doc(hidden)]
+    pub fn with_young_cursor<R>(
+        &mut self,
+        build: impl FnOnce(&mut YoungCursor<'_>) -> Result<R, YoungAllocError>,
+    ) -> Result<Option<(R, YoungCursorCommit)>, RegionSetTermBuildRejection> {
+        let Some(mut cursor) = self.open_young_cursor()? else {
+            return Ok(None);
+        };
+        match build(&mut cursor)
+            .and_then(|built| cursor.commit_in_place().map(|commit| (built, commit)))
+        {
+            Ok(committed) => Ok(Some(committed)),
+            Err(YoungAllocError::OutOfSpace { .. }) => Ok(None),
+            Err(YoungAllocError::Rejected(error)) => Err(error),
+        }
+    }
+
     /// Open a transactional nonmoving writer under this exclusive segment.
     ///
     /// # Errors

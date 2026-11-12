@@ -77,7 +77,9 @@ consumers compose the same primitives with qualified source reads, without
 separate physical writers or storage caps. Reverse keeps its existing
 consumer-side reduction admission. Commit publishes the common suffix and occupancy;
 drop restores initialized vacant words, packed starts, cold generations and
-free-list order. Tuple and map callbacks can construct completed children through the same
+free-list order. The segment's scoped construction callback keeps the writer
+in place through private finalization. Explicit cursor users retain consuming
+commit; no borrowed publication method exposes a reusable finalized writer. Tuple and map callbacks can construct completed children through the same
 cursor without a field buffer. Each outstanding reservation retains its own
 completion debt, so a caught fill failure cannot publish an unfinished child.
 A partially filled tuple cannot commit. An original tuple-field slice is

@@ -803,32 +803,26 @@ impl ProcessTermScope<'_> {
             &mut dreamvm_term::YoungCursor<'_>,
         ) -> Result<R, dreamvm_term::YoungAllocError>,
     ) -> Result<Option<R>, RegionSetTermBuildRejection> {
-        use dreamvm_term::YoungAllocError;
         if self.is_encode_fenced() {
             return Err(RegionSetTermBuildRejection::EncodeFenced);
         }
-        let Some(mut cursor) = self.region.open_young_cursor()? else {
-            return Ok(None);
-        };
-        let built = match build(&mut cursor) {
-            Ok(built) => built,
-            Err(YoungAllocError::OutOfSpace { .. }) => return Ok(None),
-            Err(YoungAllocError::Rejected(error)) => return Err(error),
-        };
-        let report = cursor.allocation_report();
         let base = self.policy.region_set_binary_vheap_base();
-        let young_binary_words = base
-            .young_binary_words
-            .checked_add(report.young_binary_words_added)
-            .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        let old_binary_words = base
-            .old_binary_words
-            .checked_add(report.old_binary_words_added)
-            .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        let words = match cursor.commit() {
-            Ok(words) => words,
-            Err(YoungAllocError::OutOfSpace { .. }) => return Ok(None),
-            Err(YoungAllocError::Rejected(error)) => return Err(error),
+        let Some(((built, young_binary_words, old_binary_words), words)) =
+            self.region.with_young_cursor(|cursor| {
+                let built = build(cursor)?;
+                let report = cursor.allocation_report();
+                let young_binary_words = base
+                    .young_binary_words
+                    .checked_add(report.young_binary_words_added)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                let old_binary_words = base
+                    .old_binary_words
+                    .checked_add(report.old_binary_words_added)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                Ok((built, young_binary_words, old_binary_words))
+            })?
+        else {
+            return Ok(None);
         };
         self.policy
             .account_constructed_words(words.allocation_words);
