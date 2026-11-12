@@ -193,9 +193,11 @@ stay near their shared execution state. A file split needs an ownership seam.
 
 The CodeServer owns current and old generation lifecycle. An activated dispatch
 snapshot supplies instruction owners, but neither a portable module nor a
-stale snapshot grants callable admission. Export caches qualify the VM's code
-load epoch and current table snapshot. Writers publish the table before
-advancing the epoch; breakpoint changes invalidate prepared native entries
+stale snapshot grants callable admission. Static imports qualify permanent per-MFA links against the exact current
+module publication. Current-generation funs use the same weak module links;
+old-generation fun admission remains with the CodeServer purge transaction.
+Native entry guards retain the VM code-load epoch. Writers publish before
+advancing that epoch; breakpoint changes invalidate prepared native entries
 through that same policy authority.
 
 Local fun calls match the logical fun identity against current first, then

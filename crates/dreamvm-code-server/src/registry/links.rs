@@ -1,0 +1,185 @@
+//! Permanent VM-local call links. Publications observe generations weakly.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use arc_swap::{ArcSwap, ArcSwapOption};
+use erly_symbols::Atom;
+
+use super::callable::CallableGenerationRecord;
+use super::{CallableGenerationLease, CallableGenerationObserver};
+
+/// Read-mostly link directory belonging to one code server.
+///
+/// Interning uses a private writer lock during module preparation. Dispatch
+/// reads immutable snapshots and never takes that lock. Links retain no code.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct CodeServerLinkDirectory {
+    modules: ArcSwap<HashMap<Atom, Arc<ModuleLinkCell>>>,
+    writer: Mutex<LinkWriter>,
+}
+
+#[derive(Default)]
+struct LinkWriter {
+    exports: HashMap<(Atom, Atom, u32), Arc<ExportLinkCell>>,
+}
+
+impl CodeServerLinkDirectory {
+    pub(crate) fn intern_module(&self, module: &Atom) -> Arc<ModuleLinkCell> {
+        let _writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.intern_module_locked(module)
+    }
+
+    fn intern_module_locked(&self, module: &Atom) -> Arc<ModuleLinkCell> {
+        let current = self.modules.load();
+        if let Some(cell) = current.get(module) {
+            return Arc::clone(cell);
+        }
+        let cell = Arc::new(ModuleLinkCell::default());
+        let mut next = HashMap::clone(&current);
+        next.insert(module.clone(), Arc::clone(&cell));
+        self.modules.store(Arc::new(next));
+        cell
+    }
+
+    pub(crate) fn intern_export(
+        &self,
+        module: &Atom,
+        function: &Atom,
+        arity: u32,
+    ) -> Arc<ExportLinkCell> {
+        let mut writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (module.clone(), function.clone(), arity);
+        Arc::clone(writer.exports.entry(key).or_insert_with(|| {
+            Arc::new(ExportLinkCell {
+                module: self.intern_module_locked(module),
+                function: function.clone(),
+                arity,
+                resolved: ArcSwapOption::empty(),
+            })
+        }))
+    }
+
+    /// Borrow a permanent module cell through the current directory snapshot.
+    /// Absence grants no fallback admission.
+    pub fn with_module_cell<T>(
+        &self,
+        module: &Atom,
+        f: impl FnOnce(&ModuleLinkCell) -> T,
+    ) -> Option<T> {
+        let modules = self.modules.load();
+        Some(f(modules.get(module)?))
+    }
+}
+
+/// Latest callable publication for one module, independent of other modules.
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct ModuleLinkCell {
+    current: ArcSwapOption<CallableGenerationObserver>,
+}
+
+impl ModuleLinkCell {
+    pub(super) fn publish(&self, record: Option<&Arc<CallableGenerationRecord>>) {
+        // The observer is allocated when its record is staged. Publication
+        // only moves/clones preallocated handles, including during rollback.
+        self.current
+            .store(record.map(|record| Arc::clone(&record.publication)));
+    }
+
+    /// Admit only a generation that is still current after acquiring its lease.
+    /// A previously loaded weak snapshot alone cannot admit demoted old code.
+    #[must_use]
+    pub fn admit(&self) -> Option<CallableGenerationLease> {
+        let observed = self.current.load();
+        let lease = observed.as_ref()?.upgrade()?;
+        self.matches(&lease).then_some(lease)
+    }
+
+    /// Qualify an already active owner against the current publication.
+    #[must_use]
+    pub fn matches(&self, lease: &CallableGenerationLease) -> bool {
+        self.current
+            .load()
+            .as_ref()
+            .is_some_and(|current| current.matches(lease))
+    }
+}
+
+/// Permanent per-MFA link, with a weak resolution for the current generation.
+///
+/// The module cell is the publication authority. A cached entry is usable only
+/// when its exact observer matches that publication, so demotion or deletion
+/// invalidates every export without per-export allocation or an epoch sweep.
+#[doc(hidden)]
+pub struct ExportLinkCell {
+    module: Arc<ModuleLinkCell>,
+    function: Atom,
+    arity: u32,
+    resolved: ArcSwapOption<ResolvedExport>,
+}
+
+struct ResolvedExport {
+    observer: CallableGenerationObserver,
+    entry_ip: usize,
+}
+
+impl ExportLinkCell {
+    /// Reuse an active owner only when it remains the linked current target.
+    #[must_use]
+    pub fn entry_for_current(&self, lease: &CallableGenerationLease) -> Option<usize> {
+        if !self.module.matches(lease) {
+            return None;
+        }
+        let entry_ip = self.entry_for_admitted(lease)?;
+        self.module.matches(lease).then_some(entry_ip)
+    }
+
+    fn entry_for_admitted(&self, lease: &CallableGenerationLease) -> Option<usize> {
+        let cached = self.resolved.load();
+        if let Some(cached) = cached
+            .as_ref()
+            .filter(|target| target.observer.matches(lease))
+        {
+            return Some(cached.entry_ip);
+        }
+        let entry_ip = lease
+            .module()
+            .module()
+            .resolve_exported_function(&self.function, self.arity)?;
+        self.resolved.store(Some(Arc::new(ResolvedExport {
+            observer: lease.observe(),
+            entry_ip,
+        })));
+        Some(entry_ip)
+    }
+
+    /// Admit a previously resolved current export without warming a new route.
+    /// Native preflight uses this observation before its canonical entry check.
+    #[must_use]
+    pub fn cached_admit(&self) -> Option<(CallableGenerationLease, usize)> {
+        let lease = self.module.admit()?;
+        let cached = self.resolved.load();
+        let target = cached
+            .as_ref()
+            .filter(|target| target.observer.matches(&lease))?;
+        self.module
+            .matches(&lease)
+            .then_some((lease, target.entry_ip))
+    }
+
+    /// Admit the exact latest callable generation and resolve its exported MFA.
+    #[must_use]
+    pub fn admit(&self) -> Option<(CallableGenerationLease, usize)> {
+        let lease = self.module.admit()?;
+        let entry_ip = self.entry_for_admitted(&lease)?;
+        self.module.matches(&lease).then_some((lease, entry_ip))
+    }
+}

@@ -254,6 +254,7 @@ pub struct ModuleEntry {
     /// The owning code server's callable epoch, advanced after every write to
     /// `callable`.
     callable_epoch: Arc<AtomicU64>,
+    link: Arc<super::ModuleLinkCell>,
     /// Old generation awaiting purge, with everything bound to it.
     pub(super) old: Option<OldGeneration>,
     /// Candidate generation awaiting an `on_load` decision.
@@ -273,6 +274,12 @@ pub struct ModuleEntry {
     /// prepared candidate. The registry retains only scalar identity and the
     /// shared one-shot terminal control.
     pub(super) activation_reservation: Option<ModuleActivationReservation>,
+}
+
+impl Drop for ModuleEntry {
+    fn drop(&mut self) {
+        self.link.publish(None);
+    }
 }
 
 impl ModuleEntry {
@@ -316,9 +323,14 @@ impl ModuleEntry {
         })
     }
 
-    pub(super) fn new(name: Atom, callable_epoch: Arc<AtomicU64>) -> Self {
+    pub(super) fn new(
+        name: Atom,
+        callable_epoch: Arc<AtomicU64>,
+        link: Arc<super::ModuleLinkCell>,
+    ) -> Self {
         Self {
             callable_epoch,
+            link,
             name,
             curr: None,
             curr_literal_publisher: None,
@@ -347,12 +359,14 @@ impl ModuleEntry {
     /// still holds the old epoch is concurrent with the change and may use the
     /// previous generation, which OTP also allows.
     pub(super) fn set_callable(&mut self, record: Option<Arc<CallableGenerationRecord>>) {
+        self.link.publish(record.as_ref());
         self.callable = record;
         self.callable_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Remove the current callable record and advance the callable epoch.
     pub(super) fn take_callable(&mut self) -> Option<Arc<CallableGenerationRecord>> {
+        self.link.publish(None);
         let record = self.callable.take();
         self.callable_epoch.fetch_add(1, Ordering::Release);
         record

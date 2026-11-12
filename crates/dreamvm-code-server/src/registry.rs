@@ -112,6 +112,9 @@ impl Drop for CodeServer {
 mod filename;
 pub use filename::LoadedFilename;
 
+mod links;
+pub use links::{CodeServerLinkDirectory, ExportLinkCell, ModuleLinkCell};
+
 mod entry;
 pub use entry::{
     ModuleEntry, ModuleNifLoadAttempt, ModuleNifLoadCompletion, PendingModule,
@@ -191,6 +194,7 @@ static NEXT_CODE_SERVER_ID: AtomicU64 = AtomicU64::new(1);
 /// activation through the pending window.
 pub struct CodeServer {
     code_permission: Arc<crate::code_permission::CodePermissionGate>,
+    links: Arc<CodeServerLinkDirectory>,
     /// The actual runtime release owner, absent for standalone copy-only use.
     literal_release_queue: Option<Arc<RuntimeLiteralReleaseQueue>>,
     /// Map from module name atom to entry (current + old + pending).
@@ -390,6 +394,7 @@ impl CodeServer {
         crate::nif_interception::validate().expect("invalid link-time NIF interception registry");
         Self {
             modules: HashMap::new(),
+            links: Arc::default(),
             literal_release_queue: None,
             callable_epoch: Arc::new(AtomicU64::new(0)),
             domain: CodeServerVmDomain {

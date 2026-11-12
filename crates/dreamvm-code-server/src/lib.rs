@@ -126,7 +126,6 @@ pub use embedded::{
     EMBEDDED_ELIXIR_ROOT, EMBEDDED_OTP_ROOT, EmbeddedArchive, EmbeddedFileMetadata,
     EmbeddedFileType,
 };
-#[doc(hidden)]
 pub use registry::{
     ActivatedModuleBatchClaim, ModuleActivationBatchPreparationFailure,
     ModuleActivationBatchPreparationRejection, ModuleActivationBatchReservationFailure,
@@ -147,6 +146,9 @@ pub use registry::{
     PrepareCallablePurge, PrepareFailedOnLoadPurgeError, RollbackResult, StageModuleError,
     StagedModuleToken,
 };
+#[doc(hidden)]
+#[doc(hidden)]
+pub use registry::{CodeServerLinkDirectory, ExportLinkCell, ModuleLinkCell};
 /// Rustler module-keyed `init!` load-transaction compatibility types.
 ///
 /// DREAM-native extensions should use basename-keyed NIF interception and the

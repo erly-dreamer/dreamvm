@@ -237,6 +237,9 @@ pub struct ExtFunc {
     /// External construction sites set this to `None`; the lowerer populates
     /// non-None values via [`Self::set_bif_ref`] / [`Self::set_process_bif`].
     pub bif_slot: Option<NonZeroU32>,
+    /// Dense call-import slot bound by the containing module's construction.
+    /// An unbound or foreign slot retains ordinary target resolution.
+    pub import_index: Option<u32>,
 }
 
 impl ExtFunc {
@@ -257,6 +260,7 @@ impl ExtFunc {
             function,
             arity,
             bif_slot: None,
+            import_index: None,
         }
     }
 

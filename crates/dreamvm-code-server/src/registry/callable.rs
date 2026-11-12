@@ -60,6 +60,22 @@ pub(super) struct CallableGenerationIdentity {
 pub(super) struct CallableGenerationRecord {
     pub(super) identity: CallableGenerationIdentity,
     pub(super) module: Arc<ActivatedExecutionModule>,
+    pub(super) publication: Arc<CallableGenerationObserver>,
+}
+
+impl CallableGenerationRecord {
+    pub(super) fn new(
+        identity: CallableGenerationIdentity,
+        module: Arc<ActivatedExecutionModule>,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|record| Self {
+            identity,
+            module,
+            publication: Arc::new(CallableGenerationObserver {
+                record: record.clone(),
+            }),
+        })
+    }
 }
 
 impl std::fmt::Debug for CallableGenerationRecord {
@@ -105,6 +121,7 @@ impl CallableGenerationLease {
 /// the generation, so an observer kept in a cache can never pin old code or
 /// delay a purge.
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct CallableGenerationObserver {
     pub(super) record: Weak<CallableGenerationRecord>,
 }
@@ -118,8 +135,8 @@ impl CallableGenerationObserver {
     /// Admit a new activation of this exact generation if it is still owned.
     ///
     /// The caller is responsible for knowing the generation is still the one it
-    /// wants: the observer says only that it has not been dropped. The remote
-    /// call cache proves that with the callable epoch before it asks.
+    /// wants: the observer says only that it has not been dropped. Permanent
+    /// call links additionally qualify the exact current module publication.
     #[must_use]
     pub fn upgrade(&self) -> Option<CallableGenerationLease> {
         Some(CallableGenerationLease {

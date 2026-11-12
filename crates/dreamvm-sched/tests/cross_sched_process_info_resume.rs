@@ -109,6 +109,7 @@ fn probe_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
                 function: process_info,
                 arity: 2,
                 bif_slot: None,
+                import_index: None,
             },
         },
     ];

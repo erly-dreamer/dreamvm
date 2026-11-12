@@ -60,6 +60,7 @@ fn build_on_load_coordinator_module() -> DreamModule {
         function: finish_locus,
         arity: 2,
         bif_slot: None,
+        import_index: None,
     };
     let instructions = vec![
         Instruction::Label { n: 1 },
@@ -82,6 +83,7 @@ fn build_on_load_coordinator_module() -> DreamModule {
                 function: call_locus,
                 arity: 1,
                 bif_slot: None,
+                import_index: None,
             },
         },
         Instruction::CatchEnd { y: 1 },
@@ -127,6 +129,7 @@ fn build_on_load_coordinator_module() -> DreamModule {
                 function: finish_locus,
                 arity: 2,
                 bif_slot: None,
+                import_index: None,
             },
         },
         Instruction::Return,

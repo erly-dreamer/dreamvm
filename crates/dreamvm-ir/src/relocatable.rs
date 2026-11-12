@@ -3173,7 +3173,9 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
         let (select_val_index_slots, select_val_indices) =
             crate::build_select_val_indices(&instructions);
 
+        let call_imports = crate::module::bind_call_imports(&mut instructions);
         let module = DreamModule {
+            call_imports,
             atom_image: self.own_atom_image().clone(),
             name,
             imports,
@@ -4138,6 +4140,7 @@ mod tests {
         let (select_val_index_slots, select_val_indices) =
             crate::build_select_val_indices(&instructions);
         DreamModule {
+            call_imports: Box::new([]),
             atom_image: test_atom_image(),
             name: indexed("sample", 0),
             imports: Vec::new(),

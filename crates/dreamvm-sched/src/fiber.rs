@@ -107,6 +107,7 @@ fn build_fiber_module() -> DreamModule {
                 function: boot_trap_locus,
                 arity: 1,
                 bif_slot: None,
+                import_index: None,
             },
         },
         Instruction::Return,

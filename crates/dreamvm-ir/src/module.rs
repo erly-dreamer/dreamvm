@@ -328,6 +328,8 @@ pub struct DreamModule {
     /// It includes entries no lowered instruction references because OTP
     /// creates an inactive export entry for every declared import.
     pub imports: Vec<(ModuleAtomIndex, ModuleAtomIndex, u32)>,
+    /// Deduplicated lowered external-call targets in first-use order.
+    pub(crate) call_imports: Box<[ExtFunc]>,
     /// Per-function metadata in code order.
     pub functions: Vec<FunctionIr>,
     /// Flat instruction vector: all instructions from all functions,
@@ -575,7 +577,35 @@ fn build_dense_int_select_val_index(cases: &[(ModuleValue, Label)]) -> Option<Se
     Some(SelectValIndex::DenseInt { min, labels })
 }
 
+/// Bind only actual external-call instructions. Declared unused imports stay
+/// in their original loader table and are interned separately at activation.
+pub(crate) fn bind_call_imports(instructions: &mut [Instruction]) -> Box<[ExtFunc]> {
+    let mut slots = std::collections::HashMap::new();
+    let mut imports = Vec::new();
+    for instruction in instructions {
+        let (Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. }) =
+            instruction
+        else {
+            continue;
+        };
+        let key = (dest.module, dest.function, dest.arity);
+        let next =
+            u32::try_from(imports.len()).expect("module call imports fit instruction offsets");
+        let slot = *slots.entry(key).or_insert_with(|| {
+            imports.push(dest.clone());
+            next
+        });
+        dest.import_index = Some(slot);
+    }
+    imports.into_boxed_slice()
+}
+
 impl DreamModule {
+    /// Borrow the module's compact lowered call target table.
+    pub fn call_imports(&self) -> &[ExtFunc] {
+        &self.call_imports
+    }
+
     /// Minimum case-table length where `select_val` considers an index.
     pub const SELECT_VAL_INDEX_MIN_CASES: usize = 16;
 
@@ -682,7 +712,7 @@ impl DreamModule {
         atom_image: PortableModuleAtomImage,
         name: ModuleAtomIndex,
         functions: Vec<FunctionIr>,
-        instructions: Vec<Instruction>,
+        mut instructions: Vec<Instruction>,
         label_offsets: LabelOffsets,
     ) -> Self {
         assert!(
@@ -717,7 +747,9 @@ impl DreamModule {
             .map(|(label, _)| label.0 + 1)
             .max()
             .unwrap_or(1);
+        let call_imports = bind_call_imports(&mut instructions);
         DreamModule {
+            call_imports,
             atom_image,
             name,
             imports: Vec::new(),
@@ -821,6 +853,7 @@ impl DreamModule {
                         function: function_locus,
                         arity: mfa.arity,
                         bif_slot: None,
+                        import_index: None,
                     },
                 },
             ]);

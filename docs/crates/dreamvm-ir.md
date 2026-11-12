@@ -466,6 +466,7 @@ defined by the JIT and AOT architecture.
 
 - the module name and functions in code order;
 - a flat instruction vector and dense `LabelOffsets` table;
+- a deduplicated lowered call-import table, separate from declared imports;
 - one complete `PortableModuleTermImage` containing the exact source `LitT`
   prefix followed by deterministic appended roots;
 - reflection metadata from `ExpT`, `Attr`, `CInf`, and the module digest;
@@ -479,6 +480,12 @@ The flat instruction vector gives the interpreter one module-local program
 counter. `function_at_ip` and `location_at_ip` recover function and source
 information for stacktraces without putting source metadata on every
 instruction.
+
+Lowering, relocatable decoding and synthetic construction bind each static
+external call to a compact import slot. These derived slots carry no VM or
+code authority and are reconstructed rather than serialized. Runtime activation
+checks the exact module/function loci and arity before using a slot; unused
+declared imports retain their original loader table and ordering.
 
 Function resolution has two deliberately different paths:
 

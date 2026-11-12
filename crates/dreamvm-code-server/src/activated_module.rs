@@ -4,10 +4,6 @@ use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use arc_swap::ArcSwapOption;
-
-use crate::CallableGenerationLease;
-use crate::CallableGenerationObserver;
 use dreamvm_ir::{DreamModule, ModuleAtomIndex};
 use dreamvm_ir::{ModuleTermIndex, ModuleValue};
 use dreamvm_term::{
@@ -79,20 +75,14 @@ impl ActivatedNifDescriptor {
 #[doc(hidden)]
 pub struct ActivatedExecutionModule {
     module: Arc<DreamModule>,
+    links: Arc<crate::CodeServerLinkDirectory>,
+    imports: Box<[ActivatedImport]>,
     atoms: Box<[AtomIndex]>,
     vm: VmIdentityDomain,
     literals: ActivatedModuleLiteralCohort,
     nifs: Box<[ActivatedNifDescriptor]>,
     code_server_id: NonZeroU64,
     generation: NonZeroU64,
-    /// Resolved fully qualified call targets, one slot per instruction offset
-    /// of this module, filled by the interpreter on first use.
-    remote_call_sites: OnceLock<Box<[ArcSwapOption<RemoteCallTarget>]>>,
-    /// Call sites already seen to name neither a static nor a process BIF.
-    ///
-    /// The BIF tables are fixed once a VM is running, so a site that missed
-    /// both once misses them on every later call and can skip the lookups.
-    plain_user_sites: OnceLock<Box<[AtomicBool]>>,
     /// One interpreter-owned word per instruction offset for facts that are
     /// fixed once a call site has been seen. Zero means not yet recorded.
     site_facts: OnceLock<Box<[AtomicU64]>>,
@@ -107,14 +97,26 @@ pub struct ActivatedExecutionModule {
     line_coverage: OnceLock<Box<[AtomicU64]>>,
 }
 
-/// What a call site resolved to, valid while the callable epoch it was
-/// resolved under is current.
-///
-/// It holds the target generation only weakly.
-struct RemoteCallTarget {
-    epoch: u64,
-    observer: CallableGenerationObserver,
-    entry_ip: usize,
+/// One import's permanent export link and interpreter-owned route fact.
+#[doc(hidden)]
+pub struct ActivatedImport {
+    export: Arc<crate::ExportLinkCell>,
+    route: AtomicU64,
+}
+
+impl ActivatedImport {
+    /// Borrow the canonical per-MFA export link.
+    pub fn export(&self) -> &crate::ExportLinkCell {
+        &self.export
+    }
+    /// Read the interpreter's immutable classification; zero is unclassified.
+    pub fn route(&self) -> u64 {
+        self.route.load(Ordering::Relaxed)
+    }
+    /// Record only VM-lifetime provider facts, never module-loaded state.
+    pub fn record_route(&self, route: u64) {
+        self.route.store(route, Ordering::Relaxed);
+    }
 }
 
 /// One lexical operand selected through an exact activated generation.
@@ -229,6 +231,7 @@ impl ActivatedExecutionModule {
         module: Arc<DreamModule>,
         activated_atoms: Vec<AtomIndex>,
         cohort: ActivatedModuleLiteralCohort,
+        links: Arc<crate::CodeServerLinkDirectory>,
     ) -> Result<Arc<Self>, ActivatedExecutionModuleBuildRejection> {
         let atom_image_len = module.atom_image.len();
         if atom_image_len != activated_atoms.len() {
@@ -315,16 +318,45 @@ impl ActivatedExecutionModule {
                     .into_boxed_slice(),
             );
         }
+        let mut imports = Vec::new();
+        imports
+            .try_reserve_exact(module.call_imports().len())
+            .map_err(|_| ActivatedExecutionModuleBuildRejection::Allocation)?;
+        for target in module.call_imports() {
+            let module_name = module
+                .atom_image
+                .get(target.module)
+                .ok_or(ActivatedExecutionModuleBuildRejection::AtomIdentity)?;
+            let function = module
+                .atom_image
+                .get(target.function)
+                .ok_or(ActivatedExecutionModuleBuildRejection::AtomIdentity)?;
+            imports.push(ActivatedImport {
+                export: links.intern_export(module_name, function, target.arity),
+                route: AtomicU64::new(0),
+            });
+        }
+        for (module_locus, function_locus, arity) in &module.imports {
+            let module_name = module
+                .atom_image
+                .get(*module_locus)
+                .ok_or(ActivatedExecutionModuleBuildRejection::AtomIdentity)?;
+            let function = module
+                .atom_image
+                .get(*function_locus)
+                .ok_or(ActivatedExecutionModuleBuildRejection::AtomIdentity)?;
+            links.intern_export(module_name, function, *arity);
+        }
         Ok(Arc::new(Self {
             module,
+            links,
+            imports: imports.into_boxed_slice(),
             atoms: activated_atoms.into_boxed_slice(),
             vm: vm.clone(),
             literals: cohort,
             nifs: nifs.into_boxed_slice(),
             code_server_id,
             generation,
-            remote_call_sites: OnceLock::new(),
-            plain_user_sites: OnceLock::new(),
             site_facts: OnceLock::new(),
             line_breakpoint_instrumented: AtomicBool::new(true),
             coverage_mode: AtomicU8::new(initial_coverage_mode as u8),
@@ -650,81 +682,23 @@ impl ActivatedExecutionModule {
         }
     }
 
-    /// Whether the call at `ip` was recorded as naming no BIF.
+    /// Qualify an import slot against this module's exact target loci.
     #[doc(hidden)]
-    #[inline]
-    #[must_use]
-    pub fn is_plain_user_site(&self, ip: usize) -> bool {
-        self.plain_user_sites
-            .get()
-            .and_then(|sites| sites.get(ip))
-            .is_some_and(|site| site.load(Ordering::Relaxed))
-    }
-
-    /// Record that the call at `ip` missed both BIF tables.
-    #[doc(hidden)]
-    pub fn mark_plain_user_site(&self, ip: usize) {
-        let sites = self.plain_user_sites.get_or_init(|| {
-            (0..self.module.instructions.len())
-                .map(|_| AtomicBool::new(false))
-                .collect()
-        });
-        if let Some(site) = sites.get(ip) {
-            site.store(true, Ordering::Relaxed);
-        }
-    }
-
-    /// The target a fully qualified call at instruction offset `ip` resolved to
-    /// under callable epoch `epoch`, admitted for a new activation.
-    ///
-    /// A miss is any difference in epoch, a slot never filled, or a target
-    /// generation that is no longer owned. The caller then resolves through the
-    /// code server, which stays the only authority.
-    #[doc(hidden)]
-    #[inline]
-    #[must_use]
-    pub fn cached_remote_target(
-        &self,
-        ip: usize,
-        epoch: u64,
-    ) -> Option<(CallableGenerationLease, usize)> {
-        let slot = self.remote_call_sites.get()?.get(ip)?;
-        let guard = slot.load();
-        let target = guard.as_deref()?;
-        if target.epoch != epoch {
+    pub fn call_import(&self, target: &dreamvm_ir::ExtFunc) -> Option<&ActivatedImport> {
+        let index = target.import_index? as usize;
+        let original = self.module.call_imports().get(index)?;
+        if (original.module, original.function, original.arity)
+            != (target.module, target.function, target.arity)
+        {
             return None;
         }
-        Some((target.observer.upgrade()?, target.entry_ip))
+        self.imports.get(index)
     }
 
-    /// Remember that the call at `ip` resolved to `entry_ip` in `target` under
-    /// callable epoch `epoch`.
-    ///
-    /// `epoch` must have been read before the resolution it describes, so that
-    /// a change racing the resolution can only make the entry look older than it
-    /// is. Only positive results belong here: a missing export, an absent
-    /// module, `error_handler`, `on_load` and autoload all stay on the
-    /// code-server path.
+    /// Borrow the exact code server's permanent link directory.
     #[doc(hidden)]
-    pub fn cache_remote_target(
-        &self,
-        ip: usize,
-        epoch: u64,
-        target: &CallableGenerationLease,
-        entry_ip: usize,
-    ) {
-        let slots = self.remote_call_sites.get_or_init(|| {
-            (0..self.module.instructions.len())
-                .map(|_| ArcSwapOption::empty())
-                .collect()
-        });
-        if let Some(slot) = slots.get(ip) {
-            slot.store(Some(Arc::new(RemoteCallTarget {
-                epoch,
-                observer: target.observe(),
-                entry_ip,
-            })));
-        }
+    pub fn link_directory(&self) -> &crate::CodeServerLinkDirectory {
+        &self.links
     }
 
     /// Borrow the portable executable IR without recovering its owning Arc.

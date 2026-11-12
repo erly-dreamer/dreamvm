@@ -2292,6 +2292,13 @@ impl ExecutionModuleOwner {
         }
     }
 
+    fn callable_lease(&self) -> Option<&CallableGenerationLease> {
+        match self.record.kind() {
+            ExecutionModuleOwnerKind::Callable(lease) => Some(lease),
+            _ => None,
+        }
+    }
+
     fn is_callable(&self) -> bool {
         matches!(
             self.record.kind(),
@@ -8765,6 +8772,27 @@ fn resolve_dynamic_mfa_target(
     arity: u32,
 ) -> DirectMfaTargetResolution {
     let owner = if let Some(server) = code_server {
+        if let Some(owner) = running_owner
+            .activated_module()
+            .link_directory()
+            .with_module_cell(target_module.atom(), |cell| {
+                if let Some(lease) = running_owner.callable_lease()
+                    && cell.matches(lease)
+                {
+                    return Some(running_owner.shared_execution_handle());
+                }
+                cell.admit().map(ExecutionModuleOwner::callable)
+            })
+            .flatten()
+        {
+            return match owner
+                .module()
+                .resolve_exported_function(target_function.atom(), arity)
+            {
+                Some(entry_ip) => DirectMfaTargetResolution::CurrentExport { owner, entry_ip },
+                None => DirectMfaTargetResolution::CurrentMissingExport { owner },
+            };
+        }
         let current = server
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -8793,9 +8821,7 @@ fn resolve_dynamic_mfa_target(
 
 fn resolve_direct_mfa_target(
     caller_module: &ActiveExecutionModule,
-    caller_ip: usize,
     module_table: Option<&Arc<ModuleDispatchTable>>,
-    code_load_epoch: &CodeLoadEpoch,
     code_server: Option<&Mutex<dreamvm_code_server::CodeServer>>,
     target: DirectCallTarget<'_>,
 ) -> DirectMfaTargetResolution {
@@ -8805,50 +8831,31 @@ fn resolve_direct_mfa_target(
         function: target_function,
     } = target;
     if let Some(server) = code_server {
-        // Read the epoch before taking the lock. A change that lands after this
-        // read can only make what is stored below look older than it is, so a
-        // later call misses and resolves again.
-        let epoch = code_load_epoch.load();
-        let caller = caller_module.owner().activated_module();
-        if let Some((callable, entry_ip)) = caller.cached_remote_target(caller_ip, epoch) {
-            return DirectMfaTargetResolution::CurrentExport {
-                owner: ExecutionModuleOwner::callable(callable),
-                entry_ip,
-            };
-        }
-        let (current, epoch_is_servers) = {
-            let server = server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // The cache is only as good as the epoch's tie to the server. A
-            // server that advances some other counter is resolved every time.
-            let tied =
-                Arc::as_ptr(server.callable_epoch()) as usize == code_load_epoch.atomic_addr();
-            (server.admit_current_module(target_module.atom()), tied)
-        };
-        return match current {
-            Some(callable) => {
-                match callable
-                    .module()
-                    .module()
-                    .resolve_exported_function(target_function.atom(), dest.arity)
-                {
-                    Some(entry_ip) => {
-                        if epoch_is_servers {
-                            caller.cache_remote_target(caller_ip, epoch, &callable, entry_ip);
-                        }
-                        DirectMfaTargetResolution::CurrentExport {
-                            owner: ExecutionModuleOwner::callable(callable),
-                            entry_ip,
-                        }
-                    }
-                    None => DirectMfaTargetResolution::CurrentMissingExport {
-                        owner: ExecutionModuleOwner::callable(callable),
-                    },
-                }
+        let caller = caller_module.owner();
+        if let Some(import) = caller.activated_module().call_import(dest) {
+            if let Some(lease) = caller.callable_lease()
+                && let Some(entry_ip) = import.export().entry_for_current(lease)
+            {
+                return DirectMfaTargetResolution::CurrentExport {
+                    owner: caller.shared_execution_handle(),
+                    entry_ip,
+                };
             }
-            None => DirectMfaTargetResolution::Absent,
-        };
+            if let Some((lease, entry_ip)) = import.export().admit() {
+                return DirectMfaTargetResolution::CurrentExport {
+                    owner: ExecutionModuleOwner::callable(lease),
+                    entry_ip,
+                };
+            }
+        }
+        return resolve_dynamic_mfa_target(
+            caller,
+            module_table,
+            Some(server),
+            target_module,
+            target_function,
+            dest.arity,
+        );
     }
 
     let Some(module) = module_table.and_then(|table| table.get(target_module)) else {
@@ -9045,10 +9052,32 @@ fn resolve_selected_wire_local_fun(
 fn acquire_selected_local_fun_generation(
     metadata: &SelectedFunDispatchMetadata,
     code_server: Option<&Mutex<dreamvm_code_server::CodeServer>>,
+    running: &ExecutionModuleOwner,
 ) -> LocalFunGeneration {
     let Some(server) = code_server else {
         return LocalFunGeneration::Unloaded;
     };
+    if let Some(owner) = running
+        .activated_module()
+        .link_directory()
+        .with_module_cell(metadata.module.atom(), |cell| {
+            if let Some(lease) = running.callable_lease()
+                && running.module().owns_local_fun(metadata.new_uniq.as_ref())
+                && cell.matches(lease)
+            {
+                return Some(running.shared_execution_handle());
+            }
+            let lease = cell.admit()?;
+            lease
+                .module()
+                .module()
+                .owns_local_fun(metadata.new_uniq.as_ref())
+                .then(|| ExecutionModuleOwner::callable(lease))
+        })
+        .flatten()
+    {
+        return LocalFunGeneration::Callable(owner);
+    }
     let guard = server
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -9078,8 +9107,24 @@ fn acquire_selected_local_fun_generation(
 fn acquire_external_fun_generation(
     module: &AtomIndex,
     code_server: Option<&Mutex<dreamvm_code_server::CodeServer>>,
+    running: &ExecutionModuleOwner,
 ) -> Option<ExecutionModuleOwner> {
     let server = code_server?;
+    if let Some(owner) = running
+        .activated_module()
+        .link_directory()
+        .with_module_cell(module.atom(), |cell| {
+            if let Some(lease) = running.callable_lease()
+                && cell.matches(lease)
+            {
+                return Some(running.shared_execution_handle());
+            }
+            cell.admit().map(ExecutionModuleOwner::callable)
+        })
+        .flatten()
+    {
+        return Some(owner);
+    }
     let guard = server
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -9312,6 +9357,14 @@ impl DispatchSite {
             DispatchSite::Apply3 { is_tail: true } => "CallExtOnlyApply3",
         }
     }
+}
+
+// Immutable per-import classification, separate from current code publication.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImportRoute {
+    Unclassified = 0,
+    PureUser = 1,
+    Complex = 2,
 }
 
 /// Lowered registry hints carried together through one MFA dispatch preflight.
@@ -17317,6 +17370,116 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
     }
 
+    fn call_import_route(&self, module: &ActivatedExecutionModule, dest: &ExtFunc) -> ImportRoute {
+        let Some(import) = module.call_import(dest) else {
+            return ImportRoute::Complex;
+        };
+        match import.route() {
+            1 => return ImportRoute::PureUser,
+            2 => return ImportRoute::Complex,
+            _ => {}
+        }
+        let name = module
+            .atom(dest.module)
+            .expect("bound target module")
+            .atom()
+            .as_str();
+        let function = module
+            .atom(dest.function)
+            .expect("bound target function")
+            .atom()
+            .as_str();
+        let pure = !Self::module_may_intercept(name)
+            && dest.bif_ref().is_none()
+            && dest.process_bif_index().is_none()
+            && self.bif_table.lookup(name, function, dest.arity).is_none()
+            && self.proc_ctx.as_ref().is_some_and(|ctx| {
+                ctx.process_bif_table
+                    .lookup(name, function, dest.arity)
+                    .is_none()
+            });
+        let route = if pure {
+            ImportRoute::PureUser
+        } else {
+            ImportRoute::Complex
+        };
+        import.record_route(route as u64);
+        route
+    }
+
+    fn current_call_import_route(&self) -> ImportRoute {
+        let module = self.cur_module.owner().activated_module();
+        match module.module().instructions.get(self.process.ip) {
+            Some(Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. }) => {
+                self.call_import_route(module, dest)
+            }
+            _ => ImportRoute::Unclassified,
+        }
+    }
+
+    fn current_call_import_is_linked(&self) -> bool {
+        let module = self.cur_module.owner().activated_module();
+        match module.module().instructions.get(self.process.ip) {
+            Some(Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. }) => {
+                module
+                    .call_import(dest)
+                    .and_then(|import| import.export().cached_admit())
+                    .is_some()
+            }
+            _ => false,
+        }
+    }
+
+    fn try_linked_user_call(
+        &mut self,
+        dest: &ExtFunc,
+        module: &ExecutionModuleDispatchBorrow,
+        tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if self.call_import_route(module.activated_module(), dest) != ImportRoute::PureUser
+            || self.call_prebody_stop_due()
+            || self.process.has_retained_native_callers()
+            || self.process.save_calls_depth.is_some()
+            || !self.selected_call_trace_is_idle()
+            || dreamvm_bif_erlang::breakpoint::any_breakpoint_active()
+            || dreamvm_bif_erlang::debugger::attached()
+            || self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.code_server)
+                .is_none()
+        {
+            return None;
+        }
+        let export = module.activated_module().call_import(dest)?.export();
+        let (owner, entry_ip) = if let Some(lease) = self.cur_module.owner().callable_lease()
+            && let Some(ip) = export.entry_for_current(lease)
+        {
+            (self.cur_module.owner().shared_execution_handle(), ip)
+        } else {
+            let (lease, ip) = export.admit()?;
+            (ExecutionModuleOwner::callable(lease), ip)
+        };
+        if tail {
+            self.enter_tail_module(owner);
+            self.process.x_regs[dest.arity as usize..].fill(self.process.nil_word);
+            self.process.ip = entry_ip;
+            Some(self.finish_resolved_beam_entry(
+                dest.arity,
+                entry_ip,
+                Some(NativeLocalCallKind::Only),
+            ))
+        } else {
+            Some(self.commit_resolved_user_module_call(
+                owner,
+                entry_ip,
+                dest.arity,
+                Some(NativeLocalCallKind::Call),
+                None,
+            ))
+        }
+    }
+
     /// Select only the entry debit of an already named canonical BIF.
     /// This pure peek admits no callable generation, load, callback or effect.
     /// Actual dispatch retains all of its ordinary validation and errors.
@@ -17348,6 +17511,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 | Instruction::CallFun2 { .. }
                 | Instruction::CallFun2Last { .. }
         ) {
+            return ordinary;
+        }
+        if let Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } =
+            instruction
+            && self.process.save_calls_depth.is_none()
+            && self.call_import_route(owner.activated_module(), dest) == ImportRoute::PureUser
+        {
             return ordinary;
         }
         // OTP lowers these original exports to apply instructions. Keep a
@@ -18669,17 +18839,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // Warm ordinary user calls remain qualified by the existing cache.
         if self.process.has_retained_native_callers()
             && (Self::module_may_intercept(module_name)
-                || !self
-                    .cur_module
-                    .owner()
-                    .activated_module()
-                    .is_plain_user_site(self.process.ip)
-                || self
-                    .cur_module
-                    .owner()
-                    .activated_module()
-                    .cached_remote_target(self.process.ip, self.process.code_load_epoch().load())
-                    .is_none())
+                || self.current_call_import_route() != ImportRoute::PureUser
+                || !self.current_call_import_is_linked())
         {
             return MfaDispatchOutcome::Handled(Err(
                 self.request_retained_external_materialization(true)
@@ -19061,12 +19222,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // Dynamic sites (apply) have no hints and keep the real lookup.
         // A direct site that missed both tables on an earlier call misses them
         // again: the tables do not change while a VM runs.
-        let plain_user_site = site.is_direct()
-            && self
-                .cur_module
-                .owner()
-                .activated_module()
-                .is_plain_user_site(self.process.ip);
+        let plain_user_site =
+            site.is_direct() && (self.current_call_import_route() == ImportRoute::PureUser);
         let static_bif_ref = static_bif_hint.or_else(|| {
             if process_bif_hint.is_some() || plain_user_site {
                 None
@@ -19159,17 +19316,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 }
 
                 return FallThrough;
-            }
-            if site.is_direct()
-                && !plain_user_site
-                && static_bif_ref.is_none()
-                && process_bif_hint.is_none()
-                && process_bif_idx.is_none()
-            {
-                self.cur_module
-                    .owner()
-                    .activated_module()
-                    .mark_plain_user_site(self.process.ip);
             }
         }
 
@@ -20916,6 +21062,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // The opcode `arity` operand and `dest.arity` are the same value for a
         // well-formed CallExt; `dispatch_resolved_mfa` keys on `dest.arity`.
         debug_assert_eq!(*arity, dest.arity);
+        if let Some(step) = self.try_linked_user_call(dest, module, false) {
+            return step;
+        }
         // Borrow the MFA name views directly from `dest`. `dest` is rooted in
         // the dispatch loop's loop-local `module` Arc (see `run`'s `module_arc`),
         // NOT in `self.cur_module`, so these `&str` views stay valid across the
@@ -21052,9 +21201,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         };
         let target_resolution = resolve_direct_mfa_target(
             &self.cur_module,
-            self.process.ip,
             module_table,
-            self.process.code_load_epoch(),
             code_server,
             DirectCallTarget {
                 dest,
@@ -21322,6 +21469,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // The opcode `arity` operand and `dest.arity` are the same value for a
         // well-formed CallExtOnly; `dispatch_resolved_mfa` keys on `dest.arity`.
         debug_assert_eq!(*arity, dest.arity);
+        if let Some(step) = self.try_linked_user_call(dest, module, true) {
+            return step;
+        }
         let target_module = module.atom(dest.module);
         let target_function = module.atom(dest.function);
         // Resolve the MFA through the shared dispatch choke-point (tail
@@ -21371,9 +21521,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         };
         let target_resolution = resolve_direct_mfa_target(
             &self.cur_module,
-            self.process.ip,
             module_table,
-            self.process.code_load_epoch(),
             code_server,
             DirectCallTarget {
                 dest,
@@ -24253,7 +24401,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .proc_ctx
                 .as_ref()
                 .and_then(|context| context.code_server.map(Arc::as_ref))
-                .and_then(|server| acquire_external_fun_generation(&metadata.module, Some(server)));
+                .and_then(|server| {
+                    acquire_external_fun_generation(
+                        &metadata.module,
+                        Some(server),
+                        self.cur_module.owner(),
+                    )
+                });
             let module_present = target_owner.is_some();
             let entry = target_owner.as_ref().and_then(|owner| {
                 owner
@@ -24382,7 +24536,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .proc_ctx
             .as_ref()
             .and_then(|context| context.code_server.map(Arc::as_ref));
-        let target_owner = match acquire_selected_local_fun_generation(&metadata, code_server) {
+        let target_owner = match acquire_selected_local_fun_generation(
+            &metadata,
+            code_server,
+            self.cur_module.owner(),
+        ) {
             LocalFunGeneration::Callable(owner) => owner,
             LocalFunGeneration::Pending(retry) => {
                 self.process.record_saved_otp_argument_registers(

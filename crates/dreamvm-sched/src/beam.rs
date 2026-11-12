@@ -10592,6 +10592,7 @@ mod tests {
                             function: env_fn,
                             arity: 0,
                             bif_slot: None,
+                            import_index: None,
                         },
                     },
                     Instruction::CallOnly {
@@ -13452,6 +13453,7 @@ mod tests {
                             function: exit_fn,
                             arity: 1,
                             bif_slot: None,
+                            import_index: None,
                         },
                     },
                 ]
@@ -19204,6 +19206,7 @@ mod tests {
                             function: run_fn,
                             arity: 0,
                             bif_slot: None,
+                            import_index: None,
                         },
                     },
                 ]

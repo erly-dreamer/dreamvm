@@ -1419,7 +1419,6 @@ impl Dispatcher<'_, '_, '_> {
         let state = attachment.state.as_ref().expect("retained caller state");
         let epoch = self.process.code_load_epoch().load();
         let owner = self.cur_module.owner();
-        let module = owner.activated_module();
         let observations = self
             .proc_ctx
             .as_ref()
@@ -1434,10 +1433,8 @@ impl Dispatcher<'_, '_, '_> {
         !state.owner.same_owner(owner)
             || state.source.offset.index() != self.process.ip
             || state.observed != epoch
-            || !module.is_plain_user_site(self.process.ip)
-            || module
-                .cached_remote_target(self.process.ip, epoch)
-                .is_none()
+            || self.current_call_import_route() != ImportRoute::PureUser
+            || !self.current_call_import_is_linked()
             || self.call_prebody_stop_due()
             || self.process.save_calls_depth.is_some()
             || self.process.trace_flags & dreamvm_trace::flags::TRACE_CALLS != 0
@@ -1911,14 +1908,16 @@ impl Dispatcher<'_, '_, '_> {
         {
             return None;
         }
-        // This is the same existing positive cache consumed by ordinary
-        // direct resolution. The sealed retained source and epoch qualify its
-        // immutable MFA; a miss never resolves or warms a second route here.
+        // The permanent import link must already resolve current code. Keep
+        // the retained source epoch and canonical native qualification; this
+        // read neither resolves nor warms another route.
         let (callable, entry_ip) = self
             .cur_module
             .owner()
             .activated_module()
-            .cached_remote_target(self.process.ip, state.observed)?;
+            .call_import(dest)?
+            .export()
+            .cached_admit()?;
         let function_name = owner.atom(dest.function);
         if callable
             .module()
@@ -2670,12 +2669,12 @@ impl NativeLocalCallLoan<'_, '_> {
         let target_module = self.request.owner.atom(dest.module);
         if frame.observed_epoch != self.process.code_load_epoch().load()
             || Dispatcher::module_may_intercept(target_module.atom().as_str())
-            || !module.is_plain_user_site(frame.source.offset.index())
             || module
-                .cached_remote_target(
-                    frame.source.offset.index(),
-                    self.process.code_load_epoch().load(),
-                )
+                .call_import(dest)
+                .is_none_or(|import| import.route() != ImportRoute::PureUser as u64)
+            || module
+                .call_import(dest)
+                .and_then(|import| import.export().cached_admit())
                 .is_none()
             || self.process.native_local_call.pending_external.is_some()
             || self.process.native_local_call.external_spare.is_none()

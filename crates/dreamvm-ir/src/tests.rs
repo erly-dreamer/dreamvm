@@ -154,6 +154,7 @@ fn grouped_native_entry_module_is_canonical_complete_and_hidden() {
                         function: call_function,
                         arity: target_arity,
                         bif_slot: None,
+                        import_index: Some(_),
                     },
                 },
             ] if *call_arity == arity

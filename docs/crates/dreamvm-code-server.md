@@ -237,12 +237,17 @@ The code server also keeps a callable epoch, a counter advanced with release
 ordering after every write to a module entry's current callable record. The
 record is private to its entry type, and the only writers are `set_callable`
 and `take_callable`, so a write that does not advance the epoch does not
-compile. A cache of resolved fully qualified calls compares the epoch it saw
-with the current one and discards its entry on any difference. Reads never
-advance it. A cache entry holds only a weak observer of the record, so it never
-keeps an old generation resident and never blocks a purge. The scheduler hands
-the server the VM's code-load epoch so one counter serves the cache and the
-generated-code guards.
+compile. Interpreter call imports instead use permanent VM-local export
+and module links. Each module cell publishes a preallocated weak observer on the same
+current-record writes and clears on removal. A per-MFA export link lazily
+resolves only its current generation; admission rechecks current publication
+after acquiring the lease. Unrelated module loads do not invalidate that link.
+Neither idle links nor their cached targets retain callable generations.
+Entry retirement clears publication even when active code keeps the directory
+alive. Local funs that do not match current still use the canonical old/purge
+admission transaction. Native entry guards continue to use the callable epoch.
+The scheduler hands the server the VM's code-load epoch so generated-code
+policy guards retain their original invalidation authority.
 
 The exact prepare token is the sole abort, hard-claim, validation, and complete
 authority. Rollback may abort and re-promote a `PurgePending` old generation,

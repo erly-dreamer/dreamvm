@@ -5476,7 +5476,18 @@ mod tests {
             }
             let function = scheduler.atom_table().intern(entry_name).unwrap();
             assert!(
-                !activated.is_plain_user_site(call_offset),
+                activated
+                    .module()
+                    .instructions
+                    .get(call_offset)
+                    .is_some_and(|instruction| {
+                        let Instruction::CallExt { dest, .. } = instruction else {
+                            return false;
+                        };
+                        activated
+                            .call_import(dest)
+                            .is_some_and(|import| import.route() == 0)
+                    }),
                 "fresh source has no ordinary no-BIF hint"
             );
             let entry = scheduler

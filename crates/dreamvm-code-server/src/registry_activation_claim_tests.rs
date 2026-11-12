@@ -1998,94 +1998,84 @@ fn callable_epoch_advances_on_every_callable_write_and_only_then() {
     );
 }
 
-/// A portable module with `instructions` no-op instructions, so a test has
-/// instruction offsets to hang per-site state on.
-fn module_with_instructions(name: &str, instructions: u32) -> (Arc<DreamModule>, LoadedModuleInfo) {
-    let module_atom = atom(name);
-    let atom_image = dreamvm_ir::PortableModuleAtomImage::new(vec![module_atom.clone()])
-        .expect("portable atom image");
-    let locus = atom_image.locus_of(&module_atom).expect("module locus");
-    let module = Arc::new(DreamModule::with_defaults(
-        atom_image,
-        locus,
-        vec![],
-        (1..=instructions)
-            .map(|n| dreamvm_ir::Instruction::Label { n })
-            .collect(),
-        dreamvm_ir::LabelOffsets::new(),
-    ));
-    let info = module.loaded_info();
-    (module, info)
-}
-
-/// The remote-call cache serves a positive result only under the epoch it was
-/// resolved at, and holds its target only weakly.
+/// Permanent links observe only current code and never retain idle leases.
 #[test]
-
-fn remote_call_cache_hits_only_under_its_epoch_and_never_pins_a_generation() {
+fn export_links_follow_current_without_unrelated_load_invalidation() {
     let mut harness = ActivationHarness::new();
-    let caller_name = atom("cache_caller");
-    let target = atom("cache_target");
-    let (caller_module, caller_info) = module_with_instructions("cache_caller", 6);
-    activate_portable_and_commit(&mut harness, caller_module, caller_info);
-    activate_and_commit(&mut harness, "cache_target", "first");
-    let caller_lease = harness.server.admit_current_module(&caller_name).unwrap();
-    let caller = caller_lease.module();
-    assert!(
-        caller.module().instructions.len() > 3,
-        "the fixture caller has instruction slots to cache into"
+    let target = atom("link_target");
+    let links = Arc::clone(&harness.server.links);
+    let link = links.intern_export(&target, &atom("first"), 0);
+    assert!(link.admit().is_none());
+    activate_and_commit(&mut harness, "link_target", "first");
+    let (first, entry_ip) = link.admit().expect("published exported target");
+    assert_eq!(
+        first
+            .module()
+            .module()
+            .resolve_exported_function(&atom("first"), 0),
+        Some(entry_ip)
     );
-    let epoch_handle = Arc::clone(harness.server.callable_epoch());
-    let epoch = || epoch_handle.load(std::sync::atomic::Ordering::Acquire);
-    let site = 2;
-
-    assert!(
-        caller.cached_remote_target(site, epoch()).is_none(),
-        "an empty site misses"
+    assert_eq!(
+        harness
+            .server
+            .callable_generation_snapshot(&target, ModuleGeneration::Current)
+            .unwrap()
+            .live_leases,
+        1
     );
-    let first = harness.server.admit_current_module(&target).unwrap();
-    let first_epoch = epoch();
-    caller.cache_remote_target(site, first_epoch, &first, 7);
-    let (hit, entry_ip) = caller
-        .cached_remote_target(site, first_epoch)
-        .expect("the epoch it was resolved under hits");
-    assert_eq!(entry_ip, 7);
-    assert!(first.observe().matches(&hit));
-    drop(hit);
-    assert!(
-        caller.cached_remote_target(site + 1, first_epoch).is_none(),
-        "another site misses"
+    drop(first);
+    assert_eq!(
+        harness
+            .server
+            .callable_generation_snapshot(&target, ModuleGeneration::Current)
+            .unwrap()
+            .live_leases,
+        0
     );
-
-    activate_and_commit(&mut harness, "cache_target", "second");
-    assert!(epoch() > first_epoch);
+    activate_and_commit(&mut harness, "unrelated_link_target", "run");
+    let (first, _) = link
+        .cached_admit()
+        .expect("unrelated publication leaves link warm");
+    activate_and_commit(&mut harness, "link_target", "second");
+    assert!(first.observe().is_alive(), "old remains physically owned");
     assert!(
-        caller.cached_remote_target(site, epoch()).is_none(),
-        "a load advances the epoch past the cached entry"
+        link.cached_admit().is_none(),
+        "a warm old resolution is unavailable"
     );
-
-    // The old generation is purged once its leases go. The slot held it only
-    // weakly, so the purge is not blocked, and even a caller that still
-    // presents the old epoch cannot revive it.
+    assert!(link.admit().is_none(), "current does not export first/0");
+    assert!(link.entry_for_current(&first).is_none());
     drop(first);
     let PrepareCallablePurge::Prepared(token) = prepare_fixture_purge(&mut harness.server, &target)
     else {
-        panic!("a cached call site permits old purge admission")
+        panic!("prepare old purge")
     };
     let crate::CodePermissionAdmission::Acquired(permission) = harness
         .server
         .try_code_permission(crate::CodePermissionPurpose::Mutation)
     else {
-        panic!("isolated cache law acquires purge permission")
+        panic!("purge permission")
     };
     harness
         .server
         .complete_old_callable_purge(&permission, &mut Some(token))
-        .expect("a cached call site does not block the exact old purge");
-    permission.release().expect("release purge permission");
+        .unwrap();
+    permission.release().unwrap();
     assert!(!harness.server.has_old_code(&target));
+    let current = links
+        .with_module_cell(&target, |cell| cell.admit())
+        .flatten()
+        .unwrap();
+    drop(harness.server);
     assert!(
-        caller.cached_remote_target(site, first_epoch).is_none(),
-        "a purged generation cannot be upgraded back to a lease"
+        current.observe().is_alive(),
+        "active owner survives registry retirement"
     );
+    assert!(
+        links
+            .with_module_cell(&target, |cell| cell.admit())
+            .flatten()
+            .is_none(),
+        "retired registry cannot mint new leases"
+    );
+    assert!(link.admit().is_none());
 }

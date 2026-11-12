@@ -179,6 +179,7 @@ pub struct ModuleActivationClaim {
     pub(super) payload: Option<ModuleActivationClaimPayload>,
     pub(super) activated: Option<Arc<ActivatedExecutionModule>>,
     pub(super) owns_reservation: bool,
+    pub(super) links: Arc<super::CodeServerLinkDirectory>,
 }
 
 /// Unforgeable witness that the exact claim invoked wrapper preparation.
@@ -552,6 +553,7 @@ impl ModuleActivationClaim {
             Arc::clone(&payload.module),
             activated_atoms,
             literals,
+            Arc::clone(&self.links),
         )
         .map_err(Self::map_build_rejection)?;
         self.ensure_preparation_open()?;
@@ -871,6 +873,7 @@ impl CodeServer {
                 }),
                 activated: None,
                 owns_reservation: true,
+                links: Arc::clone(&self.links),
             });
         }
 
@@ -880,7 +883,11 @@ impl CodeServer {
                 .modules
                 .entry(claim.module_name.clone())
                 .or_insert_with(|| {
-                    ModuleEntry::new(claim.module_name.clone(), Arc::clone(&self.callable_epoch))
+                    ModuleEntry::new(
+                        claim.module_name.clone(),
+                        Arc::clone(&self.callable_epoch),
+                        self.links.intern_module(&claim.module_name),
+                    )
                 });
             debug_assert!(entry.activation_reservation.is_none());
             entry.activation_reservation = Some(ModuleActivationReservation {
@@ -1038,13 +1045,13 @@ impl CodeServer {
             None => None,
         };
         let module = ActivatedExecutionModule::bind_candidate(&mut candidate);
-        let callable = Arc::new(CallableGenerationRecord {
-            identity: CallableGenerationIdentity {
+        let callable = CallableGenerationRecord::new(
+            CallableGenerationIdentity {
                 code_server: self.code_server_identity(),
                 generation: candidate.generation,
             },
-            module: Arc::clone(&module),
-        });
+            Arc::clone(&module),
+        );
         let info = candidate
             .info
             .take()
@@ -1242,13 +1249,13 @@ impl CodeServer {
         let code_server = self.code_server_identity();
         for (candidate, literal_publisher) in batch.candidates.iter_mut().zip(literal_publishers) {
             let module = ActivatedExecutionModule::bind_candidate(candidate);
-            let callable = Arc::new(CallableGenerationRecord {
-                identity: CallableGenerationIdentity {
+            let callable = CallableGenerationRecord::new(
+                CallableGenerationIdentity {
                     code_server,
                     generation: candidate.generation,
                 },
-                module: Arc::clone(&module),
-            });
+                Arc::clone(&module),
+            );
             let info = candidate
                 .info
                 .take()
